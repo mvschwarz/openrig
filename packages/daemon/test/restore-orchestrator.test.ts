@@ -5405,7 +5405,7 @@ describe("RestoreOrchestrator", () => {
     const result = await createOrchestrator({ claude }).restore(snap.id, mode === "without adapter" ? {} : { adapters: { "claude-code": adapter } });
     expect(result.ok).toBe(true); if (!result.ok) return;
     expect(claude.resume).not.toHaveBeenCalled();
-    if (mode === "without adapter") expect(result.result.nodes[0]).toMatchObject({ status: "attention_required", stage: "harness_not_started" });
+    if (mode === "without adapter") expect(result.result.nodes[0]).toMatchObject({ status: "attention_required", stage: "harness_rolled_back" });
     else if (mode === "harness refused") {
       expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
       expect(result.result.nodes[0]).toMatchObject({ status: "failed", error: expect.stringContaining("fixture harness refused") });

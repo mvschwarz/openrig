@@ -1,7 +1,7 @@
 // OPR.0.3.4.11 — launchNodeSubset tests: managed partial restore for held seats.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync, execSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -138,6 +138,81 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     const snap = snapshotRepo.createSnapshot(rigId, "manual", data);
     return snap.id;
   }
+
+  it("#4047 B missing adapter retires its real private tmux shell", async () => {
+    const socket = `missing-adapter-${process.pid}`;
+    const presets = fs.mkdtempSync(path.join(os.tmpdir(), "missing-community-"));
+    const real = new TmuxAdapter(async command => execSync(command, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }),
+      undefined, undefined, ["-L", socket]);
+    const { rigId, nodeIds } = seedPodAwareRig();
+    const nodeId = nodeIds[0]!;
+    db.prepare("UPDATE nodes SET runtime = 'missing-community-harness' WHERE id = ?").run(nodeId);
+    const snapshotId = seedSnapshot(rigId, nodeIds, { [nodeId]: emptyStartupContext("missing-community-harness") });
+    const data = JSON.parse((db.prepare("SELECT data FROM snapshots WHERE id = ?").get(snapshotId) as { data: string }).data);
+    data.nodes[0].runtime = "missing-community-harness";
+    data.sessions[0].communityHarness = "missing-community-harness";
+    db.prepare("UPDATE snapshots SET data = ? WHERE id = ?").run(JSON.stringify(data), snapshotId);
+    const sibling = "unrelated-sibling";
+    execFileSync("tmux", ["-L", socket, "new-session", "-d", "-s", sibling]);
+    tmux.createSession.mockImplementation(async (name: string) => {
+      execFileSync("tmux", ["-L", socket, "new-session", "-d", "-s", name]);
+      return { ok: true };
+    });
+    tmux.killSession.mockImplementation(async (name: string) => real.killSession(name) as never);
+    try {
+      const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"], { snapshotId, adapters: withCommunityHarnessResolver({}, { tmux: tmux as any, presetsDir: () => presets }) });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect.soft(result.launched![0]).toMatchObject({ status: "attention_required", stage: "harness_rolled_back" });
+      expect.soft(await real.hasSession("dev-driver@test-rig")).toBe(false);
+      expect(await real.hasSession(sibling)).toBe(true);
+      expect.soft(db.prepare("SELECT count(*) AS n FROM sessions WHERE node_id = ? AND status = 'running'").get(nodeId)).toEqual({ n: 0 });
+      expect(sessionRegistry.getBindingForNode(nodeId)).toBeNull();
+    } finally {
+      try { execFileSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" }); } catch { /* already absent */ }
+      fs.rmSync(presets, { recursive: true, force: true });
+    }
+  });
+
+
+  it.each(["confirmed", "refused", "thrown"] as const)("#4047 B missing adapter cleanup (%s)", async stop => {
+    const { rigId, nodeIds } = seedPodAwareRig();
+    const nodeId = nodeIds[0]!;
+    db.prepare("UPDATE nodes SET runtime = 'synth-harness' WHERE id = ?").run(nodeId);
+    const snapshotId = seedSnapshot(rigId, nodeIds, { [nodeId]: emptyStartupContext("synth-harness") });
+    const data = JSON.parse((db.prepare("SELECT data FROM snapshots WHERE id = ?").get(snapshotId) as { data: string }).data);
+    data.nodes[0].runtime = "synth-harness";
+    data.sessions[0].communityHarness = "synth-harness";
+    db.prepare("UPDATE snapshots SET data = ? WHERE id = ?").run(JSON.stringify(data), snapshotId);
+    tmux.killSession.mockImplementation(async () => {
+      if (stop === "thrown") throw new Error("fixture stop unavailable");
+      return { ok: stop === "confirmed" } as never;
+    });
+    const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"], { snapshotId, adapters: {} });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const seat = result.launched![0]!;
+    expect(seat.status).toBe("attention_required");
+    expect(seat.error).toContain("no synth-harness runtime adapter");
+    expect(tmux.createSession).toHaveBeenCalledOnce();
+    expect(tmux.killSession).toHaveBeenCalledWith("dev-driver@test-rig");
+    const rows = db.prepare("SELECT status, agent_app FROM sessions WHERE node_id = ?").all(nodeId);
+    if (stop === "confirmed") {
+      expect(seat).toMatchObject({ stage: "harness_rolled_back" });
+      expect(seat.error).toContain("rolled back");
+      expect(rows).toEqual([{ status: "superseded", agent_app: "synth-harness" }]);
+      expect(sessionRegistry.getBindingForNode(nodeId)).toBeNull();
+    } else {
+      expect(seat.error).toContain("couldn't be confirmed stopped");
+      expect(seat.stage).toBeUndefined();
+      expect(rows).toEqual([{ status: "running", agent_app: "synth-harness" }]);
+      expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxSession).toBe("dev-driver@test-rig");
+    }
+    const failure = db.prepare("SELECT payload FROM events WHERE node_id = ? AND type = 'node.startup_failed' ORDER BY seq DESC LIMIT 1")
+      .get(nodeId) as { payload: string };
+    expect(JSON.parse(failure.payload)).toMatchObject({ stage: "harness_not_started", error: expect.stringContaining("no synth-harness runtime adapter") });
+  });
+
 
   it.each([
     ["codex", "claude-code"],
@@ -857,6 +932,24 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       });
       return live;
     }
+
+
+    it("#4047 B missing adapter retires the provisional record without stopping a requested kept pane", async () => {
+      const { rigId, nodeIds } = seedPodAwareRig();
+      const nodeId = nodeIds[0]!;
+      seedSnapshot(rigId, nodeIds, { [nodeId]: emptyStartupContext("claude-code") });
+      const old = liveDriver(rigId, nodeId);
+      const result = await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: {}, keepPane: true });
+      expect(result.launched).toEqual([expect.objectContaining({ status: "attention_required",
+        stage: "harness_rolled_back", error: expect.stringContaining("requested terminal was kept") })]);
+      expect(tmux.killSession).not.toHaveBeenCalled();
+      expect(tmux.createSession).not.toHaveBeenCalled();
+      expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxPane).toBe("%7");
+      const rows = sessionRegistry.getSessionsForRig(rigId).filter(row => row.nodeId === nodeId);
+      expect(rows).toHaveLength(2);
+      expect(rows.every(row => row.status === "superseded")).toBe(true);
+      expect(rows.some(row => row.id !== old.id)).toBe(true);
+    });
 
     it("ends the seat's process in its own pane and starts a shell there, with no new session, then launches it there", async () => {
       const { rigId, nodeIds } = seedPodAwareRig();
