@@ -14,6 +14,8 @@ interface VerdictRow {
   observed_command: string | null;
   matched_layer: number | null;
   session_name: string | null;
+  /** #3895: when the verdict was last written, not last observed. An unchanged verdict is not rewritten, so this can be
+   *  up to VERDICT_REFRESH_MS (5 minutes, seat-identity-reconciler.ts) older than the latest observation that agreed. */
   observed_at: string;
 }
 
