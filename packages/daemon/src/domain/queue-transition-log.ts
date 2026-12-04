@@ -378,6 +378,7 @@ function qualifiesAsRecent(row: Pick<RecentQueueTransitionRow, "state" | "closur
 /** The prefix `rig queue block --continuation` writes on the park transition, matched exactly. */
 export const CONTINUATION_MARKER = "continuation: ";
 
+
 export class QueueTransitionLog {
   readonly db: Database.Database;
   /** P21 §4: detected once — a curated-migration test DB (or a pre-067 daemon) may lack the
@@ -771,6 +772,50 @@ export class QueueTransitionLog {
       transition: this.rowToTransition(row),
       posted: row.posted === 1,
     }));
+  }
+
+  /** Exact indexed candidate query. Use the same schema-compatible, local live/archive history as the later
+   *  episode read: a row can be reopened and freshly closed after its earlier notification was archived. */
+  senderClosedCandidatesSql(): string {
+    return `SELECT qitem_id, source_session FROM queue_items
+      WHERE +state = 'done' AND ts_updated >= ? AND (closure_reason IS NULL OR closure_reason = 'no-follow-on')
+        AND EXISTS (SELECT 1 FROM ${this.localHistorySource} t
+          WHERE t.qitem_id = queue_items.qitem_id AND t.owner_notification_level IS NOT NULL)
+      ORDER BY ts_updated`;
+  }
+
+  /**
+   * #4401 — rows a sender closed `done` (no-follow-on, or no reason) since `sinceIso` whose create-time notice to a person
+   * (still their latest owner notification, an ALERT or NOTICE ask or update) never reached a connector: no post, mark,
+   * acceptance or transport failure is recorded for that notice (per notice: an earlier episode's delivery doesn't cover this
+   * notice's content), and no person resolved it. Their content is still owed to that
+   * person, as a closed notice. The read ranges over recently updated rows only (`+state` keeps the planner on the
+   * ts_updated index), so retained closed rows aren't scanned and nothing older than the window is offered.
+   */
+  senderClosedUnpostedEpisodes(sinceIso: string): Array<{ qitemId: string; transition: QueueTransition; closing: QueueTransition }> {
+    if (!this.hasOwnerNotificationColumns) return [];
+    const rows = this.db.prepare(this.senderClosedCandidatesSql()).all(sinceIso) as Array<{ qitem_id: string; source_session: string }>;
+    const receipt = /^(slack-owner-notification-(posted|marked|transport-failed)|relay-owner-notification-(accepted|transport-failed)) /;
+    const out: Array<{ qitemId: string; transition: QueueTransition; closing: QueueTransition }> = [];
+    for (const row of rows) {
+      const transitions = this.listForQitem(row.qitem_id);
+      let notice: QueueTransition | undefined;
+      let lastOpen = -1;
+      for (let i = 0; i < transitions.length; i++) {
+        if (transitions[i]!.ownerNotificationKind) notice = transitions[i];
+        if (transitions[i]!.state !== "done") lastOpen = i;
+      }
+      // The transition that closed it: the first `done` after the row was last open. A note on a closed row isn't it.
+      const closing = transitions[lastOpen + 1];
+      if (!notice || notice.state !== "pending" || !closing || closing.actorSession !== row.source_session || closing.ts < sinceIso) continue;
+      if (notice.ownerNotificationKind !== "human-required" && notice.ownerNotificationKind !== "human-update") continue;
+      if (notice.ownerNotificationLevel !== "ALERT" && notice.ownerNotificationLevel !== "NOTICE") continue;
+      if (transitions.some((t) => t.ownerNotificationKind === "human-decision-resolved")) continue;
+      const key = `notification_key=${row.qitem_id}:${notice.transitionId}`;
+      if (transitions.some((t) => receipt.test(t.transitionNote ?? "") && (t.transitionNote ?? "").split(/\s+/).includes(key))) continue;
+      out.push({ qitemId: row.qitem_id, transition: notice, closing });
+    }
+    return out;
   }
 
   getOwnerNotificationReceipt(qitemId: string, notificationKey: string): { messageTs: string | null; threadTs: string | null; digest: string | null } | null {
