@@ -5,6 +5,7 @@ import { appendFileSync, closeSync, openSync, readSync, statSync } from "node:fs
 import type Database from "better-sqlite3";
 import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { awaitingStagedPulls, awaitingStagedPullsOf, removeAwaitingStagedPulls, selfHostIdOf } from "./queue-pull.js";
+import { REPLY_LINKED_NOTE_PREFIX, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 
 /**
  * Queue erasure: the maintained way to remove queue content, for closed-work retention and account deletion on a
@@ -188,6 +189,10 @@ class Statements {
   count(sql: string, params: Record<string, unknown>): number {
     return (this.get(sql).get(params) as { n: number }).n;
   }
+  /** The reply-link note condition for a transition table of this database (#4345). */
+  replyLinkedNote(table: string): string {
+    return replyLinkedNoteSqlFor(this.db, table, table);
+  }
   private tables: Set<string> | undefined;
   hasTable(name: string): boolean {
     this.tables ??= tableNames(this.db);
@@ -288,7 +293,10 @@ function scrubRows(st: Statements, ids: string[], nowIso: string): void {
       chain_of_record = NULL, evidence_ref = NULL, evidence_ref_roots = NULL, human_detail = NULL, human_questions = NULL, human_answers = NULL, relayed_answers = NULL,
       delegated_decision = NULL, last_nudge_input_box = NULL, content_erased_at = @now WHERE qitem_id IN ${IDS}`).run({ ...params, now: nowIso });
   for (const table of ["queue_transitions", "queue_transitions_archive"]) {
-    st.get(`UPDATE ${table} SET transition_note = NULL, identity_principal = NULL WHERE qitem_id IN ${IDS}`).run(params);
+    // A reply-link note (#4345) keeps only its fixed prefix, without the ids, so the readers that list state changes still
+    // tell it from a close.
+    st.get(`UPDATE ${table} SET transition_note = CASE WHEN ${st.replyLinkedNote(table)} THEN '${REPLY_LINKED_NOTE_PREFIX}' END,
+      identity_principal = NULL WHERE qitem_id IN ${IDS}`).run(params);
   }
   st.get(`UPDATE mission_control_actions SET before_state_json = NULL, after_state_json = NULL, reason = NULL,
       annotation = NULL, notify_result = NULL, audit_notes_json = NULL WHERE qitem_id IN ${IDS}`).run(params);

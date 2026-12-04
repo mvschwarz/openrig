@@ -340,8 +340,38 @@ describe("a pulled reply that arrived before its parent", () => {
     expect(activity()).toEqual(["closer@rig-b"]);
     // Only the daemon's own note is skipped: a seat's note that starts the same way is listed as before.
     laptop.repo.update({ qitemId: reply, actorSession: "closer@rig-b", transitionNote: "reply linked to its parent by hand" });
-    expect(await recent(1)).toEqual([["canceled", "closer@rig-b"]]);
+    expect(await recent(20)).toEqual([["canceled", "closer@rig-b"], ["canceled", "closer@rig-b"]]);
     expect(activity()).toEqual(["closer@rig-b", "closer@rig-b"]);
+  });
+
+  it.each(["live", "archived"])("a scrub keeps only the link note's fixed text, and the readers still skip it (%s history)", async (where) => {
+    const reply = await local(await accept("dell", "qitem-scrub-reply", { ...UPDATE, qitemId: "qitem-scrub-reply", replyTo: "qitem-scrub-parent" }));
+    const rig = laptop.repo.getById(reply)!.sourceSession.split("@").slice(1).join("@");
+    laptop.repo.update({ qitemId: reply, state: "canceled", actorSession: "closer@rig-b", transitionNote: "withdrawn" });
+    await local(await accept("dell", "qitem-scrub-parent", { ...BASE, qitemId: "qitem-scrub-parent" }));
+    if (where === "archived") {
+      laptop.db.transaction(() => {
+        laptop.db.prepare(`INSERT INTO queue_transitions_archive
+          (transition_id, qitem_id, ts, state, transition_note, actor_session, closure_reason, closure_target, identity_provenance, archived_at)
+          SELECT transition_id, qitem_id, ts, state, transition_note, actor_session, closure_reason, closure_target, identity_provenance, ?
+          FROM queue_transitions WHERE qitem_id = ?`).run(new Date().toISOString(), reply);
+        laptop.db.prepare("DELETE FROM queue_transitions WHERE qitem_id = ?").run(reply);
+      })();
+    }
+    await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: reply, action: "scrub" }] } });
+    const table = where === "archived" ? "queue_transitions_archive" : "queue_transitions";
+    expect(laptop.db.prepare(`SELECT actor_session, transition_note FROM ${table} WHERE qitem_id = ? ORDER BY transition_id`).all(reply)).toEqual(
+      expect.arrayContaining([{ actor_session: "closer@rig-b", transition_note: null }, { actor_session: "daemon@system", transition_note: "reply linked to its parent" }]));
+    expect(laptop.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE qitem_id = ? AND transition_note LIKE '%qitem-%'`).get(reply)).toEqual({ n: 0 });
+    const recent = async (limit: number) => ((await (await laptop.app.request(`/api/queue/recent-transitions?rig=${encodeURIComponent(rig)}&limit=${limit}`)).json()) as
+      Array<{ qitemId: string; actorSession: string; change: string }>).filter((row) => row.qitemId === reply).map((row) => [row.change, row.actorSession]);
+    expect(await recent(1)).toEqual([["canceled", "closer@rig-b"]]);
+    expect(await recent(20)).toEqual([["canceled", "closer@rig-b"]]);
+    if (where === "live") {
+      const activity = (new ViewProjector(laptop.db, new EventBus(laptop.db)).show("activity", { limit: 50 }).rows as
+        Array<{ qitem_id: string; state: string; actor_session: string }>).filter((row) => row.qitem_id === reply && row.state === "canceled").map((row) => row.actor_session);
+      expect(activity).toEqual(["closer@rig-b"]);
+    }
   });
 
   it("a human update's wait for its parent is recorded, cleared when it is linked, and erased with the row", async () => {

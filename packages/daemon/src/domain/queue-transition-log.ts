@@ -11,12 +11,14 @@ export const REPLY_LINKED_NOTE_ACTOR = "daemon@system";
 /** An SQL condition that is true for a reply-link note's row, for a reader that lists state changes (#4345). The note is written in
  *  the reply's current state, so a reader that shows every transition in a closed state as a close would show it as a second one.
  *  It is a note only: the daemon's actor, no identity provenance (when the table has the column), no closure reason, and the note's
- *  prefix. Never null, so `NOT` of it keeps every other row. `alias` is the table's alias in the query. */
+ *  prefix, or the bare prefix that a scrub leaves of it. Never null, so `NOT` of it keeps every other row. `alias` is the table's
+ *  alias in the query. */
 export const replyLinkedNoteSql = (alias: string, hasProvenance = true): string =>
   `COALESCE(${alias}.actor_session = '${REPLY_LINKED_NOTE_ACTOR}' AND ${alias}.closure_reason IS NULL`
   + `${hasProvenance ? ` AND ${alias}.identity_provenance IS NULL` : ""}`
-  // Starts with the prefix and a space: a byte-order range (a space sorts just before "!"), which calls no SQL function.
-  + ` AND ${alias}.transition_note >= '${REPLY_LINKED_NOTE_PREFIX} ' AND ${alias}.transition_note < '${REPLY_LINKED_NOTE_PREFIX}!', 0)`;
+  // The bare prefix, or the prefix and a space: a byte-order range (a space sorts just before "!"), which calls no SQL function.
+  + ` AND (${alias}.transition_note = '${REPLY_LINKED_NOTE_PREFIX}'`
+  + ` OR (${alias}.transition_note >= '${REPLY_LINKED_NOTE_PREFIX} ' AND ${alias}.transition_note < '${REPLY_LINKED_NOTE_PREFIX}!')), 0)`;
 
 /** `replyLinkedNoteSql` for a table of this database: with the provenance condition when the table has the column. */
 export function replyLinkedNoteSqlFor(db: Database.Database, table: string, alias: string): string {
