@@ -564,6 +564,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],
+      ["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],
       ["watchdog", () => deps.watchdogScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],

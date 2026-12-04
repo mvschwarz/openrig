@@ -74,6 +74,15 @@ export type HealthEvidenceReference =
       model: string | null;
     })
   | (EvidenceBase & {
+      type: "occupant-effort";
+      nodeId: string;
+      occupantGeneration: string | null;
+      runtime: string | null;
+      /** The effort flag the running process was launched with; null: none. */
+      effort: string | null;
+      pid: number;
+    })
+  | (EvidenceBase & {
       type: "lifecycle-receipt";
       receiptId: string;
       operation: string;
