@@ -35,7 +35,7 @@ describe("an incomplete reservation from before boot uses the existing archive c
   ])("archives %s, preserving the raw bytes", (_name, raw) => {
     write(raw);
     const ino = fs.statSync(file()).ino;
-    const lock = acquireDaemonStartLock(home, check());
+    const lock = acquireDaemonStartLock(home, _name === "invalid time" ? check({ processLiveness: () => "dead" }) : check());
     try {
       expect(lock.archived).toContain(".abandoned-");
       expect(fs.readFileSync(lock.archived!, "utf8")).toBe(raw);
@@ -93,5 +93,26 @@ describe("an incomplete reservation from before boot uses the existing archive c
   });
   it("keeps a complete same-boot launch with a live child", () => {
     const raw = header("current", CURRENT) + JSON.stringify({ childPid: 5151, pidNamespace: "host" }) + "\n"; write(raw, CURRENT); retained(raw, check({ processLiveness: pid => pid === 5151 ? "alive" : "dead" }));
+  });
+});
+
+
+describe("incomplete timestamp fallback keeps the recorded PID checks", () => {
+  const noBootId = () => JSON.stringify({ launcherPid: 4242, startedAt: new Date(PAST).toISOString() }) + '\n{"childPid":';
+  it.each(["unknown", "alive"] as const)("keeps an incomplete no-boot-ID reservation when its launcher is %s", liveness => {
+    const raw = noBootId(); write(raw);
+    retained(raw, check({ processLiveness: () => liveness }));
+  });
+  it("archives an incomplete no-boot-ID reservation when its recorded launcher is dead", () => {
+    const raw = noBootId(); write(raw);
+    const lock = acquireDaemonStartLock(home, check({ processLiveness: () => "dead" }));
+    try { expect(fs.readFileSync(lock.archived!, "utf8")).toBe(raw); }
+    finally { lock.release(); }
+  });
+  it("still uses a positive earlier-boot ID when the PID number has been reused", () => {
+    const raw = header() + '{"childPid":'; write(raw);
+    const lock = acquireDaemonStartLock(home, check({ processLiveness: () => "alive" }));
+    try { expect(fs.readFileSync(lock.archived!, "utf8")).toBe(raw); }
+    finally { lock.release(); }
   });
 });

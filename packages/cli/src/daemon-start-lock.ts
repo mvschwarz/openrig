@@ -254,7 +254,8 @@ function archiveIfAbandoned(file: string, stale: StaleLockCheck): string | undef
     ? !namesCurrentBoot && !hasCurrentStart && (lockBootId && stale.bootId
       ? lockBootId !== stale.bootId
       : Number.isFinite(stale.bootedAtMs)
-        && Math.max(Number.isFinite(startedAtMs) ? startedAtMs : inspected.mtimeMs, inspected.mtimeMs) < stale.bootedAtMs)
+        && Math.max(Number.isFinite(startedAtMs) ? startedAtMs : inspected.mtimeMs, inspected.mtimeMs) < stale.bootedAtMs
+        && (pids.length === 0 || allDead()))
     : lockBootId && stale.bootId
       ? lockBootId !== stale.bootId
       : Math.max(startedAtMs, inspected.mtimeMs) < stale.bootedAtMs && allDead();
