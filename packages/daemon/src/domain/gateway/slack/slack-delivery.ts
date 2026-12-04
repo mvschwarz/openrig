@@ -343,6 +343,8 @@ function deliverSinglePart(opts: SubsystemSlackDeliveryOpts, markEpisode = true)
           tags: q.tags,
           evidenceRef: q.evidenceRef,
           bodyOpenFence: q.bodyOpenFence,
+          closedNotice: q.closedNotice,
+          reminder: q.reminder,
         },
         {
           sourceLabel: opts.sourceLabel,

@@ -72,12 +72,14 @@ function answeredLine(chosen: ReadonlyArray<string | null>): string {
     : `Answered: ${chosen.map((c) => c === null ? "a typed reply" : redactSecrets(c)).join("; ")}`;
 }
 
-function statusLine(t: QueueTransition, label?: string, chosen: ReadonlyArray<string | null> = []): string {
+/** resolution: the row's recorded resolution, shown once it has closed (redacted and folded like the note). */
+function statusLine(t: QueueTransition, label?: string, chosen: ReadonlyArray<string | null> = [], resolution?: string | null): string {
   const what = label ?? (t.closureReason === "denied" ? "Denied"
     : t.ownerNotificationKind === "human-decision-resolved" ? answeredLine(chosen) : t.state === "done" ? "Done"
     : t.state === "canceled" ? "Canceled" : terminal.has(t.state) ? t.state : "Handled");
   const note = redactSecrets((t.transitionNote ?? "").replace(/\s+/g, " ")).slice(0, 1000);
-  const text = [what, t.ts, `by ${t.actorSession}`, note].filter(Boolean).join(" · ");
+  const said = resolution ? redactSecrets(resolution.replace(/\s+/g, " ").trim()).slice(0, 1000) : "";
+  const text = [what, t.ts, `by ${t.actorSession}`, note, said && said !== note ? `Resolution: ${said}` : ""].filter(Boolean).join(" · ");
   const escaped = escapeSlackText(text);
   if (escaped.length <= SLACK_SECTION_CAP) return escaped;
   // The context text object has the same limit. Keep escaped entities and
@@ -207,13 +209,27 @@ export class SlackAskSettlement {
     ].some((prefix) => (t.transitionNote ?? "").startsWith(prefix)));
     const chosen = episodeChoices(item.humanQuestions ?? [], item.humanAnswers ?? {}, episode, transitions);
     const make = (t: QueueTransition, label?: string) => {
-      const status = statusLine(t, label, chosen);
-      return { status, revision: createHash("sha256").update(status).digest("hex").slice(0, 24) };
+      // A closed row's recorded resolution shows on its card. The revision leaves it out, so a card settled before the
+      // resolution was shown isn't edited again (settlement revisits every posted ask at start).
+      const resolution = terminal.has(t.state) && terminal.has(item.state) ? item.resolution : null;
+      const status = statusLine(t, label, chosen, resolution);
+      return { status, revision: createHash("sha256").update(statusLine(t, label, chosen)).digest("hex").slice(0, 24) };
     };
+    const registry = this.opts.queue.humanRegistry();
+    const samePerson = (address: string | null) => address === recipient || (registry.ok &&
+      resolveRegisteredHumanAddress(recipient, registry.entities) !== null &&
+      resolveRegisteredHumanAddress(address, registry.entities) === resolveRegisteredHumanAddress(recipient, registry.entities));
     const exit = after.find((t) => terminal.has(t.state) || t.ownerNotificationKind === "human-decision-resolved"
       || (episode.state === "blocked" && t.state !== "blocked"));
     const replacement = after.find((t) => t.ownerNotificationKind === "human-required");
+    // A park its own timer woke, resumed only to be parked on the same person again, is the same ask asked again, not
+    // handled (#4400). A resume with no wake can carry an answer from elsewhere (the pane), so it stays "Handled"; a close
+    // or an answer still names what happened; a park on someone else still says the work moved on.
+    const resumedOnly = (t: QueueTransition) => !terminal.has(t.state) && t.ownerNotificationKind !== "human-decision-resolved";
+    const wokenByItsTimer = (t: QueueTransition) => transitions.some((w) => w.transitionId > episode.transitionId
+      && w.transitionId < t.transitionId && (w.transitionNote ?? "").startsWith("park wake fired: watchdog "));
     if (replacement) return exit && exit.transitionId < replacement.transitionId
+      && !(resumedOnly(exit) && wokenByItsTimer(exit) && samePerson(replacement.closureTarget ?? null))
       ? make(exit) : make(replacement, "Asked again");
     const rerouted = after.find((t) => (t.transitionNote ?? "").startsWith("fallback-routed:"));
     if (rerouted) return make(rerouted, "Handled");
@@ -221,10 +237,6 @@ export class SlackAskSettlement {
       const latest = after.filter((t) => t.state === item.state).at(-1);
       return latest ? make(latest) : undefined;
     }
-    const registry = this.opts.queue.humanRegistry();
-    const samePerson = (address: string | null) => address === recipient || (registry.ok &&
-      resolveRegisteredHumanAddress(recipient, registry.entities) !== null &&
-      resolveRegisteredHumanAddress(address, registry.entities) === resolveRegisteredHumanAddress(recipient, registry.entities));
     if (episode.state === "pending" && samePerson(item.destinationSession)) {
       const reopened = after.filter((t) => (t.transitionNote ?? "").startsWith("reopen acknowledged:")).at(-1);
       if (reopened) {

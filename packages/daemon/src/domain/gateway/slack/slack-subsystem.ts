@@ -25,7 +25,7 @@ import { effectiveInboundDestination, inboundDestinationNote, loadConfig } from 
 import { resolveDefaultReceiver } from "../../default-receiver.js";
 import { resolveSecret } from "./secrets.js";
 import { SeenStore, DeadLetterStore, InboundReceiptStore, slackMicros } from "./state-store.js";
-import { makeQueuePorts } from "./queue-access.js";
+import { askContentKey, makeQueuePorts } from "./queue-access.js";
 import { SlackOutboundDriver, OUTBOUND_OP, type OutboundPostPayload } from "./outbound-driver.js";
 import { SlackAskSettlement } from "./settled-asks.js";
 import { SlackNoticeContentDedup } from "./notice-content-dedup.js";
@@ -877,7 +877,8 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
           opts.queueRepo.update({
             qitemId: p.qitemId,
             actorSession: "daemon@kernel",
-            ...(p.humanIntent === "update" ? { state: "done" as const, closureReason: "no-follow-on" } : {}),
+            // A closed notice's row is already closed by its sender; its post only records the delivery.
+            ...(p.humanIntent === "update" && !p.closedNotice ? { state: "done" as const, closureReason: "no-follow-on" } : {}),
             transitionNote: [
               "slack-owner-notification-posted",
               `notification_key=${key}`,
@@ -885,6 +886,8 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
               `kind=${p.ownerNotificationKind ?? "unclassified"}`,
               `message_ts=${messageTs}`,
               `thread_ts=${threadTs ?? messageTs}`,
+              // #4400: what was asked, so a later re-entry can be recognized as the same question.
+              `content=${askContentKey(p)}`,
             ].join(" "),
           });
         },
