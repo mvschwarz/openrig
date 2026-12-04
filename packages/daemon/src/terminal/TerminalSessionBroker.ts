@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import type { TmuxResult, TmuxCursorPosition } from "../adapters/tmux.js";
+import type { TmuxResult, TmuxCursorPosition, SessionProbe } from "../adapters/tmux.js";
 import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_OPTION, withWindowPin } from "./window-pin.js";
 
 // OPR.0.4.0.38 - real-terminal session broker.
@@ -56,6 +56,7 @@ export interface TerminalSubscriber {
 export interface BrokerTmux {
   humanInput?<T>(name: string, fn: () => Promise<T>): Promise<T>;
   hasSession(name: string): Promise<boolean>;
+  probeSession?(name: string): Promise<SessionProbe>;
   setWindowOption(name: string, option: string, value: string): Promise<TmuxResult>;
   /** The window's own value (null: none set, so it inherits; undefined: unreadable). */
   getWindowLocalOption?(name: string, option: string): Promise<string | null | undefined>;
@@ -90,6 +91,8 @@ export interface BrokerOptions {
   maxHistoryBytes?: number;
   /** Called when the broker has no remaining subscribers (or open failed). */
   onEmpty?: (sessionName: string) => void;
+  /** Report an owned resource cleanup failure (or its later verified success) to the daemon registry. */
+  onCleanup?: (resource: string, error: Error | null) => void;
 }
 
 /** Client-driven input. There is deliberately NO resize message (FR-7). */
@@ -197,6 +200,7 @@ export class TerminalSessionBroker {
   private tailStarted = false;
   private torndown = false;
   private teardownPromise: Promise<void> | null = null;
+  private readonly onCleanup?: BrokerOptions["onCleanup"];
   // The honest close reason a subscriber should get if it resumes (after an
   // async open/seed) to find the broker already torn down. Set on every
   // teardown path so a late/racing attach never goes silently live.
@@ -217,6 +221,7 @@ export class TerminalSessionBroker {
     this.fixedGeometry = typeof opts.fixedGeometry === "function" ? opts.fixedGeometry() : opts.fixedGeometry === true;
     this.maxHistoryBytes = opts.maxHistoryBytes ?? MAX_HISTORY_BYTES;
     this.onEmpty = opts.onEmpty;
+    this.onCleanup = opts.onCleanup;
   }
 
   get subscriberCount(): number {
@@ -429,7 +434,7 @@ export class TerminalSessionBroker {
     this.teardownPromise = (async () => {
       if (this.pipeActive) {
         this.pipeActive = false;
-        await this.tmux.stopPipePane(this.sessionName).catch(() => {});
+        await this.stopPipe("shutdown dispose");
       }
       // An open still in flight finishes its pin first, so the release below sees it. Then, before onEmpty as in
       // teardown, the release: a broker created next reads the given-back value, not this one's pin.
@@ -474,8 +479,8 @@ export class TerminalSessionBroker {
     if (this.torndown) {
       // Disposed (a daemon shutdown) while the pipe was starting: teardown already ran without it, so stop it and remove
       // the file it recreated here. dispose() waits for this open, so no pipe outlives the broker.
-      await this.tmux.stopPipePane(this.sessionName).catch(() => {});
-      try { fs.unlinkSync(outputPath); } catch { /* already gone */ }
+      await this.stopPipe("in-flight open");
+      this.removeOutput(outputPath);
       return { ok: false, code: 1011, reason: "terminal broker unavailable" };
     }
     this.pipeActive = true;
@@ -657,7 +662,7 @@ export class TerminalSessionBroker {
     this.teardownPromise = (async () => {
       if (this.pipeActive) {
         this.pipeActive = false;
-        await this.tmux.stopPipePane(this.sessionName).catch(() => {});
+        await this.stopPipe("session death");
       }
       // A probe that couldn't reach tmux isn't proof the window is gone, so give the sizing back anyway. It acts only on a
       // window that still lists this broker, so a gone window or one on a restarted tmux server is left alone.
@@ -675,7 +680,7 @@ export class TerminalSessionBroker {
     this.teardownPromise = (async () => {
       if (this.pipeActive) {
         this.pipeActive = false;
-        await this.tmux.stopPipePane(this.sessionName).catch(() => {});
+        await this.stopPipe("viewer detach");
       }
       // Before onEmpty: a later broker for this window then reads the restored value, not this one's pin.
       await this.restoreWindowSize();
@@ -689,7 +694,36 @@ export class TerminalSessionBroker {
   private async restoreWindowSize(): Promise<void> {
     const window = this.pinnedWindow;
     this.pinnedWindow = null;
-    if (window) await releasePin(this.tmux, window, this.holder);
+    if (window) {
+      try {
+        const result = await releasePin(this.tmux, window, this.holder);
+        if (result === "failed") throw new Error("window sizing could not be restored");
+        if (result === "given-back") this.onCleanup?.(`window:${window}`, null);
+      } catch (error) {
+        this.onCleanup?.(`window:${window}`, new Error(`terminal ${this.sessionName}: window ${window} cleanup failed: ${String(error)}`));
+      }
+    }
+  }
+
+  private async stopPipe(context: string): Promise<void> {
+    try {
+      const result = await this.tmux.stopPipePane(this.sessionName);
+      if (!result.ok && (await this.tmux.probeSession?.(this.sessionName))?.state !== "absent") throw new Error(`${result.code}: ${result.message}`);
+      this.onCleanup?.(`pipe:${this.sessionName}`, null);
+    } catch (error) {
+      // Ordinary detach remains best-effort; shutdown must remember its unverified cleanup even after eviction.
+      this.onCleanup?.(`pipe:${this.sessionName}`, new Error(`terminal ${this.sessionName}: ${context} pipe stop failed: ${String(error)}`));
+    }
+  }
+
+  private removeOutput(outputPath: string): void {
+    try {
+      fs.unlinkSync(outputPath);
+      this.onCleanup?.(`file:${outputPath}`, null);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") this.onCleanup?.(`file:${outputPath}`, null);
+      else this.onCleanup?.(`file:${outputPath}`, new Error(`terminal ${this.sessionName}: output cleanup failed: ${String(error)}`));
+    }
   }
 
   private teardownResources(): void {
@@ -702,11 +736,7 @@ export class TerminalSessionBroker {
       this.livenessInterval = null;
     }
     if (this.outputPath) {
-      try {
-        fs.unlinkSync(this.outputPath);
-      } catch {
-        // temp file may already be gone
-      }
+      this.removeOutput(this.outputPath);
       this.outputPath = null;
     }
     this.lastSize = 0;
@@ -732,6 +762,7 @@ export class TerminalSessionBroker {
 export class TerminalBrokerRegistry {
   private readonly brokers = new Map<string, TerminalSessionBroker>();
   private readonly pendingTeardown = new Map<string, Promise<void>>();
+  private readonly cleanupErrors = new Map<string, Error>();
 
   constructor(private readonly tmux: BrokerTmux, private readonly opts: BrokerOptions = {}) {}
 
@@ -757,6 +788,7 @@ export class TerminalBrokerRegistry {
       for (const result of results) {
         if (result.status === "rejected") throw result.reason;
       }
+      if (this.cleanupErrors.size) throw this.cleanupErrors.values().next().value;
     });
     return this.closing;
   }
@@ -769,6 +801,11 @@ export class TerminalBrokerRegistry {
       const priorTeardown = broker?.teardownComplete;
       broker = new TerminalSessionBroker(sessionName, this.tmux, {
         ...this.opts,
+        onCleanup: (resource, error) => {
+          if (error) this.cleanupErrors.set(resource, error);
+          else this.cleanupErrors.delete(resource);
+          this.opts.onCleanup?.(resource, error);
+        },
         onEmpty: (name) => {
           if (this.brokers.get(name) === broker) {
             this.brokers.delete(name);

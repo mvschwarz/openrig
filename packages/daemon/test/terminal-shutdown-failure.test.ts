@@ -1,0 +1,169 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { afterEach, describe, expect, it } from "vitest";
+import { TerminalBrokerRegistry, type BrokerTmux, type TerminalSubscriber } from "../src/terminal/TerminalSessionBroker.js";
+import { createDaemonShutdown } from "../src/daemon-shutdown.js";
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => { resolve = r; });
+  return { promise, resolve };
+}
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => { for (const run of cleanup.splice(0)) await run(); });
+function fixture(failure: "false" | "throw", opening?: ReturnType<typeof deferred>) {
+  const started = deferred();
+  const state = { active: false, stops: 0 };
+  const ok = async () => ({ ok: true as const });
+  const tmux: BrokerTmux = {
+    hasSession: async () => true, setWindowOption: ok, resizeWindow: ok, sendKeys: ok, sendText: ok,
+    capturePaneScreen: async () => null, capturePaneContent: async () => null, getPaneCursorPosition: async () => null,
+    startPipePane: async () => { started.resolve(); await opening?.promise; state.active = true; return { ok: true }; },
+    stopPipePane: async () => { state.stops++; if (failure === "throw") throw new Error("pipe-stop fixture failure");
+      return { ok: false, code: "write_failed", message: "pipe-stop fixture failure" }; },
+  };
+  const registry = new TerminalBrokerRegistry(tmux);
+  const sub: TerminalSubscriber = { send() {}, close() {} };
+  cleanup.push(async () => { opening?.resolve(); await registry.dispose().catch(() => {}); });
+  return { registry, sub, state, started, tmux };
+}
+async function shutdown(registry: TerminalBrokerRegistry) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "terminal-failed-stop-"));
+  const receiptPath = path.join(dir, "receipt.json");
+  let markClean = false, tmuxClosed = false;
+  let exited!: (code: number) => void;
+  const exit = new Promise<number>((resolve) => { exited = resolve; });
+  createDaemonShutdown({ receiptPath, phases: [
+    ["terminal-sessions", () => registry.dispose()], ["tmux-control", () => { tmuxClosed = true; }],
+  ], markClean: () => { markClean = true; }, exit: exited, log: () => {} })("SIGTERM");
+  const code = await exit;
+  const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+  fs.rmSync(dir, { recursive: true });
+  return { code, receipt, markClean, tmuxClosed };
+}
+
+describe("terminal cleanup failures keep shutdown honest", () => {
+  for (const failure of ["false", "throw"] as const) {
+    for (const timing of ["active", "detached", "opening"] as const) {
+      it(`${failure} pipe-stop while ${timing} never marks shutdown clean`, async () => {
+        const opening = timing === "opening" ? deferred() : undefined;
+        const f = fixture(failure, opening);
+        const attaching = f.registry.attach("failure-fixture", f.sub);
+        await f.started.promise;
+        if (timing !== "opening") {
+          const broker = await attaching;
+          if (timing === "detached") { broker.detach(f.sub); await broker.teardownComplete.catch(() => {}); await setImmediate(); }
+        }
+        const stopping = shutdown(f.registry);
+        opening?.resolve();
+        await attaching.catch(() => {});
+        const result = await stopping;
+        expect(f.state.stops).toBe(1);
+        expect(f.state.active).toBe(true); // the failed stop leaves this owned pipe alive
+        expect(result.tmuxClosed).toBe(true); // later cleanup still runs
+        expect(result.receipt.outcome).toBe("failed");
+        expect(result.receipt.failures).toEqual(expect.arrayContaining([expect.objectContaining({ phase: "terminal-sessions" })]));
+        expect(result.receipt.failures[0].error).toContain("failure-fixture");
+        if (timing === "detached") expect(result.receipt.failures[0].error).toContain("viewer detach");
+        expect(result.markClean).toBe(false);
+        expect(result.code).toBe(1);
+      });
+    }
+  }
+});
+
+
+describe("terminal cleanup error boundaries", () => {
+  it("reports a file cleanup failure even after the broker was evicted", async () => {
+    const f = fixture("false");
+    f.tmux.stopPipePane = async () => { f.state.active = false; return { ok: true }; };
+    const broker = await f.registry.attach("file-fixture", f.sub);
+    const output = broker.pipeOutputPath!;
+    fs.unlinkSync(output);
+    fs.mkdirSync(output); // a real unlink error; no spy on a copied ESM binding
+    try {
+      broker.detach(f.sub);
+      await broker.teardownComplete;
+      expect(f.registry.size).toBe(0);
+      expect(fs.statSync(output).isDirectory()).toBe(true);
+      const result = await shutdown(f.registry);
+      expect(result.receipt.outcome).toBe("failed");
+      expect(result.receipt.failures[0].error).toContain("output cleanup failed");
+      expect(result.markClean).toBe(false);
+    } finally { fs.rmSync(output, { recursive: true, force: true }); }
+  });
+
+  it("does not report a stale pipe failure after a later verified stop", async () => {
+    const f = fixture("false");
+    const first = await f.registry.attach("recovered-fixture", f.sub);
+    first.detach(f.sub);
+    await first.teardownComplete;
+    f.tmux.stopPipePane = async () => { f.state.active = false; return { ok: true }; };
+    await f.registry.attach("recovered-fixture", f.sub);
+    const result = await shutdown(f.registry);
+    expect(result.receipt.outcome).toBe("clean");
+    expect(result.markClean).toBe(true);
+    expect(f.state.active).toBe(false);
+  });
+
+  it("waits for a replaced broker's pending teardown and refuses a late attach", async () => {
+    const f = fixture("false");
+    const stopping = deferred();
+    f.tmux.stopPipePane = async () => { await stopping.promise; f.state.active = false; return { ok: true }; };
+    const first = await f.registry.attach("replacement-fixture", f.sub);
+    first.detach(f.sub);
+    const replacement = f.registry.attach("replacement-fixture", { send() {}, close() {} });
+    let finished = false;
+    const draining = shutdown(f.registry).then((r) => { finished = true; return r; });
+    await setImmediate();
+    expect(finished).toBe(false);
+    await expect(f.registry.attach("late-fixture", f.sub)).rejects.toThrow("shutting down");
+    stopping.resolve();
+    await replacement;
+    const result = await draining;
+    expect(result.receipt.outcome).toBe("clean");
+    expect(f.state.active).toBe(false);
+  });
+
+  it("reports a failed return of a pinned window", async () => {
+    const f = fixture("false");
+    f.tmux.stopPipePane = async () => ({ ok: true });
+    let record = "";
+    f.tmux.readWindow = async () => ({ id: "@741", userOption: record });
+    f.tmux.getWindowLocalOption = async () => "latest";
+    f.tmux.setWindowOption = async (_name, option, value) => { if (option.startsWith("@")) record = value; return { ok: true }; };
+    f.tmux.restoreWindowOption = async () => ({ ok: false, code: "write_failed", message: "restore fixture failure" });
+    const registry = new TerminalBrokerRegistry(f.tmux, { fixedGeometry: true });
+    cleanup.push(async () => { await registry.dispose().catch(() => {}); });
+    await registry.attach("pinned-fixture", f.sub);
+    expect(record).not.toBe("");
+    const result = await shutdown(registry);
+    expect(result.receipt.outcome).toBe("failed");
+    expect(result.receipt.failures[0].error).toContain("window @741 cleanup failed");
+    expect(result.markClean).toBe(false);
+  });
+
+  it("never treats an unavailable tmux transport as proof the pipe is gone", async () => {
+    const f = fixture("false");
+    await f.registry.attach("unreachable-fixture", f.sub);
+    f.tmux.hasSession = async () => false; // this collapsed view also covers an unreachable server
+    f.tmux.probeSession = async () => ({ state: "transport_unavailable", cause: "socket gone" });
+    const result = await shutdown(f.registry);
+    expect(f.state.active).toBe(true);
+    expect(result.receipt.outcome).toBe("failed");
+    expect(result.markClean).toBe(false);
+  });
+
+  it("accepts a failed stop only when the pane's session is proved absent", async () => {
+    const f = fixture("false");
+    await f.registry.attach("gone-fixture", f.sub);
+    f.tmux.hasSession = async () => false;
+    f.tmux.probeSession = async () => ({ state: "absent" });
+    f.state.active = false; // a dead tmux session cannot retain its pipe
+    const result = await shutdown(f.registry);
+    expect(result.receipt.outcome).toBe("clean");
+    expect(result.markClean).toBe(true);
+  });
+});
