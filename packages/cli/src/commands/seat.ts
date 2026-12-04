@@ -1606,7 +1606,7 @@ resume/successor launch reads it at call time. Examples:
     .option("--account-label <label>", "With --token-file, the selected account's label")
     .option("--permission-mode <mode>", "Target native permission choice; default: inherit the seat's member and rig policy")
     .option("--confirm-timeout <seconds>", "How long the successor has to confirm the handover (default 180)")
-    .option("--dry-run", "Show the plan (settings, what is cleared, costs) without changing anything")
+    .option("--dry-run", "Show the plan and any Claude permission mode blocker without changing anything")
     .option("--confirm <switch-id>", "For the staged successor only: confirm the handover (with --note)")
     .option("--note <text>", "With --confirm: what you'll do first")
     .option("--recover", "Finish an interrupted switch from its record")
@@ -1757,6 +1757,12 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       }
       const permission = data["permission"] as { mode: string; source: string } | undefined;
       if (permission) console.log(`  permissions: ${permission.source === "explicit" ? `${permission.mode} (as given)` : "the seat's member and rig policy"}`);
+      const permissionCheck = data["permissionCheck"] as { status: string; mode?: string; blocker?: { code: string; message: string } } | undefined;
+      if (data["dryRun"] && permissionCheck?.blocker) {
+        console.log(`Blocker (${permissionCheck.blocker.code}). ${permissionCheck.blocker.message}`);
+      } else if (data["dryRun"] && permissionCheck?.status === "offered") {
+        console.log(`The installed Claude offers permission mode '${permissionCheck.mode}'.`);
+      }
       const dropped = (data["dropped"] as Array<{ setting: string; value: string }> | undefined) ?? [];
       if (dropped.length) console.log(`Cleared from ${String(data["from"])}: ${dropped.map((d) => `${d.setting} ${d.value}`).join("; ")}.`);
       for (const line of (data["notRun"] as string[] | undefined) ?? []) console.log(`Not run: ${line}`);
