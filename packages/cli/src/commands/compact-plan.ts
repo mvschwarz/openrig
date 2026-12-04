@@ -229,6 +229,12 @@ function estimateUsedTokens(usedPercentage: number | null, contextWindowSize: nu
 
 function computeFreshness(contextUsage: NodeEntry["contextUsage"]): "fresh" | "stale" | "unknown" {
   if (!contextUsage || contextUsage.usedPercentage == null) return "unknown";
+  return sampleFreshness(contextUsage);
+}
+
+/** A sample's age by its own timestamp, else its `fresh` flag, whichever figures it carries. */
+function sampleFreshness(contextUsage: NodeEntry["contextUsage"]): "fresh" | "stale" | "unknown" {
+  if (!contextUsage) return "unknown";
   if (contextUsage.sampledAt) {
     const ageSeconds = (Date.now() - new Date(contextUsage.sampledAt).getTime()) / 1000;
     return ageSeconds <= FRESHNESS_THRESHOLD_S ? "fresh" : "stale";
@@ -387,7 +393,8 @@ function thresholdRoom(node: NodeEntry, thresholdPercent: number | null): Thresh
   const compaction = known ? usage?.compactionUsedPercentage ?? null : null;
   const full = known ? usage?.usedPercentage ?? null : null;
   const input = known ? usage?.totalInputTokens ?? null : null;
-  const freshness = computeFreshness(usage);
+  // By the sample's own time: a 2.1.336+ sample can carry Claude's figure without the full-window one.
+  const freshness = sampleFreshness(usage);
   const recorded = node.resumeType === "claude_id" ? node.resumeToken?.trim() || null : null;
   const sampled = usage?.sessionId?.trim() || null;
   const conversationBinding = !recorded || !sampled ? "unverified" : recorded === sampled ? "verified" : "mismatched";
@@ -513,8 +520,10 @@ function thresholdRoomLines(plan: CompactPlanResult): string[] {
   const source = { env: "set by the environment", file: "set in the config file", default: "the default" }[policy.automaticCompactionThresholdSource ?? "default"];
   const estimated = rooms.filter((room) => room.room !== "unknown");
   const tight = rooms.filter((room) => room.room === "may_be_too_small");
+  const unverified = estimated.filter((room) => room.sample.conversationBinding === "unverified").length;
   const lines = [`Threshold room at ${policy.automaticCompactionThresholdPercent}% (${source}${policy.automaticCompactionEnabled ? "" : "; automatic compaction is off"}): `
-    + `estimated for ${estimated.length} of ${rooms.length} Claude seats, ${tight.length} may be too small; `
+    + `estimated for ${estimated.length} of ${rooms.length} Claude seats${unverified ? ` (${unverified} not matched to the seat's recorded conversation)` : ""}, `
+    + `${tight.length} may be too small; `
     + `${rooms.length - estimated.length} unknown (--json says why).`];
   for (const room of tight) {
     lines.push(`  - ${room.session ?? room.logicalId}: about ${tokens(room.estimatedMarginTokens!)} tokens between the threshold `

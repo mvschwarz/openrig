@@ -616,7 +616,8 @@ describe("rig compact-plan", () => {
       logs = [];
       await compactPlanCommand(deps).parseAsync(["node", "rig"]);
       const output = logs.join("\n");
-      expect(output).toContain("Threshold room at 80% (the default; automatic compaction is off): estimated for 2 of 2 Claude seats, 1 may be too small; 0 unknown");
+      expect(output).toContain("Threshold room at 80% (the default; automatic compaction is off): estimated for 2 of 2 Claude seats "
+        + "(1 not matched to the seat's recorded conversation), 1 may be too small; 0 unknown");
       expect(output).toContain("small-window@test-rig: about 7,000 tokens between the threshold (160,000 of an estimated 200,000-token window) "
         + "and where Claude is assumed to compact on its own (167,000). OpenRig's preparation turn needs about 40,000. "
         + "(The sample couldn't be matched to the seat's recorded conversation.)");
@@ -672,6 +673,24 @@ describe("rig compact-plan", () => {
       expect(room("no-sample-id@test-rig")).toMatchObject({ room: "estimated", estimatedMarginTokens: 47_000, sample: { conversationBinding: "unverified" } });
       expect(room("different@test-rig")).toMatchObject({ room: "unknown", estimatedMarginTokens: null, sample: { conversationBinding: "mismatched" },
         unknownReason: "the sample is from another conversation than the seat's recorded one" });
+
+      // A comfortable unverified estimate has no seat line of its own, so the summary says how many estimates are unverified.
+      logs = [];
+      await compactPlanCommand(deps).parseAsync(["node", "rig"]);
+      expect(logs.join("\n")).toContain("estimated for 2 of 3 Claude seats (1 not matched to the seat's recorded conversation), 0 may be too small; 1 unknown");
+    });
+
+    it("estimates from a fresh sample that carries Claude's figure without the full-window one, and plans that seat as before", async () => {
+      const { deps } = makeDeps({ nodesByRig: { "rig-0": [claude("no-full-window@test-rig", 276_000, 69, { usedPercentage: null })] } });
+
+      await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+      const json = JSON.parse(logs.join(""));
+      expect(json.thresholdRoom[0]).toMatchObject({ room: "estimated", estimatedWindowTokens: 400_000, estimatedMarginTokens: 47_000,
+        unknownReason: null, sample: { freshness: "fresh" } });
+      // The plan's own triage still needs the full-window percentage, as it did.
+      const blocked = json.blocked.find((entry: { session: string }) => entry.session === "no-full-window@test-rig");
+      expect(blocked.reasons).toContain("context_unknown");
+      expect(blocked.contextFreshness).toBe("unknown");
     });
 
     it("shows the configured window beside the estimate, labelled configured, and where the threshold came from", async () => {
@@ -691,7 +710,8 @@ describe("rig compact-plan", () => {
 
         logs = [];
         await compactPlanCommand(deps).parseAsync(["node", "rig"]);
-        expect(logs.join("\n")).toContain("Threshold room at 60% (set in the config file): estimated for 1 of 1 Claude seats, 0 may be too small; 0 unknown");
+        expect(logs.join("\n")).toContain("Threshold room at 60% (set in the config file): estimated for 1 of 1 Claude seats "
+          + "(1 not matched to the seat's recorded conversation), 0 may be too small; 0 unknown");
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
