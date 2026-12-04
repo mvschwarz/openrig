@@ -106,7 +106,7 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
   if (args.includes("--bare") || args.includes("--safe-mode")) return args;
   const layers = settingsLayers(args, material.cwd, material.configDir, warnings);
   const layersReadable = !layers.includes(undefined);
-  let customLineSkippedThrottle = false;
+  let customLineKept = false;
   return composeClaudeLaunchSettings(args, material, material.cwd, warnings, (settings, requirePrivateFile) => {
     const result = { ...settings };
     if (material.events) {
@@ -153,11 +153,14 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
         if (Object.keys(rest).length) result.statusLine = rest;
         else delete result.statusLine;
       }
-      customLineSkippedThrottle = !!customLine && material.throttleSeconds !== null && (layersReadable || customLine === statusLine);
+      customLineKept = !!customLine && (layersReadable || customLine === statusLine);
     }
     return result;
   }, () => {
-    if (customLineSkippedThrottle) warnings.push("OpenRig kept the configured Claude status line and skipped its context collector throttle.");
+    if (customLineKept) {
+      if (material.throttleSeconds !== null) warnings.push("OpenRig kept the configured Claude status line and skipped its context collector throttle.");
+      else if (material.collector) warnings.push("OpenRig kept your configured Claude status line and did not add its context collector. If your status line does not already collect OpenRig samples, see the wrapper: https://github.com/mvschwarz/openrig/blob/main/docs/reference/claude-status-line.md#feed-both-commands-the-same-input");
+    }
     if (layersReadable && material.events) material.onComposed?.();
   });
 }
