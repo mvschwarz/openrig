@@ -27,6 +27,9 @@ interface NodeEntry {
   startupStatus: string | null;
   tmuxAttachCommand: string | null;
   resumeCommand: string | null;
+  /** The seat's recorded native conversation (for Claude, `claude_id` and its session id). */
+  resumeType?: string | null;
+  resumeToken?: string | null;
   contextUsage?: {
     usedPercentage: number | null;
     remainingPercentage: number | null;
@@ -65,7 +68,14 @@ interface ThresholdRoomEntry {
   estimatedMarginTokens: number | null;
   room: "may_be_too_small" | "estimated" | "unknown";
   unknownReason: string | null;
-  sample: { sessionId: string | null; sampledAt: string | null; freshness: "fresh" | "stale" | "unknown" };
+  sample: {
+    sessionId: string | null;
+    sampledAt: string | null;
+    freshness: "fresh" | "stale" | "unknown";
+    /** The sample's conversation against the seat's recorded one: `verified` when they match, `mismatched` when they
+     *  differ (the room is then unknown), `unverified` when either id is missing (the estimate stands, so labelled). */
+    conversationBinding: "verified" | "mismatched" | "unverified";
+  };
 }
 
 interface BasePlanEntry {
@@ -378,6 +388,9 @@ function thresholdRoom(node: NodeEntry, thresholdPercent: number | null): Thresh
   const full = known ? usage?.usedPercentage ?? null : null;
   const input = known ? usage?.totalInputTokens ?? null : null;
   const freshness = computeFreshness(usage);
+  const recorded = node.resumeType === "claude_id" ? node.resumeToken?.trim() || null : null;
+  const sampled = usage?.sessionId?.trim() || null;
+  const conversationBinding = !recorded || !sampled ? "unverified" : recorded === sampled ? "verified" : "mismatched";
   const entry: ThresholdRoomEntry = {
     session: node.canonicalSessionName,
     rig: node.rigName,
@@ -392,11 +405,12 @@ function thresholdRoom(node: NodeEntry, thresholdPercent: number | null): Thresh
     estimatedMarginTokens: null,
     room: "unknown",
     unknownReason: null,
-    sample: { sessionId: usage?.sessionId ?? null, sampledAt: usage?.sampledAt ?? null, freshness },
+    sample: { sessionId: usage?.sessionId ?? null, sampledAt: usage?.sampledAt ?? null, freshness, conversationBinding },
   };
   const unknown = (reason: string): ThresholdRoomEntry => ({ ...entry, unknownReason: reason });
   if (thresholdPercent == null) return unknown("the automatic compaction threshold couldn't be read");
   if (!known) return unknown("there's no usable context sample");
+  if (conversationBinding === "mismatched") return unknown("the sample is from another conversation than the seat's recorded one");
   if (compaction == null) return unknown("the sample has no Claude compaction figure (Claude Code before 2.1.336), so its window is unknown");
   if (compaction < MIN_FIGURE_FOR_WINDOW_ESTIMATE) return unknown(`Claude's figure is ${compaction}%, too small to estimate its window from`);
   if (input == null || input <= 0) return unknown("the sample has no input token count");
@@ -506,7 +520,8 @@ function thresholdRoomLines(plan: CompactPlanResult): string[] {
     lines.push(`  - ${room.session ?? room.logicalId}: about ${tokens(room.estimatedMarginTokens!)} tokens between the threshold `
       + `(${tokens(room.estimatedThresholdTokens!)} of an estimated ${tokens(room.estimatedWindowTokens!)}-token window) and where Claude `
       + `is assumed to compact on its own (${tokens(room.assumedClaudeCompactionTokens!)}). OpenRig's preparation turn needs about `
-      + `${tokens(policy.thresholdRoomAssumptions.preparationAllowanceTokens)}.`);
+      + `${tokens(policy.thresholdRoomAssumptions.preparationAllowanceTokens)}.`
+      + (room.sample.conversationBinding === "unverified" ? " (The sample couldn't be matched to the seat's recorded conversation.)" : ""));
   }
   if (estimated.length > 0) {
     lines.push(`  Estimates assume Claude compacts about ${tokens(policy.thresholdRoomAssumptions.claudeBufferTokens)} tokens below its `
