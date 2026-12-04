@@ -49,6 +49,20 @@ describe("registry-backed command completion", () => {
     expect(completeCommand("style braille-", ctx).line).toBe("style braille-fallback");
   });
   it.each([
+    [["📁docs", "📂docs"], "read ", "read "],
+    [["work-📁", "work-📂"], "read w", "read work-"],
+    [["𠀀notes", "𠀁notes"], "read ", "read "],
+    [["📁one", "📁two"], "read ", "read 📁"],
+  ] as const)("completes Unicode root names without a partial character: %j", (names, input, expected) => {
+    const snapshot = emptySnapshot();
+    snapshot.fileRoots = names.map((name) => ({ name, path: "/fixture" }));
+    const view = createViewState({ instanceId: "unicode-completion" });
+    const result = completeCommand(input, { state: view.get(), snapshot });
+    expect(result.line).toBe(expected);
+    expect(result.line.isWellFormed()).toBe(true);
+    expect(result.candidates).toEqual(names.map((name) => `${name}/`).sort());
+  });
+  it.each([
     ["  hel", "  help"],
     ["  scroll  d", "  scroll  down"],
     ["  :  sc", "  :  scopes"],
