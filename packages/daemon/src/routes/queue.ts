@@ -1832,6 +1832,11 @@ export function queueRoutes(): Hono {
       if (entries.some((entry) => entry!.originHostId !== undefined && entry!.originHostId !== null && (typeof entry!.originHostId !== "string" || entry!.originHostId.length === 0))) {
         return refuse("erase_entry_invalid", "originHostId must be a host id or null.");
       }
+      const isMarkerKind = (value: unknown): value is EraseRecord => value === QUEUE_ROW_RECORD || value === STAGED_PULL_STATE;
+      if (entries.some((entry) => entry!.batch === undefined
+        && entry!.markerKind !== undefined && entry!.markerKind !== null && !isMarkerKind(entry!.markerKind))) {
+        return refuse("erase_entry_invalid", `markerKind must be ${QUEUE_ROW_RECORD}, ${STAGED_PULL_STATE} or null.`);
+      }
       scope = { kind: "ids", entries: entries.map((entry) => ({ qitemId: entry!.qitemId as string, action: entry!.action as EraseAction,
         ...(typeof entry!.batch === "string" ? { batch: entry!.batch } : {}),
         ...(entry!.record ? { record: entry!.record } : {}),
@@ -1839,7 +1844,7 @@ export function queueRoutes(): Hono {
         ...(typeof entry!.batch === "string" ? { originHostId: typeof entry!.originHostId === "string" ? entry!.originHostId : null } : {}),
         // A ledger line's marker kind (#4345). A missing or unrecognized kind replays as unknown.
         ...(typeof entry!.batch === "string" ? {
-          markerKind: entry!.markerKind === QUEUE_ROW_RECORD || entry!.markerKind === STAGED_PULL_STATE ? entry!.markerKind : null,
+          markerKind: isMarkerKind(entry!.markerKind) ? entry!.markerKind : null,
         } : {}) })),
         ...(commits.length > 0 ? { commits } : {}) };
     } else {

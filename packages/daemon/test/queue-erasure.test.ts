@@ -322,6 +322,19 @@ describe("POST /api/queue/erase", () => {
       .toEqual({ origin_host_id: "ledger-origin", record_kind: null });
   });
 
+  it("refuses an unrecognized marker kind on an entry outside the ledger", async () => {
+    const qitemId = "p-kept";
+    await row(qitemId, A, B, [{ state: "done", daysAgo: 2 }]);
+    const res = await post(app(), { apply: true, ids: [
+      { qitemId, action: "delete", record: "queue-row", markerKind: "future-kind" },
+    ] });
+
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "erase_entry_invalid" });
+    expect(exists(qitemId)).toBe(true);
+    expect(marker(qitemId)).toBeUndefined();
+  });
+
   it("routine reads this daemon's own windows", async () => {
     await row("p-old", A, B, [{ state: "done", daysAgo: 40 }]);
     const res = await post(app({ "retention.closed_content_days": 30 }), { routine: true, apply: true });
