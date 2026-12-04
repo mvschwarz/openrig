@@ -2156,14 +2156,19 @@ export function capturelessSeatActivity(input: {
   // target and started in a later second than the last write, distinguishes idle redraw from resumed work.
   // window_activity has second precision: same-second ordering is unknown. Poll/completion time is not write time.
   const capturedMs = Date.parse(structural?.idleFrame?.captureStartedAt ?? "");
+  const unchangedMs = runtime === "codex" ? Date.parse(structural?.codexUnchangedFrame?.captureStartedAt ?? "") : NaN;
   const motionMs = Date.parse(motion?.lastActivityAt ?? "");
   const currentIdleFrame = structural?.state === "agent_idle"
-    && structural.idleFrame?.sessionName === sessionName
-    && structural.idleFrame?.runtime === runtime
-    && Number.isFinite(capturedMs) && capturedMs <= sampledAt.getTime()
-    && sampledAt.getTime() - capturedMs < DEFAULT_STRUCTURAL_STALE_MS
-    && (!motionRunning || (Number.isFinite(motionMs)
-      && Math.floor(capturedMs / 1000) > Math.floor(motionMs / 1000)));
+    && ((structural.idleFrame?.sessionName === sessionName
+      && structural.idleFrame?.runtime === runtime
+      && Number.isFinite(capturedMs) && capturedMs <= sampledAt.getTime()
+      && sampledAt.getTime() - capturedMs < DEFAULT_STRUCTURAL_STALE_MS
+      && (!motionRunning || (Number.isFinite(motionMs)
+        && Math.floor(capturedMs / 1000) > Math.floor(motionMs / 1000))))
+      || (runtime === "codex" && Number.isFinite(unchangedMs) && unchangedMs <= sampledAt.getTime()
+        && sampledAt.getTime() - unchangedMs < DEFAULT_STRUCTURAL_STALE_MS
+        && (!motionRunning || (Number.isFinite(motionMs)
+          && Math.floor(unchangedMs / 1000) > Math.floor(motionMs / 1000)))));
 
   // A current Claude auth or billing failure stands over the pane reading and motion, as a limit does (#3571).
   const providerFailure = providerFailureActivity(input.providerFailure, structural, runtime);

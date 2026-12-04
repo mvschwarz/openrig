@@ -917,6 +917,8 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
       { ...base, ...running, logicalId: "dev.served-idle", terminalActive: false, activityState: served("idle") },
       { ...base, ...running, logicalId: "dev.served-working", terminalActive: false, activityState: served("working") },
       { ...base, ...running, logicalId: "dev.unknown-moving", terminalActive: true, activityState: served("unknown") },
+      { ...base, ...running, logicalId: "dev.limit-moving", runtime: "codex", terminalActive: true,
+        activityState: { ...served("unknown"), decidedBy: "window-sampling", usageLimit: { rung: "window-sampling", observedAt: "2026-12-04T07:30:00.000Z", resetsAt: null } } },
       { ...base, ...running, logicalId: "dev.legacy-quiet", terminalActive: false, activityState: undefined },
     ];
     const snap = await hydrateSnapshot(fixtureClient({}, { "/api/rigs/01JRIG/nodes": nodes }));
@@ -925,6 +927,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
       "dev.served-idle": "idle",
       "dev.served-working": "active",
       "dev.unknown-moving": "active",
+      "dev.limit-moving": "unknown",
       "dev.legacy-quiet": "idle",
     });
   });

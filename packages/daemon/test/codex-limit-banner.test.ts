@@ -189,6 +189,33 @@ describe("detectCodexLimitBanner", () => {
     expect(detectCodexLimitBanner(pane)).toMatchObject({ resetText: "4:14 AM" });
   });
 
+  it("matches a 3-line wrapped banner whose reset date breaks across lines 2 and 3", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Visit https://chatgpt.com/",
+      "settings/usage to purchase more credits or try again at Dec",
+      "10th, 2026 9:14 AM.",
+      "",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+  });
+
+  it("matches a wrapped banner where 'try again' and 'at ...' split across a newline", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Visit",
+      "https://chatgpt.com/settings/usage to purchase more credits or try again",
+      "at Dec 10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+  });
+
   it("ignores a one-line banner whose next line is newer output", () => {
     // The banner line already carries its reset text, so the next line is
     // newer output, not a wrapped continuation.

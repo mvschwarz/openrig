@@ -23,6 +23,7 @@ export interface CodexLimitBanner {
 // Codex prints a typographic apostrophe (U+2019); older builds use the straight one.
 const BANNER_LINE_RE = /^\s*■ You['’]ve hit your usage limit\b/u;
 const RESET_RE = /try again at ([^.!\n]+)/i;
+const RESET_COMPLETE_RE = /try again at [^.!\n]+[.!]/i;
 
 // Fenced code blocks: banner-shaped text an agent printed is quoted content,
 // not the seat's own state.
@@ -56,15 +57,23 @@ export function detectCodexLimitBanner(paneContent: string): CodexLimitBanner | 
     // its reset text ends here: the next line is newer output, not a
     // continuation, and is judged on its own below.
     let blockEnd = i;
-    if (!RESET_RE.test(line)) {
-      for (let j = i + 1; j <= Math.min(i + 2, lines.length - 1); j++) {
-        if (RESET_RE.test(lines.slice(i, j + 1).join("\n"))) {
+    if (!RESET_COMPLETE_RE.test(line)) {
+      for (let j = i + 1; j <= Math.min(i + 3, lines.length - 1); j++) {
+        const candidate = lines[j]!;
+        if (/^\s*$/.test(candidate) || INPUT_LINE_RE.test(candidate) || /^\s*❯(?:\s|$)/.test(candidate)
+            || FENCE_RE.test(candidate) || BANNER_LINE_RE.test(candidate)
+            || CODEX_TURN_STATUS_PATTERN.test(candidate.trimStart())) break;
+        const joined = lines.slice(i, j + 1).map((l) => l.trim()).join(" ");
+        if (RESET_COMPLETE_RE.test(joined)) {
           blockEnd = j;
           break;
         }
+        if (RESET_RE.test(joined)) {
+          blockEnd = j;
+        }
       }
     }
-    const window = lines.slice(i, blockEnd + 1).join("\n");
+    const window = lines.slice(i, blockEnd + 1).map((l) => l.trim()).join(" ");
     const reset = RESET_RE.exec(window);
     if (!isMostRecent(lines, blockEnd)) continue;
     return {

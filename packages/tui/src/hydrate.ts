@@ -104,6 +104,7 @@ interface NodeInventoryRead {
     display?: string;
     needsInput?: { count?: number; reason?: string | null } | null;
     decidedBy?: string | null;
+    usageLimit?: { rung?: string; observedAt?: string; resetsAt?: string | null } | null;
   } | null;
   identityVerdict?: { verdict?: string; reason?: string | null } | null;
   /** Present only on a community harness's seat. */
@@ -310,6 +311,8 @@ function toAgentRow(node: NodeInventoryRead): AgentRow {
             ? "active"
             : node.activityState?.display === "idle"
               ? "idle"
+              : node.activityState?.usageLimit
+                ? "unknown"
               : (node.terminalActive === true || (node.terminalActive == null && node.agentActivity?.state === "running") ? "active"
                 // The daemon's activity word decides when it's served (as in `rig ps`): it said unknown, so a quiet
                 // screen stays unknown. A community harness gives no idle signal either. When no activityState is
