@@ -122,6 +122,21 @@ describe("OMP seat extension: what the daemon reads from a seat", () => {
     expect(turn.at(-1)).toMatchObject({ livenessSeconds: IDLE_LIVENESS_SECONDS });
   });
 
+  it("posts one turn result per turn end, in order, with a stable reporter id", async () => {
+    const { reporter, posts } = harness();
+    reporter.sessionStart(ompContext());
+    reporter.agentStart(ompContext());
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }], willContinue: true }, ompContext());
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }] }, ompContext());
+    await reporter.settled();
+    const results = posts.filter((post) => post.eventFamily === "turn_result");
+    expect(results.map((result) => result.turnMarker)).toEqual(["retry", "error"]);
+    expect(results.map((result) => result.sequence)).toEqual([1, 2]);
+    expect(new Set(results.map((result) => result.reporterId)).size).toBe(1);
+    expect(results[0]).toMatchObject({ sessionName: seat.sessionName, nodeId: seat.nodeId,
+      generation: seat.generation, runtime: "omp-tui" });
+  });
+
   it("an approval prompt holds needs-input until the person answers it in the pane", async () => {
     const { reporter, activity, tick } = harness();
     reporter.sessionStart(ompContext());
