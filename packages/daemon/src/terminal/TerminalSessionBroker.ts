@@ -58,7 +58,8 @@ export interface BrokerTmux {
   hasSession(name: string): Promise<boolean>;
   /** Whether a pane (`%N`) or window (`@N`) still exists, classified as probeSession classifies a session. */
   probeTarget?(target: string): Promise<SessionProbe>;
-  /** The panes of the session's current window, so the broker can name the pane its pipe runs on. */
+  /** The panes of the session's current window, so the broker can name the pane its pipe runs on. When it's offered and
+   *  names no active pane, a later stop can't be verified. Without it (other embedders), the pipe is targeted by session. */
   listPanes?(target: string): Promise<Array<{ id: string; active: boolean }>>;
   setWindowOption(name: string, option: string, value: string): Promise<TmuxResult>;
   /** The window's own value (null: none set, so it inherits; undefined: unreadable). */
@@ -193,6 +194,9 @@ export class TerminalSessionBroker {
   // The pane the pipe runs on (`%N`), read when it starts. The pipe is stopped there, and proved gone there: the pane can
   // outlive this session when its window is linked into another one. Null when it couldn't be read.
   private pipePane: string | null = null;
+  // True when the pane read was available and failed to name one. The pipe then starts on the session's active pane,
+  // which can change before it's stopped, so a stop by session can't show the pipe's own pane stopped.
+  private pipePaneUnknown = false;
   private tailInterval: ReturnType<typeof setInterval> | null = null;
   private livenessInterval: ReturnType<typeof setInterval> | null = null;
   private lastSize = 0;
@@ -485,6 +489,7 @@ export class TerminalSessionBroker {
     }
     this.outputPath = outputPath;
     this.pipePane = pane;
+    this.pipePaneUnknown = pane === null && this.tmux.listPanes !== undefined;
 
     const pipe = await this.tmux.startPipePane(pane ?? this.sessionName, outputPath);
     if (!pipe.ok) {
@@ -733,6 +738,8 @@ export class TerminalSessionBroker {
       // named, nothing can prove the pipe gone, so the failure stays.
       const result = await this.tmux.stopPipePane(pane ?? this.sessionName);
       if (!result.ok && !(pane && (await this.tmux.probeTarget?.(pane))?.state === "absent")) throw new Error(`${result.code}: ${result.message}`);
+      // Stopped by session after the pane read failed: the session's active pane may not be the one the pipe started on.
+      if (this.pipePaneUnknown) throw new Error("its pane couldn't be named when the pipe started, so a stop by session can't show the pipe's own pane stopped");
       this.onCleanup?.(resource, null);
     } catch (error) {
       // Ordinary detach remains best-effort; shutdown must remember its unverified cleanup even after eviction.

@@ -103,6 +103,26 @@ describe.skipIf(!available)("terminal cleanup on a window linked into another se
     expect(result.later).toBe(true);
   });
 
+  it("reports the pipe unverified when its pane couldn't be named and the session's active pane moved before the stop", async () => {
+    const adapter = new TmuxAdapter(exec);
+    await tmux("new-session", "-d", "-s", "moved", "sleep 600");
+    const first = await tmux("display-message", "-p", "-t", "moved", "#{pane_id}");
+    adapter.listPanes = async () => { throw new Error("pane read fixture failure"); }; // discovery fails at open
+    registry = new TerminalBrokerRegistry(adapter, { livenessMs: 60_000 });
+    await registry.attach("moved", { send() {}, close() {} });
+    expect(await tmux("display-message", "-p", "-t", first, "#{pane_pipe}")).toBe("1");
+    await tmux("split-window", "-t", "moved", "sleep 600"); // a new pane becomes the session's active one
+    const second = await tmux("display-message", "-p", "-t", "moved", "#{pane_id}");
+    expect(second).not.toBe(first);
+    const result = await shutdown(registry);
+    // The stop by session reached the new pane; the pipe on the first pane is still attached, so the stop isn't verified.
+    expect(await tmux("display-message", "-p", "-t", first, "#{pane_pipe}")).toBe("1");
+    expect(result.receipt.outcome).toBe("failed");
+    expect(result.receipt.failures[0].error).toContain("couldn't be named when the pipe started");
+    expect(result.markClean).toBe(false);
+    expect(result.later).toBe(true);
+  });
+
   it("accepts the cleanup when the pane and window are truly gone with their last session", async () => {
     const adapter = new TmuxAdapter(exec);
     const { window } = await linkedWindow();

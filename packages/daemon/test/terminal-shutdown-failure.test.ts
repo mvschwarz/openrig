@@ -175,6 +175,26 @@ describe("terminal cleanup error boundaries", () => {
     }
   });
 
+  it.each(["throws", "names no active pane"] as const)("reports the pipe unverified when the pane read %s, even though the stop by session reports ok", async (how) => {
+    const f = fixture("false");
+    const targets: string[] = [];
+    f.tmux.listPanes = how === "throws"
+      ? async () => { throw new Error("list-panes fixture failure"); }
+      : async () => [{ id: "%2", active: false }];
+    const start = f.tmux.startPipePane;
+    f.tmux.startPipePane = async (target, file) => { targets.push(`start ${target}`); return start(target, file); };
+    // The stop by session reaches whatever pane is active now, which may not be the one the pipe started on.
+    f.tmux.stopPipePane = async (target) => { targets.push(`stop ${target}`); return { ok: true }; };
+    const session = `unnamed-pane-${how === "throws" ? "throws" : "inactive"}`;
+    await f.registry.attach(session, f.sub);
+    const result = await shutdown(f.registry);
+    expect(targets).toEqual([`start ${session}`, `stop ${session}`]);
+    expect(result.receipt.outcome).toBe("failed");
+    expect(result.receipt.failures[0].error).toContain("couldn't be named when the pipe started");
+    expect(result.markClean).toBe(false);
+    expect(result.tmuxClosed).toBe(true); // later cleanup still runs
+  });
+
   it("keeps a failed stop when no pane could be named, whatever the session says", async () => {
     const f = fixture("false");
     await f.registry.attach("no-pane-fixture", f.sub); // the fixture's tmux names no panes
