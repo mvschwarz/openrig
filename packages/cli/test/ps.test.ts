@@ -494,13 +494,15 @@ describe("Ps CLI", () => {
         tmuxAttachCommand: null, resumeCommand: null, latestError: null,
         turnResults: { state: "failed", source: "pi-usage", observedAt: "2026-12-03T08:00:00.000Z",
           episode: 1, counts: { failed: 1, succeeded: 0, stopped: 0 },
-          history: { sampled: 1, limit: 32, oldestAt: "2026-12-03T08:00:00.000Z" }, attempts: [] },
+          history: { sampled: 1, limit: 32, oldestAt: "2026-12-03T08:00:00.000Z" }, attempts: [],
+          failureNotices: { owed: 2, reasons: ["ambiguous escalation owner", "escalation owner unavailable"] } },
       },
     ];
     const { logs } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]);
     });
     expect(logs.join("\n")).toContain("Turn results (dev-impl@test-rig): failed (pi-usage at 2026-12-03T08:00:00.000Z)");
+    expect(logs.join("\n")).toContain("2 failure notices owed (ambiguous escalation owner, escalation owner unavailable)");
   });
 
   it("ps --nodes includes infrastructure nodes (compact shows session)", async () => {

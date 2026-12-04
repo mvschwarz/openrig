@@ -188,6 +188,7 @@ describe("rig health — daemon-backed read-only projection", () => {
             state: "succeeded", source: "pi-rpc", observedAt: "2026-12-03T08:00:00.000Z", episode: null,
             counts: { failed: 2, succeeded: 1, stopped: 0 },
             history: { sampled: 3, limit: 32, oldestAt: "2026-12-03T07:59:00.000Z" }, attempts: [],
+            failureNotices: { owed: 2, reasons: ["ambiguous escalation owner", "escalation owner unavailable"] },
           },
         }],
       },
@@ -195,6 +196,7 @@ describe("rig health — daemon-backed read-only projection", () => {
     const { logs } = await run(["--seat", "node-a"], runningDeps(port));
     turnResults = undefined;
     expect(logs.join("\n")).toContain("Turn results (dev-impl@rig-a): succeeded (pi-rpc at 2026-12-03T08:00:00.000Z); 2 failed, 1 succeeded, 0 stopped");
+    expect(logs.join("\n")).toContain("2 failure notices owed (ambiguous escalation owner, escalation owner unavailable)");
   });
 
   it("renders stable IDs and the daemon's status, confidence, scope, and stale freshness honestly", async () => {
