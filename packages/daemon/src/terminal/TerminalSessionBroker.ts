@@ -166,6 +166,9 @@ export class TerminalSessionBroker {
   private readonly onEmpty?: (sessionName: string) => void;
 
   private readonly subscribers = new Set<TerminalSubscriber>();
+  // Attaches that have started and not finished (awaiting the open or the seed). Each counts as a viewer for the
+  // last-viewer teardown, so a viewer leaving while another is still attaching doesn't tear the broker down under it.
+  private attaching = 0;
   // OPR.0.4.0.39: per-subscriber scroll-back offset (lines above the live bottom).
   // 0/absent = live. A scrolled subscriber is PAINTED a tmux history window and is
   // SKIPPED by the live fanout (so live output doesn't yank it back); read-only on
@@ -243,12 +246,24 @@ export class TerminalSessionBroker {
    * (fixed geometry, one outputPath, tail + liveness). Every subscriber - first
    * or later - is seeded with the current screen BEFORE it joins the fanout, so
    * it sees coherent state immediately and does not depend on a resize message.
+   * While it's in flight it counts as a viewer: the last other viewer leaving
+   * then leaves the broker up for it, and the last of the two to finish tears down.
    */
   async attach(sub: TerminalSubscriber): Promise<void> {
     if (this.torndown) {
       this.closeTorndown(sub);
       return;
     }
+    this.attaching += 1;
+    try {
+      await this.attachInFlight(sub);
+    } finally {
+      this.attaching -= 1;
+      if (this.subscribers.size === 0 && this.attaching === 0) void this.teardown();
+    }
+  }
+
+  private async attachInFlight(sub: TerminalSubscriber): Promise<void> {
     // Start the single pipe-open exactly once; every concurrent attach awaits
     // the SAME result before it seeds/adds.
     if (!this.openPromise) {
@@ -391,13 +406,14 @@ export class TerminalSessionBroker {
 
   /**
    * Detach a subscriber. The broker SURVIVES while other subscribers remain
-   * (FR-6); the LAST detach tears the pipe down and deletes the temp file.
+   * (FR-6); the LAST detach tears the pipe down and deletes the temp file,
+   * unless an attach is still in flight, which then tears down if it ends empty.
    */
   detach(sub: TerminalSubscriber): void {
     if (!this.subscribers.delete(sub)) return;
     this.scrollOffsets.delete(sub);
     this.sentGeometry.delete(sub);
-    if (this.subscribers.size === 0) {
+    if (this.subscribers.size === 0 && this.attaching === 0) {
       void this.teardown();
     }
   }
