@@ -68,21 +68,20 @@ There are also fixes across the TUI, `rig walk`, `rig exec`, `rig resource list`
 
 ### Known issues
 
-- **The chat plugin:** in our two test runs, with Claude Haiku as the agent and a scripted stand-in for the person, the agent offered the plugin both times, but not at the defined point or in a message of its own: once late, as a line in its end-of-work summary, and once alongside other setup questions. The plugin was installed in one run; whether the team's replies then arrived through it wasn't tested in either. If the plugin isn't active, your agent needs to check for the team's replies. In a Codex conversation without an active plugin, the team's questions reach you only while your agent is working on a turn, so a later question waits for your next message.
+- **The chat plugin:** in our two test runs, with Claude Haiku as the agent and a simulated person, the agent offered the plugin both times, but not at the defined point or in a message of its own: once late, as a line in its end-of-work summary, and once alongside other setup questions. The plugin was installed in one run; whether the team's replies then arrived through it wasn't tested in either. If the plugin isn't active, your agent needs to check for the team's replies. In a Codex conversation without an active plugin, the team's questions reach you only while your agent is working on a turn, so a later question waits for your next message.
 - **Codex hook trust:** 0.7.29 keeps 0.7.28's single Codex trust entry per OpenRig activity hook, keyed by the config file's resolved path, or its plain path when it can't be resolved.
   - Upgrading from 0.7.28 with the same paths and folder layout adds no other spellings of that entry. Other parts of the upgrade can still write to Codex's config.
   - If you turned an OpenRig hook off under a different spelling of its path, that setting stays in your file but OpenRig doesn't use it when it writes that trust entry, and Codex may ask you to review the hooks again.
   - Turning off OpenRig's activity hooks doesn't stop OpenRig from trusting its team plugin's hooks when it installs, upgrades or starts that plugin. To prevent that, run `rig config set runtime.codex.hooks_enabled false`, which doesn't remove trust already given.
-- **Kept-down seats after a restore:** this was checked on one test team for each case. A rig whose pool agents are all drained, the TUI's local-host table and the web view's restore button haven't been checked. A pool agent that isn't drained can still need a decision about resuming its conversation or starting fresh. Read the reason shown before choosing how to start it.
+- **Kept-down seats after a restore:** this was checked on one test team for each case, including a rig whose pool agents were all drained. The TUI's local-host table and the web view's restore button haven't been checked. A pool agent that isn't drained can still need a decision about resuming its conversation or starting fresh. Read the reason shown before choosing how to start it.
 - **Sending to another machine** uses the credential registered for that host, so a machine whose terminal needs a different credential can't be reached this way. Only a transcript's tail is read from the other machine; searching it stays local.
 - **`rig seat set-launch-wrapper`** hasn't been run with a real wrapper at launch in our tests, so try it on a test seat first.
 - **Hosts that pull their tasks:**
   - When `rig host edit` ends pull delivery to a host, it doesn't say how many tasks still wait for it or how to restore delivery.
   - When a `rig queue create` to another host loses its answer, check that host before you retry, because a retry may not be recognized as the same task.
-- **Carried from 0.7.28:** the other known issues listed for 0.7.28 still apply, including:
-  - a message that sits unsent in a Claude Code seat's input box;
-  - Codex config files that are symbolic links;
-  - hosts running a mix of versions (upgrade the host the others report to first).
+- **Carried from 0.7.28:** the other known issues listed for 0.7.28, such as Codex config files that are symbolic links and hosts running a mix of versions (upgrade the host the others report to first), still apply. This release changes two of them, but our tests of 0.7.29 haven't confirmed those changes yet, so keep their workarounds:
+  - A message to a seat can sit unsent in its input box. OpenRig now submits its own earlier message before typing the next one on Codex seats too, and when Enter still doesn't submit it, the next send returns `target_needs_input` instead of typing onto it. If a send says it's unconfirmed, look with `rig capture <seat>` and press Enter in that pane.
+  - A managed restore can stop at a Read prompt when the seat opens a file its restore grants don't cover. The grants now include the context packs and project file the restore's own guidance names, from a seat's next launch. If a restore still stops at a Read prompt, answer it.
 
   See the [0.7.28 notes](https://github.com/mvschwarz/openrig/blob/v0.7.28/docs/reference/whats-new.md).
 
