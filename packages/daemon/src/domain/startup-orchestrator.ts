@@ -141,20 +141,16 @@ export function getLatestStartupFailedEvent(db: Database.Database, nodeId: strin
   requestedResumeToken?: string | null;
   requestedResumeType?: string | null;
   readinessCode?: string;
-  error?: string;
-  /** The event's own record time (SQLite UTC, "YYYY-MM-DD HH:MM:SS") and sequence. */
-  createdAt?: string;
-  seq?: number;
 } | null {
   const row = db.prepare(
-    "SELECT payload, created_at, seq FROM events WHERE node_id = ? AND type IN ('node.startup_pending', 'node.startup_ready', 'node.startup_failed') ORDER BY seq DESC LIMIT 1",
-  ).get(nodeId) as { payload: string; created_at: string; seq: number } | undefined;
+    "SELECT payload FROM events WHERE node_id = ? AND type IN ('node.startup_pending', 'node.startup_ready', 'node.startup_failed') ORDER BY seq DESC LIMIT 1",
+  ).get(nodeId) as { payload: string } | undefined;
   if (!row) return null;
   try {
     const event = JSON.parse(row.payload);
     if (event.type !== "node.startup_failed") return null;
     if (!event.sessionId || event.sessionId !== sessionId) return null;
-    return { ...event, createdAt: row.created_at, seq: row.seq };
+    return event;
   } catch {
     return null;
   }

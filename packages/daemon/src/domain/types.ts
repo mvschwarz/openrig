@@ -1100,8 +1100,9 @@ export interface NodeInventoryEntry {
    *  from the stored verdict; nothing new is probed. */
   agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
   /** #4443: a running Codex seat whose startup reads ready from its pane while the conversation it was asked to resume
-   *  isn't proven. The current session's newest startup event is its own failure with a requested resume token, and no
-   *  proof ordered after it followed: no strict reconcile of this occupant's restore recorded after it, and no later
+   *  isn't proven. The current session's harness launch recorded that it couldn't prove the requested conversation
+   *  (a later ready event without proof doesn't end that), and no proof of that conversation ordered after it followed:
+   *  no strict reconcile of this occupant's restore recorded after it while the session holds that token, and no later
    *  `resumable` stamp for the requested conversation from a reader of live state (an operator's token write doesn't
    *  count; a node's historical continuity label isn't ordered against it). `startupStatus` then describes the runtime and pane only;
    *  this keeps the failure's text as the receipt (`since` is its UTC time). It is not attention: the session runs and

@@ -4,7 +4,8 @@
 // keeps the session. The context monitor then promotes startup to ready from the pane alone, which reads the runtime,
 // not the conversation. The inventory keeps the failure as the receipt beside the ready runtime until proof ordered after
 // that failure arrives through the existing paths (the snapshot refresher's match in Codex's own records, or a strict
-// reconcile of the seat's restore), and it never turns that into attention.
+// reconcile of the seat's restore), and it never turns that into attention. The receipt is the session's harness-launch
+// failure: a later ready event for the same session (a continue, a readiness promotion) proves nothing.
 import { describe, it, expect } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
@@ -40,7 +41,7 @@ function startupEvent(db: Database.Database, type: string, extra: Record<string,
 }
 
 function unprovenFailure(db: Database.Database, extra: Record<string, unknown> = {}, createdAt = FAILED_AT): void {
-  startupEvent(db, "node.startup_failed", { error: UNPROVEN, sessionId: "sess1", requestedResumeToken: TOKEN, requestedResumeType: "codex_id", ...extra }, createdAt);
+  startupEvent(db, "node.startup_failed", { error: UNPROVEN, sessionId: "sess1", stage: "harness_launch", requestedResumeToken: TOKEN, requestedResumeType: "codex_id", ...extra }, createdAt);
 }
 
 const read = (db: Database.Database) => getNodeInventory(db, "rig-1")[0]!;
@@ -74,6 +75,13 @@ function withDb(fn: (db: Database.Database) => void | Promise<void>): () => Prom
   return async () => {
     const db = createFullTestDb();
     try { await fn(db); } finally { db.close(); }
+  };
+}
+
+function withDbEach<T>(fn: (db: Database.Database, arg: T) => void | Promise<void>): (_name: string, arg: T) => Promise<void> {
+  return async (_name, arg) => {
+    const db = createFullTestDb();
+    try { await fn(db, arg); } finally { db.close(); }
   };
 }
 
@@ -205,13 +213,36 @@ describe("a ready Codex runtime beside an unproven conversation (#4443)", () => 
     expect(read(db).conversationUnverified).toBeDefined();
   }));
 
+  // CodeRabbit (d43a0843): a later ready event carries no proof; the harness launches once per session.
+  it.each([
+    ["a completed continue", { sessionId: "sess1" }],
+    ["a readiness promotion (no session named)", { previousStatus: "attention_required" }],
+  ])("a later ready event without proof (%s) keeps it", withDbEach((db, extra) => {
+    seedCodexSeat(db);
+    unprovenFailure(db);
+    startupEvent(db, "node.startup_ready", extra, "2026-07-01 00:01:00");
+    expect(read(db).conversationUnverified).toEqual({ since: "2026-07-01T00:00:20Z", detail: UNPROVEN });
+  }));
+
+  // CodeRabbit (d43a0843): a strict reconcile proves the session's current token, which an operator may have changed.
+  it("a strict reconcile after the failure doesn't clear it once the session holds another token", withDb(async (db) => {
+    seedCodexSeat(db);
+    unprovenFailure(db);
+    const { app } = createTestApp(db);
+    expect((await app.request("/api/sessions/dev-impl%40test-rig/resume-token", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: OTHER, reason: "pointed at another conversation" }),
+    })).status).toBe(200);
+    const bus = new EventBus(db);
+    reconcile(bus, restoreReceipt(bus));
+    expect(read(db).continuityOutcome).toBe("resumed");
+    expect(read(db).conversationUnverified).toEqual({ since: "2026-07-01T00:00:20Z", detail: UNPROVEN });
+  }));
+
   it.each([
     ["a Claude seat (its promotion already checks the recorded conversation)", (db: Database.Database) => { seedCodexSeat(db, { runtime: "claude-code" }); unprovenFailure(db); }],
     ["a fresh launch's failure (no conversation was requested)", (db: Database.Database) => { seedCodexSeat(db); unprovenFailure(db, { requestedResumeToken: null }); }],
     ["an earlier session's failure", (db: Database.Database) => { seedCodexSeat(db); unprovenFailure(db, { sessionId: "sess0" }); }],
-    ["a later startup event (a continue that completed)", (db: Database.Database) => {
-      seedCodexSeat(db); unprovenFailure(db); startupEvent(db, "node.startup_ready", { sessionId: "sess1" }, "2026-07-01 00:01:00");
-    }],
+    ["a failure at a later startup step, after a launch that proved its resume", (db: Database.Database) => { seedCodexSeat(db); unprovenFailure(db, { stage: "readiness_check" }); }],
     ["a session that isn't running", (db: Database.Database) => { seedCodexSeat(db, { sessionStatus: "exited" }); unprovenFailure(db); }],
     ["no startup failure at all (a proven resume)", (db: Database.Database) => { seedCodexSeat(db); }],
   ])("claims nothing for %s", (_name, seed) => withDb((db) => {

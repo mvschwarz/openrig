@@ -505,10 +505,11 @@ function deriveOccupantLifecycle(
 }
 
 /** NodeInventoryEntry.conversationUnverified (#4443). The context monitor promotes a Codex seat's startup to ready from its
- *  pane alone, which reads the runtime, not the conversation. The receipt is the session's own failure event, read with
- *  the existing reader. Only proof ordered after that failure clears it: a strict reconcile of this occupant's restore
- *  recorded after it, or a later `resumable` stamp for the requested conversation from a reader of live state. A node's
- *  stored continuity label is a historical fact with no order against this failure, so it doesn't count. */
+ *  pane alone, which reads the runtime, not the conversation. The receipt is the session's own record that its start
+ *  couldn't prove the requested conversation (unprovenResumeFailure). Only proof of that conversation ordered after it
+ *  clears it: a strict reconcile of this occupant's restore recorded after it while the session still holds that token,
+ *  or a later `resumable` stamp for that token from a reader of live state. A node's stored continuity label is a
+ *  historical fact with no order against this failure, so it doesn't count. */
 function deriveConversationUnverified(
   db: Database.Database,
   row: Pick<InventoryRow, "runtime" | "node_id" | "session_id" | "resume_token" | "resume_last_verified" | "resume_last_probe_status">,
@@ -517,12 +518,34 @@ function deriveConversationUnverified(
   restore: RestoreProjection | undefined,
 ): NodeInventoryEntry["conversationUnverified"] {
   if (row.runtime !== "codex" || sessionStatus !== "running" || startupStatus !== "ready" || !row.session_id) return undefined;
-  const failed = getLatestStartupFailedEvent(db, row.node_id, row.session_id);
-  const requested = failed?.requestedResumeToken?.trim();
-  if (!failed || !requested || !failed.createdAt || failed.seq === undefined) return undefined;
-  if (restore && !restore.retiredOccupant && restore.resumedRuntime === row.runtime && (restore.reconciledSeq ?? 0) > failed.seq) return undefined;
+  const failed = unprovenResumeFailure(db, row.node_id, row.session_id);
+  if (!failed) return undefined;
+  const requested = failed.requestedResumeToken;
+  if (restore && !restore.retiredOccupant && restore.resumedRuntime === row.runtime && (restore.reconciledSeq ?? 0) > failed.seq
+    && row.resume_token?.trim() === requested) return undefined;
   if (laterResumableStamp(db, row, row.session_id, requested, failed.createdAt)) return undefined;
   return { since: sqliteUtcToIso(failed.createdAt), detail: failed.error ?? "" };
+}
+
+/** The current session's own record that its start couldn't prove the conversation it was asked to resume: its newest
+ *  `node.startup_failed` at the harness launch (where the resume itself is checked) that requested a token. A Codex
+ *  resume launch succeeds only with that proof, so a failure at a later step doesn't count. The harness launches once per
+ *  session, so a later `node.startup_ready` for it (a completed continue, or a readiness promotion) proves nothing and
+ *  doesn't end the receipt. */
+function unprovenResumeFailure(db: Database.Database, nodeId: string, sessionId: string):
+  { requestedResumeToken: string; error?: string; createdAt: string; seq: number } | undefined {
+  const row = db.prepare(
+    "SELECT payload, created_at, seq FROM events WHERE node_id = ? AND type = 'node.startup_failed' AND json_extract(payload, '$.sessionId') = ? AND json_extract(payload, '$.stage') = 'harness_launch' ORDER BY seq DESC LIMIT 1",
+  ).get(nodeId, sessionId) as { payload: string; created_at: string; seq: number } | undefined;
+  if (!row) return undefined;
+  try {
+    const event = JSON.parse(row.payload) as { requestedResumeToken?: unknown; error?: unknown };
+    const requested = typeof event.requestedResumeToken === "string" ? event.requestedResumeToken.trim() : "";
+    if (!requested) return undefined;
+    return { requestedResumeToken: requested, ...(typeof event.error === "string" ? { error: event.error } : {}), createdAt: row.created_at, seq: row.seq };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Whether the session's `resumable` stamp is later proof of the requested conversation: written after the failure, for the
