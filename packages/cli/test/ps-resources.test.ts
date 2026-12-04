@@ -115,6 +115,15 @@ it("prints a paired host's CPU, memory and storage, naming each unavailable figu
   expect(out).toContain("Storage for database: unavailable (statfs-failed: EACCES)");
 });
 
+it("names memory's unavailable reason, as CPU and storage do", async () => {
+  const { command } = await remoteFixture(200, {
+    memory: { totalBytes: 16 * 2 ** 30, freeBytes: null, note: "free is MemAvailable", unavailable: "not-reported" },
+  });
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  await command.parseAsync(["node", "rig", "ps", "--host", "fixture-host", "--resources"]);
+  expect(log.mock.calls.flat().join("\n")).toContain("Memory: unknown free of 16.0 GiB (not-reported; free is MemAvailable)");
+});
+
 it("says a first CPU measurement is still pending rather than printing 0%", async () => {
   const { command } = await remoteFixture(200, { cpu: { busyPercent: null, from: null, to: null, unavailable: "first-sample-pending" } });
   const log = vi.spyOn(console, "log").mockImplementation(() => {});

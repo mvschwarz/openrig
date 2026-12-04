@@ -20,8 +20,9 @@ export interface HostCpu {
   from: string | null;
   to: string | null;
   /**
-   * Why `busyPercent` is null: `first-sample-pending` (fewer than two readings yet), `no-cpu-counters` (the OS gave
-   * none), or `stale` (the last measurement, still dated by `from` and `to`, is older than three intervals).
+   * Why `busyPercent` is null: `first-sample-pending` (fewer than two readings yet), `no-cpu-counters` (the latest
+   * reading gave none), or `stale` (the last measurement is older than three intervals). With a measurement before
+   * either of the last two, `from` and `to` still date it.
    */
   unavailable: "first-sample-pending" | "no-cpu-counters" | "stale" | null;
 }
@@ -106,6 +107,8 @@ export class HostCpuSampler {
     const m = this.measurement;
     if (!m) return { busyPercent: null, from: null, to: null, unavailable: this.noCounters ? "no-cpu-counters" : "first-sample-pending" };
     const dated = { from: new Date(m.from).toISOString(), to: new Date(m.to).toISOString() };
+    // The latest reading failed: the last measurement stays dated, but isn't served as current.
+    if (this.noCounters) return { busyPercent: null, ...dated, unavailable: "no-cpu-counters" };
     if (this.monotonicNow() - m.monotonicTo > HOST_CPU_STALE_AFTER_MS) return { busyPercent: null, ...dated, unavailable: "stale" };
     return { busyPercent: m.busyPercent, ...dated, unavailable: null };
   }
@@ -121,7 +124,7 @@ export interface HostMemory {
 }
 
 const FREE_MEMORY_NOTE: Record<string, string> = {
-  linux: "free is the kernel's estimate of memory available to new programs (MemAvailable), reclaimable cache included",
+  linux: "free is the kernel's estimate of memory available to new programs (MemAvailable), reclaimable cache included; on a kernel that doesn't report MemAvailable, it's free RAM only",
   darwin: "free counts free pages only; memory macOS holds as reclaimable cache isn't included, so it reads lower than what programs can get",
 };
 

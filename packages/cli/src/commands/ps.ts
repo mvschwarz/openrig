@@ -2187,7 +2187,7 @@ function hostFigureLines(data: HostResources): string[] {
       ? `CPU utilization: ${cpu.busyPercent.toFixed(1)}% of all CPUs' time, ${span}`
       : `CPU utilization: unavailable (${cpu.unavailable}${cpu.unavailable === "first-sample-pending" ? "; ask again in a few seconds" : span ? `; last measured ${span}` : ""})`);
   }
-  if (data.memory) lines.push(`Memory: ${gib(data.memory.freeBytes)} free of ${gib(data.memory.totalBytes)} (${data.memory.note})`);
+  if (data.memory) lines.push(`Memory: ${gib(data.memory.freeBytes)} free of ${gib(data.memory.totalBytes)} (${data.memory.unavailable ? `${data.memory.unavailable}; ` : ""}${data.memory.note})`);
   for (const s of data.storage ?? []) {
     const what = s.holds.map((h) => h === "openrig-home" ? "OpenRig home" : h).join(" and ");
     lines.push(s.unavailable === null

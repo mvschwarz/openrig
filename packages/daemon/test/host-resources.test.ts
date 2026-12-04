@@ -56,6 +56,18 @@ describe("HostCpuSampler", () => {
     expect(sampler.read()).toEqual({ busyPercent: null, from: null, to: null, unavailable: "no-cpu-counters" });
   });
 
+  it("reports a failed reading after a valid measurement as no-cpu-counters, never as the last value, until counters return", () => {
+    // A genuine 0% (only idle moved), then the OS gives no counters, then they come back.
+    const { sampler, step } = handSampler([[cpu(0, 0)], [cpu(0, 1000)], [], [cpu(0, 2000)]]);
+    step(); step();
+    expect(sampler.read()).toEqual({ busyPercent: 0, from: "2026-12-04T09:00:00.000Z", to: "2026-12-04T09:00:05.000Z", unavailable: null });
+    step();
+    expect(sampler.read()).toEqual({ busyPercent: null, from: "2026-12-04T09:00:00.000Z", to: "2026-12-04T09:00:05.000Z", unavailable: "no-cpu-counters" });
+    step();
+    // Measured again from the last good reading, across the failed one.
+    expect(sampler.read()).toEqual({ busyPercent: 0, from: "2026-12-04T09:00:05.000Z", to: "2026-12-04T09:00:15.000Z", unavailable: null });
+  });
+
   it("starts a new baseline when the CPU set changes or a counter goes backwards, keeping the last measurement", () => {
     const { sampler, step } = handSampler([
       [cpu(0, 0)], [cpu(500, 500)], // 50%
