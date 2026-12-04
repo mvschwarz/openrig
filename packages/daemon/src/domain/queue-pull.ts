@@ -187,7 +187,9 @@ export function stagePull(
     // host's origin or none stops staging.
     const marker = erasedMarker(db, input.qitemId);
     const self = selfHostIdOf(db);
-    if ((!existing || existing.accepted_at === null) && marker && (marker.origin === null || self === null || marker.origin === self)) {
+    // A waiting stage that a queue row's marker doesn't hide (#4345) keeps its retry answer; a new stage is still refused.
+    const hidesExisting = !existing || erasedKind(db, input.qitemId) !== "queue-row";
+    if ((!existing || existing.accepted_at === null) && marker && hidesExisting && (marker.origin === null || self === null || marker.origin === self)) {
       throw new QueueRepositoryError("qitem_erased", `qitem ${input.qitemId} was erased on this host; it is not staged again`, { qitemId: input.qitemId });
     }
     // A queue row's id isn't staged (the create route refuses the reverse), so an erasure or a ledger replay by id meets
@@ -412,10 +414,12 @@ export function selfHostIdOf(db: Database.Database): string | null {
 /**
  * #3269: the erased-id marker that hides a waiting staged item on its sender: one with this host's origin, or with none
  * (a marker from before origins, or origins that met under one id). Another sender's erased row under the same id
- * doesn't hide this host's own item. With this host's id unknown, any marker hides it. One positional parameter: this
- * host's id.
+ * doesn't hide this host's own item. With this host's id unknown, any marker hides it. A marker that says it was a
+ * queue row (#4345) never hides it: that erasure was of other work under the same id. A marker whose kind isn't known
+ * keeps this rule. One positional parameter: this host's id.
  */
 const ERASED_FOR_STAGED = `EXISTS (SELECT 1 FROM queue_erased_ids e WHERE e.qitem_id = queue_pull_staged.qitem_id
+  AND (e.record_kind IS NULL OR e.record_kind <> 'queue-row')
   AND (e.origin_host_id IS NULL OR e.origin_host_id = COALESCE(?, e.origin_host_id)))`;
 
 function erasedForStaged(db: Database.Database, qitemId: string): boolean {
@@ -429,6 +433,17 @@ function erasedMarker(db: Database.Database, qitemId: string): { origin: string 
     return row ? { origin: row.origin } : undefined;
   } catch (err) {
     if (err instanceof Error && /no such table: queue_erased_ids/.test(err.message)) return undefined;
+    throw err;
+  }
+}
+
+/** What the erased-id marker for an id says was erased (#4345): `queue-row`, `staged-pull`, or null when it doesn't say
+ *  or there is none. A database from before the column has none. */
+function erasedKind(db: Database.Database, qitemId: string): string | null {
+  try {
+    return (db.prepare(`SELECT record_kind AS kind FROM queue_erased_ids WHERE qitem_id = ?`).get(qitemId) as { kind: string | null } | undefined)?.kind ?? null;
+  } catch (err) {
+    if (err instanceof Error && /no such (table: queue_erased_ids|column: record_kind)/.test(err.message)) return null;
     throw err;
   }
 }

@@ -65,7 +65,10 @@ export type EraseScope =
       record?: EraseRecord;
       /** a ledger line's erased-id origin (#3269): the host id the marker was written with, or null. A line from before
        *  origins were recorded reads as null. Only a ledger line (it has a batch) carries one. */
-      originHostId?: string | null }>;
+      originHostId?: string | null;
+      /** a ledger line's erased-id record kind (#4345): what the marker was written as, or null when unknown. A line from
+       *  before kinds were written has none, and replays as unknown. */
+      markerKind?: EraseRecord | null }>;
       /** an erasure ledger's commit and abort lines: which of its batches committed */
       commits?: ReadonlyArray<{ batch: string; committed: boolean }> }
   | { kind: "routine"; contentDays: number; metadataDays: number };
@@ -87,7 +90,7 @@ export interface EraseOptions {
   maxBatches?: number;
   /** events rows (by seq) read per step of the events walk */
   eventsWindow?: number;
-  /** append each erased row's {qitemId, action, record, originHostId, reason, erasedAt, batch} here, one JSON line each, before its batch
+  /** append each erased row's {qitemId, action, record, originHostId, markerKind, reason, erasedAt, batch} here, one JSON line each, before its batch
    *  changes anything, then {batch, committed} once the batch commits or rolls back. The file is opened before the run
    *  writes anything at all */
   ledgerPath?: string;
@@ -296,15 +299,26 @@ function scrubRows(st: Statements, ids: string[], nowIso: string): void {
  * Writes erased-id markers with their origin (#3269): the host id of the daemon that sent the erased work with its id,
  * or null when that isn't known. "merge": a marker already there keeps its origin only when it is the same, and
  * otherwise becomes null, since two origins under one id can't be told apart. "keep": a marker already there is left as
- * it is; an id marked with no work behind it here says nothing about whose it was.
+ * it is; an id marked with no work behind it here says nothing about whose it was. `kind` (#4345): what was erased under
+ * each id, a queue row or a staged pull item, or null when that isn't known; a mark may give its own. Merged like the
+ * origin: two kinds under one id make it null.
  */
-function markErased(st: Statements, marks: ReadonlyArray<{ qitemId: string; origin: string | null }>, nowIso: string, reason: string, mode: "merge" | "keep"): void {
+function markErased(st: Statements, marks: ReadonlyArray<{ qitemId: string; origin: string | null; kind?: EraseRecord | null }>, nowIso: string, reason: string,
+  mode: "merge" | "keep", kind: EraseRecord | null): void {
   if (marks.length === 0) return;
-  st.get(`INSERT INTO queue_erased_ids (qitem_id, erased_at, reason, origin_host_id)
-      SELECT json_extract(value, '$.qitemId'), @now, @reason, json_extract(value, '$.origin') FROM json_each(@marks) WHERE true
+  const kinded = marks.map((mark) => ({ ...mark, kind: mark.kind !== undefined ? mark.kind : kind }));
+  st.get(`INSERT INTO queue_erased_ids (qitem_id, erased_at, reason, origin_host_id, record_kind)
+      SELECT json_extract(value, '$.qitemId'), @now, @reason, json_extract(value, '$.origin'), json_extract(value, '$.kind') FROM json_each(@marks) WHERE true
     ON CONFLICT(qitem_id) DO ${mode === "merge"
-    ? "UPDATE SET origin_host_id = CASE WHEN queue_erased_ids.origin_host_id IS excluded.origin_host_id THEN queue_erased_ids.origin_host_id ELSE NULL END"
-    : "NOTHING"}`).run({ marks: JSON.stringify(marks), now: nowIso, reason });
+    ? "UPDATE SET origin_host_id = CASE WHEN queue_erased_ids.origin_host_id IS excluded.origin_host_id THEN queue_erased_ids.origin_host_id ELSE NULL END, "
+      + "record_kind = CASE WHEN queue_erased_ids.record_kind IS excluded.record_kind THEN queue_erased_ids.record_kind ELSE NULL END"
+    : "NOTHING"}`).run({ marks: JSON.stringify(kinded), now: nowIso, reason });
+}
+
+/** The kind of the marker already kept for an id (#4345): null when it has none, undefined when there is no marker. */
+function keptMarkerKind(st: Statements, qitemId: string): EraseRecord | null | undefined {
+  const row = st.get("SELECT record_kind AS kind FROM queue_erased_ids WHERE qitem_id = ?").get(qitemId) as { kind: EraseRecord | null } | undefined;
+  return row ? row.kind : undefined;
 }
 
 /** The origin of the marker already kept for an id (#3269), or null when there is none or it has none. */
@@ -328,10 +342,10 @@ function recordedOrigins(st: Statements, ids: readonly string[]): Map<string, st
  *  merges its origin into the marker, and so does a replayed ledger line (committed evidence of an erasure); an id whose
  *  row was already gone and that no ledger line names keeps any marker there. */
 function deleteRows(st: Statements, ids: string[], nowIso: string, reason: string, originOf: (qitemId: string) => string | null,
-  evidenced: (qitemId: string) => boolean = () => false): void {
+  evidenced: (qitemId: string) => boolean = () => false, kindOf: (qitemId: string) => EraseRecord | null = () => QUEUE_ROW_RECORD): void {
   const params = { ids: JSON.stringify(ids) };
   const present = new Set((st.get(`SELECT qitem_id AS id FROM queue_items WHERE qitem_id IN ${IDS}`).all(params) as Array<{ id: string }>).map((row) => row.id));
-  const marks = ids.map((qitemId) => ({ qitemId, origin: originOf(qitemId) }));
+  const marks = ids.map((qitemId) => ({ qitemId, origin: originOf(qitemId), kind: kindOf(qitemId) }));
   // mission_control_actions references queue_items by key, so it goes before the row.
   st.get(`DELETE FROM mission_control_actions WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_transition_wakes WHERE qitem_id IN ${IDS}`).run(params);
@@ -341,8 +355,8 @@ function deleteRows(st: Statements, ids: string[], nowIso: string, reason: strin
   st.get(`DELETE FROM queue_items WHERE qitem_id IN ${IDS}`).run(params);
   // The daemon recorded as a deleted row's sender (#3269) goes with the row; only the id is kept.
   if (st.hasTable("queue_item_origins")) st.get(`DELETE FROM queue_item_origins WHERE qitem_id IN ${IDS}`).run(params);
-  markErased(st, marks.filter((mark) => present.has(mark.qitemId) || evidenced(mark.qitemId)), nowIso, reason, "merge");
-  markErased(st, marks.filter((mark) => !present.has(mark.qitemId) && !evidenced(mark.qitemId)), nowIso, reason, "keep");
+  markErased(st, marks.filter((mark) => present.has(mark.qitemId) || evidenced(mark.qitemId)), nowIso, reason, "merge", QUEUE_ROW_RECORD);
+  markErased(st, marks.filter((mark) => !present.has(mark.qitemId) && !evidenced(mark.qitemId)), nowIso, reason, "keep", QUEUE_ROW_RECORD);
 }
 
 type EventPayload = Record<string, unknown>;
@@ -739,6 +753,24 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
     const origin = entry.originHostId ?? null;
     carried.set(entry.qitemId, carried.has(entry.qitemId) && carried.get(entry.qitemId) !== origin ? null : origin);
   }
+  // A ledger replay's marker kinds (#4345), by id, as the origins: a line from before kinds were written reads as unknown,
+  // and lines with different kinds for one id merge to unknown. A queue row's scrub keeps its id live and writes no
+  // marker, so its line says nothing about one.
+  const carriedKind = new Map<string, EraseRecord | null>();
+  for (const entry of listed) {
+    if (entry.batch === undefined || (entry.action === "scrub" && entry.record !== STAGED_PULL_STATE)) continue;
+    const kind = entry.markerKind ?? null;
+    carriedKind.set(entry.qitemId, carriedKind.has(entry.qitemId) && carriedKind.get(entry.qitemId) !== kind ? null : kind);
+  }
+  // The kind of the marker for an id with nothing behind it: the replayed line's; else the marker already kept there, which
+  // the erasure leaves as it is; else a queue row for an entry that names that record (a report's); else unknown (a plain
+  // id).
+  const explicitRows = new Set(listed.filter((entry) => entry.batch === undefined && entry.record === QUEUE_ROW_RECORD).map((entry) => entry.qitemId));
+  const bareKind = (qitemId: string): EraseRecord | null => {
+    if (carriedKind.has(qitemId)) return carriedKind.get(qitemId)!;
+    const kept = keptMarkerKind(st, qitemId);
+    return kept !== undefined ? kept : explicitRows.has(qitemId) ? QUEUE_ROW_RECORD : null;
+  };
   const selfOrigin = selfHostIdOf(db);
   // A row's marker origin: the replayed line's, or the sender recorded with the row. A staged item's: this host, which
   // staged it.
@@ -846,10 +878,20 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
   };
   // Batches whose lines were written; each records its id in its own transaction, which is the commit's proof.
   const written = new Set<string>();
-  const ledger = (rows: Array<{ qitemId: string; action: EraseAction; record?: EraseRecord; origin: string | null }>, batch: string | null) => {
+  // kind: the erased-id record kind this line writes (#4345), by default its record's; keeps: the write leaves a marker
+  // already there as it is. The line records the kind the marker ends with (written before the batch changes anything),
+  // so a replay of the line writes what the erasure did: a kept marker's own kind, or two different kinds merged to none.
+  const ledger = (rows: Array<{ qitemId: string; action: EraseAction; record?: EraseRecord; origin: string | null; kind?: EraseRecord | null; keeps?: boolean }>,
+    batch: string | null) => {
     if (!opts.ledgerPath || batch === null || rows.length === 0) return;
+    const markerKind = (row: (typeof rows)[number]): EraseRecord | null => {
+      const kind = row.kind !== undefined ? row.kind : row.record ?? QUEUE_ROW_RECORD;
+      const kept = keptMarkerKind(st, row.qitemId);
+      return kept === undefined ? kind : row.keeps || kept === kind ? kept : null;
+    };
     appendFileSync(opts.ledgerPath, rows.map((row) => JSON.stringify({ qitemId: row.qitemId, action: row.action,
-      record: row.record ?? QUEUE_ROW_RECORD, originHostId: row.origin, reason: ledgerReason(row.action), erasedAt: opts.nowIso, batch })).join("\n") + "\n");
+      record: row.record ?? QUEUE_ROW_RECORD, originHostId: row.origin, markerKind: markerKind(row),
+      reason: ledgerReason(row.action), erasedAt: opts.nowIso, batch })).join("\n") + "\n");
     st.get("INSERT OR IGNORE INTO queue_erasure_batches (batch_id, committed_at) VALUES (?, ?)").run(batch, opts.nowIso);
     written.add(batch);
   };
@@ -1040,10 +1082,19 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           const kept = goneBeforeBatch.has(qitemId) && !carried.has(qitemId) ? keptMarkerOrigin(st, qitemId) : undefined;
           return kept !== undefined ? kept : recordedOrigin(qitemId);
         };
+        // A row's marker kind (#4345): a replayed line's (unknown for a line from before kinds), the marker kept for a row
+        // gone before its batch, or a queue row.
+        const rowKind = (qitemId: string): EraseRecord | null => {
+          if (carriedKind.has(qitemId)) return carriedKind.get(qitemId)!;
+          const kept = goneBeforeBatch.has(qitemId) ? keptMarkerKind(st, qitemId) : undefined;
+          return kept !== undefined ? kept : QUEUE_ROW_RECORD;
+        };
         ledger(stagedWithRows.map((qitemId) => ({ qitemId, action: rowAction.get(qitemId) ?? "delete", record: STAGED_PULL_STATE, origin: stagedOrigin(qitemId) })), batch);
         removeAwaitingStagedPulls(db, stagedWithRows);
         ledger([...planned.rows, ...planned.absent.map((qitemId) => ({ qitemId, action: "delete" as const }))]
-          .map((row) => ({ qitemId: row.qitemId, action: row.action, origin: originOf(row.qitemId) })), batch);
+          // A scrub writes no marker: its line names the marker already there, if any.
+          .map((row) => ({ qitemId: row.qitemId, action: row.action, origin: originOf(row.qitemId), kind: rowKind(row.qitemId),
+            keeps: row.action === "scrub" || (goneBeforeBatch.has(row.qitemId) && !carried.has(row.qitemId)) })), batch);
         for (const [payload, seq] of planned.events.rewrite) rewriteEvent.run(payload, seq);
         for (const seq of planned.events.remove) removeEvent.run(seq);
         eraseCopies(st, planned.owned.scrub, "scrub", erasureOutbox, opts.nowIso);
@@ -1052,12 +1103,12 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
         const remove = [...planned.rows.filter((row) => row.action === "delete").map((row) => row.qitemId), ...planned.absent];
         if (scrub.length > 0 || remove.length > 0) redactCoreAppSubmissions(db, [...scrub, ...remove], opts.nowIso);
         if (scrub.length > 0) scrubRows(st, scrub, opts.nowIso);
-        if (remove.length > 0) deleteRows(st, remove, opts.nowIso, reason, originOf, (qitemId) => carried.has(qitemId));
+        if (remove.length > 0) deleteRows(st, remove, opts.nowIso, reason, originOf, (qitemId) => carried.has(qitemId), rowKind);
         // A staged item that shared a deleted row's id meets the row's origin in one marker. (A scrubbed row keeps its id
         // live, so no marker is written under it: queue transfer leaves out marked ids.)
         const removed = new Set(remove);
         markErased(st, stagedWithRows.filter((qitemId) => removed.has(qitemId)).map((qitemId) => ({ qitemId, origin: stagedOrigin(qitemId) })),
-          opts.nowIso, reason, "merge");
+          opts.nowIso, reason, "merge", STAGED_PULL_STATE);
         return planned;
       });
       const all = [...plan.owned.scrub, ...plan.owned.delete];
@@ -1103,14 +1154,19 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           // replay writes the same record.
           const originOf = (qitemId: string) => stagedIds.has(qitemId) ? stagedOrigin(qitemId)
             : carried.has(qitemId) ? carried.get(qitemId)! : existingMarkerOrigin(st, qitemId);
-          ledger(absent.map((qitemId) => ({ qitemId, action: "delete" as const, ...(stagedIds.has(qitemId) ? { record: STAGED_PULL_STATE } : {}), origin: originOf(qitemId) })), batch);
+          ledger(absent.map((qitemId) => ({ qitemId, action: "delete" as const, origin: originOf(qitemId),
+            ...(stagedIds.has(qitemId) ? { record: STAGED_PULL_STATE } : { kind: bareKind(qitemId), keeps: !carried.has(qitemId) }) })), batch);
           removeAwaitingStagedPulls(db, staged);
-          markErased(st, staged.map((qitemId) => ({ qitemId, origin: originOf(qitemId) })), opts.nowIso, reason, "merge");
+          markErased(st, staged.map((qitemId) => ({ qitemId, origin: originOf(qitemId) })), opts.nowIso, reason, "merge", STAGED_PULL_STATE);
           // A replayed ledger line is committed evidence of an erasure from its origin: it merges into a marker already
           // there. A plain id with nothing behind it leaves that marker as it is.
           const bare = absent.filter((qitemId) => !stagedIds.has(qitemId));
-          markErased(st, bare.filter((qitemId) => carried.has(qitemId)).map((qitemId) => ({ qitemId, origin: originOf(qitemId) })), opts.nowIso, reason, "merge");
-          markErased(st, bare.filter((qitemId) => !carried.has(qitemId)).map((qitemId) => ({ qitemId, origin: originOf(qitemId) })), opts.nowIso, reason, "keep");
+          // Each kind is marked on its own: a queue row's (a replayed line or a report entry that says so), or unknown.
+          for (const kind of new Set(bare.map(bareKind))) {
+            const ofKind = bare.filter((qitemId) => bareKind(qitemId) === kind);
+            markErased(st, ofKind.filter((qitemId) => carried.has(qitemId)).map((qitemId) => ({ qitemId, origin: originOf(qitemId) })), opts.nowIso, reason, "merge", kind);
+            markErased(st, ofKind.filter((qitemId) => !carried.has(qitemId)).map((qitemId) => ({ qitemId, origin: originOf(qitemId) })), opts.nowIso, reason, "keep", kind);
+          }
         }
         return { absent, staged, created: absentAtSelect.filter((id) => present.has(id)) };
       };
@@ -1135,7 +1191,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           const marks = staged.map((qitemId) => ({ qitemId, origin: stagedOrigin(qitemId) }));
           ledger(marks.map((mark) => ({ ...mark, action: "scrub" as const, record: STAGED_PULL_STATE })), batch);
           removeAwaitingStagedPulls(db, staged);
-          markErased(st, marks, opts.nowIso, reason, "merge");
+          markErased(st, marks, opts.nowIso, reason, "merge", STAGED_PULL_STATE);
         }
         return staged;
       };
@@ -1159,12 +1215,17 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           const found = new Set(staged);
           const originOf = (qitemId: string) => found.has(qitemId) ? stagedOrigin(qitemId)
             : carried.has(qitemId) ? carried.get(qitemId)! : existingMarkerOrigin(st, qitemId);
-          ledger(stagedRecords.map(([qitemId, action]) => ({ qitemId, action, record: STAGED_PULL_STATE, origin: originOf(qitemId) })), batch);
+          // A replayed line writes the kind it recorded (unknown for a line from before kinds), whether or not its stage is
+          // still here, in the marker and in this run's own ledger line.
+          const kindOf = (qitemId: string): EraseRecord | null => carriedKind.has(qitemId) ? carriedKind.get(qitemId)! : STAGED_PULL_STATE;
+          ledger(stagedRecords.map(([qitemId, action]) => ({ qitemId, action, record: STAGED_PULL_STATE, origin: originOf(qitemId),
+            kind: kindOf(qitemId), keeps: !found.has(qitemId) && !carried.has(qitemId) })), batch);
           removeAwaitingStagedPulls(db, staged);
-          markErased(st, staged.map((qitemId) => ({ qitemId, origin: originOf(qitemId) })), opts.nowIso, reason, "merge");
+          markErased(st, staged.map((qitemId) => ({ qitemId, origin: originOf(qitemId), kind: kindOf(qitemId) })), opts.nowIso, reason, "merge", STAGED_PULL_STATE);
           const notFound = stagedIds.filter((qitemId) => !found.has(qitemId));
-          markErased(st, notFound.filter((qitemId) => carried.has(qitemId)).map((qitemId) => ({ qitemId, origin: originOf(qitemId) })), opts.nowIso, reason, "merge");
-          markErased(st, notFound.filter((qitemId) => !carried.has(qitemId)).map((qitemId) => ({ qitemId, origin: originOf(qitemId) })), opts.nowIso, reason, "keep");
+          markErased(st, notFound.filter((qitemId) => carried.has(qitemId)).map((qitemId) => ({ qitemId, origin: originOf(qitemId), kind: kindOf(qitemId) })),
+            opts.nowIso, reason, "merge", STAGED_PULL_STATE);
+          markErased(st, notFound.filter((qitemId) => !carried.has(qitemId)).map((qitemId) => ({ qitemId, origin: originOf(qitemId) })), opts.nowIso, reason, "keep", STAGED_PULL_STATE);
         }
         return staged;
       };
@@ -1201,7 +1262,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           ledger(marks.map((mark) => ({ ...mark, action: "delete" as const, record: STAGED_PULL_STATE })), batch);
           removeAwaitingStagedPulls(db, staged);
           // As for a deleted row: the id is kept, so a retried create isn't staged again. This host staged it.
-          markErased(st, marks, opts.nowIso, reason, "merge");
+          markErased(st, marks, opts.nowIso, reason, "merge", STAGED_PULL_STATE);
         }
         return staged;
       };

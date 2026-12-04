@@ -27,13 +27,14 @@ beforeEach(() => {
 });
 afterEach(() => { source.close(); destination.close(); });
 
-async function stagedErasure() {
+async function stagedErasure(markerKind?: "staged-pull") {
   const report = await eraseQueue(source, { apply: true, nowIso: "2026-12-03T00:00:00Z",
-    scope: { kind: "ids", entries: [{ qitemId: "qitem-live", action: "delete", record: "staged-pull", batch: "staged-erase", originHostId: "staged-sender" }],
+    scope: { kind: "ids", entries: [{ qitemId: "qitem-live", action: "delete", record: "staged-pull", batch: "staged-erase", originHostId: "staged-sender", markerKind }],
       commits: [{ batch: "staged-erase", committed: true }] } });
   expect(report.error).toBeUndefined();
   expect(source.prepare("SELECT body FROM queue_items WHERE qitem_id = 'qitem-live'").get()).toEqual({ body: "unrelated live work" });
-  expect(source.prepare("SELECT origin_host_id FROM queue_erased_ids WHERE qitem_id = 'qitem-live'").get()).toEqual({ origin_host_id: "staged-sender" });
+  expect(source.prepare("SELECT origin_host_id, record_kind FROM queue_erased_ids WHERE qitem_id = 'qitem-live'").get())
+    .toEqual({ origin_host_id: "staged-sender", record_kind: markerKind ?? null });
 }
 
 function snapshot() {
@@ -45,19 +46,26 @@ function snapshot() {
   return { archiveText, archive, authorization, intervention: "dispatch relinquished", actor: { actorSession: "operator" } };
 }
 
-it.each([false, true])("whole-host transfer preserves the row and its independent marker (staged erasure=%s)", async (staged) => {
-  if (staged) await stagedErasure();
+it.each([
+  { staged: false, markerKind: undefined },
+  { staged: true, markerKind: undefined },
+  { staged: true, markerKind: "staged-pull" as const },
+])("whole-host transfer preserves the row and its independent marker (staged erasure=$staged, kind=$markerKind)", async ({ staged, markerKind }) => {
+  if (staged) await stagedErasure(markerKind);
   const input = snapshot();
   const wire = JSON.parse(input.archiveText);
   expect(wire.format).toBe(staged ? "openrig.queue-transfer/v3" : "openrig.queue-transfer/v2");
   expect(wire.scope.qitemIds).toEqual(["qitem-live"]);
   expect(input.archive.erasedIds).toEqual([]); // The live row is not an erased queue item.
+  expect(input.archive.erasedIdRows).toHaveLength(staged ? 1 : 0);
+  if (staged) expect(input.archive.erasedIdRows[0]).not.toHaveProperty("recordKind");
   const importer = new QueueTransferStaging(destination);
   const imported = importer.import(input.archiveText);
   expect(imported.stage).not.toBeNull();
   const repo = new QueueRepository(destination, new EventBus(destination));
   repo.attachOutbox(new OutboxHandler(destination));
   const origin = new QueueTransferSource(new QueueRepository(source, new EventBus(source)));
+  expect(origin.relinquish({ ...input, dryRun: true })).toMatchObject({ archiveCurrent: true, fenced: [] });
   const relinquished = origin.relinquish(input);
   expect(relinquished.fenced).toEqual(["qitem-live"]);
   expect(origin.relinquish(input)).toMatchObject({ replayed: true });
@@ -66,8 +74,8 @@ it.each([false, true])("whole-host transfer preserves the row and its independen
   expect(activated.rows).toMatchObject({ total: 1, created: 1, runnable: ["qitem-live"], erased: [] });
   expect(repo.getById("qitem-live")).toMatchObject({ body: "unrelated live work", state: "pending" });
   expect(destination.prepare("SELECT content_erased_at FROM queue_items WHERE qitem_id = 'qitem-live'").get()).toEqual({ content_erased_at: null });
-  expect(destination.prepare("SELECT origin_host_id FROM queue_erased_ids WHERE qitem_id = 'qitem-live'").get())
-    .toEqual(staged ? { origin_host_id: "staged-sender" } : undefined);
+  expect(destination.prepare("SELECT origin_host_id, record_kind FROM queue_erased_ids WHERE qitem_id = 'qitem-live'").get())
+    .toEqual(staged ? { origin_host_id: "staged-sender", record_kind: null } : undefined);
   expect(replayTransfer(destination, activated)).toMatchObject({ restore: "complete" });
   if (staged) {
     destination.prepare("DELETE FROM queue_erased_ids WHERE qitem_id = 'qitem-live'").run();
