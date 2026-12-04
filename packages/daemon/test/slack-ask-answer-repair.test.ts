@@ -1,6 +1,10 @@
 // #4400 / #4401: the real queue and Slack gateway wire, Slack HTTP in memory (the settled-ask fixture's). A "sweep" is
 // the outbound driver's: list the unposted alerts and dispatch each, a key counting as posted once its receipt is on the
 // row. Everything here is simulated at the Slack boundary.
+import { InboundRouter } from "../src/domain/gateway/slack/inbound.js";
+import { ThreadSeatMap } from "../src/domain/gateway/slack/thread-seat-map.js";
+import { makeThreadRouteResolver } from "../src/domain/gateway/slack/thread-routing.js";
+import { SeenStore, DeadLetterStore } from "../src/domain/gateway/slack/state-store.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -67,7 +71,11 @@ describe("asks and answers on Slack (#4400, #4401; simulated Slack boundary)", (
     home = mkdtempSync(join(tmpdir(), "ask-answer-repair-"));
     db = createDb(); migrate(db, ALL_MIGRATIONS);
     bus = new EventBus(db);
-    repo = new QueueRepository(db, bus, { loadHumanRegistry: () => registry });
+    repo = new QueueRepository(db, bus, {
+      loadHumanRegistry: () => registry,
+      validateRig: () => true,
+      transport: { send: async () => ({ ok: true, verified: true, sent: true }) },
+    });
     const secrets = join(home, "fake.env");
     writeFileSync(secrets, "SLACK_BOT_TOKEN=xoxb-EXAMPLE-fake\n");
     saveConfig({ ...DEFAULT_CONFIG, enabled: true, channel: "C-ASKS", secretsEnvFile: secrets }, home);
@@ -218,6 +226,201 @@ describe("asks and answers on Slack (#4400, #4401; simulated Slack boundary)", (
       await vi.waitFor(() => expect(updates).toHaveLength(1));
       expect(String(updates[0]!.text)).toMatch(/Done · .* · by author@rig · Resolution: The person picked Friday\./);
       expect(messages).toHaveLength(1);
+    });
+  });
+
+  describe("question re-entry and closed notices", () => {
+    const resolve = () => makeHumanReplyResolver(repo, new MissionControlWriteContract({
+      db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db),
+    }));
+
+    it("keeps an intervening close on the earlier card after reopening and re-parking", async () => {
+      const work = await parkedWork();
+      timerFires(work.qitemId);
+      repo.update({ qitemId: work.qitemId, actorSession: "worker@rig", state: "in-progress",
+        transitionNote: "Checking the answer." });
+      repo.update({ qitemId: work.qitemId, actorSession: "worker@rig", state: "done", closureReason: "no-follow-on",
+        resolution: "Friday was selected.", transitionNote: "Finished with Friday." });
+      repo.update({ qitemId: work.qitemId, actorSession: "worker@rig", state: "in-progress", reopen: true,
+        transitionNote: "A new decision is needed." });
+      repo.update({ qitemId: work.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: human,
+        transitionNote: "Please confirm again." });
+      expect(await sweep()).toBe(1);
+      nextPass();
+      await vi.waitFor(() => expect(messages[0]!.text.split("\n")[0]).toMatch(/^Done · .*by worker@rig/));
+      expect(messages[1]!.text).not.toContain("Reminder:");
+    });
+
+    it("keeps a recorded answer on the earlier card after reopening and re-parking", async () => {
+      const ask = await parkedDecision();
+      timerFires(ask.qitemId);
+      repo.update({ qitemId: ask.qitemId, actorSession: "author@rig", state: "in-progress",
+        transitionNote: "Checking the answer." });
+      repo.update({ qitemId: ask.qitemId, actorSession: "author@rig", state: "pending",
+        transitionNote: "The decision is pending." });
+      expect(repo.recordHumanAnswer({ qitemId: ask.qitemId, actorSession: human, questionId: "day", optionId: "fri" }))
+        .toMatchObject({ status: "recorded" });
+      await expect(resolve()({ qitemId: ask.qitemId, actorSession: human, decision: "Which day?: Friday", messageTs: "3.5" }))
+        .resolves.toBe("resolved");
+      expect(repo.getById(ask.qitemId)?.state).toBe("done");
+      repo.update({ qitemId: ask.qitemId, actorSession: "author@rig", state: "in-progress", reopen: true,
+        transitionNote: "A new decision is needed." });
+      repo.update({ qitemId: ask.qitemId, actorSession: "author@rig", state: "blocked", blockedOn: human,
+        transitionNote: "Please confirm again." });
+      expect(await sweep()).toBe(1);
+      nextPass();
+      await vi.waitFor(() => expect(messages[1]!.text.split("\n")[0]).toMatch(/^Answered.*by person@external/));
+      expect(messages[2]!.text).not.toContain("Reminder:");
+    });
+
+    it("routes a typed reply to a decision reminder and resumes it once", async () => {
+      const ask = await parkedDecision();
+      timerFires(ask.qitemId);
+      resumeAndPark(ask.qitemId, "author@rig");
+      expect(await sweep()).toBe(1);
+      const router = new InboundRouter({
+        queue: makeQueuePorts(repo, { loadHumanRegistry: () => registry }), destination: "operator@rig",
+        seen: new SeenStore(join(home, "typed-decision-seen.jsonl")),
+        deadLetter: new DeadLetterStore(join(home, "typed-decision-dead.jsonl")),
+        resolveSender: () => ({ admitted: true, source: human }),
+        resolveRoute: makeThreadRouteResolver({ map: new ThreadSeatMap(db), unroutedDestination: "operator@rig" }),
+        acknowledgeAnswer: async () => {},
+        recordHumanAnswer: (input) => repo.recordHumanAnswer(input),
+        resolveHumanReply: resolve(),
+      });
+      const event = { type: "message" as const, user: "UPERSON", channel: "C-ASKS",
+        thread_ts: "1.000001", ts: "4.000001", text: "Friday works." };
+      await router.route(event);
+      await router.route(event);
+      expect(repo.getById(ask.qitemId)).toMatchObject({ state: "in-progress", blockedOn: null });
+      const answered = repo.listTransitions(ask.qitemId).filter((t) => t.ownerNotificationKind === "human-decision-resolved");
+      expect(answered).toHaveLength(1);
+      expect(answered[0]?.actorSession).toBe(human);
+      const replies = repo.list({ limit: 100 }).filter((r) => r.sourceSession === human && r.tags?.includes("human-answer"));
+      expect(replies).toHaveLength(1);
+      expect(replies[0]?.destinationSession).toBe("author@rig");
+      nextPass();
+      await vi.waitFor(() => expect(messages[2]!.text).toMatch(/^Answered/));
+    });
+
+    it("returns one inbound reply to a work reminder and resumes it once", async () => {
+      const work = await parkedWork();
+      timerFires(work.qitemId);
+      resumeAndPark(work.qitemId, "worker@rig");
+      expect(await sweep()).toBe(1);
+      const router = new InboundRouter({
+        queue: makeQueuePorts(repo, { loadHumanRegistry: () => registry }), destination: "operator@rig",
+        seen: new SeenStore(join(home, "typed-work-seen.jsonl")),
+        deadLetter: new DeadLetterStore(join(home, "typed-work-dead.jsonl")),
+        resolveSender: () => ({ admitted: true, source: human }),
+        resolveRoute: makeThreadRouteResolver({ map: new ThreadSeatMap(db), unroutedDestination: "operator@rig" }),
+        acknowledgeAnswer: async () => {},
+        recordHumanAnswer: (input) => repo.recordHumanAnswer(input),
+        resolveHumanReply: resolve(),
+      });
+      const event = { type: "message" as const, user: "UPERSON", channel: "C-ASKS",
+        thread_ts: "1.000001", ts: "3.000001", text: "Friday works." };
+      await router.route(event);
+      await router.route(event);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "in-progress", blockedOn: null });
+      const resumed = repo.listTransitions(work.qitemId).filter((t) => t.state === "in-progress"
+        && t.actorSession === human && t.transitionNote?.includes("Friday works."));
+      expect(resumed).toHaveLength(1);
+      expect(resumed[0]?.actorSession).toBe(human);
+      // A reply to seat work is ordinary inbound correspondence, not a direct ask's human-answer row.
+      const replies = repo.list({ limit: 100 }).filter((r) => r.sourceSession === human && r.tags?.includes("inbound"));
+      expect(replies).toHaveLength(1);
+      expect(replies[0]?.destinationSession).toBe("worker@rig");
+      nextPass();
+      await vi.waitFor(() => expect(messages[1]!.text).toMatch(/^Answered/));
+    });
+
+    it.each([
+      "slack-owner-notification-posted",
+      "slack-owner-notification-marked",
+      "relay-owner-notification-accepted",
+      "slack-owner-notification-transport-failed",
+    ])("does not repost a sender-closed notice with a %s receipt", async (prefix) => {
+      const row = await repo.create({ sourceSession: "worker@rig", destinationSession: human, summary: "Answer",
+        body: "Friday.", humanIntent: "update", nudge: false });
+      const key = repo.currentHumanRequiredEpisode(row.qitemId)?.key
+        ?? (row.qitemId + ":" + repo.listTransitions(row.qitemId).find((t) => t.ownerNotificationKind)!.transitionId);
+      repo.update({ qitemId: row.qitemId, actorSession: "daemon@kernel",
+        transitionNote: prefix + " notification_key=" + key + " class=possibly-posted message_ts=1.000001 thread_ts=1.000001" });
+      repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "done",
+        closureReason: "no-follow-on", resolution: "Friday." });
+      expect(await sweep()).toBe(0);
+    });
+
+    it("does not repost a closed notice after a gateway restart", async () => {
+      const row = await repo.create({ sourceSession: "worker@rig", destinationSession: human, summary: "Answer",
+        body: "Friday.", humanIntent: "update", nudge: false });
+      repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "done",
+        closureReason: "no-follow-on", resolution: "Friday." });
+      expect(await sweep()).toBe(1);
+      nextPass();
+      expect(await sweep()).toBe(0);
+      expect(messages).toHaveLength(1);
+    });
+
+    it("uses the time index and reads only recent closed rows' histories", async () => {
+      const row = await repo.create({ sourceSession: "worker@rig", destinationSession: human, summary: "Recent answer",
+        body: "Friday.", humanIntent: "update", nudge: false });
+      repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "done",
+        closureReason: "no-follow-on", resolution: "Friday." });
+      const cols = (db.pragma("table_info(queue_items)") as Array<{ name: string }>).map((c) => c.name);
+      const insert = db.prepare("INSERT INTO queue_items (" + cols.join(",") + ") SELECT " + cols.map((c) =>
+        c === "qitem_id" ? "?" : c === "ts_updated" || c === "ts_created" ? "'2000-01-01T00:00:00.000Z'" : c)
+        .join(",") + " FROM queue_items WHERE qitem_id=?");
+      const transition = db.prepare("INSERT INTO queue_transitions(qitem_id,state,actor_session,ts,transition_note)"
+        + " VALUES(?,'done','worker@rig','2000-01-01T00:00:00.000Z','retained fixture')");
+      db.transaction(() => {
+        for (let i = 0; i < 10000; i++) {
+          const id = "retained-row-" + i;
+          insert.run(id, row.qitemId);
+          transition.run(id);
+          transition.run(id);
+        }
+      })();
+      const histories = vi.spyOn(repo.transitionLog, "listForQitem");
+      const since = new Date(Date.now() - CLOSED_NOTICE_WINDOW_MS).toISOString();
+      const found = repo.transitionLog.senderClosedUnpostedEpisodes(since);
+      expect(found.map((r) => r.qitemId)).toEqual([row.qitemId]);
+      expect(histories.mock.calls.map((c) => c[0])).toEqual([row.qitemId]);
+      const plan = db.prepare("EXPLAIN QUERY PLAN SELECT qitem_id,source_session FROM queue_items WHERE +state='done'"
+        + " AND ts_updated>=? AND (closure_reason IS NULL OR closure_reason='no-follow-on') ORDER BY ts_updated").all(since);
+      expect(JSON.stringify(plan)).toContain("idx_queue_items_ts_updated");
+    });
+
+    it("does not put a later close's resolution on an earlier card", async () => {
+      const work = await parkedWork();
+      wire.stop();
+      repo.update({ qitemId: work.qitemId, actorSession: "worker@rig", state: "done",
+        closureReason: "no-follow-on", resolution: "Friday-original-resolution", transitionNote: "Finished." });
+      repo.update({ qitemId: work.qitemId, actorSession: "worker@rig", state: "in-progress", reopen: true,
+        transitionNote: "Reopening." });
+      repo.update({ qitemId: work.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: human,
+        transitionNote: "Another question." });
+      repo.update({ qitemId: work.qitemId, actorSession: "worker@rig", state: "done",
+        closureReason: "no-follow-on", resolution: "Monday-later-resolution", transitionNote: "Second close." });
+      start();
+      await vi.waitFor(() => expect(updates.length).toBeGreaterThan(0));
+      expect(messages[0]!.text).toMatch(/^Done/);
+      expect(messages[0]!.text).not.toContain("Monday-later-resolution");
+    });
+
+    it("keeps the current resolution after a later note on the closed row", async () => {
+      const ask = await repo.create({ sourceSession: "author@rig", destinationSession: human,
+        summary: "Which day?", body: "Pick the day.", humanIntent: "decision", nudge: false });
+      expect(await sweep()).toBe(1);
+      wire.stop();
+      repo.update({ qitemId: ask.qitemId, actorSession: "author@rig", state: "done",
+        closureReason: "no-follow-on", resolution: "Friday-current-resolution" });
+      repo.update({ qitemId: ask.qitemId, actorSession: "reader@rig", transitionNote: "Read the completed answer." });
+      start();
+      await vi.waitFor(() => expect(updates.length).toBeGreaterThan(0));
+      expect(messages[0]!.text).toMatch(/^Done/);
+      expect(messages[0]!.text).toContain("Resolution: Friday-current-resolution");
     });
   });
 });

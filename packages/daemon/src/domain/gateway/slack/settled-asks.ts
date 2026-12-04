@@ -208,10 +208,17 @@ export class SlackAskSettlement {
       "slack-posted ", "slack-owner-notification-posted ", EDITED + " ", RATE_LIMIT + " ", UNAVAILABLE + " ",
     ].some((prefix) => (t.transitionNote ?? "").startsWith(prefix)));
     const chosen = episodeChoices(item.humanQuestions ?? [], item.humanAnswers ?? {}, episode, transitions);
+    // Resolution belongs to the current terminal-state run, including notes while it stays closed.
+    // An earlier card must not borrow a later episode's answer.
+    let currentStateEntry: QueueTransition | undefined;
+    for (const t of after) {
+      if (t.state !== item.state) currentStateEntry = undefined;
+      else currentStateEntry ??= t;
+    }
     const make = (t: QueueTransition, label?: string) => {
       // A closed row's recorded resolution shows on its card. The revision leaves it out, so a card settled before the
       // resolution was shown isn't edited again (settlement revisits every posted ask at start).
-      const resolution = terminal.has(t.state) && terminal.has(item.state) ? item.resolution : null;
+      const resolution = terminal.has(t.state) && terminal.has(item.state) && currentStateEntry !== undefined && t.transitionId >= currentStateEntry.transitionId ? item.resolution : null;
       const status = statusLine(t, label, chosen, resolution);
       return { status, revision: createHash("sha256").update(statusLine(t, label, chosen)).digest("hex").slice(0, 24) };
     };
@@ -228,9 +235,16 @@ export class SlackAskSettlement {
     const resumedOnly = (t: QueueTransition) => !terminal.has(t.state) && t.ownerNotificationKind !== "human-decision-resolved";
     const wokenByItsTimer = (t: QueueTransition) => transitions.some((w) => w.transitionId > episode.transitionId
       && w.transitionId < t.transitionId && (w.transitionNote ?? "").startsWith("park wake fired: watchdog "));
-    if (replacement) return exit && exit.transitionId < replacement.transitionId
-      && !(resumedOnly(exit) && wokenByItsTimer(exit) && samePerson(replacement.closureTarget ?? null))
-      ? make(exit) : make(replacement, "Asked again");
+    if (replacement) {
+      // A resume can precede a recorded answer or close. That ends the earlier episode even if the row is
+      // subsequently reopened and parked again; the first non-blocked transition alone cannot decide this.
+      const settled = after.find((t) => t.transitionId < replacement.transitionId
+        && (terminal.has(t.state) || t.ownerNotificationKind === "human-decision-resolved"));
+      if (settled) return make(settled);
+      return exit && exit.transitionId < replacement.transitionId
+        && !(resumedOnly(exit) && wokenByItsTimer(exit) && samePerson(replacement.closureTarget ?? null))
+        ? make(exit) : make(replacement, "Asked again");
+    }
     const rerouted = after.find((t) => (t.transitionNote ?? "").startsWith("fallback-routed:"));
     if (rerouted) return make(rerouted, "Handled");
     if (terminal.has(item.state)) {

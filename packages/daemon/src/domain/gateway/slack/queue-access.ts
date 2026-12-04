@@ -6,7 +6,7 @@
 //   - reads are unbounded (the B5 lesson: a default limit silently truncates a large backlog).
 
 import { createHash } from "node:crypto";
-import { humanAnswerId, type QueueRepository, type QueueItem as RepoQueueItem } from "../../queue-repository.js";
+import { humanAnswerId, isTerminalState, type QueueRepository, type QueueItem as RepoQueueItem } from "../../queue-repository.js";
 import { loadHumanRegistry, registeredPeople, resolveRegisteredHumanAddress, type LoadResult, type HumanFragment } from "../human-registry.js";
 import { sharedChannelAddresses } from "../participants.js";
 import { SLACK_ATTACHMENTS_HEADINGS, SLACK_ATTACHMENTS_TAG_PREFIX } from "./inbound.js";
@@ -278,7 +278,7 @@ export function makeQueuePorts(
     // Answered, or the person acted on the row in between: a new question, posted in full. And only a park its own timer
     // woke (nothing new arrived): a resume with no wake can carry an answer from elsewhere, so its next park posts in full.
     const between = history.slice(previous + 1, at);
-    if (between.some((t) => t.ownerNotificationKind === "human-decision-resolved"
+    if (between.some((t) => isTerminalState(t.state) || t.ownerNotificationKind === "human-decision-resolved"
       || resolveRegisteredHumanAddress(t.actorSession, people) !== null)) return null;
     if (!between.some((t) => (t.transitionNote ?? "").startsWith("park wake fired: watchdog "))) return null;
     // A typed answer is its own row, one per ask or per parked episode.
