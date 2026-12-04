@@ -68,6 +68,9 @@ describe("ContextUsageStore.persist with an unchanged reading (#3895)", () => {
       { ...SIDECAR, transcript_path: "/tmp/transcripts/other.log" },
     ];
     for (const sidecar of changed) {
+      // Each variant against the same baseline, so it differs from the stored row only in its own field and passes
+      // only if that field's comparison is there.
+      store.persist(nodeId, store.normalizeSample(SIDECAR));
       const frames = walFrames(db);
       store.persist(nodeId, store.normalizeSample(sidecar));
       expect(walFrames(db)).toBeGreaterThan(frames);
