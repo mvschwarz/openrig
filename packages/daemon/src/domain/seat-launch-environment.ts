@@ -11,7 +11,6 @@ import { getOpenRigHome } from "../openrig-compat.js";
 import type { CodexRigReachPaths } from "./codex-member-permissions.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
 import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
-import { CLAUDE_RESUME_LAUNCH_ENV } from "../adapters/claude-resume-launch.js";
 import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
 import { resolveWindowsCommand } from "./windows-command.js";
 import { readPlatformEnv } from "./platform-env.js";
@@ -343,11 +342,12 @@ export class SeatLaunchEnvironment {
       if (this.launchPlatform === "win32") {
         if (!searchPath) throw new Error("Launch PATH unavailable");
         env.PATH = `${binDir}${path.delimiter}${searchPath}`;
-        // Classic Claude emits only these command-scoped assignments. Decode
-        // their literal words, without exporting the resume marker to the pane.
+        // Classic Claude prefixes command-scoped assignments (renderer, resume
+        // marker, compaction packet root). Decode every leading assignment word
+        // into the child environment, as a POSIX shell would.
         if (target.runtime === "claude-code") {
           const words = parseLiteralLaunchWords(command);
-          while (words[0] === "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1" || words[0]?.startsWith(`${CLAUDE_RESUME_LAUNCH_ENV}=`)) {
+          while (words[0] !== undefined && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
             const assignment = words.shift()!;
             const equals = assignment.indexOf("=");
             env[assignment.slice(0, equals)] = assignment.slice(equals + 1);
