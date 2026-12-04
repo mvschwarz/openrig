@@ -525,6 +525,9 @@ it.each([
   if (bIsA) networkIds[1] = a.data.id;
   const b = await post("/installations", { code: "code-1", site: "https://b.example" });
   expect([a.status, b.status]).toEqual([201, 201]);
+  // Put B first in storage regardless of randomly minted ids or enrollment timing. The displayed choices stay A, B.
+  db.prepare("UPDATE network_installations SET created_at = ? WHERE id = ?").run("2026-01-02T00:00:00.000Z", a.data.id);
+  db.prepare("UPDATE network_installations SET created_at = ? WHERE id = ?").run("2026-01-01T00:00:00.000Z", b.data.id);
   if (bIsA) expect(b.data.network.id).toBe(a.data.id);
   seat("dev@lab");
   const unnamed = await connect("dev@lab", "dev");

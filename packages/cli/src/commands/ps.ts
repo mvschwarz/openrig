@@ -142,6 +142,8 @@ export interface NodeEntry {
     availability: "known" | "unknown";
     usedPercentage: number | null;
     configuredBudget?: { tokens: number; usedPercentage: number | null; source: string } | null;
+    /** Claude Code 2.1.336+: Claude's percentage of its auto-compact window; `usedPercentage` is of the full window. */
+    compactionUsedPercentage?: number | null;
     fresh: boolean;
     state?: "critical" | "warning" | "low" | "unknown";
     sampledAt: string | null;
@@ -401,8 +403,9 @@ function parseFilter(filter: string): ParsedFilter | { error: string } {
   return { key, value, op };
 }
 
-// PL-012: derive a context-usage tier from a numeric percent. Lockstep
-// with daemon-side computeContextHealthSummary thresholds.
+// PL-012: derive a context-usage tier from a numeric percent: Claude's
+// compaction figure where a sample has one, else the full-window percent.
+// Lockstep with daemon-side computeContextHealthSummary thresholds.
 function deriveContextUsageState(percent: number | null | undefined): "critical" | "warning" | "low" | "unknown" {
   if (typeof percent !== "number") return "unknown";
   if (percent >= 80) return "critical";
@@ -552,7 +555,8 @@ function applyNodeFilter(entries: NodeEntry[], filter: ParsedFilter): NodeEntry[
       }
     }
     if (filter.key === "contextUsage.state") {
-      const derived = n.contextUsage?.state ?? deriveContextUsageState(n.contextUsage?.usedPercentage ?? null);
+      const derived = n.contextUsage?.state
+        ?? deriveContextUsageState(n.contextUsage?.compactionUsedPercentage ?? n.contextUsage?.usedPercentage ?? null);
       return derived === filter.value;
     }
     return true;
@@ -1679,11 +1683,17 @@ async function handleNodes(
   }
   for (const line of modelLines(humanList as NodeEntry[])) console.log(line);
   for (const n of humanList as NodeEntry[]) {
-    if (n.contextUsage?.source === "claude_statusline_json" && n.contextUsage.configuredBudget) {
+    if (n.contextUsage?.source === "claude_statusline_json") {
       const budget = n.contextUsage.configuredBudget;
-      const detail = `configured ${budget.tokens} tokens from ${budget.source}`;
-      const percent = budget.usedPercentage == null ? "?" : `${budget.usedPercentage}%`;
-      console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} / ${percent} budget; ${detail}; sample ${n.contextUsage.sampledAt ?? "unknown"}`);
+      const compaction = n.contextUsage.compactionUsedPercentage;
+      // Claude's own figure replaces the budget estimate; a figure equal to full-window usage adds nothing.
+      const beside = typeof compaction === "number" && compaction !== n.contextUsage.usedPercentage
+        ? `${compaction}% compaction (Claude)`
+        : budget ? `${budget.usedPercentage == null ? "?" : `${budget.usedPercentage}%`} budget` : null;
+      if (beside) {
+        const detail = budget ? `configured ${budget.tokens} tokens from ${budget.source}; ` : "";
+        console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} / ${beside}; ${detail}sample ${n.contextUsage.sampledAt ?? "unknown"}`);
+      }
     }
     if (n.contextUsage?.source === "runner_reported") {
       console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} (runner-reported); sample ${n.contextUsage.sampledAt ?? "unknown"}`);

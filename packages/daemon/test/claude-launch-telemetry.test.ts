@@ -1,10 +1,11 @@
 import fs from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { withClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
 import { ownClaudeSettings, transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
@@ -138,15 +139,66 @@ describe("Claude seat launch telemetry", () => {
     const user = { type: "command", command: "printf observed" };
     const settings = { hooks: { SessionStart: [{ hooks: [prior, user] }], Stop: [{ hooks: [prior] }] } };
     fs.writeFileSync(f.local, JSON.stringify(settings));
-    const onComposed = () => {
+    const prepareLocalCleanup = () => ({ file: f.local, apply: () => {
       const local = JSON.parse(fs.readFileSync(f.local, "utf8"));
       removeOwnedClaudeSettings(local);
       fs.writeFileSync(f.local, JSON.stringify(local));
-    };
+    } });
     const args = ["--settings", JSON.stringify({ hooks: { SessionStart: [{ hooks: [prior] }], Stop: [{ hooks: [prior] }] } })];
-    const launch = f.read(withClaudeLaunchTelemetry(args, { ...f.material, events: [{ event: "Stop" }], onComposed }, f.warnings));
+    const launch = f.read(withClaudeLaunchTelemetry(args, { ...f.material, events: [{ event: "Stop" }], prepareLocalCleanup }, f.warnings));
     expect(JSON.parse(fs.readFileSync(f.local, "utf8"))).toEqual({ hooks: { SessionStart: [{ hooks: [user] }] } });
-    expect(launch.hooks).toEqual({ Stop: [{ hooks: [{ type: "command", command: managedClaudeNodeCommand(process.execPath, f.relay) }] }] });
+    expect(launch.hooks).toEqual({ Stop: [{ hooks: [{ type: "command", command: managedClaudeNodeCommand(durableNodeExecutable(), f.relay) }] }] });
+  });
+
+  it.skipIf(process.platform === "win32").each(["cleaned", "linked", "shared", "user"] as const)("keeps the right relay for a %s settings layer", layer => {
+    const f = fixture();
+    const prefix = fs.realpathSync(path.join(f.cwd, ".."));
+    const rack = path.join(prefix, "Cellar", "node@22");
+    const opt = path.join(prefix, "opt", "node@22");
+    const makeKeg = (version: string, output: string) => {
+      const node = path.join(rack, version, "bin", "node");
+      fs.mkdirSync(path.dirname(node), { recursive: true });
+      fs.writeFileSync(node, `#!/bin/sh\nprintf '%s\\n' '${output}'\n`, { mode: 0o755 });
+      return node;
+    };
+    const oldNode = makeKeg("22.14.0", "old");
+    makeKeg("22.14.0_1", "upgraded");
+    fs.mkdirSync(path.dirname(opt));
+    fs.symlinkSync("../Cellar/node@22/22.14.0", opt);
+    const oldCommand = managedClaudeNodeCommand(oldNode, f.relay);
+    const original = { hooks: { SessionStart: [{ hooks: [{ type: "command", command: oldCommand }] }] }, env: { KEEP: "yes" } };
+    fs.writeFileSync(f.local, JSON.stringify(original));
+    const userCommand = oldCommand.replace(/^exec /, "");
+    if (layer === "linked") fs.symlinkSync(f.local, path.join(f.cwd, ".claude", "settings.json"));
+    if (layer === "user") fs.writeFileSync(path.join(f.configDir, "settings.json"), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: "command", command: userCommand }] }] },
+    }));
+    const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, isSharedLegacyCollector: () => layer === "shared",
+      fsOps: { exists: fs.existsSync, readFile: file => fs.readFileSync(file, "utf8"), writeFile: fs.writeFileSync,
+        mkdirp: dir => { fs.mkdirSync(dir, { recursive: true }); }, copyFile: fs.copyFileSync },
+    });
+    const daemonNode = process.execPath;
+    process.execPath = oldNode;
+    try {
+      const launch = f.read(withClaudeLaunchTelemetry([], { ...f.material,
+        prepareLocalCleanup: () => adapter.prepareLegacyLaunchSettingsCleanup(f.cwd, "seat", f.warnings),
+      }, f.warnings));
+      expect(JSON.parse(fs.readFileSync(f.local, "utf8"))).toEqual(layer === "shared" ? original : { env: original.env });
+      expect(f.warnings).toEqual([]);
+      const command = launch.hooks.SessionStart[0].hooks[0].command;
+      if (layer === "shared" || layer === "user") {
+        expect(command).toBe(layer === "shared" ? oldCommand : userCommand);
+        return;
+      }
+      expect(command).toBe(managedClaudeNodeCommand(path.join(opt, "bin", "node"), f.relay));
+      fs.unlinkSync(opt);
+      fs.symlinkSync("../Cellar/node@22/22.14.0_1", opt);
+      fs.rmSync(path.join(rack, "22.14.0"), { recursive: true });
+      expect(durableNodeExecutable()).toBe(path.join(opt, "bin", "node"));
+      const result = spawnSync("/bin/sh", ["-c", command], { env: { PATH: "" }, encoding: "utf8" });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim()).toBe("upgraded");
+    } finally { process.execPath = daemonNode; }
   });
 
   it("retains captured and local activity hooks when a selected fallback cannot be staged", () => {
@@ -154,12 +206,12 @@ describe("Claude seat launch telemetry", () => {
     const hook = { type: "command", command: managedClaudeNodeCommand(process.execPath, f.relay) };
     const previous = JSON.stringify({ hooks: { Stop: [{ hooks: [hook] }] } });
     fs.writeFileSync(f.local, previous);
-    const onComposed = vi.fn();
+    const prepareLocalCleanup = vi.fn();
     const launch = f.read(withClaudeLaunchTelemetry(["--settings", previous],
-      { ...f.material, events: undefined, onComposed }, f.warnings));
+      { ...f.material, events: undefined, prepareLocalCleanup }, f.warnings));
     expect(launch.hooks).toEqual(JSON.parse(previous).hooks);
     expect(fs.readFileSync(f.local, "utf8")).toBe(previous);
-    expect(onComposed).not.toHaveBeenCalled();
+    expect(prepareLocalCleanup).not.toHaveBeenCalled();
   });
 
   it("keeps the local relay when the composed file-backed settings cannot be published", () => {
@@ -170,12 +222,13 @@ describe("Claude seat launch telemetry", () => {
     fs.writeFileSync(source, "{}");
     fs.writeFileSync(blockedHome, "not a directory");
     const args = ["--settings", source];
-    const onComposed = vi.fn();
-    const result = withClaudeLaunchTelemetry(args, { ...f.material, openrigHome: blockedHome, onComposed }, f.warnings);
+    const apply = vi.fn();
+    const prepareLocalCleanup = () => ({ file: f.local, apply });
+    const result = withClaudeLaunchTelemetry(args, { ...f.material, openrigHome: blockedHome, prepareLocalCleanup }, f.warnings);
     expect(result).toEqual(args);
     expect(f.warnings).toContainEqual(expect.stringContaining("could not be staged privately"));
     expect(fs.readFileSync(f.local, "utf8")).toBe(old);
-    expect(onComposed).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
   });
 
   it.each(["file", "inline"])("does not report a preserved renderer when its %s launch override could not be staged", origin => {
@@ -284,7 +337,7 @@ describe("Claude seat launch telemetry", () => {
       const captured = JSON.stringify({ statusLine, env: { EXAMPLE: "kept" } });
       const resumed = f.read(f.compose(["--resume", "previous-id", "--settings", captured]));
       const expected = rebase
-        ? managedClaudeNodeCommand(process.execPath, contextCollectorPath(f.openrigHome),
+        ? managedClaudeNodeCommand(durableNodeExecutable(), contextCollectorPath(f.openrigHome),
           contextUsageDirectory(f.openrigHome), providerUsageDirectory(f.openrigHome))
         : command;
       expect(resumed).toMatchObject({ statusLine: { ...statusLine, command: expected }, env: { EXAMPLE: "kept" } });

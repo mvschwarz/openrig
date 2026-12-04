@@ -113,7 +113,12 @@ const selector = (i: NetworkInstallation, among: NetworkInstallation[]): string 
   return handle && hits.length === 1 && hits[0] === i ? handle : i.id;
 };
 /** Each enrollment and what to type for it. Two that would read alike also say their site. */
-const choices = (among: NetworkInstallation[]): string => among.map((i) => {
+const choices = (among: NetworkInstallation[]): string => [...among].sort((a, b) => {
+  for (const [left, right] of [[networkName(a), networkName(b)], [a.site, b.site], [a.id, b.id]]) {
+    if (left !== right) return left! < right! ? -1 : 1;
+  }
+  return 0;
+}).map((i) => {
   const name = networkName(i);
   const site = among.some((j) => j !== i && networkName(j) === name) ? ` at ${i.site}` : "";
   return `${name}${site}: ${selector(i, among)}`;
