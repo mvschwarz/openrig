@@ -5,10 +5,10 @@ import { adaptOccupantModelEvidence, boundHealthEvidence, deriveHealthSourceFres
 import type { ModelObservation } from "./model-divergence/current-model-reader.js";
 import { modelsMatch } from "./model-divergence/model-divergence-monitor.js";
 import {
-  codexProcessArgv, listNativeProcessesOrThrow, observeClaudePaneRuntime, observeCodexPaneProcess, processArgv,
+  listNativeProcessesOrThrow,
   type NativeProcessRow,
 } from "./native-process-lineage.js";
-import { emittedEffortFromArgv, resolveSeatEffort } from "./seat-effort.js";
+import { readLaunchedEffort, resolveSeatEffort } from "./seat-effort.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { isUnmappedClaudeSelector } from "./spec-validation-advisory.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
@@ -34,15 +34,34 @@ interface LaunchedProcess {
   pid: number;
   startedAt: string;
   startSeconds: number;
-  argv: string[] | null;
+  /** The effort flag it was started with; null when its exact arguments can't be read. */
+  emitted: { value: string | null } | null;
+}
+
+interface Save {
+  revision: number;
+  savedAt: string | null;
+}
+
+interface Kept {
+  setting: SavedSetting;
+  /** The latest save of the setting when it was compared. */
+  revision: number;
+  launched: LaunchedProcess;
+  finding: Finding;
+  /** The latest check couldn't repeat the comparison. */
+  unread: boolean;
 }
 
 interface Deps {
   db: Database.Database;
   sessionRegistry: SessionRegistry;
   tmux: { getPanePid(target: string): Promise<number | null> };
-  /** The current occupants' newest recorded models, in the order asked. */
-  observeModels: (nodes: Array<{ nodeId: string; canonicalSessionName: string; runtime: string; sessionStatus: string }>) => Promise<ModelObservation[]>;
+  /** The current occupants' newest recorded models, in the order asked, read against the pass's process listing. */
+  observeModels: (
+    nodes: Array<{ nodeId: string; canonicalSessionName: string; runtime: string; sessionStatus: string }>,
+    listProcesses: () => Promise<NativeProcessRow[]>,
+  ) => Promise<ModelObservation[]>;
   listProcesses?: () => NativeProcessRow[] | Promise<NativeProcessRow[]>;
   now?: () => Date;
 }
@@ -51,13 +70,13 @@ interface Deps {
  * A running seat whose launch doesn't match what's saved for it: the effort flag its process was started with, or
  * the model that has answered since that start. A setting not shown to predate the process is waiting for the next
  * launch and isn't compared. Health reads are synchronous, so refresh() does the process and record reads and read()
- * returns what it last found. A read that can't be made keeps the earlier finding, which goes stale, rather than
- * reporting the seat as matching.
+ * returns what it last found. A read that can't be made keeps the earlier finding as unavailable, rather than
+ * reporting the seat as matching. Saving the setting again drops it, whatever the value.
  */
 export class SavedSettingsHealthSource implements HealthObservationSource {
   readonly name = "saved-settings";
   readonly detectors = ["seat.saved-setting-mismatch"];
-  private findings = new Map<string, { setting: SavedSetting; launched: LaunchedProcess; finding: Finding }>();
+  private findings = new Map<string, Kept>();
   private running: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
 
@@ -81,16 +100,19 @@ export class SavedSettingsHealthSource implements HealthObservationSource {
   }
 
   read(): HealthDetectorObservation[] {
-    // A seat that stopped, was replaced or had the setting changed since the last check drops out at once.
-    const current = new Map(this.savedSettings().map((setting) => [key(setting), setting.saved]));
+    // A seat that stopped, was replaced or had the setting saved again since the last check drops out at once.
+    const current = new Map(this.savedSettings().map((setting) => [key(setting), setting]));
     const evaluatedAt = this.evaluatedAt();
     return [...this.findings]
-      .filter(([id, entry]) => current.get(id) === entry.setting.saved)
-      .map(([, { finding }]) => ({
+      .filter(([id, entry]) => {
+        const setting = current.get(id);
+        return setting !== undefined && this.unchanged(entry, setting);
+      })
+      .map(([, { finding, unread }]) => ({
         ...finding,
         source: {
           ...finding.source,
-          freshness: deriveHealthSourceFreshness({ evaluatedAt, newestSourceAt: finding.lastObservedAt, maxAgeSeconds: FRESHNESS_SECONDS }),
+          freshness: deriveHealthSourceFreshness({ evaluatedAt, newestSourceAt: finding.lastObservedAt, maxAgeSeconds: FRESHNESS_SECONDS, available: !unread }),
         },
       }));
   }
@@ -110,7 +132,7 @@ export class SavedSettingsHealthSource implements HealthObservationSource {
       try {
         models = await this.deps.observeModels(modelSeats.map((seat) => ({
           nodeId: seat.nodeId, canonicalSessionName: seat.sessionName, runtime: seat.runtime, sessionStatus: "running",
-        })));
+        })), listProcesses);
       } catch { models = []; }
     }
     const modelByNode = new Map(modelSeats.map((seat, index) => [seat.nodeId, models[index]]));
@@ -119,21 +141,22 @@ export class SavedSettingsHealthSource implements HealthObservationSource {
     for (const setting of settings) {
       const id = key(setting);
       const earlier = this.findings.get(id);
-      const kept = earlier?.setting.saved === setting.saved ? earlier : undefined;
+      const kept = earlier && this.unchanged(earlier, setting) ? earlier : undefined;
       const launched = processes.get(setting.nodeId);
       if (!launched) {
-        if (kept) next.set(id, kept);
+        if (kept) next.set(id, { ...kept, unread: true });
         continue;
       }
-      if (!this.savedBefore(setting, launched.startSeconds)) continue;
+      const save = this.latestSave(setting);
+      if (!savedBefore(setting, save, launched.startSeconds)) continue;
       const sameProcess = kept?.launched.pid === launched.pid && kept.launched.startedAt === launched.startedAt;
       const result = setting.setting === "effort"
         ? this.compareEffort(setting, launched)
         : this.compareModel(setting, launched, modelByNode.get(setting.nodeId));
       if (result === "unknown") {
-        if (kept && sameProcess) next.set(id, kept);
+        if (kept && sameProcess) next.set(id, { ...kept, unread: true });
       } else if (result !== "matches") {
-        next.set(id, { setting, launched, finding: result });
+        next.set(id, { setting, revision: save.revision, launched, finding: result, unread: false });
       }
     }
     this.findings = next;
@@ -163,30 +186,29 @@ export class SavedSettingsHealthSource implements HealthObservationSource {
     const binding = this.deps.sessionRegistry.getBindingForNode(seat.nodeId);
     const target = binding?.tmuxPane ?? binding?.tmuxSession;
     if (!target) return null;
-    const observe = seat.runtime === "codex" ? observeCodexPaneProcess : observeClaudePaneRuntime;
-    const row = (await observe({ target, tmux: this.deps.tmux, listProcesses, ...(seat.runtime === "codex" ? { requireArgv: true } : {}) }))?.process;
+    const launch = await readLaunchedEffort({ runtime: seat.runtime, target, tmux: this.deps.tmux, listProcesses });
+    const row = launch?.process;
     const startSeconds = lstartToMinTs(row?.startedAt);
     if (!row?.startedAt || startSeconds === undefined) return null;
-    return { pid: row.pid, startedAt: row.startedAt, startSeconds, argv: seat.runtime === "codex" ? codexProcessArgv(row) : processArgv(row.command) };
+    return { pid: row.pid, startedAt: row.startedAt, startSeconds, emitted: launch!.emitted };
   }
 
-  /**
-   * Whether the saved value is shown to predate the process: the latest set-model or set-effort, or, for an authored
-   * value that was never changed that way, the node's creation. `ps lstart` has no sub-second part, so a save in the
-   * start second isn't ordered.
-   */
-  private savedBefore(setting: SavedSetting, startSeconds: number): boolean {
-    const row = this.deps.db.prepare("SELECT created_at FROM events WHERE node_id = ? AND type = ? ORDER BY seq DESC LIMIT 1")
-      .get(setting.nodeId, setting.setting === "effort" ? "node.effort_changed" : "node.model_changed") as { created_at: string } | undefined;
-    const savedAt = Math.max(parseSqliteUtcMs(setting.nodeCreatedAt), row ? parseSqliteUtcMs(row.created_at) : 0);
-    return Math.floor(savedAt / 1000) < startSeconds;
+  /** The latest set-model or set-effort of this setting; revision 0 for a value never changed that way. */
+  private latestSave(setting: SavedSetting): Save {
+    const row = this.deps.db.prepare("SELECT seq, created_at FROM events WHERE node_id = ? AND type = ? ORDER BY seq DESC LIMIT 1")
+      .get(setting.nodeId, setting.setting === "effort" ? "node.effort_changed" : "node.model_changed") as { seq: number; created_at: string } | undefined;
+    return { revision: row?.seq ?? 0, savedAt: row?.created_at ?? null };
+  }
+
+  /** Whether an earlier finding still speaks for the setting: the same value, with no save since it was compared. */
+  private unchanged(entry: Kept, setting: SavedSetting): boolean {
+    return entry.setting.saved === setting.saved && entry.revision === this.latestSave(setting).revision;
   }
 
   /** The same comparison `rig seat effort` reports as `matchesSaved`. */
   private compareEffort(setting: SavedSetting, launched: LaunchedProcess): Finding | "matches" | "unknown" {
-    if (!launched.argv) return "unknown";
-    const flag = emittedEffortFromArgv(setting.runtime, launched.argv);
-    const sent = flag.flag === "present" ? flag.value : null;
+    if (!launched.emitted) return "unknown";
+    const sent = launched.emitted.value;
     if (sent === setting.saved) return "matches";
     const checkedAt = this.evaluatedAt();
     return this.finding(setting, launched, sent, {
@@ -237,6 +259,15 @@ export class SavedSettingsHealthSource implements HealthObservationSource {
   private evaluatedAt(): string {
     return (this.deps.now ?? (() => new Date()))().toISOString();
   }
+}
+
+/**
+ * Whether the saved value is shown to predate the process: its latest save, or, for an authored value that was never
+ * changed that way, the node's creation. `ps lstart` has no sub-second part, so a save in the start second isn't ordered.
+ */
+function savedBefore(setting: SavedSetting, save: Save, startSeconds: number): boolean {
+  const savedAt = Math.max(parseSqliteUtcMs(setting.nodeCreatedAt), save.savedAt ? parseSqliteUtcMs(save.savedAt) : 0);
+  return Math.floor(savedAt / 1000) < startSeconds;
 }
 
 function key(setting: SavedSetting): string {

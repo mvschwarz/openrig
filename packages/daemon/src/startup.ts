@@ -1838,7 +1838,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     db,
     sessionRegistry,
     tmux: { getPanePid: async (target) => tmuxAdapter.getPanePid ? tmuxAdapter.getPanePid(target) : null },
-    observeModels: (nodes) => currentModelReader.observeInventory(nodes),
+    observeModels: (nodes, listProcesses) => currentModelReader.observeInventory(nodes, listProcesses),
   });
   const healthProjection = new HealthProjectionService([contextHealthSource, savedSettingsHealth, healthCheckpoints, passiveCeremony], () => healthPolicy.read(), (record) => operatingPosture.forHealth(record));
   const healthDiagnosis = new HealthDiagnosisService({ queue: queueRepoInstance, projection: healthProjection, policy: healthPolicy,

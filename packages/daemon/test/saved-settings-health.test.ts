@@ -1,6 +1,6 @@
 // #4001 — a seat relaunched with something other than its saved model or effort must show up in
 // `rig health`, so an operator doesn't have to read every seat to find it.
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -226,6 +226,84 @@ describe("saved model and effort health finding", () => {
 
     db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id = ?").run(node.id);
     expect(await findings()).toEqual([]);
+  });
+
+  /** Two saves after the running process started, ending on the value that was saved before it. */
+  async function saveAwayAndBack(nodeId: string, sessionName: string) {
+    await saveEffort(sessionName, "high");
+    await saveEffort(sessionName, "low");
+    db.prepare(`UPDATE events SET created_at = datetime('now', '+2 hours') WHERE seq IN
+      (SELECT seq FROM events WHERE node_id = ? AND type = 'node.effort_changed' ORDER BY seq DESC LIMIT 2)`).run(nodeId);
+  }
+
+  it("drops a finding at once when the setting is saved again, even back to the same value", async () => {
+    const { node, sessionName } = seat("codex");
+    await saveEffort(sessionName, "low");
+    launched("codex", effortFlag("medium"));
+    expect(await findings()).toHaveLength(1);
+
+    await saveAwayAndBack(node.id, sessionName);
+
+    expect(health.list().records.filter((record) => record.detector === DETECTOR)).toEqual([]);
+    expect(await findings()).toEqual([]);
+  });
+
+  it("doesn't keep a finding for a save made after the start while the seat can't be read", async () => {
+    const { node, sessionName } = seat("codex");
+    await saveEffort(sessionName, "low");
+    launched("codex", effortFlag("medium"));
+    expect(await findings()).toHaveLength(1);
+
+    await saveAwayAndBack(node.id, sessionName);
+    processes = [];
+
+    expect(await findings()).toEqual([]);
+  });
+
+  it("shows a kept finding as indeterminate as soon as the process can't be read, and current again once it can", async () => {
+    const { sessionName } = seat("codex");
+    await saveEffort(sessionName, "low");
+    launched("codex", effortFlag("medium"));
+    const readable = processes;
+    expect((await findings()).map((record) => record.status)).toEqual(["active"]);
+
+    processes = [];
+    expect((await findings()).map((record) => record.status)).toEqual(["indeterminate"]);
+
+    processes = readable;
+    expect((await findings()).map((record) => record.status)).toEqual(["active"]);
+  });
+
+  it("shows a kept model finding as indeterminate when the model can't be read", async () => {
+    seat("codex", { model: "gpt-6.1-sol" });
+    launched("codex", []);
+    model = ran("gpt-6-astra");
+    expect((await findings()).map((record) => record.status)).toEqual(["active"]);
+
+    model = unread();
+    expect((await findings()).map((record) => record.status)).toEqual(["indeterminate"]);
+  });
+
+  it("hands the model reader the process listing the pass already made", async () => {
+    seat("codex", { model: "gpt-6.1-sol", effort: "low" });
+    launched("codex", effortFlag("medium"));
+    const listProcesses = vi.fn(async () => processes);
+    let handed: NativeProcessRow[] | undefined;
+    source = new SavedSettingsHealthSource({
+      db, sessionRegistry,
+      tmux: { getPanePid: async () => 10 },
+      listProcesses,
+      observeModels: async (nodes, list) => {
+        handed = await list?.() as NativeProcessRow[] | undefined;
+        return nodes.map(() => model);
+      },
+      now: () => new Date(clock),
+    });
+
+    await source.refresh();
+
+    expect(handed).toBe(processes);
+    expect(listProcesses).toHaveBeenCalledTimes(1);
   });
 
   it("can be disabled by health policy", () => {
