@@ -261,8 +261,7 @@ unseen — which makes messages the one delivery channel that never gets skipped
 - **`rig transcript <seat>`** — what has been *said* in a seat, and **seat-scoped rather than
   session-scoped**: one file spanning every agent generation that has occupied it, so it reaches
   back through handovers. Capped (`transcripts.lines`, default 1000 — raise it for depth), and
-  `--tail N` returns N lines, so **do not mistake your own limit for the file's size.** It masks
-  nothing. Since 0.7.24 the full-transcript read and restore packets mask known credential shapes
+  `--tail N` returns N lines, so **do not mistake your own limit for the file's size.** Since 0.7.24 the full-transcript read and restore packets mask known credential shapes
   only: commit hashes and long paths stay visible, and a secret with no known shape isn't masked.
   Since 0.7.29 `--tail` and search results are masked the same way: text shaped like a credential
   comes back as `[REDACTED]`.
