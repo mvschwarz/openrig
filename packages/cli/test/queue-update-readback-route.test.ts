@@ -196,6 +196,37 @@ describe("a conversation's close of a question prints the plugin offer's cue fir
     }
   });
 
+  it("keeps listening for stdout's error after a failed write calls back, so that error can't end the command before the cue", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
+    const id = await question();
+    const baseline = process.stdout.listenerCount("error");
+    const listening: number[] = [];
+    const epipe = () => Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(((_chunk: unknown, encoding?: unknown, callback?: unknown) => {
+      const done = typeof encoding === "function" ? encoding : callback;
+      // As Node does for a failed write: the callback first, then the stream's error on a later turn.
+      process.nextTick(() => {
+        if (typeof done === "function") (done as (error: Error) => void)(epipe());
+        process.nextTick(() => {
+          listening.push(process.stdout.listenerCount("error") - baseline);
+          if (process.stdout.listenerCount("error") > baseline) process.stdout.emit("error", epipe());
+        });
+      });
+      return false;
+    }) as never);
+    try {
+      const { order, exit, err } = await runCli(close(id));
+      expect(exit, err).toBeFalsy();
+      expect(listening).toHaveLength(1);
+      expect(listening[0]).toBeGreaterThan(0);
+      expect(order.at(-1)).toBe(`err ${CUE}`);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(process.stdout.listenerCount("error")).toBe(baseline);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it("what OpenRig changed in a Codex config prints after the receipt too, ahead of the cue, and leaves the receipt", async () => {
     vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
     const id = await question();

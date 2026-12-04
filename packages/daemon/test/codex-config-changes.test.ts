@@ -132,6 +132,19 @@ describe("CodexConfigChanges", () => {
       + "OpenRig's team plugin openrig-core@openrig wasn't installed in the Codex config at /x: it's disabled there.");
   });
 
+  it("a hook turned off or back on is named as that, not as renewed trust; a new hash is still renewed trust", () => {
+    const changes = new CodexConfigChanges();
+    const key = '"openrig-core@openrig:hooks/codex.json:stop:0:0"';
+    const trusted = `${USER}\n[hooks.state.${key}]\ntrusted_hash = "sha256:aaa"\n`;
+    const off = `${USER}\n[hooks.state.${key}]\ntrusted_hash = "sha256:aaa"\nenabled = false\n`;
+    changes.record(CONFIG, trusted, off);
+    expect(told(changes)).toBe(`OpenRig changed ${SCOPE}: turned off 1 hook of openrig-core@openrig.`);
+    changes.record(CONFIG, off, trusted);
+    expect(told(changes)).toBe(`OpenRig changed ${SCOPE}: turned back on 1 hook of openrig-core@openrig.`);
+    changes.record(CONFIG, trusted, trusted.replace("sha256:aaa", "sha256:bbb"));
+    expect(told(changes)).toBe(`OpenRig changed ${SCOPE}: renewed the trust for 1 hook of openrig-core@openrig.`);
+  });
+
   it("a wait held under a key gives way: a newer wait replaces it, clearNote withdraws it, and file changes stay", () => {
     const changes = new CodexConfigChanges();
     changes.record(CONFIG, USER, `${USER}\n[features]\nhooks = true\n`);

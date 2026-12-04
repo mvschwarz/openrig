@@ -461,6 +461,24 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (notice) this.configChanges?.note(notice);
   }
 
+  /** Read only, the registration facts ensureCodexCorePlugin's "current" outcome rests on besides the cache folder: the
+   *  config layers allow the plugin, OpenRig's marketplace is recorded with this plugins folder as its source, and the user
+   *  config enables the plugin. A missing, conflicting or unreadable registration isn't current. */
+  private coreInstallCurrent(codexHome: string, pluginsDir: string): boolean {
+    const layers: CodexConfigLayerRead[] = codexReadableConfigLayers(codexHome, this.codexSystemConfigDir).map((layer) => {
+      if (!this.fs.exists(layer.path)) return { ...layer, state: "absent" as const };
+      try { return { ...layer, state: "read" as const, content: this.fs.readFile(layer.path) }; }
+      catch (error) { return { ...layer, state: "unreadable" as const, reason: (error as Error).message }; }
+    });
+    if (codexCorePluginEnablement(layers).decision !== "allow") return false;
+    const user = layers.find((layer) => layer.name === "user config");
+    const userConfig = user?.state === "read" ? user.content : null;
+    const recorded = recordedMarketplaceSource(userConfig);
+    if (typeof recorded !== "string") return false;
+    const canonical = (p: string) => { try { return fs.realpathSync.native(nodePath.resolve(p)); } catch { return nodePath.resolve(p); } };
+    return canonical(recorded) === canonical(pluginsDir) && userLayerEnablesCorePlugin(userConfig);
+  }
+
   /**
    * #3385: a Codex start that resumes a conversation (an in-place restart, once its old Codex has stopped, or a restore)
    * completes an openrig-core upgrade waiting in its home, before its Codex starts, once no other Codex seat runs there.
@@ -521,8 +539,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (opts.upgradeOnly && replaced?.length === 0) {
       // P1: a restore still applies the person's activity-hook choice to the relays OpenRig owns.
       mirrorNote = this.reconcileActivityMirrorsInHome(codexHome, home);
-      // The vendored version already in the cache (put there by a separate install, say): no upgrade waits here any more.
-      const found = cached ? { upToDate: true } : {};
+      // The vendored version installed and registered here, by a separate install say: no upgrade waits here any more.
+      const found = cached && this.coreInstallCurrent(codexHome, nodePath.dirname(pluginDir)) ? { upToDate: true } : {};
       if (mirrorNote) return { ...report("skipped", "no openrig-core upgrade waits in this Codex home"), ...found };
       return { outcome: "skipped", reason: "no openrig-core upgrade waits in this Codex home", ...found };
     }

@@ -357,6 +357,19 @@ describe("#3385: what installs a waiting upgrade", () => {
     expect(changes.take() ?? "").not.toContain("waits to install");
   });
 
+  it("a cache folder alone isn't an install: with the plugin not enabled in the config, the wait stays", async () => {
+    const changes = new CodexConfigChanges();
+    const w = world({ configChanges: changes, seats: [{ nodeId: "a", session: "dev-a@r", pane: "codex", selected: true }] });
+    await w.adapter.ensureCodexCorePluginAtBoot(true);
+    expect(w.waits()).toHaveLength(1);
+    // The new version's folder is in the cache, but the config no longer registers and enables the plugin.
+    fs.rmSync(path.join(cacheRoot(w.daemonHome), OLDER), { recursive: true, force: true });
+    fs.mkdirSync(path.join(cacheRoot(w.daemonHome), VERSION), { recursive: true });
+    fs.writeFileSync(path.join(w.daemonHome, "config.toml"), `[marketplaces.openrig]\nsource = ${JSON.stringify(w.pluginsDir)}\n`);
+    await w.adapter.upgradeCorePluginForResume("a", w.daemonHome);
+    expect(changes.take() ?? "").toContain("waits to install");
+  });
+
   it("a restart while another seat still runs there keeps the installed version and says which seat holds it", async () => {
     const w = world({ seats: [{ nodeId: "a", session: "dev-a@r", pane: "shell" }, { nodeId: "b", session: "dev-b@r", pane: "codex" }] });
     const waiting = await w.adapter.upgradeCorePluginForResume("a", w.daemonHome);

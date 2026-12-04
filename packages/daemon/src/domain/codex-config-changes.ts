@@ -88,6 +88,9 @@ function changedKeys(a: unknown, b: unknown, key: string[] = []): string[][] {
 }
 
 const at = (doc: Doc, key: string[]): unknown => key.reduce<unknown>((value, name) => (isTable(value) ? value[name] : undefined), doc);
+/** A hook's state entry without `enabled`: its trust, so a hook turned off or on isn't read as trust renewed. */
+const withoutEnabled = (value: unknown): unknown => (isTable(value) ? Object.fromEntries(Object.entries(value).filter(([field]) => field !== "enabled")) : value);
+const enabledOf = (value: unknown): unknown => (isTable(value) ? value.enabled : undefined);
 const keyName = (key: string[]) => key.map((name) => (/^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name))).join(".");
 const valueText = (value: unknown) => (typeof value === "string" ? JSON.stringify(value) : String(value));
 
@@ -112,6 +115,7 @@ function describeFile(path: string, file: FileChanges): string | null {
   if (!a || !b || [...file.keys.values()].some((key) => key.length === 0)) return `OpenRig changed ${scope}.`;
   const mcp = moves(), workspaces = moves(), hookEvents = moves(), marketplaces = moves(), plugins = moves();
   const trust = new Map<string, Moves>(); // by the plugin that owns the hook; "" for OpenRig's own activity hooks
+  const toggled = new Map<string, { off: string[]; on: string[] }>(); // hooks turned off or back on, by the same owner
   const features: string[] = [], other: string[] = [];
   const add = (items: string[], item: string) => { if (!items.includes(item)) items.push(item); };
   for (const key of file.keys.values()) {
@@ -124,9 +128,19 @@ function describeFile(path: string, file: FileChanges): string | null {
     if (named && top === "plugins") { put(plugins, at(a, named), at(b, named), name!); continue; }
     if (top === "hooks" && name === "state" && key.length > 2) {
       const entry = key.slice(0, 3), owner = /^([^:/]+@[^:/]+):/.exec(key[2]!)?.[1] ?? "";
-      const owned = trust.get(owner) ?? moves();
-      trust.set(owner, owned);
-      put(owned, at(a, entry), at(b, entry), key[2]!);
+      const was = at(a, entry), is = at(b, entry);
+      // `enabled` turns a hook off or back on; the other fields are its trust. A change in `enabled` alone isn't a trust change.
+      if (was === undefined || is === undefined || !isDeepStrictEqual(withoutEnabled(was), withoutEnabled(is))) {
+        const owned = trust.get(owner) ?? moves();
+        trust.set(owner, owned);
+        put(owned, was, is, key[2]!);
+      }
+      const off = enabledOf(is) === false && enabledOf(was) !== false, on = is !== undefined && enabledOf(was) === false && enabledOf(is) !== false;
+      if (off || on) {
+        const flipped = toggled.get(owner) ?? { off: [], on: [] };
+        toggled.set(owner, flipped);
+        add(off ? flipped.off : flipped.on, key[2]!);
+      }
       continue;
     }
     if (top === "hooks" && key.length === 2) { put(hookEvents, at(a, key), at(b, key), name!); continue; }
@@ -159,12 +173,13 @@ function describeFile(path: string, file: FileChanges): string | null {
   if (hookEvents.changed.length) items.push(`changed the hooks for ${series(hookEvents.changed)}`);
   if (hookEvents.removed.length) items.push(`removed OpenRig's activity hooks for ${series(hookEvents.removed)}`);
   const trustLines = (owner: string) => {
-    const owned = trust.get(owner);
-    if (!owned) return;
+    const owned = trust.get(owner), flipped = toggled.get(owner);
     const of = (n: number) => (owner ? `${count(n, "hook", "hooks")} of ${owner}` : count(n, "activity hook", "activity hooks"));
-    if (owned.added.length) items.push(`added trust for ${of(owned.added.length)}`);
-    if (owned.changed.length) items.push(`renewed the trust for ${of(owned.changed.length)}`);
-    if (owned.removed.length) items.push(`removed the trust for ${of(owned.removed.length)}`);
+    if (owned?.added.length) items.push(`added trust for ${of(owned.added.length)}`);
+    if (owned?.changed.length) items.push(`renewed the trust for ${of(owned.changed.length)}`);
+    if (owned?.removed.length) items.push(`removed the trust for ${of(owned.removed.length)}`);
+    if (flipped?.off.length) items.push(`turned off ${of(flipped.off.length)}`);
+    if (flipped?.on.length) items.push(`turned back on ${of(flipped.on.length)}`);
   };
   trustLines("");
   for (const name of marketplaces.added) items.push(`added the plugin marketplace ${name}`);
@@ -176,7 +191,7 @@ function describeFile(path: string, file: FileChanges): string | null {
       : `${plugins.added.includes(name) ? "added" : "changed"} the plugin entry ${name}`);
   }
   for (const name of plugins.removed) items.push(`removed the plugin entry ${name}`);
-  for (const owner of trust.keys()) if (owner) trustLines(owner);
+  for (const owner of new Set([...trust.keys(), ...toggled.keys()])) if (owner) trustLines(owner);
   items.push(...other);
   return items.length > 0 ? `OpenRig changed ${scope}: ${items.join("; ")}.` : null;
 }

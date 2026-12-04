@@ -1014,14 +1014,19 @@ const STDOUT_WRITTEN_WAIT_MS = 1000;
 function stdoutWritten(): Promise<void> {
   return new Promise<void>((resolve) => {
     const out = process.stdout;
+    let settled = false;
     const settle = () => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      out.off("error", settle);
       out.off("close", settle);
+      // A failed write calls back first and emits its error on a later turn. With no listener then, that error would end
+      // the process before the guidance prints, so the listener stays until that turn has passed.
+      setImmediate(() => out.off("error", settle));
       resolve();
     };
     const timer = setTimeout(settle, STDOUT_WRITTEN_WAIT_MS);
-    out.once("error", settle);
+    out.on("error", settle);
     out.once("close", settle);
     try { out.write("", () => settle()); } catch { settle(); }
   });
