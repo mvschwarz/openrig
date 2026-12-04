@@ -197,10 +197,11 @@ interface ReviewFleetRead {
 interface AttentionAggregateRead {
   hosts?: Array<{ hostId: string; status: string; error?: string }>;
 }
-/** The host registry (`rig host list`): each registered host with a quick reachability probe. */
+/** The host registry: transport entries with status, and address-less pull receiver configuration. */
 interface HostsRead {
   ownName?: unknown;
   hosts?: Array<{ id?: unknown; status?: unknown }>;
+  pullReceivers?: Array<{ id?: unknown }>;
 }
 interface StreamItemRead {
   tsEmitted: string;
@@ -774,8 +775,11 @@ export async function hydrateSnapshot(
   // daemon's read-only forwarding: their names and states, never their seats. A registry entry for this host is this host.
   const registered = (hostsRead?.hosts ?? []).flatMap((h) => typeof h.id === "string" && h.id && h.id !== "local"
     ? [{ id: h.id, reachable: h.status === "reachable" ? true : h.status === "unreachable" ? false : null }] : []);
+  const pullReceivers = new Set((hostsRead?.pullReceivers ?? []).flatMap((h) =>
+    typeof h.id === "string" && h.id && h.id !== "local" && h.id !== localHost.name ? [h.id] : []));
   const aggStatus = new Map(aggHosts.filter((h) => h.hostId !== "local").map((h) => [h.hostId, h.status]));
-  const remoteIds = [...new Set([...aggStatus.keys(), ...registered.map((h) => h.id)])].filter((id) => id !== localHost.name);
+  const remoteIds = [...new Set([...aggStatus.keys(), ...registered.map((h) => h.id)])]
+    .filter((id) => id !== localHost.name && !pullReceivers.has(id));
   const drilledRemote = remoteDrill && drilledHost && remoteIds.includes(drilledHost) ? drilledHost : null;
   const remoteRigs = drilledRemote
     ? await safe<RigSummaryRead[]>(`rigs-summary(${drilledRemote})`, () => client.rigsSummary(drilledRemote))
@@ -956,7 +960,8 @@ export async function hydrateSnapshot(
           ...(healthProjection.coverage?.length ? { coverage: healthProjection.coverage } : {}),
         }
       : healthRequested ? { availability: readHealth ? "unavailable" : "pending", evaluatedAt: null, total: 0, truncated: false, records: [] } : undefined,
-    hosts: [localHost, ...remoteHosts],
+    hosts: [localHost, ...remoteHosts,
+      ...Array.from(pullReceivers, (id): HostNode => ({ id, name: id, reachable: null, pullReceiver: true, rigs: [] }))],
     ...(topologyRemoteSeats ? { topologyRemoteSeats: true } : {}),
     specs,
     specsLoaded: wantsSpecs && library != null,

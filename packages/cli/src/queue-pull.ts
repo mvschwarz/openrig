@@ -16,9 +16,9 @@ import { getDefaultOpenRigPath } from "./openrig-compat.js";
  * staged on its sender; the next page starts after it, so items this host keeps refusing never hide newer ones.
  *
  * One pull takes at most PULL_MAX_PAGES pages from an entry. When it stops before the end of the listing, it remembers
- * where (per entry and receiver name, in queue-pull-cursors.json in this home), and the next pull starts there. A pull
- * that reaches the end forgets it, so the next one starts from the first page again and retries what was refused.
- * However long a refused prefix is, repeated pulls reach the items after it.
+ * where (per entry and receiver name, bound to the sender's host id), and the next pull resumes for that sender.
+ * A pull that reaches the end forgets the cursor, so the next one starts from the first page and retries what was
+ * refused. A pull from an unknown sender can page within the run but cannot save a cursor for a later pull.
  *
  * Every item is accepted into the daemon this command reached, so a pull runs only when that daemon is this home's
  * own: the registry and the receiver name come from this home, and a sender clears what that daemon accepted.
@@ -35,11 +35,16 @@ export const PULL_ACK_TIMEOUT_MS = 60_000;
 export const PULL_PAGE_LIMIT = 200;
 export const PULL_MAX_PAGES = 50;
 
-/** Where the last pull of an entry stopped: the listing cursor its next pull starts after. Either call may throw. */
+export interface PullCursor {
+  after: string;
+  senderHostId: string;
+}
+
+/** Where the last pull of an entry and receiver stopped. Either call may throw. */
 export interface PullCursorStore {
-  get: (entry: string, receiver: string) => string | undefined;
+  get: (entry: string, receiver: string) => PullCursor | undefined;
   /** undefined forgets the entry's cursor. */
-  set: (entry: string, receiver: string, after: string | undefined) => void;
+  set: (entry: string, receiver: string, cursor: PullCursor | undefined) => void;
 }
 
 export function defaultPullCursorPath(): string {
@@ -48,7 +53,8 @@ export function defaultPullCursorPath(): string {
 
 interface PullCursorFile {
   version: 1;
-  cursors: Record<string, { receiver: string; after: string }>;
+  /** Files from before sender binding omit senderHostId. Those entries are ignored on read. */
+  cursors: Record<string, { receiver: string; after: string; senderHostId?: string }>;
 }
 
 function readCursorFile(path: string): PullCursorFile {
@@ -70,17 +76,19 @@ export function filePullCursorStore(path: string = defaultPullCursorPath()): Pul
   return {
     get: (entry, receiver) => {
       const saved = readCursorFile(path).cursors[entry];
-      return saved && saved.receiver === receiver && typeof saved.after === "string" ? saved.after : undefined;
+      return saved && saved.receiver === receiver && typeof saved.after === "string" && saved.after !== ""
+        && typeof saved.senderHostId === "string" && saved.senderHostId !== ""
+        ? { after: saved.after, senderHostId: saved.senderHostId } : undefined;
     },
-    set: (entry, receiver, after) => {
+    set: (entry, receiver, cursor) => {
       let file: PullCursorFile;
       try {
         file = readCursorFile(path);
       } catch {
         file = { version: 1, cursors: {} }; // an unreadable file is replaced
       }
-      if (after === undefined) delete file.cursors[entry];
-      else file.cursors[entry] = { receiver, after };
+      if (cursor === undefined) delete file.cursors[entry];
+      else file.cursors[entry] = { receiver, after: cursor.after, senderHostId: cursor.senderHostId };
       mkdirSync(dirname(path), { recursive: true });
       const tmp = join(dirname(path), `.queue-pull-cursors.json.tmp-${process.pid}`);
       writeFileSync(tmp, `${JSON.stringify(file, null, 2)}\n`, "utf-8");
@@ -214,7 +222,7 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
   const notes: string[] = [];
   const receiver = report.receiver;
   // Where the last pull stopped. A store that can't be read means the first page.
-  let saved: string | undefined;
+  let saved: PullCursor | undefined;
   let storeUnread = false;
   try {
     saved = deps.cursorStore.get(entry.id, receiver);
@@ -222,13 +230,16 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
     storeUnread = true;
     notes.push(`couldn't read where the last pull stopped (${(err as Error).message}); listed from the first page`);
   }
-  let cursor = saved;
+  let cursor = saved?.after;
+  // Until a first page answers, preserve a saved cursor after a transport failure.
+  let resumeSender = saved?.senderHostId ?? null;
   // The after id of the first page this pull hasn't finished: the next pull starts there. undefined: the first page.
   let resumeAfter: string | undefined;
   const remember = (): void => {
-    if (resumeAfter === saved && !storeUnread) return;
+    const next = resumeAfter && resumeSender ? { after: resumeAfter, senderHostId: resumeSender } : undefined;
+    if (next?.after === saved?.after && next?.senderHostId === saved?.senderHostId && !storeUnread) return;
     try {
-      deps.cursorStore.set(entry.id, receiver, resumeAfter);
+      deps.cursorStore.set(entry.id, receiver, next);
     } catch (err) {
       notes.push(`couldn't save where this pull stopped (${(err as Error).message}); the next pull may start from an earlier page`);
     }
@@ -276,8 +287,17 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
         : `the sender speaks ${parsed.protocol}, not ${QUEUE_PULL_PROTOCOL}; nothing there was accepted or cleared. Run one OpenRig version on both`);
     }
     if (!usable) return fail("unsupported", "the sender's answer is not a queue pull listing; nothing there was cleared");
+    const pageSender = typeof parsed!.senderHostId === "string" && parsed!.senderHostId ? parsed!.senderHostId : null;
     if (page === 1) {
-      report.senderHostId = typeof parsed!.senderHostId === "string" && parsed!.senderHostId ? parsed!.senderHostId : null;
+      if (cursor !== undefined && pageSender !== saved?.senderHostId) {
+        // A listing has no delivery side effects. Discard the stale page before accepting or acknowledging anything.
+        notes.push("the saved cursor belongs to a different sender; listed from the first page");
+        cursor = undefined;
+        page -= 1;
+        continue;
+      }
+      report.senderHostId = pageSender;
+      resumeSender = pageSender;
       // A sender that reports no host id can't be told from another, and no acknowledgement can be bound to it (#3269): each
       // item is delivered as its own row and isn't acknowledged, so the sender keeps it staged and each later pull
       // delivers it again, until the sender reports its id (its daemon sets it once it has started).
@@ -285,13 +305,9 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
       if (entry.hostId !== undefined && report.senderHostId !== entry.hostId) {
         report.configFinding = `entry '${entry.id}' declares hostId '${entry.hostId}', but the sender reported '${report.senderHostId ?? "no id"}'; this alone doesn't stop delivery, and items accepted here are attributed to '${entry.id}'`;
       }
-    } else {
-      // The first page's sender is this pull's sender. A page from another one is refused whole; the next pull starts
-      // at this page and takes the sender's id from its own first page.
-      const pageSender = typeof parsed!.senderHostId === "string" && parsed!.senderHostId ? parsed!.senderHostId : null;
-      if (pageSender !== report.senderHostId) {
-        return fail("failed", `page ${page} came from a sender reporting '${pageSender ?? "no id"}', not '${report.senderHostId ?? "no id"}' as the first page did; nothing on it was accepted or acknowledged`);
-      }
+    } else if (pageSender !== report.senderHostId) {
+      // Keep the unfinished page bound to the first page's sender. The next pull can reuse it only for that sender.
+      return fail("failed", `page ${page} came from a sender reporting '${pageSender ?? "no id"}', not '${report.senderHostId ?? "no id"}' as the first page did; nothing on it was accepted or acknowledged`);
     }
     const listed = parsed!.items as unknown[];
     report.listed += listed.length;
@@ -308,7 +324,7 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
     }
     resumeAfter = next;
     if (page >= PULL_MAX_PAGES) {
-      notes.push(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, and the next pull continues from there`);
+      notes.push(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, and the next pull ${resumeSender === null ? "starts from the first page" : "continues from there"}`);
       break;
     }
     cursor = next;

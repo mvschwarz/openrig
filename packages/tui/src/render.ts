@@ -845,6 +845,10 @@ function instanceContentLines(
   contentWidth: number,
   motion: MotionCtx,
 ): ContentLine[] {
+  if (host.pullReceiver) return wrapDetailLines([
+    { text: `${hostLabel(host)} · pull receiver` },
+    { text: "Queue items wait here for this receiver to pull." },
+  ], contentWidth);
   const lines = tabsLine(state, `instance ${hostLabel(host)}`);
   const scope = { kind: "instance", local: host === snap.hosts[0] } as const;
   if (state.viewTab === "health") return [...lines, { text: "" }, ...healthListLines(snap, scope, contentWidth)];

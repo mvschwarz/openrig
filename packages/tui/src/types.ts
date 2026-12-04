@@ -92,7 +92,7 @@ export interface RigNode {
 }
 
 export interface HostNode {
-  /** Stable transport key (`local` for this daemon); separate from display identity. */
+  /** Stable registry key (`local` for this daemon); separate from display identity. */
   id?: string;
   /** Stable host identity used by navigation and command targets. */
   name: string;
@@ -100,6 +100,8 @@ export interface HostNode {
   displayName?: string;
   /** true/false only when a probe answered; null keeps missing or unknown distinct. */
   reachable: boolean | null;
+  /** Address-less registry entry that can pull its staged queue rows. */
+  pullReceiver?: true;
   rigs: RigNode[];
   /** Roster members outside any terminal (assistants reaching the team over MCP) and their check-in, read from this
    *  daemon only. Absent when not read, or when the read failed. */

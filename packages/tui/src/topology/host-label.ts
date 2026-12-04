@@ -25,6 +25,7 @@ export function hostReachabilityLabel(host: HostNode): "reachable" | "unreachabl
 }
 
 export function hostReachabilitySuffix(host: HostNode): string {
+  if (host.pullReceiver) return " (pull receiver)";
   return host.reachable === true ? "" : ` (${hostReachabilityLabel(host)})`;
 }
 

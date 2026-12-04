@@ -329,6 +329,32 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     expect(row("other")).toContain("needs you");
   });
 
+  it("shows a pull receiver in topology without probing its rigs or showing it as reachable", async () => {
+    const responses = {
+      "/api/hosts": {
+        ownName: "localhost", selected: "local", hosts: [{ id: "team", status: "reachable" }],
+        pullReceivers: [{ id: "laptop", hostId: "host-laptop", queue_delivery: "pull" }],
+      },
+      "/api/queue/attention-aggregate": { items: [], hosts: [{ hostId: "laptop", status: "ok" }] },
+    };
+    const calls: string[] = [];
+    const snap = await hydrateSnapshot(fixtureClient({}, responses, calls), undefined, undefined, undefined, undefined, {
+      section: "topology", viewTab: "table", drill: [{ kind: "host", name: "laptop" }],
+    });
+    const view = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    view.dispatch({ type: "drill", resource: "host", name: "laptop" });
+    const screen = renderScreen(view.get(), snap, { cols: 180, rows: 80 }).lines.join("\n");
+
+    expect(snap.hosts.filter((host) => host.name === "laptop")).toEqual([
+      { id: "laptop", name: "laptop", reachable: null, pullReceiver: true, rigs: [] },
+    ]);
+    expect(snap.hosts.find((host) => host.name === "team")?.reachable).toBe(true);
+    expect(screen).toContain("laptop (pull receiver)");
+    expect(screen).toContain("Queue items wait here for this receiver to pull.");
+    expect(calls).toContain("/api/hosts");
+    expect(calls.some((path) => path.includes("?host=laptop"))).toBe(false);
+  });
+
   it("a drilled rig's Overview reads rig-status too, so its pod states say kept-down, not attention (#3395)", async () => {
     const responses = keptDownRig();
     responses["/api/rigs/01JRIG/nodes"] = responses["/api/rigs/01JRIG/nodes"].slice(0, 3);

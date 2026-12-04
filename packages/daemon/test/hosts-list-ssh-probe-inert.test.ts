@@ -113,6 +113,22 @@ afterEach(() => {
 });
 
 describe("GET /api/hosts status probes at inert external boundaries", () => {
+  it("lists pull receiver configuration separately from transport hosts and probes only the HTTP entry", async () => {
+    const receiver = { id: "laptop", hostId: "host-laptop", queue_delivery: "pull", notes: "Travel laptop" };
+    const host = { id: "team", transport: "http", url: "http://example.test:7433", queue_delivery: "pull" };
+    writeRegistry([receiver, host]);
+
+    const response = await app().request("/api/hosts");
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      ownName: "localhost", selected: "local",
+      hosts: [{ ...host, selected: false, status: "reachable" }], pullReceivers: [receiver],
+    });
+    expect(trace.execFileCalls).toEqual([]);
+    expect(trace.connects).toEqual([{ host: "example.test", port: 7433, timeout: 1500 }]);
+  });
+
   it("reports SSH entries unknown without invoking a process or opening a TCP socket", async () => {
     writeRegistry([
       { id: "devbox", transport: "ssh", target: "devbox", user: "ops" },
