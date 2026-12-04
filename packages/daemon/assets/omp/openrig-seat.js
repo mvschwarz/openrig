@@ -78,6 +78,27 @@ function stopReasonOf(messages) {
   return null;
 }
 
+/** The persisted entry id of the run's ending assistant message, read from OMP's session branch at agent_end. That
+ *  entry id is the one a usage entry for the same message carries, so the live report names a real turn identity
+ *  even though the live clock and the entry's own timestamp differ. Matching on the ending message's timestamp
+ *  keeps an older turn's entry from being attached when this run persisted no assistant message (a process error). */
+function endingAssistantEntryId(ctx, messages) {
+  try {
+    const ending = Array.isArray(messages) ? [...messages].reverse().find((m) => m && m.role === "assistant") : null;
+    if (!ending) return null;
+    const branch = ctx?.sessionManager?.getBranch?.();
+    if (!Array.isArray(branch)) return null;
+    for (let index = branch.length - 1; index >= 0; index--) {
+      const entry = branch[index];
+      if (!entry || entry.type !== "message" || !entry.message || entry.message.role !== "assistant") continue;
+      if (entry.message.timestamp !== ending.timestamp) continue;
+      return typeof entry.id === "string" && entry.id ? entry.id : null;
+    }
+  } catch {
+    // A branch that can't be read is no evidence of an identity; the report keeps the clock it always had.
+  }
+  return null;
+}
 /**
  * The seat's reporter: OMP's lifecycle events in, sidecar writes and daemon posts out. Everything it touches
  * outside the process is injected, so a test can drive it without OMP, a daemon or a clock.
@@ -366,9 +387,11 @@ export function createSeatReporter(options) {
       const reason = stopReasonOf(event?.messages);
       const marker = event?.willContinue === true ? (reason === "error" ? "retry" : null) : reason;
       if (["retry", "stop", "error", "aborted", "length"].includes(marker)) {
+        const turnEntryId = endingAssistantEntryId(ctx, event?.messages);
         void enqueue({ eventFamily: "turn_result", turnMarker: marker, sequence: ++turnResultSequence,
           sessionName: seat.sessionName, nodeId: seat.nodeId, generation: seat.generation,
-          runtime: "omp-tui", reporterId: turnResultReporterId, occurredAt: now() });
+          runtime: "omp-tui", reporterId: turnResultReporterId, occurredAt: now(),
+          ...(turnEntryId ? { turnEntryId } : {}) });
       }
       // Not a settle: OMP continues on its own, or a background job will resume the session.
       if (event?.willContinue === true) {

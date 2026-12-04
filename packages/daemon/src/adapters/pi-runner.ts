@@ -1,5 +1,5 @@
 import type { PiManagedRequest } from "./pi-runner-protocol.js";
-import { PiTurnResults, type TurnMarker } from "./pi-turn-results.js";
+import { PiTurnResults, type TurnResult } from "./pi-turn-results.js";
 // OPR.0.4.6.PI1 — the pane-hosted pi-runner (compiled entry in the daemon dist).
 //
 // The runner is what makes a Pi seat behave like a normal OpenRig tmux seat
@@ -1619,8 +1619,9 @@ export class RunnerCore {
   private readonly pendingTurnResults: Record<string, unknown>[] = [];
   private postingTurnResults = false;
 
-  private postTurnResult(marker: TurnMarker | null): void {
-    if (!marker || !this.identity.generation) return;
+  private postTurnResult(result: TurnResult | null): void {
+    if (!result || !this.identity.generation) return;
+    const { marker, entryId } = result;
     if (this.pendingTurnResults.length >= MAX_PENDING_TURN_RESULTS) {
       this.diag(`[${this.runtime}-runner] turn-result backlog full; could not retain a new ${marker} report`);
       void this.retryTurnResults();
@@ -1629,6 +1630,7 @@ export class RunnerCore {
     this.pendingTurnResults.push({ eventFamily: "turn_result", turnMarker: marker, sequence: ++this.turnResultSequence,
       sessionName: this.identity.sessionName, nodeId: this.identity.nodeId ?? null,
       generation: this.identity.generation, runtime: this.runtime, occurredAt: this.io.now(),
+      ...(entryId ? { turnEntryId: entryId } : {}),
       ...(this.identity.runId ? { runId: this.identity.runId } : { reporterId: this.turnResultReporterId }) });
     void this.retryTurnResults();
   }

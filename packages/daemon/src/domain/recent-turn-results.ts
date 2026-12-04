@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
 import type { TurnMarker } from "../adapters/pi-turn-results.js";
@@ -19,16 +20,33 @@ export function classifyStopReason(value: unknown): Outcome | null {
   }
 }
 
-type Row = { readonly sequence: number; readonly source: Source; readonly at: string; readonly marker: TurnMarker; readonly episode: number | null };
-type Report = Omit<Row, "episode" | "source"> & {
+type Row = { readonly sequence: number; readonly source: Source; readonly at: string; readonly marker: TurnMarker;
+  readonly episode: number | null; readonly entryId: string | null };
+type Report = Omit<Row, "episode" | "source" | "entryId"> & {
   readonly source: Exclude<Source, "pi-usage">;
   readonly nodeId: string;
   readonly generation: string;
   readonly reporterId?: string;
+  readonly entryId?: string;
 };
 
+/**
+ * A failure episode's identity. Pi's usage entry for a turn keeps the id of the assistant message entry the live
+ * report saw end, and the two sources' timestamps never agree in production (the live report is stamped at turn
+ * end, the usage entry with Pi's own entry time). The entry id is therefore the only stable join: hashing it into
+ * the integer episode key lets the live notice and a later usage reconcile converge on the SAME episode, and lets
+ * two separate turns stay separate. A turn with no entry id keeps the sequence-based key it always had.
+ */
+function episodeKey(nodeId: string, generation: string, entryId: string): number {
+  return createHash("sha256").update(`${nodeId}\u0000${generation}\u0000${entryId}`).digest().readUIntBE(0, 6);
+}
+
+function rowEpisodeKey(row: Row, nodeId: string, generation: string | null): number {
+  return row.entryId ? episodeKey(nodeId, generation ?? "", row.entryId) : row.episode ?? row.sequence;
+}
+
 export function recordTurnResult(db: Database.Database, report: Report): void {
-  const { nodeId, generation, sequence: reporterSequence, source, at, marker, reporterId = "" } = report;
+  const { nodeId, generation, sequence: reporterSequence, source, at, marker, reporterId = "", entryId } = report;
   db.transaction(() => {
     const previous = db.prepare(`SELECT sequence, episode, reporter_id AS reporterId, reporter_sequence AS reporterSequence,
       observed_at AS at FROM seat_turn_results WHERE node_id = ? AND generation = ?
@@ -41,9 +59,13 @@ export function recordTurnResult(db: Database.Database, report: Report): void {
       WHERE node_id = ? AND generation = ? AND reporter_id = ?`).get(nodeId, generation, reporterId))) return;
     // Keep episode keys monotonic across reporters, including ones from before the migration.
     const sequence = Math.max((previous?.sequence ?? 0) + 1, reporterSequence);
-    const episode = outcome === "succeeded" ? null : previous?.episode ?? (outcome === "failed" ? sequence : null);
-    db.prepare(`INSERT INTO seat_turn_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(nodeId, generation, sequence, source, at, marker, episode, reporterId, reporterSequence);
+    const episode = outcome === "succeeded" ? null
+      : outcome === "failed"
+        ? (entryId ? episodeKey(nodeId, generation, entryId) : previous?.episode ?? sequence)
+        : previous?.episode ?? null;
+    db.prepare(`INSERT INTO seat_turn_results (node_id, generation, sequence, source, observed_at, marker, episode,
+      reporter_id, reporter_sequence, entry_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(nodeId, generation, sequence, source, at, marker, episode, reporterId, reporterSequence, entryId ?? null);
     db.prepare(`DELETE FROM seat_turn_results WHERE node_id = ? AND (generation <> ? OR sequence < COALESCE((
       SELECT sequence FROM seat_turn_results WHERE node_id = ? AND generation = ? ORDER BY sequence DESC LIMIT 1 OFFSET ?), 0))`)
       .run(nodeId, generation, nodeId, generation, LIMIT - 1);
@@ -53,23 +75,28 @@ export function recordTurnResult(db: Database.Database, report: Report): void {
 }
 
 export function parseTurnResult(body: Record<string, unknown>, source: Report["source"]) {
-  const { generation, sequence, occurredAt, turnMarker: marker, runId, reporterId } = body;
+  const { generation, sequence, occurredAt, turnMarker: marker, runId, reporterId, turnEntryId } = body;
   if (typeof generation !== "string" || typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 1
     || typeof occurredAt !== "string" || !Number.isFinite(Date.parse(occurredAt))) return null;
   if (marker !== "stop" && marker !== "error" && marker !== "aborted" && marker !== "length"
     && marker !== "retry" && marker !== "process-error") return null;
+  if (turnEntryId !== undefined && typeof turnEntryId !== "string") return null;
   const reporter = typeof runId === "string" ? runId : typeof reporterId === "string" ? reporterId : undefined;
-  return { generation, sequence, source, at: new Date(occurredAt).toISOString(), marker, reporterId: reporter } satisfies Omit<Report, "nodeId">;
+  const entryId = typeof turnEntryId === "string" && turnEntryId ? turnEntryId : undefined;
+  return { generation, sequence, source, at: new Date(occurredAt).toISOString(), marker, reporterId: reporter,
+    ...(entryId ? { entryId } : {}) } satisfies Omit<Report, "nodeId">;
 }
 
 export function readTurnResults(db: Database.Database, nodeId: string, generation: string | null, piBootAt?: string) {
   let rows: Row[] = [];
   if (generation) {
-    rows = db.prepare(`SELECT sequence, source, observed_at AS at, marker, episode FROM seat_turn_results
-      WHERE node_id = ? AND generation = ? ORDER BY sequence DESC LIMIT ?`).all(nodeId, generation, LIMIT) as Row[];
+    rows = db.prepare(`SELECT sequence, source, observed_at AS at, marker, episode, entry_id AS entryId
+      FROM seat_turn_results WHERE node_id = ? AND generation = ? ORDER BY sequence DESC LIMIT ?`)
+      .all(nodeId, generation, LIMIT) as Row[];
     if (piBootAt && hasPiUsageEntriesTable(db)) {
-      const usage = db.prepare(`SELECT -id AS sequence, 'pi-usage' AS source, entry_timestamp AS at, stop_reason AS marker, NULL AS episode
-        FROM pi_usage_entries WHERE node_id = ? AND occupant_generation = ? AND origin = 'own' AND kind = 'assistant'
+      const usage = db.prepare(`SELECT -id AS sequence, 'pi-usage' AS source, entry_timestamp AS at, stop_reason AS marker,
+        NULL AS episode, entry_id AS entryId FROM pi_usage_entries
+        WHERE node_id = ? AND occupant_generation = ? AND origin = 'own' AND kind = 'assistant'
         AND seat_session = (SELECT session_name FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1)
         AND entry_timestamp > strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND stop_reason IN ('stop', 'error', 'length', 'aborted')
         ORDER BY entry_timestamp DESC, id DESC LIMIT ?`).all(nodeId, generation, nodeId, piBootAt, LIMIT) as Row[];
@@ -80,25 +107,31 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
           && ordered.slice(0, i).reverse().find(r => r.source !== "pi-usage" || r.marker === "stop")?.marker !== "retry"));
     }
   }
+  // One turn can be reported by both the live reporter and Pi's usage entries: they share the ending assistant
+  // entry id, never a timestamp. Keep one record per entry id, preferring the live one, so a turn counts once
+  // and its episode never depends on arrival order. Records without an id are never merged with each other.
+  const keptByEntry = new Map<string, Row>();
+  for (const row of rows) {
+    if (!row.entryId) continue;
+    const existing = keptByEntry.get(row.entryId);
+    if (!existing || (existing.source === "pi-usage" && row.source !== "pi-usage")) keptByEntry.set(row.entryId, row);
+  }
+  rows = rows.filter(row => !row.entryId || keptByEntry.get(row.entryId) === row);
   let episode: number | null = null;
   for (const row of [...rows].reverse()) {
     const outcome = classifyStopReason(row.marker);
     if (outcome === "succeeded") episode = null;
-    else if (outcome === "failed") episode ??= row.episode ?? row.sequence;
+    // Each identity-bearing failed turn is its own episode, so a later failure (a new turn) supersedes rather
+    // than reusing the older key. Legacy rows without an id keep the stored episode a retry chain shares.
+    else if (outcome === "failed") episode = rowEpisodeKey(row, nodeId, generation);
     else if (row.episode !== null && row === rows.at(-1)) episode = row.episode;
   }
   rows = rows.slice(0, LIMIT);
-  const reported = rows.flatMap(({ source, at, marker }) => {
+  const reported = rows.flatMap(({ source, at, marker, entryId }) => {
     const outcome = classifyStopReason(marker);
-    return outcome ? [{ outcome, source, at, marker }] : [];
+    return outcome ? [{ outcome, source, at, marker, entryId }] : [];
   });
-  // One turn can be reported by both the live reporter and Pi's usage entries: they share the
-  // turn's timestamp and marker. Keep the live record and drop the usage duplicate, so a turn
-  // counts once; two records from the SAME source at the same instant still count separately.
-  const liveTurnKeys = new Set(reported.filter(attempt => attempt.source !== "pi-usage")
-    .map(attempt => `${attempt.at}\u0000${attempt.marker}`));
-  const attempts = reported.filter(attempt => attempt.source !== "pi-usage"
-    || !liveTurnKeys.has(`${attempt.at}\u0000${attempt.marker}`));
+  const attempts = reported.map(({ entryId: _entryId, ...attempt }) => attempt);
   const latest = attempts[0];
   const counts = { failed: 0, succeeded: 0, stopped: 0 };
   for (const { outcome } of attempts) counts[outcome === "retrying" ? "failed" : outcome]++;
