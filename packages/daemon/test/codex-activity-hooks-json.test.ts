@@ -704,3 +704,81 @@ describe("Codex activity source selection carries OpenRig's choices", () => {
     expect(m.store[CONFIG]).toBe(config);expect(m.store[HOOKS]).toBe(json);expect(warning).toHaveBeenCalled();
   });
 });
+
+
+describe("activity source migration failures", () => {
+  it.each([false, true])("provisions static TOML arrays (moving JSON: %s)", moving => {
+    const person = '[hooks]\nStop = [\n  { hooks = [{ type = "command", command = "echo static person", timeout = 10 }] },\n]\n';
+    const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: person,
+      ...(moving ? { [HOOKS]: JSON.stringify({ hooks: { Stop: [ours()] } }) } : {}) });
+    const a = adapter(m.fs); a.ensureCodexActivityHooks();
+    const doc = parseToml(m.store[CONFIG]!);
+    expect((doc.hooks as { Stop: unknown[] }).Stop).toEqual([
+      { hooks: [{ type: "command", command: "echo static person", timeout: 10 }] },
+      { hooks: [{ type: "command", command: `node "${RELAY}"`, timeout: 5 }] },
+    ]);
+    if (moving) expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toBeUndefined();
+    const written = m.writes.length; a.ensureCodexActivityHooks(); expect(m.writes).toHaveLength(written);
+    a.removeCodexActivityHooks();
+    expect((parseToml(m.store[CONFIG]!).hooks as { Stop: unknown[] }).Stop).toEqual([
+      { hooks: [{ type: "command", command: "echo static person", timeout: 10 }] },
+    ]);
+  });
+
+  it("keeps the source when a complete destination cannot be validated", () => {
+    const config = 'features = true\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo person"\n';
+    const json = JSON.stringify({ hooks: { Stop: [ours()] } });
+    const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: config, [HOOKS]: json });
+    adapter(m.fs).ensureCodexActivityHooks();
+    expect(m.store[HOOKS]).toBe(json);
+    expect(m.store[CONFIG]).toBe(config);
+  });
+
+  it("restores the prior parked record if inline removal cannot be written", () => {
+    const m = mockCodexFs({ [RELAY]: "// relay" }); const a = adapter(m.fs); a.ensureCodexActivityHooks();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${CONFIG}:stop:0:0"]\n`, `[hooks.state."${CONFIG}:stop:0:0"]\nenabled = false\n`);
+    const original = m.store[CONFIG];
+    const saved = '{"schema":1,"disabledEvents":["PermissionRequest"]}\n'; m.store[DISABLES] = saved;
+    vi.spyOn(m.fs, "writeFile").mockImplementation((file, content) => {
+      if (file === CONFIG) throw new Error("fixture config write failure");
+      m.store[file] = content;
+    });
+    try { a.removeCodexActivityHooks(); } catch { /* Config failure may be reported to the caller. */ }
+    expect(m.store[CONFIG]).toBe(original);
+    expect(m.store[DISABLES]).toBe(saved);
+  });
+
+  it("keeps only choices whose JSON groups were removed when the config write fails", () => {
+    const m = mockCodexFs({ [RELAY]: "// relay" }); const a = adapter(m.fs); a.ensureCodexActivityHooks();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${CONFIG}:session_start:0:0"]\n`, `[hooks.state."${CONFIG}:session_start:0:0"]\nenabled = false\n`)
+      + `\n[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n`;
+    m.store[HOOKS] = JSON.stringify({ hooks: { Stop: [ours()] } });
+    vi.spyOn(m.fs, "writeFile").mockImplementation((file, content) => {
+      if (file === CONFIG) throw new Error("fixture config write failure");
+      m.store[file] = content;
+    });
+    try { a.removeCodexActivityHooks(); } catch { /* JSON was removed, config was not. */ }
+    expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toBeUndefined();
+    expect(JSON.parse(m.store[DISABLES]!).disabledEvents).toEqual(["Stop"]);
+  });
+});
+
+
+describe("static hook key spellings", () => {
+  it.each([
+    '[hooks]\n"Stop" = [{ hooks = [{ type = "command", command = "echo static" }] }]\n',
+    'hooks.Stop = [{ hooks = [{ type = "command", command = "echo static" }] }]\n',
+    "[hooks]\n'Stop' = [\n# person's array comment\n{ hooks = [{ type = 'command', command = 'echo static' }] }\n]\n",
+    '[hooks]\nStop = []\n',
+  ])("keeps static event values while adding its own hooks: %s", config => {
+    const before = (parseToml(config).hooks as { Stop: unknown[] }).Stop;
+    const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: config, ...(before.length ? { [HOOKS]: '{"hooks":{}}' } : {}) });
+    const a = adapter(m.fs); a.ensureCodexActivityHooks();
+    expect((parseToml(m.store[CONFIG]!).hooks as { Stop: unknown[] }).Stop).toEqual([
+      ...before, { hooks: [{ type: "command", command: `node "${RELAY}"`, timeout: 5 }] },
+    ]);
+    const saved = m.store[CONFIG]; a.ensureCodexActivityHooks(); expect(m.store[CONFIG]).toBe(saved);
+    a.removeCodexActivityHooks();
+    expect((parseToml(m.store[CONFIG]!).hooks as { Stop?: unknown[] } | undefined)?.Stop ?? []).toEqual(before);
+  });
+});

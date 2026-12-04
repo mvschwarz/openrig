@@ -11,7 +11,7 @@ import os from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
 import { readNativeProcessLaunches } from "../domain/native-process-arguments.js";
-import { parse as parseToml } from "smol-toml";
+import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { isMissingTmuxServer, type TmuxAdapter } from "./tmux.js";
 import { tmuxAttachCommand } from "./tmux-server.js";
 import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
@@ -871,6 +871,17 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         ? openRigInlineGroupIndex(inline, event) >= 0
         : document.hooks[event]?.some(isOpenRigActivityGroup));
       if (moving) {
+        // A move must not discard working hooks before the complete destination (including trust) parses.
+        try {
+          if (useJson) {
+            if (!this.ensureCodexJsonActivityHooks(existing, configPath, hooksPath, relay, true)) return;
+          } else {
+            this.prepareCodexInlineActivityHooks(existing, configPath, relay, this.readParkedActivityHookDisables(configPath));
+          }
+        } catch (err) {
+          console.error(`[openrig] codex activity hooks kept in their previous source: ${(err as Error).message}`);
+          return;
+        }
         // Reuse removal's capture and positional-state move (#4269), only for the source we leave.
         // The destination's explicit choice stays there and wins over a carried disable.
         this.removeCodexActivityHooksFromSource(home, useJson ? "inline" : "json");
@@ -893,29 +904,27 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         return;
       }
     }
-    const withHooks = upsertCodexActivityHooks(existing, relay);
-    if (!changesOnlyOpenRigActivityHooks(existing, withHooks, `node "${relay}"`)) {
-      console.error(`[openrig] codex activity hooks skipped: ${configPath} can't be read as TOML, or writing OpenRig's hooks would change anything else; left untouched`);
+    const remainingDisables = this.readParkedActivityHookDisables(configPath);
+    let config: string;
+    try { config = this.prepareCodexInlineActivityHooks(existing, configPath, relay, remainingDisables); }
+    catch (err) {
+      console.error(`[openrig] codex activity hooks skipped: ${configPath}: ${(err as Error).message}; left untouched`);
       return;
     }
-    if (withHooks !== existing) {
+    if (config !== existing) {
       this.fs.mkdirp(nodePath.dirname(configPath));
-      this.writeCodexConfig(configPath, withHooks);
-    }
-    // OPR.0.4.3.33 hook-trust-autoclear — pre-write Codex's OWN hook trust record
-    // ([hooks.state."<key>"] trusted_hash) for exactly our 4 authored hooks, on the SAME
-    // seam that provisions them, so the daemon's unmanaged inline hooks are trusted from
-    // clean config on EVERY path a fresh Codex process reads config (launch/adopt/reconcile)
-    // — without a blanket native trust keystroke. If native identity/hash semantics
-    // change, the remaining review is surfaced for a decision. Idempotent
-    // + non-clobbering; only touches our four hooks' source aliases. See applyCodexActivityHookTrust below.
-    const remainingDisables = this.readParkedActivityHookDisables(configPath);
-    const trusted = this.applyCodexActivityHookTrust(withHooks, configPath, relay, remainingDisables);
-    if (trusted !== withHooks) {
-      this.fs.mkdirp(nodePath.dirname(configPath));
-      this.writeCodexConfig(configPath, trusted);
+      this.writeCodexConfig(configPath, config);
     }
     this.writeParkedActivityHookDisables(configPath, remainingDisables);
+  }
+
+  /** Build and validate the whole inline destination before either source is changed. */
+  private prepareCodexInlineActivityHooks(existing: string, configPath: string, relay: string, remainingDisables: Set<string>): string {
+    const withHooks = upsertCodexActivityHooks(existing, relay);
+    if (!changesOnlyOpenRigActivityHooks(existing, withHooks, `node "${relay}"`)) {
+      throw new Error("writing OpenRig's hooks would change other settings or produce unreadable TOML");
+    }
+    return this.applyCodexActivityHookTrust(withHooks, configPath, relay, remainingDisables);
   }
 
   /**
@@ -925,13 +934,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * in either file, stay where they are. Trust is written for exactly our groups, keyed by the hooks.json path. A file
    * OpenRig can't read as hooks is left untouched, with a warning.
    */
-  private ensureCodexJsonActivityHooks(existing: string, configPath: string, hooksPath: string, relay: string): void {
+  private ensureCodexJsonActivityHooks(existing: string, configPath: string, hooksPath: string, relay: string, validateOnly = false): boolean {
     const original = this.fs.readFile(hooksPath);
     let document: { hooks: Record<string, unknown[]> };
     try { document = parseCodexHooksJson(original); }
     catch (err) {
       console.error(`[openrig] codex activity hooks skipped: ${hooksPath} can't be read as hooks (${(err as Error).message}); left untouched`);
-      return;
+      return false;
     }
     const command = `node "${relay}"`;
     const keySources = codexHookSourcePaths(hooksPath);
@@ -942,9 +951,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     try { before = parseToml(existing); expected = parseToml(stripped) as { hooks?: { state?: CodexHookState } }; }
     catch (err) {
       console.error(`[openrig] codex activity hooks skipped: ${configPath} can't be read as TOML (${(err as Error).message}); left untouched`);
-      return;
+      return false;
     }
-    if (!expected) return;
+    if (!expected) return false;
     const inlineSources = codexHookSourcePaths(configPath);
     const beforeState = codexHookStateOf(before);
     let config = stripped;
@@ -974,8 +983,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       if (!sameToml(parseToml(config), expected)) throw new Error("its trust records couldn't be written exactly");
     } catch (err) {
       console.error(`[openrig] codex activity hooks skipped: ${configPath}: ${(err as Error).message}; left untouched`);
-      return;
+      return false;
     }
+    if (validateOnly) return true;
     const json = `${JSON.stringify(document, null, 2)}\n`;
     if (json !== original) this.writeCodexConfig(hooksPath, json);
     if (config !== existing) {
@@ -983,6 +993,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       this.writeCodexConfig(configPath, config);
     }
     this.writeParkedActivityHookDisables(configPath, new Set());
+    return true;
   }
 
   /**
@@ -1188,7 +1199,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   private removeCodexActivityHooksFromSource(home: string | undefined, source: "inline" | "json" | "both"): void {
     const configPath = this.resolveCodexConfigPath(home);
     const hooksPath = nodePath.join(nodePath.dirname(configPath), "hooks.json");
-    const existing = this.fs.exists(configPath) ? this.fs.readFile(configPath) : null;
+    let existing = this.fs.exists(configPath) ? this.fs.readFile(configPath) : null;
     const current = this.activityRelayPath ? `node "${this.activityRelayPath}"` : undefined;
     let updated = existing === null ? null : source === "json" ? existing : stripCodexActivityHooks(existing, current);
     if (existing !== null && updated !== existing && !changesOnlyOpenRigActivityHooks(existing, updated!, current)) {
@@ -1200,6 +1211,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // Stripping an inline group also frees its native position. Move later
       // groups' state with them, rather than leaving our disable for a new user hook.
       try {
+        const parkedPath = nodePath.join(nodePath.dirname(configPath), ".openrig-activity-hook-disables.json");
+        const savedParked = readOwnedCodexRecord(parkedPath);
         const before = parseToml(existing) as { hooks?: Record<string, unknown> };
         const expected = parseToml(updated) as { hooks?: Record<string, unknown> };
         const beforeState = codexHookStateOf(before);
@@ -1222,7 +1235,14 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         if (!this.writeParkedActivityHookDisables(configPath, nextParked) && nextParked.size > 0) {
           throw new Error("the captured disable could not be saved");
         }
+        try { this.writeCodexConfig(configPath, config); }
+        catch (error) {
+          // These inline groups are still live. Their newly captured disables must not outlive a failed removal.
+          writeOwnedCodexRecord(parkedPath, savedParked);
+          throw error;
+        }
         parked = nextParked;
+        existing = config;
         updated = config;
       } catch (err) {
         console.error(`[openrig] codex activity hook removal skipped for ${configPath}: ${(err as Error).message}; left untouched`);
@@ -2935,7 +2955,47 @@ function parseParkedActivityHookDisables(saved: string): Set<string> {
  * runs the hook under. No matcher (verified on 0.139: no-matcher fires for every
  * turn-scope event).
  */
+/** Static event arrays cannot be extended with [[hooks.Event]]. Convert just those assignments to table arrays. */
+function expandStaticCodexHookArrays(content: string): string {
+  let before: { hooks?: Record<string, unknown> };
+  try { before = parseToml(content); } catch { return content; }
+  const lines = content.split("\n");
+  const topLevel = lineStartsAtDocumentLevel(content);
+  let table: string[] = [];
+  const converted: Record<string, unknown> = {};
+  const expected = parseToml(content) as { hooks?: Record<string, unknown> };
+  const removed = new Set<number>();
+  for (let at = 0; at < lines.length; at++) {
+    if (!topLevel[at]) continue;
+    const line = lines[at]!;
+    const header = tomlTableHeaderPath(line) ?? tomlArrayTableHeaderPath(line);
+    if (header) { table = header; continue; }
+    // Parse the key rather than guessing how the person quoted or dotted it.
+    const equals = line.indexOf("=");
+    if (equals < 0) continue;
+    let key: unknown;
+    try { key = parseToml(`${line.slice(0, equals)} = true`); } catch { continue; }
+    const keys: string[] = [];
+    while (key && typeof key === "object" && Object.keys(key).length === 1) {
+      const name = Object.keys(key)[0]!; keys.push(name); key = (key as Record<string, unknown>)[name];
+    }
+    const path = [...table, ...keys];
+    if (path.length !== 2 || path[0] !== "hooks" || !(OPENRIG_ACTIVITY_HOOK_EVENTS as readonly string[]).includes(path[1]!)) continue;
+    const event = path[1]!;
+    if (!Array.isArray(before.hooks?.[event])) continue;
+    if (before.hooks[event].length > 0) converted[event] = before.hooks[event];
+    else delete expected.hooks![event];
+    let end = at + 1;
+    while (end < lines.length && !topLevel[end]) end++;
+    for (let row = at; row < end; row++) removed.add(row);
+  }
+  if (removed.size === 0) return content;
+  const next = `${lines.filter((_, at) => !removed.has(at)).join("\n").trimEnd()}\n\n${Object.keys(converted).length > 0 ? stringifyToml({ hooks: converted }) : ""}`;
+  try { return sameToml(withoutEmptyHookTables(parseToml(next)), withoutEmptyHookTables(expected)) ? next : content; } catch { return content; }
+}
+
 function upsertCodexActivityHooks(content: string, relayPath: string): string {
+  content = expandStaticCodexHookArrays(content);
   const command = `'node "${relayPath}"'`;
   const stanzas = OPENRIG_ACTIVITY_HOOK_EVENTS
     .map((ev) => `[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${command}\ntimeout = 5`)
