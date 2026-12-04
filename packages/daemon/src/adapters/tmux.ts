@@ -2087,14 +2087,23 @@ export class TmuxAdapter {
    * gone; only this does. `list-panes` is the read, because `display-message` prints an empty value, and exits 0, for
    * a pane or window that doesn't exist. `absent` needs tmux's own can't-find answer; no server or socket is
    * `transport_unavailable`, which proves nothing either way. Anything else rethrows.
+   * With the server the id was read on (pid and start time), tmux checks the server and reads the id in one command:
+   * another server can't show that id gone, so it answers `transport_unavailable`, never `absent`.
    */
-  async probeTarget(target: string): Promise<SessionProbe> {
+  async probeTarget(target: string, server?: { pid: string; start: string }): Promise<SessionProbe> {
     if (!/^[%@]\d+$/.test(target)) throw new Error(`probeTarget takes a pane (%N) or window (@N) id, not '${target}'`);
     const startedIn = this.readServerEpoch();
+    const changed = "openrig-probe-server-changed";
     try {
-      await this.run(["tmux", "list-panes", "-t", target, "-F", "#{pane_id}"],
-        `tmux list-panes -t ${shellQuote(target)} -F "#{pane_id}"`);
+      const out = await this.run(server
+        ? ["tmux", "if-shell", "-F", `#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}`,
+          `list-panes -t '${target}'`, `display-message -p ${changed}`]
+        : ["tmux", "list-panes", "-t", target, "-F", "#{pane_id}"],
+        server ? undefined : `tmux list-panes -t ${shellQuote(target)} -F "#{pane_id}"`);
       this.noteServer({ reachable: true }, startedIn);
+      if (server && out.includes(changed)) {
+        return { state: "transport_unavailable", cause: `the tmux server that held ${target} was replaced, so this one can't show whether it's gone` };
+      }
       return { state: "present" };
     } catch (err) {
       const error = tmuxReportedError(err);
@@ -3354,12 +3363,14 @@ export class TmuxAdapter {
   }
 
   /** Stop pipe-pane on a session or pane. With the pane's server (pid and start time, as `paneTerminal` reads them), tmux
-   *  checks and stops in one command, so a pane id that a replaced server gave another session's pane is left alone. */
+   *  checks the server and stops in one command, so a pane id that a replaced server gave another session's pane is left
+   *  alone. The check reads the server itself, not the pane, so another server answers `guard_target_changed` whether or
+   *  not it has a pane with that id. */
   async stopPipePane(sessionName: string, server?: { pid: string; start: string }): Promise<TmuxResult> {
     const target = exactTarget(sessionName, "pane");
     const changed = "openrig-stop-target-changed";
     const argv = server
-      ? ["tmux", "if-shell", "-F", "-t", target, `#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}`,
+      ? ["tmux", "if-shell", "-F", `#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}`,
         `pipe-pane -t '${target}'`, `display-message -p ${changed}`]
       : ["tmux", "pipe-pane", "-t", target];
     try {

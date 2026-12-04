@@ -131,6 +131,7 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   await a.probeSession(SESSION);
   await a.hasSession(SESSION);
   await a.probeTarget("%1");
+  await a.probeTarget("%1", { pid: "4242", start: "1700000000" }); // a pane's probe held to its server (if-shell -F)
   await a.createSession(SESSION, "/w x", { PATH: "/a b:$HOME", Q: "it's" });
   await a.sendText(SESSION, "hello");
   await a.sendText(SESSION, "1", undefined, { bracketed: false });

@@ -56,8 +56,9 @@ export interface TerminalSubscriber {
 export interface BrokerTmux {
   humanInput?<T>(name: string, fn: () => Promise<T>): Promise<T>;
   hasSession(name: string): Promise<boolean>;
-  /** Whether a pane (`%N`) or window (`@N`) still exists, classified as probeSession classifies a session. */
-  probeTarget?(target: string): Promise<SessionProbe>;
+  /** Whether a pane (`%N`) or window (`@N`) still exists, classified as probeSession classifies a session. With `server`,
+   *  only that server can answer `absent`. */
+  probeTarget?(target: string, server?: { pid: string; start: string }): Promise<SessionProbe>;
   /** The panes of the session's current window, so the broker can name the pane its pipe runs on. When it's offered and
    *  names no active pane, a later stop can't be verified. Without it (other embedders), the pipe is targeted by session. */
   listPanes?(target: string): Promise<Array<{ id: string; active: boolean }>>;
@@ -752,7 +753,12 @@ export class TerminalSessionBroker {
       // named, nothing can prove the pipe gone, so the failure stays.
       const target = pane ?? this.sessionName;
       const result = await (this.pipeServer ? this.tmux.stopPipePane(target, this.pipeServer) : this.tmux.stopPipePane(target));
-      if (!result.ok && !(pane && (await this.tmux.probeTarget?.(pane))?.state === "absent")) throw new Error(`${result.code}: ${result.message}`);
+      // Another server answered: nothing it says, its pane's absence included, can show this pipe gone.
+      if (!result.ok && result.code === "guard_target_changed") throw new Error(`${result.code}: ${result.message}`);
+      // The pane's absence counts only from the server it was named on.
+      if (!result.ok && !(pane && this.pipeServer && (await this.tmux.probeTarget?.(pane, this.pipeServer))?.state === "absent")) {
+        throw new Error(`${result.code}: ${result.message}`);
+      }
       // Stopped by session after the pane read failed: the session's active pane may not be the one the pipe started on.
       if (this.pipePaneUnknown) throw new Error("its pane couldn't be named when the pipe started, so a stop by session can't show the pipe's own pane stopped");
       this.onCleanup?.(resource, null);

@@ -214,6 +214,31 @@ describe("terminal cleanup error boundaries", () => {
     expect(result.tmuxClosed).toBe(true); // later cleanup still runs
   });
 
+  it("keeps a mismatched-server stop failed even when the current server reads the pane absent", async () => {
+    const f = fixture("false");
+    const probes: Array<[string, unknown]> = [];
+    f.tmux.listPanes = async () => [{ id: "%8", active: true }];
+    f.tmux.stopPipePane = async (target) => ({ ok: false, code: "guard_target_changed", message: `${target} is no longer that pane on the tmux server it was read from` });
+    f.tmux.probeTarget = async (target, server) => { probes.push([target, server]); return { state: "absent" }; };
+    await f.registry.attach("mismatch-absent-fixture", f.sub);
+    const result = await shutdown(f.registry);
+    expect(result.receipt.outcome).toBe("failed");
+    expect(result.receipt.failures[0].error).toContain("guard_target_changed");
+    expect(result.markClean).toBe(false);
+    expect(probes).toEqual([]); // another server's answer can't discharge this stop, so it isn't asked
+  });
+
+  it("asks only the pane's own server whether the pane is gone after a failed stop", async () => {
+    const f = fixture("false"); // the stop fails
+    const probes: Array<[string, unknown]> = [];
+    f.tmux.listPanes = async () => [{ id: "%8", active: true }];
+    f.tmux.probeTarget = async (target, server) => { probes.push([target, server]); return { state: "absent" }; };
+    await f.registry.attach("own-server-probe-fixture", f.sub);
+    const result = await shutdown(f.registry);
+    expect(probes).toEqual([["%8", { pid: "4100", start: "1700000000" }]]);
+    expect(result.receipt.outcome).toBe("clean");
+  });
+
   it("counts the pane as unnamed when its server can't be read, so the stop by session stays unverified", async () => {
     const f = fixture("false");
     const targets: string[] = [];

@@ -144,6 +144,33 @@ describe.skipIf(!available)("terminal cleanup on a window linked into another se
     expect(result.later).toBe(true);
   });
 
+  it("keeps the stop failed when another server answers at the socket without that pane id, while the original keeps its pipe", async () => {
+    const adapter = new TmuxAdapter(exec);
+    await tmux("new-session", "-d", "-s", "filler", "sleep 600");
+    await tmux("new-session", "-d", "-s", "first", "sleep 600");
+    const pane = await tmux("display-message", "-p", "-t", "first", "#{pane_id}");
+    const socket = await tmux("display-message", "-p", "-t", "first", "#{socket_path}");
+    registry = new TerminalBrokerRegistry(adapter, { livenessMs: 60_000 });
+    await registry.attach("first", { send() {}, close() {} });
+    const moved = `${socket}.original`;
+    fs.renameSync(socket, moved); // the original server keeps running, reachable only at the moved socket
+    const original = async (...args: string[]) => (await pexec("tmux", ["-S", moved, "-f", "/dev/null", ...args], { env })).stdout.trim();
+    try {
+      await tmux("new-session", "-d", "-s", "keeper", "sleep 600"); // a new server at the socket, with no pane of that id
+      expect((await tmux("list-panes", "-a", "-F", "#{pane_id}")).split("\n")).not.toContain(pane);
+      expect(await original("display-message", "-p", "-t", pane, "#{pane_pipe}")).toBe("1");
+      const result = await shutdown(registry);
+      expect(await original("display-message", "-p", "-t", pane, "#{pane_pipe}")).toBe("1"); // the pipe still runs there
+      expect(result.receipt.outcome).toBe("failed");
+      expect(result.receipt.failures[0].error).toContain("guard_target_changed");
+      expect(result.markClean).toBe(false);
+      expect(result.later).toBe(true);
+    } finally {
+      await original("kill-server").catch(() => {});
+      fs.rmSync(moved, { force: true });
+    }
+  });
+
   it("accepts the cleanup when the pane and window are truly gone with their last session", async () => {
     const adapter = new TmuxAdapter(exec);
     const { window } = await linkedWindow();
