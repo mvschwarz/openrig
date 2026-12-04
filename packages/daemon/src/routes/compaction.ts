@@ -8,6 +8,8 @@ import type { ContextUsageStore } from "../domain/context-usage-store.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import type { PiCompactionService } from "../domain/pi-compaction-service.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
+import { packetRetention } from "../domain/compaction-packet-retention.js";
+import { getOpenRigHome } from "../openrig-compat.js";
 
 /**
  * OPR.0.4.3.14 — manual configurable compaction trigger route.
@@ -21,9 +23,78 @@ import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
  * The enforcer owns the reject reasons (non-Claude / no-usage) so there is one
  * source of truth for the guided-sequence contract.
  */
-export function compactionRoutes(opts?: { bearerToken?: string | null }): Hono {
+export function compactionRoutes(opts?: { bearerToken?: string | null; home?: string }): Hono {
   const router = new Hono();
   router.use("*", authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null, diagnosticContext: "terminal" }));
+
+  // #4249: restore-packet claims and the opt-in packet limit. Nothing here runs on its own: a limit is given on each call, there is
+  // no default and no standing setting, and apply is only ever this explicit request.
+  const packetBody = async (c: { req: { json(): Promise<unknown> } }): Promise<Record<string, unknown>> => {
+    const body = await c.req.json().catch(() => ({}));
+    return body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
+  };
+  // Absent or null: not set. Anything but a whole number of 1 or more is refused, not rounded or defaulted.
+  const packetLimit = (body: Record<string, unknown>): { limit: number | null } | { invalid: true } => {
+    if (body.limit === undefined || body.limit === null) return { limit: null };
+    return Number.isInteger(body.limit) && (body.limit as number) >= 1 ? { limit: body.limit as number } : { invalid: true };
+  };
+  const packetModule = () => packetRetention();
+  const unavailable = (c: { json(value: unknown, status: 503): Response }) =>
+    c.json({ error: "retention_unavailable", message: "The restore-packet module could not be loaded; nothing was changed." }, 503);
+
+  // The packet folder could not be read: not an empty folder. Nothing was changed.
+  const unreadable = (c: { json(value: unknown, status: 503): Response }) =>
+    c.json({ error: "retention_unreadable", message: "The restore-packet folder could not be read; nothing was changed." }, 503);
+
+  router.post("/packets/preview", async (c) => {
+    const retention = packetModule();
+    if (!retention) return unavailable(c);
+    const limit = packetLimit(await packetBody(c));
+    if ("invalid" in limit) return c.json({ error: "limit_invalid", message: "limit must be a whole number of 1 or more" }, 400);
+    try { return c.json(retention.preview({ home: opts?.home ?? getOpenRigHome(), limit: limit.limit })); } catch { return unreadable(c); }
+  });
+
+  router.post("/packets/apply", async (c) => {
+    const retention = packetModule();
+    if (!retention) return unavailable(c);
+    const limit = packetLimit(await packetBody(c));
+    if ("invalid" in limit) return c.json({ error: "limit_invalid", message: "limit must be a whole number of 1 or more" }, 400);
+    if (limit.limit === null) return c.json({ error: "limit_required", message: "apply needs an explicit limit: there is no default and no standing setting" }, 400);
+    try { return c.json(retention.apply({ home: opts?.home ?? getOpenRigHome(), limit: limit.limit })); } catch { return unreadable(c); }
+  });
+
+  // A later lookup by exact job and session takes a fresh claim before anything is read, or comes back unavailable with what the
+  // same-session transcript rebuild has (#4349).
+  router.post("/packets/claim", async (c) => {
+    const retention = packetModule();
+    if (!retention) return unavailable(c);
+    const body = await packetBody(c);
+    const text = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
+    const session = text(body.session), jobId = text(body.jobId), occupant = text(body.occupant);
+    const attemptId = body.attemptId === null || body.attemptId === undefined ? null : text(body.attemptId);
+    if (!session || !jobId || !occupant || !retention.validIdentity(session, jobId) || (body.attemptId !== null && body.attemptId !== undefined && !attemptId)) {
+      return c.json({ error: "claim_invalid", message: "claim needs session, jobId and occupant (and attemptId, when there is one): a hold is taken for one exact packet and one reader" }, 400);
+    }
+    const result = retention.lookupPacket({ home: opts?.home ?? getOpenRigHome(), session, jobId, attemptId, occupant, reader: "lookup" });
+    if (result.ok) return c.json(result);
+    return c.json(result, result.reason === "unknown" ? 503 : 409);
+  });
+
+  router.post("/packets/release", async (c) => {
+    const retention = packetModule();
+    if (!retention) return unavailable(c);
+    const body = await packetBody(c);
+    const text = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
+    const session = text(body.session), jobId = text(body.jobId), claimId = text(body.claimId), occupant = text(body.occupant);
+    const attemptId = body.attemptId === null ? null : text(body.attemptId);
+    if (!session || !jobId || !claimId || !occupant || !retention.validIdentity(session, jobId) || (body.attemptId !== null && !attemptId)) {
+      return c.json({ error: "release_invalid", message: "release needs session, jobId, claimId, attemptId (or null) and occupant: a claim is released only by the identity it was taken for" }, 400);
+    }
+    const result = retention.releaseClaim({ home: opts?.home ?? getOpenRigHome(), session, jobId, claimId, attemptId, occupant });
+    if (result.ok) return c.json(result);
+    const status = result.reason === "mismatch" ? 409 : result.reason === "not-found" ? 404 : 503;
+    return c.json(result, status);
+  });
 
   router.post("/trigger", async (c) => {
     const enforcer = c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined;
