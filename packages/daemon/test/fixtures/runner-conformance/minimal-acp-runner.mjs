@@ -15,7 +15,7 @@
 // --interrupt-delay <ms> keeps it another way too: it handles a Ctrl-C <ms> late, as a runner whose event loop is busy
 // does, and still sends session/cancel if the turn is open by then.
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 
 const argv = process.argv.slice(2);
@@ -68,10 +68,14 @@ function post(hookEvent, subtype, extra = {}) {
   }));
   return posting;
 }
+// Written whole, as the shipped example runners write it: a reader (OpenRig reads the record once, the check polls it)
+// never sees an empty or half-written file.
 const record = (fields) => {
   if (!env.OPENRIG_LAUNCH_RESULT) return;
-  writeFileSync(env.OPENRIG_LAUNCH_RESULT, JSON.stringify({ format: 1, attempt: env.OPENRIG_LAUNCH_ATTEMPT, harness: name,
+  const temp = `${env.OPENRIG_LAUNCH_RESULT}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify({ format: 1, attempt: env.OPENRIG_LAUNCH_ATTEMPT, harness: name,
     producer: "minimal-acp-runner test double", ...fields }));
+  renameSync(temp, env.OPENRIG_LAUNCH_RESULT);
 };
 const show = (text) => process.stdout.write(`${text}\r\n`);
 // One JSON request to OpenRig with the hook token: { status, body }, or status 0 when it couldn't be reached.
