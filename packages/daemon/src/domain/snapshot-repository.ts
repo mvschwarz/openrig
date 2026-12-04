@@ -36,8 +36,12 @@ interface ListOptions {
  *  completed row says so (`resumeIdFromSessionRecord`). Every read of a snapshot goes through it, so a launch, its plan
  *  and the provider switch's next-launch prediction see the same result. */
 export function completeOccupantResumeIds(db: Database.Database, data: SnapshotData): void {
-  for (const node of data.nodes ?? []) {
-    const occupant = resolveActiveSnapshotSession(data, node.id);
+  // Data restore can't use is left exactly as read, so a malformed record is still skipped or refused where it was.
+  if (!isRestoreUsableSnapshotData(data)) return;
+  for (const node of data.nodes) {
+    let occupant: ReturnType<typeof resolveActiveSnapshotSession<SnapshotData["sessions"][number]>>;
+    try { occupant = resolveActiveSnapshotSession(data, node.id); }
+    catch { continue; } // a malformed occupant entry: restore's own resolution decides what it means
     if (occupant.kind !== "resolved") continue;
     const row = occupant.session;
     const kind = resumeTypeForRuntime(node.runtime ?? null);
