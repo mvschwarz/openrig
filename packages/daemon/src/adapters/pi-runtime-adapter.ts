@@ -32,7 +32,7 @@ import { guidanceFileSharedByLink } from "../domain/restore-guidance.js";
 import { observePiResourceTrust, observeOmpApprovalMode } from "../domain/permission-drift.js";
 import { insideMissingFolder } from "../domain/cwd-resolution.js";
 import {
-  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildPendingRunnerState,
+  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildPendingRunnerState, type PiRunnerLaunchOpts,
   PI_RUNNER_READY_MARKER, PI_RUNNER_ERROR_MARKER, PI_RUNNER_EXIT_MARKER,
   type PiRunnerState, type RunnerRuntime,
 } from "./pi-runner-protocol.js";
@@ -65,6 +65,8 @@ export interface PiRuntimeAdapterDeps {
   stateRootForSession?: (session: string) => string;
   /** Absolute path to the compiled pi-runner entry in the daemon dist. */
   runnerEntryPath: string;
+  /** The daemon's PATH, which its runtime probe used. The runner looks the runtime up there before the pane's PATH. */
+  launchPath?: string;
   /** Trust posture for managed launches (BR-5 — always explicit; ambient
    *  `ask` silently skips in RPC mode). Default: "no-approve" (the
    *  conservative floor; seat-level guidance/skills live in the seat's
@@ -91,6 +93,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
   protected stateRoot: string;
   protected stateRootForSession: (session: string) => string;
   protected runnerEntryPath: string;
+  protected launchPath: string | undefined;
   protected trustPosture: "approve" | "no-approve";
   protected sleep: (ms: number) => Promise<void>;
   protected newLaunchId: () => string;
@@ -109,6 +112,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     this.stateRoot = deps.stateRoot;
     this.stateRootForSession = deps.stateRootForSession ?? (() => this.stateRoot);
     this.runnerEntryPath = deps.runnerEntryPath;
+    this.launchPath = deps.launchPath;
     this.trustPosture = deps.trustPosture ?? "no-approve";
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.newLaunchId = deps.newLaunchId ?? (() => randomUUID());
@@ -123,6 +127,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
       stateRoot: this.stateRoot,
       stateRootForSession: this.stateRootForSession,
       runnerEntryPath: this.runnerEntryPath,
+      launchPath: this.launchPath,
       trustPosture: this.trustPosture,
       sleep: this.sleep,
       newLaunchId: this.newLaunchId,
@@ -147,7 +152,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
 
   /** Resolve canonical identity and isolated state for a staged or committed occupant. */
   private runnerLocation(binding: NodeBinding): { sessionName: string; stateRoot: string } {
-    const staged = this.runtime === "pi" && binding.runtimeSwitchFrom;
+    const staged = (this.runtime === "pi" || this.runtime === "omp") && binding.runtimeSwitchFrom;
     const sessionName = staged ? staged.session : binding.tmuxSession!;
     return { sessionName, stateRoot: staged && binding.launchGeneration
       ? piAccountSwitchStateRoot(this.stateRoot, binding.launchGeneration) : this.stateRootForSession(sessionName) };
@@ -161,10 +166,11 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
 
   /** The pi-runner sidecar reader shape resume-token-capture consumes
    *  (deriveResumeToken's piRunnerStateStore dep). */
-  readSessionFile(sessionName: string): { ok: true; sessionFile: string } | { ok: false; reason: string } {
-    const state = this.readRunnerState(sessionName);
+  readSessionFile(sessionName: string, stagedGeneration?: string): { ok: true; sessionFile: string } | { ok: false; reason: string } {
+    const root = stagedGeneration ? piAccountSwitchStateRoot(this.stateRoot, stagedGeneration) : this.stateRootForSession(sessionName);
+    const state = this.readRunnerState(sessionName, root);
     if (state === null) {
-      const { runnerStatePath } = piSeatPaths(this.stateRootForSession(sessionName), sessionName);
+      const { runnerStatePath } = piSeatPaths(root, sessionName);
       return this.fs.exists(runnerStatePath)
         ? { ok: false, reason: "parse_error" }
         : { ok: false, reason: "missing_sidecar" };
@@ -289,14 +295,20 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     return { delivered, failed, ...(warnings.length ? { warnings } : {}) };
   }
 
+  /** A launch wrapper this adapter can't apply, which refuses a launch before anything starts: only built-in Pi with the
+   *  seat launch environment applies one. */
+  protected unsupportedLaunchWrapper(binding: NodeBinding): string | undefined {
+    return binding.launchWrapper?.length && (this.runtime !== "pi" || !this.seatLaunchEnvironment)
+      ? "launch_wrapper support unavailable; no agent started." : undefined;
+  }
+
   async launchHarness(
     binding: NodeBinding,
     opts: { name: string; resumeToken?: string; forkSource?: ForkSource; beforeNativeDispatch?: () => boolean },
   ): Promise<HarnessLaunchResult> {
     const wrapped = binding.launchWrapper?.length ? binding.launchWrapper : undefined;
-    if (wrapped && (this.runtime !== "pi" || !this.seatLaunchEnvironment)) {
-      return { ok: false, error: "launch_wrapper support unavailable; no agent started." };
-    }
+    const unsupported = this.unsupportedLaunchWrapper(binding);
+    if (unsupported) return { ok: false, error: unsupported };
     if (!binding.tmuxSession) {
       return { ok: false, error: `No tmux session bound — cannot launch the ${this.runtime === "pi" ? "Pi" : "OMP"} harness` };
     }
@@ -378,7 +390,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         : binding.nodeId ? this.seatLaunchEnvironment?.accountHome(binding.nodeId, this.runtime) : undefined;
       const preparedHome = accountHome === null && binding.nodeId
         ? this.seatLaunchEnvironment?.accountHome(binding.nodeId, this.runtime, true) : accountHome;
-      const cmd = buildPiRunnerCommand({
+      const runnerOpts: PiRunnerLaunchOpts = {
         accountHome: preparedHome ?? undefined,
         runtime: this.runtime,
         command: this.commandName,
@@ -387,8 +399,8 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         stateRoot: location.stateRoot,
         cwd: binding.cwd,
         model: binding.model,
-        // The seat's resolved effort, sent as Pi's --thinking; OMP unchanged.
-        thinking: this.runtime === "omp" ? undefined : binding.effort,
+        // Both Pi and OMP accept the seat's resolved effort through --thinking.
+        thinking: binding.effort,
         // OPR.0.4.8.2: Pi RESOURCE TRUST (not a permission policy). YOLO forces `approve` on every
         // seat; otherwise the configured posture. Same decision used on the restore path (pi-resume).
         trust,
@@ -398,13 +410,15 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         usageFacts: this.runtime === "pi" && this.usageFactsEnabled(),
         openRouterCharge: this.runtime === "pi" && this.openRouterChargeEnabled(),
         ...(resolvedWrapper ? { launchWrapper: resolvedWrapper } : {}),
-      });
-
-      const fallback = cmd;
+      };
+      const cmd = buildPiRunnerCommand({ ...runnerOpts, launchPath: this.launchPath });
+      // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
+      // keeps the pane's own lookup, as before.
+      const fallback = buildPiRunnerCommand(runnerOpts);
       // Every Pi-protocol runtime (Pi and its pi-rpc forks) takes the seat launch environment; OMP unchanged.
       let command = this.runtime !== "omp" && this.seatLaunchEnvironment
         ? await this.seatLaunchEnvironment.command(sessionName, cmd, { nodeId: binding.nodeId, generation: authority?.generation ?? binding.launchGeneration, runtime: this.runtime, accountHome })
-        : fallback;
+        : cmd;
       const originalCommand = command;
       if (authority) command = authority.wrap(command);
       if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Runner launch selection changed before dispatch." };

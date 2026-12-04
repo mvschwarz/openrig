@@ -21,6 +21,12 @@ async function withLongestTickGap<T>(run: () => Promise<T>): Promise<{ value: T;
   return { value, gap: Math.max(...ticks.slice(1).map((t, i) => t - ticks[i]!)) };
 }
 
+// The stub probes sleep PROBE_SECONDS. A probe that held the event loop (execSync) leaves a gap of at least that long;
+// a free loop's longest gap is scheduling noise, which reached 508 ms on a loaded 3-CPU macOS runner against the old
+// 500 ms bound with a 1 s probe. Half the probe's own time keeps the two apart.
+const PROBE_SECONDS = 2;
+const FREE_GAP_MS = (PROBE_SECONDS * 1000) / 2;
+
 function withDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "probe-loop-"));
   return fn(dir).finally(() => rmSync(dir, { recursive: true, force: true }));
@@ -28,10 +34,10 @@ function withDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 
 describe("the event loop stays free", () => {
   it("while a runtime probe runs", () => withDir(async (dir) => {
-    writeFileSync(join(dir, "slow"), "#!/bin/sh\nsleep 1\necho ok\n", { mode: 0o755 });
+    writeFileSync(join(dir, "slow"), `#!/bin/sh\nsleep ${PROBE_SECONDS}\necho ok\n`, { mode: 0o755 });
     const { value, gap } = await withLongestTickGap(() => execRuntimeProbe("test.probe", join(dir, "slow")));
     expect(value).toBe("ok\n");
-    expect(gap).toBeLessThan(500);
+    expect(gap).toBeLessThan(FREE_GAP_MS);
   }));
 
   it("and a probe gets no input, as it did under execSync", () => withDir(async (dir) => {
@@ -63,7 +69,7 @@ describe("the event loop stays free", () => {
     mkdirSync(bin);
     mkdirSync(join(dir, "project"));
     mkdirSync(join(dir, "agents", "impl"), { recursive: true });
-    writeFileSync(join(bin, "codex"), `#!/bin/sh\ntouch ${JSON.stringify(ran)}\nsleep 1\necho ok\n`, { mode: 0o755 });
+    writeFileSync(join(bin, "codex"), `#!/bin/sh\ntouch ${JSON.stringify(ran)}\nsleep ${PROBE_SECONDS}\necho ok\n`, { mode: 0o755 });
     writeFileSync(join(dir, "agents", "impl", "agent.yaml"), "name: impl\nversion: \"1.0.0\"\nresources:\n  skills: []\nprofiles:\n  default:\n    uses:\n      skills: []\n");
     const spec = `version: "0.2"\nname: probe-rig\npods:\n  - id: dev\n    label: Dev\n    members:\n      - id: impl\n        agent_ref: local:agents/impl\n        profile: default\n        runtime: codex\n        codex_config_profile: probeprof\n        cwd: ${JSON.stringify(join(dir, "project"))}\n    edges: []\nedges: []\n`;
     const db = createFullTestDb();
@@ -81,7 +87,7 @@ describe("the event loop stays free", () => {
       });
       expect(value.status, JSON.stringify(value.body)).toBe(200);
       expect(existsSync(ran)).toBe(true);
-      expect(gap).toBeLessThan(500);
+      expect(gap).toBeLessThan(FREE_GAP_MS);
     } finally {
       process.env.PATH = oldPath;
       db.close();

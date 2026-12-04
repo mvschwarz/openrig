@@ -53,13 +53,17 @@ import { connect } from "node:net";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import { addHostEntry, updateHostEntry, removeHostEntry } from "../domain/hosts/hosts-registry-writer.js";
-import { defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry } from "../domain/hosts/hosts-registry-reader.js";
+import { allRegistryEntries, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { UNATTRIBUTED_ACTOR, type QueueItem, type QueueRepository } from "../domain/queue-repository.js";
 import { askBackRoute } from "../domain/receiver-context.js";
 import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/default-receiver.js";
 import { MAX_QUESTION_TEXT, type HumanQuestion } from "../domain/human-questions.js";
 import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../domain/hosts/pairing-ask.js";
+import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
+
+/** The seat name the terminal check asks about: the check is a plain GET, so any name shows whether the route takes the credential. */
+const TERMINAL_CHECK_SESSION = "openrig-terminal-check";
 import { existsSync } from "node:fs";
 import { loadHumanRegistry, type LoadResult } from "../domain/gateway/human-registry.js";
 import { resolveDefaultPerson } from "../domain/gateway/participants.js";
@@ -369,11 +373,21 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     if (!loaded.ok) {
       return c.json({ error: "invalid_registry", message: loaded.error }, 500);
     }
-    const statuses = await Promise.all(loaded.registry.hosts.map((h) => probeHost(h)));
+    // Whether a client should offer a terminal there (remote-terminal.ts). `terminal` is false only for a confirmed outcome: that
+    // machine rejected the credential, or this daemon's entry or credential for it can't be used. With no usable answer (a
+    // server error, a timeout, no connection) the relay still makes the real attempt, so it stays true; terminalReason says why
+    // the check didn't confirm whenever it didn't.
+    const [statuses, terminals] = await Promise.all([
+      Promise.all(loaded.registry.hosts.map((h) => probeHost(h))),
+      Promise.all(loaded.registry.hosts.map((h) => remoteTerminalReach(h.id, TERMINAL_CHECK_SESSION, { loadRegistry: () => loaded, timeoutMs: 1500 }))),
+    ]);
     return c.json({
       ownName,
       selected,
-      hosts: loaded.registry.hosts.map((h, i) => ({ ...h, selected: h.id === selected, status: statuses[i] })),
+      hosts: loaded.registry.hosts.map((h, i) => {
+        const terminal = terminals[i]!;
+        return { ...h, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }) };
+      }),
     });
   });
 
@@ -728,13 +742,15 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     const tokenPath = join(getOpenRigHome(), "secrets", `host-${hostId}.token`);
     {
       const registryPath = defaultHostRegistryPath();
-      let existing: HostEntry[] = [];
+      // #3269: every entry, pull receivers too, so a pair id that a pull receiver already holds is refused here,
+      // before any approval or token exists.
+      let existing: RegistryEntry[] = [];
       if (existsSync(registryPath)) {
         const loaded = loadHostRegistry(registryPath);
         if (!loaded.ok) {
           return c.json({ error: "invalid_registry", message: loaded.error }, 400);
         }
-        existing = loaded.registry.hosts;
+        existing = allRegistryEntries(loaded.registry);
       }
       const preflight = validateHostRegistry(
         { hosts: [...existing, { id: hostId, transport: "http", url: targetBase, bearer_file: tokenPath }] },

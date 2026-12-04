@@ -29,9 +29,14 @@ import {
   encodeRelayReplyRef,
   hashRelayReplyRef,
   prepareRelayDecision,
+  postRelayEnvelope,
+  validateRelayOutboundEnvelope,
+  type RelayOutboundEnvelope,
+  type RelayPayloadCarry,
   relayStatePaths,
   type RelayReplyRefPayload,
 } from "../src/domain/gateway/relay-outbound.js";
+import { startRecordingRelay } from "./fixtures/recording-relay.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { nodeSecretFs } from "../src/domain/gateway/slack/secrets.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
@@ -294,6 +299,8 @@ async function createAskWithAcceptedRelayRef(
     humanIntent?: "decision" | "update";
     recordViaPendingBufferOnly?: boolean;
     markAttempted?: boolean;
+    outcome?: "notify" | "interrupt";
+    legacyEnvelope?: boolean;
   },
 ): Promise<{ qitemId: string; replyRef: string; payload: RelayReplyRefPayload }> {
   const destinationSession = opts?.destinationSession ?? "founder@external";
@@ -368,14 +375,20 @@ async function createAskWithAcceptedRelayRef(
       {
         loadHumanRegistry: () => loadHumanRegistry(f.home),
         queueRepo: f.daemon.queueRepo,
-        resolveOutcome: () => "interrupt",
+        resolveOutcome: () => opts?.outcome ?? "interrupt",
       },
     );
+    if (opts?.legacyEnvelope) {
+      // A pre-upgrade frozen envelope: only the old protocol-v1 keys, never backfilled on replay.
+      const envelope = (prepared.payload as RelayPayloadCarry).relayEnvelope!;
+      delete envelope.qitemId;
+      delete envelope.notificationKey;
+    }
     buffer.enqueue(prepared);
     if (opts?.markAttempted !== false) {
       new SeenStore(relayStatePaths(f.home).attemptedPath).mark(
         decisionId,
-        `attempted:${connectorRef}:interrupt`,
+        `attempted:${connectorRef}:${opts?.outcome ?? "interrupt"}`,
       );
     }
   } else {
@@ -2402,6 +2415,121 @@ describe("POST /api/gateway/relay/inbound — boundary, auth, semantics, durabil
     expect(seen.statuses().get(computeRelayEventKey("relay-main", dbFailEventId))).toBeUndefined();
     expect(f.daemon.queueRepo.getById(digAsk2.qitemId)?.state).toBe("pending");
     expect(f.daemon.missionControlActionLog.listForQitem(digAsk2.qitemId, 5)).toHaveLength(0);
+  });
+
+  it.each(["notify", "interrupt"] as const)("carries single-item row identifiers through pull and push for %s, retaining deliveryId acknowledgements", async (outcome) => {
+    const f = await createRelayFixture({
+      mainVars: { OPENRIG_RELAY_MODE: "pull", OPENRIG_RELAY_INBOUND_TOKEN: "relay-in-secret-main-token-001" },
+    });
+    const bridge = await startRecordingRelay({
+      outboundToken: f.outboundTokenMain,
+      inboundToken: f.inboundTokenMain,
+      custodyFilePath: join(f.home, "bridge-custody.jsonl"),
+    });
+    try {
+      const make = () => createAskWithAcceptedRelayRef(f, {
+        summary: "Identical content", body: "The same message for two different rows.",
+        humanIntent: outcome === "notify" ? "update" : "decision",
+        recordViaPendingBufferOnly: true, outcome,
+      });
+      const rows = [await make(), await make()];
+      const headers = { authorization: `Bearer ${f.inboundTokenMain}`, "content-type": "application/json" };
+      const listed = await fetch(`${f.baseUrl}/api/gateway/relay/outbox`, { headers });
+      expect(listed.status).toBe(200);
+      const { deliveries } = await listed.json() as { deliveries: RelayOutboundEnvelope[] };
+      expect(deliveries).toHaveLength(2);
+      expect(deliveries[0]!.summary).toBe(deliveries[1]!.summary);
+      expect(deliveries[0]!.body).toBe(deliveries[1]!.body);
+      expect(deliveries[0]!.qitemId).not.toBe(deliveries[1]!.qitemId);
+      expect(deliveries[0]!.notificationKey).not.toBe(deliveries[1]!.notificationKey);
+      for (const row of rows) {
+        const envelope = deliveries.find(d => d.deliveryId === row.payload.decisionId)!;
+        expect(envelope).toMatchObject({ outcome, qitemId: row.qitemId, notificationKey: row.payload.episodeKey });
+        const pushed = await postRelayEnvelope({
+          url: bridge.outboundUrl, outboundToken: f.outboundTokenMain, envelope,
+        });
+        expect(pushed.ok).toBe(true);
+        expect(bridge.getCustodyRecords().find(record => record.deliveryId === envelope.deliveryId)?.envelope).toEqual(envelope);
+        // The descriptive row id is not a replacement for the pre-existing custody key.
+        const wrongKey = await fetch(`${f.baseUrl}/api/gateway/relay/outbox/ack`, {
+          method: "POST", headers, body: JSON.stringify({ deliveryId: row.qitemId }),
+        });
+        expect(wrongKey.status).toBe(404);
+        for (const alreadyAccepted of [false, true]) {
+          const ack = await fetch(`${f.baseUrl}/api/gateway/relay/outbox/ack`, {
+            method: "POST", headers, body: JSON.stringify({ deliveryId: envelope.deliveryId }),
+          });
+          expect(ack.status).toBe(200);
+          expect(await ack.json()).toEqual({ ok: true, deliveryId: envelope.deliveryId, connectorRef: "relay-main", alreadyAccepted });
+        }
+        expect(f.daemon.queueRepo.getById(row.qitemId)?.state).toBe(outcome === "notify" ? "done" : "pending");
+      }
+      const empty = await fetch(`${f.baseUrl}/api/gateway/relay/outbox`, { headers });
+      expect((await empty.json() as { deliveries: unknown[] }).deliveries).toEqual([]);
+    } finally { await bridge.stop(); }
+  });
+
+  it("replays a pre-upgrade single-item envelope byte-equal through pull and push, then acknowledges it by deliveryId", async () => {
+    const f = await createRelayFixture({
+      mainVars: { OPENRIG_RELAY_MODE: "pull", OPENRIG_RELAY_INBOUND_TOKEN: "relay-in-secret-main-token-001" },
+    });
+    const row = await createAskWithAcceptedRelayRef(f, {
+      summary: "Old frozen notice", body: "Before row identifiers existed.", humanIntent: "update",
+      recordViaPendingBufferOnly: true, outcome: "notify", legacyEnvelope: true,
+    });
+    const buffer = new DispatchBuffer(f.home);
+    const original = buffer.pending()[0]!;
+    const envelope = (original.payload as RelayPayloadCarry).relayEnvelope!;
+    const before = JSON.stringify(envelope);
+    // Explicit old key order, independent of the current validator's normalized object.
+    expect(before).toBe(JSON.stringify({
+      v: 1, deliveryId: row.payload.decisionId, recipient: { handle: "founder-handle" },
+      intent: "update", outcome: "notify", summary: envelope.summary, body: envelope.body, replyRef: null,
+    }));
+    const checked = validateRelayOutboundEnvelope(envelope);
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) throw new Error(checked.error);
+    expect(JSON.stringify(checked.envelope)).toBe(before);
+    const replay = prepareRelayDecision({
+      ...original, payload: { ...original.payload as RelayPayloadCarry, summary: "Changed since freezing", body: "Do not recompose." },
+    }, { loadHumanRegistry: () => loadHumanRegistry(f.home), queueRepo: f.daemon.queueRepo });
+    expect(JSON.stringify((replay.payload as RelayPayloadCarry).relayEnvelope)).toBe(before);
+    buffer.ack(original.decisionId);
+    buffer.enqueue(replay);
+    const headers = { authorization: `Bearer ${f.inboundTokenMain}`, "content-type": "application/json" };
+    const listed = await fetch(`${f.baseUrl}/api/gateway/relay/outbox`, { headers });
+    expect(listed.status).toBe(200);
+    const deliveries = (await listed.json() as { deliveries: RelayOutboundEnvelope[] }).deliveries;
+    expect(deliveries).toHaveLength(1);
+    expect(JSON.stringify(deliveries[0])).toBe(before);
+    expect(deliveries[0]).not.toHaveProperty("qitemId");
+    expect(deliveries[0]).not.toHaveProperty("notificationKey");
+    const bridge = await startRecordingRelay({
+      outboundToken: f.outboundTokenMain, inboundToken: f.inboundTokenMain,
+      custodyFilePath: join(f.home, "legacy-bridge-custody.jsonl"),
+    });
+    try {
+      const posted: string[] = [];
+      const post = () => postRelayEnvelope({
+        url: bridge.outboundUrl, outboundToken: f.outboundTokenMain, envelope: deliveries[0]!,
+        fetchImpl: async (url, init) => { posted.push(String(init?.body)); return fetch(url, init); },
+      });
+      expect((await post()).ok).toBe(true);
+      await bridge.restart();
+      expect((await post()).ok).toBe(true);
+      expect(posted).toEqual([before, before]);
+      expect(bridge.getCustodyRecords()).toHaveLength(1);
+      expect(bridge.getCustodyRecords()[0]!.rawBytesSha256).toBe(createHash("sha256").update(before).digest("hex"));
+      expect(bridge.getSanitizedStats().deduplicatedCount).toBe(1);
+      for (const alreadyAccepted of [false, true]) {
+        const ack = await fetch(`${f.baseUrl}/api/gateway/relay/outbox/ack`, {
+          method: "POST", headers, body: JSON.stringify({ deliveryId: row.payload.decisionId }),
+        });
+        expect(ack.status).toBe(200);
+        expect(await ack.json()).toMatchObject({ deliveryId: row.payload.decisionId, alreadyAccepted });
+      }
+      expect(buffer.pending()).toEqual([]);
+    } finally { await bridge.stop(); }
   });
 
   it("supports pull-mode GET /api/gateway/relay/outbox (read-only FIFO, cross-connector isolation, > 64 KiB, limit validation) and POST /api/gateway/relay/outbox/ack (custody receipt, update close, duplicate & archived-receipt reconciliation)", async () => {

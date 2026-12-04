@@ -11,6 +11,7 @@ interface OwnerProbeDeps {
   fetchImpl?: typeof fetch;
   run?: (file: string, args: string[], timeoutMs: number) => Promise<string>;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 const exec = promisify(execFile);
 const unknown = (reason: string): LocalDaemonOwner => ({ state: "unknown", reason });
@@ -43,13 +44,14 @@ export async function assessLocalDaemonOwner(baseUrl: string, deps: OwnerProbeDe
   const timeoutMs = deps.timeoutMs ?? 1000;
   const deadline = performance.now() + timeoutMs;
   const controller = new AbortController();
+  const signal = deps.signal ? AbortSignal.any([deps.signal, controller.signal]) : controller.signal;
   const run = deps.run ?? (async (file: string, args: string[], bound: number) => {
-    const result = await exec(file, args, { timeout: bound, killSignal: "SIGKILL", maxBuffer: 64 * 1024, encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
+    const result = await exec(file, args, { signal, timeout: bound, killSignal: "SIGKILL", maxBuffer: 64 * 1024, encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
     return result.stdout;
   });
   const observe = async (file: string, args: string[]) => {
     const remaining = Math.floor(deadline - performance.now());
-    if (remaining <= 0 || controller.signal.aborted) throw new Error("owner observation expired");
+    if (remaining <= 0 || signal.aborted) throw new Error("owner observation expired");
     return run(file, args, remaining);
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -57,8 +59,8 @@ export async function assessLocalDaemonOwner(baseUrl: string, deps: OwnerProbeDe
     return await Promise.race([
       (async (): Promise<LocalDaemonOwner> => {
         const healthIdentity = async (): Promise<{ pid: number; uid: number } | undefined> => {
-          if (controller.signal.aborted || performance.now() >= deadline) return;
-          const health = await (deps.fetchImpl ?? fetch)(`${baseUrl.replace(/\/+$/, "")}/healthz`, { signal: controller.signal, redirect: "error" });
+          if (signal.aborted || performance.now() >= deadline) return;
+          const health = await (deps.fetchImpl ?? fetch)(`${baseUrl.replace(/\/+$/, "")}/healthz`, { signal, redirect: "error" });
           if (!health.ok) return;
           const body = await health.json() as { pid?: unknown; euid?: unknown } | null;
           if (!Number.isSafeInteger(body?.pid) || (body?.pid as number) <= 0
@@ -74,7 +76,7 @@ export async function assessLocalDaemonOwner(baseUrl: string, deps: OwnerProbeDe
         if (!second || second.pid !== reported.pid || second.uid !== reported.uid) return unknown("reported_identity_changed");
         const after = processIdentity(await processes());
         if (!after || after.uid !== before.uid || after.start !== before.start) return unknown("process_changed");
-        if (controller.signal.aborted || performance.now() >= deadline) return unknown("timeout");
+        if (signal.aborted || performance.now() >= deadline) return unknown("timeout");
         return { state: reported.uid === callerUid ? "same-user" : "foreign", ...reported, callerUid };
       })(),
       new Promise<LocalDaemonOwner>(resolve => { timer = setTimeout(() => { controller.abort(); resolve(unknown("timeout")); }, timeoutMs); }),

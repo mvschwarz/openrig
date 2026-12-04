@@ -151,6 +151,36 @@ describe("POST /api/hosts/add — the narrow named add seam", () => {
     }
   });
 
+  // What a client reads before offering a terminal there: `terminal` is false only for a confirmed outcome. With no usable
+  // answer the relay still makes the real attempt, so it stays true, and terminalReason says the check didn't confirm.
+  async function terminalCheckTarget(status: number): Promise<{ port: number; close: () => Promise<unknown> }> {
+    const server = http.createServer((_req, res) => { res.statusCode = status; res.end(); });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return { port: (server.address() as net.AddressInfo).port, close: () => new Promise((resolve) => server.close(resolve)) };
+  }
+
+  it("GET /api/hosts keeps a terminal offered when that machine's check answers a server error, with the reason", async () => {
+    const target = await terminalCheckTarget(503);
+    try {
+      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: busy\n    transport: http\n    url: http://127.0.0.1:${target.port}\n`);
+      const body = (await (await app.request("/api/hosts", { headers: auth })).json()) as { hosts: Array<Record<string, unknown>> };
+      expect(body.hosts.map((h) => [h.id, h.terminal, h.terminalReason])).toEqual([["busy", true, "unavailable"]]);
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("GET /api/hosts offers no terminal when that machine rejects the credential presented, with the reason", async () => {
+    const target = await terminalCheckTarget(401);
+    try {
+      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: locked\n    transport: http\n    url: http://127.0.0.1:${target.port}\n`);
+      const body = (await (await app.request("/api/hosts", { headers: auth })).json()) as { hosts: Array<Record<string, unknown>> };
+      expect(body.hosts.map((h) => [h.id, h.terminal, h.terminalReason])).toEqual([["locked", false, "refused"]]);
+    } finally {
+      await target.close();
+    }
+  });
+
   // hosts-list-ssh-probe-inert.test.ts pins that passive SSH rows start no
   // process and open no socket. Keep excluding a loopback characterization that
   // marks a directly resolved SSH host as reachable.
@@ -826,7 +856,11 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
         res.end();
       }
     });
-    await new Promise<void>((resolve) => target.listen(0, resolve));
+    // Bind the loopback address the route is pointed at. A wildcard bind
+    // ("::") does not reserve 127.0.0.1:<port> on macOS, so a concurrent
+    // 127.0.0.1:0 listener (another test file or process) can take the same
+    // port number and answer this suite's requests instead of the target.
+    await new Promise<void>((resolve) => target.listen(0, "127.0.0.1", resolve));
     targetPort = (target.address() as { port: number }).port;
   });
   afterEach(() => {
@@ -868,7 +902,9 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
     const start = () => app.request("/api/hosts/pair", {
       method: "POST", headers: auth, body: JSON.stringify({ url: `127.0.0.1:${targetPort}` }),
     });
-    const { pairId } = await (await start()).json() as { pairId: string };
+    const first = await start();
+    expect(first.status).toBe(200);
+    const { pairId } = await first.json() as { pairId: string };
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + minutes * 60 * 1000);
     try {
       expect((await start()).status).toBe(200);
@@ -912,6 +948,7 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
       headers: auth,
       body: JSON.stringify({ url: `127.0.0.1:${targetPort}` }),
     });
+    expect(started.status).toBe(200);
     const { pairId } = await started.json() as { pairId: string };
 
     targetState = { status: "denied" };
@@ -991,6 +1028,7 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
       headers: auth,
       body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-mid" }),
     });
+    expect(started.status).toBe(200);
     const { pairId } = await started.json() as { pairId: string };
 
     const tokenPath = join(home, "secrets", "host-vps-mid.token");

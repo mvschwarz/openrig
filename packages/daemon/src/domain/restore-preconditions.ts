@@ -17,6 +17,7 @@ export function validatePreRestore(
     freshLogicalIds?: string[];
     /** The runtime each seat has now, by logical id. A seat not listed is read as its saved runtime. */
     currentRuntimes?: Record<string, string | null | undefined>;
+    currentRestorePolicies?: Record<string, string | null | undefined>;
     /** Current explicit seat selections; a missing key is unknown, null is an explicit absence. */
     currentCodexProfiles?: Record<string, string | null>;
     /** This run's `--cwd` (already resolved): every seat launches and receives its checkpoint there instead. */
@@ -28,6 +29,8 @@ export function validatePreRestore(
     /** Seats kept attached to an external CLI: restore does not launch them, so they are not among the seats it
      *  resumes (restore compares them as agents outside it). */
     attachedLogicalIds?: string[];
+    /** Whole-rig seats apply keeps down: their own blockers are caveats, not launch blockers. */
+    keptDownLogicalIds?: string[];
   },
 ): { blockers: RestoreValidationBlocker[]; warnings: string[] } {
   const blockers: RestoreValidationBlocker[] = [];
@@ -144,6 +147,7 @@ export function validatePreRestore(
     } else {
       const sess = resolution.session;
       const policy = effectiveRestorePolicy({
+        declaredRestorePolicy: opts.currentRestorePolicies?.[node.logicalId] ?? node.restorePolicy,
         savedRuntime: node.runtime,
         currentRuntime: opts.currentRuntimes?.[node.logicalId] ?? node.runtime,
         recordedSessions: sessions?.filter((recorded) => recorded.nodeId === node.id) ?? [],
@@ -213,7 +217,9 @@ export function validatePreRestore(
   // conversation, so the person can decide. A reported gap, not a guard: nothing is refused or picked.
   // A seat held for startup (a missing required startup file) is not launched, so it is not on the resumed side here
   // (the maintainer's 3rd review of #3250); restore compares it as a current partner.
-  const shared = compareConversations(resumingConversationSeats(data, { ...opts, heldLogicalIds: heldForStartupLogicalIds(blockers, nodes) }));
+  const shared = compareConversations(resumingConversationSeats(data, { ...opts,
+    attachedLogicalIds: [...(opts.attachedLogicalIds ?? []), ...(opts.keptDownLogicalIds ?? [])],
+    heldLogicalIds: heldForStartupLogicalIds(blockers, nodes) }));
   for (const group of shared.groups) {
     warnings.push(`Restore pre-validation: ${describeSharedConversation(group)}`);
   }
@@ -243,7 +249,17 @@ export function validatePreRestore(
     }
   }
 
-  return { blockers, warnings };
+  // Apply and forecasts use the same drained-slot observation. A kept seat's own blocker is a caveat; rig-wide and
+  // other seats' blockers remain unchanged. Match saved node ids through logical ids, as restore does after replacement.
+  const kept = new Set(opts.keptDownLogicalIds ?? []);
+  const savedKept = new Set(nodes.filter(node => kept.has(node.logicalId)).map(node => node.id));
+  const keptBlocker = (blocker: RestoreValidationBlocker) =>
+    (!!blocker.nodeId && savedKept.has(blocker.nodeId)) || (!!blocker.logicalId && kept.has(blocker.logicalId));
+  return {
+    blockers: blockers.filter(blocker => !keptBlocker(blocker)),
+    warnings: [...warnings, ...blockers.filter(keptBlocker).map(blocker =>
+      `${blocker.code}: ${blocker.message} (restore keeps ${blocker.logicalId ?? "this seat"} down, so this doesn't block a restore)`)],
+  };
 }
 
 function pathLike(value: unknown): value is string {
@@ -272,6 +288,7 @@ export function resumingConversationSeats(
   opts: {
     freshLogicalIds?: string[];
     currentRuntimes?: Record<string, string | null | undefined>;
+    currentRestorePolicies?: Record<string, string | null | undefined>;
     currentStatuses?: Record<string, string | null | undefined>;
     attachedLogicalIds?: string[];
     /** Seats a startup blocker holds: restore doesn't launch them. */
@@ -290,6 +307,7 @@ export function resumingConversationSeats(
       const resolution = resolveActiveSnapshotSession({ ...data, sessions }, node.id);
       if (resolution.kind !== "resolved") continue;
       const policy = effectiveRestorePolicy({
+        declaredRestorePolicy: opts.currentRestorePolicies?.[node.logicalId] ?? node.restorePolicy,
         savedRuntime: node.runtime,
         currentRuntime,
         recordedSessions: sessions.filter((recorded) => recorded.nodeId === node.id),

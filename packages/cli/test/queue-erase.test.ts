@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterAll, describe, it, expect, vi, beforeEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -29,6 +29,8 @@ function makeDeps(response: { status: number; data: unknown } = { status: 200, d
   return { deps, posts };
 }
 
+const initialExitCode = process.exitCode;
+
 describe("rig queue erase", () => {
   let dir: string;
   let errors: string[];
@@ -41,6 +43,7 @@ describe("rig queue erase", () => {
     vi.spyOn(console, "error").mockImplementation((...args) => errors.push(args.join(" ")));
     process.exitCode = undefined;
   });
+  afterAll(() => { process.exitCode = initialExitCode; });
   const run = (deps: QueueDeps, ...args: string[]) => createProgram({ queueDeps: deps }).parseAsync(["node", "rig", "queue", "erase", ...args]);
 
   it("reads a members file (one per line, comments skipped) and sends a dry run unless --apply", async () => {

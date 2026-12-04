@@ -1,3 +1,4 @@
+import { SessionRegistry } from "./session-registry.js";
 import { resolveEscalationOwner, hasConsumedEscalationHop } from "./escalation-owner.js";
 import { isTypedGateBlocker } from "./queue-blocker.js";
 import type Database from "better-sqlite3";
@@ -8,30 +9,25 @@ import { nextDueAt } from "./watchdog-due.js";
 import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 import { readWithCurrentParkBoundary } from "./current-park-arm.js";
+import { isRosterReadyNotice } from "./roster-ready-notice.js";
+import { reusedStatement } from "../db/reused-statement.js";
 
 export type WaitingActivityReader = (session: string) => Pick<ArbitratedSeatState, "activity" | "needsInput" | "decidedBy" | "backgroundWork"> | null;
 
 /** A blocked row's backstop when no live timer or watchdog is armed and its blocker isn't a row that can finish. */
 export const NO_TIMED_BACKSTOP = "UNVERIFIED: no timed backstop";
 
-/** This module's statements, prepared once per connection and reused. Preparing parses and plans the SQL every time,
- *  and these few fixed texts run on every waiting view, sweep and ladder read. A prepared statement still reads the
- *  current data each time it runs, and SQLite re-prepares it itself after a schema change, so reuse changes no result.
- *  Keyed by the connection, so they go with it, and by SQL text from this module's fixed set, capped as a backstop. */
-const REUSED_STATEMENT_CAP = 32;
-const reusedStatements = new WeakMap<Database.Database, Map<string, Database.Statement>>();
-export function reusedStatement(db: Database.Database, sql: string): Database.Statement {
-  let byText = reusedStatements.get(db);
-  if (!byText) {
-    byText = new Map();
-    reusedStatements.set(db, byText);
-  }
-  let statement = byText.get(sql);
-  if (!statement) {
-    statement = db.prepare(sql);
-    if (byText.size < REUSED_STATEMENT_CAP) byText.set(sql, statement);
-  }
-  return statement;
+// This module's statements are prepared once per connection and reused (`db/reused-statement.ts`).
+export { reusedStatement };
+
+/** Keep both reads' meaning identical. Compare with the immediately preceding row, including fired wakes,
+ * before excluding bookkeeping. The existing (qitem_id, transition_id) index serves both newest-first reads
+ * and predecessor lookups; no history-wide window is needed. A long excluded tail still has to be visited. */
+function meaningfulTransitionPredicate(hasWakes: boolean): string {
+  return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system')
+    OR t.state IS NOT (SELECT p.state FROM queue_transitions p
+      WHERE p.qitem_id = t.qitem_id AND p.transition_id < t.transition_id ORDER BY p.transition_id DESC LIMIT 1))
+    ${hasWakes ? "AND NOT EXISTS (SELECT 1 FROM queue_transition_wakes w WHERE w.transition_id = t.transition_id AND w.phase = 'fired')" : ""}`;
 }
 
 /** A read of the existing transition log, not another progress receipt. Machine
@@ -41,30 +37,40 @@ export function reusedStatement(db: Database.Database, sql: string): Database.St
  * ladder before it can join its dispatch marker to the delivery receipt. */
 export function lastMeaningfulTransition(db: Database.Database, id: string): { id: number; at: string } | null {
   if (!reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transitions'").get()) return null;
-  const hasWakes = reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transition_wakes'").get();
-  const row = reusedStatement(db, `SELECT t.transition_id, t.ts FROM (
-      SELECT *, LAG(state) OVER (ORDER BY transition_id) AS previous_state FROM queue_transitions WHERE qitem_id = ?
-    ) t WHERE (t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system') OR t.state IS NOT t.previous_state)
-    ${hasWakes ? "AND NOT EXISTS (SELECT 1 FROM queue_transition_wakes w WHERE w.transition_id = t.transition_id AND w.phase = 'fired')" : ""}
+  const hasWakes = reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transition_wakes'").get() !== undefined;
+  const row = reusedStatement(db, `SELECT t.transition_id, t.ts FROM queue_transitions t
+    WHERE t.qitem_id = ? AND ${meaningfulTransitionPredicate(hasWakes)}
     ORDER BY t.transition_id DESC LIMIT 1`).get(id) as { transition_id: number; ts: string } | undefined;
   return row ? { id: row.transition_id, at: row.ts } : null;
 }
 
-/** lastMeaningfulTransition for many rows in one read: the same LAG window, partitioned by row, and the same filters.
+/** When this session last read its own pending queue, as the list route records it (queue_inbox_checkins): availability,
+ *  never a receipt or pickup of any row. None recorded, or a record that can't be read, is null. */
+export function lastInboxCheckInAt(db: Database.Database, session: string): string | null {
+  try {
+    // The list route records its sender spelling, which can be a current alias of the row's destination. Use the same
+    // equivalence as QueueRepository.lastInboxCheckIn; a reused physical name must not lend another occupant its grace.
+    const names = [...new Set([session, ...new SessionRegistry(db).sessionAddresses(session)])];
+    const row = reusedStatement(db, `SELECT MAX(checked_at) AS at FROM queue_inbox_checkins WHERE session IN (${names.map(() => "?").join(",")})`)
+      .get(...names) as { at: string | null } | undefined;
+    return row?.at ?? null;
+  } catch { return null; }
+}
+
+/** lastMeaningfulTransition for many rows in one read: one indexed newest-first lookup per requested id.
  * Every requested id is a key of the result; an id without a meaningful transition maps to null. */
 export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonly string[]): Map<string, { id: number; at: string } | null> {
   const unique = [...new Set(ids)];
   const out = new Map<string, { id: number; at: string } | null>(unique.map((id) => [id, null]));
   if (unique.length === 0) return out;
   if (!reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transitions'").get()) return out;
-  const hasWakes = reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transition_wakes'").get();
-  const rows = reusedStatement(db, `SELECT qitem_id, transition_id, ts FROM (
-      SELECT t.qitem_id, t.transition_id, t.ts, ROW_NUMBER() OVER (PARTITION BY t.qitem_id ORDER BY t.transition_id DESC) AS newest FROM (
-        SELECT *, LAG(state) OVER (PARTITION BY qitem_id ORDER BY transition_id) AS previous_state FROM queue_transitions
-         WHERE qitem_id IN (SELECT value FROM json_each(?))
-      ) t WHERE (t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system') OR t.state IS NOT t.previous_state)
-      ${hasWakes ? "AND NOT EXISTS (SELECT 1 FROM queue_transition_wakes w WHERE w.transition_id = t.transition_id AND w.phase = 'fired')" : ""}
-    ) WHERE newest = 1`).all(JSON.stringify(unique)) as Array<{ qitem_id: string; transition_id: number; ts: string }>;
+  const hasWakes = reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transition_wakes'").get() !== undefined;
+  const rows = reusedStatement(db, `SELECT found.qitem_id, found.transition_id, found.ts
+    FROM json_each(?) requested JOIN queue_transitions found ON found.transition_id = (
+      SELECT t.transition_id FROM queue_transitions t
+      WHERE t.qitem_id = requested.value AND ${meaningfulTransitionPredicate(hasWakes)}
+      ORDER BY t.transition_id DESC LIMIT 1
+    )`).all(JSON.stringify(unique)) as Array<{ qitem_id: string; transition_id: number; ts: string }>;
   for (const row of rows) out.set(row.qitem_id, { id: row.transition_id, at: row.ts });
   return out;
 }
@@ -144,12 +150,21 @@ function sweepSeconds(): number {
   } catch { return 300; }
 }
 
+/** A hub's observed wait, already projected for this network participant. Receipts contain no question text. */
+export interface NetworkWait {
+  kind: "requester-question" | "another-request";
+  hubQitemId: string | null;
+  localQitemId: string | null;
+  blockerState: string | null;
+  observedAt: string;
+}
+
 export interface WaitingView {
   obligation: string;
   owner: string;
   state: string;
   actionableSince: string | null;
-  blocker: { ref: string; owner: string | null; state: string | null } | null;
+  blocker: { ref: string; owner: string | null; state: string | null; networkWait?: NetworkWait } | null;
   lastMeaningfulChange: { id: number; at: string } | null;
   liveness: { subject: string; activity: string; needsInput: { count: number; reason: string | null }; confidence: "oracle" | "unknown" };
   nextBackstop: { owner: string; mechanism: string; dueAt: string | null; intervalSeconds: number | null; suspendedUntil?: string; recovery?: { qitemId: string; state: string }; note?: string;
@@ -199,6 +214,12 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
       view.nextBackstop = { owner: row.destination_session, dueAt: null, intervalSeconds: null,
         mechanism: "none (queue-only reminder row: it waits for someone to pick it up or for the agent's next ordinary turn; no timed sweep)" };
     }
+    // OpenRig's roster-ready notice is information about the team, not work: the stuck sweep files no finding for it,
+    // pending or claimed, so none is promised here.
+    if (isRosterReadyNotice(row)) {
+      view.nextBackstop = { owner: row.destination_session, dueAt: null, intervalSeconds: null,
+        mechanism: "none (OpenRig's team notice: information only, with nothing to claim or do; no timed sweep)" };
+    }
   }
   if (row.state === "blocked") {
     const hasTimers = statements.hasTable("queue_transition_wakes");
@@ -208,7 +229,7 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
         AND w.transition_id = (SELECT MAX(a.transition_id) FROM queue_transition_wakes a
           WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed')
         ${boundary}
-      ORDER BY w.transition_id DESC LIMIT 1`).get(id)) as { job_id: string; policy: WatchdogJob["policy"]; last_evaluation_at: string | null; registered_at: string; interval_seconds: number; scan_interval_seconds: number | null; spec_yaml: string } | undefined : undefined;
+      ORDER BY w.transition_id DESC LIMIT 1`).get(id), db) as { job_id: string; policy: WatchdogJob["policy"]; last_evaluation_at: string | null; registered_at: string; interval_seconds: number; scan_interval_seconds: number | null; spec_yaml: string } | undefined : undefined;
     // The scheduler's own due time: a never-evaluated reminder fires one interval after registration (#801),
     // and the wake-now marker is due now (#860).
     const timerDue = timer ? nextDueAt({ policy: timer.policy, specYaml: timer.spec_yaml, registeredAt: timer.registered_at,

@@ -141,6 +141,56 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    is retried automatically. Unicode cell widths use the daemon's direct
    `string-width` dependency. See [per-seat terminal delivery](../../reference/seat-delivery.md)
    for activation, persistence, inspection and lifecycle tradeoffs.
+   **After Enter, a typed message to a Claude Code seat is confirmed on Claude's own report** (#14).
+   Its UserPromptSubmit hook is watched from just before Enter, with the watch a fresh seat's startup
+   prompt uses (`prompt-submit-watch.ts`, #4096). On Claude Code 2.1.330 the report came about 0.15 s
+   after the send, both for an idle seat and for a message queued behind a running tool call. With no
+   report within a second, `confirmTypedSubmission` looks at the input box. OpenRig's own text still
+   there means the Enter never reached Claude: that text, or only Claude's collapsed
+   `[Pasted text #N +M lines]` label for its line count, in either case with no writable client active
+   since the paste (`ownTypedText`). The text compare ignores whitespace so that a wrapped row still
+   matches, so the activity rule is what keeps a person's edit of only spaces from being pressed.
+   Enter is then pressed on it again, at most twice, with the box read again just
+   before each key; nothing is typed again. An empty box waits up to 8 s for the report. The result says
+   `submission: "reported"` (with `verified: true` and `outcome: "delivered"`), or
+   `submission: "unconfirmed"` with the reason in `warning` (`outcome: "rendered-unconfirmed"`).
+   A report shows that the seat's occupant took a prompt in that window. It isn't matched to this
+   message's text: the hook's fingerprint stays a raw `transport.prompt_observation`, because Claude can
+   change a prompt before recording it. So a prompt a person submits in that window also reads as
+   `reported`. A seat
+   whose hooks aren't known to report gets one look, and keeps its earlier result unless its own text
+   was still in the box. Text still in the box after that is kept in the transport's memory, and the next
+   send to the same occupant submits it before its own paste, in either `transport.draft_delivery` mode
+   (`ownPasteSubmitted`). A send that preserves the input box (`preserveInput`) never does, and refuses
+   as before. The caller's cancellation is read in the tmux adapter's last step before that Enter, and before
+   each retry of it. When the send returns `caller_cancelled` after that Enter, the result carries
+   `ownPasteSubmitted` once the earlier message is confirmed (Claude's report, or a clear box), and its error
+   says the earlier message went in; after an Enter that isn't confirmed, it carries no such field, and its
+   error says OpenRig pressed Enter on its earlier message and that whether the seat took it is unconfirmed.
+   Under `transport.draft_delivery: refuse`, a box that still holds text is refused first, and that draft
+   refusal keeps its own result.
+   Under `refuse`, text it can't attribute (a person's draft, or its own after a
+   daemon restart) is refused as before, and the refusal says it may be OpenRig's earlier message.
+   If the attributed earlier message is still in the box after the bounded retries, the new message is not typed in either
+   draft-delivery mode. It returns `target_needs_input`, `sent: false` and `inputPhase: "not_reached"`; the earlier message
+   keeps its attribution for a later attempt. This also fixes that retry-exhaustion case on Claude Code seats.
+   Audited prompt answers, managed compaction input and exact-text sends are unchanged.
+   **Codex seats** (#14 on Codex) use the same memory and order, but are confirmed from the input box alone, as a seat
+   whose hooks aren't known to report is. Codex reports UserPromptSubmit when it submits queued input, not when a busy
+   seat takes a message into its queue (measured on Codex 0.171.0), so waiting for the report made a send to a busy
+   Codex seat wait about 11 s and read unconfirmed though it was delivered. The box is read 200 ms after Enter: OpenRig's
+   own text still there gets the same guarded Enter, at most twice. A recognized empty box keeps the send's earlier result
+   (no `submission` field), or `reported` when Codex reported a prompt by then. An unreadable or changed box remains
+   `unconfirmed`; transcript text and another queued message's report cannot confirm it. The optional input-box check
+   can still verify its own before/after evidence. OpenRig's own text is read
+   with Codex's box reader (`codexInputBox`): the box's rows with whitespace removed equal the text, or Codex's
+   `[Pasted Content N chars]` label with N equal to Codex's Unicode scalar count after normalizing line endings, with the
+   same no-client-activity rule. Codex 0.171 wraps a status line wider than the pane onto further rows (its default model, folder and thread name,
+   whose name is a seat's first input, doesn't fit an unattached seat's 80-column pane), so the footer reader accepts up to
+   two wrapped rows, indented two columns, between the status line and its hint row (`codexFooterSeparator`). Before,
+   that footer read as no input box, so a leftover was neither refused under `refuse` nor submitted first: the next
+   message was pasted onto it and both reached Codex as one turn, and a person's own draft on such a seat wasn't refused
+   either.
 5. Optional `--verify`: capture the last 30 pane lines before the paste and,
    500 ms after Enter, again, leaving out the current input box (the last
    prompt line and its continuation, `verificationTranscript`). A send

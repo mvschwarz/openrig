@@ -1,11 +1,70 @@
 import { expect, it } from "vitest";
-import { DaemonClient } from "../src/daemon-client.js";
+import { DaemonClient, dismissFailureNotice } from "../src/daemon-client.js";
 import { hydrateSnapshot } from "../src/hydrate.js";
 import { createViewState, emptySnapshot, computeExplorerRows } from "../src/state.js";
 import { attentionLines, replyAct, answerRequest } from "../src/attention/attention-model.js";
 import { parseCommand } from "../src/grammar.js";
-import type { AttentionRead } from "@openrig/daemon/attention";
+import { demoSnapshot } from "../src/demo-data.js";
+import { renderScreen } from "../src/render.js";
+import type { AttentionItem, AttentionRead } from "@openrig/daemon/attention";
 import type { Action, FleetSnapshot } from "../src/types.js";
+
+const feedRequest: AttentionItem = {
+  id: "queue:request", kind: "action", summary: "Choose a cover", unblocks: null, urgency: "routine",
+  at: "2026-09-10T01:00:00Z", scope: "instance", project: null, source: "/api/queue/request",
+};
+const localAsker = "orch-lead@openrig-build";
+const askerTerminal: Action = { type: "act", act: "open-terminal", view: "seat:openrig-build/orch.lead" };
+
+function renderRequest(item: AttentionItem, details = false) {
+  const snap: FleetSnapshot = { ...demoSnapshot(), attentionRead: {
+    scope: "instance", readAt: item.at ?? "", items: [item], sources: [], detailError: null,
+    detail: details ? { item, lines: [], files: [] } : null,
+  } };
+  const view = createViewState({ instanceId: "feed-seat", getSnapshot: () => snap });
+  view.dispatch(parseCommand("attention"));
+  if (details) view.dispatch({ type: "attention-open", id: item.id });
+  return renderScreen(view.get(), snap, { cols: 120, rows: 32 });
+}
+
+it("offers the asking seat's terminal directly on the Feed row", () => {
+  const screen = renderRequest({ ...feedRequest, asker: localAsker });
+  const row = screen.contentTargets.find(target => target.action.type === "attention-open" && target.action.id === feedRequest.id);
+  const chat = screen.contentTargets.find(target => target.action.type === "act" && target.action.act === "open-terminal");
+
+  expect(row).toBeDefined();
+  expect(chat?.action).toEqual(askerTerminal);
+  expect(chat?.y).toBe((row?.y ?? 0) + 1);
+  expect(screen.lines[(chat?.y ?? 0) - 1]).toContain(`Chat with ${localAsker}`);
+});
+
+it("shows the verbatim source session on the Feed row for an unloaded asker", () => {
+  const asker = "Dev-QA@remote-rig.v2";
+  const screen = renderRequest({ ...feedRequest, asker });
+  const row = screen.contentTargets.find(target => target.action.type === "attention-open" && target.action.id === feedRequest.id);
+
+  expect(row).toBeDefined();
+  expect(screen.lines[row?.y ?? 0]?.slice(screen.explorerWidth + 1).trim()).toBe(`From: ${asker}`);
+  expect(screen.contentTargets.some(target => target.action.type === "act" && target.action.act === "open-terminal")).toBe(false);
+});
+
+it("keeps the existing Chat link in request details", () => {
+  const screen = renderRequest({ ...feedRequest, asker: localAsker }, true);
+  const chat = screen.contentTargets.find(target => target.action.type === "act" && target.action.act === "open-terminal");
+
+  expect(chat?.action).toEqual(askerTerminal);
+  expect(screen.lines[(chat?.y ?? 0) - 1]).toContain(`Chat with ${localAsker} (opens its terminal)  (open ▸)`);
+});
+
+it("leaves Feed rows without an asker unchanged", () => {
+  const screen = renderRequest(feedRequest);
+  const row = screen.contentTargets.find(target => target.action.type === "attention-open" && target.action.id === feedRequest.id);
+
+  expect(row).toBeDefined();
+  expect(screen.lines[(row?.y ?? 0) - 1]).toContain("Choose a cover");
+  expect(screen.lines[row?.y ?? 0]).toContain("instance ·");
+  expect(screen.contentTargets.some(target => target.action.type === "act" && target.action.act === "open-terminal")).toBe(false);
+});
 
 it.each([140, 80])("keeps readable summaries, passive exact source navigation and Back at width %i", async width => {
   const requests: string[] = [];
@@ -119,8 +178,58 @@ it("answers a question ask from its request view: an act per open option, reply 
   // reply: the person's words on the open request; without one open it says how.
   expect(parseCommand("reply Neither, call it Gamma")).toEqual({ type: "attention-reply", text: "Neither, call it Gamma" });
   expect(replyAct(read, asked.id, "Neither, call it Gamma")).toEqual({ type: "act", act: "answer", qitemId: "two-questions", verb: "answer",
-    actorSession: "human-founder@kernel", decision: "Neither, call it Gamma" });
+    actorSession: "human-founder@kernel", decision: "Neither, call it Gamma", questionId: "q2" }); // the question the hint names
   expect(replyAct(read, null, "words")).toMatchObject({ type: "notice" });
+});
+
+it("dismisses an open informational update from its detail, as the terminal's act; a closed one offers nothing", () => {
+  const update = { id: "queue-update:fyi", kind: "update" as const, summary: "Build finished", unblocks: null, urgency: "routine", at: "2026-11-20T12:00:00Z",
+    scope: "instance · project unknown", project: null, source: "/api/queue/fyi", recipient: "parkingmeter@external", dismiss: { actorSession: "parkingmeter@external" } };
+  const detailOf = (item: AttentionItem) => {
+    const snap: FleetSnapshot = { ...emptySnapshot(), attentionRead: { scope: "instance", readAt: update.at, items: [item], sources: [], detail: { item, lines: ["State: pending"], files: [] }, detailError: null } };
+    const view = createViewState({ instanceId: "attention-dismiss", getSnapshot: () => snap });
+    view.dispatch({ type: "attention-open", id: item.id });
+    return attentionLines(view.get(), snap, 200);
+  };
+  const lines = detailOf(update);
+  const dismiss = lines.find(l => l.action?.type === "act");
+  expect(dismiss?.text).toContain("Dismiss update as human@host (unattributed) on parkingmeter@external's behalf (closes it; not approval, proof of delivery or a reply)");
+  expect(dismiss?.action).toEqual({ type: "act", act: "answer", qitemId: "fyi", verb: "dismiss", actorSession: "parkingmeter@external" });
+  expect(answerRequest(dismiss!.action as Extract<Action, { type: "act"; act: "answer" }>))
+    .toEqual({ qitemId: "fyi", verb: "dismiss", actorSession: "parkingmeter@external", authority: "primary-user" });
+  expect(detailOf({ ...update, dismiss: undefined }).some(l => l.action?.type === "act")).toBe(false);
+});
+
+it("says a dismiss changed nothing only when the daemon refused it, not when it failed or got no answer", async () => {
+  const failure = async (fetchImpl: typeof fetch) => {
+    const client = new DaemonClient({ baseUrl: "http://fixture", fetchImpl });
+    return dismissFailureNotice(await client.missionControlAction({ verb: "dismiss", qitemId: "fyi", actorSession: "parkingmeter@external", authority: "primary-user" })
+      .then(() => { throw new Error("expected the dismiss to fail"); }, (err: unknown) => err));
+  };
+  const refused = await failure((async () => Response.json({ error: "qitem_already_terminal", state: "done" }, { status: 409 })) as typeof fetch);
+  expect(refused).toMatch(/^Not dismissed, nothing changed: .*409 — qitem_already_terminal/);
+  const unanswered = await failure((async () => { throw new TypeError("fetch failed"); }) as typeof fetch);
+  expect(unanswered).not.toContain("nothing changed");
+  expect(unanswered).toContain("Dismiss not confirmed, the daemon didn't answer: fetch failed. It may have been dismissed");
+  // A 500 can follow a committed write (the daemon failed after it), so it isn't read as "nothing changed".
+  const failed = await failure((async () => Response.json({ error: "internal" }, { status: 500 })) as typeof fetch);
+  expect(failed).not.toContain("nothing changed");
+  expect(failed).toMatch(/^Dismiss not confirmed, the daemon failed while answering: .*500 — internal\. It may have been dismissed/);
+  // A 200 whose body can't be read doesn't confirm the close either.
+  const unreadable = await failure((async () => new Response("{\"verb\":\"dism", { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch);
+  expect(unreadable).not.toContain("nothing changed");
+  expect(unreadable).toContain("Dismiss not confirmed, the daemon's answer couldn't be read");
+});
+
+it("bounds a dismiss write, headers and body, with a deadline", async () => {
+  const signals: (AbortSignal | null | undefined)[] = [];
+  const client = new DaemonClient({ baseUrl: "http://fixture", fetchImpl: (async (_url, init) => {
+    signals.push(init?.signal);
+    return Response.json({ verb: "dismiss", qitemId: "fyi", closedQitem: {} });
+  }) as typeof fetch });
+  await client.missionControlAction({ verb: "dismiss", qitemId: "fyi", actorSession: "parkingmeter@external", authority: "primary-user" });
+  expect(signals[0]).toBeInstanceOf(AbortSignal);
+  expect(signals[0]?.aborted).toBe(false);
 });
 
 it("sends an answer act's choice or words in the one mission-control write", async () => {

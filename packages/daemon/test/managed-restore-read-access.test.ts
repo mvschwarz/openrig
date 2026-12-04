@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
@@ -26,7 +27,9 @@ function fixture(managed = false) {
   const tmux = { sendText: send, sendShellCommand: send,
     sendKeys: vi.fn(async () => ({ ok: true })) } as unknown as TmuxAdapter;
   const claudeManagedLaunch = { prepare: vi.fn(async () => ({
-    command: (args: string[]) => `claude ${args.map(shellQuote).join(" ")}`, assertCurrent: () => {},
+    command: (args: string[], env: Record<string, string> = {}) =>
+      `${Object.entries(env).map(([key, value]) => `${key}=${shellQuote(value)} `).join("")}claude ${args.map(shellQuote).join(" ")}`,
+    assertCurrent: () => {},
   })) } as unknown as ClaudeManagedLaunch;
   const adapter = new ClaudeCodeAdapter({ tmux, stateDir: home, sessionIdFactory: () => CHILD,
     ...(managed ? { claudeManagedLaunch } : {}),
@@ -46,6 +49,10 @@ function spellings(dir: string): string[] {
   }
   return [...new Set([path.resolve(dir), real])];
 }
+const shippedPacks = path.resolve(fileURLToPath(new URL("../context-packs/", import.meta.url)));
+// The running install's own Markdown: its specs, then its context packs.
+const bundledSpecReads = [path.resolve(fileURLToPath(new URL("../specs/", import.meta.url))), shippedPacks]
+  .flatMap(root => spellings(root).map(dir => `Read(/${dir}/**/*.md)`));
 function settings(command: string) {
   // No provider executable: a private shell function records its arguments with NUL separators.
   const args = execFileSync("/bin/sh", ["-c", `claude() { printf '%s\\0' "$@"; }; ${command}`], { encoding: "utf8" }).split("\0");
@@ -56,13 +63,14 @@ function settings(command: string) {
 it.each([
   { kind: "fresh", managed: false }, { kind: "fork", managed: false }, { kind: "resume", managed: false },
   { kind: "fresh", managed: true }, { kind: "fork", managed: true }, { kind: "resume", managed: true },
-])("$kind, explicit mode=$managed: command grants only the canonical seat files and launched conversation packet", async ({ kind, managed }) => {
+])("$kind, explicit mode=$managed: command grants packaged specs, canonical seat files and launched conversation packet", async ({ kind, managed }) => {
   const f = fixture(managed);
   expect((await f.adapter.launchHarness(f.binding, { name: "owner@rig",
     ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: PARENT } } : {}),
     ...(kind === "resume" ? { resumeToken: CHILD } : {}) })).ok).toBe(true);
   const allow = settings(f.commands[0]!).permissions.allow as string[];
   expect(allow.filter(rule => rule.startsWith("Read(") && rule !== "Read(./**)")).toEqual([
+    ...bundledSpecReads,
     ...spellings(f.home).flatMap(home => [
       `Read(/${home}/compaction/restore-pending/owner@rig.json)`,
       `Read(/${home}/plugins/openrig-core/skills/refocusing/SKILL.md)`,
@@ -70,8 +78,10 @@ it.each([
       `Read(/${home}/compaction/post-compact-extra/owner@rig.md)`,
       `Read(/${home}/compaction/post-compact-extra.md)`,
       `Read(/${home}/compaction/preparation/owner@rig/*/RESTORE-MAP.md)`,
+      `Read(/${home}/compaction/preparation/owner@rig/*/RESTORED-*.md)`,
     ]),
-    ...spellings(f.cwd).map(cwd => `Read(/${cwd}/.openrig/compaction/preparation/owner@rig/*/RESTORE-MAP.md)`),
+    ...spellings(f.cwd).flatMap(cwd => [`Read(/${cwd}/.openrig/compaction/preparation/owner@rig/*/RESTORE-MAP.md)`,
+      `Read(/${cwd}/.openrig/compaction/preparation/owner@rig/*/RESTORED-*.md)`]),
     ...spellings("/tmp/claude-compaction-restore").flatMap(packets =>
       ["restore-instructions.md", "restore-summary.json", "transcript.txt", "transcript-narrative.txt", "touched-files.md"]
         .map(file => `Read(/${packets}/${CHILD}-*/${file})`)),
@@ -133,8 +143,8 @@ it("grants each restore file both where it's named and where it resolves, when a
   }
   expect(allow).toContain(`Read(/${root}/packets/not-yet/${CHILD}-*/restore-instructions.md)`);
   expect(allow).toContain(`Read(/${root}/real-packets/not-yet/${CHILD}-*/restore-instructions.md)`);
-  // Every grant stays inside the fixture at either spelling.
-  expect(allow.every(rule => rule.startsWith(`Read(/${root}/`))).toBe(true);
+  // Every other grant stays inside the fixture at either spelling.
+  expect(allow.every(rule => bundledSpecReads.includes(rule) || rule.startsWith(`Read(/${root}/`))).toBe(true);
 });
 
 it("grants the generic post-compact-extra.md and the configured extra file and preparation root the restore reads", async () => {
@@ -156,9 +166,72 @@ it("grants the generic post-compact-extra.md and the configured extra file and p
   expect(allow.some(rule => rule.includes("/maps/") && !rule.includes("/maps/owner@rig/"))).toBe(false);
 });
 
-// A Read(//abs) rule as a whole-path pattern: `*` is one path segment, `\x` is a literal x.
-const ruleRegex = (rule: string) => new RegExp(`^${rule.slice("Read(/".length, -1).replace(/\\(.)|\*|([.+?^${}()|[\]])/g,
-  (_m, lit, meta) => lit !== undefined ? lit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : meta !== undefined ? `\\${meta}` : "[^/]*")}$`);
+// A Read(//abs) rule as a whole-path pattern: `**/` is any depth of folders, `*` is one path segment, `\x` is a literal x.
+const ruleRegex = (rule: string) => new RegExp(`^${rule.slice("Read(/".length, -1).replace(/\\(.)|\*\*\/|\*|([.+?^${}()|[\]])/g,
+  (m, lit, meta) => lit !== undefined ? lit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : meta !== undefined ? `\\${meta}`
+    : m === "**/" ? "(?:.*/)?" : "[^/]*")}$`);
+
+// A managed restore stopped at a native Read prompt on files its own guidance led it to. The
+// restore skill re-enters the world with `rig context profile … --situation post-compaction` and `rig context get
+// onboarding-width`, whose output names pack files (and can be too long to show), and a seat opens the workspace's
+// project.yaml to find its project. Seen: the installed CLI's context-packs/world-public/start-here.md, and project.yaml.
+it("grants the Markdown of every context-pack root the restore's world profile serves, and the workspace's project declarations, and nothing beside them", async () => {
+  const { withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
+  const f = fixture();
+  const workspaceRoot = path.join(f.root, "workspace"), contextRoot = path.join(f.root, "context");
+  const allow = (JSON.parse(withManagedRestoreReads([], { openrigHome: f.home, session: "owner@rig", cwd: f.cwd, nativeSessionId: CHILD,
+    workspaceRoot, contextRoot })[1]!).permissions.allow as string[]).filter(rule => rule.startsWith("Read(/"));
+  const granted = (file: string) => spellings(path.dirname(file)).every(dir => allow.some(rule => ruleRegex(rule).test(`${dir}/${path.basename(file)}`)));
+  for (const file of [
+    path.join(shippedPacks, "world-public", "start-here.md"),
+    path.join(shippedPacks, "onboarding-width", "public-what-you-can-do.md"),
+    path.join(contextRoot, "world", "install", "04-ontology.md"),
+    path.join(contextRoot, "system", "help", "help.md"),
+    path.join(workspaceRoot, ".openrig", "context-packs", "team-world", "start.md"),
+    path.join(workspaceRoot, "project.yaml"),
+    path.join(workspaceRoot, "projects", "book", "project.yaml"),
+  ]) expect(granted(file), file).toBe(true);
+  // A read outside what the guidance names keeps its normal permission check.
+  for (const file of [
+    path.join(shippedPacks, "world-public", "verify-world.sh"),
+    path.join(contextRoot, "world", "install", "manifest.yaml"),
+    path.join(workspaceRoot, "notes.md"),
+    path.join(workspaceRoot, ".openrig", "settings.md"),
+    path.join(workspaceRoot, "missions", "release-1", "project.yaml"),
+    path.join(workspaceRoot, "projects", "book", "draft.md"),
+    path.join(f.root, "elsewhere", "start-here.md"),
+  ]) expect(granted(file), file).toBe(false);
+  // No context or workspace setting: only the running install's own packs.
+  const bare = JSON.parse(withManagedRestoreReads([], { openrigHome: f.home, session: "owner@rig", cwd: f.cwd, nativeSessionId: CHILD })[1]!)
+    .permissions.allow as string[];
+  expect(bare.filter(rule => rule.endsWith("/**/*.md)"))).toEqual(bundledSpecReads);
+});
+
+// The chain files the restore's own reading list names are read with no prompt too: the work chain's SPEC, NOTES and
+// PROGRESS, and the topology chain's LEARNED, plus this seat's recap, maps and RESTORED notes. A managed restore
+// stopped at the home's workspace/SPEC.md once role.md was granted. Only those names, in those places, and only this
+// seat's topology folder.
+it("grants the work and topology chain files a managed restore reads, and nothing beside them", async () => {
+  const { withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
+  const f = fixture();
+  const workspaceRoot = path.join(f.home, "workspace"), topologyRoot = path.join(f.home, "topology");
+  const allow = (JSON.parse(withManagedRestoreReads([], { openrigHome: f.home, session: "owner@rig", cwd: f.cwd, nativeSessionId: CHILD,
+    workspaceRoot, topologyRoot })[1]!).permissions.allow as string[]).filter(rule => rule.startsWith("Read(/"));
+  const granted = (file: string) => spellings(path.dirname(file)).every(dir => allow.some(rule => ruleRegex(rule).test(`${dir}/${path.basename(file)}`)));
+  const seatFolder = path.join(topologyRoot, "rigs", "rig", "seats", "owner");
+  for (const file of [
+    ...["SPEC.md", "NOTES.md", "PROGRESS.md"].flatMap(name => [path.join(workspaceRoot, name),
+      path.join(workspaceRoot, "missions", "release-1", name), path.join(workspaceRoot, "missions", "release-1", "slices", "01-a", name)]),
+    path.join(topologyRoot, "LEARNED.md"), path.join(topologyRoot, "rigs", "rig", "LEARNED.md"),
+    ...["LEARNED.md", "RECAP.md", "RESTORE-MAP-20261128-1200.md", "RESTORED-20261128-1210.md"].map(name => path.join(seatFolder, name)),
+    path.join(f.home, "compaction", "preparation", "owner@rig", "a1", "RESTORED-20261128-1210.md"),
+  ]) expect(granted(file), file).toBe(true);
+  for (const file of [
+    path.join(workspaceRoot, "missions", "release-1", "evidence.md"), path.join(workspaceRoot, "secrets.md"),
+    path.join(topologyRoot, "rigs", "rig", "seats", "other", "LEARNED.md"), path.join(topologyRoot, "rigs", "other", "LEARNED.md"),
+    path.join(seatFolder, "notes.md"),
+  ]) expect(granted(file), file).toBe(false);
+});
 
 it.each([
   { name: "default settings" },
@@ -190,24 +263,60 @@ it.each([
   expect(named.length).toBeGreaterThanOrEqual(4);
   // Claude Code needs both the path read and the file it resolves to.
   expect(named.flatMap(spellings).filter(p => !allow.some(rule => ruleRegex(rule).test(p)))).toEqual([]);
-  // Exact files only: the link's target and nothing beside it, and nothing outside the fixture but the packet root.
+  // Apart from packaged Markdown, exact files only: the link target, not its siblings, plus the packet root.
   expect(allow.filter(rule => rule.startsWith(`Read(/${root}/shared/`))).toEqual(link ? [`Read(/${root}/shared/context.md)`] : []);
-  expect(allow.filter(rule => !rule.startsWith(`Read(/${root}/`) && !rule.includes("/claude-compaction-restore/"))).toEqual([]);
+  expect(allow.filter(rule => !rule.startsWith(`Read(/${root}/`) && !rule.includes("/claude-compaction-restore/") && !bundledSpecReads.includes(rule))).toEqual([]);
 });
 
-it("both Claude launch paths grant the configured extra file the restore will name", async () => {
+it("with no packet root set, the request and the grant name the OpenRig home's runtime folder, and the grant keeps the previous root for this session only", async () => {
+  const { compactionPacketRoot, withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
+  const { buildPostCompactRestorePrompt } = await import("../src/domain/claude-compaction-enforcer.js");
+  const { deriveCanonicalSessionName } = await import("../src/domain/session-name.js");
+  vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", "");
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "restore-packets-"))); roots.push(root);
+  const home = path.join(root, "home"), packets = path.join(home, "run", "compaction-restore");
+  const seat = deriveCanonicalSessionName("dev", "owner", "rig");
+  expect(compactionPacketRoot(home)).toBe(packets);
+  expect(compactionPacketRoot(path.relative(process.cwd(), home))).toBe(packets);
+  for (const sessionId of [CHILD, null]) {
+    const prompt = buildPostCompactRestorePrompt({ sessionName: seat, openrigHome: home, sessionId });
+    expect(prompt).toContain(`inspect the newest matching packet under ${packets}/ for `);
+    expect(prompt).not.toContain("/tmp/claude-compaction-restore");
+  }
+  const allow = JSON.parse(withManagedRestoreReads([], { openrigHome: home, session: seat, cwd: path.join(root, "project"),
+    nativeSessionId: CHILD })[1]!).permissions.allow as string[];
+  const files = ["restore-instructions.md", "restore-summary.json", "transcript.txt", "transcript-narrative.txt", "touched-files.md"];
+  // An upgrade: a marker written before it still names a packet under the previous root, and the seat reads its own.
+  const expected = [...spellings(packets), ...spellings("/tmp/claude-compaction-restore")]
+    .flatMap(root => files.map(file => `Read(/${root}/${CHILD}-*/${file})`));
+  expect(allow.filter(rule => rule.includes(`/${CHILD}-*/`))).toEqual(expected);
+  expect(allow.some(rule => rule.includes(PARENT))).toBe(false);
+});
+
+it("both Claude launch paths grant the configured extra file and the chain files the restore will name", async () => {
   const f = fixture();
   const custom = path.join(f.root, "elsewhere", "team-restore.md");
-  const restoreReadPolicy = () => ({ extraInstructionFile: custom, preparationRoot: null });
+  const workspaceRoot = path.join(f.root, "workspace"), topologyRoot = path.join(f.root, "topology"), contextRoot = path.join(f.root, "context");
+  const restoreReadPolicy = () => ({ extraInstructionFile: custom, preparationRoot: null, workspaceRoot, topologyRoot, contextRoot });
+  // Use real directory links even on Linux, so both launch paths must carry both spellings.
+  for (const alias of [workspaceRoot, topologyRoot, contextRoot]) {
+    mkdirSync(`${alias}-real`);
+    symlinkSync(`${alias}-real`, alias);
+    expect(spellings(alias)).toHaveLength(2);
+  }
+  const expected = [...spellings(path.dirname(custom)).map(dir => `Read(/${dir}/team-restore.md)`),
+    ...spellings(workspaceRoot).flatMap(dir => [`Read(/${dir}/SPEC.md)`, `Read(/${dir}/project.yaml)`]),
+    ...spellings(topologyRoot).map(dir => `Read(/${dir}/rigs/rig/seats/owner/LEARNED.md)`),
+    ...spellings(contextRoot).map(dir => `Read(/${dir}/**/*.md)`)];
   const adapter = new ClaudeCodeAdapter({ tmux: f.tmux, stateDir: f.home, sessionIdFactory: () => CHILD, restoreReadPolicy,
     fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
   vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
   expect((await adapter.launchHarness(f.binding, { name: "owner@rig" })).ok).toBe(true);
-  expect(settings(f.commands.at(-1)!).permissions.allow).toContain(`Read(/${spellings(path.dirname(custom))[0]}/team-restore.md)`);
+  expect(settings(f.commands.at(-1)!).permissions.allow).toEqual(expect.arrayContaining(expected));
   const resume = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, restoreReadPolicy });
   vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
   await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, undefined, "node", undefined, undefined, false, true);
-  expect(settings(f.commands.at(-1)!).permissions.allow).toContain(`Read(/${spellings(path.dirname(custom))[0]}/team-restore.md)`);
+  expect(settings(f.commands.at(-1)!).permissions.allow).toEqual(expect.arrayContaining(expected));
 });
 
 it.each([false, true])("legacy resume composes member deny rules with managed restore reads in one settings argument (explicit=%s)", async managed => {
@@ -219,4 +328,126 @@ it.each([false, true])("legacy resume composes member deny rules with managed re
   const result = settings(f.commands[0]!);
   expect(result.permissions.allow).toEqual(expect.arrayContaining(["Read(./work/**)", `Read(/${f.marker})`]));
   expect(result.permissions.deny).toEqual(["Read(./private/**)"]);
+});
+
+/** What the launched Claude gets in OPENRIG_COMPACTION_PACKET_ROOT, from the command as the pane shell runs it. */
+function packetVariable(command: string): string | undefined {
+  const out = execFileSync("/bin/sh", ["-c", `claude() { printf '%s' "\${OPENRIG_COMPACTION_PACKET_ROOT-unset}"; }; ${command}`], { encoding: "utf8" });
+  return out === "unset" ? undefined : out;
+}
+
+it.each([
+  { kind: "fresh", managed: false }, { kind: "fork", managed: false }, { kind: "resume", managed: false },
+  { kind: "fresh", managed: true }, { kind: "fork", managed: true }, { kind: "resume", managed: true },
+])("$kind, explicit mode=$managed: the launch hands the seat's hooks the packet folder its grant covers", async ({ kind, managed }) => {
+  const f = fixture(managed);
+  vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", "");
+  expect((await f.adapter.launchHarness(f.binding, { name: "owner@rig",
+    ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: PARENT } } : {}),
+    ...(kind === "resume" ? { resumeToken: CHILD } : {}) })).ok).toBe(true);
+  const packets = path.join(f.home, "run", "compaction-restore");
+  expect(packetVariable(f.commands[0]!)).toBe(packets);
+  expect(settings(f.commands[0]!).permissions.allow).toContain(`Read(/${packets}/${CHILD}-*/restore-instructions.md)`);
+});
+
+it.each([false, true])("legacy resume, explicit mode=%s: hands the seat's hooks the packet folder its grant covers", async managed => {
+  const f = fixture(managed);
+  vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", "");
+  const adapter = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, ...(managed ? { claudeManagedLaunch: f.claudeManagedLaunch } : {}) });
+  vi.spyOn(adapter as any, "verifyResume").mockResolvedValue({ ok: true });
+  await adapter.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, managed ? "acceptEdits" : undefined, "node", undefined, undefined, false, true);
+  expect(packetVariable(f.commands[0]!)).toBe(path.join(f.home, "run", "compaction-restore"));
+});
+
+it.each([
+  { grant: "the running Claude's, from before packets moved", previous: true, variable: false },
+  { grant: "the running Claude's, naming the OpenRig home's packet folder", previous: false, variable: true },
+])("a relaunch that keeps the running Claude's arguments keeps its grant, and names the packet folder only when that grant covers it: $grant", async ({ previous, variable }) => {
+  const { withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
+  const f = fixture();
+  vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", previous ? "/tmp/claude-compaction-restore" : "");
+  // The running process's own --settings, as a pre-upgrade launch (only the /tmp folder) or a current one wrote it.
+  const running = withManagedRestoreReads([], { openrigHome: f.home, session: "owner@rig", cwd: f.cwd, nativeSessionId: CHILD });
+  vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", "");
+  const executable = path.join(f.root, "claude-exe");
+  writeFileSync(executable, "#!/bin/sh\nprintf '%s' \"${OPENRIG_COMPACTION_PACKET_ROOT-unset}\"\n", { mode: 0o755 });
+  f.binding.claudeLaunch = { args: running, configDir: null, warnings: [] };
+  f.binding.claudeExecutable = executable;
+  expect((await f.adapter.launchHarness(f.binding, { name: "owner@rig", resumeToken: CHILD })).ok).toBe(true);
+  const out = execFileSync("/bin/sh", ["-c", f.commands[0]!], { encoding: "utf8" });
+  expect(out).toBe(variable ? path.join(f.home, "run", "compaction-restore") : "unset");
+});
+
+it("names no packet folder for a launch whose grant has none: a legacy session name, no OpenRig home, or a --settings file", async () => {
+  const { compactionPacketLaunchEnv, withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
+  const f = fixture();
+  vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", "");
+  const context = { openrigHome: f.home, session: "owner@rig", cwd: f.cwd };
+  const granted = withManagedRestoreReads([], { ...context, nativeSessionId: CHILD });
+  expect(compactionPacketLaunchEnv(granted, { openrigHome: f.home, nativeSessionId: CHILD }))
+    .toEqual({ OPENRIG_COMPACTION_PACKET_ROOT: path.join(f.home, "run", "compaction-restore") });
+  expect(compactionPacketLaunchEnv(granted, { openrigHome: f.home, nativeSessionId: PARENT })).toEqual({});
+  expect(compactionPacketLaunchEnv(withManagedRestoreReads([], { ...context, nativeSessionId: "legacy name" }),
+    { openrigHome: f.home, nativeSessionId: "legacy name" })).toEqual({});
+  expect(compactionPacketLaunchEnv(granted, { openrigHome: null, nativeSessionId: CHILD })).toEqual({});
+  const file = path.join(f.root, "settings.json");
+  writeFileSync(file, granted[1]!);
+  expect(compactionPacketLaunchEnv(["--settings", file], { openrigHome: f.home, nativeSessionId: CHILD })).toEqual({});
+  expect(compactionPacketLaunchEnv([], { openrigHome: f.home, nativeSessionId: CHILD })).toEqual({});
+});
+
+it("grants reads of packaged Markdown specs, including the role a restore map names, without granting writes or other roots", async () => {
+  const { withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
+  const f = fixture();
+  const specs = path.resolve(fileURLToPath(new URL("../specs/", import.meta.url)));
+  const prior = { permissions: { deny: [`Read(/${specs}/agents/**/guidance/role.md)`], ask: ["Read(//elsewhere/**)"] } };
+  const result = JSON.parse(withManagedRestoreReads(["--settings", JSON.stringify(prior)],
+    { openrigHome: f.home, session: "owner@rig", cwd: f.cwd, nativeSessionId: CHILD })[1]!);
+  for (const root of spellings(specs)) expect(result.permissions.allow).toContain(`Read(/${root}/**/*.md)`);
+  expect(result.permissions.deny).toEqual(prior.permissions.deny);
+  expect(result.permissions.ask).toEqual(prior.permissions.ask);
+  expect(result.permissions.allow).not.toContain("Read");
+  expect(result.permissions.allow.some((rule: string) => /^(Edit|Write)\(/.test(rule))).toBe(false);
+});
+
+/** The arguments a launch command passes to `claude`, in order. */
+function argvOf(command: string): string[] {
+  return execFileSync("/bin/sh", ["-c", `claude() { printf '%s\\0' "$@"; }; ${command}`], { encoding: "utf8" }).split("\0").slice(0, -1);
+}
+
+// A continuation keeps the running Claude's own arguments, so its captured --settings can predate a grant: a seat whose
+// Claude started before an upgrade. OpenRig's own Read grants then reach it with --allowedTools, which Claude Code adds to
+// the captured settings (a second --settings would replace them instead), whatever form those settings take.
+it.each([
+  { shape: "inline JSON settings", captured: ["--settings", JSON.stringify({ permissions: { allow: ["Read(./**)"] } })] },
+  { shape: "a settings file", captured: ["--settings", "/elsewhere/settings.json"] },
+  { shape: "no settings", captured: [] as string[] },
+  { shape: "inline JSON settings and recorded Claude rules", captured: ["--settings", JSON.stringify({ permissions: { allow: ["Read(./**)"] } })], rules: true },
+])("both Claude launch paths give a continuation with $shape OpenRig's own Read grants", async ({ captured, rules }) => {
+  const f = fixture(true);
+  const workspaceRoot = path.join(f.root, "workspace"), topologyRoot = path.join(f.root, "topology");
+  const restoreReadPolicy = () => ({ extraInstructionFile: null, preparationRoot: null, workspaceRoot, topologyRoot });
+  const claudePermissions = rules ? { allow: ["Bash(git status:*)"], deny: [] } : undefined;
+  const continuation = { args: [...captured, "--model", "opus"], warnings: [] };
+  const expected = [`Read(/${spellings(workspaceRoot)[0]}/SPEC.md)`, `Read(/${spellings(topologyRoot)[0]}/rigs/rig/seats/owner/LEARNED.md)`,
+    `Read(/${f.marker})`, ...bundledSpecReads];
+  const granted = (argv: string[]) => {
+    const at = argv.indexOf("--allowedTools"), end = argv.indexOf("--resume");
+    expect(at, argv.join(" ")).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(at);
+    expect(argv.slice(at + 1, end)).toEqual(expect.arrayContaining(expected));
+    expect(argv.slice(at + 1, end).every(rule => rule.startsWith("Read(/"))).toBe(true);
+    expect(argv.filter(arg => arg === "--settings")).toHaveLength(captured.length ? 1 : 0);
+  };
+  const adapter = new ClaudeCodeAdapter({ tmux: f.tmux, stateDir: f.home, sessionIdFactory: () => CHILD, restoreReadPolicy, claudeManagedLaunch: f.claudeManagedLaunch,
+    fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
+  vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+  expect((await adapter.launchHarness({ ...f.binding, claudeExecutable: "/native/claude", claudeLaunch: continuation, ...(claudePermissions ? { claudePermissions } : {}) },
+    { name: "owner@rig", resumeToken: CHILD })).ok).toBe(true);
+  granted(argvOf(f.commands.at(-1)!));
+  const resume = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, restoreReadPolicy, claudeManagedLaunch: f.claudeManagedLaunch });
+  vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
+  await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "acceptEdits", "node", undefined, undefined, false, true, undefined,
+    undefined, claudePermissions, undefined, "/native/claude", undefined, undefined, continuation);
+  granted(argvOf(f.commands.at(-1)!));
 });

@@ -7,6 +7,7 @@ import {
 
 const now = new Date("2026-11-07T12:00:00.000Z");
 const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000).toISOString();
+const restore = (since: string) => ({ stage: "restore-pending" as const, since: Date.parse(since) });
 const claimed = (over: Partial<PickupFacts> = {}): PickupFacts => ({
   state: "in-progress", claimedAt: minutesAgo(90), lastHeartbeat: null, postClaimMotionCount: 0,
   lastMeaningfulAt: minutesAgo(90), activity: "idle-at-prompt", now, thresholdMinutes: 3, ...over,
@@ -65,27 +66,27 @@ describe("(b) a live background shell", () => {
 
 describe("(c) a pending managed restore", () => {
   it("is working within its grace, and says so", () => {
-    expect(derivePickup(claimed({ compactionOwedSince: minutesAgo(4) }))).toEqual({
+    expect(derivePickup(claimed({ compaction: restore(minutesAgo(4)) }))).toEqual({
       state: "working", grace: "restore-pending",
       evidence: `managed post-compaction restore owed for 4 min (grace ${COMPACTION_RESTORE_GRACE_MINUTES} min)`,
     });
   });
 
   it("past its ceiling is stalled again, and the stall names the restore", () => {
-    const p = derivePickup(claimed({ compactionOwedSince: minutesAgo(COMPACTION_RESTORE_GRACE_MINUTES + 1) }));
+    const p = derivePickup(claimed({ compaction: restore(minutesAgo(COMPACTION_RESTORE_GRACE_MINUTES + 1)) }));
     expect(p.state).toBe("stalled-after-claim");
     expect(p.evidence).toContain(`managed restore owed ${COMPACTION_RESTORE_GRACE_MINUTES + 1} min, past its ${COMPACTION_RESTORE_GRACE_MINUTES} min ceiling`);
   });
 
   it("an unparseable time is no evidence", () => {
-    expect(derivePickup(claimed({ compactionOwedSince: "not a time" })).state).toBe("stalled-after-claim");
+    expect(derivePickup(claimed({ compaction: restore("not a time") })).state).toBe("stalled-after-claim");
   });
 
   it("with both signals, either within its grace keeps the row working", () => {
-    expect(derivePickup(claimed({ backgroundWork: { observedAt: minutesAgo(5) }, compactionOwedSince: minutesAgo(2) })).state)
+    expect(derivePickup(claimed({ backgroundWork: { observedAt: minutesAgo(5) }, compaction: restore(minutesAgo(2)) })).state)
       .toBe("working");
     const both = derivePickup(claimed({ backgroundWork: { observedAt: minutesAgo(5) },
-      compactionOwedSince: minutesAgo(COMPACTION_RESTORE_GRACE_MINUTES + 30) }));
+      compaction: restore(minutesAgo(COMPACTION_RESTORE_GRACE_MINUTES + 30)) }));
     expect(both.state).toBe("stalled-after-claim");
     expect(both.evidence).toMatch(/background shell live, past .*; managed restore owed /);
   });
@@ -114,7 +115,7 @@ describe("the row face and the stuck sweep", () => {
     owedAt = null;
     repo.attachActivityReader(() => ({ activity: "idle-at-prompt", needsInput: { count: 0, reason: null }, decidedBy: "self-report",
       backgroundWork: shellAt ? { rung: "self-report", observedAt: shellAt } : null }) as never);
-    repo.attachCompactionReader(() => owedAt);
+    repo.attachCompactionReader(() => owedAt === null ? null : restore(owedAt));
   });
   afterEach(() => db.close());
 

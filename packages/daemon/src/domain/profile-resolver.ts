@@ -8,7 +8,7 @@ import type {
   SkillResource, GuidanceResource, SubagentResource, RuntimeResource, PluginResource,
 } from "./types.js";
 import type { ResolvedAgentSpec, ResourceCollision } from "./agent-resolver.js";
-import { resolveAuthoredCwd } from "./cwd-resolution.js";
+import { resolveAuthoredCwd, resolveProjectCwd, type PlannedProjectRoots } from "./cwd-resolution.js";
 import { resolveStartup } from "./startup-resolver.js";
 import { discoverSkillsForRuntime, findNamedSkillsForRuntime, parseSkillFrontmatter, scanCacheFor, type SkillRuntime } from "./skill-discovery.js";
 import { inspectSkillDirectory, resolvePluginSkills, resolveSkillLoadout, type SkillLoadout } from "./skill-catalog.js";
@@ -49,6 +49,8 @@ export interface ResolvedNodeConfig {
   compactionStrategy: string;
   /** Resolved continuity mechanic; absent unless explicitly declared. */
   mechanic: string | undefined;
+  /** #2940: the seat is relaunched when it falls (most-specific-wins; absent everywhere = false). */
+  keepAlive: boolean;
   lifecycle: LifecycleDefaults | undefined;
   selectedResources: ResolvedResources;
   startup: StartupBlock;
@@ -75,6 +77,7 @@ export interface ResolutionContext {
   profileName: string;
   specRoot?: string;
   cwdOverride?: string;
+  plannedProjectRoots?: PlannedProjectRoots;
   member: RigSpecPodMember;
   pod: RigSpecPod;
   rig: RigSpec;
@@ -128,7 +131,7 @@ const YAML_CATEGORY_MAP: Record<string, ResourceCategory> = {
   runtimeResources: "runtimeResources",
 };
 
-const RESTORE_POLICY_LEVEL: Record<string, number> = {
+export const RESTORE_POLICY_LEVEL: Record<string, number> = {
   resume_if_possible: 0,
   relaunch_fresh: 1,
   checkpoint_only: 2,
@@ -191,9 +194,12 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
 
   const advisor = resolveAdvisorModel(member.advisor, profile.preferences?.advisor, spec.defaults?.advisor);
 
-  const cwd = ctx.cwdOverride
-    ? nodePath.resolve(ctx.cwdOverride)
-    : resolveAuthoredCwd(member.cwd, ctx.specRoot || null);
+  let cwd: string;
+  try {
+    cwd = ctx.cwdOverride?.trim()
+      ? nodePath.resolve(ctx.cwdOverride)
+      : resolveProjectCwd(member.cwd, ctx.plannedProjectRoots) ?? resolveAuthoredCwd(member.cwd, ctx.specRoot || null);
+  } catch (err) { return { ok: false, errors: [(err as Error).message] }; }
 
   // 2b. Augment the pool with filesystem-discovered skills. Rig-local
   // resources.skills (already in the pool from buildResourcePool) win
@@ -205,7 +211,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
   // rig-local declarations are not overwritten by discovery.
   let rejectedSkillsByBasename: Map<string, { path: string; reason: string }> = new Map();
   const scanCache = scanCacheFor(ctx.scanScope);
-  if (runtime === "claude-code" || runtime === "codex" || runtime === "pi") {
+  if (runtime === "claude-code" || runtime === "codex" || runtime === "pi" || runtime === "omp-tui") {
     const discoveryPaths = {
       runtime: runtime as SkillRuntime,
       homedir: ctx.homedir ?? osHomedir(),
@@ -418,6 +424,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
       restorePolicy: restorePolicyResult.policy,
       compactionStrategy: compactionResult.strategy,
       mechanic: mechanicResult.mechanic,
+      keepAlive: resolveKeepAlive(spec, profile, member),
       lifecycle,
       selectedResources: selectedResult!,
       startup,
@@ -611,6 +618,17 @@ function resolveCompactionStrategy(
     current = canonical;
   }
   return { ok: true, strategy: current };
+}
+
+/** #2940: keep_alive is most-specific-wins like the continuity mode (spec default < profile < member), and either
+ *  direction: a member can turn off what its agent spec turns on. A level that doesn't declare it doesn't participate;
+ *  absent everywhere is off. The schemas have already refused a value that isn't a boolean. */
+export function resolveKeepAlive(
+  spec: Pick<AgentSpec, "defaults">,
+  profile: Pick<ProfileSpec, "lifecycle"> | undefined,
+  member: Pick<RigSpecPodMember, "keepAlive">,
+): boolean {
+  return member.keepAlive ?? profile?.lifecycle?.keepAlive ?? spec.defaults?.lifecycle?.keepAlive ?? false;
 }
 
 /** S20 A8: mechanic follows the exact shipped strategy path: spec default < profile < member. */

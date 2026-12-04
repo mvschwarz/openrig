@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import Database from "better-sqlite3";
+import { workflowInstancesSchema } from "../src/db/migrations/034_workflow_instances.js";
 import { usageSamplesSchema } from "../src/db/migrations/062_usage_samples.js";
 import {
   archiveAgedTerminalTransitions,
@@ -221,5 +222,239 @@ describe("51-08 A2 — pruneUsageSamples", () => {
     const summary = await runQueueRetentionSweep(db, { nowIso: NOW, batchSize: 2 });
     expect(summary.usageSamplesDeleted).toBe(5);
     expect(count(db)).toBe(1); // the in-window row survives the full sweep
+  });
+});
+
+// A long history's boot drain: the archive walks queue_items in rowid windows that shrink when a step runs long, and
+// yields after each window, so a request waits behind one short step, not a 500-qitem batch. These pin that the steps
+// follow the time target, that the same transitions end up archived as the unwindowed batches archive, and that a
+// request scheduled during the drain runs before it ends.
+describe("queue-retention — the archive drains in steps the event loop runs between", () => {
+  function history(db: Database.Database, n: number): void {
+    for (let i = 0; i < n; i++) {
+      const kind = i % 7;
+      const id = `h${String(i).padStart(4, "0")}`;
+      if (kind === 3) seedQitem(db, id, "done", [OLD, RECENT]); // terminal, but its last transition is recent: kept
+      else if (kind === 5) seedQitem(db, id, "pending", [OLD]); // non-terminal: never touched
+      else seedQitem(db, id, kind === 1 ? "handed-off" : "done", Array.from({ length: 1 + (i % 4) }, () => OLD));
+    }
+    // A terminal, aged qitem a live workflow still references is kept.
+    db.prepare("INSERT INTO workflow_instances (instance_id, status, current_frontier_json) VALUES ('w', 'active', ?)").run(JSON.stringify(["h0000"]));
+  }
+  const archived = (db: Database.Database) => db.prepare("SELECT transition_id, qitem_id FROM queue_transitions_archive ORDER BY transition_id").all();
+  const kept = (db: Database.Database) => db.prepare("SELECT transition_id, qitem_id FROM queue_transitions ORDER BY transition_id").all();
+
+  it("archives exactly what the unwindowed batches archive", async () => {
+    const windowed = makeDb(); history(windowed, 300);
+    const batches = makeDb(); history(batches, 300);
+    const summary = await runQueueRetentionSweep(windowed, opts({ batchSize: 16 }));
+    while (archiveAgedTerminalTransitions(batches, opts({ batchSize: 16 })).archivedQitems > 0) { /* drain */ }
+    expect(archived(windowed)).toEqual(archived(batches));
+    expect(kept(windowed)).toEqual(kept(batches));
+    expect(summary.archivedQitems).toBe(count(batches, "SELECT COUNT(DISTINCT qitem_id) c FROM queue_transitions_archive"));
+    expect(summary.archivedRows).toBe(count(batches, "SELECT COUNT(*) c FROM queue_transitions_archive"));
+    expect(count(windowed, "SELECT COUNT(*) c FROM queue_transitions_archive WHERE qitem_id = 'h0000'")).toBe(0);
+  });
+
+  it("shrinks a step that runs past its time target down to one queue row", async () => {
+    const db = makeDb(); history(db, 120);
+    const eligible = count(db, `SELECT COUNT(*) c FROM queue_items q WHERE q.state IN ('done','handed-off')
+      AND (SELECT MAX(ts) FROM queue_transitions t WHERE t.qitem_id = q.qitem_id) < '2026-06-08' AND q.qitem_id <> 'h0000'`);
+    // A target no step can meet: every window is one row, so each archived qitem is its own step.
+    const summary = await runQueueRetentionSweep(db, opts({ batchSize: 500, archiveStepTargetMs: 0 }));
+    expect(summary.archivedQitems).toBe(eligible);
+    expect(summary.transitionBatches).toBe(eligible);
+  });
+
+  it("lets a request scheduled during the drain run before the drain ends", async () => {
+    const db = makeDb(); history(db, 200);
+    let seenDuring: number | null = null;
+    setImmediate(() => { seenDuring = count(db, "SELECT COUNT(DISTINCT qitem_id) c FROM queue_transitions_archive"); });
+    const summary = await runQueueRetentionSweep(db, opts({ batchSize: 500, archiveStepTargetMs: 0 }));
+    expect(seenDuring).not.toBeNull();
+    expect(seenDuring!).toBeLessThan(summary.archivedQitems);
+  });
+
+  it("stops each step once its time is spent, even in a wide window, and still archives what the unwindowed batches archive", async () => {
+    const windowed = makeDb(); history(windowed, 300);
+    const batches = makeDb(); history(batches, 300);
+    // A clock that moves 1 ms per reading: a window's queries look instant, so windows double toward 64 rows, while
+    // each qitem moved takes one reading against the step's 6 ms.
+    let clock = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => (clock += 1));
+    let summary: Awaited<ReturnType<typeof runQueueRetentionSweep>>;
+    try { summary = await runQueueRetentionSweep(windowed, opts({ batchSize: 64, archiveStepTargetMs: 6 })); }
+    finally { now.mockRestore(); }
+    while (archiveAgedTerminalTransitions(batches, opts({ batchSize: 64 })).archivedQitems > 0) { /* drain */ }
+    expect(archived(windowed)).toEqual(archived(batches));
+    expect(kept(windowed)).toEqual(kept(batches));
+    // No step moved more than the six qitems its time allows.
+    expect(summary.transitionBatches).toBeGreaterThanOrEqual(Math.ceil(summary.archivedQitems / 6));
+  });
+
+  it("rests after each step as long as the step ran, at most its target, so the loop is free between steps", async () => {
+    const db = makeDb(); history(db, 120);
+    let clock = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => (clock += 1));
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    let summary: Awaited<ReturnType<typeof runQueueRetentionSweep>>;
+    try { summary = await runQueueRetentionSweep(db, opts({ batchSize: 64, archiveStepTargetMs: 6 })); }
+    finally { now.mockRestore(); }
+    const rests = timers.mock.calls.map((call) => call[1]).filter((ms): ms is number => typeof ms === "number" && ms > 0 && ms <= 6);
+    timers.mockRestore();
+    expect(summary.archivedQitems).toBeGreaterThan(0);
+    // One rest per step, archiving or not: at least one after every archiving step.
+    expect(rests.length).toBeGreaterThanOrEqual(summary.transitionBatches);
+  });
+});
+
+describe("queue-retention — a step that stops at its deadline, and the frontier exclusion", () => {
+  it("stops after the qitem whose move passes the deadline, in rowid order, and the next step resumes after it", () => {
+    const db = makeDb();
+    db.exec("CREATE INDEX idx_queue_items_state ON queue_items(state)");
+    // The first row is handed-off and the rest done: a state-ordered read would move s1 first and skip s0 on resume.
+    seedQitem(db, "s0", "handed-off", [OLD, OLD]);
+    for (let i = 1; i < 4; i++) seedQitem(db, `s${i}`, "done", [OLD, OLD]);
+    const first = archiveAgedTerminalTransitions(db, opts(), { afterRowid: 0, throughRowid: 4, deadline: performance.now() - 1 });
+    expect(first).toEqual({ archivedQitems: 1, archivedRows: 2, stoppedAfterRowid: 1 });
+    expect(db.prepare("SELECT DISTINCT qitem_id FROM queue_transitions_archive").all()).toEqual([{ qitem_id: "s0" }]);
+    const rest = archiveAgedTerminalTransitions(db, opts(), { afterRowid: first.stoppedAfterRowid!, throughRowid: 4 });
+    expect(rest).toEqual({ archivedQitems: 3, archivedRows: 6 });
+    expect(count(db, "SELECT COUNT(*) c FROM queue_transitions")).toBe(0);
+  });
+
+  it("keeps exactly the qitems a comparison with every live frontier keeps", async () => {
+    const db = makeDb();
+    const ids = ["named", "packet", "upper", "k_ep", "ended", "plain"];
+    for (const id of ids) seedQitem(db, id, "done", [OLD]);
+    const wi = db.prepare("INSERT INTO workflow_instances (instance_id, status, current_frontier_json) VALUES (?, ?, ?)");
+    for (let i = 0; i < 40; i++) wi.run(`empty-${i}`, i % 2 ? "active" : "waiting", "[]");
+    wi.run("w-named", "active", JSON.stringify(["named"]));
+    wi.run("w-packet", "waiting", JSON.stringify([{ packet: "p", qitem: "packet" }]));
+    wi.run("w-upper", "active", JSON.stringify(["UPPER"])); // LIKE ignores ASCII case
+    wi.run("w-wildcard", "active", JSON.stringify(["kXep"])); // an id's "_" is a LIKE wildcard
+    wi.run("w-ended", "completed", JSON.stringify(["ended"])); // not live
+    const keptByFullComparison = db.prepare(`SELECT q.qitem_id FROM queue_items q WHERE EXISTS (SELECT 1 FROM workflow_instances wi
+      WHERE wi.status IN ('active','waiting') AND wi.current_frontier_json LIKE '%"' || q.qitem_id || '"%') ORDER BY q.qitem_id`).pluck().all();
+    expect(keptByFullComparison).toEqual(["k_ep", "named", "packet", "upper"]);
+    await runQueueRetentionSweep(db, opts());
+    expect(db.prepare("SELECT qitem_id FROM queue_transitions ORDER BY qitem_id").pluck().all()).toEqual(keptByFullComparison);
+    expect(db.prepare("SELECT qitem_id FROM queue_transitions_archive ORDER BY qitem_id").pluck().all()).toEqual(["ended", "plain"]);
+  });
+});
+
+// Independent QA: work follows existing rows, and yields preserve current eligibility and durable progress.
+describe("queue-retention — sparse history and interrupted windows", () => {
+  it("seeks past erased queue rows instead of spending archive steps on their rowid gaps", async () => {
+    const db = makeDb();
+    try {
+      seedQitem(db, "first", "done", [OLD]);
+      db.exec(`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 20000)
+        INSERT INTO queue_items (qitem_id, state) SELECT 'erased-' || x, 'done' FROM n`);
+      seedQitem(db, "last", "done", [OLD]);
+      db.prepare("DELETE FROM queue_items WHERE qitem_id LIKE 'erased-%'").run();
+      let archiveReads = 0;
+      const prepare = db.prepare;
+      db.prepare = function(sql: string) {
+        if (sql.includes(" AS qitemId") && sql.includes("FROM queue_items q")) archiveReads++;
+        return prepare.call(this, sql);
+      } as Database.Database["prepare"];
+      const result = await runQueueRetentionSweep(db, opts({ batchSize: 500 }));
+      expect(result.archivedQitems).toBe(2);
+      expect(result.archivedRows).toBe(2);
+      // Two remaining queue rows need at most two archive windows, plus one possible exhaustion read.
+      expect(archiveReads).toBeGreaterThan(0);
+      expect(archiveReads).toBeLessThanOrEqual(3);
+    } finally { db.close(); }
+  });
+
+  it("counts only windows that archive toward the batch cap, and a later sweep finishes without duplicates", async () => {
+    const db = makeDb();
+    try {
+      for (let i = 0; i < 5; i++) seedQitem(db, "pending-" + i, "pending", [OLD]);
+      for (let i = 0; i < 3; i++) seedQitem(db, "closed-" + i, "done", [OLD, OLD]);
+      const first = await runQueueRetentionSweep(db, opts({ batchSize: 1, maxBatchesPerTable: 2 }));
+      expect(first.transitionBatches).toBe(2);
+      expect(first.archivedQitems).toBe(2);
+      expect(first.archivedRows).toBe(4);
+      expect(db.prepare("SELECT DISTINCT qitem_id FROM queue_transitions_archive ORDER BY qitem_id").all())
+        .toEqual([{ qitem_id: "closed-0" }, { qitem_id: "closed-1" }]);
+      const second = await runQueueRetentionSweep(db, opts({ batchSize: 1, maxBatchesPerTable: 2 }));
+      expect(second.archivedQitems).toBe(1);
+      expect(count(db, "SELECT COUNT(*) c FROM queue_transitions_archive")).toBe(6);
+      expect(count(db, "SELECT COUNT(*) c FROM queue_transitions")).toBe(5);
+    } finally { db.close(); }
+  });
+
+  it("rechecks state, latest transition and workflow membership after a yield", async () => {
+    const db = makeDb();
+    try {
+      seedQitem(db, "first", "done", [OLD]);
+      seedQitem(db, "reopened", "done", [OLD]);
+      seedQitem(db, "recent-note", "done", [OLD]);
+      seedQitem(db, "workflow", "done", [OLD]);
+      seedQitem(db, "newly-closed", "pending", [OLD]);
+      setImmediate(() => {
+        db.prepare("UPDATE queue_items SET state='pending' WHERE qitem_id='reopened'").run();
+        db.prepare("INSERT INTO queue_transitions (qitem_id,ts,state,actor_session) VALUES (?,?,?,?)")
+          .run("recent-note", RECENT, "done", "seat@rig");
+        db.prepare("INSERT INTO workflow_instances (instance_id,status,current_frontier_json) VALUES ('changed','active',?)")
+          .run(JSON.stringify(["workflow"]));
+        db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id='newly-closed'").run();
+      });
+      const result = await runQueueRetentionSweep(db, opts({ batchSize: 1 }));
+      expect(result.archivedQitems).toBe(2);
+      expect(db.prepare("SELECT DISTINCT qitem_id FROM queue_transitions_archive ORDER BY qitem_id").all())
+        .toEqual([{ qitem_id: "first" }, { qitem_id: "newly-closed" }]);
+      expect(count(db, "SELECT COUNT(*) c FROM queue_transitions")).toBe(4);
+    } finally { db.close(); }
+  });
+
+  it("revisits a row that became eligible behind the cursor on the next sweep", async () => {
+    const db = makeDb();
+    try {
+      seedQitem(db, "earlier", "pending", [OLD]);
+      seedQitem(db, "later", "done", [OLD]);
+      setImmediate(() => db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id='earlier'").run());
+      expect((await runQueueRetentionSweep(db, opts({ batchSize: 1 }))).archivedQitems).toBe(1);
+      expect(db.prepare("SELECT qitem_id FROM queue_transitions_archive").all()).toEqual([{ qitem_id: "later" }]);
+      expect((await runQueueRetentionSweep(db, opts({ batchSize: 1 }))).archivedQitems).toBe(1);
+      expect(count(db, "SELECT COUNT(*) c FROM queue_transitions_archive")).toBe(2);
+    } finally { db.close(); }
+  });
+
+  it("resumes from committed database state after a connection closes between windows", async () => {
+    const db = makeDb();
+    for (let i = 0; i < 4; i++) seedQitem(db, "resume-" + i, "done", [OLD, OLD]);
+    let saved: Buffer | undefined;
+    setImmediate(() => { saved = db.serialize(); db.close(); });
+    await expect(runQueueRetentionSweep(db, opts({ batchSize: 1 }))).rejects.toThrow();
+    expect(saved).toBeDefined();
+    const reopened = new Database(saved!);
+    try {
+      expect(count(reopened, "SELECT COUNT(*) c FROM queue_transitions_archive")).toBe(2);
+      const rest = await runQueueRetentionSweep(reopened, opts({ batchSize: 1 }));
+      expect(rest.archivedQitems).toBe(3);
+      expect(rest.archivedRows).toBe(6);
+      expect(count(reopened, "SELECT COUNT(*) c FROM queue_transitions_archive")).toBe(8);
+      expect(count(reopened, "SELECT COUNT(*) c FROM queue_transitions")).toBe(0);
+    } finally { reopened.close(); }
+  });
+});
+
+
+describe("retention frontier identity", () => {
+  it.each([["active", 0], ["waiting", 0], ["completed", 1]] as const)("preserves the canonical NULL-id workflow exclusion for %s", (status, expected) => {
+    const db = makeDb();
+    try {
+      db.exec("DROP TABLE workflow_instances");
+      db.exec(workflowInstancesSchema.sql);
+      seedQitem(db, "frontier-held", "done", [OLD, OLD]);
+      db.prepare("INSERT INTO workflow_instances (instance_id,workflow_name,workflow_version,created_by_session,created_at,status,current_frontier_json) VALUES (NULL,'wf','1','author@rig',?,?,?)")
+        .run(OLD, status, JSON.stringify(["frontier-held"]));
+      const before = count(db, "SELECT COUNT(*) c FROM workflow_instances WHERE status IN ('active','waiting') AND current_frontier_json LIKE '%\"frontier-held\"%'");
+      expect(before).toBe(expected === 0 ? 1 : 0);
+      expect(archiveAgedTerminalTransitions(db, opts()).archivedQitems).toBe(expected);
+    } finally { db.close(); }
   });
 });

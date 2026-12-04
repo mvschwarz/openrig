@@ -108,7 +108,12 @@ tenure:
 
 - **generation** — `v1`, `v2`, … (a seat accumulates 20–40 tenures over months)
 - **harness session id** — **captured AT BOOT**, not at retirement (a crash never gets the
-  chance to write it later)
+  chance to write it later). OpenRig's own handle is a different thing: the resume token on the
+  occupant's session row, recorded as the runtime starts. It isn't a boot record, since an
+  authorized `rig seat set-resume-token` can replace it later. `rig ask <rig> "<q>" --wake
+  <seat>@<rig>@N` resumes the tenure by that token; `rig seat history` shows only whether one is
+  present (`token: <state>`), not its value. The normal session-registration path writes null to
+  the daemon's `occupant_tenures.native_session_id_at_boot`, so don't look for the id there.
 - **started / retired** timestamps
 - **handover-packet pointer** — the pack ref
 - **tombstone** — one line: what this tenure did, written by the retiring agent itself
@@ -145,7 +150,13 @@ Check `rig ask --help` for `--runtime`
 and `--wake-timeout`. The wrapper uses a runtime resume; its presence is not
 proof that a particular retained history is available. For a Claude history,
 `claude -p --resume <full-uuid>` is the runtime-level fallback when supported.
-Diagnose the specific failure before declaring the channel unavailable.
+Diagnose the specific failure before declaring the channel unavailable. A wake that doesn't
+return within `--wake-timeout` says so, and names the retained session file's size when it finds it: a large
+retired conversation can take minutes to resume, so retry with a longer timeout before calling it
+lost. A seat that runs Claude with its own `CLAUDE_CONFIG_DIR` keeps its sessions in that home. A
+seat-resolved wake (`<seat>@<rig>@N`) that fails or times out from another home names it, when the
+seat's home can be read. A raw-token wake, or a failed read, gives no note, so a missing note
+doesn't mean the homes match.
 
 **What to write in your packet about reaching you** — your successor asking you questions is the
 reason this is a handover and not a compaction:
@@ -194,7 +205,12 @@ question can answer, and act, as if it still held the seat. Two rules close it:
   registry; absence from `rig ps` alone does not prove that history is gone.
 - **Recheck work at the boundary.** Queue items can arrive after the packet was
   frozen. The successor reads its current owned queue, reconciles transition-window
-  work and staged inputs, and records every remaining obligation.
+  work and staged inputs, and records every remaining obligation. The handover also
+  returns the retiring occupant's remaining in-progress claims stamped with its
+  generation to pending (transition note `released: claimant generation retired (seat
+  handover)`), so rows the packet lists as claimed come back unclaimed: the successor
+  claims again the ones it continues. A claim with no generation recorded, such as one
+  made before generation stamps were added, isn't released and stays in progress.
 - **Verify identity across surfaces.** Canonical binding, provider history,
   process environment, queue identity and attached clients must agree. Correct a
   staged identity residue through the supported cutover/reconciliation path;

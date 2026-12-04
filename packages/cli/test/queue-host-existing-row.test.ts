@@ -25,7 +25,7 @@ vi.mock("../src/daemon-lifecycle.js", async () => {
   };
 });
 
-interface Seen { method: string; path: string; headers: http.IncomingHttpHeaders; body: unknown }
+interface Seen { method: string; path: string; query?: string; headers: http.IncomingHttpHeaders; body: unknown }
 type Answer = (req: Seen) => { status: number; data: unknown };
 
 async function serve(answer: Answer): Promise<{ url: string; seen: Seen[]; close: () => Promise<void> }> {
@@ -34,7 +34,9 @@ async function serve(answer: Answer): Promise<{ url: string; seen: Seen[]; close
     let raw = "";
     req.on("data", (c) => { raw += c; });
     req.on("end", () => {
-      const entry: Seen = { method: req.method ?? "", path: req.url ?? "", headers: req.headers, body: raw ? JSON.parse(raw) : undefined };
+      // The path without its query; the query (#3269: a by-id request's ?sender=) is kept beside it.
+      const [path, query] = (req.url ?? "").split("?");
+      const entry: Seen = { method: req.method ?? "", path: path ?? "", query: query ? `?${query}` : "", headers: req.headers, body: raw ? JSON.parse(raw) : undefined };
       seen.push(entry);
       const { status, data } = answer(entry);
       res.writeHead(status, { "Content-Type": "application/json" });
@@ -122,12 +124,44 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     await run("show", "qitem-remote-1", "--host", "devbox", "--json");
     const [call] = remoteQueueCalls();
     expect(call).toMatchObject({ method: "GET", path: "/api/queue/qitem-remote-1" });
+    // #3269: the remote names this sender's own item when it keeps it under another id.
+    expect(call!.query).toBe("?sender=vm-a");
     expect(call!.headers.authorization).toBe("Bearer s3cret");
     expect(localQueueCalls()).toEqual([]);
     const shown = JSON.parse(out.join("\n"));
     expect(shown.qitemId).toBe("qitem-remote-1");
     expect(shown.readView.fullCommand).toBe("rig queue show 'qitem-remote-1' --host 'devbox' --full --json");
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each([[[]], [["--full"]]])("show --host gives a command for the same remote notes with flags %j", async (flags) => {
+    const notes = {
+      count: 1,
+      latest: { actorSession: "sender@foo", ts: "2026-11-19T12:59:00.000Z", excerpt: "extra context" },
+      transitionsCommand: "rig queue transitions 'qitem-remote-1' --full",
+    };
+    remoteRow = { ...remoteRow, state: "in-progress", notesSinceClaim: notes };
+    await run("show", "qitem-remote-1", "--host", "devbox", "--json", ...flags);
+    expect(JSON.parse(out.join("\n")).notesSinceClaim).toEqual({
+      ...notes,
+      transitionsCommand: "rig queue transitions 'qitem-remote-1' --host 'devbox' --full",
+    });
+  });
+
+  // Maintainer review 7338519382 (optional): transitions --host names this sender, so it reads this sender's own item;
+  // when that item is another row there, the shown row's notes give no command for its history.
+  it.each([
+    ["moved", { senderLocalQitemId: "qitem-moved-1" }],
+    ["ambiguous", { senderLocalQitemIds: ["qitem-remote-1", "qitem-moved-1"] }],
+  ])("show --host gives no transitions command when this sender's item under the id is another row (%s)", async (_label, sender) => {
+    const notes = {
+      count: 1,
+      latest: { actorSession: "sender@foo", ts: "2026-11-19T12:59:00.000Z", excerpt: "extra context" },
+      transitionsCommand: "rig queue transitions 'qitem-remote-1' --full",
+    };
+    remoteRow = { ...remoteRow, state: "in-progress", notesSinceClaim: notes, ...sender };
+    await run("show", "qitem-remote-1", "--host", "devbox", "--json", "--full");
+    expect(JSON.parse(out.join("\n")).notesSinceClaim).toEqual({ count: notes.count, latest: notes.latest });
   });
 
   it("transitions --host reads the remote log", async () => {
@@ -139,11 +173,31 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
   it("list --host lists the remote rows, its filters kept and no rig derived from this host's seat", async () => {
     await run("list", "--host", "devbox", "--state", "pending", "--json");
     const [call] = remoteQueueCalls();
-    const query = new URL(call!.path, "http://x").searchParams;
+    const query = new URL(call!.path + (call!.query ?? ""), "http://x").searchParams;
     expect(query.get("state")).toBe("pending");
     expect(query.has("rig")).toBe(false);
     expect(query.has("as")).toBe(false);
     expect(JSON.parse(out.join("\n"))).toEqual([ROW]);
+  });
+
+  it("list --host sends the time filter to the remote daemon and validates the returned row", async () => {
+    const rows = [{ ...ROW, tsUpdated: "2026-12-01T05:00:00.001Z" }];
+    remoteAnswer = () => ({ status: 200, data: rows });
+    const args = ["list", "--host", "devbox", "--destination", "ops@devbox", "--full", "--json"];
+    await run(...args, "--updated-since", "2026-12-01T05:00:00Z");
+    const call = remoteQueueCalls().find(({ method, path }) => method === "GET" && path === "/api/queue/list");
+    expect(call).toBeDefined();
+    const query = new URLSearchParams(call?.query);
+    expect(query.get("updatedSince")).toBe("2026-12-01T05:00:00.000Z");
+    expect(query.get("destinationSession")).toBe("ops@devbox");
+    expect(query.has("compact")).toBe(false);
+    expect(localQueueCalls()).toEqual([]);
+    expect(JSON.parse(out.join("\n"))).toEqual(rows);
+
+    out.length = 0;
+    await run(...args, "--updated-since", "2026-12-01T05:00:00.002Z");
+    expect(JSON.parse(out.join("\n"))).toMatchObject({ error: "filter_unsupported" });
+    expect(process.exitCode).toBe(1);
   });
 
   it.each(["--mine", "--owned"])("list --host %s is refused before any request: it names this host's seat", async (scope) => {
@@ -161,6 +215,111 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(call!.headers.authorization).toBe("Bearer s3cret");
     expect(call!.body).toMatchObject({ state: "done", closureReason: "no-follow-on", transitionNote: "settled from vm-a" });
     expect(localQueueCalls()).toEqual([]);
+  });
+
+  // Maintainer review 7331158220, item 4: the remote writes this sender's own item, kept there under another id, and
+  // answers with it; the CLI reads back and prints that row, and says which id was used.
+  it("update --host on an id the remote keeps this sender's item under another id: that item is written and named", async () => {
+    const answer = remoteAnswer;
+    let moved: Record<string, unknown> = { ...ROW, qitemId: "qitem-moved-1" };
+    const movedTransitions: Array<Record<string, unknown>> = [{ transitionId: 7, qitemId: "qitem-moved-1", state: "pending", transitionNote: null }];
+    remoteAnswer = (req) => {
+      if (req.method === "GET" && req.path === "/api/queue/qitem-remote-1/transitions" && req.query === "?sender=vm-a") return { status: 200, data: movedTransitions };
+      if (req.method === "GET" && req.path === "/api/queue/qitem-moved-1/transitions") return { status: 200, data: movedTransitions };
+      if (req.method === "GET" && req.path === "/api/queue/qitem-moved-1") return { status: 200, data: moved };
+      if (req.method === "POST" && req.path.endsWith("/update") && req.query === "?sender=vm-a") {
+        const body = req.body as Record<string, unknown>;
+        moved = { ...moved, ...body };
+        if (typeof body.transitionNote === "string") {
+          movedTransitions.push({ transitionId: 8, qitemId: "qitem-moved-1", state: String(moved.state), transitionNote: body.transitionNote, actorSession: "dev@fabrica@vm-a" });
+        }
+        return { status: 200, data: { ...moved, senderQitemId: "qitem-remote-1", advisories: [{ code: "qitem_id_reassigned", localQitemId: "qitem-moved-1",
+          message: "vm-a's item qitem-remote-1 is qitem-moved-1 on this host; the write went to qitem-moved-1. qitem-remote-1 here is other work." }] } };
+      }
+      return answer(req);
+    };
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--note", "settled", "--json");
+    expect(process.exitCode).not.toBe(1);
+    expect(JSON.parse(out.join("\n"))).toMatchObject({ qitemId: "qitem-moved-1", senderQitemId: "qitem-remote-1", state: "done" });
+    expect(err.join("\n")).toContain("Note: vm-a's item qitem-remote-1 is qitem-moved-1 on this host");
+    expect(remoteRow.state).not.toBe("done");
+    // The note's cursor was read from the item the write reached.
+    expect(remoteQueueCalls().filter((c) => c.method === "GET" && c.path.endsWith("/transitions")).map((c) => `${c.path}${c.query}`))
+      .toEqual(["/api/queue/qitem-remote-1/transitions?sender=vm-a", "/api/queue/qitem-moved-1/transitions"]);
+  });
+
+  it("block --host whose answer names another row, not shown to be this sender's item, isn't confirmed", async () => {
+    const answer = remoteAnswer;
+    remoteAnswer = (req) => req.method === "POST" && req.path.endsWith("/update")
+      ? { status: 200, data: { ...ROW, qitemId: "qitem-unrelated", state: "blocked" } }
+      : answer(req);
+    await run("block", "qitem-remote-1", "--host", "devbox", "--on", "external:ci", "--json");
+    expect(process.exitCode).toBe(1);
+    expect(out.join("\n")).not.toContain("qitem-unrelated\"");
+    expect(err.join("\n")).toContain("queue_update_readback_failed");
+  });
+
+  it("transitions --host names its sender, so the remote reads the item update --host would reach", async () => {
+    await run("transitions", "qitem-remote-1", "--host", "devbox", "--json");
+    const call = remoteQueueCalls().find((entry) => entry.path.endsWith("/transitions"));
+    expect(call).toMatchObject({ method: "GET", path: "/api/queue/qitem-remote-1/transitions", query: "?sender=vm-a" });
+  });
+
+  it("block --host names the item it reached when this sender's item is under another id there", async () => {
+    const answer = remoteAnswer;
+    remoteAnswer = (req) => req.method === "POST" && req.path.endsWith("/update") && req.query === "?sender=vm-a"
+      ? { status: 200, data: { ...ROW, qitemId: "qitem-moved-2", state: "blocked", senderQitemId: "qitem-remote-1",
+        advisories: [{ code: "qitem_id_reassigned", localQitemId: "qitem-moved-2", message: "the write went to qitem-moved-2." }] } }
+      : answer(req);
+    await run("block", "qitem-remote-1", "--host", "devbox", "--on", "external:ci", "--json");
+    expect(JSON.parse(out.join("\n"))).toMatchObject({ qitemId: "qitem-moved-2", state: "blocked" });
+    expect(err.join("\n")).toContain("Note: the write went to qitem-moved-2.");
+  });
+
+  // Maintainer review 7331158220, item 2: a host id that can't be read (a busy daemon's status read failing or timing
+  // out) is treated as a missing one, and the remote decides on the items it has.
+  it("update --host when this CLI can't read the selected daemon's host id: sent with senderUnknown, and the row is written", async () => {
+    local.close();
+    local = await serve((req) => req.path === "/healthz"
+      ? { status: 503, data: { error: "busy" } }
+      : { status: 500, data: { error: "the selected daemon must not be asked for the row" } });
+    localPort = Number(new URL(local.url).port);
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
+    expect(process.exitCode).not.toBe(1);
+    const call = remoteQueueCalls().find((entry) => entry.method === "POST");
+    expect(call).toMatchObject({ path: "/api/queue/qitem-remote-1/update", query: "?senderUnknown=1" });
+    expect(remoteRow.state).toBe("done");
+  });
+
+  it("update --host whose host id can't be read, on an id other items arrived under: the row is written and the others are named", async () => {
+    local.close();
+    local = await serve((req) => req.path === "/healthz"
+      ? { status: 503, data: { error: "busy" } }
+      : { status: 500, data: { error: "the selected daemon must not be asked for the row" } });
+    localPort = Number(new URL(local.url).port);
+    const answer = remoteAnswer;
+    remoteAnswer = (req) => {
+      const res = answer(req);
+      return req.method === "POST" && req.path.endsWith("/update") && req.query === "?senderUnknown=1"
+        ? { status: 200, data: { ...(res.data as Record<string, unknown>), advisories: [{ code: "other_items_under_id", localQitemIds: ["qitem-other-1"],
+          message: "Other items sent with qitem-remote-1 are here as qitem-other-1; this write went to the row qitem-remote-1." }] } }
+        : res;
+    };
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
+    expect(process.exitCode).not.toBe(1);
+    expect(remoteRow.state).toBe("done");
+    expect(err.join("\n")).toContain("Note: Other items sent with qitem-remote-1 are here as qitem-other-1");
+  });
+
+  it("update --host from a daemon that reports no host id says so to the remote", async () => {
+    local.close();
+    local = await serve((req) => req.path === "/healthz"
+      ? { status: 200, data: { healthy: true } }
+      : { status: 500, data: { error: "the selected daemon must not be asked for the row" } });
+    localPort = Number(new URL(local.url).port);
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
+    const call = remoteQueueCalls().find((entry) => entry.method === "POST");
+    expect(call).toMatchObject({ path: "/api/queue/qitem-remote-1/update", query: "?senderUnknown=1" });
   });
 
   it("block --host parks the remote row through the remote update route", async () => {
@@ -196,7 +355,7 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     await run("list", "--host", "vm-a", "--json");
     await run("list", "--host", "vm-a", "--mine", "--json");
     expect(process.exitCode).toBeUndefined();
-    const [plain, mine] = localQueueCalls().map((c) => new URL(c.path, "http://x").searchParams);
+    const [plain, mine] = localQueueCalls().map((c) => new URL(c.path + (c.query ?? ""), "http://x").searchParams);
     expect(plain!.get("rig")).toBe("fabrica");
     expect(mine!.get("as")).toBe("dev@fabrica");
     expect(remote.seen).toEqual([]);
@@ -284,6 +443,62 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(receipt.receipt.fullCommand).toBe("rig queue show 'qitem-remote-1' --host 'devbox' --full --json");
   });
 
+  // The owner's daemon computes a note's advice with commands that run there. Written with --host, the writer runs its
+  // next command here, so both commands carry the same --host, in the JSON and in the compact text receipt.
+  const advice = (to: string) => `Recorded on qitem-remote-1's history. This note does not wake ops@devbox. If they need it now, `
+    + `send them a message or create a queue item addressed to them: rig send ops@devbox "<message>"${to}, or rig queue create `
+    + `--destination ops@devbox${to} --summary "<what they need>" --body-file <file>.`;
+  /** The remote answers a note with that advice, and records the note under the sender it was sent as, which is how the
+   *  CLI proves the note landed. */
+  const remoteAdvisesNotes = () => {
+    const transitions: Array<Record<string, unknown>> = [{ transitionId: 1, state: "pending", transitionNote: null, actorSession: "ops@devbox" }];
+    remoteAnswer = (req) => {
+      if (req.path === "/healthz") return { status: 200, data: { healthy: true, selfHostId: "devbox-id" } };
+      if (req.path.endsWith("/transitions")) return { status: 200, data: transitions };
+      if (req.method === "POST" && req.path.endsWith("/update")) {
+        transitions.push({ transitionId: transitions.length + 1, state: "pending",
+          transitionNote: (req.body as { transitionNote: string }).transitionNote, actorSession: String(req.headers["x-openrig-session"]) });
+        return { status: 200, data: { ...ROW, advisories: [
+          { code: "note_without_wake", qitemId: "qitem-remote-1", owner: "ops@devbox", message: advice("") }] } };
+      }
+      return { status: 200, data: ROW };
+    };
+  };
+
+  it("a --host note's advice names the registry entry when the note was written with a learned self-id", async () => {
+    // rig send --host reads the registry alone, so the commands name the entry the self-id resolved to.
+    bind({ observedUrl: remote.url });
+    remoteAdvisesNotes();
+    await run("update", "qitem-remote-1", "--host", "devbox-self-id", "--note", "the answer you asked for", "--json");
+    expect(err).toEqual([]);
+    expect(JSON.parse(out.join("\n")).advisories).toEqual([
+      { code: "note_without_wake", qitemId: "qitem-remote-1", owner: "ops@devbox", host: "devbox", message: advice(" --host devbox") }]);
+  });
+
+  it("a --host note's advice names commands that reach the owner from this host", async () => {
+    remoteAdvisesNotes();
+    await run("update", "qitem-remote-1", "--host", "devbox", "--note", "the answer you asked for", "--json");
+    expect(err).toEqual([]);
+    expect(JSON.parse(out.join("\n")).advisories).toEqual([
+      { code: "note_without_wake", qitemId: "qitem-remote-1", owner: "ops@devbox", host: "devbox", message: advice(" --host devbox") }]);
+    out.length = 0;
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "1");
+    await run("update", "qitem-remote-1", "--host", "devbox", "--note", "one more detail");
+    expect(err).toEqual([]);
+    expect(out.join("\n")).toContain(`  advisory: ${advice(" --host devbox")}`);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("only a --host write's note advice changes; wording this CLI doesn't know gains one sentence", async () => {
+    const { noteAdvisoriesForHost } = await import("../src/queue-receipt.js");
+    const park = { code: "park_without_wake", qitemId: "qitem-remote-1", message: "No wake is set for this park." };
+    const note = { code: "note_without_wake", qitemId: "qitem-remote-1", owner: "ops@devbox", message: "This note does not wake ops@devbox." };
+    const row = { qitemId: "qitem-remote-1", advisories: [park, note] };
+    expect(noteAdvisoriesForHost(row, undefined)).toBe(row);
+    expect(noteAdvisoriesForHost(row, "devbox")).toEqual({ qitemId: "qitem-remote-1", advisories: [park,
+      { ...note, host: "devbox", message: "This note does not wake ops@devbox. ops@devbox is on host devbox: add --host devbox to reach them from here." }] });
+  });
+
   it("without --host every verb asks the selected daemon, as before", async () => {
     local.close();
     local = await serve((req) => req.path === "/healthz"
@@ -298,7 +513,7 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
       "/api/queue/qitem-remote-1", "/api/queue/list", "/api/queue/qitem-remote-1/update", "/api/queue/qitem-remote-1",
     ]);
     // The local list still derives the rig from the seat, and no sender is stamped with a host id.
-    expect(new URL(localQueueCalls()[1]!.path, "http://x").searchParams.get("rig")).toBe("fabrica");
+    expect(new URL(localQueueCalls()[1]!.path + (localQueueCalls()[1]!.query ?? ""), "http://x").searchParams.get("rig")).toBe("fabrica");
     expect(localQueueCalls()[2]!.headers["x-openrig-session"]).toBe("dev@fabrica");
   });
 });
