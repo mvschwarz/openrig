@@ -378,6 +378,15 @@ function qualifiesAsRecent(row: Pick<RecentQueueTransitionRow, "state" | "closur
 /** The prefix `rig queue block --continuation` writes on the park transition, matched exactly. */
 export const CONTINUATION_MARKER = "continuation: ";
 
+
+/** #4401: recently closed rows that could owe a closed notice: `done` (no reason, or no-follow-on), updated since the window
+ *  began, with an owner notification at all. `+state` keeps the planner on the ts_updated index, and the owner-notification
+ *  test rides the partial index on `queue_transitions`, so a busy daemon's ordinary closes cost no history read. */
+export const SENDER_CLOSED_CANDIDATES_SQL = `SELECT qitem_id, source_session FROM queue_items
+  WHERE +state = 'done' AND ts_updated >= ? AND (closure_reason IS NULL OR closure_reason = 'no-follow-on')
+    AND EXISTS (SELECT 1 FROM queue_transitions t WHERE t.qitem_id = queue_items.qitem_id AND t.owner_notification_level IS NOT NULL)
+  ORDER BY ts_updated`;
+
 export class QueueTransitionLog {
   readonly db: Database.Database;
   /** P21 §4: detected once — a curated-migration test DB (or a pre-067 daemon) may lack the
@@ -782,11 +791,7 @@ export class QueueTransitionLog {
    */
   senderClosedUnpostedEpisodes(sinceIso: string): Array<{ qitemId: string; transition: QueueTransition; closing: QueueTransition }> {
     if (!this.hasOwnerNotificationColumns) return [];
-    const rows = this.db.prepare(
-      `SELECT qitem_id, source_session FROM queue_items
-        WHERE +state = 'done' AND ts_updated >= ? AND (closure_reason IS NULL OR closure_reason = 'no-follow-on')
-        ORDER BY ts_updated`,
-    ).all(sinceIso) as Array<{ qitem_id: string; source_session: string }>;
+    const rows = this.db.prepare(SENDER_CLOSED_CANDIDATES_SQL).all(sinceIso) as Array<{ qitem_id: string; source_session: string }>;
     const receipt = /^(slack-owner-notification-(posted|marked|transport-failed)|relay-owner-notification-(accepted|transport-failed)) /;
     const out: Array<{ qitemId: string; transition: QueueTransition; closing: QueueTransition }> = [];
     for (const row of rows) {

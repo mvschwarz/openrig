@@ -14,6 +14,7 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { SENDER_CLOSED_CANDIDATES_SQL } from "../src/domain/queue-transition-log.js";
 import { buildSlackGatewayWire, makeHumanReplyResolver } from "../src/domain/gateway/slack/slack-subsystem.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
@@ -273,6 +274,22 @@ describe("asks and answers on Slack (#4400, #4401; simulated Slack boundary)", (
       expect(messages[2]!.text).not.toContain("Reminder:");
     });
 
+    it("keeps the earlier card off Asked again when a typed answer came before the timer, the resume and the re-park", async () => {
+      const ask = await parkedDecision();
+      const episode = repo.currentHumanRequiredEpisode(ask.qitemId)!;
+      // A typed answer is its own row, as createHumanAnswer writes it for the park, and leaves no transition on the ask.
+      await repo.createHumanAnswer({ sourceSession: human, destinationSession: "author@rig", summary: "Answer",
+        body: "Friday works.", inboundReplyTo: ask.qitemId, episodeKey: episode.key, nudge: false });
+      timerFires(ask.qitemId);
+      resumeAndPark(ask.qitemId, "author@rig");
+      expect(await sweep()).toBe(1);
+      expect(messages[2]!.text).not.toContain("Reminder:");
+      nextPass();
+      await vi.waitFor(() => expect(updates.some((u) => u.ts === messages[1]!.ts)).toBe(true));
+      const card = updates.filter((u) => u.ts === messages[1]!.ts).at(-1)!;
+      expect(String(card.text).split("\n")[0]).not.toMatch(/^Asked again/);
+    });
+
     it("routes a typed reply to a decision reminder and resumes it once", async () => {
       const ask = await parkedDecision();
       timerFires(ask.qitemId);
@@ -368,6 +385,10 @@ describe("asks and answers on Slack (#4400, #4401; simulated Slack boundary)", (
         body: "Friday.", humanIntent: "update", nudge: false });
       repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "done",
         closureReason: "no-follow-on", resolution: "Friday." });
+      // An ordinary close between seats, in the same window: no owner notification, so its history isn't read.
+      const ordinary = await repo.create({ sourceSession: "lead@rig", destinationSession: "worker@rig", summary: "Ordinary work",
+        body: "Done between seats.", nudge: false });
+      repo.update({ qitemId: ordinary.qitemId, actorSession: "lead@rig", state: "done", closureReason: "no-follow-on" });
       const cols = (db.pragma("table_info(queue_items)") as Array<{ name: string }>).map((c) => c.name);
       const insert = db.prepare("INSERT INTO queue_items (" + cols.join(",") + ") SELECT " + cols.map((c) =>
         c === "qitem_id" ? "?" : c === "ts_updated" || c === "ts_created" ? "'2000-01-01T00:00:00.000Z'" : c)
@@ -387,9 +408,9 @@ describe("asks and answers on Slack (#4400, #4401; simulated Slack boundary)", (
       const found = repo.transitionLog.senderClosedUnpostedEpisodes(since);
       expect(found.map((r) => r.qitemId)).toEqual([row.qitemId]);
       expect(histories.mock.calls.map((c) => c[0])).toEqual([row.qitemId]);
-      const plan = db.prepare("EXPLAIN QUERY PLAN SELECT qitem_id,source_session FROM queue_items WHERE +state='done'"
-        + " AND ts_updated>=? AND (closure_reason IS NULL OR closure_reason='no-follow-on') ORDER BY ts_updated").all(since);
-      expect(JSON.stringify(plan)).toContain("idx_queue_items_ts_updated");
+      const plan = JSON.stringify(db.prepare("EXPLAIN QUERY PLAN " + SENDER_CLOSED_CANDIDATES_SQL).all(since));
+      expect(plan).toContain("idx_queue_items_ts_updated");
+      expect(plan).toContain("idx_queue_transitions_owner_notification_qitem");
     });
 
     it("does not put a later close's resolution on an earlier card", async () => {

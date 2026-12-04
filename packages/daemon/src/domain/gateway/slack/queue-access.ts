@@ -56,6 +56,21 @@ export function askContentKey(q: Pick<QueueItem, "summary" | "body" | "humanQues
   return createHash("sha256").update(JSON.stringify([q.summary ?? null, q.body ?? null, q.humanQuestions ?? null])).digest("hex").slice(0, 16);
 }
 
+/** #4400: whether a later park asks the same person again what an earlier episode (`from`) asked, unanswered. Between the
+ *  two (`to` is the later park): nothing closed the row or resolved its decision, no registered person acted on it, and the
+ *  park's own timer fired. And no typed answer was written for the earlier episode: a typed answer is its own row (one per
+ *  ask, or per parked episode) and leaves no mark on the ask. The reminder and the "Asked again" label both decide with this,
+ *  and each checks the person itself. */
+export function askedAgainUnanswered(qitemId: string, history: readonly QueueTransition[], from: number, to: number,
+  facts: { isPerson: (actor: string) => boolean; hasAnswerRow: (answerId: string) => boolean }): boolean {
+  const prior = history[from];
+  if (!prior || from < 0 || to <= from) return false;
+  const between = history.slice(from + 1, to);
+  if (between.some((t) => isTerminalState(t.state) || t.ownerNotificationKind === "human-decision-resolved" || facts.isPerson(t.actorSession))) return false;
+  if (!between.some((t) => (t.transitionNote ?? "").startsWith("park wake fired: watchdog "))) return false;
+  return !facts.hasAnswerRow(prior.state === "blocked" ? humanAnswerId(qitemId, `${qitemId}:${prior.transitionId}`) : humanAnswerId(qitemId));
+}
+
 export interface AlertFilterOpts {
   minimumLevel?: OwnerNotificationLevel;
 }
@@ -275,14 +290,10 @@ export function makeQueuePorts(
     if (at < 0 || !prior || prior.ownerNotificationKind !== "human-required") return null;
     const priorPerson = resolveRegisteredHumanAddress(prior.state === "blocked" ? prior.closureTarget : row.destinationSession, people);
     if (!item.destinationSession || priorPerson !== item.destinationSession) return null;
-    // Answered, or the person acted on the row in between: a new question, posted in full. And only a park its own timer
-    // woke (nothing new arrived): a resume with no wake can carry an answer from elsewhere, so its next park posts in full.
-    const between = history.slice(previous + 1, at);
-    if (between.some((t) => isTerminalState(t.state) || t.ownerNotificationKind === "human-decision-resolved"
-      || resolveRegisteredHumanAddress(t.actorSession, people) !== null)) return null;
-    if (!between.some((t) => (t.transitionNote ?? "").startsWith("park wake fired: watchdog "))) return null;
-    // A typed answer is its own row, one per ask or per parked episode.
-    if (queueRepo.getById(prior.state === "blocked" ? humanAnswerId(row.qitemId, `${row.qitemId}:${prior.transitionId}`) : humanAnswerId(row.qitemId))) return null;
+    // Answered, closed or acted on by the person in between, or a resume with no timer wake (it can carry an answer from
+    // elsewhere): a new question, posted in full.
+    if (!askedAgainUnanswered(row.qitemId, history, previous, at, { isPerson: (actor) => resolveRegisteredHumanAddress(actor, people) !== null,
+      hasAnswerRow: (answerId) => Boolean(queueRepo.getById(answerId)) })) return null;
     const key = `notification_key=${row.qitemId}:${prior.transitionId}`;
     const receipt = history.slice(previous + 1).find((t) => (t.transitionNote ?? "").startsWith("slack-owner-notification-posted ")
       && (t.transitionNote ?? "").split(/\s+/).includes(key));

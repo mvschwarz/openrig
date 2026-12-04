@@ -610,7 +610,7 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   // A closed notice names who closed it and the recorded resolution; a reminder says it's the same question again.
   const statusNote = closed
     ? bounded(`Closed by ${inert(closed.by)} at ${inert(closed.at)}${closed.resolution?.trim()
-      ? ` · Resolution: ${inert(redactSecrets(closed.resolution.replace(/\s+/g, " ").trim()).slice(0, 1000))}` : ""}`, SLACK_SECTION_CAP, "status")
+      ? ` · Resolution: ${inert(redactSecrets(closed.resolution.replace(/\s+/g, " ").trim()).slice(0, 1000))}` : ""} · No answer is needed.`, SLACK_SECTION_CAP, "status")
     : reminder
       ? bounded(`Reminder: still waiting on this question, asked again at ${inert(reminder.askedAt)}. Answer below or reply in this thread.`, SLACK_SECTION_CAP, "status")
       : null;

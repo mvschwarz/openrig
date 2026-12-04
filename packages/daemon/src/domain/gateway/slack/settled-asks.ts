@@ -9,6 +9,7 @@ import { budgetLeft, HISTORY, REPLIES, MethodBackoff, newRecoveryBudget } from "
 import { parsePostedStamp } from "./thread-seat-map.js";
 import { TYPED_REPLY_HINT, CHANNEL_REPLY_HINT, HUMAN_REQUIRED_REPLY_HINT, QUESTION_BLOCK_PREFIX, SLACK_SECTION_CAP, recommendationLabel, escapeSlackText, redactSecrets } from "./message.js";
 import { chosenAnswers, type HumanAnswers, type HumanQuestion } from "../../human-questions.js";
+import { askedAgainUnanswered } from "./queue-access.js";
 
 const UPDATE = "chat.update";
 const EDITED = "slack-ask-settled";
@@ -229,21 +230,21 @@ export class SlackAskSettlement {
     const exit = after.find((t) => terminal.has(t.state) || t.ownerNotificationKind === "human-decision-resolved"
       || (episode.state === "blocked" && t.state !== "blocked"));
     const replacement = after.find((t) => t.ownerNotificationKind === "human-required");
-    // A park its own timer woke, resumed only to be parked on the same person again, is the same ask asked again, not
-    // handled (#4400). A resume with no wake can carry an answer from elsewhere (the pane), so it stays "Handled"; a close
-    // or an answer still names what happened; a park on someone else still says the work moved on.
-    const resumedOnly = (t: QueueTransition) => !terminal.has(t.state) && t.ownerNotificationKind !== "human-decision-resolved";
-    const wokenByItsTimer = (t: QueueTransition) => transitions.some((w) => w.transitionId > episode.transitionId
-      && w.transitionId < t.transitionId && (w.transitionNote ?? "").startsWith("park wake fired: watchdog "));
+    // A park on the same person that asks again what this episode asked, unanswered, is the same ask asked again, not
+    // handled (#4400), judged as the reminder judges it. A resume with no wake can carry an answer from elsewhere (the
+    // pane), so it stays "Handled"; a close or an answer still names what happened; a park on someone else still says the
+    // work moved on.
+    const index = (t: QueueTransition) => transitions.findIndex((x) => x.transitionId === t.transitionId);
     if (replacement) {
       // A resume can precede a recorded answer or close. That ends the earlier episode even if the row is
       // subsequently reopened and parked again; the first non-blocked transition alone cannot decide this.
       const settled = after.find((t) => t.transitionId < replacement.transitionId
         && (terminal.has(t.state) || t.ownerNotificationKind === "human-decision-resolved"));
       if (settled) return make(settled);
-      return exit && exit.transitionId < replacement.transitionId
-        && !(resumedOnly(exit) && wokenByItsTimer(exit) && samePerson(replacement.closureTarget ?? null))
-        ? make(exit) : make(replacement, "Asked again");
+      const askedAgain = samePerson(replacement.closureTarget ?? null) && askedAgainUnanswered(id, transitions, index(episode), index(replacement), {
+        isPerson: (actor) => registry.ok && resolveRegisteredHumanAddress(actor, registry.entities) !== null,
+        hasAnswerRow: (answerId) => Boolean(this.opts.queue.getById(answerId)) });
+      return exit && exit.transitionId < replacement.transitionId && !askedAgain ? make(exit) : make(replacement, "Asked again");
     }
     const rerouted = after.find((t) => (t.transitionNote ?? "").startsWith("fallback-routed:"));
     if (rerouted) return make(rerouted, "Handled");
