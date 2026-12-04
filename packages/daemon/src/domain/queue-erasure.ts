@@ -6,7 +6,6 @@ import type Database from "better-sqlite3";
 import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
-import { validateSessionName } from "./session-name.js";
 import { awaitingStagedPulls, awaitingStagedPullsOf, removeAwaitingStagedPulls, selfHostIdOf } from "./queue-pull.js";
 
 /**
@@ -52,39 +51,76 @@ const ID_CLOSURE_REASONS = ["handed_off_to", "superseded"] as const;
 const ADDRESS_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$/;
 const QITEM_SHAPE = /^qitem-[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$/;
 
+/** What a scrub keeps of an address, for a closure target and for a delivery record alike: a session address that fits the length limit. */
+function keepsAddress(address: string): boolean {
+  return address.length <= 256 && ADDRESS_SHAPE.test(address);
+}
+
 /** A scrub keeps a closure target only when it names a successor: closure writes don't constrain the target, so text
  *  under a successor reason is cleared like any other note. */
 export function keepsClosureTarget(reason: unknown, target: unknown): boolean {
   return ID_CLOSURE_REASONS.includes(reason as (typeof ID_CLOSURE_REASONS)[number]) && typeof target === "string"
-    && target.length <= 256 && (ADDRESS_SHAPE.test(target) || QITEM_SHAPE.test(target));
+    && (keepsAddress(target) || (target.length <= 256 && QITEM_SHAPE.test(target)));
 }
 
-/** A successor id and host a scrub keeps as a closure target, checked field by field (the SQL the lists use checks the same fields the
- *  same way): the id is `qitem-` and a name with no `@`, the host a name with no `@`, and the two joined as a target fit its length limit. */
+const DESTINATION_DIGEST = /^sha256:[0-9a-f]{64}$/;
+const PLAIN_ID_SHAPE = /^qitem-[A-Za-z0-9._-]+$/;
+const PLAIN_HOST_SHAPE = /^[A-Za-z0-9._-]+$/;
+/** A plain id or host is of the right shape and at most a closure target's length on its own, so an oversized one is a digest, never kept as written. */
+const PLAIN_ID = { test: (v: string) => PLAIN_ID_SHAPE.test(v) && v.length <= 256 };
+const PLAIN_HOST = { test: (v: string) => PLAIN_HOST_SHAPE.test(v) && v.length <= 256 };
+
+/** A successor id and host a record can hold, checked field by field: each is a plain one (the id is `qitem-` and a name with no `@`, the host
+ *  a name with no `@`, and two plain ones joined as a target fit a closure target's length limit) or the digest of one that isn't
+ *  (`keptSuccessorFields`). */
 export function isKeptSuccessorId(successorId: string, hostId: string): boolean {
-  return /^qitem-[A-Za-z0-9._-]+$/.test(successorId) && /^[A-Za-z0-9._-]+$/.test(hostId) && keepsClosureTarget("handed_off_to", `${successorId}@${hostId}`);
+  const idOk = PLAIN_ID.test(successorId) || DESTINATION_DIGEST.test(successorId);
+  const hostOk = PLAIN_HOST.test(hostId) || DESTINATION_DIGEST.test(hostId);
+  if (!idOk || !hostOk) return false;
+  return !(PLAIN_ID.test(successorId) && PLAIN_HOST.test(hostId)) || keepsClosureTarget("handed_off_to", `${successorId}@${hostId}`);
 }
 
-/** A destination a delivery record can name, and the only ones a scrub keeps: a session name by the session grammar itself
- *  (`validateSessionName`, session-name.ts: a canonical name with an `@`, or a flat `r01-dev`, both over the allowed characters, so a
- *  name that starts with `_` is one), within the 256-character bound a closure target has. Nothing else is written, so nothing a scrub
- *  would clear is ever a record. */
-export function isKeptDestination(toSession: string): boolean {
-  return toSession.length > 0 && toSession.length <= 256 && validateSessionName(toSession);
+/** The id and host a record holds for what a receiver answered: the plain ones when a scrub would keep them as a closure target, else the
+ *  digest of the one that isn't (or of the id, when the two joined are too long). A delivery that happened is never left out of the history
+ *  because of how its target named a successor: the record that stops a retry from closing over a kept state holds a digest, and no
+ *  text the target wrote. */
+export function keptSuccessorFields(successorId: string, hostId: string): { successor: string; hostId: string } {
+  const digest = (value: string) => (DESTINATION_DIGEST.test(value) ? value : `sha256:${createHash("sha256").update(value).digest("hex")}`);
+  const successor = PLAIN_ID.test(successorId) ? successorId : digest(successorId);
+  const host = PLAIN_HOST.test(hostId) ? hostId : digest(hostId);
+  return isKeptSuccessorId(successor, host) ? { successor, hostId: host } : { successor: digest(successorId), hostId: host };
 }
 
-/** The four fields of a cross-host handoff's delivery record (#4345): where the work was sent, on which host, the id the receiver
- *  returned, and the newest transition of the source before the forward began (`after`: a redirect of the source after that point ends
- *  the record's effect, a redirect before it doesn't). */
-export interface KeptHandoffFields { toSession: string; hostId: string; successor: string; after: number }
+/** What a scrub leaves of a destination a delivery record names: the destination when it is an address a closure target keeps, else its
+ *  digest, so a retry to the same destination still finds the record and no text a caller wrote is kept. */
+export function keptDestination(toSession: string): string {
+  return keepsAddress(toSession) || DESTINATION_DIGEST.test(toSession) ? toSession : `sha256:${createHash("sha256").update(toSession).digest("hex")}`;
+}
 
-/** The note of a delivery record for these fields, or null when they can't be one: the id, host and destination by the rules above,
- *  `after` a non-negative safe integer. Built from the four fields and nothing else, so it carries no text a person or the target wrote,
- *  and it is the form a scrub keeps (every destination a record can name is one a scrub keeps). */
+/** How a message names a recorded destination: the name, or, for one a scrub left only as a digest, that its name isn't kept. */
+export function keptDestinationLabel(recorded: string): string {
+  return DESTINATION_DIGEST.test(recorded) ? "a destination whose name isn't kept" : recorded;
+}
+
+/** Whether a record's destination is the destination of a request: the same name, or the digest a scrub left of it. */
+export function sameKeptDestination(recorded: string, requested: string): boolean {
+  return recorded === requested || recorded === keptDestination(requested);
+}
+
+/** The fields of a cross-host handoff's delivery record (#4345): the destination as the receiver accepted it, the host as the request named
+ *  it, the id the receiver returned, whether a redirect of the source came after the forward began (`late`: the record is in the history and
+ *  reported, but a redirect had already ended its effect), and the receiver's own identity (`receiver`: `self:<id>` for the id the receiver
+ *  reported or the registry declares, `entry:<id>` for the registry entry that was resolved, "" when there was none), so a retry can tell
+ *  whether the same receiver answered. No transition number is stored: a transfer renumbers those. */
+export interface KeptHandoffFields { toSession: string; hostId: string; successor: string; late: boolean; receiver: string }
+
+const RECEIVER_IDENTITY = /^(?:(?:self|entry):[A-Za-z0-9._-]{1,200})?$/;
+
+/** The note of a delivery record for these fields, or null when they can't be one: the id and host by the rules above, a non-empty
+ *  destination, the receiver identity in its form. It is built from the fields and nothing else, so it carries no text the target wrote. */
 export function keptHandoffNote(fields: KeptHandoffFields): string | null {
-  if (!isKeptSuccessorId(fields.successor, fields.hostId) || !isKeptDestination(fields.toSession)) return null;
-  if (!Number.isSafeInteger(fields.after) || fields.after < 0) return null;
-  return `${KEPT_HANDOFF_NOTE_PREFIX}${JSON.stringify({ toSession: fields.toSession, hostId: fields.hostId, successor: fields.successor, after: fields.after })}`;
+  if (!isKeptSuccessorId(fields.successor, fields.hostId) || fields.toSession.length === 0 || !RECEIVER_IDENTITY.test(fields.receiver)) return null;
+  return `${KEPT_HANDOFF_NOTE_PREFIX}${JSON.stringify({ toSession: fields.toSession, hostId: fields.hostId, successor: fields.successor, late: fields.late, receiver: fields.receiver })}`;
 }
 
 /** A transition, as far as the record test reads it. */
@@ -94,26 +130,26 @@ export interface KeptHandoffCandidate { actorSession: string; identityProvenance
  * THE record test: the fields of a delivery record when this transition is one, else null. It is one when the daemon's own actor wrote
  * it with no identity provenance (a caller's request carries a provenance, even one that claims the daemon's name), with no closure
  * reason, and with a note that is exactly the record's form for fields the writer accepts. Replay, the scrub, the transfer export and
- * the lists that skip a record all use this test; the SQL one the lists use (`keptHandoffRecordSql`) states the same conditions and is held
- * to it by a test.
+ * the Slack closer reader use this test; the lists that skip a record use the smaller SQL mirror (`keptHandoffRecordSql`).
  */
 export function keptHandoffRecordOf(t: KeptHandoffCandidate): KeptHandoffFields | null {
   const note = t.transitionNote;
   if (t.actorSession !== REPLY_TO_CHOICE_ACTOR || (t.identityProvenance ?? null) !== null || (t.closureReason ?? null) !== null || !note?.startsWith(KEPT_HANDOFF_NOTE_PREFIX)) return null;
   try {
     const body = JSON.parse(note.slice(KEPT_HANDOFF_NOTE_PREFIX.length)) as Record<string, unknown>;
-    if (typeof body.toSession !== "string" || typeof body.hostId !== "string" || typeof body.successor !== "string" || typeof body.after !== "number") return null;
-    const fields = { toSession: body.toSession, hostId: body.hostId, successor: body.successor, after: body.after };
+    if (typeof body.toSession !== "string" || typeof body.hostId !== "string" || typeof body.successor !== "string" || typeof body.late !== "boolean" || typeof body.receiver !== "string") return null;
+    const fields = { toSession: body.toSession, hostId: body.hostId, successor: body.successor, late: body.late, receiver: body.receiver };
     return keptHandoffNote(fields) === note ? fields : null;
   } catch { return null; }
 }
 
-/** The note a scrub (and a transfer export of a scrubbed row) leaves on a transition: a delivery record's own note, else nothing. A note
- *  with anything more in it is cleared whole, never trimmed into a record. What a record keeps is the host, the seat name (a session name by the
- *  session-name grammar), the successor id and the `after` number, so a retry after a scrub still finds what was
- *  delivered, and the source's history doesn't show a state change the record never was. */
+/** The note a scrub (and a transfer export of a scrubbed row) leaves on a transition: a delivery record's own note, with its destination as
+ *  `keptDestination` leaves it, else nothing. A note with anything more in it is cleared whole, never trimmed into a record. What a record
+ *  keeps is the host, the destination (or its digest), the successor id and the receiver identity, so a retry after a scrub still finds
+ *  what was delivered, and the source's history doesn't show a state change the record never was. */
 export function scrubbedTransitionNote(t: KeptHandoffCandidate): string | null {
-  return keptHandoffRecordOf(t) ? t.transitionNote ?? null : null;
+  const fields = keptHandoffRecordOf(t);
+  return fields ? keptHandoffNote({ ...fields, toSession: keptDestination(fields.toSession) }) : null;
 }
 
 export type EraseAction = "scrub" | "delete";

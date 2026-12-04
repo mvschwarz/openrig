@@ -706,7 +706,7 @@ describe("posted asks follow settlement outside Slack", () => {
     }
     const addRecord = (qitemId: string) => {
       const source = repo.getById(qitemId)!;
-      const record = repo.recordKeptHandoff({ source, fromSession: human, toSession: "_ops-agent@rig-b", successorId: "qitem-remote-1", hostId: "vps-b", after: 0 });
+      const record = repo.recordKeptHandoff({ source, fromSession: human, toSession: "_ops-agent@rig-b", successorId: "qitem-remote-1", hostId: "vps-b", receiver: "", boundary: 0 });
       expect(record).not.toBeNull();
       expect(repo.listTransitions(qitemId).at(-1)!.transitionNote).toContain("cross-host-handoff-kept ");
     };

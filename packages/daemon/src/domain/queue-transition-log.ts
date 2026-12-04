@@ -9,32 +9,16 @@ import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
  *  delivered while its source kept a canceled, failed or denied state. It is a note, never a state change or a close. */
 export const KEPT_HANDOFF_NOTE_PREFIX = "cross-host-handoff-kept ";
 
-/** An SQL condition that is true for a delivery record's row, for a reader that lists state changes (which a record is not). It states the
- *  conditions of `keptHandoffRecordOf` (queue-erasure.ts), the one record test: the daemon's actor, no identity provenance (when the table has
- *  the column), no closure reason, and a note that is exactly the record's form, the prefix and a JSON object of `toSession`, `hostId`,
- *  `successor` and `after` in that order and nothing more, each field by its own rule (the destination a session name by the session grammar,
- *  the host and the successor id names with no `@`, `after` a non-negative safe integer). A test holds the two together over the forms a row
- *  can take. `alias` is the table's alias in the query; `hasProvenance` is false for a table without the provenance column. */
+/** An SQL condition that is true for a delivery record's row, for a reader that lists state changes (which a record is not). It is the small
+ *  mirror of `keptHandoffRecordOf` (queue-erasure.ts), the one record test: the daemon's actor, no identity provenance (when the table has
+ *  the column), no closure reason, and a note that is the record's prefix and a JSON object. Only the daemon's own code writes under that
+ *  actor with no provenance (a caller's request carries one), so the fields need no second check here; a note the record test refuses is
+ *  cleared by a scrub whether or not this lists it. `alias` is the table's alias in the query; `hasProvenance` is false for a table without
+ *  the provenance column. */
 export const keptHandoffRecordSql = (alias: string, hasProvenance = true): string => {
   const note = `${alias}.transition_note`;
-  const json = `substr(${note}, ${KEPT_HANDOFF_NOTE_PREFIX.length + 1})`;
-  const field = (name: string) => `json_extract(${json}, '$.${name}')`;
-  const text = (name: string) => `typeof(${field(name)}) = 'text'`;
-  const NAME = "*[^A-Za-z0-9._-]*";
-  const to = field("toSession");
-  // The session grammar (validateSessionName): the allowed characters, and either an `@` (canonical) or the flat `r{NN}-{suffix}`.
-  const grammar = `(${to} NOT GLOB '*[^A-Za-z0-9._@-]*' AND length(CAST(${to} AS BLOB)) = length(${to}) AND (instr(${to}, '@') > 0 OR (${to} GLOB 'r[0-9][0-9]-*' AND length(${to}) > 4)))`;
-  const exact = [
-    text("toSession"), text("hostId"), text("successor"), `typeof(${field("after")}) = 'integer'`,
-    `length(${to}) BETWEEN 1 AND 256`, grammar,
-    `length(${field("hostId")}) > 0`, `${field("hostId")} NOT GLOB '${NAME}'`,
-    `substr(${field("successor")}, 1, 6) = 'qitem-'`, `length(${field("successor")}) > 6`, `substr(${field("successor")}, 7) NOT GLOB '${NAME}'`,
-    `length(${field("successor")}) + 1 + length(${field("hostId")}) <= 256`,
-    `${field("after")} BETWEEN 0 AND 9007199254740991`,
-    `${note} = '${KEPT_HANDOFF_NOTE_PREFIX}' || json_object('toSession', ${to}, 'hostId', ${field("hostId")}, 'successor', ${field("successor")}, 'after', ${field("after")})`,
-  ].join(" AND ");
   return `(${alias}.actor_session = '${REPLY_TO_CHOICE_ACTOR}' AND ${alias}.closure_reason IS NULL${hasProvenance ? ` AND ${alias}.identity_provenance IS NULL` : ""}
-    AND ${note} LIKE '${KEPT_HANDOFF_NOTE_PREFIX}%' AND CASE WHEN json_valid(${json}) AND json_type(${json}) = 'object' THEN COALESCE((${exact}), 0) ELSE 0 END)`;
+    AND ${note} LIKE '${KEPT_HANDOFF_NOTE_PREFIX}%' AND CASE WHEN json_valid(substr(${note}, ${KEPT_HANDOFF_NOTE_PREFIX.length + 1})) THEN json_type(substr(${note}, ${KEPT_HANDOFF_NOTE_PREFIX.length + 1})) = 'object' ELSE 0 END)`;
 };
 
 /** `keptHandoffRecordSql` for a table of this database: with the provenance condition when the table has the column. */

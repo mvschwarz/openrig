@@ -93,7 +93,7 @@ describe("rig queue handoff to another host: the partial result for a source who
 
   // An earlier handoff of the same source delivered a successor and left the source in its state: a handoff to another seat
   // that proceeds says so, with the earlier destination and successor, in the report a person reads.
-  const EARLIER = "An earlier handoff of " + SOURCE + " to dev@rig-b on vps-b delivered the successor " + SUCCESSOR + " there, but " + SOURCE + " kept its canceled state and was not closed as handed off.";
+  const EARLIER = "An earlier handoff of " + SOURCE + " to dev@rig-b on vps-b delivered the successor " + SUCCESSOR + " there. " + SOURCE + " read canceled when this was checked and was not closed as handed off. Check on vps-b whether that successor is still wanted.";
   const EARLIER_ADVISORY = { code: "earlier_handoff_not_completed", toSession: "dev@rig-b", hostId: "vps-b", successor: SUCCESSOR, message: EARLIER };
 
   it("a handoff to another seat that proceeded prints what the earlier handoff delivered, once, and keeps the receipt as given", async () => {
