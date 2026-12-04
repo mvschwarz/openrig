@@ -67,6 +67,16 @@ describe("ContextUsageRing (PL-012)", () => {
   });
 });
 
+describe("Claude compaction figure", () => {
+  it("sits beside full-window usage in the ring label without changing the tier", () => {
+    render(<ContextUsageRing percent={18} availability="known" fresh compactionPercent={69} />);
+    const ring = screen.getByTestId("context-ring");
+    expect(ring.getAttribute("data-context-tier")).toBe("low");
+    expect(ring.getAttribute("aria-label")).toContain("context: 18% (low)");
+    expect(ring.getAttribute("aria-label")).toContain("69% compaction (Claude)");
+  });
+});
+
 describe("configured context budget", () => {
   it("labels budget and stale state without changing the raw tier", () => {
     render(<ContextUsageRing percent={15} availability="known" fresh={false}

@@ -51,6 +51,7 @@ interface RigNodeData {
   } | null;
   contextUsedPercentage?: number | null;
   contextConfiguredBudget?: ConfiguredContextBudget | null;
+  contextCompactionUsedPercentage?: number | null;
   contextFresh?: boolean;
   contextAvailability?: string;
   contextTotalInputTokens?: number | null;
@@ -240,6 +241,7 @@ export function RigNode({ data }: { data: RigNodeData }) {
               exhaustion?" (right ring, hollow). */}
           <ContextUsageRing
             configuredBudget={data.contextConfiguredBudget}
+            compactionPercent={data.contextCompactionUsedPercentage}
             percent={data.contextUsedPercentage}
             fresh={data.contextFresh}
             availability={data.contextAvailability}
@@ -272,7 +274,11 @@ export function RigNode({ data }: { data: RigNodeData }) {
               title={data.contextFresh ? "Context usage (fresh)" : "Context usage (stale sample)"}
             >
               {data.contextUsedPercentage}%
-              {data.contextConfiguredBudget && <span className="ml-1 text-on-surface-variant font-normal" title={configuredBudgetLabel(data.contextConfiguredBudget)}>
+              {typeof data.contextCompactionUsedPercentage === "number" && data.contextCompactionUsedPercentage !== data.contextUsedPercentage ? (
+                <span className="ml-1 text-on-surface-variant font-normal" title="Claude's percentage of its auto-compact window">
+                  / {data.contextCompactionUsedPercentage}% compaction
+                </span>
+              ) : data.contextConfiguredBudget && <span className="ml-1 text-on-surface-variant font-normal" title={configuredBudgetLabel(data.contextConfiguredBudget)}>
                 / {data.contextConfiguredBudget.usedPercentage == null ? "?" : `${data.contextConfiguredBudget.usedPercentage}%`} budget
               </span>}
             </div>

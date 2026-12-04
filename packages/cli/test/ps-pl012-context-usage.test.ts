@@ -164,6 +164,23 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     expect(Array.isArray(body) ? body : body.entries).toEqual([]);
   });
 
+  it("shows Claude's compaction figure beside full-window usage, in place of the budget estimate", async () => {
+    const budget = { tokens: 200000, usedPercentage: 90, source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW" };
+    nodesByRig["rig-1"] = [
+      { ...nodeAt("settings-window", 18), contextUsage: { ...nodeAt("settings-window", 18).contextUsage,
+        source: "claude_statusline_json", configuredBudget: null, compactionUsedPercentage: 69 } },
+      { ...nodeAt("env-window", 18), contextUsage: { ...nodeAt("env-window", 18).contextUsage,
+        source: "claude_statusline_json", configuredBudget: budget, compactionUsedPercentage: 91 } },
+      { ...nodeAt("same-window", 18), contextUsage: { ...nodeAt("same-window", 18).contextUsage,
+        source: "claude_statusline_json", configuredBudget: null, compactionUsedPercentage: 18 } },
+    ];
+    const text = (await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]); })).logs.join("\n");
+    expect(text).toMatch(/settings-window[^\n]*\): 18% \/ 69% compaction \(Claude\); sample /);
+    expect(text).toMatch(/env-window[^\n]*\): 18% \/ 91% compaction \(Claude\); configured 200000 tokens from CLAUDE_CODE_AUTO_COMPACT_WINDOW; sample /);
+    expect(text).not.toMatch(/Context \([^)]*same-window/);
+    expect(text).not.toContain("90% budget");
+  });
+
   it("keeps unknown budgets out of the compact footer while retaining raw JSON telemetry", async () => {
     nodesByRig["rig-1"] = [{ ...nodeAt("unknown-budget", 15), contextUsage: {
       ...nodeAt("unknown-budget", 15).contextUsage, source: "claude_statusline_json", configuredBudget: null,

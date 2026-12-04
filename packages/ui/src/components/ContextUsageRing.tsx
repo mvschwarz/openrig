@@ -18,6 +18,8 @@ import { configuredBudgetLabel, type ConfiguredContextBudget } from "../lib/conf
 interface ContextUsageRingProps {
   percent: number | null | undefined;
   configuredBudget?: ConfiguredContextBudget | null;
+  /** Claude's percentage of its auto-compact window; the ring and its tier stay on `percent`. */
+  compactionPercent?: number | null;
   fresh?: boolean;
   availability?: string;
   testIdSuffix?: string;
@@ -58,7 +60,7 @@ export function contextUsageTextClass(
   return `${TIER_TEXT_CLASS[tier]}${tier !== "unknown" && fresh === false ? " opacity-50" : ""}`;
 }
 
-export function ContextUsageRing({ percent, fresh, availability, testIdSuffix, configuredBudget }: ContextUsageRingProps) {
+export function ContextUsageRing({ percent, fresh, availability, testIdSuffix, configuredBudget, compactionPercent }: ContextUsageRingProps) {
   const tier = deriveContextTier(percent, availability);
   const titleParts: string[] = [];
   if (tier === "unknown") {
@@ -67,6 +69,7 @@ export function ContextUsageRing({ percent, fresh, availability, testIdSuffix, c
     titleParts.push(`context: ${percent}% (${tier})`);
   }
   if (tier !== "unknown" && fresh === false) titleParts.push("stale sample");
+  if (typeof compactionPercent === "number") titleParts.push(`${compactionPercent}% compaction (Claude)`);
   if (configuredBudget) titleParts.push(configuredBudgetLabel(configuredBudget));
   const title = titleParts.join(" · ");
 
