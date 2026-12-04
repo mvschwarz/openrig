@@ -102,13 +102,18 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/specs/library/rig-spec-1/review",
       "/api/scopes/slice", // #3093 fleet Projects: a fleet slice's detail keeps its origin host
       "/api/queue/open-human-updates",
+      "/api/queue/list", // a paired machine's queue
+      "/api/queue/qitem-123", // ...and one of its rows
     ];
     for (const p of positives) expect(isReadThroughPath(p), p).toBe(true);
   });
 
   it("rejects the deliberate exclusions and everything else", () => {
     const negatives = [
-      "/api/queue/qitem-123", // queue = the MH-3 lane
+      "/api/queue/qitem-123/transitions", // deeper queue reads stay local
+      "/api/queue/qitem-123/lineage",
+      "/api/queue/sse", // the queue's other single-segment GETs (READ_THROUGH_EXCLUDED)
+      "/api/queue/whoami",
       "/api/files/roots", // local FS discovery
       "/api/slices/x/proof-asset/img.png", // binary — text transport only
       "/api/specs/library/active-lens/review/extra", // shape mismatch
@@ -156,6 +161,8 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/specs/library/:id/review",
       "/api/scopes/slice", // #3093 fleet Projects read-view
       "/api/queue/open-human-updates",
+      "/api/queue/list", // a paired machine's queue
+      "/api/queue/:qitemId",
     ]);
   });
 });

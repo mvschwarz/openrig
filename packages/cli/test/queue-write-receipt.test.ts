@@ -178,6 +178,28 @@ describe("queue write receipt (output.compact)", () => {
   describe("switch on: the receipt", () => {
     beforeEach(() => { vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "1"); });
 
+    it("describes the stored expiry date as informational in create help and the receipt", async () => {
+      const program = createProgram({ queueDeps: makeDeps({}) });
+      const create = program.commands.find((command) => command.name() === "queue")?.commands
+        .find((command) => command.name() === "create");
+      let help = "";
+      create?.configureOutput({ writeOut: (chunk) => { help += chunk; } });
+      create?.outputHelp();
+
+      const expiresAt = "2026-10-10T19:00:00+01:00";
+      const plain = await run(
+        ["create", "--destination", "worker@r", "--body", BODY, "--summary", "s",
+          "--id", "qitem-20261010180000-aaaa", "--expires-at", expiresAt],
+        { "POST /api/queue/create": { status: 201, data: row({ expiresAt }) } },
+      );
+
+      expect(help).toMatch(/--expires-at <iso>\s+Informational ISO timestamp/);
+      expect(plain).toContain(`expiry date (informational) ${expiresAt}`);
+      for (const output of [help, plain]) {
+        expect(output).toContain("rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>");
+      }
+    });
+
     for (const v of VERBS) {
       it(`${v.verb}: shows identity, state, owner, tsCreated and body size, never the body, and names the full read`, async () => {
         const plain = await run(v.argv, { [v.route]: { status: v.status, data: v.data } });

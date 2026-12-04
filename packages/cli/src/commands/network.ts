@@ -259,10 +259,14 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       if (!daemon) return;
       const res = await daemon.get<Record<string, unknown>>(`/api/network/bindings/${encodeURIComponent(ref)}/peers`, { timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
       finish(res.status, res.status < 400 ? withoutOwnSeat(res.data) : res.data, opts.json, (d) => {
-        const team = (d.team ?? {}) as { seats?: Array<{ session?: string; label?: string | null }>; hostedMembers?: Array<{ session?: string; label?: string | null }> };
+        type Peer = { session?: string; label?: string | null; unavailable?: string | null; caveat?: string | null };
+        const team = (d.team ?? {}) as { seats?: Peer[]; hostedMembers?: Peer[] };
         const peers = [...(team.seats ?? []), ...(team.hostedMembers ?? [])].filter((p) => typeof p.session === "string");
         if (!peers.length) return `The hub lists no peers for ${String(d.hubSeat)}.`;
-        return [`Peers ${String(d.hubSeat)} can send to:`, ...peers.map((p) => `  ${p.session}${p.label ? `  ${p.label}` : ""}`)].join("\n");
+        return [`Peers ${String(d.hubSeat)} can send to:`, ...peers.map((p) => {
+          const note = p.unavailable || p.caveat;
+          return `  ${p.session}${p.label ? `  ${p.label}` : ""}${note ? `  ${note}` : ""}`;
+        })].join("\n");
       });
     });
 
