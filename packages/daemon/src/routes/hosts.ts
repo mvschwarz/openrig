@@ -60,6 +60,10 @@ import { askBackRoute } from "../domain/receiver-context.js";
 import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/default-receiver.js";
 import { MAX_QUESTION_TEXT, type HumanQuestion } from "../domain/human-questions.js";
 import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../domain/hosts/pairing-ask.js";
+import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
+
+/** The seat name the terminal check asks about: the check is a plain GET, so any name shows whether the route takes the credential. */
+const TERMINAL_CHECK_SESSION = "openrig-terminal-check";
 import { existsSync } from "node:fs";
 import { loadHumanRegistry, type LoadResult } from "../domain/gateway/human-registry.js";
 import { resolveDefaultPerson } from "../domain/gateway/participants.js";
@@ -369,11 +373,19 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     if (!loaded.ok) {
       return c.json({ error: "invalid_registry", message: loaded.error }, 500);
     }
-    const statuses = await Promise.all(loaded.registry.hosts.map((h) => probeHost(h)));
+    // Whether this daemon can open terminals there (remote-terminal.ts): `terminal: true` only when that machine's terminal
+    // route takes this daemon's credential for it; otherwise false with the reason, so a client offers no terminal that can't open.
+    const [statuses, terminals] = await Promise.all([
+      Promise.all(loaded.registry.hosts.map((h) => probeHost(h))),
+      Promise.all(loaded.registry.hosts.map((h) => remoteTerminalReach(h.id, TERMINAL_CHECK_SESSION, { loadRegistry: () => loaded, timeoutMs: 1500 }))),
+    ]);
     return c.json({
       ownName,
       selected,
-      hosts: loaded.registry.hosts.map((h, i) => ({ ...h, selected: h.id === selected, status: statuses[i] })),
+      hosts: loaded.registry.hosts.map((h, i) => {
+        const terminal = terminals[i]!;
+        return { ...h, selected: h.id === selected, status: statuses[i], terminal: terminal.ok, ...(terminal.ok ? {} : { terminalReason: terminal.why }) };
+      }),
     });
   });
 

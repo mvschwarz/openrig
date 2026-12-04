@@ -127,6 +127,10 @@ export function hostReadThrough() {
     // This handler selects its target before aggregation. Raw forwarding would
     // strip host and make the origin aggregate its subscriptions instead.
     if (c.req.method === "GET" && c.req.path === "/api/queue/attention-aggregate") return next();
+    // A terminal socket on a registered machine: its handler relays to that machine's own terminal socket
+    // (remote-terminal.ts). Only the upgrade: a plain GET on a terminal path with a remote host stays refused below.
+    if (c.req.method === "GET" && /^\/api\/terminal\/[^/]+$/.test(c.req.path)
+      && c.req.header("upgrade")?.toLowerCase() === "websocket") return next();
     const hostParam = c.req.query("host");
     // local / absent host param short-circuits to the existing handler. 51-09
     // incr 2: the daemon's OWN self-host id resolves home too (a distinct

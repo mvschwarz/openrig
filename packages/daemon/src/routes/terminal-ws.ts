@@ -1,6 +1,8 @@
 import type { Hono } from "hono";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
+import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
+import { REMOTE_TERMINAL_CLOSE, remoteTerminalReach, type RemoteTerminalDeps } from "../domain/hosts/remote-terminal.js";
 import {
   TerminalBrokerRegistry,
   type BrokerTmux,
@@ -10,6 +12,77 @@ import {
 
 const MAX_EARLY_TERMINAL_FRAMES = 32;
 const MAX_EARLY_TERMINAL_FRAME_BYTES = 256 * 1024;
+
+type RelaySocket = { send(data: string | Uint8Array): void; close(code: number, reason: string): void };
+// Node's WebSocket client (undici) takes handshake headers in its WebSocketInit, an undici extension the DOM type omits.
+type ClientSocket = WebSocket;
+const openClientSocket = (url: string, headers: Record<string, string>): ClientSocket =>
+  new (WebSocket as unknown as new (url: string, init: { headers: Record<string, string> }) => ClientSocket)(url, { headers });
+
+/** A close this side may send for that machine's close: its own when it's a code a server may send, else `unavailable`
+ *  (1005 and 1006 only say the link ended without a close of its own). */
+const relayedClose = (code: number, reason: string): [number, string] =>
+  (code >= 1000 && code <= 1014 && ![1004, 1005, 1006].includes(code)) || (code >= 3000 && code <= 4999)
+    ? [code, reason] : [REMOTE_TERMINAL_CLOSE.unavailable, "unavailable"];
+
+/** A terminal on a registered machine: this socket's frames pass to and from that machine's own terminal socket unchanged.
+ *  Frames sent before that socket opens wait, bounded as a local terminal's do. */
+function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boolean, deps: RemoteTerminalDeps) {
+  let upstream: ClientSocket | null = null;
+  let closed = false;
+  const waiting: string[] = [];
+  let waitingBytes = 0;
+  return {
+    async onOpen(_evt: unknown, ws: RelaySocket) {
+      const reach = await remoteTerminalReach(hostId, session, deps);
+      if (closed) return;
+      if (!reach.ok) {
+        console.warn(`[terminal] ${session} on ${hostId}: ${reach.why} (${reach.detail})`);
+        closed = true;
+        try { ws.close(REMOTE_TERMINAL_CLOSE[reach.why], reach.why); } catch { /* already closed */ }
+        return;
+      }
+      const socket = openClientSocket(wantsGeometry ? `${reach.socketUrl}?geometry=1` : reach.socketUrl,
+        reach.token ? { Authorization: `Bearer ${reach.token}` } : {});
+      socket.binaryType = "arraybuffer";
+      upstream = socket;
+      socket.onopen = () => {
+        while (waiting.length > 0 && socket.readyState === socket.OPEN) socket.send(waiting.shift()!);
+        waitingBytes = 0;
+      };
+      socket.onmessage = (event) => {
+        try { ws.send(typeof event.data === "string" ? event.data : new Uint8Array(event.data as ArrayBuffer)); } catch { /* closed socket */ }
+      };
+      socket.onclose = (event) => {
+        if (closed) return;
+        closed = true;
+        const [code, reason] = relayedClose(event.code, event.reason);
+        try { ws.close(code, reason); } catch { /* already closed */ }
+      };
+    },
+
+    onMessage(evt: { data: unknown }, ws: RelaySocket) {
+      if (closed) return;
+      const data = typeof evt.data === "string" ? evt.data : "";
+      if (!data) return;
+      if (upstream && upstream.readyState === upstream.OPEN) { upstream.send(data); return; }
+      const bytes = Buffer.byteLength(data, "utf8");
+      if (waiting.length >= MAX_EARLY_TERMINAL_FRAMES || waitingBytes + bytes > MAX_EARLY_TERMINAL_FRAME_BYTES) {
+        closed = true;
+        try { ws.close(1009, "terminal input before ready exceeded buffer limit"); } catch { /* already closed */ }
+        upstream?.close();
+        return;
+      }
+      waiting.push(data);
+      waitingBytes += bytes;
+    },
+
+    onClose() {
+      closed = true;
+      try { upstream?.close(); } catch { /* already closing */ }
+    },
+  };
+}
 
 /** Terminal bearer authentication; server.ts applies the shared browser boundary before this route. */
 export function terminalAuthMiddleware(opts: { bearerToken: string | null }) {
@@ -62,6 +135,14 @@ export function registerTerminalWs(
       // `{"type":"geometry","cols":N,"rows":M}`. Terminal output is always a text frame, so the two can't be confused.
       // Without the flag, the frames on this socket are unchanged.
       const wantsGeometry = c.req.query("geometry") === "1";
+      // `?host=<id>`: that seat is on a registered machine, so its own daemon serves this terminal through the relay.
+      const hostParam = typeof c.req.query("host") === "string" ? c.req.query("host").trim() : "";
+      if (hostParam && !resolvesToLocalHost(hostParam)) {
+        return remoteTerminalRelay(hostParam, sessionName, wantsGeometry, {
+          loadRegistry: c.get("hostRegistryLoader") as RemoteTerminalDeps["loadRegistry"],
+          fetchImpl: c.get("remoteFetchImpl") as typeof fetch | undefined,
+        });
+      }
       let broker: TerminalSessionBroker | null = null;
       let subscriber: TerminalSubscriber | null = null;
       // The WebSocket can close DURING the async attach (before the broker
