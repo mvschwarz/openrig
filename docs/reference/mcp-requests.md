@@ -61,7 +61,7 @@ again when one comes, and whenever your person asks.
 |---|---|---|
 | `destination_not_found` ("No seat here is named …") or `destination_ambiguous` | the address isn't exactly one seat the list shows | use an address exactly as listed, or ask your person which |
 | `out_of_scope` | your connection's grant doesn't reach it | say so |
-| `createWarning`: `qitem_body_not_saved` | the id was an earlier request's; nothing new was sent | choose a new id and send again |
+| `createWarning`: `qitem_body_not_saved` | the id was an earlier request's; nothing new was sent | read the returned item; follow it if it's the same request, and use a new id only for a different request |
 | `qitem_id_reuse` | the id is taken by another item | choose a new id and send again |
 | `fair_use_retry_later` | a limit on new work held this create back, and this call wrote nothing | retry after `retryAfterSeconds` with the same id; work you already have continues. With `earlierAttempt: "unknown"`, an earlier try with this id may have landed: `rig_queue_show` it first |
 | a timeout, or an error after sending | the create's outcome is unknown | `rig_queue_show` that id first; retry only with the same id |
