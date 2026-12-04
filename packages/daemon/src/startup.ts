@@ -1833,7 +1833,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     () => healthSettingsStore.resolveOne("workspace.root").value as string,
     configuredCatalogPath(healthSettingsStore));
   const passiveCeremony = new PassiveCeremonySource(healthSettingsStore.resolveOne("workspace.root").value as string, queueRepoInstance, healthPolicy, undefined, healthCheckpoints, { reader: operatingPosture, instanceId: OPENRIG_HOME });
-  const healthProjection = new HealthProjectionService([contextHealthSource, healthCheckpoints, passiveCeremony], () => healthPolicy.read(), (record) => operatingPosture.forHealth(record));
+  const { SavedSettingsHealthSource } = await import("./domain/saved-settings-health.js");
+  const savedSettingsHealth = new SavedSettingsHealthSource({
+    db,
+    sessionRegistry,
+    tmux: { getPanePid: async (target) => tmuxAdapter.getPanePid ? tmuxAdapter.getPanePid(target) : null },
+    observeModels: (nodes) => currentModelReader.observeInventory(nodes),
+  });
+  const healthProjection = new HealthProjectionService([contextHealthSource, savedSettingsHealth, healthCheckpoints, passiveCeremony], () => healthPolicy.read(), (record) => operatingPosture.forHealth(record));
   const healthDiagnosis = new HealthDiagnosisService({ queue: queueRepoInstance, projection: healthProjection, policy: healthPolicy,
     authority: (record) => healthAuthority(healthSettingsStore.resolveOne("workspace.root").value as string, healthCheckpoints, record),
     resolveEvidence: (path, finding) => readHealthArtifact(finding.operatingPosture?.context?.paths?.project ?? healthSettingsStore.resolveOne("workspace.root").value as string, path),
@@ -3324,6 +3331,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       });
       modelDivergenceMonitor.startPolling(60_000);
       deps.modelDivergenceMonitor = modelDivergenceMonitor;
+      savedSettingsHealth.startPolling(60_000);
+      deps.savedSettingsHealth = savedSettingsHealth;
     }
 
     // OPR.0.4.6.WF1 FR-4: the workflow startup resume sweep — re-arm

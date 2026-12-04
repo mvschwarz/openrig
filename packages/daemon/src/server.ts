@@ -270,6 +270,7 @@ export interface AppDeps {
   networkConnector?: import("./domain/network/network-connector.js").NetworkConnectorService;
   /** B8 / slice-07 A3 — the model-divergence monitor (effective-vs-pinned, four-channel proclaim). */
   modelDivergenceMonitor?: import("./domain/model-divergence/model-divergence-monitor.js").ModelDivergenceMonitor;
+  savedSettingsHealth?: import("./domain/saved-settings-health.js").SavedSettingsHealthSource;
   /** S10 — the in-daemon gateway subsystem (amended M1 §3: in-process, no second deployable).
    *  Optional so test harnesses constructing AppDeps directly need not provide one; the health
    *  route reports honestly when absent. */
