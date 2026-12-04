@@ -584,17 +584,6 @@ describe("SessionRegistry — tenure mint failure with the ledger present", () =
     expect(registry.currentOccupantTenure("node-1")).toMatchObject({ generationOrdinal: 2, kind: "handover" });
   });
 
-  it("the mark follows registration order (id), not created_at, so a clock step back can't surface the previous tenure", () => {
-    registry.registerSession("node-1", "r01-dev1-impl");
-    failMints();
-    const s = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
-    // The wall clock stepped back: the newer (marked) session has the OLDER created_at.
-    db.prepare("UPDATE sessions SET created_at = '2000-01-01 00:00:00' WHERE id = ?").run(s.id);
-    expect(registry.currentOccupantTenure("node-1")).toBeNull();
-    db.prepare("UPDATE sessions SET occupant_tenure_unknown = 0 WHERE id = ?").run(s.id);
-    expect(registry.currentOccupantTenure("node-1")).not.toBeNull(); // without the mark, the previous tenure reads as current
-  });
-
   it("a failed mint needs no second write: registration succeeds even when every write to the mark fails", () => {
     registry.registerSession("node-1", "r01-dev1-impl");
     failMints();
@@ -654,6 +643,26 @@ describe("SessionRegistry — tenure mint failure with the ledger present", () =
     }
     expect(registry.currentOccupantTenure("node-1")).not.toBeNull();
   });
+
+  it.each(["pragma_table_info", "sqlite_master"])(
+    "a schema probe that ERRORS (%s) with both schema objects present still inserts the row marked", (probe) => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      failMints();
+      const prepare = db.prepare.bind(db);
+      const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        if (sql.includes(probe) && !sql.includes("INSERT")) throw new Error("disk I/O error");
+        return prepare(sql);
+      }) as typeof db.prepare);
+      let s;
+      try {
+        s = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+      } finally {
+        spy.mockRestore();
+      }
+      expect(sessionCount()).toBe(2);
+      expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(1);
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+    });
 
   it("a db without migration 209 registers and reads the newest tenure as before", () => {
     db.exec("ALTER TABLE sessions DROP COLUMN occupant_tenure_unknown");

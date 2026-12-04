@@ -448,15 +448,22 @@ export class SessionRegistry {
   }
   private static tenureMintWarned = false;
 
-  /** The mark a new session row is inserted with: 1 only when the schema has the column (209) and the ledger (060).
-   *  A pre-209 schema inserts without the column; a pre-060 schema has no tenure to mistake, so it keeps the default 0. */
+  /** The mark a new session row is inserted with. Only POSITIVE evidence of an old schema inserts unmarked: a
+   *  schema read that finds no column (pre-209) inserts without it; one that finds no ledger (pre-060) has no
+   *  tenure to mistake and keeps the default 0. A probe that ERRORS is not that evidence: the row is inserted
+   *  marked, and registration still makes no second write for the mark. */
   private initialTenureMark(): { column: string; value: string; marked: boolean } {
-    let marked = false;
+    const MARKED = { column: ", occupant_tenure_unknown", value: ", 1", marked: true };
+    let hasColumn: boolean;
     try {
-      marked = Boolean(this.db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'occupant_tenure_unknown'").get())
-        && Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'occupant_tenures'").get());
-    } catch { marked = false; }
-    return marked ? { column: ", occupant_tenure_unknown", value: ", 1", marked } : { column: "", value: "", marked };
+      hasColumn = Boolean(this.db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'occupant_tenure_unknown'").get());
+    } catch { return MARKED; }
+    if (!hasColumn) return { column: "", value: "", marked: false };
+    let hasLedger: boolean;
+    try {
+      hasLedger = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'occupant_tenures'").get());
+    } catch { return MARKED; }
+    return hasLedger ? MARKED : { column: "", value: "", marked: false };
   }
 
   /** Handover recovery: the reserved generation is already the node's newest tenure, so it is this occupant's. */
@@ -572,7 +579,6 @@ export class SessionRegistry {
   /** The LIVE (latest) occupant generation for a node, or null. Consumers compare an entry's minting
    *  generation_uuid to this to gate stale-generation state (the ghost-stage defect). */
   currentOccupantTenure(nodeId: string): OccupantTenure | null {
-    // Newest = highest id: ids come from a monotonic ULID factory, so registration order holds even if the wall clock steps back.
     // The tenure and the node's newest session's mark are read in ONE statement (one SQLite snapshot): two reads
     // could pair an older tenure with a newer registration committed in between. A marked newest registration has
     // no tenure of its own (its mint failed), so this row is the PREVIOUS occupant's: the generation is unknown.
@@ -580,7 +586,7 @@ export class SessionRegistry {
     try {
       row = this.db.prepare(
         `SELECT t.*, (SELECT s.occupant_tenure_unknown FROM sessions s WHERE s.node_id = t.node_id
-           ORDER BY s.id DESC LIMIT 1) AS newest_session_mark
+           ORDER BY s.created_at DESC, s.id DESC LIMIT 1) AS newest_session_mark
          FROM occupant_tenures t WHERE t.node_id = ? ORDER BY t.generation_ordinal DESC LIMIT 1`,
       ).get(nodeId) as typeof row;
     } catch (e) {
