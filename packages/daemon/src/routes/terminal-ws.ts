@@ -26,61 +26,75 @@ const relayedClose = (code: number, reason: string): [number, string] =>
     ? [code, reason] : [REMOTE_TERMINAL_CLOSE.unavailable, "unavailable"];
 
 /** A terminal on a registered machine: this socket's frames pass to and from that machine's own terminal socket unchanged.
- *  Frames sent before that socket opens wait, bounded as a local terminal's do. */
+ *  Frames sent before that socket opens wait, bounded as a local terminal's do. Every way this ends (a confirmed refusal, an
+ *  upstream that errors without closing, which undici does for a failed upgrade, its own close, or this side closing) goes
+ *  through one settle: the client's socket closes once and no upstream or queued input is kept. */
 function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boolean, deps: RemoteTerminalDeps) {
   let upstream: ClientSocket | null = null;
-  let closed = false;
+  let client: RelaySocket | null = null;
+  let settled = false;
   const waiting: string[] = [];
   let waitingBytes = 0;
+  const settle = (code: number | null, reason: string) => {
+    if (settled) return;
+    settled = true;
+    waiting.length = 0;
+    waitingBytes = 0;
+    const up = upstream;
+    upstream = null;
+    try { up?.close(); } catch { /* already closing */ }
+    if (code !== null) { try { client?.close(code, reason); } catch { /* already closed */ } }
+  };
   return {
     async onOpen(_evt: unknown, ws: RelaySocket) {
-      const reach = await remoteTerminalReach(hostId, session, deps);
-      if (closed) return;
-      if (!reach.ok) {
-        console.warn(`[terminal] ${session} on ${hostId}: ${reach.why} (${reach.detail})`);
-        closed = true;
-        try { ws.close(REMOTE_TERMINAL_CLOSE[reach.why], reach.why); } catch { /* already closed */ }
-        return;
+      client = ws;
+      try {
+        const reach = await remoteTerminalReach(hostId, session, deps);
+        if (settled) return;
+        if (!reach.ok) console.warn(`[terminal] ${session} on ${hostId}: ${reach.why}. ${reach.detail}`);
+        // A confirmed outcome stops here. A check with no usable answer still lets the real attempt decide.
+        if (!reach.ok && !reach.open) { settle(REMOTE_TERMINAL_CLOSE[reach.why], reach.why); return; }
+        const target = reach.ok ? reach : reach.open!;
+        let socket: ClientSocket;
+        try {
+          socket = openClientSocket(wantsGeometry ? `${target.socketUrl}?geometry=1` : target.socketUrl,
+            target.token ? { Authorization: `Bearer ${target.token}` } : {});
+        } catch {
+          console.warn(`[terminal] ${session} on ${hostId}: invalid-entry. The terminal socket for that machine couldn't be opened from its registry entry.`);
+          settle(REMOTE_TERMINAL_CLOSE["invalid-entry"], "invalid-entry");
+          return;
+        }
+        socket.binaryType = "arraybuffer";
+        upstream = socket;
+        socket.onopen = () => {
+          while (waiting.length > 0 && socket.readyState === socket.OPEN) socket.send(waiting.shift()!);
+          waitingBytes = 0;
+        };
+        socket.onmessage = (event) => {
+          try { ws.send(typeof event.data === "string" ? event.data : new Uint8Array(event.data as ArrayBuffer)); } catch { /* closed socket */ }
+        };
+        socket.onerror = () => { settle(REMOTE_TERMINAL_CLOSE.unavailable, "unavailable"); };
+        socket.onclose = (event) => { settle(...relayedClose(event.code, event.reason)); };
+      } catch {
+        settle(REMOTE_TERMINAL_CLOSE.unavailable, "unavailable");
       }
-      const socket = openClientSocket(wantsGeometry ? `${reach.socketUrl}?geometry=1` : reach.socketUrl,
-        reach.token ? { Authorization: `Bearer ${reach.token}` } : {});
-      socket.binaryType = "arraybuffer";
-      upstream = socket;
-      socket.onopen = () => {
-        while (waiting.length > 0 && socket.readyState === socket.OPEN) socket.send(waiting.shift()!);
-        waitingBytes = 0;
-      };
-      socket.onmessage = (event) => {
-        try { ws.send(typeof event.data === "string" ? event.data : new Uint8Array(event.data as ArrayBuffer)); } catch { /* closed socket */ }
-      };
-      socket.onclose = (event) => {
-        if (closed) return;
-        closed = true;
-        const [code, reason] = relayedClose(event.code, event.reason);
-        try { ws.close(code, reason); } catch { /* already closed */ }
-      };
     },
 
-    onMessage(evt: { data: unknown }, ws: RelaySocket) {
-      if (closed) return;
+    onMessage(evt: { data: unknown }) {
+      if (settled) return;
       const data = typeof evt.data === "string" ? evt.data : "";
       if (!data) return;
       if (upstream && upstream.readyState === upstream.OPEN) { upstream.send(data); return; }
       const bytes = Buffer.byteLength(data, "utf8");
       if (waiting.length >= MAX_EARLY_TERMINAL_FRAMES || waitingBytes + bytes > MAX_EARLY_TERMINAL_FRAME_BYTES) {
-        closed = true;
-        try { ws.close(1009, "terminal input before ready exceeded buffer limit"); } catch { /* already closed */ }
-        upstream?.close();
+        settle(1009, "terminal input before ready exceeded buffer limit");
         return;
       }
       waiting.push(data);
       waitingBytes += bytes;
     },
 
-    onClose() {
-      closed = true;
-      try { upstream?.close(); } catch { /* already closing */ }
-    },
+    onClose() { settle(null, ""); },
   };
 }
 

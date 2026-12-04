@@ -28,6 +28,10 @@ async function targetMachine(token: string | null): Promise<number> {
   app.get("/api/terminal/:session", async (c, next) => {
     seen.push({ authorization: c.req.header("authorization"), path: c.req.url.replace(/^https?:\/\/[^/]+/, "") });
     if (token && c.req.header("authorization") !== `Bearer ${token}`) return c.json({ error: "unauthorized" }, 401);
+    const upgrade = c.req.header("upgrade")?.toLowerCase() === "websocket";
+    // A route that takes the credential but fails the upgrade itself, and one whose plain GET is a server error.
+    if (c.req.param("session") === "noupgrade" && upgrade) return c.text("upgrade failed", 500);
+    if (c.req.param("session") === "busy" && !upgrade) return c.text("busy", 503);
     await next();
   }, upgradeWebSocket((c) => ({
     onOpen(_evt, ws) {
@@ -131,6 +135,38 @@ describe("a seat's terminal on a registered machine", () => {
     useRegistry([{ id: "open", transport: "http", url: `http://127.0.0.1:${openTarget}` }]);
     const got = await openTerminal("/api/terminal/stopped?host=open");
     expect({ code: got.code, reason: got.reason }).toEqual({ code: 1011, reason: "terminal attach failed" });
+  });
+
+  it("settles the client promptly when the check passes but that machine's upgrade fails, keeping no upstream", async () => {
+    useRegistry([{ id: "open", transport: "http", url: `http://127.0.0.1:${openTarget}` }]);
+    const started = Date.now();
+    const got = await openTerminal("/api/terminal/noupgrade?host=open", [JSON.stringify({ type: "text", text: "queued" })]);
+    expect({ code: got.code, reason: got.reason, frames: got.frames }).toEqual({ code: 4503, reason: "unavailable", frames: [] });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(seen.filter((s) => s.path.startsWith("/api/terminal/noupgrade")).length).toBe(2); // the check, then the one upgrade
+  });
+
+  it("still makes the real attempt when the check gets a server error, and the terminal opens", async () => {
+    useRegistry([{ id: "open", transport: "http", url: `http://127.0.0.1:${openTarget}` }]);
+    const got = await openTerminal("/api/terminal/busy?host=open", [], (frames) => frames.length >= 1);
+    expect(got.frames).toEqual(["screen of busy"]);
+  });
+
+  it.each([
+    ["a credential with a line break in it", { id: "pair", transport: "http" as const, url: "TARGET", bearer_env: "PAIR_BEARER" }, "tok-part-one\nsecret-part-two"],
+    ["a URL with a user name and password in it", { id: "pair", transport: "http" as const, url: "http://someone:url-secret-part@127.0.0.1:1" }, ""],
+    ["a URL that isn't one", { id: "pair", transport: "http" as const, url: "not a url at all: url-secret-part" }, ""],
+  ])("closes 4400 invalid-entry for %s, and no credential or URL bytes reach the log", async (_case, entry, credential) => {
+    if (credential) vi.stubEnv("PAIR_BEARER", credential);
+    useRegistry([{ ...entry, url: entry.url === "TARGET" ? `http://127.0.0.1:${tokenTarget}` : entry.url }]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const got = await openTerminal("/api/terminal/s5?host=pair");
+      expect({ code: got.code, reason: got.reason }).toEqual({ code: 4400, reason: "invalid-entry" });
+      const logged = warn.mock.calls.flat().join(" ");
+      expect(logged).toContain("invalid-entry");
+      for (const piece of ["tok-part-one", "secret-part-two", "url-secret-part", "someone"]) expect(logged).not.toContain(piece);
+    } finally { warn.mockRestore(); }
   });
 
   it("keeps a plain GET on a terminal path with a remote host refused at the edge", async () => {
