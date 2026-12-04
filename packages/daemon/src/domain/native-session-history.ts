@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { effectiveRuntimeHome, RUNTIME_HOME_VAR } from "./seat-runtime-home.js";
+import { FRESH_RECAP_HEADER } from "./predecessor-recap-resolver.js";
 
 /** What started a session, as the start path that wrote its row recorded it once the launch's result was known (migration 210). */
 export type SessionContinuity = "resumed" | "fresh" | "rebuilt" | "forked" | "failed" | "adopted";
@@ -90,6 +91,7 @@ export function nativeSessionsForNode(db: Database.Database, nodeId: string,
     const first = g.rows[0]!, last = g.rows[g.rows.length - 1]!;
     const live = !ENDED.has(last.status);
     const runtime = runtimeOfRow(last.resume_type, last.agent_app);
+    for (const r of g.rows) r.recap = recapSeenInRecord(db, nodeId, r, env, home);
     const launches = [
       ...g.rows.map((r): NativeSessionLaunch => ({ kind: "launch", sessionId: r.id, startedAt: r.created_at,
         continuity: r.continuity ?? null, recap: r.recap ?? "unknown" })),
@@ -120,6 +122,39 @@ function foldNativeSessions(rows: Row[]): Array<{ rows: Row[]; keys: Set<string>
 }
 
 const launchAt = (l: NativeSessionLaunch): string => l.kind === "launch" ? l.startedAt : l.at;
+
+/** A recap whose send was only "unconfirmed" or "accepted" reads "consumed" once it shows in the session's own record as
+ *  a user message, as `rig walk` confirms a piece. That's evidence the agent received it, never a resend. Saved once
+ *  seen. Only the start of the record is read: the recap is one of a fresh session's first inputs. */
+function recapSeenInRecord(db: Database.Database, nodeId: string, row: Row, env: NodeJS.ProcessEnv, homedir: string): SessionRecap | null {
+  if (row.recap !== "unconfirmed" && row.recap !== "accepted") return row.recap;
+  const runtime = runtimeOfRow(row.resume_type, row.agent_app);
+  if (!row.resume_token || (runtime !== "claude-code" && runtime !== "codex")) return row.recap;
+  const record = findNativeRecord(seatRecordHome(db, nodeId, runtime, env, homedir), runtime, row.resume_token);
+  if (record === "absent" || record === "unknown" || !userMessageInRecordStart(record, FRESH_RECAP_HEADER)) return row.recap;
+  try { db.prepare("UPDATE sessions SET recap = 'consumed' WHERE id = ? AND recap IN ('unconfirmed', 'accepted')").run(row.id); } catch { /* reported anyway */ }
+  return "consumed";
+}
+
+const RECORD_START_BYTES = 1024 * 1024;
+
+/** Whether a user-role message in the first part of a native record contains the text (Claude's `message.role` or a
+ *  Codex rollout's `payload.role`). An assistant line quoting it doesn't count. */
+function userMessageInRecordStart(file: string, text: string): boolean {
+  let head: string;
+  try {
+    const fd = fs.openSync(file, "r");
+    try { const buf = Buffer.alloc(RECORD_START_BYTES); head = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString("utf8"); }
+    finally { fs.closeSync(fd); }
+  } catch { return false; }
+  return head.split("\n").some((line) => {
+    if (!line.includes(text)) return false;
+    try {
+      const o = JSON.parse(line) as { message?: { role?: unknown }; payload?: { role?: unknown } };
+      return o.message?.role === "user" || o.payload?.role === "user";
+    } catch { return false; }
+  });
+}
 
 /** In-place restarts (which keep their session row) from their recorded finish events, by the group whose row was the
  *  newest started before the event. A restart whose event isn't kept doesn't appear. */

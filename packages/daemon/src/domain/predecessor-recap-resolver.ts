@@ -109,6 +109,9 @@ export function recapSectionLines(r: { recap?: Array<{ role: string; content: st
   return r.recapUnavailableReason ? ["", `--- Predecessor recap unavailable: ${r.recapUnavailableReason} ---`] : [];
 }
 
+/** The first line of a fresh session's recap input: how its arrival is recognized in that session's own record. */
+export const FRESH_RECAP_HEADER = "=== OpenRig: new session, with a recap of the earlier one ===";
+
 /** The input that gives a FRESH session an earlier session's recap. It says plainly that this is a new session: a recap
  *  is a summary, not the earlier conversation's context. */
 export function buildFreshRecapPacket(info: { seatRef: string; why: "fallback" | "requested"; recap: JsonlExchange[]; recordPath: string }): string {
@@ -116,7 +119,7 @@ export function buildFreshRecapPacket(info: { seatRef: string; why: "fallback" |
     ? "The seat's earlier conversation couldn't be resumed, so this is a new session."
     : "This is a new session, started fresh on request.";
   return [
-    "=== OpenRig: new session, with a recap of the earlier one ===",
+    FRESH_RECAP_HEADER,
     `Seat: ${info.seatRef}`,
     `${lead} You don't have the earlier conversation's context. The recap below is its last few exchanges, replayed from its record; read the record for more.`,
     ...recapSectionLines(info),

@@ -133,6 +133,34 @@ describe("native session history", () => {
     expect(row(successor.id)).toBeNull();
   });
 
+  it("reads a recap as consumed once it shows as a user message in that session's own record, and saves it", () => {
+    const header = "=== OpenRig: new session, with a recap of the earlier one ===";
+    const dir = path.join(home, "projects", "-p");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "conv-seen.jsonl"), [
+      JSON.stringify({ type: "user", message: { role: "user", content: "OpenRig session identity: work-lead@walk" } }),
+      JSON.stringify({ type: "user", message: { role: "user", content: `${header}\nSeat: work-lead@walk` } }),
+    ].join("\n") + "\n");
+    // An assistant line that quotes the header is not the recap arriving.
+    fs.writeFileSync(path.join(dir, "conv-quoted.jsonl"), JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: header }] } }) + "\n");
+    const codexDir = path.join(home, "codex", "sessions", "2026", "12", "04");
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.writeFileSync(path.join(codexDir, "rollout-2026-12-04T10-00-00-thread-seen.jsonl"), [
+      JSON.stringify({ type: "session_meta", payload: { id: "thread-seen" } }),
+      JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `${header}\nSeat: x` }] } }),
+    ].join("\n") + "\n");
+    const seen = start("node-1", { token: "conv-seen", status: "superseded" });
+    registry.setRecap(seen, "unconfirmed");
+    const quoted = start("node-1", { token: "conv-quoted", status: "superseded" });
+    registry.setRecap(quoted, "unconfirmed");
+    const codex = start("node-1", { token: "thread-seen", type: "codex_id", status: "running" });
+    registry.setRecap(codex, "accepted");
+    const recaps = Object.fromEntries(page().sessions.map((e) => [e.id, e.recap]));
+    expect(recaps).toEqual({ [seen]: "consumed", [quoted]: "unconfirmed", [codex]: "consumed" });
+    const saved = (id: string) => (db.prepare("SELECT recap FROM sessions WHERE id = ?").get(id) as { recap: string }).recap;
+    expect([saved(seen), saved(quoted), saved(codex)]).toEqual(["consumed", "unconfirmed", "consumed"]);
+  });
+
   it("says whether each record is still in the seat's runtime home, and unknown when that can't be told", () => {
     claudeRecord("conv-a");
     start("node-1", { token: "conv-a", status: "superseded" });
