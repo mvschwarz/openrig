@@ -883,3 +883,59 @@ describe("a moved inline hook must already have its expected trust hash", () => 
       }
     });
 });
+
+function duplicateStop(m: ReturnType<typeof mockCodexFs>, inside: boolean) {
+  const extra = `\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = 'node "${RELAY}"'\ntimeout = 5\n\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo person"\ntimeout = 10\n`;
+  if (inside) m.store[CONFIG] = m.store[CONFIG]!.replace("# END OPENRIG MANAGED ACTIVITY HOOKS", extra + "# END OPENRIG MANAGED ACTIVITY HOOKS");
+  else m.store[CONFIG] += extra;
+  m.store[CONFIG] += `\n[hooks.state."${CONFIG}:stop:1:0"]\nenabled = false\ntrusted_hash = "relay-one"\n\n[hooks.state."${CONFIG}:stop:2:0"]\nenabled = true\ntrusted_hash = "person-two"\n`;
+}
+
+describe("CR4 source-move guarantees", () => {
+  it("keeps a managed relay's native position beside an existing unmarked copy", () => {
+    const m = mockCodexFs({ [RELAY]: "// relay" }); const a = adapter(m.fs); a.ensureCodexActivityHooks();
+    duplicateStop(m, false); a.ensureCodexActivityHooks();
+    const groups = (parseToml(m.store[CONFIG]!).hooks as { Stop: Array<{ hooks: Array<{ command: string }> }> }).Stop;
+    expect(groups.map(group => group.hooks[0]?.command)).toEqual([`node "${RELAY}"`, `node "${RELAY}"`, "echo person"]);
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:1:0`]?.enabled).toBe(false);
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:2:0`]).toEqual({ enabled: true, trusted_hash: "person-two" });
+  });
+
+  it.each([undefined, false, true])("requires a carried disable unless the destination has an explicit choice (%s)", enabled => {
+    const command = `node "${RELAY}"`;
+    const dest = computeCodexHookTrust("Stop", { keySource: CONFIG, command, timeoutSec: 5, groupIndex: 1 });
+    const personal = '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo person"\n';
+    const native = `[hooks.state]\n${JSON.stringify(dest.key)} = { trusted_hash = ${JSON.stringify(dest.hash)}${enabled === undefined ? "" : `, enabled = ${enabled}`} }\n`;
+    const config = personal + native + `\n[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n`;
+    const json = JSON.stringify({ hooks: Object.fromEntries(EVENTS.map(event => [event, [ours()]])) });
+    const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: config, [HOOKS]: json }); const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    if (enabled === undefined) {
+      expect(m.store[CONFIG]).toBe(config); expect(m.store[HOOKS]).toBe(json);
+    } else {
+      expect(state(m.store[CONFIG]!)[dest.key]?.enabled).toBe(enabled);
+      expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toBeUndefined();
+    }
+  });
+
+  it.each(["inline", "json"] as const)("rolls back a %s source removal that commits before reporting failure", source => {
+    const m = mockCodexFs({ [RELAY]: "// relay", ...(source === "json" ? { [HOOKS]: '{"hooks":{}}' } : {}) });
+    const a = adapter(m.fs); a.ensureCodexActivityHooks();
+    const nativeSource = source === "inline" ? CONFIG : HOOKS;
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${nativeSource}:stop:0:0"]\n`, `[hooks.state."${nativeSource}:stop:0:0"]\nenabled = false\n`);
+    if (source === "inline") m.store[HOOKS] = JSON.stringify({ hooks: { SessionStart: [USER_GROUP] } });
+    else {
+      const doc = JSON.parse(m.store[HOOKS]!); doc.hooks.Stop.push(USER_GROUP); m.store[HOOKS] = JSON.stringify(doc);
+      m.store[CONFIG] += `\n[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = 'node "${RELAY}"'\ntimeout = 5\n\n[hooks.state."${HOOKS}:stop:1:0"]\nenabled = true\ntrusted_hash = "personal-one"\n`;
+    }
+    const before = Object.fromEntries([CONFIG, HOOKS, DISABLES].map(file => [file, m.store[file]])); let injected = false;
+    vi.spyOn(m.fs, "writeFile").mockImplementation((file, content) => {
+      m.store[file] = content;
+      const removing = source === "inline" ? file === CONFIG && !content.includes("# BEGIN OPENRIG MANAGED ACTIVITY HOOKS") : file === HOOKS && !Object.values(JSON.parse(content).hooks).some((groups: unknown) => JSON.stringify(groups).includes("OpenRig activity"));
+      if (!injected && removing) { injected = true; throw new Error("fixture source removal committed before error"); }
+    });
+    try { a.ensureCodexActivityHooks(); } catch { /* Migration may report the failed source write. */ }
+    expect(injected).toBe(true);
+    for (const file of [CONFIG, HOOKS, DISABLES]) expect(m.store[file], file).toBe(before[file]);
+  });
+});

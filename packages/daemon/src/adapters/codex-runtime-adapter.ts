@@ -882,7 +882,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           if (useJson) {
             if (!this.ensureCodexJsonActivityHooks(existing, configPath, hooksPath, relay, true)) return;
           } else {
-            this.prepareCodexInlineActivityHooks(existing, configPath, relay, this.readParkedActivityHookDisables(configPath), true);
+            const disabled = this.openRigActivityEventsOff(configPath);
+            if (!disabled) throw new Error("the existing activity-hook choices could not be read; the source is kept");
+            this.prepareCodexInlineActivityHooks(existing, configPath, relay, disabled, true);
           }
         } catch (err) {
           console.error(`[openrig] codex activity hooks kept in their previous source: ${(err as Error).message}`);
@@ -1075,6 +1077,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           if (codexHookStateOf(parseToml(next))[key]?.enabled !== false) applied = false;
         }
       }
+      if (requireTrust && !applied) throw new Error(`the native disable for ${event} could not be written; the previous source is kept`);
       if (applied) remainingDisables.delete(event);
     }
     return next;
@@ -1285,6 +1288,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         existing = config;
         updated = config;
       } catch (err) {
+        if (onWrite) throw err; // A migration must roll back even when a source write committed before reporting failure.
         console.error(`[openrig] codex activity hook removal skipped for ${configPath}: ${(err as Error).message}; left untouched`);
         updated = existing;
       }
@@ -1331,6 +1335,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         if (json !== original) { onWrite?.(hooksPath, json); this.writeCodexConfig(hooksPath, json); }
         if (updated !== null) updated = config;
       } catch (err) {
+        if (onWrite) throw err; // A migration must roll back even when a source write committed before reporting failure.
         console.error(`[openrig] codex activity hook removal skipped for ${hooksPath}: ${(err as Error).message}; left untouched`);
       }
     }
@@ -3052,7 +3057,10 @@ function upsertCodexActivityHooks(content: string, relayPath: string): string {
   });
   let document: unknown;
   try { document = parseToml(outside); } catch { return next; }
-  const missing = OPENRIG_ACTIVITY_HOOK_EVENTS.filter(event => openRigInlineGroupIndex(document, event, current) < 0);
+  // Keep an existing managed position when an unmarked copy already sits outside the block.
+  const managed = new Set(tomlSections(pattern.exec(next)?.[1] ?? "", current)
+    .filter(section => section.openRig && section.path.length === 2).map(section => section.path[1]));
+  const missing = OPENRIG_ACTIVITY_HOOK_EVENTS.filter(event => managed.has(event) || openRigInlineGroupIndex(document, event, current) < 0);
   const stanzas = missing.map(ev => `[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${command}\ntimeout = 5`).join("\n\n");
   const block = stanzas ? `${OPENRIG_ACTIVITY_HOOKS_BEGIN}\n${stanzas}\n${OPENRIG_ACTIVITY_HOOKS_END}\n` : "";
   if (pattern.test(next)) {
