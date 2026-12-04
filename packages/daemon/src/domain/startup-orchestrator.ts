@@ -1258,6 +1258,13 @@ export class StartupOrchestrator {
 
     // 8. Mark ready only after the completion observation.
     this.sessionRegistry.updateStartupStatus(input.sessionId, "ready", new Date().toISOString());
+    // How this session started, on its own row (migration 210): what this startup actually did, a resume that fell back
+    // reading fresh. A startup that launched nothing (an adopted process) leaves the row to its registration. No recap is
+    // delivered by this path.
+    if (!input.skipHarnessLaunch) {
+      this.sessionRegistry.setContinuity(input.sessionId, continuityOutcome);
+      this.sessionRegistry.setRecap(input.sessionId, "none");
+    }
     const submission = deliveryInput.submissionWarnings.length
       ? { status: deliveryInput.stagedSubmissionWarning ? "staged" as const : "unverified" as const,
           reasons: deliveryInput.submissionWarnings,

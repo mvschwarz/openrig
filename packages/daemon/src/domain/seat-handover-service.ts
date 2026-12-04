@@ -2108,6 +2108,12 @@ export class SeatHandoverService {
           handover_at = ?
         WHERE id = ?
       `).run(continuityOutcome, input.latestSession.session_name, handoverAt, input.node.id);
+      // The successor's own row says how it started (migration 210); a discovered successor stays unknown. A fork or a
+      // rebuild carries no predecessor recap; a fresh successor's recap is recorded when its packet is delivered.
+      if (continuityOutcome) {
+        this.sessionRegistry.setContinuity(newSession.id, continuityOutcome);
+        if (continuityOutcome !== "fresh") this.sessionRegistry.setRecap(newSession.id, "none");
+      }
 
       // Ghost-stage (e) re-key seam — the rebind is done; now invalidate the RETIRING occupant's
       // seat-name-keyed stores so the successor never inherits a ghost (drained compaction stage, frozen

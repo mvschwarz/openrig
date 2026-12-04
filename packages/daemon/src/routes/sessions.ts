@@ -7,6 +7,7 @@ import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-ca
 import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
+import { nativeSessionsForNode } from "../domain/native-session-history.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { NodeLauncher } from "../domain/node-launcher.js";
@@ -241,6 +242,18 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
 });
 
 // GET /api/rigs/:rigId/nodes/:logicalId — node detail
+// A seat's native sessions, newest first, by its node identity: what started each, whether a recap reached it, when it
+// ended and whether its record can still be read. The node read's admission; no native ids or tokens.
+nodesRoutes.get("/:logicalId/native-sessions", (c) => {
+  const rigId = c.req.param("rigId")!;
+  const logicalId = c.req.param("logicalId")!;
+  const deps = getDeps(c);
+  if (!deps.rigRepo.getRig(rigId)) return c.json({ error: `Rig "${rigId}" not found. List rigs with: rig ps` }, 404);
+  const node = deps.rigRepo.db.prepare("SELECT id FROM nodes WHERE rig_id = ? AND logical_id = ?").get(rigId, logicalId) as { id: string } | undefined;
+  if (!node) return c.json({ error: `Node "${logicalId}" not found in rig "${rigId}". Check node IDs with: rig ps --nodes` }, 404);
+  return c.json({ nodeId: node.id, sessions: nativeSessionsForNode(deps.rigRepo.db, node.id) });
+});
+
 nodesRoutes.get("/:logicalId", async (c) => {
   const rigId = c.req.param("rigId")!;
   const logicalId = c.req.param("logicalId")!;

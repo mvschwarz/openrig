@@ -3047,12 +3047,14 @@ export class SeatLifecycleService {
     const tx = this.db.transaction(() => {
       if (stopped) {
         this.sessionRegistry.updateStatus(input.launch.session.id, "exited");
+        this.sessionRegistry.setContinuity(input.launch.session.id, "failed");
         this.sessionRegistry.clearBinding(input.seat.nodeId);
         this.db.prepare(
           "UPDATE nodes SET occupant_lifecycle = 'unknown', continuity_outcome = 'failed' WHERE id = ?",
         ).run(input.seat.nodeId);
       } else {
         this.sessionRegistry.updateStartupStatus(input.launch.session.id, "attention_required");
+        this.sessionRegistry.setContinuity(input.launch.session.id, "fresh");
         this.db.prepare(
           "UPDATE nodes SET occupant_lifecycle = 'active', continuity_outcome = 'fresh' WHERE id = ?",
         ).run(input.seat.nodeId);
