@@ -68,14 +68,27 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
   if (generation) {
     rows = db.prepare(`SELECT sequence, source, observed_at AS at, marker, episode FROM seat_turn_results
       WHERE node_id = ? AND generation = ? ORDER BY sequence DESC LIMIT ?`).all(nodeId, generation, LIMIT) as Row[];
-    if (rows.length === 0 && piBootAt && hasPiUsageEntriesTable(db)) {
-      rows = db.prepare(`SELECT id AS sequence, 'pi-usage' AS source, entry_timestamp AS at, stop_reason AS marker, NULL AS episode
+    if (piBootAt && hasPiUsageEntriesTable(db)) {
+      const usage = db.prepare(`SELECT -id AS sequence, 'pi-usage' AS source, entry_timestamp AS at, stop_reason AS marker, NULL AS episode
         FROM pi_usage_entries WHERE node_id = ? AND occupant_generation = ? AND origin = 'own' AND kind = 'assistant'
         AND seat_session = (SELECT session_name FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1)
         AND entry_timestamp > strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND stop_reason IN ('stop', 'error', 'length', 'aborted')
         ORDER BY entry_timestamp DESC, id DESC LIMIT ?`).all(nodeId, generation, nodeId, piBootAt, LIMIT) as Row[];
+      const ordered = [...rows, ...usage].sort((a, b) => b.at.localeCompare(a.at));
+      // An assistant error alone cannot settle a retry. The native reporter can.
+      rows = ordered.filter((row, i) => row.source !== "pi-usage" || row.marker !== "error"
+        || (ordered.slice(i + 1).find(r => r.source !== "pi-usage" || r.marker === "stop")?.marker !== "retry"
+          && ordered.slice(0, i).reverse().find(r => r.source !== "pi-usage" || r.marker === "stop")?.marker !== "retry"));
     }
   }
+  let episode: number | null = null;
+  for (const row of [...rows].reverse()) {
+    const outcome = classifyStopReason(row.marker);
+    if (outcome === "succeeded") episode = null;
+    else if (outcome === "failed") episode ??= row.episode ?? row.sequence;
+    else if (row.episode !== null && row === rows.at(-1)) episode = row.episode;
+  }
+  rows = rows.slice(0, LIMIT);
   const attempts = rows.flatMap(({ source, at, marker }) => {
     const outcome = classifyStopReason(marker);
     return outcome ? [{ outcome, source, at, marker }] : [];
@@ -87,7 +100,7 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
     state: latest?.outcome ?? "no-sample" as const,
     source: latest?.source ?? null,
     observedAt: latest?.at ?? null,
-    episode: rows[0]?.episode ?? null,
+    episode,
     counts,
     history: { sampled: attempts.length, limit: LIMIT, oldestAt: attempts.at(-1)?.at ?? null },
     attempts,
@@ -121,8 +134,8 @@ export function currentTurnResults(registry: SessionRegistry, seat: { nodeId: st
   const { nodeId, runtime } = seat;
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'seat_turn_results'").get()) return readTurnResults(db, nodeId, null);
   const latest = db.prepare("SELECT generation FROM seat_turn_results WHERE node_id = ? LIMIT 1").get(nodeId) as { generation: string } | undefined;
-  if (latest && registry.isOccupantContinuedByAdoption(nodeId, latest.generation)) return readTurnResults(db, nodeId, latest.generation);
+  const current = runtime === "pi" ? registry.currentOccupantTenure(nodeId) : null;
+  if (latest && registry.isOccupantContinuedByAdoption(nodeId, latest.generation)) return readTurnResults(db, nodeId, latest.generation, current?.bootAt);
   if (runtime !== "pi") return readTurnResults(db, nodeId, null);
-  const current = registry.currentOccupantTenure(nodeId);
   return readTurnResults(db, nodeId, current?.generationUuid ?? null, current?.bootAt);
 }

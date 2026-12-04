@@ -78,4 +78,25 @@ describe("recent turn results", () => {
     recordTurnResult(db, { ...report, sequence: 2, marker: "stop" });
     expect(readTurnResults(db, "node", "first")).toMatchObject({ state: "succeeded", counts: { failed: 1, succeeded: 1 }, episode: null });
   });
+
+  it.each([
+    ["error", "stop", "succeeded"],
+    ["stop", "error", "failed"],
+    ["retry", "error", "retrying"],
+  ] as const)("merges a live %s and newer usage %s as %s", (marker, usage, state) => {
+    using fixture = setup();
+    const { db } = fixture;
+    db.exec("CREATE TABLE sessions (id TEXT, node_id TEXT, session_name TEXT); INSERT INTO sessions VALUES ('1', 'node', 'seat')");
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 1, source: "pi-rpc", at, marker });
+    const insert = db.prepare(`INSERT INTO pi_usage_entries (pi_session_id, entry_id, entry_timestamp, kind,
+      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, stop_reason, origin, seat_session, node_id, occupant_generation, recorded_at)
+      VALUES ('native', ?, ?, 'assistant', 0, 0, 0, 0, ?, 'own', 'seat', 'node', ?, ?)`);
+    const newer = "2026-12-03T08:01:00.000Z";
+    insert.run("missed", newer, usage, "first", newer);
+    insert.run("replaced", "2026-12-03T08:02:00.000Z", "aborted", "previous-agent", newer);
+
+    expect(readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z")).toMatchObject({
+      state, source: marker === "retry" ? "pi-rpc" : "pi-usage", history: { sampled: marker === "retry" ? 1 : 2 },
+    });
+  });
 });
