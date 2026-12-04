@@ -361,6 +361,13 @@ describe("rig host add / edit / remove / ls with queue delivery by pull", () => 
     expect(fs.existsSync(registryFile())).toBe(false);
   });
 
+  it("add refuses --host-id for a transport entry without writing a registry", async () => {
+    const added = await capture(["add", "--id", "sender", "--transport", "ssh", "--target", "sender.local", "--host-id", "host-sender"]);
+    expect(added.exitCode).toBe(1);
+    expect(added.err.join("\n")).toContain("--host-id is for a pull receiver");
+    expect(fs.existsSync(registryFile())).toBe(false);
+  });
+
   it("add without --transport and without --queue-delivery pull fails and writes nothing", async () => {
     const { err, exitCode } = await capture(["add", "--id", "laptop", "--target", "laptop.local"]);
     expect(exitCode).toBe(1);

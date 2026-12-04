@@ -1232,6 +1232,30 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
     expect(w.cursors.saved.has("vm-a")).toBe(false);
   });
 
+  it("keeps a sender-bound cursor when the first listing fails before the sender answers", async () => {
+    const receiver = "laptop-host";
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-before", receiver);
+    vmA.stage("qitem-after", receiver);
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    const cursor = { after: "qitem-before", senderHostId: "host-a" };
+    w.cursors.set("vm-a", receiver, cursor);
+    vmA.listFailure = sshDown;
+
+    const first = await pull(w, vmA);
+
+    expect(first.e).toMatchObject({ outcome: "unreachable", listed: 0, acked: 0 });
+    expect(w.local.bodies).toEqual([]);
+    expect(w.cursors.get("vm-a", receiver)).toEqual(cursor);
+
+    vmA.listFailure = null;
+    const next = await pull(w, vmA);
+
+    expect(next.lists.map((listing) => listing.after)).toEqual([cursor.after]);
+    expect(vmA.ackedIds()).toEqual(["qitem-after"]);
+    expect(w.cursors.get("vm-a", receiver)).toBeUndefined();
+  });
+
   it.each([
     { name: "another sender", senderHostId: "host-b", acked: 3 },
     { name: "an unknown sender", senderHostId: null, acked: 0 },

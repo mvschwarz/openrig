@@ -338,7 +338,6 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
         ownName: "localhost", selected: "local", hosts: [{ id: "team", status: "reachable" }],
         pullReceivers: [{ id: alias, hostId: "host-laptop", queue_delivery: "pull" }],
       },
-      "/api/queue/attention-aggregate": { items: [], hosts: [{ hostId: alias, status: "ok" }] },
     };
     const calls: string[] = [];
     const snap = await hydrateSnapshot(fixtureClient({}, responses, calls), undefined, undefined, undefined, undefined, {
@@ -358,6 +357,19 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     expect(screen).toContain("Queue items wait here for this receiver to pull.");
     expect(calls).toContain("/api/hosts");
     expect(calls.some((path) => path.includes("?host="))).toBe(false);
+  });
+
+  it("keeps one passive pull receiver when the attention aggregate also names it", async () => {
+    const calls: string[] = [];
+    const snap = await hydrateSnapshot(fixtureClient({}, {
+      "/api/hosts": { ownName: "localhost", selected: "local", hosts: [], pullReceivers: [{ id: "laptop" }] },
+      "/api/queue/attention-aggregate": { items: [], hosts: [{ hostId: "laptop", status: "ok" }] },
+    }, calls));
+
+    expect(calls).toContain("/api/queue/attention-aggregate");
+    expect(snap.hosts.filter((host) => host.id === "laptop")).toEqual([
+      { id: "laptop", name: "laptop", reachable: null, pullReceiver: true, rigs: [] },
+    ]);
   });
 
   it("a drilled rig's Overview reads rig-status too, so its pod states say kept-down, not attention (#3395)", async () => {
