@@ -3481,6 +3481,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const eventLoopMonitor = new EventLoopMonitor({ onTick: (at, previous) => requestPhaseObserver?.tick(at, previous) });
   const routeTimingRecorder = new RouteTimingRecorder();
   deps.eventLoopMonitor = eventLoopMonitor;
+  // The host CPU sampler starts here, so `GET /api/ps/resources` has a measurement one interval after boot.
+  const { HostResources } = await import("./domain/host-resources.js");
+  deps.hostResources = new HostResources({ openrigHome: getOpenRigHome(), database: dbPath });
   deps.terminalReachability = terminalReachability;
   deps.routeTimingRecorder = routeTimingRecorder;
   // S20 — bind provenance rides the health surface (absent = legacy healthz body).

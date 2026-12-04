@@ -577,6 +577,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["gateway", () => deps.gatewaySubsystem?.stop()],
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
       ["event-loop-monitor", () => eventLoopMonitor.stop()],
+      ["host-cpu-sampler", () => deps.hostResources?.stop()],
       ["connections", () => Promise.all(servers.map((srv) => closeHttpServer(srv)))],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
