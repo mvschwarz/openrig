@@ -181,6 +181,21 @@ describe("a conversation's close of a question prints the plugin offer's cue fir
     }
   });
 
+  it("still prints the cue last and finishes when stdout's write never calls back", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
+    const id = await question();
+    const write = vi.spyOn(process.stdout, "write").mockImplementation((() => true) as never);
+    try {
+      const started = Date.now();
+      const { order, exit, err } = await runCli(close(id));
+      expect(exit, err).toBeFalsy();
+      expect(order.at(-1)).toBe(`err ${CUE}`);
+      expect(Date.now() - started).toBeLessThan(4000);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it("what OpenRig changed in a Codex config prints after the receipt too, ahead of the cue, and leaves the receipt", async () => {
     vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
     const id = await question();

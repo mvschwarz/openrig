@@ -457,7 +457,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   private noteCorePluginStep(result: CodexCorePluginResult, home: string | undefined, notice: string | undefined): void {
     const waitKey = `openrig-core wait: ${nodePath.resolve(this.resolveCodexConfigPath(home))}`;
     if (result.outcome === "deferred") { this.configChanges?.note(result.reason, waitKey); return; }
-    if (result.outcome === "installed" || result.outcome === "current") this.configChanges?.clearNote(waitKey);
+    if (result.outcome === "installed" || result.outcome === "current" || result.upToDate) this.configChanges?.clearNote(waitKey);
     if (notice) this.configChanges?.note(notice);
   }
 
@@ -474,8 +474,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         if (!(await resolveHooksEnabled())) return undefined;
         const result = await this.ensureCodexCorePlugin(home, { exceptNodeId: nodeId, upgradeOnly: true });
         if (result.outcome === "deferred") return result.reason;
-        // The upgrade a boot step or a launch told the person waits has installed: that line gives way to this one.
-        if (result.outcome === "installed") this.noteCorePluginStep(result, home, codexCorePluginNotice(result, this.resolveCodexConfigPath(home), false));
+        // The upgrade a boot step or a launch told the person waits has installed, here or by a separate install: that line
+        // gives way, and an install made here is named.
+        const notice = result.outcome === "installed" ? codexCorePluginNotice(result, this.resolveCodexConfigPath(home), false) : undefined;
+        this.noteCorePluginStep(result, home, notice);
         return undefined;
       } catch (err) {
         console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
@@ -519,8 +521,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (opts.upgradeOnly && replaced?.length === 0) {
       // P1: a restore still applies the person's activity-hook choice to the relays OpenRig owns.
       mirrorNote = this.reconcileActivityMirrorsInHome(codexHome, home);
-      if (mirrorNote) return report("skipped", "no openrig-core upgrade waits in this Codex home");
-      return { outcome: "skipped", reason: "no openrig-core upgrade waits in this Codex home" };
+      // The vendored version already in the cache (put there by a separate install, say): no upgrade waits here any more.
+      const found = cached ? { upToDate: true } : {};
+      if (mirrorNote) return { ...report("skipped", "no openrig-core upgrade waits in this Codex home"), ...found };
+      return { outcome: "skipped", reason: "no openrig-core upgrade waits in this Codex home", ...found };
     }
 
     const shipped = nodePath.resolve(import.meta.dirname, "../../assets/plugins/openrig-core");
@@ -3669,6 +3673,8 @@ export interface CodexCorePluginResult {
   hooksTrusted?: number;
   /** The trust the config records for the shipped hooks was renewed. */
   trustRenewed?: boolean;
+  /** An upgrade-only pass found the vendored version already installed there, so no upgrade waits. */
+  upToDate?: boolean;
 }
 
 /** The keys Codex's install of openrig-core writes: its marketplace and its plugin entry. */

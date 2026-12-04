@@ -998,12 +998,33 @@ async function printWriteResult(client: DaemonClient, json: boolean, body: unkno
 // Recovery belongs to the selected daemon's reply; never infer a host from an ID.
 /** Lines an agent must not lose to a filtered read, printed on stderr after the receipt once stdout has written it: an agent
  *  often reads a write's output as `2>&1 | tail -N`, which keeps only the end, or filters stdout alone, which passes stderr
- *  through. A write to a pipe is asynchronous and can still be pending below the high-water mark, so this waits for an empty
- *  write's callback, which comes after every earlier stdout write, not for room in the buffer. */
+ *  through. They always print and never hold the exit: the order is the best stdout allows (stdoutWritten). */
 async function printAfterReceipt(lines: string[]): Promise<void> {
   if (lines.length === 0) return;
-  await new Promise<void>((resolve) => process.stdout.write("", () => resolve()));
+  await stdoutWritten();
   for (const line of lines) console.error(line);
+}
+
+/** How long the guidance waits for stdout before it prints anyway. */
+const STDOUT_WRITTEN_WAIT_MS = 1000;
+
+/** Settles once stdout has written everything before it: an empty write's callback comes after every earlier write, and a
+ *  write to a pipe can still be pending below the high-water mark, so room in the buffer isn't enough. It also settles on
+ *  stdout's error or close, or after STDOUT_WRITTEN_WAIT_MS, so a callback that never comes doesn't keep the command open. */
+function stdoutWritten(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const out = process.stdout;
+    const settle = () => {
+      clearTimeout(timer);
+      out.off("error", settle);
+      out.off("close", settle);
+      resolve();
+    };
+    const timer = setTimeout(settle, STDOUT_WRITTEN_WAIT_MS);
+    out.once("error", settle);
+    out.once("close", settle);
+    try { out.write("", () => settle()); } catch { settle(); }
+  });
 }
 
 /** The daemon's word to the person's conversation on what OpenRig changed in a Codex config (`codex_config_changed`). */
