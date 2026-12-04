@@ -184,3 +184,28 @@ describe("startLifecycleHeartbeat", () => {
     expect(heartbeat.where).toBe("main");
   });
 });
+
+describe("startLifecycleHeartbeat: shutdown before the worker is ready", () => {
+  it("stop() does not wait for a worker that is still starting, and that worker never takes the heartbeat", async () => {
+    const { db, store } = fileDb();
+    const onMain = vi.fn((nowIso: string) => store.recordHeartbeat(nowIso));
+    let spawned: Worker | undefined;
+    // A stand-in that would say ready only after 2 s, as a worker opening the file on a stalled disk might.
+    const heartbeat = startLifecycleHeartbeat(db, onMain, 20, {
+      spawn: (_source, options) => (spawned = new Worker(
+        `const { parentPort } = require("node:worker_threads"); setTimeout(() => parentPort.postMessage({ type: "ready" }), 2000);`,
+        { ...options, eval: true },
+      )),
+    });
+    const exited = new Promise<void>((resolve) => spawned!.once("exit", () => resolve()));
+    await sleep(50);
+    const t0 = Date.now();
+    await heartbeat.stop();
+    expect(Date.now() - t0).toBeLessThan(1000);
+    await expect(Promise.race([exited.then(() => "exited"), sleep(0).then(() => "running")])).resolves.toBe("exited");
+    const calls = onMain.mock.calls.length;
+    await sleep(100);
+    expect(onMain.mock.calls.length).toBe(calls);
+    expect(heartbeat.where).toBe("main");
+  });
+});
