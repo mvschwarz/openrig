@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type Database from "better-sqlite3";
 import { QueueRepositoryError, type QueueCreateInput, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
+import { QueueTransitionLog } from "./queue-transition-log.js";
 
 /**
  * #3269 — queue delivery pulled over SSH.
@@ -755,6 +756,8 @@ function receiptsUnderId(db: Database.Database, qitemId: string): Array<{ localQ
 
 /** The receipt entry a pushed item moved to a new local id is recorded under (a registry entry id is never empty). */
 export const PUSH_RECEIPT_ENTRY = "";
+/** The note a reply's history gets when it is linked to a parent that arrived after it (#4345). */
+export const REPLY_LINKED_NOTE_PREFIX = "reply linked to its parent";
 
 /** The digest recorded with the origin of a row a seat created on this host (a proven local create). It is never a
  *  payload digest, so a pull never matches it; it tells this host's own creates from origins recorded without a digest
@@ -798,6 +801,13 @@ export function recordPushReceipt(db: Database.Database, localQitemId: string, r
     .run(localQitemId, PUSH_RECEIPT_ENTRY, remoteQitemId, digest, senderHostId, now.toISOString());
   if (senderHostId !== null) recordItemOrigin(db, localQitemId, senderHostId, digest, now);
   linkEarlierReplies(db, senderHostId, remoteQitemId, localQitemId, replyTo);
+}
+
+/** A pushed item kept under its sender's id: its origin names that sender, so earlier replies pulled from that sender
+ *  that wait for this id are linked to it, as a receipt would link them (#4345). Called inside the create's transaction,
+ *  only when the sender is proven (the daemon that relayed the push, or the one that minted its id). */
+export function linkRepliesToPushedItem(db: Database.Database, qitemId: string, senderHostId: string, replyTo: string | null): void {
+  linkEarlierReplies(db, senderHostId, qitemId, qitemId, replyTo);
 }
 
 /** A new local id for an item that moves off its sender's id. */
@@ -857,10 +867,12 @@ function fromReceipt(receipt: PullReceipt, digest: string): PullAcceptResult {
  * A human update this sender's pull delivered before the item it answers was dropped from its replyTo, tagged
  * `pull-reply-to-unresolved:<id>`, and recorded as waiting for that id (#4345). When this sender's receipt for the id is
  * written (a pull that accepts it, or adopts the row this sender pushed with it, or a push of it moved to a new id), the
- * waiting replies are linked to it in that transaction, and their records go. Only replies this sender's own pulls
- * recorded are linked, never from an equal id or from tags. A row the item's own reply chain already reaches is left
- * unlinked, so no link closes a cycle (the item itself included); `itemReplyTo` is the item's own replyTo when its row
- * isn't written yet. Nothing is sent: the notification the reply already got stays as it was, and the tag stays as the
+ * waiting replies are linked to it in that transaction, and their records go. So are they when this sender pushes the
+ * item under its own id (linkRepliesToPushedItem). Only replies this sender's own pulls recorded are linked, never from
+ * an equal id or from tags. A row the item's own reply chain already reaches is left unlinked, so no link closes a cycle
+ * (the item itself included); `itemReplyTo` is the item's own replyTo when its row isn't written yet. Each link adds a
+ * note to the reply's history, in its current state, so the history shows when it gained its parent. Nothing is sent:
+ * the note wakes and notifies no one, the notification the reply already got stays as it was, and the tag stays as the
  * record that the reply arrived first. A database without the table links nothing.
  */
 function linkEarlierReplies(db: Database.Database, senderHostId: string | null, remoteQitemId: string, localQitemId: string,
@@ -879,8 +891,14 @@ function linkEarlierReplies(db: Database.Database, senderHostId: string | null, 
     ).all(JSON.stringify(itemReplyTo ? [localQitemId, itemReplyTo] : [localQitemId])) as Array<{ id: string }>).map((row) => row.id));
     const link = db.prepare(`UPDATE queue_items SET reply_to = ? WHERE qitem_id = ? AND reply_to IS NULL AND human_intent = 'update'`);
     const done = db.prepare(`DELETE FROM queue_pull_unresolved_replies WHERE local_qitem_id = ?`);
+    const stateOf = db.prepare(`SELECT state FROM queue_items WHERE qitem_id = ?`);
+    let history: QueueTransitionLog | null = null;
     for (const { local_qitem_id: replyId } of waiting) {
-      if (!chain.has(replyId) && link.run(localQitemId, replyId).changes > 0) done.run(replyId);
+      if (chain.has(replyId) || link.run(localQitemId, replyId).changes === 0) continue;
+      done.run(replyId);
+      const { state } = stateOf.get(replyId) as { state: string };
+      (history ??= new QueueTransitionLog(db)).append({ qitemId: replyId, state, actorSession: "daemon@system",
+        transitionNote: `${REPLY_LINKED_NOTE_PREFIX} ${localQitemId}, which arrived after it (the sender's ${remoteQitemId}); nothing was sent` });
     }
   } catch (err) {
     if (err instanceof Error && /no such table: queue_pull_unresolved_replies/.test(err.message)) return;

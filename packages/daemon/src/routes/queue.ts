@@ -29,7 +29,7 @@ import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { allRegistryEntries, loadHostRegistry, resolveHost, resolvePullReceiver } from "../domain/hosts/hosts-registry-reader.js";
 import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
-import { LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, possibleMatchesUnderId, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, possibleMatchesUnderId, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, ineligibleBindingDetail, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -1361,6 +1361,20 @@ export function queueRoutes(): Hono {
         if (unresolvedReplyTo) body.tags = [...(body.tags ?? []), `${REPLY_TO_UNRESOLVED_TAG}${unresolvedReplyTo}`];
       }
       let possibleDuplicateOf: string[] = [];
+      // #4345: items pulled here under this id through an entry that declares this push's sender, from a sender that
+      // reported another id, beside the row this answer returns: named for information only.
+      // Information only: a failed read leaves the committed answer as it is.
+      const possibleMatchesBeside = (returnedId: string): string[] => {
+        if (!createId || createSender === null || createSender === getSelfHostId()) return [];
+        try {
+          const registryLoader = (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ?? loadHostRegistry;
+          const reg = registryLoader();
+          const pullEntries = reg.ok ? reg.registry.hosts.filter((h) => h.hostId === createSender).map((h) => h.id) : [];
+          return pullEntries.length === 0 ? [] : possibleMatchesUnderId(db, createId, returnedId, { sender: createSender, pullEntries });
+        } catch {
+          return [];
+        }
+      };
       let decision: PushDecision | null = null;
       let finalId = createId;
       let item!: Awaited<ReturnType<QueueRepository["create"]>>;
@@ -1375,8 +1389,11 @@ export function queueRoutes(): Hono {
         if (decision?.kind === "answer") {
           // This sender's item already arrived by pull, with the same content: it is the answer, and nothing is made.
           const existing = repo.getById(decision.localQitemId)!;
+          const possibleMatchOf = possibleMatchesBeside(existing.qitemId);
           c.header("X-OpenRig-Queue-Created", "0");
-          return c.json({ ...existing, senderQitemId: createId, advisories: [{ code: "qitem_id_reassigned", message: reassignedMessage(createId!, existing.qitemId, false) }] }, 201);
+          return c.json({ ...existing, senderQitemId: createId, advisories: [
+            ...(possibleMatchOf.length > 0 ? [{ code: "possible_match", message: possibleMatchMessage(createId!, possibleMatchOf, createSender!) }] : []),
+            { code: "qitem_id_reassigned", message: reassignedMessage(createId!, existing.qitemId, false) }] }, 201);
         }
         finalId = decision?.kind === "retry-at" ? decision.localQitemId : decision?.kind === "reassign" ? newLocalQitemId() : createId;
         // An issued route from the create's id follows the item to its own id, so two senders' items don't share one.
@@ -1422,8 +1439,11 @@ export function queueRoutes(): Hono {
             if (decided!.kind === "reassign") {
               recordPushReceipt(getRepo(c).db, finalId!, createId, createSender, pushDigest, new Date(), body.replyTo ?? null);
             } else if (decided!.kind === "as-is" && createSender !== null) {
-              recordItemOrigin(getRepo(c).db, createId, createSender, (relayedBy && createSender === relayedBy) || createSender === mintedSender ? pushDigest
+              const provenSender = (relayedBy && createSender === relayedBy) || createSender === mintedSender;
+              recordItemOrigin(getRepo(c).db, createId, createSender, provenSender ? pushDigest
                 : pushSender.provenLocal ? LOCAL_CREATE_ORIGIN_DIGEST : null);
+              // #4345: this sender's earlier pulled replies waiting for this id are linked to it, as a receipt would link them.
+              if (provenSender) linkRepliesToPushedItem(getRepo(c).db, createId, createSender, body.replyTo ?? null);
             }
           } : undefined, (value) => { created = value; });
           break;
@@ -1475,21 +1495,7 @@ export function queueRoutes(): Hono {
         }
       }
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
-      // #4345: items pulled here under this id through an entry that declares this push's sender, from a sender that
-      // reported another id: named for information only.
-      // Information only: a failed read leaves the committed answer as it is.
-      let possibleMatchOf: string[] = [];
-      if (createId && createSender !== null && createSender !== getSelfHostId()) {
-        try {
-          const registryLoader = (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ?? loadHostRegistry;
-          const reg = registryLoader();
-          const pullEntries = reg.ok ? reg.registry.hosts.filter((h) => h.hostId === createSender).map((h) => h.id) : [];
-          possibleMatchOf = pullEntries.length === 0 ? []
-            : possibleMatchesUnderId(db, createId, responseItem.qitemId, { sender: createSender, pullEntries }).filter((id) => !possibleDuplicateOf.includes(id));
-        } catch {
-          possibleMatchOf = [];
-        }
-      }
+      const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
       const advisories = [destinationAdvisory(c, responseItem.destinationSession), sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.

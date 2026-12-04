@@ -2,8 +2,8 @@ import type { Migration } from "../migrate.js";
 
 // #4345: a human update pulled before the item it answers: its local row, the host id its sender reported, and the
 // sender's id for that item. Written in the accept's transaction when the pull drops the reply's link; read (by sender
-// and parent id) and cleared when that sender's receipt for the parent is written; deleted with the row by queue
-// erasure. 208_queue_pull_unresolved_replies_waits adds the waits of replies an earlier build pulled.
+// and parent id) and cleared when that sender's receipt for the parent is written or its push of the parent is kept under
+// its own id; deleted with the row by queue erasure. 208_queue_pull_unresolved_replies_waits adds the waits of replies an earlier build pulled.
 export const queuePullUnresolvedRepliesSchema: Migration = {
   name: "208_queue_pull_unresolved_replies_table.sql",
   sql: `

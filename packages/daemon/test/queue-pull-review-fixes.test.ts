@@ -202,7 +202,8 @@ describe("a pulled reply that arrived before its parent", () => {
     const reply = await local(await accept("dell", "qitem-late-reply", { ...UPDATE, qitemId: "qitem-late-reply", replyTo: "qitem-late-parent" }));
     const before = laptop.repo.getById(reply)!;
     expect(before.replyTo ?? null).toBeNull();
-    const transitions = laptop.db.prepare("SELECT COUNT(*) c FROM queue_transitions WHERE qitem_id = ?").get(reply);
+    const transitions = laptop.repo.listTransitions(reply);
+    const wakes = laptop.db.prepare("SELECT COUNT(*) c FROM queue_transition_wakes WHERE qitem_id = ?").get(reply);
     const parent = await local(await accept("dell", "qitem-late-parent", { ...BASE, qitemId: "qitem-late-parent" }));
     const after = laptop.repo.getById(reply)!;
     expect(after.replyTo).toBe(parent);
@@ -210,21 +211,52 @@ describe("a pulled reply that arrived before its parent", () => {
     // Only the link and what is read from it changed.
     const unlinked = (item: object) => ({ ...item, replyTo: null, replyToFallback: null, decisionRevision: null });
     expect(unlinked(after)).toEqual(unlinked(before));
-    expect(laptop.db.prepare("SELECT COUNT(*) c FROM queue_transitions WHERE qitem_id = ?").get(reply)).toEqual(transitions);
     expect(laptop.repo.relatedTo(parent).map((r) => [r.item.qitemId, r.relation])).toEqual([[reply, "reply-to"]]);
+    // The history gains one note, in the state the reply already had: no state change, no wake, no notification.
+    const added = laptop.repo.listTransitions(reply).slice(transitions.length);
+    expect(added).toHaveLength(1);
+    // RECORD is the quiet level: recorded, never sent.
+    expect(added[0]).toMatchObject({ state: before.state, actorSession: "daemon@system", closureReason: null, closureTarget: null,
+      ownerNotificationKind: null, ownerNotificationLevel: "RECORD" });
+    expect(added[0]!.transitionNote).toBe(`reply linked to its parent ${parent}, which arrived after it (the sender's qitem-late-parent); nothing was sent`);
+    expect(laptop.db.prepare("SELECT COUNT(*) c FROM queue_transition_wakes WHERE qitem_id = ?").get(reply)).toEqual(wakes);
   });
 
-  it("is linked when the parent is the same sender's pushed row, adopted by the pull", async () => {
+  it("is linked when the same sender pushes the parent under its own id, and the pull that adopts it keeps the link", async () => {
     const reply = await local(await accept("dell", "qitem-late-reply-2", { ...UPDATE, qitemId: "qitem-late-reply-2", replyTo: "qitem-late-parent-2" }));
     const pushed = { ...BASE, qitemId: "qitem-late-parent-2", tags: ["cross-host"] };
     expect((await as("host-laptop", () => laptop.app.request("/api/queue/create", {
       method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": BASE.sourceSession, "X-OpenRig-Relay": "host-sender", "X-OpenRig-Provenance": "transport:v1" },
       body: JSON.stringify(pushed),
     }))).status).toBe(201);
-    // The push alone proves nothing about the earlier pulled reply.
-    expect(laptop.repo.getById(reply)!.replyTo ?? null).toBeNull();
+    // The push's origin names the same sender as the reply's receipt: the reply is linked, and its wait goes.
+    expect(laptop.repo.getById(reply)!.replyTo).toBe("qitem-late-parent-2");
+    expect(laptop.db.prepare("SELECT COUNT(*) c FROM queue_pull_unresolved_replies WHERE local_qitem_id = ?").get(reply)).toEqual({ c: 0 });
     expect(await (await accept("dell", "qitem-late-parent-2", pushed)).json()).toEqual({ outcome: "already-accepted", localQitemId: "qitem-late-parent-2" });
     expect(laptop.repo.getById(reply)!.replyTo).toBe("qitem-late-parent-2");
+    expect(laptop.repo.listTransitions(reply).filter((t) => t.transitionNote?.startsWith("reply linked to its parent"))).toHaveLength(1);
+  });
+
+  it("the other order: a parent the same sender pushed first is the reply's link when the reply is accepted, with no wait and no note", async () => {
+    const pushed = { ...BASE, qitemId: "qitem-early-parent", tags: ["cross-host"] };
+    expect((await as("host-laptop", () => laptop.app.request("/api/queue/create", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": BASE.sourceSession, "X-OpenRig-Relay": "host-sender", "X-OpenRig-Provenance": "transport:v1" },
+      body: JSON.stringify(pushed),
+    }))).status).toBe(201);
+    const reply = await local(await accept("dell", "qitem-early-reply", { ...UPDATE, qitemId: "qitem-early-reply", replyTo: "qitem-early-parent" }));
+    expect(laptop.repo.getById(reply)!.replyTo).toBe("qitem-early-parent");
+    expect(laptop.db.prepare("SELECT COUNT(*) c FROM queue_pull_unresolved_replies WHERE local_qitem_id = ?").get(reply)).toEqual({ c: 0 });
+    expect(laptop.repo.listTransitions(reply).filter((t) => t.transitionNote?.startsWith("reply linked to its parent"))).toEqual([]);
+  });
+
+  it("a push of the parent whose sender isn't proven links nothing: the reply keeps waiting", async () => {
+    const reply = await local(await accept("dell", "qitem-unproven-reply", { ...UPDATE, qitemId: "qitem-unproven-reply", replyTo: "qitem-unproven-parent" }));
+    expect((await as("host-laptop", () => laptop.app.request("/api/queue/create", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": BASE.sourceSession },
+      body: JSON.stringify({ ...BASE, qitemId: "qitem-unproven-parent", tags: ["cross-host"] }),
+    }))).status).toBe(201);
+    expect(laptop.repo.getById(reply)!.replyTo ?? null).toBeNull();
+    expect(laptop.db.prepare("SELECT remote_parent_id FROM queue_pull_unresolved_replies WHERE local_qitem_id = ?").get(reply)).toEqual({ remote_parent_id: "qitem-unproven-parent" });
   });
 
   it("is linked when the parent is the same sender's push, moved to another local id here", async () => {
@@ -318,6 +350,12 @@ describe("a pulled reply that arrived before its parent", () => {
     laptop.db.prepare("UPDATE queue_items SET tags = 'not json' WHERE qitem_id = 'qitem-up-bad-tags'").run();
     await laptop.repo.create({ qitemId: "qitem-up-object-tags", ...UPDATE, sourceSession: "x@y" });
     laptop.db.prepare(`UPDATE queue_items SET tags = '{"a":"pull-reply-to-unresolved:qitem-up-parent"}' WHERE qitem_id = 'qitem-up-object-tags'`).run();
+    // The same shapes on pulled updates that otherwise qualify (a pull receipt, update intent, the accept's own tag): only
+    // the tag shape keeps them from waiting.
+    const badJson = await local(await accept("dell", "qitem-up-bad-json", { ...UPDATE, qitemId: "qitem-up-bad-json", replyTo: "qitem-up-parent" }));
+    laptop.db.prepare("UPDATE queue_items SET tags = 'not json' WHERE qitem_id = ?").run(badJson);
+    const objectShape = await local(await accept("dell", "qitem-up-object", { ...UPDATE, qitemId: "qitem-up-object", replyTo: "qitem-up-parent" }));
+    laptop.db.prepare(`UPDATE queue_items SET tags = '{"a":"pull-reply-to-unresolved:qitem-up-parent"}' WHERE qitem_id = ?`).run(objectShape);
     // The upgrade: only the replies whose parent hasn't arrived, with the accept's one tag, wait.
     migrate(laptop.db, ALL_MIGRATIONS);
     expect(laptop.db.prepare("SELECT local_qitem_id, sender_host_id, remote_parent_id FROM queue_pull_unresolved_replies ORDER BY local_qitem_id").all())
@@ -327,6 +365,10 @@ describe("a pulled reply that arrived before its parent", () => {
     expect(laptop.repo.getById(reply)!.replyTo).toBe(parent);
     expect(laptop.repo.getById(otherAdded)!.replyTo).toBe(parent);
     for (const other of [added, folded, twice]) expect(laptop.repo.getById(other)!.replyTo ?? null).toBeNull();
+    // Read directly: the repository can't read a row whose tags aren't JSON.
+    for (const other of [badJson, objectShape]) {
+      expect(laptop.db.prepare("SELECT reply_to FROM queue_items WHERE qitem_id = ?").get(other)).toEqual({ reply_to: null });
+    }
   });
 
   it("a reply chain longer than any fixed depth still never closes into a cycle", async () => {
@@ -686,9 +728,24 @@ describe("one item across push and pull: identity is the sending daemon and its 
         humanIntent: "update", summary: "Status", evidenceRef: "/proof.md", replyTo: parentId,
       }));
       expect(reply.outcome).toBe("accepted");
-      expect((await push(parentId)).status).toBe(201);
-      laptop.db.exec(`CREATE TRIGGER fail_qa_link BEFORE UPDATE OF reply_to ON queue_items
+      const waitRow = laptop.db.prepare("SELECT * FROM queue_pull_unresolved_replies WHERE local_qitem_id = ?").get(reply.localQitemId!);
+      const failLink = () => laptop.db.exec(`CREATE TRIGGER fail_qa_link BEFORE UPDATE OF reply_to ON queue_items
         WHEN NEW.reply_to = 'qitem-qa-atomic-parent' BEGIN SELECT RAISE(ABORT, 'test link failure'); END`);
+      // The push of the parent under its own id: its row, its origin and the link commit together, or none does.
+      failLink();
+      expect((await push(parentId)).status).toBe(500);
+      expect(laptop.repo.getById(parentId)).toBeNull();
+      expect(laptop.db.prepare("SELECT 1 FROM queue_item_origins WHERE qitem_id = ?").get(parentId)).toBeUndefined();
+      expect(laptop.repo.getById(reply.localQitemId!)?.replyTo).toBeNull();
+      expect(laptop.db.prepare("SELECT * FROM queue_pull_unresolved_replies WHERE local_qitem_id = ?").get(reply.localQitemId!)).toEqual(waitRow);
+      // The pushed row without the link, as an earlier build left it, with the reply's wait as the upgrade restores it:
+      // the pull that adopts the row writes its receipt and the link together, or neither.
+      laptop.db.exec("DROP TRIGGER fail_qa_link");
+      laptop.db.exec("DROP TABLE queue_pull_unresolved_replies; DELETE FROM schema_migrations WHERE name LIKE '208_queue_pull_unresolved_replies%'");
+      expect((await push(parentId)).status).toBe(201);
+      migrate(laptop.db, ALL_MIGRATIONS);
+      expect(laptop.db.prepare("SELECT * FROM queue_pull_unresolved_replies WHERE local_qitem_id = ?").get(reply.localQitemId!)).toEqual(waitRow);
+      failLink();
       const create = { ...PUSHED, qitemId: parentId };
       expect((await accept("dell", parentId, create)).status).toBe(500);
       expect(laptop.db.prepare("SELECT 1 FROM queue_pull_receipts WHERE remote_qitem_id = ?").get(parentId)).toBeUndefined();
@@ -1348,6 +1405,28 @@ describe("one item across push and pull: identity is the sending daemon and its 
       expect(await advisoryCodes(await push("qitem-decl-5", {}, "host-elsewhere"))).toEqual([]);
       const other = await push("qitem-decl-4", {}, "host-elsewhere");
       expect(await advisoryCodes(other)).not.toContain("possible_match");
+    });
+
+    it("pulled from the declared host and from a sender reporting another id, then pushed by the declared host: the answer is its own pulled row and names the other", async () => {
+      const own = await outcome(await acceptFrom("dell", "qitem-decl-6", { ...PUSHED, qitemId: "qitem-decl-6" }, "host-sender"));
+      const other = await outcome(await acceptFrom("dell", "qitem-decl-6", { ...BASE, qitemId: "qitem-decl-6" }, "host-impostor"));
+      expect([own.outcome, other.outcome]).toEqual(["accepted", "accepted"]);
+      const before = laptop.repo.getById(own.localQitemId!);
+      for (let n = 0; n < 2; n += 1) {
+        const res = await push("qitem-decl-6");
+        expect(res.status).toBe(201);
+        expect(res.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+        const json = await res.json() as { qitemId: string; senderQitemId?: string; advisories?: Array<{ code: string; message: string }> };
+        expect(json).toMatchObject({ qitemId: own.localQitemId, senderQitemId: "qitem-decl-6" });
+        expect(json.advisories).toEqual([
+          { code: "possible_match", message: expect.stringContaining(`also here as ${other.localQitemId}`) },
+          { code: "qitem_id_reassigned", message: expect.stringContaining(own.localQitemId!) },
+        ]);
+        expect(json.advisories![0]!.message).not.toContain(own.localQitemId!);
+      }
+      // Nothing written: the same two rows, and the answered row unchanged.
+      expect(rows()).toBe(2);
+      expect(laptop.repo.getById(own.localQitemId!)).toEqual(before);
     });
 
     it("a sender's id maps through that sender's own work only: its receipt or its pushed row", async () => {
