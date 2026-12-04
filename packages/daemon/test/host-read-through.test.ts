@@ -163,6 +163,7 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/queue/open-human-updates",
       "/api/queue/list", // a paired machine's queue
       "/api/queue/:qitemId",
+      "/api/transcripts/:session/tail", // Talk: a paired seat's answer is its terminal transcript
     ]);
   });
 });

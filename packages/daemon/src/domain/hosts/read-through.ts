@@ -81,6 +81,9 @@ export const READ_THROUGH_ALLOWLIST = [
   // its host through the mission-control forward.
   "/api/queue/list",
   "/api/queue/:qitemId",
+  // Talk: a paired seat's answer is its terminal transcript, read on its own machine (the read `rig transcript --host`
+  // already makes). Only the tail: the grep sibling stays local.
+  "/api/transcripts/:session/tail",
 ] as const;
 
 /** Exact paths an allowlist pattern's `:seg` would otherwise match: the queue router's other single-segment GETs. A
