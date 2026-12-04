@@ -2,7 +2,7 @@ import type { Hono } from "hono";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
-import { REMOTE_TERMINAL_CLOSE, remoteTerminalReach, type RemoteTerminalDeps } from "../domain/hosts/remote-terminal.js";
+import { REMOTE_TERMINAL_CLOSE, REMOTE_TERMINAL_OPEN_TIMEOUT_MS, remoteTerminalReach, type RemoteTerminalDeps } from "../domain/hosts/remote-terminal.js";
 import {
   TerminalBrokerRegistry,
   type BrokerTmux,
@@ -27,17 +27,20 @@ const relayedClose = (code: number, reason: string): [number, string] =>
 
 /** A terminal on a registered machine: this socket's frames pass to and from that machine's own terminal socket unchanged.
  *  Frames sent before that socket opens wait, bounded as a local terminal's do. Every way this ends (a confirmed refusal, an
- *  upstream that errors without closing, which undici does for a failed upgrade, its own close, or this side closing) goes
- *  through one settle: the client's socket closes once and no upstream or queued input is kept. */
+ *  upstream that errors without closing, which undici does for a failed upgrade, an upgrade that isn't answered within its
+ *  bound, its own close, or this side closing) goes through one settle: the client's socket closes once and no upstream,
+ *  timer or queued input is kept. */
 function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boolean, deps: RemoteTerminalDeps) {
   let upstream: ClientSocket | null = null;
   let client: RelaySocket | null = null;
   let settled = false;
+  let openTimer: ReturnType<typeof setTimeout> | null = null;
   const waiting: string[] = [];
   let waitingBytes = 0;
   const settle = (code: number | null, reason: string) => {
     if (settled) return;
     settled = true;
+    if (openTimer) { clearTimeout(openTimer); openTimer = null; }
     waiting.length = 0;
     waitingBytes = 0;
     const up = upstream;
@@ -66,7 +69,10 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
         }
         socket.binaryType = "arraybuffer";
         upstream = socket;
+        // That machine answered its check; an upgrade it never answers would otherwise wait on the client's own header timeout.
+        openTimer = setTimeout(() => { settle(REMOTE_TERMINAL_CLOSE.unavailable, "unavailable"); }, deps.openTimeoutMs ?? REMOTE_TERMINAL_OPEN_TIMEOUT_MS);
         socket.onopen = () => {
+          if (openTimer) { clearTimeout(openTimer); openTimer = null; }
           while (waiting.length > 0 && socket.readyState === socket.OPEN) socket.send(waiting.shift()!);
           waitingBytes = 0;
         };
@@ -117,12 +123,12 @@ export function terminalAuthMiddleware(opts: { bearerToken: string | null }) {
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: Parameters<typeof import("@hono/node-ws").createNodeWebSocket>[0] extends { app: infer _A } ? never : never,
-  opts: { bearerToken: string | null; fixedGeometry?: () => boolean },
+  opts: { bearerToken: string | null; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number },
 ): void;
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: (createHandler: (c: unknown) => unknown) => unknown,
-  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean },
+  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number },
 ): void {
   const terminalAuth = terminalAuthMiddleware(opts);
 
@@ -155,6 +161,7 @@ export function registerTerminalWs(
         return remoteTerminalRelay(hostParam, sessionName, wantsGeometry, {
           loadRegistry: c.get("hostRegistryLoader") as RemoteTerminalDeps["loadRegistry"],
           fetchImpl: c.get("remoteFetchImpl") as typeof fetch | undefined,
+          openTimeoutMs: opts.remoteOpenTimeoutMs,
         });
       }
       let broker: TerminalSessionBroker | null = null;

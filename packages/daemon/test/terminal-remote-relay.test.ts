@@ -24,16 +24,18 @@ const listen = (app: Hono, inject: (s: ServerType) => void) => new Promise<numbe
 // That machine's terminal socket: its own token check, a first screen, an echo of each input frame, the geometry frame when
 // asked, and the broker's own close for a seat that isn't running.
 const seen: { authorization: string | undefined; path: string }[] = [];
-async function targetMachine(token: string | null): Promise<number> {
+async function targetMachine(token: string | null, basePath = ""): Promise<number> {
   const app = new Hono();
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
-  app.get("/api/terminal/:session", async (c, next) => {
+  app.get(`${basePath}/api/terminal/:session`, async (c, next) => {
     seen.push({ authorization: c.req.header("authorization"), path: c.req.url.replace(/^https?:\/\/[^/]+/, "") });
     if (token && c.req.header("authorization") !== `Bearer ${token}`) return c.json({ error: "unauthorized" }, 401);
     const upgrade = c.req.header("upgrade")?.toLowerCase() === "websocket";
     // A route that takes the credential but fails the upgrade itself, and one whose plain GET is a server error.
     if (c.req.param("session") === "noupgrade" && upgrade) return c.text("upgrade failed", 500);
     if (c.req.param("session") === "busy" && !upgrade) return c.text("busy", 503);
+    // One that answers the check but never the upgrade.
+    if (c.req.param("session") === "hang" && upgrade) return new Promise<Response>(() => {});
     await next();
   }, upgradeWebSocket((c) => ({
     onOpen(_evt, ws) {
@@ -54,15 +56,16 @@ async function primaryDaemon(): Promise<number> {
   app.use("*", async (c, next) => { c.set("hostRegistryLoader" as never, (() => ({ ok: true, registry })) as never); await next(); });
   app.use("/api/*", hostReadThrough());
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
-  registerTerminalWs(app, upgradeWebSocket as never, { bearerToken: null });
+  registerTerminalWs(app, upgradeWebSocket as never, { bearerToken: null, remoteOpenTimeoutMs: 1_000 });
   app.get("/api/terminal/status", (c) => c.json({ local: true }));
   return listen(app, injectWebSocket as never);
 }
 
-let tokenTarget = 0, openTarget = 0, closedPort = 0, spacedTarget = 0;
+let tokenTarget = 0, openTarget = 0, closedPort = 0, spacedTarget = 0, basePathTarget = 0;
 beforeAll(async () => {
   tokenTarget = await targetMachine(TARGET_TOKEN);
   spacedTarget = await targetMachine(SPACED_TOKEN);
+  basePathTarget = await targetMachine(null, "/rig-a");
   openTarget = await targetMachine(null);
   closedPort = await new Promise<number>((resolve) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = (s.address() as net.AddressInfo).port; s.close(() => resolve(p)); }); });
   primaryPort = await primaryDaemon();
@@ -122,6 +125,23 @@ describe("a seat's terminal on a registered machine", () => {
     const got = await openTerminal("/api/terminal/s6?host=pair", [], (frames) => frames.length >= 1);
     expect(got.frames).toEqual(["screen of s6"]);
     expect(seen.filter((s) => s.authorization === `Bearer ${SPACED_TOKEN}`).length).toBe(2); // the check, then the upgrade
+  });
+
+  it("keeps a registered base path: the check and the terminal both go under it, and the terminal opens", async () => {
+    useRegistry([{ id: "gw", transport: "http", url: `http://127.0.0.1:${basePathTarget}/rig-a` }]);
+    const got = await openTerminal("/api/terminal/s8?host=gw", [], (frames) => frames.length >= 1);
+    expect(got.frames).toEqual(["screen of s8"]);
+    expect(seen.map((s) => s.path)).toEqual(["/rig-a/api/terminal/s8", "/rig-a/api/terminal/s8"]); // the check, then the upgrade
+  });
+
+  it("settles at its bound when that machine answers the check but never the upgrade", async () => {
+    useRegistry([{ id: "open", transport: "http", url: `http://127.0.0.1:${openTarget}` }]);
+    const started = Date.now();
+    const got = await openTerminal("/api/terminal/hang?host=open", [JSON.stringify({ type: "text", text: "queued" })]);
+    const elapsed = Date.now() - started;
+    expect({ code: got.code, reason: got.reason, frames: got.frames }).toEqual({ code: 4503, reason: "unavailable", frames: [] });
+    expect(elapsed).toBeGreaterThanOrEqual(900); // this primary bounds the upgrade at 1 s
+    expect(elapsed).toBeLessThan(5_000);
   });
 
   it("gives a wrong credential of that kind that machine's own rejection (4403), not a refusal here", async () => {

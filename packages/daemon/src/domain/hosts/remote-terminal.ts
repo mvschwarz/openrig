@@ -8,6 +8,8 @@ import { resolveBearer } from "./remote-daemon-http.js";
 
 /** How long the check of that machine's terminal route may take before it reads as unavailable. */
 export const REMOTE_TERMINAL_CHECK_TIMEOUT_MS = 5_000;
+/** How long that machine may take to answer the terminal socket's upgrade once its check has answered. */
+export const REMOTE_TERMINAL_OPEN_TIMEOUT_MS = 10_000;
 
 /** Why a remote terminal didn't open, as a close a client can tell apart (4000-4999 are the application's own codes). */
 export const REMOTE_TERMINAL_CLOSE = {
@@ -32,6 +34,8 @@ export interface RemoteTerminalDeps {
   env?: Record<string, string | undefined>;
   readFile?: (path: string) => string;
   timeoutMs?: number;
+  /** The upgrade's bound (REMOTE_TERMINAL_OPEN_TIMEOUT_MS when absent). */
+  openTimeoutMs?: number;
 }
 
 export type RemoteTerminalReach =
@@ -61,7 +65,9 @@ export async function remoteTerminalReach(hostId: string, session: string, deps:
     const host = resolved.host;
     if (host.transport !== "http") return fail("ssh-only", `Host '${hostId}' is registered over ssh; its terminals need an http registry entry.`);
     let route: URL;
-    try { route = new URL(`/api/terminal/${encodeURIComponent(session)}`, host.url); } catch { route = new URL("invalid:"); }
+    // The same join as the other remote calls (remote-daemon-http.ts), so a registered base path (a gateway's
+    // https://gateway.example/rig-a) is kept and the terminal goes where every other remote route goes.
+    try { route = new URL(`${host.url.replace(/\/$/, "")}/api/terminal/${encodeURIComponent(session)}`); } catch { route = new URL("invalid:"); }
     if ((route.protocol !== "http:" && route.protocol !== "https:") || route.username || route.password) {
       return fail("invalid-entry", `Host '${hostId}''s registry entry has a URL this daemon can't use (it needs http or https, with no user name or password in it).`);
     }
