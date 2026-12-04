@@ -575,6 +575,16 @@ As with the other stages that have no automatic work, work a reader linked with 
 
 ### queue
 
+`rig queue create --expires-at <iso>` records an informational ISO timestamp. Passing the date leaves
+the item and its dependents in their current state. To wake the item owner to reassess a blocker, use
+`rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>`.
+For example, this parks the item on an external blocker and reminds the owner in 30 minutes.
+
+```sh
+rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
+  --continuation "Check whether CI passed and update this item."
+```
+
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig queue` | — | — |
