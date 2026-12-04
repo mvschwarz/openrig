@@ -332,6 +332,18 @@ describe("#3385: what installs a waiting upgrade", () => {
     expect(cached(w.daemonHome)).toEqual([VERSION]);
   });
 
+  it("a restart that installs the upgrade the boot step said waits: the person hears it installed, not that it waits", async () => {
+    const changes = new CodexConfigChanges();
+    const w = world({ configChanges: changes, seats: [{ nodeId: "a", session: "dev-a@r", pane: "codex", selected: true }] });
+    await w.adapter.ensureCodexCorePluginAtBoot(true);
+    expect(w.waits()).toHaveLength(1);
+    expect(await w.adapter.upgradeCorePluginForResume("a", w.daemonHome)).toBeUndefined();
+    expect(cached(w.daemonHome)).toEqual([VERSION]);
+    const told = changes.take()!;
+    expect(told).not.toContain("waits to install");
+    expect(told).toContain(`OpenRig's team plugin openrig-core@openrig was installed and enabled in the Codex config at ${path.join(w.daemonHome, "config.toml")}`);
+  });
+
   it("a restart while another seat still runs there keeps the installed version and says which seat holds it", async () => {
     const w = world({ seats: [{ nodeId: "a", session: "dev-a@r", pane: "shell" }, { nodeId: "b", session: "dev-b@r", pane: "codex" }] });
     const waiting = await w.adapter.upgradeCorePluginForResume("a", w.daemonHome);

@@ -443,13 +443,22 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         if (await resolveHooksEnabled()) {
           // Nothing prints the boot step's result, so its line for the person waits for their conversation, as a launch's does.
           const result = await this.ensureCodexCorePlugin();
-          const notice = result.outcome === "deferred" ? result.reason : codexCorePluginNotice(result, this.resolveCodexConfigPath(), false);
-          if (notice) this.configChanges?.note(notice);
+          this.noteCorePluginStep(result, undefined, codexCorePluginNotice(result, this.resolveCodexConfigPath(), false));
         }
       } catch (err) {
         console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
       }
     });
+  }
+
+  /** Hold one openrig-core step's line for the person's conversation. A wait is held per Codex home: a later step there
+   *  that installs the plugin or finds it current withdraws it, so the person isn't told an upgrade waits once it has
+   *  installed. File changes are recorded separately and stay. */
+  private noteCorePluginStep(result: CodexCorePluginResult, home: string | undefined, notice: string | undefined): void {
+    const waitKey = `openrig-core wait: ${nodePath.resolve(this.resolveCodexConfigPath(home))}`;
+    if (result.outcome === "deferred") { this.configChanges?.note(result.reason, waitKey); return; }
+    if (result.outcome === "installed" || result.outcome === "current") this.configChanges?.clearNote(waitKey);
+    if (notice) this.configChanges?.note(notice);
   }
 
   /**
@@ -464,7 +473,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       try {
         if (!(await resolveHooksEnabled())) return undefined;
         const result = await this.ensureCodexCorePlugin(home, { exceptNodeId: nodeId, upgradeOnly: true });
-        return result.outcome === "deferred" ? result.reason : undefined;
+        if (result.outcome === "deferred") return result.reason;
+        // The upgrade a boot step or a launch told the person waits has installed: that line gives way to this one.
+        if (result.outcome === "installed") this.noteCorePluginStep(result, home, codexCorePluginNotice(result, this.resolveCodexConfigPath(home), false));
+        return undefined;
       } catch (err) {
         console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
         return undefined;
@@ -1566,7 +1578,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           const notice = result.outcome === "deferred" ? result.reason
             : upgradeOnly && result.outcome === "skipped" ? undefined
             : codexCorePluginNotice(result, this.resolveCodexConfigPath(home), own !== undefined);
-          if (notice) { warnings.push(notice); this.configChanges?.note(notice); }
+          if (notice) warnings.push(notice);
+          this.noteCorePluginStep(result, home, notice);
         } catch (err) { console.error(`[openrig] runtime setup warning: ${(err as Error).message}`); }
       }
     });

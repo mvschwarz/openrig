@@ -996,11 +996,13 @@ async function printWriteResult(client: DaemonClient, json: boolean, body: unkno
 }
 
 // Recovery belongs to the selected daemon's reply; never infer a host from an ID.
-/** Lines an agent must not lose to a filtered read, printed on stderr after the receipt once stdout has drained: an agent often
- *  reads a write's output as `2>&1 | tail -N`, which keeps only the end, or filters stdout alone, which passes stderr through. */
+/** Lines an agent must not lose to a filtered read, printed on stderr after the receipt once stdout has written it: an agent
+ *  often reads a write's output as `2>&1 | tail -N`, which keeps only the end, or filters stdout alone, which passes stderr
+ *  through. A write to a pipe is asynchronous and can still be pending below the high-water mark, so this waits for an empty
+ *  write's callback, which comes after every earlier stdout write, not for room in the buffer. */
 async function printAfterReceipt(lines: string[]): Promise<void> {
   if (lines.length === 0) return;
-  if (process.stdout.writableNeedDrain) await new Promise<void>((resolve) => process.stdout.once("drain", () => resolve()));
+  await new Promise<void>((resolve) => process.stdout.write("", () => resolve()));
   for (const line of lines) console.error(line);
 }
 

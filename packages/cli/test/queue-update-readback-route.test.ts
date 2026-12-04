@@ -156,6 +156,31 @@ describe("a conversation's close of a question prints the plugin offer's cue fir
     expect(order.at(-1)).toBe(`err ${CUE}`);
   });
 
+  it("waits until stdout has written the receipt, not only for room in its buffer, so a pending piped write isn't passed", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
+    const id = await question();
+    // stdout as a pipe whose write is still pending below the high-water mark: each write's callback waits for release.
+    const held: Array<() => void> = [];
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(((_chunk: unknown, encoding?: unknown, callback?: unknown) => {
+      const done = typeof encoding === "function" ? encoding : callback;
+      if (typeof done === "function") held.push(done as () => void);
+      return true;
+    }) as never);
+    try {
+      let settled = false;
+      const run = runCli(close(id)).finally(() => { settled = true; });
+      await vi.waitFor(() => expect(held.length).toBeGreaterThan(0));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(settled).toBe(false);
+      for (const done of held.splice(0)) done();
+      const { order, exit, err } = await run;
+      expect(exit, err).toBeFalsy();
+      expect(order.at(-1)).toBe(`err ${CUE}`);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it("what OpenRig changed in a Codex config prints after the receipt too, ahead of the cue, and leaves the receipt", async () => {
     vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
     const id = await question();

@@ -131,4 +131,18 @@ describe("CodexConfigChanges", () => {
     expect(changes.take()).toBe(`${LEAD}OpenRig changed ${SCOPE}: turned Codex hooks on (features.hooks = true). `
       + "OpenRig's team plugin openrig-core@openrig wasn't installed in the Codex config at /x: it's disabled there.");
   });
+
+  it("a wait held under a key gives way: a newer wait replaces it, clearNote withdraws it, and file changes stay", () => {
+    const changes = new CodexConfigChanges();
+    changes.record(CONFIG, USER, `${USER}\n[features]\nhooks = true\n`);
+    changes.note(deferred, "wait /home/sam");
+    changes.note(deferred.replace("0.1.44", "0.1.45"), "wait /home/sam");
+    changes.note(skipped);
+    expect(changes.take()).toBe(`${LEAD}OpenRig changed ${SCOPE}: turned Codex hooks on (features.hooks = true). `
+      + `${deferred.replace("0.1.44", "0.1.45")} ${skipped}`);
+    changes.record(CONFIG, USER, `${USER}\n[features]\nhooks = true\n`);
+    changes.note(deferred, "wait /home/sam");
+    changes.clearNote("wait /home/sam");
+    expect(changes.take()).toBe(`${LEAD}OpenRig changed ${SCOPE}: turned Codex hooks on (features.hooks = true).`);
+  });
 });

@@ -14,7 +14,7 @@ interface FileChanges { before: string | null; after: string | null; keys: Map<s
 
 export class CodexConfigChanges {
   private files = new Map<string, FileChanges>();
-  private notes: string[] = [];
+  private notes: Array<{ line: string; key?: string }> = [];
 
   /** One write OpenRig made to a Codex config file (config.toml or hooks.json), with its text before and after (null: it
    *  couldn't be read). `owns` keeps only the keys that write could have made: Codex's own install runs while another Codex
@@ -32,9 +32,16 @@ export class CodexConfigChanges {
     this.files.set(path, file);
   }
 
-  /** The team plugin step's own line for the person (codexCorePluginNotice): an install, trust added, a skip or a wait. */
-  note(line: string): void {
-    if (!this.notes.includes(line)) this.notes.push(line);
+  /** The team plugin step's own line for the person (codexCorePluginNotice): an install, trust added, a skip or a wait. A
+   *  `key` names a line a later step replaces, or withdraws with clearNote: a wait in one Codex home. */
+  note(line: string, key?: string): void {
+    if (key) this.clearNote(key);
+    if (!this.notes.some((note) => note.line === line)) this.notes.push(key ? { line, key } : { line });
+  }
+
+  /** Withdraw a keyed line that's no longer true, such as a wait whose upgrade has since installed. File changes stay. */
+  clearNote(key: string): void {
+    this.notes = this.notes.filter((note) => note.key !== key);
   }
 
   hasPending(): boolean {
@@ -44,7 +51,7 @@ export class CodexConfigChanges {
   /** Everything not yet reported, as advice to the agent, or null. Reading it clears it. */
   take(): string | null {
     const changed = [...this.files].map(([path, file]) => describeFile(path, file)).filter((line): line is string => line !== null);
-    const lines = [...changed, ...this.notes];
+    const lines = [...changed, ...this.notes.map((note) => note.line)];
     this.files.clear();
     this.notes = [];
     if (lines.length === 0) return null;
