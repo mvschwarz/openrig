@@ -912,7 +912,7 @@ describe.each(["pi", "omp"] as const)("%s terminal diagnostic fallbacks", runtim
     expect(mapPiEvent({ ...event, message: { ...event.message, stopReason: "stop" } }, runtime).errorNotice)
       .toBeUndefined();
     expect(mapPiEvent({ ...event, type: "turn_end" }, runtime).errorNotice)
-      .toBe(runtime === "omp" ? notice("message detail") : undefined);
+      .toBe(notice("message detail"));
   });
 
   it("cleans and bounds the selected fallback just like the primary detail", () => {
@@ -995,6 +995,14 @@ describe("RunnerCore terminal assistant failures", () => {
     core.handlePiLine(JSON.stringify(failure("connection ended", [{ type: "text", text: "Partial answer" }])));
     expect(appends).toEqual(["Partial answer"]);
     expect(lines.slice(-2)).toEqual(["", "[pi-runner] ERROR connection ended"]);
+  });
+
+  it("reports a zero-token Pi failure when only turn_end carries its stop reason", () => {
+    const { core, lines } = readyCore();
+    core.handlePiLine(JSON.stringify({ type: "turn_start" }));
+    core.handlePiLine(JSON.stringify({ ...failure("connection refused", []), type: "turn_end" }));
+    core.handlePiLine(JSON.stringify({ type: "agent_end" }));
+    expect(errors(lines)).toEqual(["[pi-runner] ERROR connection refused"]);
   });
 
   it.each([undefined, null, {}, 7, "", " \n\t "])("uses a useful fallback for invalid error detail %j", (detail) => {

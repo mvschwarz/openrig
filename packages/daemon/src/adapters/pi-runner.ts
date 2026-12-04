@@ -734,9 +734,8 @@ export function mapPiEvent(event: Record<string, unknown>, runtime: RunnerRuntim
         ? { mirrorLines: [], streaming: true }
         : { mirrorLines: [""], activity: { hookEvent: "Stop", subtype: "agent_end" }, streaming: false };
     case "turn_end":
-      // OMP repeats an assistant failure on turn_end (sometimes only there).
-      // Pi keeps main's mapping: turn_end carries no notice.
-      return runtime === "omp" ? { mirrorLines: [], ...modelErrorNotice(event, runtime) } : { mirrorLines: [] };
+      return runtime === "pi" || runtime === "omp"
+        ? { mirrorLines: [], ...modelErrorNotice(event, runtime) } : { mirrorLines: [] };
     case "turn_start":
       // Some turn paths omit agent_start; turn_start still opens a turn, so it reports the seat
       // working and opens the streaming flag — the beat must cover a turn whose only opening
