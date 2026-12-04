@@ -593,6 +593,27 @@ describe("Node Inventory Projection", () => {
       expect(entry?.lifecycleState).toBe("recoverable");
     });
 
+    it("a snapshot taken before its occupant's native id was recorded reads recoverable once that session's own record has it (#4467)", () => {
+      seedPodAwareRig(db);
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-late", status: "detached" });
+      const occupant = { id: "sess-late", nodeId: "node-1", sessionName: "dev-impl@test-rig", status: "running", resumeType: null, resumeToken: null,
+        restorePolicy: "resume_if_possible", lastSeenAt: null, createdAt: "2026-04-28T00:00:00Z", origin: "launched", startupStatus: "ready", startupCompletedAt: null };
+      const data = {
+        rig: { id: "rig-1", name: "rig-name", createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
+        nodes: [{ id: "node-1", logicalId: "dev.impl", runtime: "claude-code" }], edges: [], sessions: [occupant], checkpoints: {},
+        activeSessionIdByNode: { "node-1": "sess-late" }, activeOccupantsByNode: { "node-1": { kind: "resolved", sessionId: "sess-late" } },
+      };
+      db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES ('snap-late', 'rig-1', 'fresh-launch', 'complete', ?)").run(JSON.stringify(data));
+      const state = () => getNodeInventory(db, "rig-1").find((e) => e.logicalId === "dev.impl")?.lifecycleState;
+      expect(state()).toBe("detached"); // nothing recorded yet: nothing to resume
+      db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'reported-after-the-snapshot' WHERE id = 'sess-late'").run();
+      expect(state()).toBe("recoverable");
+      // Another session's id never counts: a different row of this node with an id, while the occupant has none.
+      db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE id = 'sess-late'").run();
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-other", status: "exited", resumeType: "claude_id", resumeToken: "other-session" });
+      expect(state()).toBe("detached");
+    });
+
     it("detached session + snapshot exists but resume token is null for this node -> lifecycleState=detached", () => {
       seedPodAwareRig(db);
       seedSession(db, "node-1", "dev-impl@test-rig", { status: "detached" });
