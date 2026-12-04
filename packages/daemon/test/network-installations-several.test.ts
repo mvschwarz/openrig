@@ -609,3 +609,88 @@ it("an unenroll stopped before it ends the enrollment keeps the installation key
   expect(await unenroll("hhalpha")).toMatchObject({ status: 200, data: { account: "confirmed", endedAt: expect.any(String) } });
   expect(existsSync(dirname(networkInstallationKeyFile(home, alpha.data.id)))).toBe(false);
 });
+
+it("a connect that chooses again after its enrollment ended keeps its first deadline: once that's spent, nothing more is sent", async () => {
+  await enroll("a.1");
+  await enroll("b.1");
+  seat("x@lab");
+  const earlier = await connect("x@lab", "x", "hhalpha");
+  expect((await post(`/bindings/${earlier.data.id}/disconnect`, {})).status).toBe(200);
+  account.calls.length = 0;
+  const started = gate(), finish = gate();
+  const original = account.fetch;
+  rebuild(async (url, init) => {
+    if (new URL(url).pathname.endsWith("/unenroll")) { started.release(); await finish.promise; }
+    return original(url, init);
+  });
+  const ending = unenroll("hhalpha");
+  await started.promise;
+  // x's name-only connect waits on Alpha's turn, and its time with the account (1 s in these tests) runs while it waits.
+  const waiting = connect("x@lab", "x2");
+  await new Promise((resolve) => setTimeout(resolve, 1_200));
+  finish.release();
+
+  expect((await ending).status).toBe(200);
+  // Alpha ended, so it chooses Beta, but its one deadline is spent: nothing goes to Beta.
+  const answer = await waiting;
+  expect(answer).toMatchObject({ status: 503, data: { error: "account_unavailable" } });
+  expect(answer.data.message).toContain("ran out");
+  expect(account.calls.filter((call) => call === "PUT /api/connector/identities")).toEqual([]);
+  expect([...account.installs.values()].find((i) => i.network === "netbeta")!.names.size).toBe(0);
+});
+
+it("two connections made in the same millisecond: a name-only connect goes back through the later one", async () => {
+  await enroll("a.1");
+  await enroll("b.1");
+  seat("dev@lab");
+  const viaAlpha = await connect("dev@lab", "dev", "hhalpha");
+  expect((await post(`/bindings/${viaAlpha.data.id}/disconnect`, {})).status).toBe(200);
+  const viaBeta = await connect("dev@lab", "dev2", "hhbeta");
+  expect((await post(`/bindings/${viaBeta.data.id}/disconnect`, {})).status).toBe(200);
+  // The same creation time, and ids that sort the other way round: only the order they were made in says Beta is later.
+  const remake = (from: string, to: string) => {
+    db.prepare("UPDATE network_bindings SET id = ?, created_at = ? WHERE id = ?").run(to, "2026-12-04T09:00:00.000Z", from);
+    db.prepare("UPDATE network_binding_removals SET binding_id = ? WHERE binding_id = ?").run(to, from);
+  };
+  remake(viaAlpha.data.id, `netb-${"f".repeat(20)}`);
+  remake(viaBeta.data.id, `netb-${"0".repeat(20)}`);
+  expect(await connect("dev@lab", "dev3")).toMatchObject({ status: 201, data: { hubUrl: "https://account.example/n/hhbeta/mcp" } });
+});
+
+it("a replacement whose earlier key is missing still completes: nothing is sent without it, and the account's end is unconfirmed", async () => {
+  const alpha = await enroll("a.1");
+  seat("a@lab");
+  const ab = await connect("a@lab", "a");
+  rmSync(networkInstallationKeyFile(home, alpha.data.id));
+  [...account.installs.values()].find((i) => i.network === "netalpha")!.ended = true;
+  account.calls.length = 0;
+  const replaced = await enroll("a.2", { replace: "hhalpha" });
+  expect(replaced).toMatchObject({ status: 201, data: { network: { handle: "hhalpha" },
+    replaced: { oldAccount: "unconfirmed", endedBindings: [{ id: ab.data.id }] } } });
+  expect(replaced.data.replaced.problems.join(" ")).toContain("remove it on the account page");
+  expect(account.calls).not.toContain("POST /api/connector/unenroll");
+  seat("a2@lab");
+  expect((await connect("a2@lab", "a2")).status).toBe(201);
+});
+
+it("two unenrolls of the same network: the second answers with the first's confirmed outcome and records nothing over it", async () => {
+  const alpha = await enroll("a.1");
+  await enroll("b.1");
+  const started = gate(), finish = gate();
+  const original = account.fetch;
+  let held = false;
+  rebuild(async (url, init) => {
+    if (new URL(url).pathname.endsWith("/unenroll") && !held) { held = true; started.release(); await finish.promise; }
+    return original(url, init);
+  });
+  const first = unenroll("hhalpha");
+  await started.promise;
+  const second = unenroll("hhalpha");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  finish.release();
+
+  expect(await first).toMatchObject({ status: 200, data: { account: "confirmed" } });
+  expect(await second).toMatchObject({ status: 200, data: { account: "confirmed", endedBindings: [] } });
+  expect(db.prepare("SELECT account_unenroll FROM network_installations WHERE id = ?").get(alpha.data.id)).toEqual({ account_unenroll: "confirmed" });
+  expect(account.calls.filter((call) => call === "POST /api/connector/unenroll")).toHaveLength(1);
+});

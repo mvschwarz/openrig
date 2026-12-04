@@ -399,23 +399,26 @@ export class NetworkInstallationStore {
         : `${failed}. Its record and bindings here are unchanged, but its key files need a step by hand. ${byHand.join(" ")} The account now has a new installation ${held}: remove it on the account page, then enroll again with a new code.`, 500);
     }
     const problems: string[] = [];
-    let oldAccount: "confirmed" | "unconfirmed" | undefined;
-    if (hadKey) {
-      // The replacement has committed: an earlier key that can't be read leaves the account's end unconfirmed, as unenroll does.
-      let ended: string | null;
+    // The replacement has committed. The account is asked, with the earlier key, to end the old installation. An earlier
+    // key that can't be read, or wasn't here at all (the lost-key case --replace is for), leaves that end unconfirmed, as
+    // unenroll does, and nothing is sent without it.
+    let ended: string | null;
+    if (!hadKey) {
+      ended = `this daemon had no earlier key at ${file} to ask with`;
+    } else {
       try {
         ended = await this.endAtAccount(old.site, readPrivateToken(kept, () => `The earlier key isn't at ${kept}.`), instance, until);
       } catch (error) {
         ended = (error as Error).message;
       }
-      oldAccount = ended === null ? "confirmed" : "unconfirmed";
-      if (ended === null) {
-        for (const binding of bindings.list()) {
-          if (binding.installationId === old.id && binding.accountInstallationId === old.installationId && !binding.accountRemovedAt) bindings.markAccountRemoved(binding.id);
-        }
-      } else {
-        problems.push(`The account couldn't confirm it ended the old installation (${ended}): remove it on the account page so its names stop being listed.`);
+    }
+    const oldAccount: "confirmed" | "unconfirmed" = ended === null ? "confirmed" : "unconfirmed";
+    if (ended === null) {
+      for (const binding of bindings.list()) {
+        if (binding.installationId === old.id && binding.accountInstallationId === old.installationId && !binding.accountRemovedAt) bindings.markAccountRemoved(binding.id);
       }
+    } else {
+      problems.push(`The account couldn't confirm it ended the old installation (${ended}): remove it on the account page so its names stop being listed.`);
     }
     try {
       rmSync(kept, { force: true });
@@ -427,7 +430,7 @@ export class NetworkInstallationStore {
       try { bindings.disconnect(binding.id, REPLACED_REASON); } catch (error) { problems.push((error as Error).message); }
     }
     return { ...this.get(old.id), replaced: { endedBindings: ending.map((b) => ({ id: b.id, localSession: b.localSession, participantName: b.participantName })),
-      ...(oldAccount ? { oldAccount } : {}), ...(problems.length ? { problems } : {}) } };
+      oldAccount, ...(problems.length ? { problems } : {}) } };
   }
 
   /** Ask the account to end the installation a key belongs to, which revokes its participants there. Null when the account
@@ -455,8 +458,11 @@ export class NetworkInstallationStore {
     if (all.length === 1) return all[0]!;
     const seat = bindings.freeSeat(session);
     const enrolled = new Set(all.map((i) => i.id));
-    // The seat's latest connection: bindings list in the order they were made, which contact and cleanup never change.
-    const earlier = bindings.list().filter((b) => b.nodeId === seat.nodeId && b.installationId && enrolled.has(b.installationId)).at(-1);
+    // The seat's latest connection: its bindings in the order they were made, by creation time and then insertion order
+    // (two made in the same millisecond), neither of which contact or cleanup changes.
+    const made = this.db.prepare("SELECT installation_id AS installationId FROM network_bindings WHERE node_id = ? AND installation_id IS NOT NULL ORDER BY created_at, rowid")
+      .all(seat.nodeId) as Array<{ installationId: string }>;
+    const earlier = made.filter((b) => enrolled.has(b.installationId)).at(-1);
     if (earlier) return all.find((i) => i.id === earlier.installationId)!;
     return this.selectionNeeded(all, "--network <network>", `This OpenRig is enrolled in ${all.length} networks, and ${seat.session} hasn't connected through any of them.`);
   }
@@ -465,47 +471,51 @@ export class NetworkInstallationStore {
    *  bearer. The seat is checked first, so a refusal here sends nothing. A name the account keeps without a bearer had
    *  its answer lost earlier: it's dropped and listed again for a fresh one. */
   async connect(bindings: NetworkBindingStore, input: { session: unknown; name: unknown; network?: unknown }): Promise<NetworkBinding> {
-    const installation = this.choose(bindings, input.session, input.network);
-    bindings.freeSeat(input.session);
-    const name = typeof input.name === "string" ? input.name.trim() : "";
-    if (!NAME.test(name)) throw new NetworkBindingError("invalid_name", `'${name}' isn't a participant name: lowercase letters, digits and inner dashes, up to 32.`);
-    const until = this.deadline();
-    const made = await inListTurn(installation.id, async () => {
-      // In this installation's turn: checked again, with the enrollment as it is now (a replace may have run while this
-      // waited), and every list sent reads the names to keep afresh.
-      const current = this.get(installation.id);
-      // Unenrolled while this waited: nothing is sent with its key, and the connect is answered as one made after it.
-      if (current.endedAt) return null;
-      const connecting = { ...bindings.freeSeat(input.session), name };
-      if (this.listedNames(bindings, current).includes(name)) throw new NetworkBindingError("participant_already_connected", `${name} is already connected here.`, 409);
-      const others = () => this.listedNames(bindings, current).filter((n) => n !== name);
-      let answer = await this.setParticipants(bindings, current, () => [...others(), name], until, connecting);
-      let bearer = answer.participants.find((p) => p.name === name)?.bearer;
-      if (!bearer) {
-        await this.setParticipants(bindings, current, others, until);
-        answer = await this.setParticipants(bindings, current, () => [...others(), name], until, connecting);
-        bearer = answer.participants.find((p) => p.name === name)?.bearer;
-        if (!bearer) throw new NetworkBindingError("account_unexpected", `The account listed ${name} without a bearer, twice.`, 502);
-      }
-      try {
-        return bindings.create({ session: input.session, hubUrl: answer.mcp, hubSeat: `${name}@${answer.rig}`, token: bearer,
-          allowHttp: current.allowHttp, installation: { id: current.id, name, account: current.installationId } });
-      } catch (error) {
-        // Best effort: nothing here holds that bearer, so the account is asked to stop listing the name. If that fails,
-        // the error says so, whatever failed here; the account may still list it.
-        let unconfirmed = "";
-        try {
+    // One deadline with the account covers the whole connect, waiting for a turn included: a connect whose enrollment
+    // ended while it waited chooses again from the enrollments as they are now, within the time it has left.
+    let deadline: number | undefined;
+    for (;;) {
+      const installation = this.choose(bindings, input.session, input.network);
+      bindings.freeSeat(input.session);
+      const name = typeof input.name === "string" ? input.name.trim() : "";
+      if (!NAME.test(name)) throw new NetworkBindingError("invalid_name", `'${name}' isn't a participant name: lowercase letters, digits and inner dashes, up to 32.`);
+      const until = (deadline ??= this.deadline());
+      const made = await inListTurn(installation.id, async () => {
+        // In this installation's turn: checked again, with the enrollment as it is now (a replace may have run while this
+        // waited), and every list sent reads the names to keep afresh.
+        const current = this.get(installation.id);
+        // Unenrolled while this waited: nothing is sent with its key, and the connect is answered as one made after it.
+        if (current.endedAt) return null;
+        const connecting = { ...bindings.freeSeat(input.session), name };
+        if (this.listedNames(bindings, current).includes(name)) throw new NetworkBindingError("participant_already_connected", `${name} is already connected here.`, 409);
+        const others = () => this.listedNames(bindings, current).filter((n) => n !== name);
+        let answer = await this.setParticipants(bindings, current, () => [...others(), name], until, connecting);
+        let bearer = answer.participants.find((p) => p.name === name)?.bearer;
+        if (!bearer) {
           await this.setParticipants(bindings, current, others, until);
-        } catch (drop) {
-          unconfirmed = ` OpenRig couldn't confirm the account dropped ${name} again (${(drop as Error).message}); it may still list it.`;
+          answer = await this.setParticipants(bindings, current, () => [...others(), name], until, connecting);
+          bearer = answer.participants.find((p) => p.name === name)?.bearer;
+          if (!bearer) throw new NetworkBindingError("account_unexpected", `The account listed ${name} without a bearer, twice.`, 502);
         }
-        if (!unconfirmed) throw error;
-        if (error instanceof NetworkBindingError) throw new NetworkBindingError(error.code, `${error.message}${unconfirmed}`, error.status);
-        throw new NetworkBindingError("binding_write_failed", `The binding couldn't be saved here (${(error as Error).message.slice(0, 200)}).${unconfirmed}`, 500);
-      }
-    });
-    // Chosen again from the enrollments as they are now: another one, the choices, or no enrollment by that name.
-    return made ?? this.connect(bindings, input);
+        try {
+          return bindings.create({ session: input.session, hubUrl: answer.mcp, hubSeat: `${name}@${answer.rig}`, token: bearer,
+            allowHttp: current.allowHttp, installation: { id: current.id, name, account: current.installationId } });
+        } catch (error) {
+          // Best effort: nothing here holds that bearer, so the account is asked to stop listing the name. If that fails,
+          // the error says so, whatever failed here; the account may still list it.
+          let unconfirmed = "";
+          try {
+            await this.setParticipants(bindings, current, others, until);
+          } catch (drop) {
+            unconfirmed = ` OpenRig couldn't confirm the account dropped ${name} again (${(drop as Error).message}); it may still list it.`;
+          }
+          if (!unconfirmed) throw error;
+          if (error instanceof NetworkBindingError) throw new NetworkBindingError(error.code, `${error.message}${unconfirmed}`, error.status);
+          throw new NetworkBindingError("binding_write_failed", `The binding couldn't be saved here (${(error as Error).message.slice(0, 200)}).${unconfirmed}`, 500);
+        }
+      });
+      if (made) return made;
+    }
   }
 
   /** After a binding made through the account ended here, the account stops listing its name, which revokes it there.
@@ -555,6 +565,8 @@ export class NetworkInstallationStore {
     const until = this.deadline();
     return inListTurn(target.id, async () => {
       const current = this.get(target.id);
+      // Another unenroll ended it while this waited: its outcome is the answer, and nothing is asked again or recorded over it.
+      if (current.endedAt) return { ...current, endedBindings: [], account: current.accountUnenroll ?? "unconfirmed" };
       const ending = bindings.active().filter((b) => b.installationId === current.id);
       bindings.markDisconnected(ending.map((b) => b.id), UNENROLLED_REASON);
       const file = networkInstallationKeyFile(this.home, current.id);
