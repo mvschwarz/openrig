@@ -31,7 +31,7 @@ interface FetchCall {
   authorization: string | null;
 }
 
-function makeApp(opts: { fetchResponse?: () => Response; env?: Record<string, string> } = {}) {
+function makeApp(opts: { fetchResponse?: () => Response; env?: Record<string, string>; terminalToken?: string | null } = {}) {
   const fetchCalls: FetchCall[] = [];
   const localHits: string[] = [];
   const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -56,6 +56,7 @@ function makeApp(opts: { fetchResponse?: () => Response; env?: Record<string, st
     const set = c.set.bind(c) as (key: string, value: unknown) => void;
     set("hostRegistryLoader", () => ({ ok: true, registry: REGISTRY }));
     set("remoteFetchImpl", fakeFetch);
+    if (opts.terminalToken !== undefined) set("terminalBearerToken", opts.terminalToken);
     await next();
   });
   app.use("/api/*", hostReadThrough());
@@ -105,6 +106,8 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/queue/open-human-updates",
       "/api/queue/list", // a paired machine's queue
       "/api/queue/qitem-123", // ...and one of its rows
+      "/api/rigs/factory-fleet/nodes/orch-lead/native-sessions", // a paired seat's earlier conversations
+      "/api/sessions/orch-lead@factory-fleet/generation-record-session", // ...and one earlier session's record
     ];
     for (const p of positives) expect(isReadThroughPath(p), p).toBe(true);
   });
@@ -166,8 +169,51 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/queue/list", // a paired machine's queue
       "/api/queue/:qitemId",
       "/api/transcripts/:session/tail", // Talk: a paired seat's answer is its terminal transcript
+      "/api/rigs/:rigId/nodes/:logicalId/native-sessions", // a paired seat's earlier conversations
+      "/api/sessions/:sessionName/generation-record-session", // one earlier session's raw record (terminal-class)
     ]);
   });
+});
+
+// Root's decision qitem-20261204202528-c7470ac2: a paired seat's history reads cross the edge, and the raw record keeps
+// its terminal guard at this entry, because this edge runs before the route table and its own guard.
+describe("hostReadThrough — a paired seat's earlier conversations", () => {
+  const record = "/api/sessions/orch-lead@factory-fleet/generation-record-session?nodeId=n1&session=s1";
+
+  it("forwards the native sessions list as the node reads do", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp({ terminalToken: "terminal-secret" });
+      const res = await app.request("/api/rigs/factory-fleet/nodes/orch-lead/native-sessions?limit=5&host=vps-a");
+      expect(res.status).toBe(200);
+      expect(fetchCalls.map((call) => call.url)).toEqual(["http://vps-a:7433/api/rigs/factory-fleet/nodes/orch-lead/native-sessions?limit=5"]);
+    }));
+
+  it("refuses a raw record read without the local terminal credential, before any dial", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp({ terminalToken: "terminal-secret" });
+      expect((await app.request(`${record}&host=vps-a`)).status).toBe(401);
+      expect((await app.request(`${record}&host=vps-a`, { headers: { Authorization: "Bearer operator-secret" } })).status).toBe(401);
+      expect(fetchCalls).toHaveLength(0);
+    }));
+
+  it("forwards a raw record read with the terminal credential, presenting the registry's credential to the paired machine", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp({ terminalToken: "terminal-secret" });
+      const res = await app.request(`${record}&host=vps-a`, { headers: { Authorization: "Bearer terminal-secret" } });
+      expect(res.status).toBe(200);
+      expect(fetchCalls).toEqual([{ url: "http://vps-a:7433/api/sessions/orch-lead@factory-fleet/generation-record-session?nodeId=n1&session=s1",
+        method: "GET", authorization: "Bearer test-token" }]);
+    }));
+
+  it("passes the paired machine's own refusal through as it answered", () =>
+    withBearerEnv(async () => {
+      const refusal = { error: "unauthorized", context: "terminal" };
+      const { app } = makeApp({ terminalToken: "terminal-secret",
+        fetchResponse: () => new Response(JSON.stringify(refusal), { status: 401, headers: { "Content-Type": "application/json" } }) });
+      const res = await app.request(`${record}&host=vps-a`, { headers: { Authorization: "Bearer terminal-secret" } });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual(refusal);
+    }));
 });
 
 describe("hostReadThrough — local path untouched (FR-2 zero-regression)", () => {
