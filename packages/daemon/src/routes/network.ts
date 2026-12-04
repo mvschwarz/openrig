@@ -40,14 +40,16 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     try { return await c.req.json(); } catch { return null; }
   };
 
-  // The connector's own view (next pass, backoff, last pass) when it runs in this daemon; null otherwise.
+  // The connector's own view (next pass, backoff, last pass) when it runs in this daemon; null otherwise. The same for
+  // the fleet inventory export: what each enrolled account last answered, and when it's sent next.
   router.get("/bindings", (c) => {
     const connector = c.get("networkConnector" as never) as { snapshot(): unknown } | undefined;
+    const inventory = c.get("fleetInventory" as never) as { status(): unknown } | undefined;
     // Hub items someone else closed before a binding's result reached them: a conflict the person sees.
     const enrolled = installations(c);
     const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
       network: enrolled.networkOf(b) }));
-    return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null });
+    return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null, inventory: inventory?.status() ?? null });
   });
 
   // With a hub URL and token, bind to that hub directly; with only a participant name, through an enrolled account
@@ -84,7 +86,10 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     const body = await json(c);
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
-      return c.json(await installations(c).enroll(store(c), { code: body.code, site: body.site, allowHttp: body.allowHttp, replace: body.replace }), 201);
+      const result = await installations(c).enroll(store(c), { code: body.code, site: body.site, allowHttp: body.allowHttp, replace: body.replace });
+      // A new or replaced enrollment gets the fleet inventory soon, not at the next refresh.
+      (c.get("fleetInventory" as never) as { kick(installation: string): void } | undefined)?.kick(result.id);
+      return c.json(result, 201);
     } catch (error) { return refused(c, error); }
   });
 
