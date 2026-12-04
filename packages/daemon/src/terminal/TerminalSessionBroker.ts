@@ -56,7 +56,10 @@ export interface TerminalSubscriber {
 export interface BrokerTmux {
   humanInput?<T>(name: string, fn: () => Promise<T>): Promise<T>;
   hasSession(name: string): Promise<boolean>;
-  probeSession?(name: string): Promise<SessionProbe>;
+  /** Whether a pane (`%N`) or window (`@N`) still exists, classified as probeSession classifies a session. */
+  probeTarget?(target: string): Promise<SessionProbe>;
+  /** The panes of the session's current window, so the broker can name the pane its pipe runs on. */
+  listPanes?(target: string): Promise<Array<{ id: string; active: boolean }>>;
   setWindowOption(name: string, option: string, value: string): Promise<TmuxResult>;
   /** The window's own value (null: none set, so it inherits; undefined: unreadable). */
   getWindowLocalOption?(name: string, option: string): Promise<string | null | undefined>;
@@ -187,6 +190,9 @@ export class TerminalSessionBroker {
   private historyBytes = 0;
   private outputPath: string | null = null;
   private pipeActive = false;
+  // The pane the pipe runs on (`%N`), read when it starts. The pipe is stopped there, and proved gone there: the pane can
+  // outlive this session when its window is linked into another one. Null when it couldn't be read.
+  private pipePane: string | null = null;
   private tailInterval: ReturnType<typeof setInterval> | null = null;
   private livenessInterval: ReturnType<typeof setInterval> | null = null;
   private lastSize = 0;
@@ -460,8 +466,12 @@ export class TerminalSessionBroker {
       const pinned = await (window ? withWindowPin(window, () => this.pinWindow(window)) : this.pinWindow(null));
       if (!pinned || this.torndown) return { ok: false, code: 1011, reason: "terminal broker unavailable" };
     }
-    // Disposed (a daemon shutdown) while the session check above was in flight: its teardown ran before any output file
-    // existed, so create none now. From here on the file is recorded before the pipe starts, and teardown removes it.
+    // The pane `pipe-pane -t <session>` reaches is the session's current window's active pane: name it, so the pipe is
+    // started, stopped and proved gone on that pane. Unreadable leaves the session as the target, as before.
+    const pane = (await this.tmux.listPanes?.(this.sessionName).catch(() => []))?.find((p) => p.active)?.id ?? null;
+    // Disposed (a daemon shutdown) while the session check or the pane read above was in flight: its teardown ran before
+    // any output file existed, so create none now. From here on the file is recorded before the pipe starts, and teardown
+    // removes it.
     if (this.torndown) return { ok: false, code: 1011, reason: "terminal broker unavailable" };
 
     const outputPath = path.join(
@@ -474,8 +484,9 @@ export class TerminalSessionBroker {
       return { ok: false, code: 1011, reason: `pipe output file failed: ${String(err)}` };
     }
     this.outputPath = outputPath;
+    this.pipePane = pane;
 
-    const pipe = await this.tmux.startPipePane(this.sessionName, outputPath);
+    const pipe = await this.tmux.startPipePane(pane ?? this.sessionName, outputPath);
     if (!pipe.ok) {
       return { ok: false, code: 1011, reason: `pipe-pane failed: ${pipe.message}` };
     }
@@ -702,9 +713,9 @@ export class TerminalSessionBroker {
         const result = await releasePin(this.tmux, window, this.holder);
         if (result === "failed") throw new Error("window sizing could not be restored");
         // releasePin also answers "not-listed" when the pin record couldn't be read, since a window read can't tell a
-        // gone window from an unreadable one. As with a pipe stop, only a session tmux positively reports absent proves
-        // the window, and the sizing this terminal pinned on it, are gone.
-        if (result === "not-listed" && (await this.tmux.probeSession?.(this.sessionName))?.state !== "absent") {
+        // gone window from an unreadable one. Only the window itself, classified absent, proves this terminal's sizing
+        // went with it: the window can outlive this session when it's linked into another one.
+        if (result === "not-listed" && (await this.tmux.probeTarget?.(window))?.state !== "absent") {
           throw new Error("its pin record couldn't be read or no longer lists this terminal, so whether its sizing was given back is unknown");
         }
         if (result === "given-back") this.onCleanup?.(`window:${window}`, null);
@@ -715,13 +726,17 @@ export class TerminalSessionBroker {
   }
 
   private async stopPipe(context: string): Promise<void> {
+    const pane = this.pipePane;
+    const resource = `pipe:${pane ?? this.sessionName}`;
     try {
-      const result = await this.tmux.stopPipePane(this.sessionName);
-      if (!result.ok && (await this.tmux.probeSession?.(this.sessionName))?.state !== "absent") throw new Error(`${result.code}: ${result.message}`);
-      this.onCleanup?.(`pipe:${this.sessionName}`, null);
+      // Stop it on the pane it runs on. A failed stop is done only when that pane is classified absent; with no pane
+      // named, nothing can prove the pipe gone, so the failure stays.
+      const result = await this.tmux.stopPipePane(pane ?? this.sessionName);
+      if (!result.ok && !(pane && (await this.tmux.probeTarget?.(pane))?.state === "absent")) throw new Error(`${result.code}: ${result.message}`);
+      this.onCleanup?.(resource, null);
     } catch (error) {
       // Ordinary detach remains best-effort; shutdown must remember its unverified cleanup even after eviction.
-      this.onCleanup?.(`pipe:${this.sessionName}`, new Error(`terminal ${this.sessionName}: ${context} pipe stop failed: ${String(error)}`));
+      this.onCleanup?.(resource, new Error(`terminal ${this.sessionName}: ${context} pipe stop failed: ${String(error)}`));
     }
   }
 

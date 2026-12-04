@@ -1,0 +1,118 @@
+// A tmux window, and the pane in it, can be linked into a second session and outlive the session the web terminal
+// opened. Shutdown must then prove its cleanup on the pane and window themselves, never on that first session's
+// absence. Real tmux on a private server, the real TmuxAdapter, the real broker registry and the production shutdown
+// helper.
+import { afterEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { TerminalBrokerRegistry } from "../src/terminal/TerminalSessionBroker.js";
+import { createDaemonShutdown } from "../src/daemon-shutdown.js";
+
+const pexec = promisify(execFile);
+const SOCK = `openrig-linked-${process.pid}`;
+const env: NodeJS.ProcessEnv = { ...process.env };
+delete env.TMUX;
+delete env.TMUX_PANE;
+const exec = async (cmd: string): Promise<string> =>
+  (await pexec("sh", ["-c", cmd.startsWith("tmux ") ? `tmux -L ${SOCK} ${cmd.slice(5)}` : cmd], { env })).stdout;
+const tmux = async (...args: string[]): Promise<string> => (await pexec("tmux", ["-L", SOCK, ...args], { env })).stdout.trim();
+const available = (() => { try { execFileSync("sh", ["-c", "command -v tmux"], { stdio: "ignore" }); return true; } catch { return false; } })();
+
+/** Sessions "origin" and "survivor" naming the same window: origin's window is linked into survivor, and survivor's
+ *  own window is removed. A third session keeps the server, and so its ids, alive when both are gone. */
+async function linkedWindow(): Promise<{ window: string; pane: string }> {
+  await tmux("new-session", "-d", "-s", "keeper", "sleep 600");
+  await tmux("new-session", "-d", "-s", "origin", "sleep 600");
+  await tmux("new-session", "-d", "-s", "survivor", "sleep 600");
+  await tmux("link-window", "-s", "origin:0", "-t", "survivor:1");
+  await tmux("kill-window", "-t", "survivor:0");
+  const window = await tmux("display-message", "-p", "-t", "origin", "#{window_id}");
+  expect(await tmux("display-message", "-p", "-t", "survivor", "#{window_id}")).toBe(window);
+  return { window, pane: await tmux("display-message", "-p", "-t", "origin", "#{pane_id}") };
+}
+
+async function shutdown(registry: TerminalBrokerRegistry) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "terminal-linked-"));
+  let markClean = false, later = false;
+  let exited!: (code: number) => void;
+  const exit = new Promise<number>((resolve) => { exited = resolve; });
+  createDaemonShutdown({ receiptPath: path.join(dir, "receipt.json"), phases: [
+    ["terminal-sessions", () => registry.dispose()], ["later", () => { later = true; }],
+  ], markClean: () => { markClean = true; }, exit: exited, log: () => {} })("SIGTERM");
+  const code = await exit;
+  const receipt = JSON.parse(fs.readFileSync(path.join(dir, "receipt.json"), "utf8"));
+  fs.rmSync(dir, { recursive: true });
+  return { code, receipt, markClean, later };
+}
+
+describe.skipIf(!available)("terminal cleanup on a window linked into another session (real tmux)", () => {
+  let registry: TerminalBrokerRegistry | undefined;
+  afterEach(async () => {
+    await registry?.dispose().catch(() => {});
+    registry = undefined;
+    await tmux("kill-server").catch(() => {});
+  });
+
+  it("the adapter classifies a linked pane and window by themselves, not by the session that made them", async () => {
+    const adapter = new TmuxAdapter(exec);
+    const { window, pane } = await linkedWindow();
+    await tmux("kill-session", "-t", "origin");
+    expect(await adapter.probeSession("origin")).toEqual({ state: "absent" });
+    expect(await adapter.probeTarget(pane)).toEqual({ state: "present" });
+    expect(await adapter.probeTarget(window)).toEqual({ state: "present" });
+    await tmux("kill-session", "-t", "survivor"); // the keeper session holds the server, so absence is tmux's own answer
+    expect(await adapter.probeTarget(pane)).toEqual({ state: "absent" });
+    expect(await adapter.probeTarget(window)).toEqual({ state: "absent" });
+    await tmux("kill-server");
+    expect((await adapter.probeTarget(pane)).state).toBe("transport_unavailable");
+  });
+
+  it("stops the pipe and gives the sizing back on the linked window, and only then reads clean", async () => {
+    const adapter = new TmuxAdapter(exec);
+    const { window } = await linkedWindow();
+    registry = new TerminalBrokerRegistry(adapter, { fixedGeometry: true, livenessMs: 60_000 });
+    await registry.attach("origin", { send() {}, close() {} });
+    expect(await tmux("list-panes", "-t", "survivor", "-F", "#{pane_pipe}")).toBe("1");
+    expect(await tmux("show-options", "-w", "-v", "-t", window, "window-size")).toBe("manual");
+    await tmux("kill-session", "-t", "origin");
+    const result = await shutdown(registry);
+    expect(await tmux("list-panes", "-t", "survivor", "-F", "#{pane_pipe}")).toBe("0");
+    expect(await tmux("show-options", "-q", "-w", "-v", "-t", window, "window-size")).not.toBe("manual");
+    expect(result.receipt.outcome).toBe("clean");
+    expect(result.markClean).toBe(true);
+    expect(result.later).toBe(true);
+  });
+
+  it("reports the linked window unverified when its pin record can't be read, and still runs later phases", async () => {
+    const adapter = new TmuxAdapter(exec);
+    const { window } = await linkedWindow();
+    registry = new TerminalBrokerRegistry(adapter, { fixedGeometry: true, livenessMs: 60_000 });
+    await registry.attach("origin", { send() {}, close() {} });
+    await tmux("kill-session", "-t", "origin");
+    adapter.readWindow = async () => null; // one unreadable record; the shared window itself is still there
+    const result = await shutdown(registry);
+    expect(await tmux("list-panes", "-t", "survivor", "-F", "#{pane_pipe}")).toBe("0"); // its pipe was still reached
+    expect(await tmux("show-options", "-w", "-v", "-t", window, "window-size")).toBe("manual");
+    expect(result.receipt.outcome).toBe("failed");
+    expect(result.receipt.failures[0].error).toContain(`window ${window} cleanup failed`);
+    expect(result.markClean).toBe(false);
+    expect(result.later).toBe(true);
+  });
+
+  it("accepts the cleanup when the pane and window are truly gone with their last session", async () => {
+    const adapter = new TmuxAdapter(exec);
+    const { window } = await linkedWindow();
+    registry = new TerminalBrokerRegistry(adapter, { fixedGeometry: true, livenessMs: 60_000 });
+    await registry.attach("origin", { send() {}, close() {} });
+    await tmux("kill-session", "-t", "origin");
+    await tmux("kill-session", "-t", "survivor");
+    expect(await adapter.probeTarget(window)).toEqual({ state: "absent" });
+    const result = await shutdown(registry);
+    expect(result.receipt.outcome).toBe("clean");
+    expect(result.markClean).toBe(true);
+  });
+});

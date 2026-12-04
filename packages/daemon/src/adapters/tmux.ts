@@ -309,6 +309,12 @@ function isPaneAbsenceError(err: unknown): boolean {
   return msg.includes("can't find pane") || msg.includes("pane not found") || msg.includes("no such pane");
 }
 
+function isWindowAbsenceError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return msg.includes("can't find window") || msg.includes("window not found") || msg.includes("no such window");
+}
+
 // Post-reboot the tmux socket file at /tmp/tmux-<uid>/<name> is gone, so
 // `tmux has-session` exits non-zero with a transport-absent message rather than
 // a server/session-absent message. probeSession() classifies this class as
@@ -2065,6 +2071,35 @@ export class TmuxAdapter {
       const error = tmuxReportedError(err);
       if (isSessionAbsenceError(error)) {
         this.noteServer({ reachable: true }, startedIn); // the server answered: the session is what is missing
+        return { state: "absent" };
+      }
+      if (isNoServerError(error) || isTmuxTransportAbsentError(error)) {
+        this.noteServer({ reachable: false, cause: serverDiagnostic(error) }, startedIn);
+        return { state: "transport_unavailable", cause: (error as Error).message };
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * The same classified answer for one pane (`%N`) or window (`@N`). A pane or window outlives the session that made
+   * it when it's also linked into another session, so a session's absence doesn't say whether its pane or window is
+   * gone; only this does. `list-panes` is the read, because `display-message` prints an empty value, and exits 0, for
+   * a pane or window that doesn't exist. `absent` needs tmux's own can't-find answer; no server or socket is
+   * `transport_unavailable`, which proves nothing either way. Anything else rethrows.
+   */
+  async probeTarget(target: string): Promise<SessionProbe> {
+    if (!/^[%@]\d+$/.test(target)) throw new Error(`probeTarget takes a pane (%N) or window (@N) id, not '${target}'`);
+    const startedIn = this.readServerEpoch();
+    try {
+      await this.run(["tmux", "list-panes", "-t", target, "-F", "#{pane_id}"],
+        `tmux list-panes -t ${shellQuote(target)} -F "#{pane_id}"`);
+      this.noteServer({ reachable: true }, startedIn);
+      return { state: "present" };
+    } catch (err) {
+      const error = tmuxReportedError(err);
+      if (isPaneAbsenceError(error) || isWindowAbsenceError(error)) {
+        this.noteServer({ reachable: true }, startedIn); // the server answered: the pane or window is what is missing
         return { state: "absent" };
       }
       if (isNoServerError(error) || isTmuxTransportAbsentError(error)) {

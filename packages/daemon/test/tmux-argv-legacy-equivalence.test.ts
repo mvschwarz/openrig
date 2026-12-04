@@ -130,6 +130,7 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   await a.serverStartTime(SESSION);
   await a.probeSession(SESSION);
   await a.hasSession(SESSION);
+  await a.probeTarget("%1");
   await a.createSession(SESSION, "/w x", { PATH: "/a b:$HOME", Q: "it's" });
   await a.sendText(SESSION, "hello");
   await a.sendText(SESSION, "1", undefined, { bracketed: false });

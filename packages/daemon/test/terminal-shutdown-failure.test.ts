@@ -145,13 +145,42 @@ describe("terminal cleanup error boundaries", () => {
     expect(result.markClean).toBe(false);
   });
 
-  it("never treats an unavailable tmux transport as proof the pipe is gone", async () => {
+  it("stops the pipe on the pane it started on, and proves a failed stop only by that pane", async () => {
+    for (const probe of [undefined, "present", "transport_unavailable", "absent"] as const) {
+      const f = fixture("false");
+      const targets: string[] = [];
+      f.tmux.listPanes = async () => [{ id: "%7", active: false }, { id: "%8", active: true }];
+      const start = f.tmux.startPipePane;
+      f.tmux.startPipePane = async (target, file) => { targets.push(`start ${target}`); return start(target, file); };
+      f.tmux.stopPipePane = async (target) => { targets.push(`stop ${target}`); f.state.stops++;
+        return { ok: false, code: "write_failed", message: "pipe-stop fixture failure" }; };
+      if (probe) f.tmux.probeTarget = async (target) => {
+        targets.push(`probe ${target}`);
+        return probe === "transport_unavailable" ? { state: probe, cause: "socket gone" } : { state: probe };
+      };
+      await f.registry.attach(`pane-fixture-${probe ?? "none"}`, f.sub);
+      // The pipe's former session is gone either way: that alone proves nothing (its window may be linked elsewhere).
+      f.tmux.hasSession = async () => false;
+      const result = await shutdown(f.registry);
+      expect(targets.slice(0, 2)).toEqual(["start %8", "stop %8"]);
+      if (probe) expect(targets[2]).toBe("probe %8");
+      if (probe === "absent") {
+        expect(result.receipt.outcome).toBe("clean");
+        expect(result.markClean).toBe(true);
+      } else {
+        expect(result.receipt.outcome).toBe("failed");
+        expect(result.receipt.failures[0].error).toContain("pipe stop failed");
+        expect(result.markClean).toBe(false);
+      }
+    }
+  });
+
+  it("keeps a failed stop when no pane could be named, whatever the session says", async () => {
     const f = fixture("false");
-    await f.registry.attach("unreachable-fixture", f.sub);
-    f.tmux.hasSession = async () => false; // this collapsed view also covers an unreachable server
-    f.tmux.probeSession = async () => ({ state: "transport_unavailable", cause: "socket gone" });
+    await f.registry.attach("no-pane-fixture", f.sub); // the fixture's tmux names no panes
+    f.tmux.hasSession = async () => false;
+    f.tmux.probeTarget = async () => ({ state: "absent" });
     const result = await shutdown(f.registry);
-    expect(f.state.active).toBe(true);
     expect(result.receipt.outcome).toBe("failed");
     expect(result.markClean).toBe(false);
   });
@@ -181,7 +210,7 @@ describe("terminal cleanup error boundaries", () => {
     expect(result.markClean).toBe(true);
   });
 
-  it("reports a pinned window whose record can't be read at release, unless its session is proved absent", async () => {
+  it("reports a pinned window whose record can't be read at release, unless the window itself is proved absent", async () => {
     for (const probe of [undefined, "present", "transport_unavailable", "absent"] as const) {
       const f = fixture("false");
       f.tmux.stopPipePane = async () => { f.state.active = false; return { ok: true }; };
@@ -191,13 +220,17 @@ describe("terminal cleanup error boundaries", () => {
       f.tmux.getWindowLocalOption = async () => "latest";
       f.tmux.setWindowOption = async (_name, option, value) => { if (option.startsWith("@")) record = value; return { ok: true }; };
       f.tmux.restoreWindowOption = async () => ({ ok: true });
-      if (probe) f.tmux.probeSession = async () => (probe === "transport_unavailable" ? { state: probe, cause: "socket gone" } : { state: probe });
+      const probed: string[] = [];
+      if (probe) f.tmux.probeTarget = async (target) => { probed.push(target);
+        return probe === "transport_unavailable" ? { state: probe, cause: "socket gone" } : { state: probe }; };
       const registry = new TerminalBrokerRegistry(f.tmux, { fixedGeometry: true });
       cleanup.push(async () => { await registry.dispose().catch(() => {}); });
       await registry.attach("unread-pin-fixture", f.sub);
       expect(record).not.toBe("");
       unreadable = true; // the release's read of the pin record fails
+      f.tmux.hasSession = async () => false; // its session's absence alone proves nothing about the window
       const result = await shutdown(registry);
+      if (probe) expect(probed).toEqual(["@743"]);
       if (probe === "absent") {
         expect(result.receipt.outcome).toBe("clean");
         expect(result.markClean).toBe(true);
@@ -210,12 +243,13 @@ describe("terminal cleanup error boundaries", () => {
     }
   });
 
-  it("accepts a failed stop only when the pane's session is proved absent", async () => {
+  it("accepts a failed stop when the pane itself is gone, as after a seat's session ended", async () => {
     const f = fixture("false");
+    f.tmux.listPanes = async () => [{ id: "%9", active: true }];
     await f.registry.attach("gone-fixture", f.sub);
     f.tmux.hasSession = async () => false;
-    f.tmux.probeSession = async () => ({ state: "absent" });
-    f.state.active = false; // a dead tmux session cannot retain its pipe
+    f.tmux.probeTarget = async (target) => ({ state: target === "%9" ? "absent" : "present" });
+    f.state.active = false; // a pane that no longer exists cannot retain its pipe
     const result = await shutdown(f.registry);
     expect(result.receipt.outcome).toBe("clean");
     expect(result.markClean).toBe(true);
