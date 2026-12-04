@@ -373,8 +373,10 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     if (!loaded.ok) {
       return c.json({ error: "invalid_registry", message: loaded.error }, 500);
     }
-    // Whether this daemon can open terminals there (remote-terminal.ts): `terminal: true` only when that machine's terminal
-    // route takes this daemon's credential for it; otherwise false with the reason, so a client offers no terminal that can't open.
+    // Whether a client should offer a terminal there (remote-terminal.ts). `terminal` is false only for a confirmed outcome: that
+    // machine rejected the credential, or this daemon's entry or credential for it can't be used. With no usable answer (a
+    // server error, a timeout, no connection) the relay still makes the real attempt, so it stays true; terminalReason says why
+    // the check didn't confirm whenever it didn't.
     const [statuses, terminals] = await Promise.all([
       Promise.all(loaded.registry.hosts.map((h) => probeHost(h))),
       Promise.all(loaded.registry.hosts.map((h) => remoteTerminalReach(h.id, TERMINAL_CHECK_SESSION, { loadRegistry: () => loaded, timeoutMs: 1500 }))),
@@ -384,7 +386,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       selected,
       hosts: loaded.registry.hosts.map((h, i) => {
         const terminal = terminals[i]!;
-        return { ...h, selected: h.id === selected, status: statuses[i], terminal: terminal.ok, ...(terminal.ok ? {} : { terminalReason: terminal.why }) };
+        return { ...h, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }) };
       }),
     });
   });
