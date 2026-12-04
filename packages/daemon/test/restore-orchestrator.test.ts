@@ -4153,6 +4153,27 @@ describe("RestoreOrchestrator", () => {
 
   // An attempt that positively leaves a seat as a bare shell hands that seat to the grouped notice once, under the
   // attempt's own identity, and carries the notice's report. Seats not positively left as shells aren't handed over.
+
+  it.each(["refused", "thrown"] as const)("#4408 R1 unconfirmed missing-adapter shell stays in the owner notice (%s)", async stop => {
+    const { node, snap } = seatWithoutStartupContext("claude-code", null, true);
+    const report = { notices: [], unrouted: [], warnings: [] };
+    const notice = vi.fn(async () => report);
+    const tmux = mockTmux();
+    vi.mocked(tmux.killSession).mockImplementation(async () => {
+      if (stop === "thrown") throw new Error("fixture stop unavailable");
+      return { ok: false } as never;
+    });
+    const result = await createOrchestrator({ tmux, harnessNotStartedNotice: notice })
+      .restore(snap.id, { adapters: {}, freshLogicalIds: ["dev.moved"] });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect.soft(result.result.nodes[0]).toMatchObject({ stage: "harness_not_started" });
+    expect(notice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      seats: [{ nodeId: node.id, logicalId: "dev.moved", cause: expect.stringContaining("couldn't be confirmed stopped") }],
+    }));
+    expect(result.result.harnessNotStarted).toEqual(report);
+  });
+
   it("hands the seats a restore left as bare shells to the notice, with the attempt's identity, and carries its report", async () => {
     const { snap, adapter } = seatWithoutStartupContext("claude-code", "00000000-0000-4000-8000-0000000f7e54");
     const report = { notices: [{ owner: "lead@r", qitemId: "qitem-harness-not-started-x", seats: ["dev-moved@r"] }], unrouted: [], warnings: [] };

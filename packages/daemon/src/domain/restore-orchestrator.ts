@@ -2411,7 +2411,7 @@ export class RestoreOrchestrator {
       ? (sessionId?: string, bindingId?: string) => (!selected || selected.beforeNative(sessionId, bindingId)) && (!nativeAllowed || nativeAllowed())
       : undefined;
     /** Rolls this restore's blank session back; null when it did, else the result the restore reports instead. */
-    const rollbackOwnBlank = async (failure = "Original session unresumable"): Promise<RestoreNodeResult | null> => {
+    const rollbackOwnBlank = async (failure = "Original session unresumable", unconfirmedStage?: RestoreNodeResult["stage"]): Promise<RestoreNodeResult | null> => {
       // The launched session's node: a seat recreated after the snapshot holds its new binding there.
       const { rolledBack, terminalStopped, stopUnconfirmed } = await this.rollbackToZeroSession(
         launchResult?.session.nodeId ?? node.id, sessionName, launchResult?.session.id, priorState,
@@ -2421,7 +2421,7 @@ export class RestoreOrchestrator {
       // Known compensation: tmux confirmed the terminal stopped, and the earlier state was put back.
       if (rolledBack && terminalStopped && priorState && !opts?.keepPane && opts?.compensation) opts.compensation.ran = true;
       if (rolledBack) return null;
-      return stopUnconfirmed ? { nodeId: node.id, logicalId: node.logicalId, status: "attention_required",
+      return stopUnconfirmed ? { nodeId: node.id, logicalId: node.logicalId, status: "attention_required", ...(unconfirmedStage ? { stage: unconfirmedStage } : {}),
         error: `${failure}, and the blank session this restore launched couldn't be confirmed stopped: it may still be running, so its session record and binding were left in place. Check it with rig capture ${sessionName}, stop it with ${this.stopSeatCommand(rigId, data, node.logicalId)}, then retry the restore.` }
         : { nodeId: node.id, logicalId: node.logicalId, status: "attention_required",
           error: "The selected terminal or source changed during cleanup. Its current owner was preserved; inspect the partial launch before retrying." };
@@ -2911,9 +2911,10 @@ export class RestoreOrchestrator {
       const error = `Harness not started: ${cause} for ${node.logicalId}.`;
       warnings?.push(`Restore: ${error}`);
       this.markHarnessNotStarted(rigId, launchResult.session.nodeId, launchResult.session.id, error);
-      if (!startupAdapter) {
+      if (replayCtx && !startupAdapter) {
         // No harness was dispatched. Reuse the restore's own compensation, including its ownership and stop checks.
-        const kept = await rollbackOwnBlank(error.slice(0, -1));
+        // An unconfirmed stop still belongs in the owner's notice; an ownership change does not.
+        const kept = await rollbackOwnBlank(error.slice(0, -1), "harness_not_started");
         if (kept) return kept;
         return { nodeId: node.id, logicalId: node.logicalId, status: "attention_required",
           error: `${error} ${opts?.keepPane ? "The provisional session record was retired; the requested terminal was kept." : "The provisional session was rolled back."} Restore the adapter, then retry the launch.`,

@@ -139,6 +139,23 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     return snap.id;
   }
 
+  it("#4408 R1 missing context and no adapter keeps the existing shell behavior", async () => {
+    const { rigId, nodeIds } = seedPodAwareRig();
+    const nodeId = nodeIds[0]!;
+    const snapshotId = seedSnapshot(rigId, nodeIds);
+    tmux.killSession.mockResolvedValue({ ok: true } as never);
+    const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"], { snapshotId, adapters: {} });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect.soft(result.launched![0]).toMatchObject({ status: "attention_required", stage: "harness_not_started",
+      error: "Harness not started: no startup context for dev.driver." });
+    expect.soft(tmux.killSession).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT status, startup_status FROM sessions WHERE node_id = ?").all(nodeId))
+      .toEqual([{ status: "running", startup_status: "attention_required" }]);
+    expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxSession).toBe("dev-driver@test-rig");
+  });
+
+
   it("#4047 B missing adapter retires its real private tmux shell", async () => {
     const socket = `missing-adapter-${process.pid}`;
     const presets = fs.mkdtempSync(path.join(os.tmpdir(), "missing-community-"));
@@ -204,7 +221,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       expect(sessionRegistry.getBindingForNode(nodeId)).toBeNull();
     } else {
       expect(seat.error).toContain("couldn't be confirmed stopped");
-      expect(seat.stage).toBeUndefined();
+      expect(seat.stage).toBe("harness_not_started");
       expect(rows).toEqual([{ status: "running", agent_app: "synth-harness" }]);
       expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxSession).toBe("dev-driver@test-rig");
     }
