@@ -40,6 +40,22 @@ describe("OPR.0.4.3.21 — /healthz enrichment", () => {
     db.close();
   });
 
+  it.each([false, true])("keeps planned and bound addresses separate on /healthz (monitor: %s)", async (monitored) => {
+    const db = createFullTestDb();
+    const monitor = monitored ? new EventLoopMonitor() : undefined;
+    const bindPlan = { mode: "default" as const, hosts: ["127.0.0.1", "192.0.2.12"], tailscaleDetected: true };
+    const listeners = [{ address: "127.0.0.1", port: 7433 }];
+    const { app } = createTestApp(db, { eventLoopMonitor: monitor, appDeps: { bindPlan, boundListeners: () => listeners } });
+    try {
+      expect(await (await app.request("/healthz")).json()).toMatchObject({ bind: bindPlan, listeners });
+      listeners.push({ address: "192.0.2.12", port: 7433 });
+      expect(await (await app.request("/healthz")).json()).toMatchObject({ bind: bindPlan, listeners });
+    } finally {
+      monitor?.stop();
+      db.close();
+    }
+  });
+
   it("reports process identity without requiring the event-loop monitor", async () => {
     const db = createFullTestDb();
     const { app } = createTestApp(db);
