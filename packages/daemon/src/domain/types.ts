@@ -123,6 +123,9 @@ export interface Session {
   resumeProvenance?: string | null;
   resumeLastVerified?: string | null;
   resumeLastProbeStatus?: string | null;
+  /** On a snapshot's occupant row only: the snapshot was taken before this session's native id was known, and the id was
+   *  completed from the session's own record when the snapshot was read (completeOccupantResumeIds). */
+  resumeIdFromSessionRecord?: true;
   restorePolicy: string;
   lastSeenAt: string | null;
   createdAt: string;
