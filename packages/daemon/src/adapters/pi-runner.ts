@@ -1,4 +1,5 @@
 import type { PiManagedRequest } from "./pi-runner-protocol.js";
+import { PiTurnResults, type TurnMarker } from "./pi-turn-results.js";
 // OPR.0.4.6.PI1 — the pane-hosted pi-runner (compiled entry in the daemon dist).
 //
 // The runner is what makes a Pi seat behave like a normal OpenRig tmux seat
@@ -1612,6 +1613,17 @@ export class RunnerCore {
     this.io.postActivity(this.activityPayload("UserPromptSubmit", "accepted", { turnId: String(this.turn) }));
   }
 
+  private readonly turnResults = new PiTurnResults();
+  private turnResultSequence = 0;
+
+  private postTurnResult(marker: TurnMarker | null): void {
+    if (!marker || !this.identity.generation) return;
+    this.io.postActivity({ eventFamily: "turn_result", turnMarker: marker, sequence: ++this.turnResultSequence,
+      sessionName: this.identity.sessionName, nodeId: this.identity.nodeId ?? null,
+      generation: this.identity.generation, runtime: this.runtime, occurredAt: this.io.now(),
+      ...(this.identity.runId ? { runId: this.identity.runId } : {}) });
+  }
+
   /** Child process exit — honest, loud, durable. */
   handlePiExit(code: number | null): void {
     this.ready = false;
@@ -1622,6 +1634,7 @@ export class RunnerCore {
     this.reportDroppedFrame(this.frameDecoder?.incomplete());
     this.io.mirrorLine(`[${this.runtime}-runner] EXITED ${this.runtime} exited (code ${code ?? "unknown"})`);
     this.writeSidecar({ exited: { code, at: this.io.now() } });
+    this.postTurnResult(this.turnResults.exited(code));
     this.io.postActivity(this.activityPayload("Stop", `${this.runtime}_exited`));
     this.refreshPaneStatus();
   }
@@ -2265,6 +2278,7 @@ export class RunnerCore {
   private get style(): PaneStyle { return this.opts.style ?? STYLE; }
 
   private handleEvent(event: Record<string, unknown>): void {
+    this.postTurnResult(this.turnResults.observe(event));
     if (this.runtime === "pi" && (event.type === "compaction_start" || event.type === "compaction_end")) {
       const identity = {
         ...(typeof event.requestId === "string" ? { requestId: event.requestId } : {}),

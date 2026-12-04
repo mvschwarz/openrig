@@ -1,4 +1,5 @@
 import { reportNativeContinuation } from "../domain/native-continuation-notice.js";
+import { parseTurnResult, recordTurnResult } from "../domain/recent-turn-results.js";
 import { recordPiCompactions } from "../domain/compaction-observations.js";
 import type { RunnerReceipt } from "../domain/outbox-handler.js";
 import { RunnerChannel, RunnerChannelError } from "../domain/runner-channel.js";
@@ -891,6 +892,23 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
 
   // #2702: a turn, stop or notification from another runtime started inside the seat is that harness's, not the seat's.
   if (reportedByAnotherRuntime(body)) return c.json({ ok: true, ignored: "transcript_not_this_session" });
+  if (body.eventFamily === "turn_result") {
+    const runtime = stringOrNull(body.runtime);
+    const sessionName = stringOrNull(body.sessionName);
+    const nodeId = stringOrNull(body.nodeId);
+    const seat = store.resolveSession({ sessionName, nodeId });
+    const source = runtime === "omp-tui" ? "omp-extension" : runtime === "omp" ? "omp-rpc"
+      : runtime === "pi" || (runtime && seat && recordedRunner(
+        (store.db.prepare(`SELECT ${sessionCommunityRunnerSelect(store.db)} AS runner FROM sessions s WHERE s.id = ?`)
+          .get(seat.sessionId) as { runner: number | null } | undefined)?.runner)) ? "pi-rpc" : null;
+    const report = source ? parseTurnResult(body, source) : null;
+    if (!report || !seat || seat.runtime !== runtime || !sessionName || seat.sessionName !== sessionName
+      || (nodeId && nodeId !== seat.nodeId) || !continuesCurrentOccupant(c, store, seat.nodeId)(report.generation)) {
+      return c.json({ ok: false, code: "turn_result_unattributed" }, 409);
+    }
+    recordTurnResult(store.db, { ...report, nodeId: seat.nodeId });
+    return c.json({ ok: true });
+  }
   // #3513: take reports before the permission and PostToolBatch branches return. The fixed PermissionRequest
   // diagnostic carries no conversation or Remote Control fields.
   observeRemoteControl(c, store, body);

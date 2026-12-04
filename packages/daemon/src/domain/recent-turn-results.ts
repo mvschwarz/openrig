@@ -1,0 +1,94 @@
+import type Database from "better-sqlite3";
+import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
+import type { TurnMarker } from "../adapters/pi-turn-results.js";
+import type { SessionRegistry } from "./session-registry.js";
+
+const LIMIT = 32;
+type Source = "pi-rpc" | "omp-rpc" | "omp-extension" | "pi-usage";
+type Outcome = "succeeded" | "failed" | "stopped" | "retrying";
+
+export function classifyStopReason(value: unknown): Outcome | null {
+  switch (value) {
+    case "stop": return "succeeded";
+    case "error": case "process-error": return "failed";
+    case "aborted": case "length": return "stopped";
+    case "retry": return "retrying";
+    default: return null;
+  }
+}
+
+type Row = { readonly sequence: number; readonly source: Source; readonly at: string; readonly marker: TurnMarker; readonly episode: number | null };
+type Report = Omit<Row, "episode" | "source"> & {
+  readonly source: Exclude<Source, "pi-usage">;
+  readonly nodeId: string;
+  readonly generation: string;
+};
+
+export function recordTurnResult(db: Database.Database, report: Report): number | null {
+  const { nodeId, generation, sequence, source, at, marker } = report;
+  return db.transaction(() => {
+    const previous = db.prepare(`SELECT sequence, episode FROM seat_turn_results WHERE node_id = ? AND generation = ?
+      ORDER BY sequence DESC LIMIT 1`).get(nodeId, generation) as Pick<Row, "sequence" | "episode"> | undefined;
+    const outcome = classifyStopReason(marker);
+    if (!outcome || (previous && sequence <= previous.sequence)) return null;
+    const episode = outcome === "succeeded" ? null : previous?.episode ?? (outcome === "failed" ? sequence : null);
+    db.prepare(`INSERT INTO seat_turn_results VALUES (?, ?, ?, ?, ?, ?, ?)`).run(nodeId, generation, sequence, source, at, marker, episode);
+    db.prepare(`DELETE FROM seat_turn_results WHERE node_id = ? AND (generation <> ? OR sequence < COALESCE((
+      SELECT sequence FROM seat_turn_results WHERE node_id = ? AND generation = ? ORDER BY sequence DESC LIMIT 1 OFFSET ?), 0))`)
+      .run(nodeId, generation, nodeId, generation, LIMIT - 1);
+    return outcome === "failed" ? episode : null;
+  })();
+}
+
+export function parseTurnResult(body: Record<string, unknown>, source: Report["source"]) {
+  const { generation, sequence, occurredAt, turnMarker: marker } = body;
+  if (typeof generation !== "string" || typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 1
+    || typeof occurredAt !== "string" || !Number.isFinite(Date.parse(occurredAt))) return null;
+  if (marker !== "stop" && marker !== "error" && marker !== "aborted" && marker !== "length"
+    && marker !== "retry" && marker !== "process-error") return null;
+  return { generation, sequence, source, at: new Date(occurredAt).toISOString(), marker } satisfies Omit<Report, "nodeId">;
+}
+
+export function readTurnResults(db: Database.Database, nodeId: string, generation: string | null, piBootAt?: string) {
+  let rows: Row[] = [];
+  if (generation) {
+    rows = db.prepare(`SELECT sequence, source, observed_at AS at, marker, episode FROM seat_turn_results
+      WHERE node_id = ? AND generation = ? ORDER BY sequence DESC LIMIT ?`).all(nodeId, generation, LIMIT) as Row[];
+    if (rows.length === 0 && piBootAt && hasPiUsageEntriesTable(db)) {
+      rows = db.prepare(`SELECT id AS sequence, 'pi-usage' AS source, entry_timestamp AS at, stop_reason AS marker, NULL AS episode
+        FROM pi_usage_entries WHERE node_id = ? AND occupant_generation = ? AND origin = 'own' AND kind = 'assistant'
+        AND seat_session = (SELECT session_name FROM sessions WHERE node_id = pi_usage_entries.node_id ORDER BY id DESC LIMIT 1)
+        AND entry_timestamp > strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND stop_reason IN ('stop', 'error', 'length', 'aborted')
+        ORDER BY entry_timestamp DESC, id DESC LIMIT ?`).all(nodeId, generation, piBootAt, LIMIT) as Row[];
+    }
+  }
+  const attempts = rows.flatMap(({ source, at, marker }) => {
+    const outcome = classifyStopReason(marker);
+    return outcome ? [{ outcome, source, at, marker }] : [];
+  });
+  const latest = attempts[0];
+  const counts = { failed: 0, succeeded: 0, stopped: 0 };
+  for (const { outcome } of attempts) counts[outcome === "retrying" ? "failed" : outcome]++;
+  return {
+    state: latest?.outcome ?? "no-sample" as const,
+    source: latest?.source ?? null,
+    observedAt: latest?.at ?? null,
+    episode: rows[0]?.episode ?? null,
+    counts,
+    history: { sampled: attempts.length, limit: LIMIT, oldestAt: attempts.at(-1)?.at ?? null },
+    attempts,
+  };
+}
+
+export type RecentTurnResults = ReturnType<typeof readTurnResults>;
+
+export function currentTurnResults(registry: SessionRegistry, seat: { nodeId: string; runtime: string | null }): RecentTurnResults {
+  const { db } = registry;
+  const { nodeId, runtime } = seat;
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'seat_turn_results'").get()) return readTurnResults(db, nodeId, null);
+  const latest = db.prepare("SELECT generation FROM seat_turn_results WHERE node_id = ? LIMIT 1").get(nodeId) as { generation: string } | undefined;
+  if (latest && registry.isOccupantContinuedByAdoption(nodeId, latest.generation)) return readTurnResults(db, nodeId, latest.generation);
+  if (runtime !== "pi") return readTurnResults(db, nodeId, null);
+  const current = registry.currentOccupantTenure(nodeId);
+  return readTurnResults(db, nodeId, current?.generationUuid ?? null, current?.bootAt);
+}

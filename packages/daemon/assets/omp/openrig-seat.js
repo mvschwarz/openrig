@@ -93,6 +93,7 @@ export function createSeatReporter(options) {
   const pid = options.pid ?? process.pid;
 
   let sequence = 0;
+  let turnResultSequence = 0;
   let turn = 0;
   let turnOpen = false;
   /** Held from an approval request or a failed turn until the agent moves again: no idle report is sent while set. */
@@ -361,6 +362,13 @@ export function createSeatReporter(options) {
       writeState();
       writeContextUsage(ctx);
       postIdentity();
+      const reason = stopReasonOf(event?.messages);
+      const marker = event?.willContinue === true ? (reason === "error" ? "retry" : null) : reason;
+      if (["retry", "stop", "error", "aborted", "length"].includes(marker)) {
+        void enqueue({ eventFamily: "turn_result", turnMarker: marker, sequence: ++turnResultSequence,
+          sessionName: seat.sessionName, nodeId: seat.nodeId, generation: seat.generation,
+          runtime: "omp-tui", occurredAt: now() });
+      }
       // Not a settle: OMP continues on its own, or a background job will resume the session.
       if (event?.willContinue === true) {
         if (!attention) void activity("active", "continuing", { turnId: String(turn) });
@@ -368,7 +376,6 @@ export function createSeatReporter(options) {
       }
       turnOpen = false;
       workTimer = stopTimer(workTimer);
-      const reason = stopReasonOf(event?.messages);
       if (reason === "error") {
         // The turn failed (a provider error, an exhausted retry). OMP is back at its prompt, but the work did not
         // finish: hold attention instead of reporting idle, until the next turn starts.
