@@ -28,10 +28,12 @@ reach") means the grant doesn't allow it: say so, and don't look for another way
   request's id, even for the same recipient.
 - **The same id for a retry of the same request.** If a create's outcome is uncertain (a timeout, or an error after
   sending), read that id with `rig_queue_show` first. Create again only if it doesn't exist, and only with that same id: a
-  new id would send the request twice.
+  new id would send the request twice. If your connection doesn't offer `rig_queue_show`, retry with the same id and the
+  same arguments: a create that already landed is answered from the stored item.
 - **If a create's answer carries `createWarning` with `qitem_body_not_saved`,** that id already belonged to an earlier
   request to the same recipient, with a different body. Your new request wasn't sent: the earlier item came back
-  unchanged. Choose a new id and send it again.
+  unchanged. Read it first: if it's your own earlier attempt at this request, it's already sent, so follow it. Choose a
+  new id only for a different request.
 - **If a create fails with `qitem_id_reuse`** ("… is already taken"), the id belongs to another item. Choose a new id and
   send it again.
 
@@ -39,8 +41,9 @@ reach") means the grant doesn't allow it: say so, and don't look for another way
 
 - **Start with `rig_queue_show`** on the id you kept. Acceptance isn't completion: a request can be accepted and still
   waiting.
-- **If it names a successor** your connection can read, follow that item. If the successor or the answer is outside what
-  your connection reaches, say so: a handoff isn't an answer.
+- **If it names a successor** your connection can read, follow that item. A successor that names a `host` is on that
+  host: pass it to `rig_queue_show`, as you do for a request you created on another host. If the successor or the answer
+  is outside what your connection reaches, say so: a handoff isn't an answer.
 - **Say how the recipient picks requests up** when the team list says (when its person asks it, or on its check-in
   schedule). When the list doesn't say, it's unknown: don't promise a time.
 
@@ -60,7 +63,7 @@ again when one comes, and whenever your person asks.
 | `out_of_scope` | your connection's grant doesn't reach it | say so |
 | `createWarning`: `qitem_body_not_saved` | the id was an earlier request's; nothing new was sent | choose a new id and send again |
 | `qitem_id_reuse` | the id is taken by another item | choose a new id and send again |
-| `fair_use_retry_later` | a limit on new work held this create back, and nothing was written | retry after `retryAfterSeconds` with the same id; work you already have continues |
+| `fair_use_retry_later` | a limit on new work held this create back, and this call wrote nothing | retry after `retryAfterSeconds` with the same id; work you already have continues. With `earlierAttempt: "unknown"`, an earlier try with this id may have landed: `rig_queue_show` it first |
 | a timeout, or an error after sending | the create's outcome is unknown | `rig_queue_show` that id first; retry only with the same id |
 | `requestsAdvisory` on a create | the recipient takes no requests, or whether it does is unknown | tell your person, and send it to someone else if they want |
 | your connection's tools stop working | the grant may have been changed or revoked | tell your person what the error says |
