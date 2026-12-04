@@ -833,3 +833,53 @@ describe("a JSON preference cannot strand unmarked inline hooks", () => {
       a.ensureCodexActivityHooks(); expect(m.store[CONFIG]).toBe(saved); expect(m.writes).toHaveLength(written);
     });
 });
+
+
+describe("source migration keeps the working hooks across a failed destination write", () => {
+  it.each(["json-unwritable", "json-wrote-then-threw", "json-trust-write-fails", "inline-write-fails"])(
+    "restores source and choices: %s", failure => {
+      const m = mockCodexFs({ [RELAY]: "// relay", ...(failure === "inline-write-fails" ? { [HOOKS]: '{"hooks":{}}' } : {}) });
+      const a = adapter(m.fs); a.ensureCodexActivityHooks();
+      const source = failure === "inline-write-fails" ? HOOKS : CONFIG;
+      m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${source}:stop:0:0"]\n`, `[hooks.state."${source}:stop:0:0"]\nenabled = false\n`);
+      if (failure === "inline-write-fails") m.store[CONFIG] += '\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo person"\n';
+      else m.store[HOOKS] = JSON.stringify({ hooks: { SessionStart: [USER_GROUP] } });
+      m.store[DISABLES] = '{"schema":1,"disabledEvents":["PermissionRequest"]}\n';
+      const before = Object.fromEntries([CONFIG, HOOKS, DISABLES].map(file => [file, m.store[file]]));
+      vi.spyOn(m.fs, "writeFile").mockImplementation((file, content) => {
+        if (file === HOOKS && failure === "json-unwritable") throw new Error("fixture hooks.json is unwritable");
+        if (file === HOOKS && failure === "json-wrote-then-threw" && content !== before[HOOKS]) {
+          m.store[file] = content; throw new Error("fixture write committed before its error");
+        }
+        if (file === CONFIG && failure === "json-trust-write-fails" && content.includes(`${HOOKS}:session_start:`)) throw new Error("fixture JSON trust write fails");
+        if (file === CONFIG && failure === "inline-write-fails" && content.includes("# BEGIN OPENRIG MANAGED ACTIVITY HOOKS")) throw new Error("fixture inline write fails");
+        m.store[file] = content;
+      });
+      try { a.ensureCodexActivityHooks(); } catch { /* The failed write may be reported to the caller. */ }
+      for (const file of [CONFIG, HOOKS, DISABLES]) expect(m.store[file], file).toBe(before[file]);
+    });
+});
+
+describe("a moved inline hook must already have its expected trust hash", () => {
+  it.each([false, true].flatMap(enabled => [false, true].map(trusted => ({ enabled, trusted }))))(
+    "keeps a native enabled choice (enabled: $enabled, trusted: $trusted)", ({ enabled, trusted }) => {
+      const command = `node "${RELAY}"`;
+      const destination = computeCodexHookTrust("Stop", { keySource: CONFIG, command, timeoutSec: 5, groupIndex: 1 });
+      const personal = '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo person"\n';
+      const native = `[hooks.state]\n${JSON.stringify(destination.key)} = { enabled = ${enabled}${trusted ? `, trusted_hash = ${JSON.stringify(destination.hash)}` : ""} }\n`;
+      const sourceTrust = EVENTS.map(event => { const { key, hash } = trustOf(event, 0); return `[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = ${JSON.stringify(hash)}\n`; }).join("\n");
+      const json = JSON.stringify({ hooks: Object.fromEntries(EVENTS.map(event => [event, [ours()]])) });
+      const config = personal + native + sourceTrust;
+      const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: config, [HOOKS]: json });
+      adapter(m.fs).ensureCodexActivityHooks();
+      expect(state(m.store[CONFIG]!)[destination.key]?.enabled).toBe(enabled);
+      if (trusted) {
+        expect(state(m.store[CONFIG]!)[destination.key]?.trusted_hash).toBe(destination.hash);
+        expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toBeUndefined();
+        expect((parseToml(m.store[CONFIG]!).hooks as { Stop: unknown[] }).Stop).toHaveLength(2);
+      } else {
+        expect(m.store[HOOKS]).toBe(json);
+        expect(m.store[CONFIG]).toBe(config);
+      }
+    });
+});

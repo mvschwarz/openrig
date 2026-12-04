@@ -854,6 +854,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const configPath = this.resolveCodexConfigPath(home);
     let existing = this.fs.exists(configPath) ? this.fs.readFile(configPath) : "";
     const hooksPath = nodePath.join(nodePath.dirname(configPath), "hooks.json");
+    let rollbackMove: (() => void) | undefined;
+    let recordMoveWrite: ((file: string, content: string | undefined) => void) | undefined;
     if (this.fs.exists(hooksPath)) {
       let inline: { hooks?: unknown };
       let unmarkedInline: { hooks?: unknown };
@@ -880,7 +882,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           if (useJson) {
             if (!this.ensureCodexJsonActivityHooks(existing, configPath, hooksPath, relay, true)) return;
           } else {
-            this.prepareCodexInlineActivityHooks(existing, configPath, relay, this.readParkedActivityHookDisables(configPath));
+            this.prepareCodexInlineActivityHooks(existing, configPath, relay, this.readParkedActivityHookDisables(configPath), true);
           }
         } catch (err) {
           console.error(`[openrig] codex activity hooks kept in their previous source: ${(err as Error).message}`);
@@ -888,42 +890,75 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         }
         // Reuse removal's capture and positional-state move (#4269), only for the source we leave.
         // The destination's explicit choice stays there and wins over a carried disable.
-        this.removeCodexActivityHooksFromSource(home, useJson ? "inline" : "json");
         try {
+          // A move touches two native files and the captured choices. Restore only bytes we observed or wrote.
+          const parkedPath = nodePath.join(nodePath.dirname(configPath), ".openrig-activity-hook-disables.json");
+          const before = new Map<string, string | undefined>([
+            [configPath, existing], [hooksPath, this.fs.readFile(hooksPath)], [parkedPath, readOwnedCodexRecord(parkedPath)],
+          ]);
+          const known = new Map([...before].map(([file, content]) => [file, new Set([content])]));
+          recordMoveWrite = (file, content) => { known.get(file)?.add(content); };
+          rollbackMove = () => {
+            const order = useJson ? [hooksPath, configPath, parkedPath] : [configPath, hooksPath, parkedPath];
+            for (const file of order) {
+              try {
+                const current = file === parkedPath ? readOwnedCodexRecord(file) : this.fs.exists(file) ? this.fs.readFile(file) : undefined;
+                const original = before.get(file);
+                if (current === original) continue;
+                if (!known.get(file)?.has(current)) {
+                  console.error(`[openrig] codex hook move rollback kept ${file}: it changed outside the move`);
+                  continue;
+                }
+                if (file === parkedPath) writeOwnedCodexRecord(file, original);
+                else if (original !== undefined) this.writeCodexConfig(file, original);
+              } catch (error) {
+                console.error(`[openrig] codex hook move rollback could not restore ${file}: ${(error as Error).message}`);
+              }
+            }
+          };
+          this.removeCodexActivityHooksFromSource(home, useJson ? "inline" : "json", recordMoveWrite);
           existing = this.fs.readFile(configPath);
           const remaining = useJson ? parseToml(existing) : parseCodexHooksJson(this.fs.readFile(hooksPath));
           if (OPENRIG_ACTIVITY_HOOK_EVENTS.some(event => useJson
             ? openRigInlineGroupIndex(remaining, event) >= 0
             : (remaining as ReturnType<typeof parseCodexHooksJson>).hooks[event]?.some(isOpenRigActivityGroup))) {
+            rollbackMove?.();
             console.error(`[openrig] codex activity hooks kept in their previous source: the move could not preserve their choices`);
             return;
           }
         } catch (err) {
+          rollbackMove?.();
           console.error(`[openrig] codex activity-hook source move could not be confirmed: ${(err as Error).message}`);
           return;
         }
       }
       if (useJson) {
-        this.ensureCodexJsonActivityHooks(existing, configPath, hooksPath, relay);
+        try {
+          if (!this.ensureCodexJsonActivityHooks(existing, configPath, hooksPath, relay, false, recordMoveWrite)) rollbackMove?.();
+        } catch (error) { rollbackMove?.(); throw error; }
         return;
       }
     }
     const remainingDisables = this.readParkedActivityHookDisables(configPath);
     let config: string;
-    try { config = this.prepareCodexInlineActivityHooks(existing, configPath, relay, remainingDisables); }
+    try { config = this.prepareCodexInlineActivityHooks(existing, configPath, relay, remainingDisables, recordMoveWrite !== undefined); }
     catch (err) {
+      rollbackMove?.();
       console.error(`[openrig] codex activity hooks skipped: ${configPath}: ${(err as Error).message}; left untouched`);
       return;
     }
-    if (config !== existing) {
-      this.fs.mkdirp(nodePath.dirname(configPath));
-      this.writeCodexConfig(configPath, config);
-    }
-    this.writeParkedActivityHookDisables(configPath, remainingDisables);
+    try {
+      if (config !== existing) {
+        this.fs.mkdirp(nodePath.dirname(configPath));
+        recordMoveWrite?.(configPath, config);
+        this.writeCodexConfig(configPath, config);
+      }
+      this.writeParkedActivityHookDisables(configPath, remainingDisables, recordMoveWrite);
+    } catch (error) { rollbackMove?.(); throw error; }
   }
 
   /** Build and validate the whole inline destination before either source is changed. */
-  private prepareCodexInlineActivityHooks(existing: string, configPath: string, relay: string, remainingDisables: Set<string>): string {
+  private prepareCodexInlineActivityHooks(existing: string, configPath: string, relay: string, remainingDisables: Set<string>, requireTrust = false): string {
     const withHooks = upsertCodexActivityHooks(existing, relay);
     if (!changesOnlyOpenRigActivityHooks(existing, withHooks, `node "${relay}"`)) {
       throw new Error("writing OpenRig's hooks would change other settings or produce unreadable TOML");
@@ -932,7 +967,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (OPENRIG_ACTIVITY_HOOK_EVENTS.some(event => openRigInlineGroupIndex(document, event, `node "${relay}"`) < 0)) {
       throw new Error("the inline destination does not contain all four OpenRig activity hooks");
     }
-    return this.applyCodexActivityHookTrust(withHooks, configPath, relay, remainingDisables);
+    return this.applyCodexActivityHookTrust(withHooks, configPath, relay, remainingDisables, requireTrust);
   }
 
   /**
@@ -942,7 +977,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * in either file, stay where they are. Trust is written for exactly our groups, keyed by the hooks.json path. A file
    * OpenRig can't read as hooks is left untouched, with a warning.
    */
-  private ensureCodexJsonActivityHooks(existing: string, configPath: string, hooksPath: string, relay: string, validateOnly = false): boolean {
+  private ensureCodexJsonActivityHooks(existing: string, configPath: string, hooksPath: string, relay: string, validateOnly = false, onWrite?: (file: string, content: string | undefined) => void): boolean {
     const original = this.fs.readFile(hooksPath);
     let document: { hooks: Record<string, unknown[]> };
     try { document = parseCodexHooksJson(original); }
@@ -995,12 +1030,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
     if (validateOnly) return true;
     const json = `${JSON.stringify(document, null, 2)}\n`;
-    if (json !== original) this.writeCodexConfig(hooksPath, json);
+    if (json !== original) { onWrite?.(hooksPath, json); this.writeCodexConfig(hooksPath, json); }
     if (config !== existing) {
       this.fs.mkdirp(nodePath.dirname(configPath));
+      onWrite?.(configPath, config);
       this.writeCodexConfig(configPath, config);
     }
-    this.writeParkedActivityHookDisables(configPath, new Set());
+    this.writeParkedActivityHookDisables(configPath, new Set(), onWrite);
     return true;
   }
 
@@ -1012,7 +1048,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * `node "<relay>"` WITHOUT the outer TOML quote delimiters. Retained inline handlers
    * may have a status message even when Codex has moved them outside the managed block.
    */
-  private applyCodexActivityHookTrust(content: string, configPath: string, relay: string, remainingDisables: Set<string>): string {
+  private applyCodexActivityHookTrust(content: string, configPath: string, relay: string, remainingDisables: Set<string>, requireTrust = false): string {
     const keySources = codexHookSourcePaths(configPath);
     const state = codexHookStateOf(parseToml(content));
     const command = `node "${relay}"`;
@@ -1031,6 +1067,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       for (const keySource of keySources) {
         const { key, hash } = computeCodexHookTrust(event, { keySource, command, timeoutSec: 5, groupIndex, statusMessage });
         next = upsertCodexHookTrust(next, key, hash);
+        if (requireTrust && codexHookStateOf(parseToml(next))[key]?.trusted_hash !== hash) {
+          throw new Error(`the native trust record for ${event} could not be written; the approved source is kept`);
+        }
         if (disabled && state[key]?.enabled === undefined) {
           next = upsertCodexHookDisabled(next, key);
           if (codexHookStateOf(parseToml(next))[key]?.enabled !== false) applied = false;
@@ -1171,13 +1210,14 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
-  private writeParkedActivityHookDisables(configPath: string, disabled: Set<string>): boolean {
+  private writeParkedActivityHookDisables(configPath: string, disabled: Set<string>, onWrite?: (file: string, content: string | undefined) => void): boolean {
     const file = nodePath.join(nodePath.dirname(configPath), ".openrig-activity-hook-disables.json");
     try {
       const saved = readOwnedCodexRecord(file);
       if (saved !== undefined) parseParkedActivityHookDisables(saved);
-      writeOwnedCodexRecord(file, disabled.size
-        ? `${JSON.stringify({ schema: 1, disabledEvents: [...disabled].sort() }, null, 2)}\n` : undefined);
+      const next = disabled.size ? `${JSON.stringify({ schema: 1, disabledEvents: [...disabled].sort() }, null, 2)}\n` : undefined;
+      onWrite?.(file, next);
+      writeOwnedCodexRecord(file, next);
       return true;
     } catch (err) {
       console.error(`[openrig] activity-hook choice write warning: ${file}: ${(err as Error).message}`);
@@ -1196,7 +1236,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     this.removeCodexActivityHooksFromSource(home, "both");
   }
 
-  private removeCodexActivityHooksFromSource(home: string | undefined, source: "inline" | "json" | "both"): void {
+  private removeCodexActivityHooksFromSource(home: string | undefined, source: "inline" | "json" | "both", onWrite?: (file: string, content: string | undefined) => void): void {
     const configPath = this.resolveCodexConfigPath(home);
     const hooksPath = nodePath.join(nodePath.dirname(configPath), "hooks.json");
     let existing = this.fs.exists(configPath) ? this.fs.readFile(configPath) : null;
@@ -1232,10 +1272,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           }
         }
         if (!sameToml(withoutEmptyHookTables(parseToml(config)), withoutEmptyHookTables(expected))) throw new Error("inline activity-hook state couldn't be moved exactly");
-        if (!this.writeParkedActivityHookDisables(configPath, nextParked) && nextParked.size > 0) {
+        if (!this.writeParkedActivityHookDisables(configPath, nextParked, onWrite) && nextParked.size > 0) {
           throw new Error("the captured disable could not be saved");
         }
-        try { this.writeCodexConfig(configPath, config); }
+        try { onWrite?.(configPath, config); this.writeCodexConfig(configPath, config); }
         catch (error) {
           // These inline groups are still live. Their newly captured disables must not outlive a failed removal.
           writeOwnedCodexRecord(parkedPath, savedParked);
@@ -1285,16 +1325,17 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           throw new Error("its hooks' trust records couldn't be moved exactly");
         }
         const json = `${JSON.stringify(document, null, 2)}\n`;
-        if (!this.writeParkedActivityHookDisables(configPath, nextParked) && nextParked.size > 0) {
+        if (!this.writeParkedActivityHookDisables(configPath, nextParked, onWrite) && nextParked.size > 0) {
           throw new Error("the captured disable could not be saved");
         }
-        if (json !== original) this.writeCodexConfig(hooksPath, json);
+        if (json !== original) { onWrite?.(hooksPath, json); this.writeCodexConfig(hooksPath, json); }
         if (updated !== null) updated = config;
       } catch (err) {
         console.error(`[openrig] codex activity hook removal skipped for ${hooksPath}: ${(err as Error).message}; left untouched`);
       }
     }
     if (existing !== null && updated !== null && updated !== existing) {
+      onWrite?.(configPath, updated);
       this.writeCodexConfig(configPath, updated);
     }
   }
