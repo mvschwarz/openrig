@@ -35,7 +35,37 @@ interface NodeEntry {
     availability: string | null;
     sampledAt: string | null;
     fresh: boolean;
+    /** Claude Code 2.1.336+: Claude's own percentage of its auto-compact window, which automatic compaction compares. */
+    compactionUsedPercentage?: number | null;
+    totalInputTokens?: number | null;
+    configuredBudget?: { tokens: number } | null;
+    sessionId?: string | null;
   };
+}
+
+/** For one Claude seat: what automatic compaction compares with its threshold, and an estimate of the room that
+ *  threshold leaves before Claude compacts on its own. Read only; it changes nothing about when compaction runs. */
+interface ThresholdRoomEntry {
+  session: string | null;
+  rig: string;
+  logicalId: string;
+  /** Claude's own compaction figure (a percent of its auto-compact window) when the sample has one, else the
+   *  full-window percentage. */
+  basis: "claude_compaction_figure" | "full_window" | "unknown";
+  basisPercentage: number | null;
+  /** Claude's `total_input_tokens` in the sample, as observed. */
+  observedInputTokens: number | null;
+  /** `CLAUDE_CODE_AUTO_COMPACT_WINDOW` as the collector saw it: a configured value, not an observed trigger. */
+  configuredWindowTokens: number | null;
+  /** The window Claude's figure is a percent of, estimated from this sample: observed input ÷ Claude's figure. */
+  estimatedWindowTokens: number | null;
+  estimatedThresholdTokens: number | null;
+  /** Where Claude is assumed to compact on its own: the estimated window less the assumed buffer. */
+  assumedClaudeCompactionTokens: number | null;
+  estimatedMarginTokens: number | null;
+  room: "may_be_too_small" | "estimated" | "unknown";
+  unknownReason: string | null;
+  sample: { sessionId: string | null; sampledAt: string | null; freshness: "fresh" | "stale" | "unknown" };
 }
 
 interface BasePlanEntry {
@@ -59,6 +89,8 @@ interface CompactPlanThresholds {
 interface AutomaticCompactionSetting {
   enabled: boolean | null;
   thresholdPercent: number | null;
+  /** Where the threshold came from: the environment, the config file, or the built-in default. */
+  thresholdSource: "env" | "file" | "default" | null;
   unavailableReason: string | null;
 }
 
@@ -130,10 +162,20 @@ interface CompactPlanResult {
     automaticCompactionThresholdPercent: number | null;
     /** Why the automatic compaction setting is unknown; null when it was read. */
     automaticCompactionUnavailableReason: string | null;
+    /** `env`, `file` or `default`; null when the config could not be read. */
+    automaticCompactionThresholdSource: "env" | "file" | "default" | null;
+    /** The assumptions behind each seat's threshold room estimate. */
+    thresholdRoomAssumptions: {
+      claudeBufferTokens: number;
+      preparationAllowanceTokens: number;
+      minimumFigureForWindowEstimate: number;
+    };
     oneSeatAtATime: true;
     autoCompactAllowed: false;
     explicitAuthorizationRequired: true;
   };
+  /** One entry per Claude seat. */
+  thresholdRoom: ThresholdRoomEntry[];
   recommendedOrder: string[];
   candidates: CandidateEntry[];
   blocked: BlockedEntry[];
@@ -155,6 +197,13 @@ const SEAT_POLICY: CompactPlanSeatPolicy = {
   autoCompactAllowed: false,
   explicitAuthorizationRequired: true,
 };
+/** Claude compacts on its own about this far below its auto-compact window. Claude Code's documentation gives about
+ *  367K for a 400K window and about 967K for 1M; other windows assume the same buffer. */
+const CLAUDE_BUFFER_TOKENS = 33_000;
+/** The room OpenRig's preparation turn needs before Claude's own point: OpenRig's estimate, not a Claude figure. */
+const PREPARATION_ALLOWANCE_TOKENS = 40_000;
+/** Claude's figure is a whole percent, so a window estimated from a smaller one is too coarse to use. */
+const MIN_FIGURE_FOR_WINDOW_ESTIMATE = 10;
 
 function defaultThresholds(): CompactPlanThresholds {
   return {
@@ -320,6 +369,52 @@ function analyzeNode(node: NodeEntry, thresholds: CompactPlanThresholds): Candid
   };
 }
 
+/** The room `thresholdPercent` leaves for one Claude seat, from its latest sample. Unknown, with why, whenever the sample
+ *  can't support an estimate; never read as zero. */
+function thresholdRoom(node: NodeEntry, thresholdPercent: number | null): ThresholdRoomEntry {
+  const usage = node.contextUsage;
+  const known = usage?.availability === "known";
+  const compaction = known ? usage?.compactionUsedPercentage ?? null : null;
+  const full = known ? usage?.usedPercentage ?? null : null;
+  const input = known ? usage?.totalInputTokens ?? null : null;
+  const freshness = computeFreshness(usage);
+  const entry: ThresholdRoomEntry = {
+    session: node.canonicalSessionName,
+    rig: node.rigName,
+    logicalId: node.logicalId,
+    basis: compaction != null ? "claude_compaction_figure" : full != null ? "full_window" : "unknown",
+    basisPercentage: compaction ?? full,
+    observedInputTokens: input,
+    configuredWindowTokens: usage?.configuredBudget?.tokens ?? null,
+    estimatedWindowTokens: null,
+    estimatedThresholdTokens: null,
+    assumedClaudeCompactionTokens: null,
+    estimatedMarginTokens: null,
+    room: "unknown",
+    unknownReason: null,
+    sample: { sessionId: usage?.sessionId ?? null, sampledAt: usage?.sampledAt ?? null, freshness },
+  };
+  const unknown = (reason: string): ThresholdRoomEntry => ({ ...entry, unknownReason: reason });
+  if (thresholdPercent == null) return unknown("the automatic compaction threshold couldn't be read");
+  if (!known) return unknown("there's no usable context sample");
+  if (compaction == null) return unknown("the sample has no Claude compaction figure (Claude Code before 2.1.336), so its window is unknown");
+  if (compaction < MIN_FIGURE_FOR_WINDOW_ESTIMATE) return unknown(`Claude's figure is ${compaction}%, too small to estimate its window from`);
+  if (input == null || input <= 0) return unknown("the sample has no input token count");
+  if (freshness !== "fresh") return unknown(`the sample is ${freshness}`);
+  const window = Math.round(input / (compaction / 100));
+  const thresholdTokens = Math.round(window * thresholdPercent / 100);
+  const claudePoint = window - CLAUDE_BUFFER_TOKENS;
+  const margin = claudePoint - thresholdTokens;
+  return {
+    ...entry,
+    estimatedWindowTokens: window,
+    estimatedThresholdTokens: thresholdTokens,
+    assumedClaudeCompactionTokens: claudePoint,
+    estimatedMarginTokens: margin,
+    room: margin < PREPARATION_ALLOWANCE_TOKENS ? "may_be_too_small" : "estimated",
+  };
+}
+
 function buildPlan(
   nodes: NodeEntry[],
   thresholds: CompactPlanThresholds,
@@ -362,10 +457,17 @@ function buildPlan(
       automaticCompactionEnabled: automaticCompaction.enabled,
       automaticCompactionThresholdPercent: automaticCompaction.thresholdPercent,
       automaticCompactionUnavailableReason: automaticCompaction.unavailableReason,
+      automaticCompactionThresholdSource: automaticCompaction.thresholdSource,
+      thresholdRoomAssumptions: {
+        claudeBufferTokens: CLAUDE_BUFFER_TOKENS,
+        preparationAllowanceTokens: PREPARATION_ALLOWANCE_TOKENS,
+        minimumFigureForWindowEstimate: MIN_FIGURE_FOR_WINDOW_ESTIMATE,
+      },
       oneSeatAtATime: true,
       autoCompactAllowed: false,
       explicitAuthorizationRequired: true,
     },
+    thresholdRoom: nodes.filter(isClaude).map((node) => thresholdRoom(node, automaticCompaction.thresholdPercent)),
     recommendedOrder: candidates
       .map((candidate) => candidate.session)
       .filter((session): session is string => Boolean(session)),
@@ -388,6 +490,32 @@ function automaticCompactionSummary(policy: CompactPlanResult["policy"]): string
   return `Automatic compaction: off (its threshold setting policies.claude_compaction.threshold_percent is ${thresholdPercent}%).`;
 }
 
+const tokens = (n: number): string => n.toLocaleString("en-US");
+
+/** One summary line, then a line for each seat whose estimated room may be too small. */
+function thresholdRoomLines(plan: CompactPlanResult): string[] {
+  const { thresholdRoom: rooms, policy } = plan;
+  if (rooms.length === 0 || policy.automaticCompactionThresholdPercent == null) return [];
+  const source = { env: "set by the environment", file: "set in the config file", default: "the default" }[policy.automaticCompactionThresholdSource ?? "default"];
+  const estimated = rooms.filter((room) => room.room !== "unknown");
+  const tight = rooms.filter((room) => room.room === "may_be_too_small");
+  const lines = [`Threshold room at ${policy.automaticCompactionThresholdPercent}% (${source}${policy.automaticCompactionEnabled ? "" : "; automatic compaction is off"}): `
+    + `estimated for ${estimated.length} of ${rooms.length} Claude seats, ${tight.length} may be too small; `
+    + `${rooms.length - estimated.length} unknown (--json says why).`];
+  for (const room of tight) {
+    lines.push(`  - ${room.session ?? room.logicalId}: about ${tokens(room.estimatedMarginTokens!)} tokens between the threshold `
+      + `(${tokens(room.estimatedThresholdTokens!)} of an estimated ${tokens(room.estimatedWindowTokens!)}-token window) and where Claude `
+      + `is assumed to compact on its own (${tokens(room.assumedClaudeCompactionTokens!)}). OpenRig's preparation turn needs about `
+      + `${tokens(policy.thresholdRoomAssumptions.preparationAllowanceTokens)}.`);
+  }
+  if (estimated.length > 0) {
+    lines.push(`  Estimates assume Claude compacts about ${tokens(policy.thresholdRoomAssumptions.claudeBufferTokens)} tokens below its `
+      + "auto-compact window (its documentation gives about 367K for 400K and 967K for 1M); the preparation allowance is "
+      + "OpenRig's estimate. To compact later, raise Claude's autoCompactWindow. Nothing here changes when compaction runs.");
+  }
+  return lines;
+}
+
 function printHuman(plan: CompactPlanResult): void {
   console.log("READ-ONLY PLAN - does not compact");
   if (plan.incompleteRigs.length > 0) {
@@ -396,6 +524,7 @@ function printHuman(plan: CompactPlanResult): void {
   console.log("Policy: read_only_plan; one-seat-at-a-time marshal triage; autoCompactAllowed=false; explicit authorization required.");
   console.log(`Plan thresholds (this plan's own, not the automatic compaction setting): ${plan.policy.thresholdTokens} estimated tokens; ${plan.policy.thresholdPercent}% when context window size is missing.`);
   console.log(automaticCompactionSummary(plan.policy));
+  for (const line of thresholdRoomLines(plan)) console.log(line);
   console.log(`Summary: ${plan.summary.candidateCount} candidates | ${plan.summary.blockedCount} blocked | ${plan.summary.skippedCount} skipped`);
   console.log();
 
@@ -460,10 +589,12 @@ Examples:
 
       let automaticCompaction: AutomaticCompactionSetting;
       try {
-        const config = new ConfigStore(deps.configPath).resolve();
+        const store = new ConfigStore(deps.configPath);
+        const config = store.resolve();
         automaticCompaction = {
           enabled: config.policies.claudeCompaction.enabled,
           thresholdPercent: config.policies.claudeCompaction.thresholdPercent,
+          thresholdSource: store.resolveWithSource("policies.claude_compaction.threshold_percent").source as AutomaticCompactionSetting["thresholdSource"],
           unavailableReason: null,
         };
       } catch (err) {
@@ -472,6 +603,7 @@ Examples:
         automaticCompaction = {
           enabled: null,
           thresholdPercent: null,
+          thresholdSource: null,
           unavailableReason: err instanceof Error ? err.message : String(err),
         };
       }
