@@ -304,6 +304,24 @@ describe("POST /api/queue/erase", () => {
     expect([bad.status, ((await bad.json()) as { error: string }).error]).toEqual([400, "erase_ids_invalid"]);
   });
 
+  it.each([
+    ["missing", {}],
+    ["unrecognized", { markerKind: "future-kind" }],
+  ])("replays a committed deletion when the marker kind is %s", async (_kind, fields) => {
+    const qitemId = "p-restored";
+    await row(qitemId, A, B, [{ state: "done", daysAgo: 2 }]);
+    const res = await post(app(), { apply: true, ids: [
+      { qitemId, action: "delete", record: "queue-row", batch: "b-committed", originHostId: "ledger-origin", ...fields },
+      { batch: "b-committed", committed: true },
+    ] });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ applied: true, complete: true, qitems: [{ qitemId, action: "delete" }] });
+    expect(exists(qitemId)).toBe(false);
+    expect(db.prepare("SELECT origin_host_id, record_kind FROM queue_erased_ids WHERE qitem_id = ?").get(qitemId))
+      .toEqual({ origin_host_id: "ledger-origin", record_kind: null });
+  });
+
   it("routine reads this daemon's own windows", async () => {
     await row("p-old", A, B, [{ state: "done", daysAgo: 40 }]);
     const res = await post(app({ "retention.closed_content_days": 30 }), { routine: true, apply: true });
