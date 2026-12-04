@@ -45,6 +45,9 @@ export function completeOccupantResumeIds(db: Database.Database, data: SnapshotD
     if (occupant.kind !== "resolved") continue;
     const row = occupant.session;
     const kind = resumeTypeForRuntime(node.runtime ?? null);
+    // A stored token that isn't text (a damaged record) is left as read, and is never treated as a missing id.
+    const token: unknown = row.resumeToken;
+    if (token !== null && token !== undefined && typeof token !== "string") continue;
     if (!kind || row.nodeId !== node.id || row.resumeToken?.trim() || (row.resumeType && row.resumeType !== kind)) continue;
     let live: { node_id?: string; resume_type?: string | null; resume_token?: string | null; resume_provenance?: string | null } | undefined;
     try { live = db.prepare("SELECT * FROM sessions WHERE id = ?").get(row.id) as typeof live; }
