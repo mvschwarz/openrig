@@ -48,6 +48,7 @@ import { readClaudePidSessionId } from "./resume-metadata-refresher.js";
 import { claudeConfigRootFor } from "./seat-runtime-home.js";
 import nodePath from "node:path";
 import type { RuntimeHint } from "./discovery-types.js";
+import { recapSectionLines } from "./predecessor-recap-resolver.js";
 
 /** #2985 (#3044 review S6): what a guidance says once the unadopted successor is recorded, instead of "retry". */
 const NO_RETRY = "do not retry the handover; it ends the running successor.";
@@ -942,6 +943,7 @@ export class SeatHandoverService {
       departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
       ...(launch.retireeExitDetail ? { departingProcessDetail: launch.retireeExitDetail } : {}),
       restorePacket,
+      packetHasRecap: parsed.source.mode === "fresh" && !!(freshPacketInfo.recap?.length && freshPacketInfo.recordPath),
       // B2 (launched/fresh): the launch-scraped resume token captured by the
       // successor launcher is persisted atomically at commit (provenance scrape).
       launchToken,
@@ -1417,6 +1419,8 @@ export class SeatHandoverService {
     departingProcess: SeatHandoverMutationResult["sideEffects"]["departingProcess"];
     departingProcessDetail?: string;
     restorePacket?: SeatHandoverMutationResult["restorePacket"];
+    /** The fresh packet carried an earlier-session recap (migration 210 records what was seen of it). */
+    packetHasRecap?: boolean;
     /** Launch-scraped resume token for a fresh successor (persisted at commit). */
     launchToken: LaunchToken | null;
     /** The community harness the composer launched the successor for (recorded at commit); absent otherwise. */
@@ -1548,6 +1552,7 @@ export class SeatHandoverService {
       departingProcess: input.departingProcess,
       ...(input.departingProcessDetail ? { departingProcessDetail: input.departingProcessDetail } : {}),
       restorePacket: input.restorePacket,
+      packetHasRecap: input.packetHasRecap,
       launchToken: input.launchToken,
       launchedHarness: input.launchedHarness,
       occupantGeneration: input.occupantGeneration,
@@ -1975,6 +1980,8 @@ export class SeatHandoverService {
     departingProcess: SeatHandoverMutationResult["sideEffects"]["departingProcess"];
     departingProcessDetail?: string;
     restorePacket?: SeatHandoverMutationResult["restorePacket"];
+    /** The fresh packet carried an earlier-session recap (migration 210 records what was seen of it). */
+    packetHasRecap?: boolean;
     launchToken: LaunchToken | null;
     launchedHarness?: LaunchedHarness;
     occupantGeneration: string | null;
@@ -2112,7 +2119,10 @@ export class SeatHandoverService {
       // rebuild carries no predecessor recap; a fresh successor's is recorded from what its packet's send showed.
       if (continuityOutcome) {
         this.sessionRegistry.setContinuity(newSession.id, continuityOutcome);
-        if (continuityOutcome !== "fresh") this.sessionRegistry.setRecap(newSession.id, "none");
+        // What was seen of the packet: its own status, else (a packet sent and seen consumed) consumed.
+        this.sessionRegistry.setRecap(newSession.id, !input.packetHasRecap ? "none"
+          : input.restorePacket?.status === "accepted" ? "accepted"
+          : input.restorePacket?.status === "unconfirmed" || !input.contextDelivered ? "unconfirmed" : "consumed");
       }
 
       // Ghost-stage (e) re-key seam — the rebind is done; now invalidate the RETIRING occupant's
@@ -2354,21 +2364,7 @@ export function buildRestorePacket(info: {
   // B16 — an absent recap is no longer a silent omission: the packet names the reason, so a
   // successor (and the operator reading the pane) can tell "nothing resolved because X" from
   // "the feature never ran".
-  if (info.recap && info.recap.length > 0 && info.recordPath) {
-    lines.push(
-      "",
-      "--- Predecessor recap (replayed from record, not the live terminal) ---",
-      ...info.recap.map((e) => `${e.role}: ${e.content}`),
-      "",
-      `Predecessor record: ${info.recordPath}`,
-      "  (honest-degraded: durable, true, and grep-able — not human-scrollable; the recap above is replayed from it)",
-    );
-  } else if (info.recapUnavailableReason) {
-    lines.push(
-      "",
-      `--- Predecessor recap unavailable: ${info.recapUnavailableReason} ---`,
-    );
-  }
+  lines.push(...recapSectionLines(info));
   // The AUTHORED recap leg (mini-req 7): a pointer, never inlined bytes — the
   // successor pulls by address so there is exactly one copy to trust.
   if (info.authoredRecap) {

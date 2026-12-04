@@ -75,6 +75,7 @@ import { neverStarted, recordStopBeforeStart } from "./seat-stop-before-start.js
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { recordedProcessEnded, recordedProcessStillRunning } from "./reconciler.js";
 import { readProcessTable, readProcessTableCensusNow, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
+import { runtimeOfRow, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { applySelectedHome, readRuntimeHomeState, recordRuntimeHome, revertSelectedHome, RECORDABLE_HOME_RUNTIMES, type RecordRuntimeHomeResult, type RuntimeHomeRecordRef,
   type RuntimeHomeState, type SelectedHomePlan } from "./seat-runtime-home-record.js";
 
@@ -388,6 +389,8 @@ export type LaunchFreshResult =
       advisor?: string | null;
       startupPolicyHash: string;
       supersededSessionIds: string[];
+      /** With `recap`, what was seen of the earlier session's recap sent to this one (see SessionRecap). */
+      recap?: SessionRecap | "unknown";
       warnings?: string[];
     }
   | (SeatRefusal & {
@@ -1889,6 +1892,21 @@ export class SeatLifecycleService {
    * Errors are reduced to safe codes;
    * startup text, credentials and process output are not included in the response.
    */
+  /** The earlier session a fresh launch's recap would come from: the seat's newest session with a recorded Claude Code or
+   *  Codex native id, and whether its record is still in the seat's runtime home. */
+  private freshRecapSource(nodeId: string): { nativeId: string; runtime: "claude-code" | "codex"; record: string } | { unavailable: string } {
+    const row = this.db.prepare(
+      "SELECT resume_type, resume_token, agent_app FROM sessions WHERE node_id = ? AND resume_token IS NOT NULL AND resume_token != '' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    ).get(nodeId) as { resume_type: string | null; resume_token: string; agent_app: string | null } | undefined;
+    if (!row) return { unavailable: "no earlier session of this seat has a recorded native id" };
+    const runtime = runtimeOfRow(row.resume_type, row.agent_app);
+    if (runtime !== "claude-code" && runtime !== "codex") return { unavailable: `a ${runtime ?? "unknown"} session's record isn't read for a recap` };
+    const record = seatNativeRecord(this.db, nodeId, runtime, row.resume_token);
+    if (record === "absent") return { unavailable: "the earlier session's record is no longer in the seat's runtime home" };
+    if (record === "unknown") return { unavailable: "the earlier session's record couldn't be looked for" };
+    return { nativeId: row.resume_token, runtime, record };
+  }
+
   async planFresh(input: { seatRef: string; fresh: boolean; stop?: boolean }) {
     const refusal = (error: SeatRefusal) => ({
       ...error, planOnly: true as const, complete: error.code !== "tmux_probe_failed", launchable: false as const,
@@ -1951,6 +1969,10 @@ export class SeatLifecycleService {
       startup: { projectionCount: startup.plan.entries.length,
         fileCount: startup.resolvedStartupFiles.filter(f => f.appliesOn.includes("fresh_start")).length,
         actionCount: startup.startupActions.filter(a => a.appliesOn.includes("fresh_start")).length },
+      // What `recap: true` would give this launch: the earlier session's recap, read from its record. Its presence says
+      // this daemon takes `recap`.
+      recap: (() => { const source = this.freshRecapSource(node.id); return "unavailable" in source
+        ? { available: false as const, reason: source.unavailable } : { available: true as const, runtime: source.runtime }; })(),
     };
   }
 
@@ -1967,6 +1989,8 @@ export class SeatLifecycleService {
     reason: string;
     stop?: boolean;
     operator?: string | null;
+    /** Give the new session the recap of the seat's earlier session, read from its record. A fresh session stays fresh. */
+    recap?: boolean;
   }): Promise<LaunchFreshResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -1986,6 +2010,9 @@ export class SeatLifecycleService {
     const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return prepared;
     const { seat, node, adapter, startup, canonicalSessionName, nodeLauncher, startupOrchestrator } = prepared;
+    // Chosen before the new session's row exists, so it's always an earlier session.
+    const recapSource = input.recap === true ? this.freshRecapSource(node.id) : null;
+    const recapWarnings = recapSource && "unavailable" in recapSource ? [`No earlier-session recap: ${recapSource.unavailable}.`] : [];
     const historyRefusal = await this.validateFreshHistory(seat, canonicalSessionName, input.seatRef);
     if (historyRefusal) return historyRefusal;
     // #3253: an explicit fresh launch that can't get the seat's limit says so before anything is probed, stopped,
@@ -2264,10 +2291,11 @@ export class SeatLifecycleService {
       includeDurableObligations: true,
       sessionName: canonicalSessionName,
       allowFreshFallback: false,
+      ...(recapSource && !("unavailable" in recapSource) ? { predecessorRecap: { nativeId: recapSource.nativeId, runtime: recapSource.runtime } } : {}),
     });
 
-    const warnings = launchWarnings.length || viewWarnings.length
-      ? [...launchWarnings, ...(startupResult.warnings ?? []), ...viewWarnings] : startupResult.warnings;
+    const warnings = launchWarnings.length || viewWarnings.length || recapWarnings.length
+      ? [...launchWarnings, ...recapWarnings, ...(startupResult.warnings ?? []), ...viewWarnings] : startupResult.warnings;
 
     if (!startupResult.ok && startupResult.startupStatus === "failed") {
       const compensation = await this.compensateFailedFreshLaunch({
@@ -2391,8 +2419,15 @@ export class SeatLifecycleService {
       advisor: node.advisor ?? undefined,
       startupPolicyHash: startup.hash,
       supersededSessionIds,
+      ...(input.recap === true ? { recap: this.sessionRecap(launch.session.id) } : {}),
       warnings: resultWarnings,
     };
+  }
+
+  private sessionRecap(sessionId: string): SessionRecap | "unknown" {
+    try {
+      return ((this.db.prepare("SELECT recap FROM sessions WHERE id = ?").get(sessionId) as { recap: SessionRecap | null } | undefined)?.recap) ?? "unknown";
+    } catch { return "unknown"; }
   }
 
   /**

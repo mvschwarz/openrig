@@ -2519,6 +2519,8 @@ describe("StartupOrchestrator", () => {
       ok: true,
       startupStatus: "ready",
       continuityOutcome: "fresh",
+      // The conversation it couldn't resume has no record here, so no recap was sent, and the result says so.
+      warnings: [expect.stringContaining("No earlier-session recap was sent")],
     });
     expect(sendText).toHaveBeenNthCalledWith(
       1,
@@ -2527,6 +2529,106 @@ describe("StartupOrchestrator", () => {
     );
     expect(sendText.mock.calls[0]?.[1]).not.toContain("readiness for an assignment");
     expect(sendText).toHaveBeenNthCalledWith(2, "r01-impl", "/rename impl");
+    expect(sendText).toHaveBeenCalledTimes(2);
+  });
+
+  // A fresh session that should know what came before gets the earlier session's recap, read from that session's own
+  // record, as its last startup input; its row records only what was seen of the send (migration 210).
+  describe("an earlier session's recap on a fresh start", () => {
+    let codexHome: string;
+    let savedCodexHome: string | undefined;
+    beforeEach(() => {
+      savedCodexHome = process.env.CODEX_HOME;
+      codexHome = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "recap-codex-"));
+      process.env.CODEX_HOME = codexHome;
+    });
+    afterEach(() => {
+      if (savedCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = savedCodexHome;
+      nodeFs.rmSync(codexHome, { recursive: true, force: true });
+    });
+    const rollout = (thread: string) => {
+      const dir = nodePath.join(codexHome, "sessions", "2026", "12", "04");
+      nodeFs.mkdirSync(dir, { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(dir, `rollout-2026-12-04T10-00-00-${thread}.jsonl`), [
+        { type: "session_meta", payload: { id: thread } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "earlier question about the parser" }] } },
+        { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "earlier answer: it skips blank lines" }] } },
+      ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+    };
+    const row = (sessionId: string) => db.prepare("SELECT continuity, recap FROM sessions WHERE id = ?").get(sessionId) as { continuity: string | null; recap: string | null };
+    const codexFallback = () => mockAdapter({ runtime: "codex", launchHarness: vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "saved session missing", recovery: "retry_fresh" })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-token", resumeType: "codex_id" }) });
+
+    it("gives a resume that fell back to fresh the recap of the conversation it couldn't resume, last, and says it's a new session", async () => {
+      rollout("stale-token");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: codexFallback(), isRestore: true, resumeToken: "stale-token", resumeType: "codex_id",
+        startupActions: [makeIdentityAction()],
+      }));
+      expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "fresh" });
+      const sent = sendText.mock.calls.map((c) => c[1]);
+      expect(sent[0]).toContain("dev-impl@test-rig");
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).toContain("couldn't be resumed, so this is a new session");
+      expect(sent[1]).toContain("user: earlier question about the parser");
+      expect(sent[1]).toContain("assistant: earlier answer: it skips blank lines");
+      // Codex's input box isn't read: submitted, not seen consumed.
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "accepted" });
+    });
+
+    it("sends no recap to a resume that resumed, and records none", async () => {
+      rollout("kept-token");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex", launchHarness: vi.fn().mockResolvedValue({ ok: true as const, resumeToken: "kept-token", resumeType: "codex_id" }) }),
+        isRestore: true, resumeToken: "kept-token", resumeType: "codex_id", startupActions: [makeIdentityAction()],
+      }));
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "resumed" });
+      expect(sendText.mock.calls.map((c) => c[1]).join("\n")).not.toContain("recap of the earlier one");
+      expect(row(seed.sessionId)).toEqual({ continuity: "resumed", recap: "none" });
+    });
+
+    it("explains a fallback whose earlier record is gone, sends nothing for it, and records none", async () => {
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: codexFallback(), isRestore: true, resumeToken: "stale-token", resumeType: "codex_id", startupActions: [makeIdentityAction()],
+      }));
+      expect(result.warnings).toEqual([expect.stringContaining("No earlier-session recap was sent: its record is no longer in the seat's runtime home")]);
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "none" });
+    });
+
+    it("gives an explicit fresh start the recap it asked for, saying it was started fresh on request", async () => {
+      rollout("thread-before");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex" }), predecessorRecap: { nativeId: "thread-before", runtime: "codex" },
+        startupActions: [makeIdentityAction()],
+      }));
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "fresh" });
+      expect(sendText.mock.calls.at(-1)?.[1]).toContain("This is a new session, started fresh on request.");
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "accepted" });
+    });
+
+    it("records a recap whose send failed as unconfirmed, and never resends it", async () => {
+      rollout("thread-before");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, text: string) => text.includes("recap of the earlier one")
+        ? { ok: false as const, code: "send_failed", message: "pane went away" } : { ok: true as const });
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex" }), predecessorRecap: { nativeId: "thread-before", runtime: "codex" },
+        startupActions: [makeIdentityAction()],
+      }));
+      expect(result.warnings).toEqual([expect.stringContaining("The earlier-session recap may not have been submitted")]);
+      expect(sendText.mock.calls.filter((c) => c[1].includes("recap of the earlier one"))).toHaveLength(1);
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "unconfirmed" });
+    });
   });
 
   it("issues a selected startup challenge (oriented=missing, challenge in prompt)", async () => {
@@ -3008,6 +3110,7 @@ describe("StartupOrchestrator", () => {
       ok: true,
       startupStatus: "ready",
       continuityOutcome: "fresh",
+      warnings: [expect.stringContaining("No earlier-session recap was sent")],
     });
     expect(launchHarness).toHaveBeenCalledTimes(2);
     expect(launchHarness.mock.calls[0]![1]).toEqual({

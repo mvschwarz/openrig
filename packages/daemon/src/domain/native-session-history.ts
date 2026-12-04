@@ -149,6 +149,12 @@ function readableRecord(db: Database.Database, nodeId: string, runtime: string |
   return found === "absent" ? false : found === "unknown" ? null : true;
 }
 
+/** A native record of this seat's, by the native id Core recorded for one of its sessions: found in the seat's runtime home. */
+export function seatNativeRecord(db: Database.Database, nodeId: string, runtime: "claude-code" | "codex", nativeId: string,
+  opts: { env?: NodeJS.ProcessEnv; homedir?: string } = {}): string | "absent" | "unknown" {
+  return findNativeRecord(seatRecordHome(db, nodeId, runtime, opts.env ?? process.env, opts.homedir ?? os.homedir()), runtime, nativeId);
+}
+
 /** The home a seat's records live in: the seat's own, else the daemon's, else the runtime's native default. */
 function seatRecordHome(db: Database.Database, nodeId: string, runtime: "claude-code" | "codex", env: NodeJS.ProcessEnv, homedir: string): string {
   return effectiveRuntimeHome(db, nodeId, runtime, env[RUNTIME_HOME_VAR[runtime]] || undefined) ?? path.join(homedir, DEFAULT_HOME[runtime]);
@@ -198,6 +204,5 @@ export function nativeSessionRecord(db: Database.Database, nodeId: string, entry
   const last = group.rows[group.rows.length - 1]!;
   const runtime = runtimeOfRow(last.resume_type, last.agent_app);
   if (!last.resume_token || (runtime !== "claude-code" && runtime !== "codex")) return { nativeId: last.resume_token, runtime, record: null };
-  return { nativeId: last.resume_token, runtime,
-    record: findNativeRecord(seatRecordHome(db, nodeId, runtime, opts.env ?? process.env, opts.homedir ?? os.homedir()), runtime, last.resume_token) };
+  return { nativeId: last.resume_token, runtime, record: seatNativeRecord(db, nodeId, runtime, last.resume_token, opts) };
 }

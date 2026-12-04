@@ -1762,6 +1762,76 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(JSON.parse(event.payload)).toMatchObject({ nativeSessionId: "codex-fresh-uuid" });
   });
 
+  describe("an earlier session's recap, on request", () => {
+    let codexHome: string;
+    let savedCodexHome: string | undefined;
+    beforeEach(() => {
+      savedCodexHome = process.env.CODEX_HOME;
+      codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-recap-codex-"));
+      process.env.CODEX_HOME = codexHome;
+    });
+    afterEach(() => {
+      if (savedCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = savedCodexHome;
+      fs.rmSync(codexHome, { recursive: true, force: true });
+    });
+    /** A Codex seat with an earlier, ended session whose native id Core recorded. */
+    function seatWithEarlier(): ReturnType<typeof seedSeat> {
+      const seat = seedSeat({ clean: true, runtime: "codex", model: "gpt-5.6-codex" });
+      const earlier = sessionRegistry.registerSession(seat.node.id, seat.sessionName);
+      db.prepare("UPDATE sessions SET resume_type = 'codex_id', resume_token = 'thread-before', status = 'exited' WHERE id = ?").run(earlier.id);
+      harnessResult = { ok: true, resumeToken: "codex-fresh-uuid", resumeType: "codex_thread_id" };
+      paneCommand = "codex";
+      return seat;
+    }
+    function earlierRecord(): void {
+      const dir = path.join(codexHome, "sessions", "2026", "12", "04");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "rollout-2026-12-04T10-00-00-thread-before.jsonl"), [
+        { type: "session_meta", payload: { id: "thread-before" } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "what broke the build?" }] } },
+        { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "a missing import in the router" }] } },
+      ].map((line) => JSON.stringify(line)).join("\n") + "\n");
+    }
+    const recapSends = () => vi.mocked(tmux.sendText).mock.calls.filter(([, text]) => text.includes("recap of the earlier one"));
+
+    it("the plan says whether a recap is available, and why not", async () => {
+      seatWithEarlier();
+      expect(await service.planFresh({ seatRef: "dev.impl", fresh: true }))
+        .toMatchObject({ ok: true, recap: { available: false, reason: expect.stringContaining("no longer in the seat's runtime home") } });
+      earlierRecord();
+      expect(await service.planFresh({ seatRef: "dev.impl", fresh: true })).toMatchObject({ ok: true, recap: { available: true, runtime: "codex" } });
+    });
+
+    it("sends the earlier session's recap to a fresh launch that asked, and says what was seen of it", async () => {
+      seatWithEarlier();
+      earlierRecord();
+      const result = await service.launchFresh({ seatRef: "dev.impl", fresh: true, recap: true, reason: "start over with a recap" });
+      expect(result).toMatchObject({ ok: true, status: "ready", recap: "accepted" });
+      expect(recapSends()).toHaveLength(1);
+      expect(recapSends()[0]![1]).toContain("This is a new session, started fresh on request.");
+      expect(recapSends()[0]![1]).toContain("assistant: a missing import in the router");
+      const row = db.prepare("SELECT continuity, recap FROM sessions WHERE id = ?").get(result.ok ? result.sessionId : "") as { continuity: string; recap: string };
+      expect(row).toEqual({ continuity: "fresh", recap: "accepted" });
+    });
+
+    it("leaves a fresh launch that didn't ask blank", async () => {
+      seatWithEarlier();
+      earlierRecord();
+      const result = await service.launchFresh({ seatRef: "dev.impl", fresh: true, reason: "blank restart" });
+      expect(result).toMatchObject({ ok: true, status: "ready" });
+      expect(result).not.toHaveProperty("recap");
+      expect(recapSends()).toHaveLength(0);
+    });
+
+    it("launches fresh without a recap, and says why, when the earlier record is gone", async () => {
+      seatWithEarlier();
+      const result = await service.launchFresh({ seatRef: "dev.impl", fresh: true, recap: true, reason: "start over with a recap" });
+      expect(result).toMatchObject({ ok: true, status: "ready", recap: "none" });
+      expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("No earlier-session recap: the earlier session's record is no longer")]));
+      expect(recapSends()).toHaveLength(0);
+    });
+  });
+
   it("supersedes historically ambiguous dead rows without selecting a continuity source", async () => {
     const seat = seedSeat();
     alive.delete(seat.sessionName);
