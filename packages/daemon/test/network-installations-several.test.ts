@@ -333,6 +333,49 @@ it("a replacement queued behind unenroll sends no code into an ended enrollment"
   expect((await enroll("a.2")).status).toBe(201);
 });
 
+/** A disconnect sent while unenroll waits on the account, for a binding of the network being unenrolled. `accountUp` is
+ *  whether the account answers the unenroll once it's let through. */
+async function disconnectBehindUnenroll(accountUp: boolean) {
+  await enroll("a.1");
+  seat("a@lab");
+  const made = await connect("a@lab", "a");
+  expect(made.status).toBe(201);
+  const started = gate(), finish = gate();
+  const original = account.fetch;
+  rebuild(async (url, init) => {
+    if (new URL(url).pathname.endsWith("/unenroll")) {
+      started.release(); await finish.promise;
+      if (!accountUp) throw new Error("connect ECONNREFUSED");
+    }
+    return original(url, init);
+  });
+  const ending = unenroll("hhalpha");
+  await started.promise;
+  const sent = account.calls.length;
+  const disconnecting = post(`/bindings/${made.data.id}/disconnect`, {});
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  finish.release();
+  const ended = await ending, disconnected = await disconnecting;
+  // From the disconnect on, nothing but the unenroll itself reaches the account (an unreachable account records nothing).
+  const after = account.calls.slice(sent).filter((call) => call !== "POST /api/connector/unenroll");
+  return { ended, disconnected, after };
+}
+
+it("a disconnect queued behind unenroll answers with the account's confirmed end, not a false 502", async () => {
+  const { ended, disconnected, after } = await disconnectBehindUnenroll(true);
+  expect(ended).toMatchObject({ status: 200, data: { account: "confirmed" } });
+  expect(disconnected).toMatchObject({ status: 200, data: { state: "disconnected", accountRemoval: "confirmed" } });
+  expect(after).toEqual([]);
+});
+
+it("a disconnect queued behind an unconfirmed unenroll reports that, not 'run disconnect again'", async () => {
+  const { ended, disconnected, after } = await disconnectBehindUnenroll(false);
+  expect(ended).toMatchObject({ status: 200, data: { account: "unconfirmed" } });
+  // The enrollment is ended, so another disconnect couldn't do more: the account page is the remedy, which status shows.
+  expect(disconnected).toMatchObject({ status: 200, data: { state: "disconnected", accountRemoval: "unconfirmed" } });
+  expect(after).toEqual([]);
+});
+
 it("same-code recovery retries serialize rekeys and retain the account's last accepted key", async () => {
   await enroll("a.1");
   seat("a@lab");

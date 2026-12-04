@@ -525,14 +525,17 @@ export class NetworkInstallationStore {
     if (!installation || accountRemoval(binding, installation.installationId) !== "unconfirmed") return binding;
     const until = this.deadline();
     return inListTurn(installation.id, async () => {
-      // A replace while this waited moved the enrollment to another account installation, which can't drop this name.
+      // Read again in the turn: what ran while this waited decides. Unenrolled: the account's answer to ending the installation
+      // covers this name (removalOf reports it), and its key is gone, so nothing is sent. Replaced: the enrollment moved to
+      // another account installation, which can't drop this name. Already confirmed: nothing to ask.
       const current = this.get(installation.id);
-      if (accountRemoval(binding, current.installationId) !== "unconfirmed") return bindings.get(binding.id)!;
+      const fresh = bindings.get(binding.id)!;
+      if (current.endedAt || accountRemoval(fresh, current.installationId) !== "unconfirmed") return fresh;
       try {
         await this.setParticipants(bindings, current, () => this.listedNames(bindings, current), until);
       } catch (error) {
         throw new NetworkBindingError("account_update_unconfirmed",
-          `${binding.id} is ${binding.state} here, but OpenRig couldn't confirm that the account dropped ${binding.participantName} (${(error as Error).message}). Run \`rig network disconnect ${binding.id}\` again.`, 502);
+          `${fresh.id} is ${fresh.state} here, but OpenRig couldn't confirm that the account dropped ${fresh.participantName} (${(error as Error).message}). Run \`rig network disconnect ${fresh.id}\` again.`, 502);
       }
       return bindings.get(binding.id)!;
     });
