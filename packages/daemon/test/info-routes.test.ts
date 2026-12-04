@@ -35,8 +35,8 @@ describe("GET /api/info", () => {
   const nameOf = async (app: Hono) => ((await (await app.request("/api/info")).json()) as { name: string | null }).name;
 
   it("names this machine by its configured name, else its hostname, else its one rig", async () => {
-    expect(await nameOf(appWith({ name: "Build box", hostname: "vps-a52d1599" }))).toBe("Build box");
-    expect(await nameOf(appWith({ hostname: "vps-a52d1599" }))).toBe("vps-a52d1599");
+    expect(await nameOf(appWith({ name: "Build box", hostname: "lab-box-1" }))).toBe("Build box");
+    expect(await nameOf(appWith({ hostname: "lab-box-1" }))).toBe("lab-box-1");
     expect(await nameOf(appWith({ hostname: "localhost", rigs: ["kernel", "lab"] }))).toBe("lab");
   });
 

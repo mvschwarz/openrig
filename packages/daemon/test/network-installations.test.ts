@@ -166,13 +166,13 @@ describe("the machine name an enroll carries", () => {
   }
 
   it("sends the machine's hostname, while the account still keys it on the host id", async () => {
-    expect(await enrollWith({ hostname: "vps-a52d1599" })).toBe(201);
-    expect(account.enrollNames).toEqual(["vps-a52d1599"]);
+    expect(await enrollWith({ hostname: "lab-box-1" })).toBe(201);
+    expect(account.enrollNames).toEqual(["lab-box-1"]);
     expect(account.instance).toBe("host-a");
   });
 
   it("sends the configured display name before the hostname", async () => {
-    expect(await enrollWith({ hostname: "vps-a52d1599", configured: "Build box" })).toBe(201);
+    expect(await enrollWith({ hostname: "lab-box-1", configured: "Build box" })).toBe(201);
     expect(account.enrollNames).toEqual(["Build box"]);
   });
 

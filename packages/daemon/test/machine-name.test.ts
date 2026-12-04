@@ -5,12 +5,12 @@ const configured = (value: string) => ({ value, source: "file" as const });
 
 describe("the name a person can tell a machine by", () => {
   it("uses the configured display name first", () => {
-    expect(machineName({ setting: configured("Build box"), hostname: "vps-a52d1599", rigNames: ["lab"] })).toBe("Build box");
+    expect(machineName({ setting: configured("Build box"), hostname: "lab-box-1", rigNames: ["lab"] })).toBe("Build box");
   });
 
   it("falls back to the hostname when no name is configured", () => {
-    expect(machineName({ setting: { value: "localhost", source: "default" }, hostname: "vps-a52d1599" })).toBe("vps-a52d1599");
-    expect(machineName({ setting: configured("   "), hostname: " vps-a52d1599 " })).toBe("vps-a52d1599");
+    expect(machineName({ setting: { value: "localhost", source: "default" }, hostname: "lab-box-1" })).toBe("lab-box-1");
+    expect(machineName({ setting: configured("   "), hostname: " lab-box-1 " })).toBe("lab-box-1");
   });
 
   it("falls back to the machine's one rig when the hostname says nothing", () => {
@@ -26,8 +26,8 @@ describe("the name a person can tell a machine by", () => {
   });
 
   it("skips a step whose read fails", () => {
-    expect(thisMachineName({ setting: () => { throw new Error("settings unreadable"); }, rigNames: () => [], hostname: () => "vps-a52d1599" }))
-      .toBe("vps-a52d1599");
+    expect(thisMachineName({ setting: () => { throw new Error("settings unreadable"); }, rigNames: () => [], hostname: () => "lab-box-1" }))
+      .toBe("lab-box-1");
     expect(thisMachineName({ setting: () => null, rigNames: () => { throw new Error("no db"); }, hostname: () => "localhost" })).toBeNull();
   });
 });

@@ -193,11 +193,11 @@ describe("POST /api/hosts/add — the narrow named add seam", () => {
   }
 
   it("GET /api/hosts names a paired machine by the name it gives itself", async () => {
-    const target = await machineTarget({ installRoot: "/opt/openrig", name: "vps-a52d1599" });
+    const target = await machineTarget({ installRoot: "/opt/openrig", name: "lab-box-1" });
     try {
-      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: host-f9a1b2c3\n    transport: http\n    url: http://127.0.0.1:${target.port}\n`);
+      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: host-1a2b3c4d\n    transport: http\n    url: http://127.0.0.1:${target.port}\n`);
       const body = (await (await app.request("/api/hosts", { headers: auth })).json()) as { hosts: Array<Record<string, unknown>> };
-      expect(body.hosts.map((h) => [h.id, h.name])).toEqual([["host-f9a1b2c3", "vps-a52d1599"]]);
+      expect(body.hosts.map((h) => [h.id, h.name])).toEqual([["host-1a2b3c4d", "lab-box-1"]]);
     } finally {
       await target.close();
     }
