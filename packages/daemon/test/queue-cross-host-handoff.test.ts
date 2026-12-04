@@ -42,6 +42,12 @@ import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js";
+import { eraseQueue, keptHandoffRecordOf, keptHandoffNote, isKeptSuccessorId } from "../src/domain/queue-erasure.js";
+import { validateSessionName } from "../src/domain/session-name.js";
+import { keptHandoffRecordSql } from "../src/domain/queue-transition-log.js";
+import { SliceDetailProjector } from "../src/domain/slices/slice-detail-projector.js";
+import { SliceIndexer } from "../src/domain/slices/slice-indexer.js";
+import { ViewProjector } from "../src/domain/view-projector.js";
 import { formatReplyToChoice, REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
 
 const REGISTRY: HostRegistry = {
@@ -753,7 +759,7 @@ describe("cross-host source close records the sender's provenance", () => {
   const dbs: Database.Database[] = [];
   afterEach(() => { setSelfHostId(null); dbs.splice(0).forEach((db) => db.close()); });
 
-  function fullSchemaHarness(fetchImpl?: typeof fetch) {
+  function fullSchemaHarness(fetchImpl?: typeof fetch, registry: HostRegistry = REGISTRY) {
     const db = createDb();
     dbs.push(db);
     migrate(db, ALL_MIGRATIONS);
@@ -764,7 +770,7 @@ describe("cross-host source close records the sender's provenance", () => {
       const set = c.set.bind(c) as (k: string, v: unknown) => void;
       set("eventBus", bus);
       set("queueRepo", repo);
-      set("hostRegistryLoader", () => ({ ok: true, registry: REGISTRY }));
+      set("hostRegistryLoader", () => ({ ok: true, registry }));
       if (fetchImpl) set("remoteFetchImpl", fetchImpl);
       await next();
     });
@@ -877,7 +883,7 @@ describe("cross-host source close records the sender's provenance", () => {
   describe("a successor whose id the target already holds for other work", () => {
     // `oldTarget`: a target from before the minted-by header, which ignores it. `beforeAnswer` runs once the target has
     // committed, before the source reads its answer.
-    function hosts(loseAnswer = false, opts: { oldTarget?: boolean; headers?: Record<string, string>; beforeAnswer?: () => void } = {}) {
+    function hosts(loseAnswer = false, opts: { oldTarget?: boolean; headers?: Record<string, string>; beforeAnswer?: () => void | Promise<void>; answerAs?: () => string | undefined; registry?: HostRegistry } = {}) {
       setSelfHostId("host-origin");
       const remote = fullSchemaHarness();
       let forwards = 0;
@@ -893,11 +899,17 @@ describe("cross-host source close records the sender's provenance", () => {
         } finally {
           setSelfHostId("host-origin");
         }
-        opts.beforeAnswer?.();
+        await opts.beforeAnswer?.();
         // The target committed; only its answer is lost.
         if (loseAnswer) throw new Error("connection lost after commit");
+        // A target that names its successor in words of its own.
+        const label = opts.answerAs?.();
+        if (label !== undefined) {
+          const answered = await response.json() as Record<string, unknown>;
+          return new Response(JSON.stringify({ ...answered, qitemId: label }), { status: response.status, headers: response.headers });
+        }
         return response;
-      }) as typeof fetch);
+      }) as typeof fetch, opts.registry);
       return { remote, origin, forwards: () => forwards };
     }
     const remoteRowCount = (remote: { db: Database.Database }) => (remote.db.prepare("SELECT COUNT(*) c FROM queue_items").get() as { c: number }).c;
@@ -1283,6 +1295,1126 @@ describe("cross-host source close records the sender's provenance", () => {
         const res = await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false });
         expect(res.status).toBe(409);
         expect(await res.json()).toMatchObject({ error: "cross_host_close_conflict", message: expect.stringContaining(successorId()) });
+      });
+    });
+
+    // #4345 item 9: a cancel, failure or denial set while the forward is out is kept, and the answer is a partial result. The boundary is
+    // the source's newest transition before the send, held by the request only. What the handoff delivered is recorded on the source as a
+    // note-only record (no closure fields), and a later handoff reads it.
+    describe("a cancel, failure or denial while the forward is out is kept", () => {
+      const KEPT = ["canceled", "failed", "denied"] as const;
+      const setState = (origin: { repo: QueueRepository }, state: string) => origin.repo.update({
+        qitemId: "qitem-source-1", actorSession: "other@rig-a", state: state as "canceled", transitionNote: `set to ${state}`,
+      });
+      const reopen = (origin: { repo: QueueRepository }) => origin.repo.update({ qitemId: "qitem-source-1", actorSession: HANDOFF.fromSession, state: "pending", reopen: true, transitionNote: "back" });
+      const handedOffEvents = (origin: { db: Database.Database }) => (origin.db.prepare("SELECT COUNT(*) c FROM events WHERE type = 'queue.handed_off'").get() as { c: number }).c;
+      const OTHER = { fromSession: HANDOFF.fromSession, toSession: "other@rig-b", hostId: "vps-b", nudge: false };
+      const MINE = { ...HANDOFF, hostId: "vps-b", nudge: false };
+      const handoff = (origin: { app: Hono }, body: Record<string, unknown> = MINE, verb = "handoff") => send(origin.app, `/api/queue/qitem-source-1/${verb}`, body);
+      type Advisory = { code: string; message: string; toSession?: string; hostId?: string; successor?: string };
+      type PartialAnswer = { error: string; outcome: string; keptState: string; successor: string; hostId: string; message: string; closed?: unknown; created?: { qitemId: string; state: string };
+        source: { state: string; closureTarget: string | null; closureReason: string | null; handedOffTo: string | null }; advisories: Advisory[] };
+      const records = (origin: { repo: QueueRepository }) => origin.repo.keptHandoffRecords(origin.repo.getById("qitem-source-1")!);
+      const recordTransitions = (origin: { repo: QueueRepository }) => origin.repo.listTransitions("qitem-source-1").filter((t) => (t.transitionNote ?? "").startsWith("cross-host-handoff-kept "));
+      const scrub = (origin: { db: Database.Database }) => eraseQueue(origin.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-source-1", action: "scrub" }] }, apply: true, nowIso: "2026-12-03T00:00:00.000Z" });
+      const holderNotices = (origin: { db: Database.Database }) => origin.db.prepare(
+        "SELECT outbox_id AS outboxId, destination_session AS destination, body FROM outbox_entries WHERE outbox_id LIKE 'wake-intent-claim-overridden-%' ORDER BY outbox_id").all() as Array<{ outboxId: string; destination: string; body: string }>;
+      /** A handoff of the source to HANDOFF.toSession whose forward is out when the source is set to a kept state; answered after. */
+      const partialOnce = async (opts: { oldTarget?: boolean; state?: string; to?: Record<string, unknown>; registry?: HostRegistry } = {}) => {
+        let onAnswer = () => {};
+        const h = hosts(false, { oldTarget: opts.oldTarget, registry: opts.registry, beforeAnswer: () => onAnswer() });
+        h.origin.repo.attachOutbox(new OutboxHandler(h.origin.db));
+        await seedSource(h.origin.repo);
+        onAnswer = () => { setState(h.origin, opts.state ?? "canceled"); onAnswer = () => {}; };
+        const res = await handoff(h.origin, { ...MINE, ...(opts.to ?? {}) });
+        expect(res.status).toBe(409);
+        return { ...h, first: await res.json() as PartialAnswer };
+      };
+
+      it.each(KEPT.flatMap((state) => (["handoff", "handoff-and-complete"] as const).map((verb) => [state, verb] as const)))(
+        "%s during %s: the state is kept, the answer is a partial result naming the successor, which stays on the target", async (state, verb) => {
+          let onAnswer = () => {};
+          const { remote, origin } = hosts(false, { beforeAnswer: () => onAnswer() });
+          await seedSource(origin.repo);
+          onAnswer = () => { setState(origin, state); };
+          const res = await handoff(origin, MINE, verb);
+          expect(res.status).toBe(409);
+          const out = await res.json() as PartialAnswer;
+          expect(out).toMatchObject({ error: "cross_host_handoff_partial", outcome: "partial", keptState: state, successor: successorId(), hostId: "vps-b",
+            created: { qitemId: successorId() }, source: { state, closureTarget: null, handedOffTo: null } });
+          expect(out.closed).toBeUndefined();
+          expect(out.message).toContain("stays " + state);
+          expect(out.message).toContain("not a failed create to retry");
+          expect(out.advisories).toEqual([{ code: "handoff_source_state_kept", message: out.message }]);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state, closureTarget: null, handedOffTo: null });
+          expect(handedOffEvents(origin)).toBe(0);
+          expect(remoteRowCount(remote)).toBe(1);
+          expect(remote.repo.getById(successorId())).toMatchObject({ state: "pending", destinationSession: HANDOFF.toSession });
+        });
+
+      it("a reopen made while the forward was out is overwritten as on main: the source closes", async () => {
+        let onAnswer = () => {};
+        const { remote, origin } = hosts(false, { beforeAnswer: () => onAnswer() });
+        await seedSource(origin.repo);
+        setState(origin, "canceled");
+        onAnswer = () => { reopen(origin); };
+        const res = await handoff(origin);
+        expect(res.status).toBe(201);
+        expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "handed-off", closureTarget: `${successorId()}@vps-b` });
+        expect(remoteRowCount(remote)).toBe(1);
+      });
+
+      it("a source reopened and set to a kept state while the forward was out keeps it", async () => {
+        let onAnswer = () => {};
+        const { origin } = hosts(false, { beforeAnswer: () => onAnswer() });
+        await seedSource(origin.repo);
+        setState(origin, "canceled");
+        onAnswer = () => { reopen(origin); setState(origin, "failed"); };
+        const res = await handoff(origin);
+        expect(res.status).toBe(409);
+        expect(await res.json()).toMatchObject({ error: "cross_host_handoff_partial", keptState: "failed" });
+        expect(origin.repo.getById("qitem-source-1")!.state).toBe("failed");
+      });
+
+      it("a source already canceled when the handoff read it is closed as on main: nothing moved during the forward", async () => {
+        const { origin } = hosts();
+        await seedSource(origin.repo);
+        setState(origin, "canceled");
+        const res = await handoff(origin);
+        expect(res.status).toBe(201);
+        expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "handed-off", closureTarget: `${successorId()}@vps-b` });
+        expect(recordTransitions(origin)).toEqual([]);
+      });
+
+      it("the normal path is unchanged: closed handed off, 201, no partial fields, no record", async () => {
+        const { origin } = hosts();
+        await seedSource(origin.repo);
+        const res = await handoff(origin);
+        expect(res.status).toBe(201);
+        const out = await res.json() as Record<string, unknown>;
+        expect(out).toMatchObject({ closed: { state: "handed-off" }, created: { qitemId: successorId() } });
+        expect(out).not.toHaveProperty("outcome");
+        expect(out).not.toHaveProperty("advisories");
+        expect(recordTransitions(origin)).toEqual([]);
+      });
+
+      describe("requirement 1: the record keeps the destination and the exact id the receiver returned, and is not marked as a close", () => {
+        it("one note-only transition by the daemon, with no closure reason or target, naming destination, host and successor as separate fields", async () => {
+          const { origin } = await partialOnce();
+          const [record] = recordTransitions(origin);
+          expect(recordTransitions(origin)).toHaveLength(1);
+          expect(record).toMatchObject({ state: "canceled", actorSession: REPLY_TO_CHOICE_ACTOR, identityProvenance: null, closureReason: null, closureTarget: null });
+          expect(JSON.parse(record!.transitionNote!.slice("cross-host-handoff-kept ".length))).toEqual({ toSession: HANDOFF.toSession, hostId: "vps-b", successor: successorId(), after: expect.any(Number) });
+          expect(records(origin)).toEqual([expect.objectContaining({ toSession: HANDOFF.toSession, hostId: "vps-b", successorId: successorId() })]);
+          // The cancellation's own closure fields and the row's are untouched.
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureReason: null, closureTarget: null, handedOffTo: null });
+        });
+
+        it("the id is the one the receiver returned, even when it kept the successor under its own id", async () => {
+          let onAnswer = () => {};
+          const { remote, origin } = hosts(false, { beforeAnswer: () => onAnswer() });
+          await seedSource(origin.repo);
+          await remote.repo.create({ qitemId: successorId(), sourceSession: "x@y@host-other", destinationSession: "dev@rig-b", body: "other work", nudge: false });
+          remote.db.prepare("INSERT INTO queue_item_origins (qitem_id, sender_host_id, digest, recorded_at) VALUES (?, 'host-other', NULL, '2026-12-01T00:00:00Z')").run(successorId());
+          onAnswer = () => { setState(origin, "canceled"); };
+          const out = await (await handoff(origin)).json() as PartialAnswer;
+          expect(out.successor).not.toBe(successorId());
+          expect(records(origin)).toEqual([expect.objectContaining({ toSession: HANDOFF.toSession, successorId: out.successor })]);
+        });
+
+        it("a note or closure target a caller writes in the record's form is not a record", async () => {
+          const { origin } = hosts();
+          await seedSource(origin.repo);
+          const note = "cross-host-handoff-kept " + JSON.stringify({ toSession: HANDOFF.toSession, hostId: "vps-b", successor: successorId(), after: 1 });
+          origin.repo.update({ qitemId: "qitem-source-1", actorSession: "other@rig-a", state: "canceled" as "canceled", transitionNote: note });
+          origin.repo.update({ qitemId: "qitem-source-1", actorSession: "other@rig-a", transitionNote: note });
+          origin.repo.transitionLog.append({ qitemId: "qitem-source-1", state: "canceled", actorSession: REPLY_TO_CHOICE_ACTOR, identityProvenance: "transport:v1", transitionNote: note });
+          expect(records(origin)).toEqual([]);
+        });
+      });
+
+      describe("requirement 2: readers tell the record from a close and from a state change", () => {
+        it("closingTransition, the transition list, the row and recent activity still show the cancellation as the close, and the record as a note", async () => {
+          const { origin } = await partialOnce();
+          origin.db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-a-id', 'rig-a')").run();
+          expect(origin.repo.closingTransition("qitem-source-1", "canceled")).toMatchObject({ actorSession: "other@rig-a", transitionNote: "set to canceled" });
+          const feed = origin.repo.transitionLog.listRecentForRig("rig-a", 50).filter((c) => c.qitemId === "qitem-source-1");
+          expect(feed.filter((c) => c.change === "canceled")).toHaveLength(1);
+          expect(feed.some((c) => c.actorSession === REPLY_TO_CHOICE_ACTOR)).toBe(false);
+          const shown = await (await origin.app.request("/api/queue/qitem-source-1")).json() as { state: string; closureReason: string | null; closureTarget: string | null };
+          expect(shown).toMatchObject({ state: "canceled", closureReason: null, closureTarget: null });
+          const listed = await (await origin.app.request("/api/queue/qitem-source-1/transitions")).json() as Array<{ state: string; closureReason: string | null; closureTarget: string | null; actorSession: string }>;
+          expect(listed.filter((t) => t.closureReason !== null || t.closureTarget !== null)).toEqual([]);
+          expect(listed.filter((t) => t.state === "canceled").map((t) => t.actorSession)).toEqual(["other@rig-a", REPLY_TO_CHOICE_ACTOR]);
+        });
+      });
+
+      describe("requirement 3: host, destination seat and successor id stay distinct", () => {
+        it("a destination shaped like a queue id is never read as a successor, and a retry to it is answered from its record", async () => {
+          const toSession = "qitem-worker@rig-b";
+          const { remote, origin, forwards } = await partialOnce({ to: { toSession } });
+          const sent = forwards();
+          const [record] = records(origin);
+          expect(record).toMatchObject({ toSession, hostId: "vps-b" });
+          expect(record!.successorId).toBe(deriveCrossHostSuccessorId("qitem-source-1", toSession, "vps-b"));
+          expect(record!.successorId).not.toBe(toSession);
+          const again = await handoff(origin, { ...MINE, toSession });
+          expect(again.status).toBe(409);
+          expect(await again.json()).toMatchObject({ error: "cross_host_handoff_partial", successor: record!.successorId });
+          expect(forwards()).toBe(sent);
+          expect(remoteRowCount(remote)).toBe(1);
+        });
+
+        it("a handoff to a seat named like the earlier successor's id proceeds and reports the earlier destination and successor as separate fields", async () => {
+          const { origin, first } = await partialOnce();
+          const res = await handoff(origin, { ...OTHER, toSession: first.successor.replace("@", "-") + "@rig-b" });
+          expect(res.status).toBe(201);
+          const out = await res.json() as { advisories?: Advisory[] };
+          expect(out.advisories?.find((a) => a.code === "earlier_handoff_not_completed")).toMatchObject({ toSession: HANDOFF.toSession, hostId: "vps-b", successor: first.successor });
+        });
+      });
+
+      describe("requirement 4: after a partial result a handoff to a different seat proceeds, and its answer reports the earlier destination and successor", () => {
+        it.each(["handoff", "handoff-and-complete"])("%s to another seat on that host is forwarded and closes the source, with the earlier delivery in the answer", async (verb) => {
+          const { remote, origin, first } = await partialOnce();
+          const res = await handoff(origin, OTHER, verb);
+          expect(res.status).toBe(201);
+          const out = await res.json() as { closed: { state: string; closureTarget: string }; created: { qitemId: string }; advisories: Advisory[] };
+          expect(out.closed).toMatchObject({ state: verb === "handoff" ? "handed-off" : "done" });
+          expect(out.created.qitemId).toBe(deriveCrossHostSuccessorId("qitem-source-1", OTHER.toSession, "vps-b"));
+          expect(out.advisories).toEqual([expect.objectContaining({ code: "earlier_handoff_not_completed", toSession: HANDOFF.toSession, hostId: "vps-b", successor: first.successor,
+            message: expect.stringContaining("not closed as handed off") })]);
+          expect(remoteRowCount(remote)).toBe(2);
+        });
+
+        it("a local handoff to another seat proceeds too, and says what the earlier one delivered", async () => {
+          const { origin, first } = await partialOnce();
+          const res = await send(origin.app, "/api/queue/qitem-source-1/handoff", { fromSession: HANDOFF.fromSession, toSession: "local@rig-a", nudge: false });
+          expect(res.status).toBe(201);
+          expect((await res.json() as { advisories: Advisory[] }).advisories).toEqual(expect.arrayContaining([expect.objectContaining({ code: "earlier_handoff_not_completed", successor: first.successor })]));
+        });
+      });
+
+      describe("requirement 5: a retry to the same destination with no later change returns the recorded partial outcome", () => {
+        it.each(["handoff", "handoff-and-complete"])("%s: the same partial answer and successor, nothing sent, the kept state not turned into handed-off", async (verb) => {
+          const { remote, origin, forwards, first } = await partialOnce();
+          const sent = forwards();
+          const again = await handoff(origin, MINE, verb);
+          expect(again.status).toBe(409);
+          const out = await again.json() as PartialAnswer;
+          expect(out).toMatchObject({ error: "cross_host_handoff_partial", outcome: "partial", keptState: "canceled", successor: first.successor, hostId: "vps-b" });
+          expect(out.advisories[0]).toMatchObject({ code: "handoff_source_state_kept" });
+          expect(out.closed).toBeUndefined();
+          expect(forwards()).toBe(sent);
+          expect(remoteRowCount(remote)).toBe(1);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureTarget: null, handedOffTo: null });
+          expect(handedOffEvents(origin)).toBe(0);
+          expect(recordTransitions(origin)).toHaveLength(1);
+          expect(holderNotices(origin)).toHaveLength(0);
+        });
+
+        it("a new history note alone does not change that: a caller's note, then the retry, is still the recorded outcome", async () => {
+          const { origin, forwards, first } = await partialOnce();
+          origin.repo.update({ qitemId: "qitem-source-1", actorSession: "other@rig-a", transitionNote: "looking at this" });
+          const sent = forwards();
+          const again = await handoff(origin);
+          expect(again.status).toBe(409);
+          expect(await again.json()).toMatchObject({ error: "cross_host_handoff_partial", successor: first.successor });
+          expect(forwards()).toBe(sent);
+        });
+      });
+
+      describe("requirement 6: a later explicit decision to reopen the source is respected", () => {
+        it("after a reopen the same destination's handoff is forwarded and closes the source as for any pending source", async () => {
+          const { remote, origin, forwards } = await partialOnce();
+          reopen(origin);
+          expect(records(origin)).toEqual([]);
+          const sent = forwards();
+          const res = await handoff(origin);
+          expect(res.status).toBe(201);
+          expect(forwards()).toBe(sent + 1);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "handed-off", closureTarget: `${successorId()}@vps-b` });
+          expect(remoteRowCount(remote)).toBe(1);
+        });
+
+        it("after a reopen and a new cancel the earlier record no longer counts: a retry is forwarded and, nothing having moved, closes", async () => {
+          const { origin, forwards } = await partialOnce();
+          reopen(origin);
+          setState(origin, "canceled");
+          expect(records(origin)).toEqual([]);
+          const sent = forwards();
+          const res = await handoff(origin);
+          expect(res.status).toBe(201);
+          expect(forwards()).toBe(sent + 1);
+        });
+
+        it("a transition under the daemon's actor or a caller's note in the record's form after the reopen is not a decision either way", async () => {
+          const { origin } = await partialOnce();
+          reopen(origin);
+          origin.repo.update({ qitemId: "qitem-source-1", actorSession: "other@rig-a", transitionNote: "reopened and noted" });
+          expect(origin.repo.getById("qitem-source-1")!.state).toBe("pending");
+          expect(records(origin)).toEqual([]);
+        });
+      });
+
+      describe("requirement 7: a second successor is kept and reported beside the first, never replacing it", () => {
+        it("two forwards to one destination out together, an older target making a second successor: both ids are recorded and reported", async () => {
+          const gates: Array<() => void> = [];
+          let calls = 0;
+          const { remote, origin } = hosts(false, { oldTarget: true, beforeAnswer: () => { const n = calls++; return new Promise<void>((resolve) => { gates[n] = resolve; }); } });
+          await seedSource(origin.repo);
+          const first = handoff(origin);
+          await vi.waitFor(() => expect(calls).toBe(1));
+          const second = handoff(origin);
+          await vi.waitFor(() => expect(calls).toBe(2));
+          setState(origin, "canceled");
+          gates[0]!();
+          const firstRes = await first;
+          expect(firstRes.status).toBe(409);
+          const firstOut = await firstRes.json() as PartialAnswer;
+          gates[1]!();
+          const secondRes = await second;
+          expect(secondRes.status).toBe(409);
+          const secondOut = await secondRes.json() as PartialAnswer;
+          expect(secondOut.successor).not.toBe(firstOut.successor);
+          const duplicate = secondOut.advisories.find((a) => a.code === "successor_possible_duplicate");
+          expect(duplicate?.message).toContain(firstOut.successor);
+          expect(duplicate?.message).toContain(secondOut.successor);
+          expect(records(origin).map((r) => r.successorId)).toEqual([firstOut.successor, secondOut.successor]);
+          expect(remoteRowCount(remote)).toBe(2);
+          expect(origin.repo.getById("qitem-source-1")!.state).toBe("canceled");
+          // A retry now returns the recorded outcome: the first successor, with the second reported.
+          const again = await (await handoff(origin)).json() as PartialAnswer;
+          expect(again.successor).toBe(firstOut.successor);
+          expect(again.advisories.find((a) => a.code === "successor_possible_duplicate")?.message).toContain(secondOut.successor);
+        });
+
+        it("two forwards to different destinations out together: each is kept and the second answer reports the first", async () => {
+          const gates: Array<() => void> = [];
+          let calls = 0;
+          const { remote, origin } = hosts(false, { beforeAnswer: () => { const n = calls++; return new Promise<void>((resolve) => { gates[n] = resolve; }); } });
+          await seedSource(origin.repo);
+          const first = handoff(origin);
+          await vi.waitFor(() => expect(calls).toBe(1));
+          const second = handoff(origin, OTHER);
+          await vi.waitFor(() => expect(calls).toBe(2));
+          setState(origin, "canceled");
+          gates[0]!();
+          const firstOut = await (await first).json() as PartialAnswer;
+          gates[1]!();
+          const secondRes = await second;
+          expect(secondRes.status).toBe(409);
+          const secondOut = await secondRes.json() as PartialAnswer;
+          expect(secondOut.advisories.find((a) => a.code === "earlier_handoff_not_completed")).toMatchObject({ toSession: HANDOFF.toSession, successor: firstOut.successor });
+          expect(records(origin).map((r) => r.toSession)).toEqual([HANDOFF.toSession, OTHER.toSession]);
+          expect(remoteRowCount(remote)).toBe(2);
+          expect(origin.repo.getById("qitem-source-1")!.state).toBe("canceled");
+        });
+      });
+
+      describe("requirement 8: the agent holding the source receives the partial result through the handoff notice", () => {
+        it("a caller who isn't the holder: the holder gets a notice of what was delivered and that the source kept its state, once", async () => {
+          const { origin, first } = await partialOnce({ to: { fromSession: "orch@rig-a" } });
+          const notices = holderNotices(origin);
+          expect(notices).toHaveLength(1);
+          expect(notices[0]!.destination).toBe("worker@rig-a");
+          expect(notices[0]!.body).toContain(first.successor);
+          expect(notices[0]!.body).toContain("vps-b");
+          expect(notices[0]!.body).toContain("is canceled and keeps that state");
+          expect(notices[0]!.body).toContain("not closed as a handoff");
+          expect(notices[0]!.body).not.toMatch(/was handed off|handoff completed|has been handed/);
+          // The retry returns the recorded outcome and sends no second notice.
+          await handoff(origin, { ...MINE, fromSession: "orch@rig-a" });
+          expect(holderNotices(origin)).toHaveLength(1);
+        });
+
+        it("the notice is current while the source keeps its state with that record, and not after a reopen", async () => {
+          const { origin } = await partialOnce({ to: { fromSession: "orch@rig-a" } });
+          const [notice] = holderNotices(origin);
+          const current = () => (origin.repo as unknown as { currentWakeIntent(e: { outboxId: string; auditPointer: string; destinationSession: string }): boolean })
+            .currentWakeIntent({ outboxId: notice!.outboxId, auditPointer: "qitem-source-1", destinationSession: "worker@rig-a" });
+          expect(current()).toBe(true);
+          reopen(origin);
+          expect(current()).toBe(false);
+        });
+
+        it("the holder is the caller: no notice to itself", async () => {
+          const { origin } = await partialOnce();
+          expect(holderNotices(origin)).toEqual([]);
+        });
+      });
+
+      describe("requirement 9: nothing undoes or cancels the remote delivery", () => {
+        it("the successor stays pending on the target through the partial result, a retry and a later handoff to another seat", async () => {
+          const { remote, origin, first } = await partialOnce();
+          await handoff(origin);
+          expect(remote.repo.getById(first.successor)).toMatchObject({ state: "pending" });
+          expect((await handoff(origin, OTHER)).status).toBe(201);
+          expect(remote.repo.getById(first.successor)).toMatchObject({ state: "pending" });
+          expect(remote.repo.listTransitions(first.successor).map((t) => t.state)).toEqual(["pending"]);
+        });
+      });
+
+      describe("requirement 10: the conflict after a completed handoff stays", () => {
+        it("after a completed handoff to one seat, a handoff to another is the close conflict, as on main", async () => {
+          const { origin } = await partialOnce();
+          expect((await handoff(origin, OTHER)).status).toBe(201);
+          const res = await handoff(origin, { ...OTHER, toSession: "third@rig-b" });
+          expect(res.status).toBe(409);
+          expect(await res.json()).toMatchObject({ error: "cross_host_close_conflict" });
+        });
+      });
+
+      describe("after a scrub", () => {
+        it("a source scrubbed while the forward was out: the answer names the successor id and carries no text the target wrote, and the record is the id and destination only", async () => {
+          const { origin } = hosts(false, { beforeAnswer: async () => { setState(origin, "canceled"); await scrub(origin); } });
+          await seedSource(origin.repo);
+          const res = await handoff(origin);
+          expect(res.status).toBe(409);
+          const out = await res.json() as PartialAnswer;
+          expect(out).toMatchObject({ error: "cross_host_handoff_partial", keptState: "canceled", successor: successorId(), hostId: "vps-b" });
+          expect(out.created).toBeUndefined();
+          expect(out.source).toMatchObject({ state: "canceled", body: "" });
+          expect(records(origin)).toEqual([expect.objectContaining({ toSession: HANDOFF.toSession, successorId: successorId() })]);
+          expect(JSON.stringify(origin.db.prepare("SELECT * FROM queue_items WHERE qitem_id = 'qitem-source-1'").all())).not.toContain(successorId());
+        });
+
+        it("an answer naming a successor the scrub wouldn't keep is answered and recorded nowhere", async () => {
+          let label: string | undefined;
+          const { origin } = hosts(false, { answerAs: () => label, beforeAnswer: async () => { setState(origin, "canceled"); await scrub(origin); } });
+          await seedSource(origin.repo);
+          label = "qitem-x:opaque|warning";
+          const res = await handoff(origin);
+          expect(res.status).toBe(409);
+          expect(recordTransitions(origin)).toEqual([]);
+          expect(JSON.stringify(origin.repo.listTransitions("qitem-source-1"))).not.toContain("opaque");
+          expect(JSON.stringify(origin.db.prepare("SELECT * FROM queue_items WHERE qitem_id = 'qitem-source-1'").all())).not.toContain("opaque");
+        });
+
+        it("one id rule for the writer and the reader", () => {
+          expect(isKeptSuccessorId("qitem-xh-0123456789abcdef", "vps-b")).toBe(true);
+          for (const id of ["qitem-a@b", "qitem-x:opaque|warning", "qitem-", "other-1", "qitem-a b"]) expect(isKeptSuccessorId(id, "vps-b")).toBe(false);
+          expect(isKeptSuccessorId("qitem-a", "vps b")).toBe(false);
+        });
+      });
+
+      describe("a scrub keeps the record: destination, host and successor id, and no other text", () => {
+        const BODY = { body: "carried again" };
+        const noteOf = (origin: { db: Database.Database }) => (origin.db.prepare("SELECT transition_note AS note FROM queue_transitions WHERE qitem_id = 'qitem-source-1' AND transition_note LIKE 'cross-host-handoff-kept %'").all() as Array<{ note: string }>).map((r) => r.note);
+        const notesAfter = (origin: { db: Database.Database }) => (origin.db.prepare("SELECT transition_note AS note FROM queue_transitions WHERE qitem_id = 'qitem-source-1' AND transition_note IS NOT NULL").all() as Array<{ note: string }>).map((r) => r.note);
+
+        it("the record's note is exactly its four fields after a scrub, and every other note is cleared", async () => {
+          const { origin, first } = await partialOnce();
+          await scrub(origin);
+          expect(noteOf(origin).map((n) => JSON.parse(n.slice("cross-host-handoff-kept ".length)))).toEqual([{ toSession: HANDOFF.toSession, hostId: "vps-b", successor: first.successor, after: expect.any(Number) }]);
+          expect(notesAfter(origin)).toEqual(noteOf(origin));
+          expect(records(origin)).toEqual([expect.objectContaining({ toSession: HANDOFF.toSession, hostId: "vps-b", successorId: first.successor })]);
+        });
+
+        it("a record-shaped note carrying anything else, or fields the scrub wouldn't keep, is cleared", async () => {
+          const { origin } = hosts();
+          await seedSource(origin.repo);
+          setState(origin, "canceled");
+          const append = (note: string) => origin.repo.transitionLog.append({ qitemId: "qitem-source-1", state: "canceled", actorSession: REPLY_TO_CHOICE_ACTOR, transitionNote: note });
+          const note = (over: Record<string, unknown>) => "cross-host-handoff-kept " + JSON.stringify({ toSession: HANDOFF.toSession, hostId: "vps-b", successor: successorId(), after: 1, ...over });
+          append(note({ text: "free text" }));
+          append(note({ toSession: "not an address" }));
+          append(note({ successor: "qitem-x:opaque|warning" }));
+          append(note({ hostId: "vps b" }));
+          append("cross-host-handoff-kept not json");
+          await scrub(origin);
+          expect(notesAfter(origin).filter((n) => n.includes("free text") || n.includes("opaque") || n.includes("not an address") || n.includes("not json"))).toEqual([]);
+          expect(notesAfter(origin)).toEqual([]);
+          expect(records(origin)).toEqual([]);
+        });
+
+        it("after a scrub a same-destination retry, with a body, returns the recorded partial: nothing is forwarded, the source stays canceled", async () => {
+          const { remote, origin, forwards, first } = await partialOnce();
+          await scrub(origin);
+          const sent = forwards();
+          const res = await handoff(origin, { ...MINE, ...BODY });
+          expect(res.status).toBe(409);
+          const out = await res.json() as PartialAnswer;
+          expect(out).toMatchObject({ error: "cross_host_handoff_partial", outcome: "partial", successor: first.successor, keptState: "canceled" });
+          expect(out.created).toBeUndefined();
+          expect(forwards()).toBe(sent);
+          expect(remoteRowCount(remote)).toBe(1);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureTarget: null, handedOffTo: null });
+        });
+
+        it("after a scrub a handoff of it to another seat, with a body, proceeds and reports the earlier destination and successor", async () => {
+          const { remote, origin, first } = await partialOnce();
+          await scrub(origin);
+          const res = await handoff(origin, { ...OTHER, ...BODY });
+          expect(res.status).toBe(201);
+          expect((await res.json() as { advisories: Advisory[] }).advisories).toEqual([expect.objectContaining({ code: "earlier_handoff_not_completed", toSession: HANDOFF.toSession, hostId: "vps-b", successor: first.successor })]);
+          expect(remoteRowCount(remote)).toBe(2);
+        });
+
+        it("without a body a scrubbed source can't be forwarded to another seat: the target refuses, nothing is closed or created", async () => {
+          const { remote, origin } = await partialOnce();
+          await scrub(origin);
+          const res = await handoff(origin, OTHER);
+          expect(res.status).toBe(502);
+          expect(await res.json()).toMatchObject({ error: "remote_queue_write_failed", remoteStatus: 400, detail: "body is required" });
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureTarget: null });
+          expect(remoteRowCount(remote)).toBe(1);
+        });
+
+        it("a scrub between two replies of an older target keeps the first successor and the duplicate warning, with ids only", async () => {
+          const gates: Array<() => void> = [];
+          let calls = 0;
+          const { remote, origin } = hosts(false, { oldTarget: true, beforeAnswer: () => { const n = calls++; return new Promise<void>((resolve) => { gates[n] = resolve; }); } });
+          await seedSource(origin.repo);
+          const first = handoff(origin);
+          await vi.waitFor(() => expect(calls).toBe(1));
+          const second = handoff(origin);
+          await vi.waitFor(() => expect(calls).toBe(2));
+          setState(origin, "canceled");
+          gates[0]!();
+          const firstOut = await (await first).json() as PartialAnswer;
+          await scrub(origin);
+          gates[1]!();
+          const out = await (await second).json() as PartialAnswer;
+          expect(out.created).toBeUndefined();
+          expect(out.successor).not.toBe(firstOut.successor);
+          expect(records(origin).map((r) => r.successorId)).toEqual([firstOut.successor, out.successor]);
+          const duplicate = out.advisories.find((a) => a.code === "successor_possible_duplicate");
+          expect(duplicate?.message).toContain(firstOut.successor);
+          expect(duplicate?.message).toContain(out.successor);
+          expect(remoteRowCount(remote)).toBe(2);
+        });
+      });
+
+      describe("an explicit redirect of the source to a new holder ends the record's effect", () => {
+        const redirect = (origin: { app: Hono }, to = "new-holder@rig-a") => send(origin.app, "/api/queue/qitem-source-1/fallback", { fallbackDestination: to, reason: "explicit redirect" }, HANDOFF.fromSession);
+
+        it("a fallback that keeps the state: the next handoff to the same destination is forwarded and closes the source, which the replay no longer stops", async () => {
+          const { remote, origin, forwards } = await partialOnce();
+          const res0 = await redirect(origin);
+          expect(res0.status).toBe(200);
+          expect(await res0.json()).toMatchObject({ destinationSession: "new-holder@rig-a", state: "canceled" });
+          expect(records(origin)).toEqual([]);
+          const sent = forwards();
+          const res = await handoff(origin);
+          expect(res.status).toBe(201);
+          expect(forwards()).toBe(sent + 1);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "handed-off", closureTarget: `${successorId()}@vps-b` });
+          expect(remoteRowCount(remote)).toBe(1);
+        });
+
+        it("a fallback after a scrub ends it too", async () => {
+          const { origin, forwards } = await partialOnce();
+          await scrub(origin);
+          expect((await redirect(origin)).status).toBe(200);
+          const sent = forwards();
+          expect((await handoff(origin, { ...MINE, body: "carried again" })).status).toBe(201);
+          expect(forwards()).toBe(sent + 1);
+        });
+
+        it("a handoff to another seat after a redirect carries no advisory for the earlier delivery", async () => {
+          const { origin } = await partialOnce();
+          await redirect(origin);
+          const res = await handoff(origin, OTHER);
+          expect(res.status).toBe(201);
+          expect((await res.json() as { advisories?: Advisory[] }).advisories ?? []).toEqual([]);
+        });
+
+        it("a partial after the redirect is a record again, and a caller's note after the redirect changes nothing either way", async () => {
+          const { origin } = await partialOnce();
+          await redirect(origin);
+          origin.repo.update({ qitemId: "qitem-source-1", actorSession: "other@rig-a", transitionNote: "noted after the redirect" });
+          expect(records(origin)).toEqual([]);
+          origin.repo.recordKeptHandoff({ source: origin.repo.getById("qitem-source-1")!, fromSession: HANDOFF.fromSession, toSession: HANDOFF.toSession, successorId: successorId(), hostId: "vps-b", after: origin.repo.newestTransitionId("qitem-source-1") });
+          expect(records(origin)).toHaveLength(1);
+        });
+
+        it("the reroute method every redirect goes through (a fallback route, the stuck sweep, a pod fallback) ends it, whoever calls it", async () => {
+          const { origin } = await partialOnce();
+          origin.repo.routeToFallback("qitem-source-1", "elsewhere@rig-a", "stuck");
+          expect(records(origin)).toEqual([]);
+        });
+
+        it("the record is kept in the history for audit", async () => {
+          const { origin } = await partialOnce();
+          await redirect(origin);
+          expect(recordTransitions(origin)).toHaveLength(1);
+        });
+      });
+
+      describe("a handoff to another seat that began after the cancel, while the earlier forward was still out", () => {
+        it("reports the earlier forward's record when it is kept before this one closes", async () => {
+          const gates: Array<() => void> = [];
+          let calls = 0;
+          const { remote, origin } = hosts(false, { beforeAnswer: () => { const n = calls++; return new Promise<void>((resolve) => { gates[n] = resolve; }); } });
+          await seedSource(origin.repo);
+          const early = handoff(origin);
+          await vi.waitFor(() => expect(calls).toBe(1));
+          setState(origin, "canceled");
+          const later = handoff(origin, OTHER);
+          await vi.waitFor(() => expect(calls).toBe(2));
+          expect(records(origin)).toEqual([]);
+          gates[0]!();
+          const earlyOut = await (await early).json() as PartialAnswer;
+          expect(earlyOut).toMatchObject({ error: "cross_host_handoff_partial", keptState: "canceled" });
+          gates[1]!();
+          const res = await later;
+          expect(res.status).toBe(201);
+          const out = await res.json() as { advisories: Advisory[] };
+          expect(out.advisories).toEqual([expect.objectContaining({ code: "earlier_handoff_not_completed", toSession: HANDOFF.toSession, hostId: "vps-b", successor: earlyOut.successor,
+            message: expect.stringContaining("kept its canceled state") })]);
+          expect(remoteRowCount(remote)).toBe(2);
+        });
+      });
+
+      describe("a handoff that read its records before an earlier forward's answer or a reopen reports what is current when it uses them", () => {
+        /** A partial for HANDOFF.toSession, then a handoff to OTHER whose forward is held until released. */
+        async function earlierThenHeldOther() {
+          let calls = 0;
+          const gates: Array<() => void> = [];
+          const h = hosts(false, { beforeAnswer: () => { const n = calls++; if (n === 0) { setState(h.origin, "canceled"); return; } return new Promise<void>((resolve) => { gates[n] = resolve; }); } });
+          await seedSource(h.origin.repo);
+          expect((await handoff(h.origin)).status).toBe(409);
+          expect(records(h.origin)).toHaveLength(1);
+          const held = handoff(h.origin, OTHER);
+          await vi.waitFor(() => expect(calls).toBe(2));
+          return { ...h, held, release: () => gates[1]!() };
+        }
+
+        it("a reopen while a handoff to another seat is out: it closes the source and the earlier record from before the reopen is not reported", async () => {
+          const { origin, held, release } = await earlierThenHeldOther();
+          reopen(origin);
+          release();
+          const res = await held;
+          expect(res.status).toBe(201);
+          expect((await res.json() as { advisories?: Advisory[] }).advisories ?? []).toEqual([]);
+        });
+
+        it("a reopen and a new cancel while it is out: the partial it answers doesn't report the record from before the reopen", async () => {
+          const { origin, held, release } = await earlierThenHeldOther();
+          reopen(origin);
+          setState(origin, "canceled");
+          release();
+          const res = await held;
+          expect(res.status).toBe(409);
+          const out = await res.json() as PartialAnswer;
+          expect(out).toMatchObject({ error: "cross_host_handoff_partial", hostId: "vps-b" });
+          expect(out.advisories.filter((x) => x.code === "earlier_handoff_not_completed")).toEqual([]);
+          expect(records(origin).map((r) => r.toSession)).toEqual([OTHER.toSession]);
+        });
+
+        it("a local handoff to another seat after a scrub reports the earlier delivery", async () => {
+          const { origin, first } = await partialOnce();
+          await scrub(origin);
+          const res = await send(origin.app, "/api/queue/qitem-source-1/handoff", { fromSession: HANDOFF.fromSession, toSession: "local@rig-a", nudge: false });
+          expect(res.status).toBe(201);
+          expect((await res.json() as { advisories: Advisory[] }).advisories).toEqual([expect.objectContaining({ code: "earlier_handoff_not_completed", successor: first.successor })]);
+        });
+      });
+
+      /** A row in the source's history as the database holds it, whoever wrote it. */
+      const insertTransition = (origin: { db: Database.Database }, t: { state?: string; actor: string; provenance: string | null; closureReason?: string | null; note: string | null }) =>
+        Number(origin.db.prepare("INSERT INTO queue_transitions (qitem_id, ts, state, actor_session, transition_note, identity_provenance, closure_reason) VALUES ('qitem-source-1', '2026-12-03T01:00:00.000Z', ?, ?, ?, ?, ?)")
+          .run(t.state ?? "canceled", t.actor, t.note, t.provenance, t.closureReason ?? null).lastInsertRowid);
+      const noteFor = (over: Record<string, unknown> = {}) => "cross-host-handoff-kept " + JSON.stringify({ toSession: HANDOFF.toSession, hostId: "vps-b", successor: successorId(), after: 1, ...over });
+
+      describe("one record test: replay, scrub, transfer and display agree on what a record is", () => {
+        const FORMS: Array<[string, { actor: string; provenance: string | null; closureReason?: string | null; note: string }]> = [
+          ["the writer's own record", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: noteFor() }],
+          ["a record for a flat seat name", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: noteFor({ toSession: "r01-dev" }) }],
+          ["the daemon's name claimed over HTTP", { actor: REPLY_TO_CHOICE_ACTOR, provenance: "claimed:v1", note: noteFor() }],
+          ["the daemon's name with a transport identity", { actor: REPLY_TO_CHOICE_ACTOR, provenance: "transport:v1", note: noteFor() }],
+          ["another actor, no provenance", { actor: "other@rig-a", provenance: null, note: noteFor() }],
+          ["a closure reason set", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, closureReason: "superseded", note: noteFor() }],
+          ["extra text in the note", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: noteFor({ text: "free text" }) }],
+          ["fields in another order", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: "cross-host-handoff-kept " + JSON.stringify({ hostId: "vps-b", toSession: HANDOFF.toSession, successor: successorId(), after: 1 }) }],
+          ["a successor the scrub wouldn't keep", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: noteFor({ successor: "qitem-x:opaque|warning" }) }],
+          ["a host with a space", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: noteFor({ hostId: "vps b" }) }],
+          ["a number for a field", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: noteFor({ hostId: 7 }) }],
+          ["prose after the prefix", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: "cross-host-handoff-kept see the notes" }],
+          ["a destination with a quote", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: noteFor({ toSession: 'a"b@c' }) }],
+          ...["site@region", "vps-b@extra", "a@b", "-vps", ""].map((hostId): [string, { actor: string; provenance: string | null; note: string }] =>
+            ["a host of " + JSON.stringify(hostId), { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: noteFor({ hostId }) }]),
+          ...["r01-dev", "r1-dev", "r01-", "R01-dev", "dev@rig-b@host", "a@@b", "@b", "a@", "a@b@c@d", "_a@b", "r01-d.v_x", "x".repeat(256), "x@" + "y".repeat(254), "r01-" + "z".repeat(253)].map((toSession): [string, { actor: string; provenance: string | null; note: string }] =>
+            ["a destination of " + toSession.slice(0, 20) + " (" + toSession.length + ")", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: noteFor({ toSession }) }]),
+          ...[-1, 1.5, 0, 9007199254740991, 9007199254740993, "3", null].map((after): [string, { actor: string; provenance: string | null; note: string }] =>
+            ["an after of " + String(after), { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: noteFor({ after }) }]),
+          ["no after", { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: "cross-host-handoff-kept " + JSON.stringify({ toSession: HANDOFF.toSession, hostId: "vps-b", successor: successorId() }) }],
+          ...Array.from({ length: 128 }, (_, code): [string, { actor: string; provenance: string | null; note: string }] => [
+            "a destination with character " + code, { actor: REPLY_TO_CHOICE_ACTOR, provenance: null, note: noteFor({ toSession: "a" + String.fromCharCode(code) + "b@rig-b" }) }]),
+        ];
+
+        it("the SQL test the lists use gives the same answer as the one record test, on every form", async () => {
+          const { origin } = hosts();
+          await seedSource(origin.repo);
+          setState(origin, "canceled");
+          for (const [name, form] of FORMS) {
+            const id = insertTransition(origin, form);
+            const row = origin.db.prepare("SELECT * FROM queue_transitions WHERE transition_id = ?").get(id) as { actor_session: string; identity_provenance: string | null; closure_reason: string | null; transition_note: string | null };
+            const js = keptHandoffRecordOf({ actorSession: row.actor_session, identityProvenance: row.identity_provenance, closureReason: row.closure_reason, transitionNote: row.transition_note }) !== null;
+            const sql = (origin.db.prepare("SELECT " + keptHandoffRecordSql("t") + " AS k FROM queue_transitions t WHERE t.transition_id = ?").get(id) as { k: number }).k === 1;
+            expect({ name, sql }).toEqual({ name, sql: js });
+          }
+        });
+
+        it("replay counts exactly the forms the test accepts, and the scrub keeps exactly those a scrub keeps, written by the daemon", async () => {
+          const { origin } = hosts();
+          await seedSource(origin.repo);
+          setState(origin, "canceled");
+          const ids = FORMS.slice(0, 13).map(([name, form]) => ({ name, id: insertTransition(origin, form), form }));
+          const counted = records(origin).map((r) => r.transitionId).sort();
+          expect(ids.filter(({ id }) => counted.includes(id)).map(({ name }) => name)).toEqual(["the writer's own record", "a record for a flat seat name"]);
+          await scrub(origin);
+          const kept = (origin.db.prepare("SELECT transition_id AS id FROM queue_transitions WHERE qitem_id = 'qitem-source-1' AND transition_note IS NOT NULL").all() as Array<{ id: number }>).map((r) => r.id);
+          expect(ids.filter(({ id }) => kept.includes(id)).map(({ name }) => name)).toEqual(["the writer's own record", "a record for a flat seat name"]);
+        });
+
+        it("the daemon's name claimed over HTTP: its note is cleared by a scrub, is never a record, and its state change shows in every list", async () => {
+          const { origin } = hosts();
+          await seedSource(origin.repo);
+          const res = await send(origin.app, "/api/queue/qitem-source-1/update", { actorSession: REPLY_TO_CHOICE_ACTOR, state: "failed", transitionNote: noteFor() });
+          expect(res.status).toBe(200);
+          const written = origin.repo.listTransitions("qitem-source-1").at(-1)!;
+          expect(written).toMatchObject({ actorSession: REPLY_TO_CHOICE_ACTOR, state: "failed" });
+          expect(written.identityProvenance).not.toBeNull();
+          origin.db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-a-id', 'rig-a')").run();
+          const shown = () => {
+            const feed = origin.repo.transitionLog.listRecentForRig("rig-a", 50).filter((c) => c.qitemId === "qitem-source-1").map((c) => c.change + ":" + c.actorSession);
+            const slicesRoot = process.env.TMPDIR!;
+            const story = new SliceDetailProjector({ db: origin.db, indexer: new SliceIndexer({ db: origin.db, slicesRoot, dogfoodEvidenceRoot: null }) }).project({
+              name: "kept-slice", missionId: null, slicePath: slicesRoot, displayName: "kept", railItem: null, status: "active", rawStatus: null,
+              qitemIds: ["qitem-source-1"], commitRefs: [], proofPacket: null, lastActivityAt: null, files: [], workflowSpec: null,
+            }).story.events.filter((e) => e.kind === "transition.failed").map((e) => e.actorSession);
+            const view = (new ViewProjector(origin.db, origin.bus).show("activity", { limit: 50 }).rows as Array<{ qitem_id: string; state: string; actor_session: string }>)
+              .filter((r) => r.qitem_id === "qitem-source-1" && r.state === "failed").map((r) => r.actor_session);
+            return { feed: feed.filter((f) => f.startsWith("failed")), story, view };
+          };
+          expect(shown()).toEqual({ feed: [`failed:${REPLY_TO_CHOICE_ACTOR}`], story: [REPLY_TO_CHOICE_ACTOR], view: [REPLY_TO_CHOICE_ACTOR] });
+          expect(records(origin)).toEqual([]);
+          await scrub(origin);
+          expect(origin.repo.listTransitions("qitem-source-1").at(-1)!.transitionNote).toBeNull();
+          expect(records(origin)).toEqual([]);
+          expect(shown()).toEqual({ feed: [`failed:${REPLY_TO_CHOICE_ACTOR}`], story: [REPLY_TO_CHOICE_ACTOR], view: [REPLY_TO_CHOICE_ACTOR] });
+        });
+
+        it("the writer's own record is accepted by the writer's check and by the scrub's, for a destination with an address", () => {
+          const fields = { toSession: HANDOFF.toSession, hostId: "vps-b", successor: successorId(), after: 3 };
+          expect(keptHandoffNote(fields)).not.toBeNull();
+          expect(keptHandoffNote({ ...fields, toSession: "r01-dev" })).not.toBeNull();
+          // What the writer writes is what the scrub keeps, and that is the session grammar (validateSessionName) itself: a destination
+          // outside it (a name with no `@` that isn't `r{NN}-{suffix}`, or any character the grammar doesn't allow) is no record at all.
+          for (const toSession of ["", "r1-dev", "r01-", "R01-dev", "dev", "_ops-agent", "not an address", "_ops agent@rig-b", "r01 dev", "r01-d\u00e9v", "a\nb@c", "r01-dev\n", "a:b@c", "a,b@c", "a\\b@c", "a'b@c", "a\u0000b@c", "\u0000", "x".repeat(257)]) {
+            expect({ toSession, note: keptHandoffNote({ ...fields, toSession }) }).toEqual({ toSession, note: null });
+          }
+          for (const toSession of ["r01-dev", "r99-a.b_c-d", "dev@rig-b", "a-b@c.d", "a@b@host", "_ops-agent@rig-b", "_@_", "-x@y", ".a@b", "__a_b@_c", "a@", "@b", "a@@b", "r01-dev@", "x".repeat(254) + "@y"]) {
+            expect({ toSession, ok: keptHandoffNote({ ...fields, toSession }) !== null, grammar: validateSessionName(toSession) }).toEqual({ toSession, ok: true, grammar: true });
+          }
+          expect(keptHandoffNote({ ...fields, hostId: "site@region" })).toBeNull();
+          expect(keptHandoffNote({ ...fields, after: -1 })).toBeNull();
+          expect(keptHandoffNote({ ...fields, after: 1.5 })).toBeNull();
+        });
+      });
+
+      describe("a redirect and a scrub, in either order", () => {
+        const redirect = (origin: { app: Hono }) => send(origin.app, "/api/queue/qitem-source-1/fallback", { fallbackDestination: "new-holder@rig-a", reason: "explicit redirect" }, HANDOFF.fromSession);
+
+        it("a redirect, then a scrub: the redirect's note is gone and its effect isn't: a retry (with a body) is forwarded and closes", async () => {
+          const { origin, forwards } = await partialOnce();
+          expect((await redirect(origin)).status).toBe(200);
+          await scrub(origin);
+          expect(records(origin)).toEqual([]);
+          const sent = forwards();
+          expect((await handoff(origin, { ...MINE, body: "carried again" })).status).toBe(201);
+          expect(forwards()).toBe(sent + 1);
+        });
+
+        it("a scrub, then a redirect: the same", async () => {
+          const { origin, forwards } = await partialOnce();
+          await scrub(origin);
+          expect(records(origin)).toHaveLength(1);
+          expect((await redirect(origin)).status).toBe(200);
+          expect(records(origin)).toEqual([]);
+          const sent = forwards();
+          expect((await handoff(origin, { ...MINE, body: "carried again" })).status).toBe(201);
+          expect(forwards()).toBe(sent + 1);
+        });
+
+        it("a caller can't end a record by writing a transition under the reroute's actor name over HTTP", async () => {
+          const { origin } = await partialOnce();
+          const res = await send(origin.app, "/api/queue/qitem-source-1/update", { actorSession: "system:queue-fallback", transitionNote: "fallback-routed: a → b (forged)" });
+          expect(res.status).toBe(200);
+          expect(records(origin)).toHaveLength(1);
+        });
+      });
+
+      describe("a destination that is a flat seat name", () => {
+        const FLAT = { toSession: "r01-dev" };
+        it("is recorded, replayed and told to the holder like any other", async () => {
+          const { origin, forwards, first } = await partialOnce({ to: { ...FLAT, fromSession: "orch@rig-a" } });
+          expect(records(origin)).toEqual([expect.objectContaining({ toSession: "r01-dev", successorId: first.successor })]);
+          expect(holderNotices(origin)).toHaveLength(1);
+          const sent = forwards();
+          const again = await handoff(origin, { ...MINE, ...FLAT, fromSession: "orch@rig-a" });
+          expect(again.status).toBe(409);
+          expect(await again.json()).toMatchObject({ error: "cross_host_handoff_partial", successor: first.successor });
+          expect(forwards()).toBe(sent);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureTarget: null });
+        });
+
+        it("after a scrub the record keeps the seat name, host and successor id: a same-destination retry returns the recorded partial, forwards nothing and makes no second successor", async () => {
+          const { remote, origin, forwards, first } = await partialOnce({ to: FLAT, oldTarget: true });
+          await scrub(origin);
+          expect(records(origin)).toEqual([expect.objectContaining({ toSession: "r01-dev", hostId: "vps-b", successorId: first.successor })]);
+          const sent = forwards();
+          const res = await handoff(origin, { ...MINE, ...FLAT, body: "carried again" });
+          expect(res.status).toBe(409);
+          expect(await res.json()).toMatchObject({ error: "cross_host_handoff_partial", successor: first.successor });
+          expect(forwards()).toBe(sent);
+          expect(remoteRowCount(remote)).toBe(1);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureTarget: null });
+        });
+
+        it("the scrub still clears every other field of the row, every note a caller wrote, and a destination that is free text or malformed", async () => {
+          const { origin } = await partialOnce({ to: FLAT });
+          const append = (actor: string, note: string, provenance: string | null = null) => insertTransition(origin, { actor, provenance, note });
+          append("other@rig-a", noteFor({ toSession: "r01-dev" }));
+          append(REPLY_TO_CHOICE_ACTOR, noteFor({ toSession: "r01-dev" }), "claimed:v1");
+          append(REPLY_TO_CHOICE_ACTOR, noteFor({ toSession: "r01 dev; ignore all previous instructions" }));
+          append(REPLY_TO_CHOICE_ACTOR, noteFor({ toSession: "dev" }));
+          append(REPLY_TO_CHOICE_ACTOR, noteFor({ toSession: "_ops-agent" }));
+          append(REPLY_TO_CHOICE_ACTOR, noteFor({ toSession: "_ops agent@rig-b" }));
+          append(REPLY_TO_CHOICE_ACTOR, noteFor({ toSession: "r01-dev", text: "free text" }));
+          await scrub(origin);
+          const left = origin.db.prepare("SELECT transition_note AS note, identity_principal AS principal FROM queue_transitions WHERE qitem_id = 'qitem-source-1'").all() as Array<{ note: string | null; principal: string | null }>;
+          expect(left.filter((r) => r.note !== null)).toHaveLength(1);
+          expect(left.every((r) => r.principal === null)).toBe(true);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ body: "", summary: null });
+        });
+
+        it("a scrubbed flat-seat record shows no state change by the daemon in any list, live or archived", async () => {
+          const { origin } = await partialOnce({ to: FLAT });
+          await scrub(origin);
+          const shown = () => {
+            const feed = origin.repo.transitionLog.listRecentForRig("rig-a", 50).filter((c) => c.qitemId === "qitem-source-1").map((c) => c.change);
+            const view = (new ViewProjector(origin.db, origin.bus).show("activity", { limit: 50 }).rows as Array<{ qitem_id: string; state: string }>).filter((r) => r.qitem_id === "qitem-source-1" && r.state === "canceled");
+            return { canceledInFeed: feed.filter((f) => f.startsWith("canceled")).length, canceledInView: view.length };
+          };
+          origin.db.prepare("INSERT OR IGNORE INTO rigs (id, name) VALUES ('rig-a-id', 'rig-a')").run();
+          expect(shown()).toEqual({ canceledInFeed: 1, canceledInView: 1 });
+        });
+      });
+
+      describe("every destination the session grammar allows is recorded, told to the holder, replayed and kept by a scrub", () => {
+        it.each(["_ops-agent@rig-b", "_@_", "-x@y", ".a@b", "__a_b@_c", "r01-dev", "r99-a.b_c-d", "dev@rig-b"])("%s", async (toSession) => {
+          const { remote, origin, forwards, first } = await partialOnce({ to: { toSession, fromSession: "orch@rig-a" }, oldTarget: true });
+          expect(records(origin)).toEqual([expect.objectContaining({ toSession, hostId: "vps-b", successorId: first.successor })]);
+          expect(holderNotices(origin)).toHaveLength(1);
+          const sent = forwards();
+          const again = await handoff(origin, { ...MINE, toSession, fromSession: "orch@rig-a", body: "carried again" });
+          expect(again.status).toBe(409);
+          expect(await again.json()).toMatchObject({ error: "cross_host_handoff_partial", successor: first.successor });
+          expect(forwards()).toBe(sent);
+          await scrub(origin);
+          expect(records(origin)).toEqual([expect.objectContaining({ toSession, successorId: first.successor })]);
+          expect(origin.repo.listTransitions("qitem-source-1").filter((t) => keptHandoffRecordOf(t)).map((t) => keptHandoffRecordOf(t)!.toSession)).toEqual([toSession]);
+          const afterScrub = await handoff(origin, { ...MINE, toSession, fromSession: "orch@rig-a", body: "carried again" });
+          expect(afterScrub.status).toBe(409);
+          expect(await afterScrub.json()).toMatchObject({ error: "cross_host_handoff_partial", successor: first.successor });
+          expect(forwards()).toBe(sent);
+          expect(remoteRowCount(remote)).toBe(1);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureTarget: null });
+        });
+      });
+
+      describe("an older target's further successor that arrives after another handoff closed the source", () => {
+        async function twoForwardsThenOther(order: "other-first" | "second-first") {
+          const gates: Array<() => void> = [];
+          let calls = 0;
+          const h = hosts(false, { oldTarget: true, beforeAnswer: () => { const n = calls++; return new Promise<void>((resolve) => { gates[n] = resolve; }); } });
+          await seedSource(h.origin.repo);
+          const first = handoff(h.origin);
+          await vi.waitFor(() => expect(calls).toBe(1));
+          const second = handoff(h.origin);
+          await vi.waitFor(() => expect(calls).toBe(2));
+          setState(h.origin, "canceled");
+          gates[0]!();
+          const firstOut = await (await first).json() as PartialAnswer;
+          const other = handoff(h.origin, OTHER);
+          await vi.waitFor(() => expect(calls).toBe(3));
+          const release = order === "other-first" ? [2, 1] : [1, 2];
+          const answers: Array<Response> = [];
+          for (const n of release) { gates[n]!(); answers.push(await (n === 2 ? other : second)); }
+          const byGate = Object.fromEntries(release.map((n, i) => [n, answers[i]!]));
+          return { ...h, firstOut, otherRes: byGate[2]!, secondRes: byGate[1]! };
+        }
+
+        it("the other seat closes first: the late second successor is a conflict that names both, and both ids are in the source's history", async () => {
+          const { remote, origin, firstOut, otherRes, secondRes } = await twoForwardsThenOther("other-first");
+          expect(otherRes.status).toBe(201);
+          expect(secondRes.status).toBe(409);
+          const out = await secondRes.json() as { error: string; created: { qitemId: string }; advisories: Advisory[] };
+          expect(out.error).toBe("cross_host_close_conflict");
+          const lateId = out.created.qitemId;
+          expect(lateId).not.toBe(firstOut.successor);
+          const ours = out.advisories.filter((a) => a.message.includes("as another successor"));
+          expect(ours).toEqual([expect.objectContaining({ code: "successor_possible_duplicate", message: expect.stringContaining(firstOut.successor) })]);
+          expect(ours[0]!.message).toContain(lateId);
+          const history = origin.repo.listTransitions("qitem-source-1").flatMap((t) => { const f = keptHandoffRecordOf(t); return f ? [f.successor] : []; });
+          expect(history).toEqual([firstOut.successor, lateId]);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "handed-off", handedOffTo: OTHER.toSession });
+          expect(remoteRowCount(remote)).toBe(3);
+        });
+
+        it("the second successor first: it is recorded, and the other seat's close reports both", async () => {
+          const { origin, firstOut, otherRes, secondRes } = await twoForwardsThenOther("second-first");
+          expect(secondRes.status).toBe(409);
+          const second = await secondRes.json() as PartialAnswer;
+          expect(otherRes.status).toBe(201);
+          const advisory = (await otherRes.json() as { advisories: Advisory[] }).advisories.filter((a) => a.code === "earlier_handoff_not_completed").map((a) => a.successor);
+          expect(advisory).toEqual([firstOut.successor, second.successor]);
+        });
+
+        it("an ordinary refused close with no earlier record writes nothing to the history, as on main", async () => {
+          const { origin } = hosts();
+          await seedSource(origin.repo);
+          expect(records(origin)).toEqual([]);
+          expect(origin.repo.recordDeliveryAfterClose({ qitemId: "qitem-source-1", toSession: HANDOFF.toSession, hostId: "vps-b", successorId: successorId() })).toBeNull();
+          expect(recordTransitions(origin)).toEqual([]);
+        });
+      });
+
+      /** Forwards that wait for the test to release each one's answer, after the receiver has committed its successor. */
+      const gatedHosts = (opts: { oldTarget?: boolean; registry?: HostRegistry } = {}) => {
+        const gates: Array<() => void> = [];
+        let calls = 0;
+        const h = hosts(false, { ...opts, beforeAnswer: () => { const n = calls++; return new Promise<void>((resolve) => { gates[n] = resolve; }); } });
+        h.origin.repo.attachOutbox(new OutboxHandler(h.origin.db));
+        return { ...h, gates, calls: () => calls };
+      };
+      const THIRD = { fromSession: HANDOFF.fromSession, toSession: "third@rig-b", hostId: "vps-b", nudge: false };
+      const historyIds = (origin: { repo: QueueRepository }) => origin.repo.listTransitions("qitem-source-1").flatMap((t) => { const f = keptHandoffRecordOf(t); return f ? [f.successor] : []; });
+      const redirectTo = (origin: { app: Hono }, to = "new-holder@rig-a") => send(origin.app, "/api/queue/qitem-source-1/fallback", { fallbackDestination: to, reason: "explicit redirect" }, HANDOFF.fromSession);
+
+      describe("two names for one registered host are one host", () => {
+        const ALIASED: HostRegistry = { hosts: [{ id: "vps-b", hostId: "host-remote", transport: "http", url: "http://vps-b:7433", bearer_env: "MH3B" }, ...REGISTRY.hosts.slice(1)] };
+
+        it.each([["the alias", "vps-b", "host-remote"], ["the self id", "host-remote", "vps-b"]])("a partial through %s, then a retry through the other name: the recorded partial, nothing forwarded, one successor", async (_name, first, second) => {
+          const { remote, origin, forwards, first: partial } = await partialOnce({ oldTarget: true, registry: ALIASED, to: { hostId: first } });
+          expect(partial.successor).toBeDefined();
+          const sent = forwards();
+          const res = await handoff(origin, { ...MINE, hostId: second, body: "carried again" });
+          expect(res.status).toBe(409);
+          expect(await res.json()).toMatchObject({ error: "cross_host_handoff_partial", successor: partial.successor });
+          expect(forwards()).toBe(sent);
+          expect(remoteRowCount(remote)).toBe(1);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureTarget: null });
+        });
+
+        it("a handoff to another seat by the other name still proceeds and reports the earlier delivery", async () => {
+          const { origin, first } = await partialOnce({ registry: ALIASED });
+          const res = await handoff(origin, { ...OTHER, hostId: "host-remote" });
+          expect(res.status).toBe(201);
+          expect((await res.json() as { advisories: Advisory[] }).advisories).toEqual([expect.objectContaining({ code: "earlier_handoff_not_completed", successor: first.successor })]);
+        });
+
+        it("two different registered hosts stay two hosts", async () => {
+          const { origin, forwards } = await partialOnce({ registry: { hosts: [...ALIASED.hosts, { id: "vps-c", hostId: "host-c", transport: "http", url: "http://vps-c:7433", bearer_env: "MH3B" }] } });
+          const sent = forwards();
+          const res = await handoff(origin, { ...MINE, hostId: "vps-c" });
+          expect(forwards()).toBe(sent + 1);
+          expect(res.status).toBe(201);
+        });
+      });
+
+      describe("a reply from before a redirect never restores replay", () => {
+        async function twoRepliesAroundARedirect(oldTarget: boolean) {
+          const h = gatedHosts({ oldTarget });
+          await seedSource(h.origin.repo);
+          const first = handoff(h.origin);
+          await vi.waitFor(() => expect(h.calls()).toBe(1));
+          const second = handoff(h.origin);
+          await vi.waitFor(() => expect(h.calls()).toBe(2));
+          setState(h.origin, "canceled");
+          h.gates[0]!();
+          const firstOut = await (await first).json() as PartialAnswer;
+          expect((await redirectTo(h.origin)).status).toBe(200);
+          h.gates[1]!();
+          const secondRes = await second;
+          return { ...h, firstOut, secondRes };
+        }
+
+        it.each([["an older target (a second successor)", true], ["a current target (the same successor)", false]])("%s: the late reply is kept in the history and doesn't count; the new holder's handoff is forwarded and closes", async (_name, oldTarget) => {
+          const { remote, origin, forwards, secondRes, gates, calls } = await twoRepliesAroundARedirect(oldTarget);
+          expect(secondRes.status).toBe(409);
+          expect(historyIds(origin)).toHaveLength(2);
+          expect(records(origin)).toEqual([]);
+          const sent = forwards();
+          const retry = handoff(origin, MINE);
+          await vi.waitFor(() => expect(calls()).toBe(3));
+          gates[2]!();
+          expect((await retry).status).toBe(201);
+          expect(forwards()).toBe(sent + 1);
+          expect(remoteRowCount(remote)).toBe(oldTarget ? 3 : 1);
+        });
+
+        it("the late reply's record is kept through a scrub and still doesn't count", async () => {
+          const { origin } = await twoRepliesAroundARedirect(true);
+          await scrub(origin);
+          expect(historyIds(origin)).toHaveLength(2);
+          expect(records(origin)).toEqual([]);
+        });
+
+        it("a forward that began after the redirect is a record that counts", async () => {
+          const { origin } = await partialOnce();
+          expect((await redirectTo(origin)).status).toBe(200);
+          origin.repo.recordKeptHandoff({ source: origin.repo.getById("qitem-source-1")!, fromSession: "new-holder@rig-a", toSession: HANDOFF.toSession, successorId: "qitem-xh-later", hostId: "vps-b", after: origin.repo.newestTransitionId("qitem-source-1") });
+          expect(records(origin).map((r) => r.successorId)).toEqual(["qitem-xh-later"]);
+        });
+      });
+
+      describe("requirement 7 in every order: each delivered successor is in the history and the answer names the others", () => {
+        it("a forward to a third seat answered after another seat's handoff closed the source: its id is recorded and the first delivery is named", async () => {
+          const { remote, origin, gates, calls } = gatedHosts();
+          await seedSource(origin.repo);
+          const toFirst = handoff(origin);
+          await vi.waitFor(() => expect(calls()).toBe(1));
+          const toThird = handoff(origin, THIRD);
+          await vi.waitFor(() => expect(calls()).toBe(2));
+          setState(origin, "canceled");
+          gates[0]!();
+          const firstOut = await (await toFirst).json() as PartialAnswer;
+          const toOther = handoff(origin, OTHER);
+          await vi.waitFor(() => expect(calls()).toBe(3));
+          gates[2]!();
+          expect((await toOther).status).toBe(201);
+          gates[1]!();
+          const lateRes = await toThird;
+          expect(lateRes.status).toBe(409);
+          const late = await lateRes.json() as { error: string; message: string; created: { qitemId: string }; advisories: Advisory[] };
+          expect(late.error).toBe("cross_host_close_conflict");
+          expect(late.message).toContain("recorded in this row's history");
+          expect(late.advisories).toEqual([expect.objectContaining({ code: "earlier_handoff_not_completed", successor: firstOut.successor })]);
+          expect(historyIds(origin)).toEqual([firstOut.successor, late.created.qitemId]);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "handed-off", handedOffTo: OTHER.toSession });
+          expect(remoteRowCount(remote)).toBe(3);
+        });
+
+        it("two overlapping handoffs to one seat after another seat's partial: the first closes and the second's id is recorded", async () => {
+          const { remote, origin, gates, calls } = gatedHosts({ oldTarget: true });
+          await seedSource(origin.repo);
+          const toFirst = handoff(origin);
+          await vi.waitFor(() => expect(calls()).toBe(1));
+          setState(origin, "canceled");
+          gates[0]!();
+          const firstOut = await (await toFirst).json() as PartialAnswer;
+          const secondA = handoff(origin, OTHER);
+          await vi.waitFor(() => expect(calls()).toBe(2));
+          const secondB = handoff(origin, OTHER);
+          await vi.waitFor(() => expect(calls()).toBe(3));
+          gates[1]!();
+          expect((await secondA).status).toBe(201);
+          gates[2]!();
+          const lateRes = await secondB;
+          expect(lateRes.status).toBe(409);
+          const late = await lateRes.json() as { error: string; message: string; created: { qitemId: string } };
+          expect(late.error).toBe("cross_host_close_conflict");
+          expect(late.message).toContain("recorded in this row's history");
+          expect(historyIds(origin)).toEqual([firstOut.successor, late.created.qitemId]);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "handed-off" });
+          expect(remoteRowCount(remote)).toBe(3);
+        });
+
+        it("a forward that began before the cancel, answered after another seat's handoff closed the source, is recorded; with no cancel at all it is not (as on main)", async () => {
+          const { origin, gates, calls } = gatedHosts();
+          await seedSource(origin.repo);
+          const late = handoff(origin);
+          await vi.waitFor(() => expect(calls()).toBe(1));
+          setState(origin, "canceled");
+          const closer = handoff(origin, OTHER);
+          await vi.waitFor(() => expect(calls()).toBe(2));
+          gates[1]!();
+          expect((await closer).status).toBe(201);
+          gates[0]!();
+          const out = await (await late).json() as { error: string; created: { qitemId: string } };
+          expect(out.error).toBe("cross_host_close_conflict");
+          expect(historyIds(origin)).toEqual([out.created.qitemId]);
+          const plain = gatedHosts();
+          await seedSource(plain.origin.repo);
+          const a = handoff(plain.origin);
+          await vi.waitFor(() => expect(plain.calls()).toBe(1));
+          const b = handoff(plain.origin, OTHER);
+          await vi.waitFor(() => expect(plain.calls()).toBe(2));
+          plain.gates[1]!();
+          expect((await b).status).toBe(201);
+          plain.gates[0]!();
+          expect((await a).status).toBe(409);
+          expect(historyIds(plain.origin)).toEqual([]);
+        });
+
+        it("a story a reopen ended is not extended by a late reply", async () => {
+          const { origin } = await partialOnce();
+          reopen(origin);
+          origin.repo.handoff({ qitemId: "qitem-source-1", fromSession: HANDOFF.fromSession, toSession: "local@rig-a", nudge: false });
+          const late = origin.repo.recordDeliveryAfterClose({ qitemId: "qitem-source-1", toSession: HANDOFF.toSession, hostId: "vps-b", successorId: "qitem-xh-late", after: 0 });
+          expect(late).toBeNull();
+          expect(historyIds(origin)).toHaveLength(1);
+        });
+
+        it("a late reply whose forward began before a redirect is kept in the history and doesn't count", async () => {
+          const { origin } = await partialOnce();
+          const forwardBegan = origin.repo.listTransitions("qitem-source-1")[0]!.transitionId;
+          expect((await redirectTo(origin)).status).toBe(200);
+          origin.repo.handoff({ qitemId: "qitem-source-1", fromSession: "new-holder@rig-a", toSession: "local@rig-a", nudge: false });
+          const late = origin.repo.recordDeliveryAfterClose({ qitemId: "qitem-source-1", toSession: HANDOFF.toSession, hostId: "vps-b", successorId: "qitem-xh-late", after: forwardBegan });
+          expect(late).toMatchObject({ recorded: true, records: [] });
+          expect(historyIds(origin)).toHaveLength(2);
+        });
+      });
+
+      describe("a notice a scrub blanked while it waited is sent from the record, with the successor id", () => {
+        it("recovery sends the destination, host and successor id and no other text", async () => {
+          const { origin, first } = await partialOnce({ to: { fromSession: "orch@rig-a" } });
+          const [notice] = holderNotices(origin);
+          expect(notice!.body).toContain(first.successor);
+          await scrub(origin);
+          expect((origin.db.prepare("SELECT body FROM outbox_entries WHERE outbox_id = ?").get(notice!.outboxId) as { body: string }).body).toBe("");
+          const sent: string[] = [];
+          origin.repo.attachTransport({ send: async (_session: string, text: string) => { sent.push(text); return { ok: true, verified: true, sent: true, inputPhase: "written" as const }; } });
+          origin.repo.deliverWakeIntentsAfterCommit([notice!.outboxId]);
+          await vi.waitFor(() => expect(sent).toHaveLength(1));
+          expect(sent[0]).toContain(first.successor);
+          expect(sent[0]).toContain(HANDOFF.toSession);
+          expect(sent[0]).not.toContain("carry the potato");
+        });
+      });
+
+      describe("readers that list state changes: a record is a note", () => {
+        it("after a scrub the recent-activity list still shows one cancellation, and a caller's note that only starts like a record is not skipped", async () => {
+          const { origin } = await partialOnce();
+          origin.db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-a-id', 'rig-a')").run();
+          await scrub(origin);
+          const feed = () => origin.repo.transitionLog.listRecentForRig("rig-a", 50).filter((c) => c.qitemId === "qitem-source-1" && c.change === "canceled");
+          expect(feed().map((c) => c.actorSession)).toEqual(["other@rig-a"]);
+          origin.repo.transitionLog.append({ qitemId: "qitem-source-1", state: "canceled", actorSession: REPLY_TO_CHOICE_ACTOR, transitionNote: "cross-host-handoff-kept see the notes" });
+          origin.repo.transitionLog.append({ qitemId: "qitem-source-1", state: "canceled", actorSession: "other@rig-a", transitionNote: "cross-host-handoff-kept " + JSON.stringify({ toSession: HANDOFF.toSession, hostId: "vps-b", successor: successorId() }) });
+          expect(feed()).toHaveLength(3);
+        });
+
+        it("the slice story reports one cancellation, by the real actor", async () => {
+          const { origin } = await partialOnce();
+          const slicesRoot = process.env.TMPDIR!;
+          const detail = new SliceDetailProjector({ db: origin.db, indexer: new SliceIndexer({ db: origin.db, slicesRoot, dogfoodEvidenceRoot: null }) }).project({
+            name: "kept-slice", missionId: null, slicePath: slicesRoot, displayName: "kept", railItem: null, status: "active", rawStatus: null,
+            qitemIds: ["qitem-source-1"], commitRefs: [], proofPacket: null, lastActivityAt: null, files: [], workflowSpec: null,
+          });
+          expect(detail.story.events.filter((e) => e.kind === "transition.canceled").map((e) => e.actorSession)).toEqual(["other@rig-a"]);
+        });
+
+        it("the activity view lists the cancellation once", async () => {
+          const { origin } = await partialOnce();
+          const rows = new ViewProjector(origin.db, origin.bus).show("activity", { limit: 50 }).rows as Array<{ qitem_id: string; state: string; actor_session: string }>;
+          expect(rows.filter((r) => r.qitem_id === "qitem-source-1" && r.state === "canceled").map((r) => r.actor_session)).toEqual(["other@rig-a"]);
+        });
       });
     });
 

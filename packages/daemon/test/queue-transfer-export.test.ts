@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import { buildQueueTransfer, QUEUE_TRANSFER_COLUMNS, readQueueTransfer } from "../src/domain/queue-transfer-export.js";
+import { REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
 
 let db: Database.Database;
 beforeEach(() => {
@@ -150,4 +151,22 @@ it("retains the scrub marker but never re-exports content written after a scrub"
   const { archive } = buildQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] });
   expect(JSON.parse(archive).rows[0]).toMatchObject({ contentErasedAt: "scrub time", body: "", humanAnswers: null });
   for (const text of ["archived note", "live note", "old principal", "current principal", "audit reason"]) expect(archive).not.toContain(text);
+});
+
+it("exports a scrubbed row's handoff delivery record as a scrub leaves it, and nothing else a caller wrote", () => {
+  seed();
+  const note = (over: Record<string, string> = {}) => "cross-host-handoff-kept " + JSON.stringify({ toSession: "b@other", hostId: "elsewhere", successor: "qitem-s1", after: 4, ...over });
+  const add = db.prepare("INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session, transition_note, identity_provenance, identity_principal) VALUES (?, 'qitem-a', '1', 'canceled', ?, ?, ?, ?)");
+  add.run(10, REPLY_TO_CHOICE_ACTOR, note(), null, null);
+  add.run(11, REPLY_TO_CHOICE_ACTOR, note(), "claimed:v1", "claimed principal");
+  add.run(12, "someone@rig", note(), null, null);
+  add.run(13, REPLY_TO_CHOICE_ACTOR, note({ successor: "qitem-s2" }) + " and more text", null, null);
+  add.run(14, REPLY_TO_CHOICE_ACTOR, note({ toSession: "r01-dev" }), null, null);
+  add.run(15, REPLY_TO_CHOICE_ACTOR, note({ toSession: "free text name" }), null, null);
+  add.run(16, REPLY_TO_CHOICE_ACTOR, note({ toSession: "_ops-agent@rig-b" }), null, null);
+  add.run(17, REPLY_TO_CHOICE_ACTOR, note({ toSession: "_ops-agent" }), null, null);
+  const exported = () => readQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] }).rows[0]!.transitions as Array<{ transitionId: number; transitionNote: string | null }>;
+  expect(exported().filter((t) => t.transitionId >= 10).map((t) => t.transitionNote)).toEqual([note(), note(), note(), note({ successor: "qitem-s2" }) + " and more text", note({ toSession: "r01-dev" }), note({ toSession: "free text name" }), note({ toSession: "_ops-agent@rig-b" }), note({ toSession: "_ops-agent" })]);
+  db.exec("UPDATE queue_items SET content_erased_at = 'scrub time' WHERE qitem_id = 'qitem-a'");
+  expect(exported().map((t) => [t.transitionId, t.transitionNote])).toEqual([[3, null], [5, null], [10, note()], [11, null], [12, null], [13, null], [14, note({ toSession: "r01-dev" })], [15, null], [16, note({ toSession: "_ops-agent@rig-b" })], [17, null]]);
 });

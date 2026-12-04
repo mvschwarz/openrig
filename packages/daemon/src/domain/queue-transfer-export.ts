@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { getDaemonVersion } from "./daemon-version.js";
-import { keepsClosureTarget } from "./queue-erasure.js";
+import { keepsClosureTarget, scrubbedTransitionNote } from "./queue-erasure.js";
 import { SelfHostIdentityStore } from "./seat-identity-store.js";
 import {
   canonicalQueueJson, checkQueueTransferSize, QUEUE_TRANSFER_FORMAT, QUEUE_TRANSFER_SHARED_ID_FORMAT, QUEUE_TRANSFER_MAX_BYTES,
@@ -166,7 +166,9 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
           // Keep old v2 rows byte-equivalent when there is no runtime evidence.
           if (transition.writer_runtime === null) delete transition.writer_runtime;
           if (scrubbed) {
-            transition.transition_note = null;
+            // As a scrub leaves it: a cross-host handoff's delivery record keeps its note (destination, host and successor id), every other note goes.
+            transition.transition_note = scrubbedTransitionNote({ actorSession: String(transition.actor_session), identityProvenance: transition.identity_provenance as string | null | undefined,
+              closureReason: transition.closure_reason as string | null | undefined, transitionNote: transition.transition_note as string | null });
             transition.identity_principal = null;
             scrubClosureTarget(transition);
           }

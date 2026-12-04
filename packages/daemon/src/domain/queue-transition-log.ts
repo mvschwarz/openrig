@@ -3,6 +3,45 @@ import type Database from "better-sqlite3";
 import type { ClosureReason } from "./hot-potato-enforcer.js";
 import { archiveWhereClause } from "./rig-repository.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
+import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
+
+/** The note a cross-host handoff's delivery record starts with (#4345): a note-only transition by the daemon that keeps what a handoff
+ *  delivered while its source kept a canceled, failed or denied state. It is a note, never a state change or a close. */
+export const KEPT_HANDOFF_NOTE_PREFIX = "cross-host-handoff-kept ";
+
+/** An SQL condition that is true for a delivery record's row, for a reader that lists state changes (which a record is not). It states the
+ *  conditions of `keptHandoffRecordOf` (queue-erasure.ts), the one record test: the daemon's actor, no identity provenance (when the table has
+ *  the column), no closure reason, and a note that is exactly the record's form, the prefix and a JSON object of `toSession`, `hostId`,
+ *  `successor` and `after` in that order and nothing more, each field by its own rule (the destination a session name by the session grammar,
+ *  the host and the successor id names with no `@`, `after` a non-negative safe integer). A test holds the two together over the forms a row
+ *  can take. `alias` is the table's alias in the query; `hasProvenance` is false for a table without the provenance column. */
+export const keptHandoffRecordSql = (alias: string, hasProvenance = true): string => {
+  const note = `${alias}.transition_note`;
+  const json = `substr(${note}, ${KEPT_HANDOFF_NOTE_PREFIX.length + 1})`;
+  const field = (name: string) => `json_extract(${json}, '$.${name}')`;
+  const text = (name: string) => `typeof(${field(name)}) = 'text'`;
+  const NAME = "*[^A-Za-z0-9._-]*";
+  const to = field("toSession");
+  // The session grammar (validateSessionName): the allowed characters, and either an `@` (canonical) or the flat `r{NN}-{suffix}`.
+  const grammar = `(${to} NOT GLOB '*[^A-Za-z0-9._@-]*' AND length(CAST(${to} AS BLOB)) = length(${to}) AND (instr(${to}, '@') > 0 OR (${to} GLOB 'r[0-9][0-9]-*' AND length(${to}) > 4)))`;
+  const exact = [
+    text("toSession"), text("hostId"), text("successor"), `typeof(${field("after")}) = 'integer'`,
+    `length(${to}) BETWEEN 1 AND 256`, grammar,
+    `length(${field("hostId")}) > 0`, `${field("hostId")} NOT GLOB '${NAME}'`,
+    `substr(${field("successor")}, 1, 6) = 'qitem-'`, `length(${field("successor")}) > 6`, `substr(${field("successor")}, 7) NOT GLOB '${NAME}'`,
+    `length(${field("successor")}) + 1 + length(${field("hostId")}) <= 256`,
+    `${field("after")} BETWEEN 0 AND 9007199254740991`,
+    `${note} = '${KEPT_HANDOFF_NOTE_PREFIX}' || json_object('toSession', ${to}, 'hostId', ${field("hostId")}, 'successor', ${field("successor")}, 'after', ${field("after")})`,
+  ].join(" AND ");
+  return `(${alias}.actor_session = '${REPLY_TO_CHOICE_ACTOR}' AND ${alias}.closure_reason IS NULL${hasProvenance ? ` AND ${alias}.identity_provenance IS NULL` : ""}
+    AND ${note} LIKE '${KEPT_HANDOFF_NOTE_PREFIX}%' AND CASE WHEN json_valid(${json}) AND json_type(${json}) = 'object' THEN COALESCE((${exact}), 0) ELSE 0 END)`;
+};
+
+/** `keptHandoffRecordSql` for a table of this database: with the provenance condition when the table has the column. */
+export function keptHandoffRecordSqlFor(db: Database.Database, table: string, alias: string): string {
+  const hasProvenance = (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === "identity_provenance");
+  return keptHandoffRecordSql(alias, hasProvenance);
+}
 
 export const OWNER_NOTIFICATION_LEVELS = ["RECORD", "NOTICE", "ALERT"] as const;
 export type OwnerNotificationLevel = (typeof OWNER_NOTIFICATION_LEVELS)[number];
@@ -390,7 +429,7 @@ export class QueueTransitionLog {
   private readonly localHistorySource: string;
   private readonly hasTransferOrigins: boolean;
   /** The history tables this schema has: the live table, and the archive where it exists. */
-  private readonly historyTables: { table: string; hasWriterRuntime: boolean }[];
+  private readonly historyTables: { table: string; hasWriterRuntime: boolean; hasProvenance: boolean }[];
 
   constructor(db: Database.Database) {
     this.db = db;
@@ -413,7 +452,7 @@ export class QueueTransitionLog {
     const sources = ["queue_transitions", "queue_transitions_archive"].flatMap((table) => {
       const available = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
       if (available.size === 0) return [];
-      this.historyTables.push({ table, hasWriterRuntime: available.has("writer_runtime") });
+      this.historyTables.push({ table, hasWriterRuntime: available.has("writer_runtime"), hasProvenance: available.has("identity_provenance") });
       return [`SELECT ${fields.map((field) => available.has(field) ? field : `NULL AS ${field}`).join(", ")} FROM ${table}`];
     });
     this.historySource = `(${sources.join(" UNION ALL ")})`;
@@ -478,6 +517,43 @@ export class QueueTransitionLog {
     return this.db.prepare(`SELECT state, actor_session AS actorSession, transition_note AS transitionNote,
       closure_reason AS closureReason, ts FROM ${this.historySource} WHERE qitem_id = ? ORDER BY transition_id ASC`)
       .iterate(qitemId) as Iterable<Pick<QueueTransition, "state" | "actorSession" | "transitionNote" | "closureReason" | "ts">>;
+  }
+
+  /** The id of the row's newest transition, live or archived, or null. Read in SQLite, never loaded: the live history is an indexed
+   *  seek (idx_queue_transitions_qitem_id_order); the archive is searched by the row's id and its archived transitions are ordered, so the
+   *  work grows with that row's archived history, never with the table or the row's live history. */
+  lastTransitionId(qitemId: string): number | null {
+    const row = this.db.prepare(`SELECT transition_id AS id FROM ${this.historySource} WHERE qitem_id = ? ORDER BY transition_id DESC LIMIT 1`).get(qitemId) as { id: number } | undefined;
+    return row ? Number(row.id) : null;
+  }
+
+  /** The first transition of the newest unbroken run of transitions in `state` (note-only transitions keep the state), or null
+   *  when the newest isn't in that state. Reads newest first and stops at the run's start, so the work grows with the run's length (a caller's notes lengthen it). */
+  currentStateRunStart(qitemId: string, state: string): number | null {
+    let start: number | null = null;
+    for (const row of this.db.prepare(`SELECT transition_id AS id, state FROM ${this.historySource} WHERE qitem_id = ? ORDER BY transition_id DESC`)
+      .iterate(qitemId) as Iterable<{ id: number; state: string }>) {
+      if (row.state !== state) break;
+      start = Number(row.id);
+    }
+    return start;
+  }
+
+  /** The row's newest runs of transitions in one state each (note-only transitions keep the state), at most `count`, each run newest first and
+   *  the runs newest first. Reads newest first and stops after the last run asked for, so the work grows with those runs' length (a caller's
+   *  notes lengthen them). */
+  newestRuns(qitemId: string, count: number): QueueTransition[][] {
+    const runs: QueueTransition[][] = [];
+    for (const row of this.db.prepare(`SELECT * FROM ${this.historySource} WHERE qitem_id = ? ORDER BY transition_id DESC`)
+      .iterate(qitemId) as Iterable<QueueTransitionRow>) {
+      const last = runs[runs.length - 1];
+      if (last === undefined || last[0]!.state !== row.state) {
+        if (runs.length === count) break;
+        runs.push([]);
+      }
+      runs[runs.length - 1]!.push(this.rowToTransition(row));
+    }
+    return runs;
   }
 
   listForQitem(qitemId: string): QueueTransition[] {
@@ -620,9 +696,10 @@ export class QueueTransitionLog {
         SELECT q.rowid FROM queue_items q WHERE ${matches("destination_session")}
         UNION ALL SELECT q.rowid FROM queue_items q WHERE ${matches("source_session")}
       ), scope_items(qitem_id) AS MATERIALIZED (SELECT q.qitem_id FROM queue_items q WHERE +q.rowid IN (SELECT rid FROM scope_rows))
-      ${this.historyTables.map(({ table, hasWriterRuntime }) => `
+      ${this.historyTables.map(({ table, hasWriterRuntime, hasProvenance }) => `
       SELECT t.transition_id, t.qitem_id, t.ts, t.state, t.actor_session, t.closure_reason, t.closure_target,
-        ${hasWriterRuntime ? "t.writer_runtime" : "NULL AS writer_runtime"}
+        ${hasWriterRuntime ? "t.writer_runtime" : "NULL AS writer_runtime"},
+        ${keptHandoffRecordSql("t", hasProvenance)} AS kept_record
       FROM ${table} t
       WHERE +t.qitem_id IN (SELECT qitem_id FROM scope_items) AND ${this.localTransition("t.transition_id")}`).join(" UNION ALL ")}
       ORDER BY ts DESC, transition_id DESC`);
@@ -633,7 +710,7 @@ export class QueueTransitionLog {
     const metadata = this.db.prepare(
       "SELECT tags, summary, destination_session, source_session, CASE WHEN summary IS NULL OR ltrim(summary, ?) = '' THEN substr(body, 1, ?) END AS body_head FROM queue_items WHERE qitem_id = ?",
     );
-    type WalkedRow = Pick<RecentQueueTransitionRow, "transition_id" | "qitem_id" | "ts" | "state" | "actor_session" | "closure_reason" | "closure_target" | "writer_runtime">;
+    type WalkedRow = Pick<RecentQueueTransitionRow, "transition_id" | "qitem_id" | "ts" | "state" | "actor_session" | "closure_reason" | "closure_target" | "writer_runtime"> & { kept_record: number };
     const previousState = (row: WalkedRow): string | null => {
       let found: { transition_id: number | null; state: string | null } = { transition_id: null, state: null };
       for (const predecessor of predecessors) {
@@ -646,10 +723,13 @@ export class QueueTransitionLog {
     // Reads inside the loop are allowed while the walk's iterator is open, and they see the walk's
     // snapshot; leaving the loop releases it.
     for (const row of walk.iterate(...sessionPatterns, ...sessionPatterns) as Iterable<WalkedRow>) {
+      // A delivery record is a note: it neither changes the state nor closes the item, so it is no entry of its own.
+      if (row.kept_record) continue;
       const previous = row.state === "in-progress" || row.state === "blocked" ? previousState(row) : null;
       if (!qualifiesAsRecent(row, previous)) continue;
       const item = metadata.get(TRIM_CHARS, BODY_HEAD_CODE_POINTS, row.qitem_id) as Pick<RecentQueueTransitionRow, "tags" | "summary" | "destination_session" | "source_session" | "body_head">;
-      rows.push({ ...row, ...item, previous_state: previous });
+      const { kept_record: _record, ...walked } = row;
+      rows.push({ ...walked, ...item, previous_state: previous });
       if (rows.length >= limit) break;
     }
     return rows;
