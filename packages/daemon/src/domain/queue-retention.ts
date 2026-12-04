@@ -636,7 +636,7 @@ export async function runQueueRetentionSweep(
   }
 
   // The archive walks queue_items once, oldest rows first, in rowid windows sized to ARCHIVE_STEP_TARGET_MS, and yields
-  // after every window, so a request waits behind one short step. A step that reaches its time with eligible qitems
+  // and rests after every window, so a request rarely waits behind a step. A step that reaches its time with eligible qitems
   // left stops after the one it moved, and the next window starts there. Seek existing rows so erased rowid gaps cost no
   // extra windows. A window is at most batchSize rows (the setting's
   // bound per step), and only steps that archive count toward the batch cap. A row is archived exactly when the
@@ -657,14 +657,20 @@ export async function runQueueRetentionSweep(
       const { through } = nextWindow.get(after, hi, size) as { through: number | null };
       if (through === null) break;
       const batch = archiveAgedTerminalTransitions(db, opts, { afterRowid: after, throughRowid: through, deadline: started + targetMs });
-      size = performance.now() - started > targetMs ? Math.max(1, Math.floor(size / 2)) : Math.min(maxWindow, size * 2);
+      const elapsed = performance.now() - started;
+      size = elapsed > targetMs ? Math.max(1, Math.floor(size / 2)) : Math.min(maxWindow, size * 2);
       after = batch.stoppedAfterRowid ?? through;
       if (batch.archivedQitems > 0) {
         summary.archivedQitems += batch.archivedQitems;
         summary.archivedRows += batch.archivedRows;
         summary.transitionBatches++;
       }
+      // Then rest as long as the step ran (at most the target), as the events pass pauses between its windows: the loop
+      // is free about half the time, so most requests are served at once instead of after a step or two, and the drain
+      // takes about twice as long. A step that found nothing to move rests only as long as its short read.
       await yieldToLoop();
+      const rest = Math.min(elapsed, targetMs);
+      if (rest > 0) await sleep(rest);
     }
   }
 

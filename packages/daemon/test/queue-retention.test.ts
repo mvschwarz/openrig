@@ -290,6 +290,21 @@ describe("queue-retention — the archive drains in steps the event loop runs be
     // No step moved more than the six qitems its time allows.
     expect(summary.transitionBatches).toBeGreaterThanOrEqual(Math.ceil(summary.archivedQitems / 6));
   });
+
+  it("rests after each step as long as the step ran, at most its target, so the loop is free between steps", async () => {
+    const db = makeDb(); history(db, 120);
+    let clock = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => (clock += 1));
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    let summary: Awaited<ReturnType<typeof runQueueRetentionSweep>>;
+    try { summary = await runQueueRetentionSweep(db, opts({ batchSize: 64, archiveStepTargetMs: 6 })); }
+    finally { now.mockRestore(); }
+    const rests = timers.mock.calls.map((call) => call[1]).filter((ms): ms is number => typeof ms === "number" && ms > 0 && ms <= 6);
+    timers.mockRestore();
+    expect(summary.archivedQitems).toBeGreaterThan(0);
+    // One rest per step, archiving or not: at least one after every archiving step.
+    expect(rests.length).toBeGreaterThanOrEqual(summary.transitionBatches);
+  });
 });
 
 describe("queue-retention — a step that stops at its deadline, and the frontier exclusion", () => {
