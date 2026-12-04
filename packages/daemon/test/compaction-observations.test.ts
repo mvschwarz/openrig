@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { piUsageEntriesNodeKindIndexSchema } from "../src/db/migrations/214_pi_usage_entries_node_kind_index.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -444,6 +445,28 @@ describe("observed compactions (#4219)", () => {
         compactions: facts.filter((f) => f.kind === "compaction").map((f) => ({ entryId: f.entryId, entryTimestamp: f.entryTimestamp, tokensBefore: f.tokensBefore ?? null, completed: f.completed ?? null })) }, T0);
     };
     const pi = () => readObservedCompactions(db, nodeId, "pi") as any;
+
+    it("the Pi guard and entries lookups use the (node, kind) index, not a scan of the usage table, and the source still contains them verbatim", () => {
+      migrate(db, [piUsageEntriesNodeKindIndexSchema]);
+      const stmts: Record<string, string> = {
+        guard: "SELECT 1 FROM pi_usage_entries WHERE node_id = ? LIMIT 1",
+        entries: `SELECT e.entry_timestamp AS at, e.occupant_generation AS gen, t.boot_at AS boot,
+          r.tokens_before, r.window_tokens, r.tokens_after, r.after_at, r.after_basis, r.completed
+        FROM pi_usage_entries e
+        LEFT JOIN compaction_readings r ON r.pi_session_id = e.pi_session_id AND r.pi_entry_id = e.entry_id
+        LEFT JOIN occupant_tenures t ON t.node_id = e.node_id AND t.generation_uuid = e.occupant_generation
+        WHERE e.node_id = ? AND e.kind = 'compaction' AND e.origin = 'own' AND (r.completed IS NULL OR r.completed = 1)
+        ORDER BY e.entry_timestamp ASC, e.id ASC`,
+      };
+      const squash = (t: string) => t.replace(/\s+/g, " ");
+      const source = squash(fs.readFileSync(path.join(__dirname, "../src/domain/compaction-observations.ts"), "utf8"));
+      for (const [name, sql] of Object.entries(stmts)) {
+        expect(source, `${name} statement drifted from the source`).toContain(squash(sql));
+        const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(nodeId) as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
+        expect(plan, name).toContain("idx_pi_usage_entries_node_kind");
+        expect(plan, name).not.toMatch(/SCAN (e|pi_usage_entries)\b/);
+      }
+    });
 
     it("two compactions then one turn: the turn is only the later compaction's after, the earlier stays unknown", () => {
       const c2 = { ...(entries[1] as any), id: "c2", timestamp: "2026-04-24T12:30:00.000Z" };

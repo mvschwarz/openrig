@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import type { Policy, PolicyEvaluation, PolicyJob } from "./types.js";
+import type { CompactionCondition } from "../compaction-observations.js";
 
 export interface ContextUsageConditionSource {
   measure(job: PolicyJob): number;
@@ -14,12 +15,44 @@ const transcriptByteSource: ContextUsageConditionSource = {
  * registration: transcript bytes (legacy), sampled tokens, or percent of the
  * seat's own reported context window.
  */
-type ThresholdUnit = "bytes" | "tokens" | "percent";
+type ThresholdUnit = "bytes" | "tokens" | "percent" | "compactions" | "floor";
 
 function thresholdUnit(job: PolicyJob): ThresholdUnit {
+  if (job.thresholdCompactions != null) return "compactions";
+  if (job.thresholdFloorTokens != null) return "floor";
   if (job.thresholdTokens != null) return "tokens";
   if (job.thresholdPercent != null) return "percent";
   return "bytes";
+}
+
+/** Why a count or floor reading is unknown, in the words of the notice that says so. */
+const UNREADABLE_DETAIL: Record<string, string> = {
+  codex_signal_not_confirmed: "Codex's compactions are not observed yet",
+  runtime_not_integrated: "this runtime does not report compactions",
+  pi_usage_facts_not_reported: "this Pi seat reports no usage facts, so its compactions are unknown",
+  record_unavailable: "the compaction record can't be read",
+  no_live_occupant: "the seat has no live occupant on record",
+  compaction_record_unavailable: "no compaction reading was available for this seat",
+};
+
+/** What a count or floor notice says about how fresh and how complete its reading is. */
+function compactionFacts(job: PolicyJob, floor: boolean, cond: Extract<CompactionCondition, { status: "known" }>): string {
+  const parts = [
+    `Observed own compactions of this occupant since its launch: ${cond.count}`
+      + (cond.unresolvedCount > 0 ? ` (a lower bound: ${cond.unresolvedCount} more could not be attributed to this seat)` : "")
+      + (cond.foreignCount > 0 ? `; ${cond.foreignCount} from another seat's session not counted` : ""),
+    cond.asOfSeq === null ? "as of this scan" : `as of event ${cond.asOfSeq}`,
+    cond.lastReportAt ? `last report at ${cond.lastReportAt}` : "no own report yet",
+  ];
+  if (cond.lowerBound) parts.push(cond.lowerBound);
+  if (floor && cond.floor.status === "known") {
+    parts.push(`floor: the first context reading after the compaction at ${cond.floor.compactionAt}` +
+      (cond.floor.afterAt ? `, taken at ${cond.floor.afterAt}` : "") + `, in absolute tokens; may include restore work`);
+  }
+  const selfRegistered = job.registeredBySession === job.target.session
+    ? " This watch was registered by the watched seat itself, so it ends at that seat's handover; register it from the owner or orchestrator seat to keep it across handovers."
+    : "";
+  return `\n\n(${parts.join("; ")}.${selfRegistered})`;
 }
 
 export function makeContextUsageThresholdPolicy(
@@ -33,7 +66,12 @@ export function makeContextUsageThresholdPolicy(
         ? job.thresholdTokens
         : unit === "percent"
           ? job.thresholdPercent
-          : job.thresholdBytes;
+          : unit === "compactions"
+            ? job.thresholdCompactions
+            : unit === "floor"
+              ? job.thresholdFloorTokens
+              : job.thresholdBytes;
+      const compactionUnit = unit === "compactions" || unit === "floor";
       if (threshold == null) {
         return { action: "terminal", reason: "threshold_invalid" };
       }
@@ -48,7 +86,15 @@ export function makeContextUsageThresholdPolicy(
           notes: { targetSession: job.target.session },
         };
       }
-      if (job.lastFiredGeneration === job.occupantGeneration) {
+      // Count and floor conditions act once per occupant LAUNCH: the receipt names the launch, so a no-launch adoption (which
+      // changes the newest generation) does not rearm them and a real handover does. Their reading is on the job.
+      const launchKey = job.compactionCondition?.launchKey ?? null;
+      const compactionReceipt = `${unit}:${launchKey}`;
+      // A count or floor job that has told its seat for a launch stays quiet for it whatever later readings are: a reading that
+      // is unknown, or has no launch key (no such seat on record), must not send a notice whose receipt would replace the fire's.
+      const firedBefore = compactionUnit && job.lastFiredCondition?.startsWith(`${unit}:`) === true;
+      if (compactionUnit ? (launchKey !== null ? job.lastFiredCondition === compactionReceipt : firedBefore)
+        : job.lastFiredGeneration === job.occupantGeneration) {
         // Keep one post-fire receipt observation in history, then make the
         // stable once-per-generation no-op quiet so a long-lived job does not
         // append a row on every scheduler interval.
@@ -109,18 +155,20 @@ export function makeContextUsageThresholdPolicy(
         // changes; that notice is not the threshold, so a later fresh sample
         // still fires.
         const unreadable = (reason: string, detail: string, notes: Record<string, unknown>): PolicyEvaluation => {
-          // The receipt names every reason already told to this occupant, so alternating reasons don't repeat.
-          const prefix = `unreadable:${job.occupantGeneration}:`;
+          // The receipt names every reason already told to this occupant, so alternating reasons don't repeat. A count or
+          // floor condition names its occupant by launch, as its fire receipt does.
+          const prefix = `unreadable:${compactionUnit ? (launchKey ?? job.occupantGeneration) : job.occupantGeneration}:`;
           const told = job.lastFiredCondition?.startsWith(prefix) ? job.lastFiredCondition.slice(prefix.length).split(",") : [];
           if (told.includes(reason)) {
             return { action: "skip", reason: "context_sample_unreadable_notified", notes: { ...notes, unreadable: reason } };
           }
-          const level = unit === "percent" ? `${threshold}%` : `${threshold}-token`;
+          const level = unit === "percent" ? `${threshold}%` : unit === "compactions" ? `${threshold}-compaction`
+            : unit === "floor" ? `${threshold}-token floor` : `${threshold}-token`;
           return {
             action: "send",
             target: job.target,
-            message: `Context watch ${job.jobId} can't read ${job.target.session}'s context use (${detail}), so it can't tell ` +
-              `whether the ${level} threshold is reached. It acts on the next fresh sample, and won't repeat this for this occupant.`,
+            message: `Context watch ${job.jobId} can't read ${job.target.session}'s ${compactionUnit ? "compactions" : "context use"} (${detail}), so it can't tell ` +
+              `whether the ${level} threshold is reached. It acts on the next ${compactionUnit ? "reading" : "fresh sample"}, and won't repeat this for this occupant.`,
             notes: { ...notes, unreadable: reason },
             conditionReceipt: prefix + [...told, reason].sort().join(","),
             notice: true,
@@ -128,6 +176,30 @@ export function makeContextUsageThresholdPolicy(
         };
         const sample = job.contextUsageSample;
         const seat = { targetSession: job.target.session, occupantGeneration: job.occupantGeneration };
+        if (compactionUnit) {
+          const cond = job.compactionCondition;
+          if (!cond || cond.status === "unknown") {
+            const reason = cond?.reason ?? "compaction_record_unavailable";
+            return unreadable(reason, UNREADABLE_DETAIL[reason] ?? `the compaction record says: ${reason}`, seat);
+          }
+          const asOf = {
+            asOfSeq: cond.asOfSeq, lastReportAt: cond.lastReportAt, unresolvedCount: cond.unresolvedCount, foreignCount: cond.foreignCount,
+            ...(cond.lowerBound ? { lowerBound: cond.lowerBound } : {}), occupantLaunchKey: cond.launchKey,
+          };
+          if (unit === "compactions") {
+            observed = { value: cond.count, notes: { observedCompactions: cond.count, ...asOf } };
+          } else if (cond.floor.status === "unknown") {
+            // No own compaction yet, the latest one's first reading after it has not come, or a newer compaction is
+            // unresolved: nothing to compare, and an older compaction's floor is never used instead. Not a fault, so no
+            // notice; it is read again next scan.
+            return { action: "skip", reason: cond.floor.reason === "newer_unresolved" ? "compaction_floor_newer_unresolved" : "compaction_floor_not_known", notes: { ...seat, floorUnknown: cond.floor.reason, ...asOf } };
+          } else {
+            observed = {
+              value: cond.floor.tokens,
+              notes: { observedFloorTokens: cond.floor.tokens, compactionAt: cond.floor.compactionAt, afterAt: cond.floor.afterAt, afterBasis: cond.floor.afterBasis, ...asOf },
+            };
+          }
+        } else {
         if (!sample || (sample.usedPercentage == null && sample.usedTokens == null)) {
           return unreadable("context_sample_unavailable", "no sample for this occupant yet", seat);
         }
@@ -161,6 +233,7 @@ export function makeContextUsageThresholdPolicy(
             },
           };
         }
+        }
       }
       if (observed.value < threshold) {
         return {
@@ -191,22 +264,32 @@ export function makeContextUsageThresholdPolicy(
         ? `${observed.value} transcript bytes`
         : unit === "tokens"
           ? `${observed.value} sampled context tokens`
-          : `${observed.value}% of the seat's context window`;
+          : unit === "compactions"
+            ? `${observed.value} observed own compactions since this occupant's launch`
+            : unit === "floor"
+              ? `${observed.value} tokens in the first context reading after the latest compaction`
+              : `${observed.value}% of the seat's context window`;
       const reason =
-        `${observedLabel} crossed the ${threshold}-${unit === "bytes" ? "byte" : unit} threshold ` +
+        `${observedLabel} crossed the ${threshold}-${unit === "bytes" ? "byte" : unit === "compactions" ? "compaction" : unit === "floor" ? "token floor" : unit} threshold ` +
         `for occupant ${job.occupantGeneration}.`;
+      const cond = compactionUnit && job.compactionCondition?.status === "known" ? job.compactionCondition : null;
       return {
         action: "send",
         target: job.target,
-        message: job.message ?? `Context usage threshold crossed for ${job.target.session}. ${reason}`,
+        message: (job.message ?? `Context usage threshold crossed for ${job.target.session}. ${reason}`) +
+          (cond ? compactionFacts(job, unit === "floor", cond) : ""),
         notes: {
           reason,
           ...observed.notes,
           ...(unit === "bytes"
             ? { thresholdBytes: threshold }
-            : { threshold, unit, sampledAt: job.contextUsageSample?.sampledAt ?? null }),
+            : compactionUnit
+              ? { threshold, unit }
+              : { threshold, unit, sampledAt: job.contextUsageSample?.sampledAt ?? null }),
           occupantGeneration: job.occupantGeneration,
         },
+        // Once per occupant launch: banked only after the delivery, like the unreadable notice's receipt.
+        ...(compactionUnit && cond ? { conditionReceipt: compactionReceipt } : {}),
       };
     },
   };

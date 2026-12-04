@@ -544,6 +544,15 @@ export class SessionRegistry {
     ).get(nodeId, generationUuid));
   }
 
+  /** The occupant a count or floor condition is keyed to: the generation of the newest tenure that was a launch (initial,
+   *  fresh, handover), not an adoption. A no-launch adoption keeps the same key; a real launch changes it, which is when a
+   *  once-per-occupant condition arms again. Null when the node has no launch tenure. Throws on ledger faults. */
+  occupantLaunchKey(nodeId: string): string | null {
+    const row = this.db.prepare("SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? AND kind <> 'adopt' ORDER BY generation_ordinal DESC LIMIT 1")
+      .get(nodeId) as { generation_uuid: string } | undefined;
+    return row?.generation_uuid ?? null;
+  }
+
   mintOccupantTenure(
     nodeId: string,
     kind: OccupantKind,

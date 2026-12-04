@@ -298,3 +298,50 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
       occupants };
   } catch { return { status: "unknown", reader: null, reason: "record_unavailable" }; }
 }
+
+/** What a watchdog count or floor condition reads for one seat: the CURRENT occupant's own compactions since its launch,
+ *  as of the last event the reader had seen. Unknown is never 0 and never fires. `count` is own reports only, so it is a
+ *  lower bound while `unresolvedCount` is above zero (and for Pi, while `lowerBound` is named). The floor is the latest
+ *  own compaction's own `tokensAfter` and nothing else: with no own compaction yet, or a later one not yet settled, it is
+ *  unknown, and an older compaction's floor is never used in its place. */
+export type CompactionCondition =
+  | { status: "unknown"; reason: string; launchKey: string | null }
+  | {
+    status: "known"; launchKey: string; occupantGeneration: string;
+    count: number; unresolvedCount: number; foreignCount: number;
+    /** The newest event seq the reader had read when this was computed (Claude); null where the reader has no event cursor (Pi). */
+    asOfSeq: number | null;
+    /** When the newest own report counted was made; null with no own report. */
+    lastReportAt: string | null;
+    lowerBound?: string;
+    floor:
+      | { status: "known"; tokens: number; compactionAt: string; afterAt: string | null; afterBasis: string | null }
+      | { status: "unknown"; reason: "no_own_compaction_yet" | "after_not_settled" | "newer_unresolved" };
+  };
+
+export function readCompactionCondition(db: Database, nodeId: string, runtime: string | null): CompactionCondition {
+  // The launch key does not depend on the reading: an unknown reading carries it too, so "already told for this launch"
+  // is decided the same way whatever a later reading turns out to be.
+  let launchKey: string | null = null;
+  try { launchKey = new SessionRegistry(db).occupantLaunchKey(nodeId); } catch { /* no ledger: no key */ }
+  const read = readObservedCompactions(db, nodeId, runtime);
+  if (read.status === "unknown") return { status: "unknown", reason: read.reason, launchKey };
+  try {
+    const current = read.occupants.find((o) => o.current);
+    if (!launchKey || !current) return { status: "unknown", reason: "no_live_occupant", launchKey };
+    let latest: CompactionObservation | null = null;
+    for (const o of current.observations) {
+      if (o.provenance === "own" && (!latest || Date.parse(o.observedAt) >= Date.parse(latest.observedAt))) latest = o;
+    }
+    // A newer compaction whose ownership is unclear (a helper session may have replaced the seat's recorded id) could be the
+    // seat's own latest: the older own floor must not stand for it. A foreign report is another seat's and does not count here.
+    const newerUnresolved = latest !== null && current.observations.some((o) => o.provenance === "unresolved" && Date.parse(o.observedAt) > Date.parse(latest!.observedAt));
+    const floor: Extract<CompactionCondition, { status: "known" }>["floor"] = !latest ? { status: "unknown", reason: "no_own_compaction_yet" }
+      : newerUnresolved ? { status: "unknown", reason: "newer_unresolved" }
+      : latest.tokensAfter === null ? { status: "unknown", reason: "after_not_settled" }
+      : { status: "known", tokens: latest.tokensAfter, compactionAt: latest.observedAt, afterAt: latest.afterAt, afterBasis: latest.afterBasis };
+    return { status: "known", launchKey, occupantGeneration: current.occupantGeneration!, count: current.count, unresolvedCount: current.unresolvedCount,
+      foreignCount: current.foreignCount, asOfSeq: read.reader === "claude_session_start_compact" ? compactCaches.get(db)?.get(nodeId)?.lastSeq ?? null : null,
+      lastReportAt: latest?.observedAt ?? null, ...(read.lowerBound ? { lowerBound: read.lowerBound } : {}), floor };
+  } catch { return { status: "unknown", reason: "record_unavailable", launchKey }; }
+}

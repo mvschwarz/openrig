@@ -17,6 +17,7 @@ import {
 } from "./watchdog-jobs-repository.js";
 import { isQueueOnlyDeliveryCode, type QueueOnlyDeliveryCode, type WatchdogHistoryEntry, type WatchdogHistoryLog } from "./watchdog-history-log.js";
 import { resolveWakeRetryIntervalSeconds } from "./queue-wake-ladder.js";
+import type { CompactionCondition } from "./compaction-observations.js";
 
 /**
  * Watchdog policy engine (PL-004 Phase C R1).
@@ -180,6 +181,11 @@ interface WatchdogPolicyEngineDeps {
     sampledAt: string | null;
     fresh: boolean;
   } | null;
+  /**
+   * Issue #4219 — the seat's compaction reading for a count or floor job: its current occupant's own compactions since
+   * launch, with the as-of of the reading, from the cached reader. Null = none available (a job says so once, and never fires).
+   */
+  resolveCompactionReading?: (sessionName: string) => CompactionCondition | null;
   /** Last defense before transport for persisted jobs whose owning domain can
    *  prove they are no longer actionable. A reason terminals the job without
    *  delivering; null preserves the existing send path. */
@@ -250,6 +256,9 @@ const QUIET_SKIP_REASONS = new Set<string>([
   "no_missing_edge_artifacts",
   "active_wake_not_due",
   "context_usage_below_threshold",
+  // A count or floor watch whose floor is not known yet: nothing changed since the last scan, so no history row per interval.
+  "compaction_floor_not_known",
+  "compaction_floor_newer_unresolved",
   "threshold_receipt_stable",
   // A context watch that already told its target it can't read the sample, and still can't: told once, not every scan.
   "context_sample_unreadable_notified",
@@ -325,6 +334,7 @@ export class WatchdogPolicyEngine {
   private readonly resolveTargetGeneration?: (sessionName: string) => string | null;
   private readonly targetNameCarried?: (sessionName: string) => boolean;
   private readonly resolveContextUsage?: WatchdogPolicyEngineDeps["resolveContextUsage"];
+  private readonly resolveCompactionReading?: WatchdogPolicyEngineDeps["resolveCompactionReading"];
   private readonly resolvePreDeliveryTerminalReason?: (input: { jobId: string }) => string | null;
   private readonly fireWithoutDelivery?: WatchdogPolicyEngineDeps["fireWithoutDelivery"];
   private readonly resolveQueueWait?: WatchdogPolicyEngineDeps["resolveQueueWait"];
@@ -349,6 +359,7 @@ export class WatchdogPolicyEngine {
     this.resolveTargetGeneration = deps.resolveTargetGeneration;
     this.targetNameCarried = deps.targetNameCarried;
     this.resolveContextUsage = deps.resolveContextUsage;
+    this.resolveCompactionReading = deps.resolveCompactionReading;
     this.resolvePreDeliveryTerminalReason = deps.resolvePreDeliveryTerminalReason;
     this.fireWithoutDelivery = deps.fireWithoutDelivery;
     this.onWakeAttempt = deps.onWakeAttempt;
@@ -480,6 +491,8 @@ export class WatchdogPolicyEngine {
     // Issue #1180 — token/percent jobs measure the seat's sampled context use,
     // so only byte-gated jobs need a transcript-file binding.
     const byteGated = job.thresholdBytes != null;
+    // Issue #4219 — a count or floor job reads the seat's compactions, not its context sample.
+    const compactionGated = isContextUsageThreshold && (job.thresholdCompactions != null || job.thresholdFloorTokens != null);
     // A file the person named (`--watched-file`, the spec's `context.watched_file`) stays the watched file when the
     // target's occupant changes, and a binding an earlier rebind moved off it goes back to it. Only a binding resolved
     // from the target's own transcript follows its new occupant.
@@ -552,9 +565,12 @@ export class WatchdogPolicyEngine {
       thresholdBytes: job.thresholdBytes,
       thresholdTokens: job.thresholdTokens,
       thresholdPercent: job.thresholdPercent,
+      thresholdCompactions: job.thresholdCompactions,
+      thresholdFloorTokens: job.thresholdFloorTokens,
+      compactionCondition: compactionGated ? (this.resolveCompactionReading?.(job.targetSession) ?? null) : null,
       // Issue #1180 — sampled context use for the target seat under its live
       // occupant generation; only fetched for token/percent jobs.
-      contextUsageSample: isContextUsageThreshold && !byteGated
+      contextUsageSample: isContextUsageThreshold && !byteGated && !compactionGated
         ? (this.resolveContextUsage?.(job.targetSession, occupantGeneration) ?? null)
         : null,
       requiresJobId: job.requiresJobId,
@@ -778,7 +794,7 @@ export class WatchdogPolicyEngine {
     ) {
       this.jobsRepo.recordThresholdFire(job.jobId, occupantGeneration, evaluatedAt);
     }
-    return this.recordAttempt({ job, outcome, evaluatedAt, deliverySchedule, delivery, isContextUsageThreshold: thresholdFire, notice: outcome.notice === true, sentMessage: message });
+    return this.recordAttempt({ job, outcome, evaluatedAt, deliverySchedule, delivery, isContextUsageThreshold: thresholdFire, notice: outcome.notice === true, sentMessage: message, continuityRequested: continuityAction !== undefined });
   }
 
   /** The pre-transport guard: a job its owning domain can prove is no longer actionable, or fires itself with no
@@ -936,6 +952,8 @@ export class WatchdogPolicyEngine {
     isContextUsageThreshold: boolean;
     /** A notice about the watch itself (PolicyEvaluation `notice`), not its condition firing. */
     notice?: boolean;
+    /** The send carried a continuity action: its condition receipt is banked only once that action completed. */
+    continuityRequested?: boolean;
     /** Set when this job's reminder went out inside a digest with others: the digest, its size and this job's line. */
     digest?: { deliveryId: string; size: number; line: string };
     /** The text a lone send delivered, when it differs from the outcome's message (a park wake's continuation preview). */
@@ -1024,7 +1042,8 @@ export class WatchdogPolicyEngine {
     // leaves the receipt untouched so the next scan retries. A policy that does
     // not propose a receipt is untouched by this, so no other policy's
     // behaviour changes.
-    if (outcome.conditionReceipt !== undefined && delivery.status === "ok") {
+    if (outcome.conditionReceipt !== undefined && delivery.status === "ok"
+      && !(input.continuityRequested && delivery.continuityActionCompleted !== true)) {
       this.jobsRepo.recordConditionReceipt(job.jobId, outcome.conditionReceipt);
     }
     if (input.notice) this.jobsRepo.setActionable(job.jobId, false, evaluatedAt);
