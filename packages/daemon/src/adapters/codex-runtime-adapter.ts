@@ -856,9 +856,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const hooksPath = nodePath.join(nodePath.dirname(configPath), "hooks.json");
     if (this.fs.exists(hooksPath)) {
       let inline: { hooks?: unknown };
+      let unmarkedInline: { hooks?: unknown };
       let document: ReturnType<typeof parseCodexHooksJson>;
       try {
         inline = parseToml(existing);
+        unmarkedInline = parseToml(stripCodexActivityHooks(existing, `node "${relay}"`));
         document = parseCodexHooksJson(this.fs.readFile(hooksPath));
       } catch (err) {
         console.error(`[openrig] codex activity hooks skipped for ${nodePath.dirname(configPath)}: ${(err as Error).message}; left untouched`);
@@ -866,7 +868,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       }
       // Only the person's handlers select the source. OpenRig's old group may be in the other file.
       // When both hold the person's hooks, Codex loads both; keep our existing JSON preference without moving theirs.
-      const useJson = !hasCodexHookHandlers(inline.hooks, "inline") || hasCodexHookHandlers(document.hooks, "json");
+      // Removal cannot empty unmarked inline groups. Complete those in place instead of starting a move that stops halfway.
+      const keepInline = OPENRIG_ACTIVITY_HOOK_EVENTS.some(event => openRigInlineGroupIndex(unmarkedInline, event, `node "${relay}"`) >= 0);
+      const useJson = !keepInline && (!hasCodexHookHandlers(inline.hooks, "inline") || hasCodexHookHandlers(document.hooks, "json"));
       const moving = OPENRIG_ACTIVITY_HOOK_EVENTS.some(event => useJson
         ? openRigInlineGroupIndex(inline, event) >= 0
         : document.hooks[event]?.some(isOpenRigActivityGroup));

@@ -805,3 +805,31 @@ describe("partial unmarked inline activity hooks", () => {
     const saved = m.store[CONFIG]; a.ensureCodexActivityHooks(); expect(m.store[CONFIG]).toBe(saved);
   });
 });
+
+
+describe("a JSON preference cannot strand unmarked inline hooks", () => {
+  it.each(["empty", "person", "person-and-openrig"].flatMap(json => [false, true].map(disabled => ({ json, disabled }))))(
+    "completes retained inline events ($json, disabled: $disabled)", ({ json, disabled }) => {
+      const partial = `[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = 'node "${RELAY}"'\ntimeout = 5\n`;
+      const nativeChoice = disabled ? `\n[hooks.state."${CONFIG}:session_start:0:0"]\nenabled = false\n` : "";
+      const document = json === "empty" ? {} : { hooks: { SessionStart: [USER_GROUP],
+        ...(json === "person-and-openrig" ? Object.fromEntries(EVENTS.map(event => [event, event === "SessionStart" ? [USER_GROUP, ours()] : [ours()]])) : {}) } };
+      const original = JSON.stringify(document);
+      const jsonChoice = disabled && json === "person-and-openrig" ? `\n[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n` : "";
+      const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: partial + nativeChoice + jsonChoice, [HOOKS]: original });
+      const a = adapter(m.fs); a.ensureCodexActivityHooks();
+      const inline = parseToml(m.store[CONFIG]!).hooks as Record<string, Array<{ hooks: Array<{ command: string }> }>>;
+      const savedJson = JSON.parse(m.store[HOOKS]!).hooks ?? {};
+      for (const event of EVENTS) {
+        expect(inline[event]?.filter(group => group.hooks[0]?.command === `node "${RELAY}"`)).toHaveLength(1);
+        expect(savedJson[event]?.filter((group: unknown) => JSON.stringify(group) === JSON.stringify(ours())) ?? []).toHaveLength(0);
+      }
+      if (json !== "empty") expect(savedJson.SessionStart).toEqual([USER_GROUP]);
+      else expect(m.store[HOOKS]).toBe(original);
+      if (disabled) expect(state(m.store[CONFIG]!)[`${CONFIG}:session_start:0:0`]?.enabled).toBe(false);
+      if (jsonChoice) expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:0:0`]?.enabled).toBe(false);
+      expect(m.store[CONFIG]).toContain(partial.trimEnd());
+      const saved = m.store[CONFIG]; const written = m.writes.length;
+      a.ensureCodexActivityHooks(); expect(m.store[CONFIG]).toBe(saved); expect(m.writes).toHaveLength(written);
+    });
+});
