@@ -290,7 +290,7 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
     scope: "global",
     runtime: "codex",
     path: "$CODEX_HOME/config.toml (default: ~/.codex/config.toml)",
-    purpose: "Pre-trust managed workspaces; OpenRig's activity hooks and their trust; the openrig marketplace and openrig-core plugin; and config fragments a team selects, MCP servers among them. These reach your own Codex sessions that use the same Codex home.",
+    purpose: "Trust each Codex seat's folder as a workspace; OpenRig's four activity hooks and their trust, with Codex hooks turned on; the openrig marketplace and openrig-core plugin (the team's plugin), with trust for its six hooks where no choice of yours is recorded; and config fragments a team selects: OpenRig's stock agents select the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp), configured, not a record of any call. These reach your own Codex sessions that use the same Codex home.",
   },
 ];
 
@@ -526,10 +526,27 @@ function recordProvidersStep(deps: SetupDeps, chosen: readonly SetupProvider[]):
   };
 }
 
+const INLINE_ACTIVITY_HOOKS = "OpenRig's four activity hooks and their trust, with Codex hooks turned on";
+
+/** A Codex home that already keeps its hooks in hooks.json gets OpenRig's activity hooks there, beside its own (the daemon's
+ *  Codex adapter writes them there); their trust and the hooks feature stay in config.toml. Otherwise they go inline. */
+function runtimeConfigDisclosure(deps: SetupDeps): RuntimeConfigDisclosure[] {
+  const env = deps.env ?? process.env;
+  const codexHome = env["CODEX_HOME"] || path.join(env["HOME"] ?? homedir(), ".codex");
+  if (!deps.exists(path.join(codexHome, "hooks.json"))) return [...BASE_RUNTIME_CONFIG_DISCLOSURE];
+  return BASE_RUNTIME_CONFIG_DISCLOSURE.flatMap((item) => item.runtime !== "codex" || !item.path.startsWith("$CODEX_HOME/config.toml") ? [item] : [
+    { ...item, purpose: item.purpose.replace(INLINE_ACTIVITY_HOOKS,
+      "the trust for OpenRig's four activity hooks (the hooks themselves go in hooks.json, below), with Codex hooks turned on") },
+    { scope: "global" as const, runtime: "codex" as const, path: "$CODEX_HOME/hooks.json (this Codex home already keeps its hooks there)",
+      purpose: "OpenRig's four activity hooks (SessionStart, UserPromptSubmit, Stop and PermissionRequest), beside the hooks already there. "
+        + "These reach your own Codex sessions that use the same Codex home." },
+  ]);
+}
+
 export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?: boolean; policy?: string; specPath?: string; herdr?: boolean; ghostty?: boolean; providers?: readonly SetupProvider[]; doctorDeps?: DoctorDeps; routerLine?: "yes" | "no"; progress?: (line: string) => void }): Promise<SetupResult> {
   const profile = opts.full ? "full" : "core";
   const platform = deps.platform ?? process.platform;
-  const runtimeConfig = [...BASE_RUNTIME_CONFIG_DISCLOSURE];
+  const runtimeConfig = runtimeConfigDisclosure(deps);
   const stepIds = opts.full ? [...CORE_STEP_IDS, ...FULL_EXTRA_STEP_IDS] : [...CORE_STEP_IDS];
   const steps: SetupStep[] = [];
   const progress = opts.dryRun ? undefined : opts.progress;
@@ -877,7 +894,7 @@ export function goldenPathNextSteps(): string[] {
     "     (--return-route self if this session joined); what the task carries: the rigs skill's \"If the person stays with you\"",
     "     Include any choice the person made that the operator must keep, such as a trust or hook-review prompt they declined",
     "     Ask or relay any other open question to the person first (registering, the window, a commit author, the operator's first questions) and wait for the reply",
-    "     Once the person's answers to the operator's first questions are relayed (or, if it asks none, once the wait is running), offer its openrig plugin as its own question in your next message, unless this app already has it: it brings the team's questions into this conversation; the rigs skill's step 2 has its words and activation",
+    "     Once the person's answers to the operator's first questions are relayed (or, if its first reply asks them nothing, once you've passed it on), offer its openrig plugin as its own question in your next message, unless this app already has it: it brings the team's questions into this conversation; the rigs skill's step 2 has its words and activation",
     "     Only if the person chose to answer in the operator pane: rig send it the goal and folder, saying: This is the agent that installed OpenRig. The person will answer in your pane",
     "     Or they type the goal and folder in the operator pane; show where it answers",
     "     Do not implement the person's project yourself. The operator helps them choose and start a team",
@@ -904,7 +921,7 @@ export function installingAgentReminderLines(): string[] {
   return [
     "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one.",
     "  Step 5's handover: find operator.agent's canonicalSessionName with rig ps --nodes --rig kernel --json, then rig queue create --destination <it> --return-route auto --summary \"<the goal in a sentence>\" --body-file <file> --verify",
-    "  Then offer the plugin alone, unless this app has it: once the person's answers to the operator's first questions are relayed, other open questions first, or, if it asks none, once the wait is running.",
+    "  Then offer the plugin alone, unless this app has it: once the person's answers to the operator's first questions are relayed, other open questions first, or, if its first reply asks them nothing, once you've passed it on. Not right after the handover, and not as an item in a list.",
     "  If your skill tool doesn't list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
 }

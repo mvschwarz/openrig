@@ -54,6 +54,26 @@ function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCod
     .finally(() => { console.log = orig; });
 }
 
+// The daemon writes OpenRig's activity hooks to the Codex home's hooks.json when that file already exists, and inline in
+// config.toml otherwise; their trust and the hooks feature stay in config.toml. Setup's list says the same, per home.
+it.each([false, true])("names hooks.json for the activity hooks only when the Codex home already has one: %s", async (hasHooksJson) => {
+  const result = await runSetup(makeDeps({ env: { HOME: "/synthetic/home", CODEX_HOME: "/synthetic/codex" },
+    exists: (p: string) => hasHooksJson && p === "/synthetic/codex/hooks.json" }), { dryRun: true });
+  const config = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/config.toml"))!.purpose;
+  const hooksJson = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/hooks.json"));
+  expect(config).toContain("Codex hooks turned on");
+  if (hasHooksJson) {
+    expect(result.runtimeConfig).toHaveLength(9);
+    expect(hooksJson?.purpose).toContain("OpenRig's four activity hooks (SessionStart, UserPromptSubmit, Stop and PermissionRequest)");
+    expect(config).toContain("the trust for OpenRig's four activity hooks");
+    expect(config).not.toContain("OpenRig's four activity hooks and their trust");
+  } else {
+    expect(result.runtimeConfig).toHaveLength(8);
+    expect(hooksJson).toBeUndefined();
+    expect(config).toContain("OpenRig's four activity hooks and their trust");
+  }
+});
+
 function expectRuntimeConfigDisclosure(result: SetupResult): void {
   // Setup leaves cmux configuration alone; only managed runtime disclosures remain.
   expect(result.runtimeConfig).toHaveLength(8);
@@ -90,6 +110,12 @@ function expectRuntimeConfigDisclosure(result: SetupResult): void {
       purpose: expect.stringContaining("the openrig marketplace and openrig-core plugin"),
     },
   ]));
+  // Each kind of Codex config change is named, the stock MCP servers with their endpoints.
+  const codex = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/config.toml"))!.purpose;
+  for (const named of ["each Codex seat's folder as a workspace", "OpenRig's four activity hooks and their trust", "Codex hooks turned on",
+    "exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp)", "configured, not a record of any call"]) {
+    expect(codex).toContain(named);
+  }
 }
 
 describe("rig setup", () => {
@@ -384,7 +410,8 @@ describe("rig setup", () => {
     expect.soft(out).not.toMatch(/plugin offer is the exception/);
     // The closing reminder names the offer's own point, not the crowded moment right after the handover.
     expect(installingAgentReminderLines().join(" ")).toContain("Then offer the plugin alone, unless this app has it: once the person's "
-      + "answers to the operator's first questions are relayed, other open questions first, or, if it asks none, once the wait is running.");
+      + "answers to the operator's first questions are relayed, other open questions first, or, if its first reply asks them nothing, "
+      + "once you've passed it on. Not right after the handover, and not as an item in a list.");
     expect(installingAgentReminderLines().join(" ")).not.toMatch(/after step 5's handover and wait, offer the plugin/);
     // An agent may read only setup's tail, so the reminder carries step 5's handover command, not only its number.
     expect(installingAgentReminderLines().join(" ")).toContain("rig queue create --destination <it> --return-route auto");

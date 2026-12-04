@@ -10,6 +10,7 @@ import { entryListenEndpoints, listenerPortHeld, listenerTally, ownPidNamespace,
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
 import { resolveDaemonDbPath } from "./daemon-db-path.js";
+import { daemonEntryArguments } from "./daemon-entry-arguments.js";
 import { createGuestActivityApp } from "./server.js";
 import { createDaemon } from "./startup.js";
 import { removeParentSessionEnv } from "./domain/parent-session-env.js";
@@ -576,6 +577,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["gateway", () => deps.gatewaySubsystem?.stop()],
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
       ["event-loop-monitor", () => eventLoopMonitor.stop()],
+      ["host-cpu-sampler", () => deps.hostResources?.stop()],
       ["connections", () => Promise.all(servers.map((srv) => closeHttpServer(srv)))],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
@@ -609,7 +611,15 @@ const isDirectRun =
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
 
-if (isDirectRun) {
+// The entry takes no arguments: a help or version request is answered before the daemon starts or its database opens;
+// any other argument gets a warning that it was ignored, and the daemon starts as it would without it.
+const entryAnswer = isDirectRun ? daemonEntryArguments(process.argv.slice(2)) : null;
+
+if (entryAnswer?.exit) {
+  process.stdout.write(entryAnswer.stdout);
+  process.exitCode = 0;
+} else if (isDirectRun) {
+  if (entryAnswer) process.stderr.write(entryAnswer.stderr);
   // Before anything spawns: the tmux server this daemon starts passes its
   // environment to every seat, so drop the launching session's identity.
   const removed = removeParentSessionEnv(process.env);

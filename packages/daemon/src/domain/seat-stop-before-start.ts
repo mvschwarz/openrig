@@ -34,9 +34,10 @@ export function seatsStoppedBeforeStart(db: Database.Database, nodeIds: readonly
   return new Set(nodeIds.filter((nodeId) => stopBeforeStart(db, nodeId) !== null));
 }
 
-/** What a restore preview says about a seat it leaves down for that stop. */
+/** What a restore preview says about a seat it keeps down for that stop: the reason restore's result gives, and the
+ *  command that starts it. */
 export function stoppedBeforeStartReason(logicalId: string, rigName: string): string {
-  return `${logicalId} was stopped before its first start, so restore leaves it down. Start it with: rig launch ${rigName} ${logicalId}`;
+  return `stopped before its first start, not started. Start it with: rig launch ${rigName} ${logicalId}`;
 }
 
 /** Whether the seat has never started: none of its sessions ever reached a ready startup, and none is current. The first

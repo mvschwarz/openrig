@@ -80,6 +80,7 @@ import { listNativeProcesses, listNativeProcessesOrThrow, observeCodexPaneProces
 import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "../domain/seat-skill-storage.js";
 import { codexPluginContentHash, planOwnedCodexContentApproval, readOwnedCodexApproval, recordOwnedCodexApproval, type OwnedApproval } from "../domain/codex-owned-plugin-trust.js";
 import { findTomlTable, opensTomlTable, parseTomlRoot, tomlArrayTableHeaderPath, tomlDefines, tomlTableHeaderPath } from "../domain/toml-tables.js";
+import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
 
 // Shared by all probes of ONE launch, never reset by a delayed screen or an
 // ambiguous transport result. A separately requested launch gets a new attempt.
@@ -233,6 +234,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   private sentLaunchGuidance = new Map<string, string[]>();
   /** #2456: OpenRig's record of what it last wrote in each managed guidance block (startup wires the daemon's). */
   private managedBlockRecords: ManagedBlockRecords | undefined;
+  /** What OpenRig writes to a Codex config, held for the person's conversation (startup wires the daemon's). */
+  private configChanges?: CodexConfigChanges;
 
   /** Build the Codex launch adapter with injectable filesystem, process, and CLI seams for isolated checks. */
   constructor(deps: {
@@ -285,8 +288,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     /** #2456: with it, every guidance block this adapter writes is checked against the record and recorded; absent, the
      *  plain merge, as before. */
     managedBlockRecords?: ManagedBlockRecords;
+    /** Records what OpenRig writes to a Codex config, for the person's conversation to hear. Absent: nothing is recorded. */
+    configChanges?: CodexConfigChanges;
   }) {
     this.managedBlockRecords = deps.managedBlockRecords;
+    this.configChanges = deps.configChanges;
     this.resolveCorePluginDir = deps.resolveCorePluginDir;
     this.resolveCorePluginSelected = deps.resolveCorePluginSelected;
     this.listCodexSeats = deps.listCodexSeats;
@@ -397,6 +403,19 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     return run;
   }
 
+  /** Every write OpenRig makes to a Codex config file (config.toml, hooks.json) goes through here, so what it actually
+   *  changed reaches the person's conversation (CodexConfigChanges). */
+  private writeCodexConfig(path: string, content: string): void {
+    const before = this.configChanges ? this.configText(path) : null;
+    this.fs.writeFile(path, content);
+    this.configChanges?.record(path, before, content);
+  }
+
+  /** A Codex config file's text for the record: empty when absent, null when it can't be read. */
+  private configText(path: string): string | null {
+    try { return this.fs.exists(path) ? this.fs.readFile(path) : ""; } catch { return null; }
+  }
+
   private async applyManagedConfig(home?: string): Promise<{ hooksEnabled: boolean } | undefined> {
     if (!this.resolveManagedConfigSettings) return undefined;
     try {
@@ -421,11 +440,43 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const resolveHooksEnabled = this.resolveHooksEnabled;
     await this.withConfigLock(async () => {
       try {
-        if (await resolveHooksEnabled()) await this.ensureCodexCorePlugin();
+        if (await resolveHooksEnabled()) {
+          // Nothing prints the boot step's result, so its line for the person waits for their conversation, as a launch's does.
+          const result = await this.ensureCodexCorePlugin();
+          this.noteCorePluginStep(result, undefined, codexCorePluginNotice(result, this.resolveCodexConfigPath(), false));
+        }
       } catch (err) {
         console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
       }
     });
+  }
+
+  /** Hold one openrig-core step's line for the person's conversation. A wait is held per Codex home: a later step there
+   *  that installs the plugin or finds it current withdraws it, so the person isn't told an upgrade waits once it has
+   *  installed. File changes are recorded separately and stay. */
+  private noteCorePluginStep(result: CodexCorePluginResult, home: string | undefined, notice: string | undefined): void {
+    const waitKey = `openrig-core wait: ${nodePath.resolve(this.resolveCodexConfigPath(home))}`;
+    if (result.outcome === "deferred") { this.configChanges?.note(result.reason, waitKey); return; }
+    if (result.outcome === "installed" || result.outcome === "current" || result.upToDate) this.configChanges?.clearNote(waitKey);
+    if (notice) this.configChanges?.note(notice);
+  }
+
+  /** Read only, the registration facts ensureCodexCorePlugin's "current" outcome rests on besides the cache folder: the
+   *  config layers allow the plugin, OpenRig's marketplace is recorded with this plugins folder as its source, and the user
+   *  config enables the plugin. A missing, conflicting or unreadable registration isn't current. */
+  private coreInstallCurrent(codexHome: string, pluginsDir: string): boolean {
+    const layers: CodexConfigLayerRead[] = codexReadableConfigLayers(codexHome, this.codexSystemConfigDir).map((layer) => {
+      if (!this.fs.exists(layer.path)) return { ...layer, state: "absent" as const };
+      try { return { ...layer, state: "read" as const, content: this.fs.readFile(layer.path) }; }
+      catch (error) { return { ...layer, state: "unreadable" as const, reason: (error as Error).message }; }
+    });
+    if (codexCorePluginEnablement(layers).decision !== "allow") return false;
+    const user = layers.find((layer) => layer.name === "user config");
+    const userConfig = user?.state === "read" ? user.content : null;
+    const recorded = recordedMarketplaceSource(userConfig);
+    if (typeof recorded !== "string") return false;
+    const canonical = (p: string) => { try { return fs.realpathSync.native(nodePath.resolve(p)); } catch { return nodePath.resolve(p); } };
+    return canonical(recorded) === canonical(pluginsDir) && userLayerEnablesCorePlugin(userConfig);
   }
 
   /**
@@ -440,7 +491,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       try {
         if (!(await resolveHooksEnabled())) return undefined;
         const result = await this.ensureCodexCorePlugin(home, { exceptNodeId: nodeId, upgradeOnly: true });
-        return result.outcome === "deferred" ? result.reason : undefined;
+        if (result.outcome === "deferred") return result.reason;
+        // The upgrade a boot step or a launch told the person waits has installed, here or by a separate install: that line
+        // gives way, and an install made here is named.
+        const notice = result.outcome === "installed" ? codexCorePluginNotice(result, this.resolveCodexConfigPath(home), false) : undefined;
+        this.noteCorePluginStep(result, home, notice);
+        return undefined;
       } catch (err) {
         console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
         return undefined;
@@ -458,7 +514,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * home, or might: a running Codex points its hooks at the new folder but keeps the approvals it started with, so Codex
    * turns them off until it restarts. `upgradeOnly` does nothing unless such an upgrade is waiting.
    */
-  async ensureCodexCorePlugin(home?: string, opts: { exceptNodeId?: string; upgradeOnly?: boolean } = {}): Promise<{ outcome: "installed" | "current" | "skipped" | "deferred"; reason: string }> {
+  async ensureCodexCorePlugin(home?: string, opts: { exceptNodeId?: string; upgradeOnly?: boolean } = {}): Promise<CodexCorePluginResult> {
     // P1: why a due relay mirror couldn't be written this pass, reported with the pass's own outcome.
     let mirrorNote: string | undefined;
     const report = (outcome: "installed" | "current" | "skipped" | "deferred", reason: string) => {
@@ -466,6 +522,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       if (outcome !== "current" || mirrorNote) console.error(`[openrig] codex core plugin ${outcome}: ${full}`);
       return { outcome, reason: full };
     };
+    // What this call actually wrote to the config's hook trust, for the person's notice (codexCorePluginNotice).
+    let hooksTrusted = 0, trustRenewed = false;
     const pluginDir = this.resolveCorePluginDir?.();
     if (!pluginDir) return { outcome: "skipped", reason: "the openrig-core plugin isn't vendored" };
     let version: unknown;
@@ -481,8 +539,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (opts.upgradeOnly && replaced?.length === 0) {
       // P1: a restore still applies the person's activity-hook choice to the relays OpenRig owns.
       mirrorNote = this.reconcileActivityMirrorsInHome(codexHome, home);
-      if (mirrorNote) return report("skipped", "no openrig-core upgrade waits in this Codex home");
-      return { outcome: "skipped", reason: "no openrig-core upgrade waits in this Codex home" };
+      // The vendored version installed and registered here, by a separate install say: no upgrade waits here any more.
+      const found = cached && this.coreInstallCurrent(codexHome, nodePath.dirname(pluginDir)) ? { upToDate: true } : {};
+      if (mirrorNote) return { ...report("skipped", "no openrig-core upgrade waits in this Codex home"), ...found };
+      return { outcome: "skipped", reason: "no openrig-core upgrade waits in this Codex home", ...found };
     }
 
     const shipped = nodePath.resolve(import.meta.dirname, "../../assets/plugins/openrig-core");
@@ -568,6 +628,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // disappearing or becoming unreadable counts).
       if (this.fs.readFile(configPath) !== before || !isDeepStrictEqual(readLayers(), currentLayers)) return;
       this.writeCodexConfigWithOwnedApproval(configPath, before, content, planned.approval);
+      if (content !== before) trustRenewed = true;
     };
     // First install grants declarations; Codex0.164 also requires full-bundle content approval. Existing declaration
     // choices are never rewritten. No cache files or native baseline files are rewritten here.
@@ -621,14 +682,20 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           mirrors: { ...previous?.mirrors, ...mirrors },
         });
       } else {
-        this.fs.writeFile(configPath, content);
+        this.writeCodexConfig(configPath, content);
       }
       Object.assign(grantedMirrors, mirrors);
       return freshGrants;
     };
+    // Grants run only when eligible, in the same order as before; the count is what was written.
+    const grant = (eligible: boolean): boolean => {
+      if (!eligible) return false;
+      hooksTrusted = grantOwnHooks();
+      return hooksTrusted === 6;
+    };
     if (cached && recorded !== undefined && userLayerEnablesCorePlugin(userConfig)) {
-      renewContentApproval(noOwnHookChoice(layers) && grantOwnHooks() === 6);
-      return report("current", `${CODEX_CORE_PLUGIN_KEY} ${version} is installed and registered`);
+      renewContentApproval(grant(noOwnHookChoice(layers)));
+      return { ...report("current", `${CODEX_CORE_PLUGIN_KEY} ${version} is installed and registered`), hooksTrusted, trustRenewed };
     }
     if (replaced === null || replaced.length > 0) {
       const holding = await this.codexSeatsRunningIn(codexHome, opts.exceptNodeId);
@@ -643,14 +710,21 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       this.fs.writeFile(manifestPath, manifest);
     }
     const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome, ...(this.launchPath ? { PATH: this.launchPath } : {}) };
+    // Codex's own install writes the config too. Only what it wrote under OpenRig's marketplace and plugin is OpenRig's change:
+    // another Codex session using this home may write the file meanwhile.
+    const installConfig = this.resolveCodexConfigPath(home);
+    const beforeInstall = this.configChanges ? this.configText(installConfig) : null;
+    const recordInstall = () => this.configChanges?.record(installConfig, beforeInstall, this.configText(installConfig), ownsCoreInstallKey);
     if (recorded === undefined) {
       const added = await this.runCodexCli(["plugin", "marketplace", "add", pluginsDir], env);
+      if (added.status !== 0) recordInstall();
       if (added.status !== 0) return report("skipped", `codex plugin marketplace add failed: ${(added.stderr || added.stdout).trim() || `exit ${added.status}`}`);
     }
     const installed = await this.runCodexCli(["plugin", "add", CODEX_CORE_PLUGIN_KEY], env);
+    recordInstall();
     if (installed.status !== 0) return report("skipped", `codex plugin add failed: ${(installed.stderr || installed.stdout).trim() || `exit ${installed.status}`}`);
-    renewContentApproval((firstInstall || noOwnHookChoice(layers)) && grantOwnHooks() === 6);
-    return report("installed", `${CODEX_CORE_PLUGIN_KEY} ${version} through Codex's own install (${enablement.reason})`);
+    renewContentApproval(grant(firstInstall || noOwnHookChoice(layers)));
+    return { ...report("installed", `${CODEX_CORE_PLUGIN_KEY} ${version} through Codex's own install (${enablement.reason})`), hooksTrusted, trustRenewed };
   }
 
   /**
@@ -744,7 +818,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const updated = upsertCodexHooksFeature(existing);
     if (updated !== existing) {
       this.fs.mkdirp(nodePath.dirname(configPath));
-      this.fs.writeFile(configPath, updated);
+      this.writeCodexConfig(configPath, updated);
     }
   }
 
@@ -793,7 +867,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
     if (withHooks !== existing) {
       this.fs.mkdirp(nodePath.dirname(configPath));
-      this.fs.writeFile(configPath, withHooks);
+      this.writeCodexConfig(configPath, withHooks);
     }
     // OPR.0.4.3.33 hook-trust-autoclear — pre-write Codex's OWN hook trust record
     // ([hooks.state."<key>"] trusted_hash) for exactly our 4 authored hooks, on the SAME
@@ -806,7 +880,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const trusted = this.applyCodexActivityHookTrust(withHooks, configPath, relay, remainingDisables);
     if (trusted !== withHooks) {
       this.fs.mkdirp(nodePath.dirname(configPath));
-      this.fs.writeFile(configPath, trusted);
+      this.writeCodexConfig(configPath, trusted);
     }
     this.writeParkedActivityHookDisables(configPath, remainingDisables);
   }
@@ -870,10 +944,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       return;
     }
     const json = `${JSON.stringify(document, null, 2)}\n`;
-    if (json !== original) this.fs.writeFile(hooksPath, json);
+    if (json !== original) this.writeCodexConfig(hooksPath, json);
     if (config !== existing) {
       this.fs.mkdirp(nodePath.dirname(configPath));
-      this.fs.writeFile(configPath, config);
+      this.writeCodexConfig(configPath, config);
     }
     this.writeParkedActivityHookDisables(configPath, new Set());
   }
@@ -1041,13 +1115,14 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     return undefined;
   }
 
-  /** A failed record write must not orphan a mirror. Restore only bytes that are still our write; a concurrent edit wins. */
+  /** A failed record write must not orphan a mirror. Restore only bytes that are still our write; a concurrent edit wins.
+   *  Both writes are recorded for the person (writeCodexConfig), so a write that was put back reports nothing. */
   private writeCodexConfigWithOwnedApproval(configPath: string, before: string, content: string, approval: OwnedApproval): void {
-    if (content !== before) this.fs.writeFile(configPath, content);
+    if (content !== before) this.writeCodexConfig(configPath, content);
     try {
       recordOwnedCodexApproval(configPath, approval);
     } catch (error) {
-      if (content !== before && this.fs.readFile(configPath) === content) this.fs.writeFile(configPath, before);
+      if (content !== before && this.fs.readFile(configPath) === content) this.writeCodexConfig(configPath, before);
       throw error;
     }
   }
@@ -1156,14 +1231,14 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         if (!this.writeParkedActivityHookDisables(configPath, nextParked) && nextParked.size > 0) {
           throw new Error("the captured disable could not be saved");
         }
-        if (json !== original) this.fs.writeFile(hooksPath, json);
+        if (json !== original) this.writeCodexConfig(hooksPath, json);
         if (updated !== null) updated = config;
       } catch (err) {
         console.error(`[openrig] codex activity hook removal skipped for ${hooksPath}: ${(err as Error).message}; left untouched`);
       }
     }
     if (existing !== null && updated !== null && updated !== existing) {
-      this.fs.writeFile(configPath, updated);
+      this.writeCodexConfig(configPath, updated);
     }
   }
 
@@ -1520,7 +1595,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         try {
           const upgradeOnly = opts.corePlugin === "upgrade" || !selected(binding.nodeId);
           const result = await this.ensureCodexCorePlugin(home, { exceptNodeId: binding.nodeId, upgradeOnly });
-          if (result.outcome === "deferred") warnings.push(result.reason);
+          // What the launch did to openrig-core in the Codex config, for the person: a change, a skip or a wait. An unselected
+          // seat's or a resume's skip and an install already current with nothing written say nothing.
+          const notice = result.outcome === "deferred" ? result.reason
+            : upgradeOnly && result.outcome === "skipped" ? undefined
+            : codexCorePluginNotice(result, this.resolveCodexConfigPath(home), own !== undefined);
+          if (notice) warnings.push(notice);
+          this.noteCorePluginStep(result, home, notice);
         } catch (err) { console.error(`[openrig] runtime setup warning: ${(err as Error).message}`); }
       }
     });
@@ -2018,7 +2099,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (!changesOnlyFragmentTables(existing, rendered, entry.effectiveId, fragment)) {
       throw new Error(`Codex config projection '${entry.effectiveId}' would change more than its own tables in ${configPath}; left unchanged.`);
     }
-    this.fs.writeFile(configPath, rendered);
+    this.writeCodexConfig(configPath, rendered);
     return true;
   }
 
@@ -2155,7 +2236,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       content = upsertCodexProjectTrust(content, trustKey);
     }
 
-    this.fs.writeFile(configPath, content);
+    this.writeCodexConfig(configPath, content);
   }
 
   private resolveCodexConfigPath(home: string | undefined = this.codexHome): string {
@@ -3602,6 +3683,39 @@ async function readRunningCodexHomes(pids: number[]): Promise<ReadonlyMap<number
 }
 
 /** #3385: why an openrig-core install waits in a Codex home, for the runtime setup report and the start's own result. */
+/** What ensureCodexCorePlugin did in a Codex home: its outcome, and the hook trust it actually wrote to that home's config. */
+export interface CodexCorePluginResult {
+  outcome: "installed" | "current" | "skipped" | "deferred";
+  reason: string;
+  /** Shipped hooks newly trusted in the config, where no choice for them was recorded. */
+  hooksTrusted?: number;
+  /** The trust the config records for the shipped hooks was renewed. */
+  trustRenewed?: boolean;
+  /** An upgrade-only pass found the vendored version already installed there, so no upgrade waits. */
+  upToDate?: boolean;
+}
+
+/** The keys Codex's install of openrig-core writes: its marketplace and its plugin entry. */
+function ownsCoreInstallKey(key: string[]): boolean {
+  return (key[0] === "marketplaces" && key[1] === CODEX_CORE_MARKETPLACE) || (key[0] === "plugins" && key[1] === CODEX_CORE_PLUGIN_KEY);
+}
+
+/** The person's line for what a seat's launch did to OpenRig's team plugin in its Codex config: an install (and the trust
+ *  it added), trust added to one already there, or a skip, naming the config and who reads it. An install already current
+ *  with nothing written says nothing; a wait keeps its own words (corePluginWait). */
+export function codexCorePluginNotice(result: CodexCorePluginResult, configPath: string, ownHome: boolean): string | undefined {
+  const where = ownHome ? `this seat's own Codex config, ${configPath}`
+    : `the Codex config at ${configPath}, which every Codex session using that Codex home reads`;
+  const trust = result.hooksTrusted ? `trusted its ${result.hooksTrusted} shipped hooks there, since no choice for them was recorded`
+    : result.trustRenewed ? "renewed the trust it had recorded there for its shipped hooks" : undefined;
+  const plugin = `OpenRig's team plugin ${CODEX_CORE_PLUGIN_KEY}`;
+  const apart = "It's the team's plugin, not the optional openrig plugin for the person's own conversation.";
+  if (result.outcome === "installed") return `${plugin} was installed and enabled in ${where}${trust ? `, and OpenRig ${trust}` : ""}. ${apart}`;
+  if (result.outcome === "current") return trust ? `${plugin} was already installed in ${where}; OpenRig ${trust}. ${apart}` : undefined;
+  if (result.outcome === "skipped") return `${plugin} wasn't installed in ${where}: ${result.reason}.`;
+  return result.reason;
+}
+
 function corePluginWait(input: { home: string; version: string; installed: string[] | null; running: string[]; unknown: string[]; unlisted?: true }): string {
   const installed = input.installed?.length ? `${CODEX_CORE_PLUGIN} ${input.installed.join(", ")}` : `the ${CODEX_CORE_PLUGIN} version installed there`;
   const parts = [`${CODEX_CORE_PLUGIN} ${input.version} waits to install in ${input.home}: replacing ${installed} under a running Codex turns off its hooks (refocus and compaction context) until that Codex restarts.`];
