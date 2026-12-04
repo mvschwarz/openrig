@@ -2400,7 +2400,7 @@ export class SeatLifecycleService {
       new SnapshotCapture({ db: this.db, rigRepo: this.rigRepo, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus,
         snapshotRepo: new SnapshotRepository(this.db), checkpointStore: new CheckpointStore(this.db) }).captureSnapshot(seat.rigId, "fresh-launch");
     } catch (error) {
-      resultWarnings = [...(resultWarnings ?? []), `No snapshot was taken after this fresh launch (${(error as Error).message}); a launch from an older one won't resume the conversation it replaced.`];
+      resultWarnings = [...(resultWarnings ?? []), `No snapshot was taken after this fresh launch (${(error as Error).message}). Until the next one is taken, a launch can resume the conversation this launch replaced.`];
     }
 
     if (attentionRequired) {
