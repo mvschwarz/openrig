@@ -154,7 +154,10 @@ suits windows of 400K and larger: 80% of 400K is 320K, about 47K below Claude's
 point. On a 200K window, use about 60 or lower (120K, about 47K below). That
 figure is inferred: Claude's documentation doesn't give the 200K point, and the
 same 33K buffer would put it near 167K, about 83%. To compact later, raise Claude's `autoCompactWindow`
-rather than the threshold.
+rather than the threshold. When that window is already the model's full window,
+Claude caps it there, so raise the threshold instead, as long as it still leaves
+the room above (about 40K, OpenRig's estimate): on a 1M window, 90 moves the trigger
+from 800K to 900K, about 67K below the documented 967K point.
 
 Before 2.1.336, Claude's figure measured the full context window, so a threshold
 chosen then fires earlier on 2.1.336 and later whenever the auto-compact window is
