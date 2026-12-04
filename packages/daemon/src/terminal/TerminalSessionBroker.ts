@@ -471,6 +471,13 @@ export class TerminalSessionBroker {
     if (!pipe.ok) {
       return { ok: false, code: 1011, reason: `pipe-pane failed: ${pipe.message}` };
     }
+    if (this.torndown) {
+      // Disposed (a daemon shutdown) while the pipe was starting: teardown already ran without it, so stop it and remove
+      // the file it recreated here. dispose() waits for this open, so no pipe outlives the broker.
+      await this.tmux.stopPipePane(this.sessionName).catch(() => {});
+      try { fs.unlinkSync(outputPath); } catch { /* already gone */ }
+      return { ok: false, code: 1011, reason: "terminal broker unavailable" };
+    }
     this.pipeActive = true;
 
     // Nudge a redraw so the freshly attached pipe captures current pane content
@@ -737,8 +744,26 @@ export class TerminalBrokerRegistry {
     return broker && !broker.isTorndown ? broker : undefined;
   }
 
+  private closing: Promise<void> | null = null;
+
+  /** Shutdown: tear down every broker this registry holds, including one still opening its pipe, one already tearing
+   *  down after its last viewer left, and any teardown a replaced broker left pending. No attach starts afterwards; one
+   *  already waiting finds its broker torn down and closes its viewer. Rejects if any cleanup failed. */
+  dispose(): Promise<void> {
+    this.closing ??= Promise.allSettled([
+      ...[...this.brokers.values()].map((broker) => broker.dispose()),
+      ...this.pendingTeardown.values(),
+    ]).then((results) => {
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+      }
+    });
+    return this.closing;
+  }
+
   /** Get-or-create the broker for a session, attach the subscriber, return the broker. */
   async attach(sessionName: string, sub: TerminalSubscriber): Promise<TerminalSessionBroker> {
+    if (this.closing) throw new Error("the terminal broker registry is shutting down");
     let broker = this.brokers.get(sessionName);
     if (!broker || broker.isTorndown) {
       const priorTeardown = broker?.teardownComplete;
