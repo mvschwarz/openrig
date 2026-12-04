@@ -1,6 +1,6 @@
 // Edit the posted primary, never re-render an old ask from its mutable queue body.
 // Queue receipts are the durable backlog; successful edits alone get an edited receipt.
-import type { QueueRepository } from "../../queue-repository.js";
+import { humanAnswerId, type QueueRepository } from "../../queue-repository.js";
 import type { QueueTransition } from "../../queue-transition-log.js";
 import { createHash } from "node:crypto";
 import { resolveRegisteredHumanAddress } from "../human-registry.js";
@@ -241,10 +241,18 @@ export class SlackAskSettlement {
       const settled = after.find((t) => t.transitionId < replacement.transitionId
         && (terminal.has(t.state) || t.ownerNotificationKind === "human-decision-resolved"));
       if (settled) return make(settled);
-      const askedAgain = samePerson(replacement.closureTarget ?? null) && askedAgainUnanswered(id, transitions, index(episode), index(replacement), {
+      // A returned typed answer is its own row, even if the later close or resume was interrupted.
+      // Name its recorded person and time; the resume is not the answer.
+      const typedAnswer = this.opts.queue.getById(episode.state === "blocked"
+        ? humanAnswerId(id, id + ":" + episode.transitionId) : humanAnswerId(id));
+      if (typedAnswer) return make({ ...replacement, ts: typedAnswer.tsCreated,
+        actorSession: typedAnswer.sourceSession, transitionNote: null }, "Answered with a typed reply");
+      const sameRecipient = samePerson(replacement.closureTarget ?? null);
+      const askedAgain = sameRecipient && askedAgainUnanswered(id, transitions, index(episode), index(replacement), {
         isPerson: (actor) => registry.ok && resolveRegisteredHumanAddress(actor, registry.entities) !== null,
         hasAnswerRow: (answerId) => Boolean(this.opts.queue.getById(answerId)) });
-      return exit && exit.transitionId < replacement.transitionId && !askedAgain ? make(exit) : make(replacement, "Asked again");
+      return exit && exit.transitionId < replacement.transitionId && !askedAgain ? make(exit)
+        : make(replacement, sameRecipient ? "Asked again" : "Handled");
     }
     const rerouted = after.find((t) => (t.transitionNote ?? "").startsWith("fallback-routed:"));
     if (rerouted) return make(rerouted, "Handled");

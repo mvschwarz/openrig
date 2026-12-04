@@ -12,9 +12,9 @@ import { join } from "node:path";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { SENDER_CLOSED_CANDIDATES_SQL } from "../src/domain/queue-transition-log.js";
 import { buildSlackGatewayWire, makeHumanReplyResolver } from "../src/domain/gateway/slack/slack-subsystem.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
@@ -287,7 +287,55 @@ describe("asks and answers on Slack (#4400, #4401; simulated Slack boundary)", (
       nextPass();
       await vi.waitFor(() => expect(updates.some((u) => u.ts === messages[1]!.ts)).toBe(true));
       const card = updates.filter((u) => u.ts === messages[1]!.ts).at(-1)!;
-      expect(String(card.text).split("\n")[0]).not.toMatch(/^Asked again/);
+      expect(String(card.text).split("\n")[0]).toMatch(/^Answered with a typed reply · .*by person@external/);
+    });
+
+    it("keeps the recorded typed answer on an earlier pending decision card when its asker parks again", async () => {
+      const ask = await repo.create({ sourceSession: "author@rig", destinationSession: human, summary: "Release day",
+        body: "Pick the release day.", humanIntent: "decision", humanQuestions: QUESTIONS, nudge: false });
+      expect(await sweep()).toBe(1);
+      await repo.createHumanAnswer({ sourceSession: human, destinationSession: "author@rig", summary: "Answer",
+        body: "Friday works.", inboundReplyTo: ask.qitemId, nudge: false });
+      repo.update({ qitemId: ask.qitemId, actorSession: "author@rig", state: "blocked", blockedOn: human,
+        transitionNote: "Please confirm again." });
+      expect(await sweep()).toBe(1);
+      nextPass();
+      await vi.waitFor(() => expect(updates.some((u) => u.ts === messages[0]!.ts)).toBe(true));
+      const card = updates.filter((u) => u.ts === messages[0]!.ts).at(-1)!;
+      expect(String(card.text).split("\n")[0]).toMatch(/^Answered with a typed reply · .*by person@external/);
+    });
+
+    it("offers a fresh sender close after the row's earlier history was retained in the archive", async () => {
+      const row = await repo.create({ sourceSession: "worker@rig", destinationSession: human, summary: "Release day",
+        body: "Friday.", humanIntent: "update", nudge: false });
+      repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "done", closureReason: "no-follow-on" });
+      db.prepare("UPDATE queue_transitions SET ts = '2000-01-01T00:00:00.000Z' WHERE qitem_id = ?").run(row.qitemId);
+      expect(archiveAgedTerminalTransitions(db, { nowIso: new Date().toISOString(), transitionsRetentionDays: 1 }).archivedQitems).toBe(1);
+      repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "in-progress", reopen: true, transitionNote: "Recheck the release date." });
+      repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "done",
+        closureReason: "no-follow-on", resolution: "Friday confirmed." });
+      expect(repo.transitionLog.listForQitem(row.qitemId).some((t) => t.ownerNotificationKind === "human-update")).toBe(true);
+      const since = new Date(Date.now() - CLOSED_NOTICE_WINDOW_MS).toISOString();
+      expect(repo.transitionLog.senderClosedUnpostedEpisodes(since).map((r) => r.qitemId)).toEqual([row.qitemId]);
+      expect(await sweep()).toBe(1);
+      expect(messages[0]!.text).toContain("Closed by worker@rig");
+      expect(messages[0]!.text).toContain("No answer is needed.");
+    });
+
+    it.each([[human, "Asked again"], ["other@external", "Handled"]])("labels a pending question re-parked on %s as %s", async (recipient, label) => {
+      const other = { ...registry.entities[0]!, entityId: "other", address: "other@external",
+        connectorBindings: [{ ...registry.entities[0]!.connectorBindings[0]!, handle: "UOTHER" }] };
+      registry.entities.push(other);
+      try {
+        const ask = await repo.create({ sourceSession: "author@rig", destinationSession: human, summary: "Release day",
+          body: "Pick the release day.", humanIntent: "decision", humanQuestions: QUESTIONS, nudge: false });
+        expect(await sweep()).toBe(1);
+        repo.update({ qitemId: ask.qitemId, actorSession: "author@rig", state: "blocked", blockedOn: recipient });
+        nextPass();
+        await vi.waitFor(() => expect(updates.some((u) => u.ts === messages[0]!.ts)).toBe(true));
+        const card = updates.filter((u) => u.ts === messages[0]!.ts).at(-1)!;
+        expect(String(card.text).split("\n")[0]!.split(" · ")[0]).toBe(label);
+      } finally { wire.stop(); registry.entities.pop(); }
     });
 
     it("routes a typed reply to a decision reminder and resumes it once", async () => {
@@ -408,9 +456,10 @@ describe("asks and answers on Slack (#4400, #4401; simulated Slack boundary)", (
       const found = repo.transitionLog.senderClosedUnpostedEpisodes(since);
       expect(found.map((r) => r.qitemId)).toEqual([row.qitemId]);
       expect(histories.mock.calls.map((c) => c[0])).toEqual([row.qitemId]);
-      const plan = JSON.stringify(db.prepare("EXPLAIN QUERY PLAN " + SENDER_CLOSED_CANDIDATES_SQL).all(since));
+      const plan = JSON.stringify(db.prepare("EXPLAIN QUERY PLAN " + repo.transitionLog.senderClosedCandidatesSql()).all(since));
       expect(plan).toContain("idx_queue_items_ts_updated");
       expect(plan).toContain("idx_queue_transitions_owner_notification_qitem");
+      expect(plan).toContain("idx_queue_transitions_archive_owner_notification_qitem");
     });
 
     it("does not put a later close's resolution on an earlier card", async () => {
