@@ -55,13 +55,15 @@ function ContextMetric({ seat }: { seat: NodeInventoryEntry }) {
   return (
     <span
       data-testid={`terminal-card-context-${seat.rigId}-${seat.logicalId}`}
-      className={`font-mono text-[8px] font-bold uppercase tracking-wide ${contextUsageTextClass(usage?.usedPercentage, usage?.fresh, usage?.availability)}`}
+      className={`font-mono text-[8px] font-bold uppercase tracking-wide ${contextUsageTextClass(usage?.usedPercentage, usage?.fresh, usage?.availability, usage?.compactionUsedPercentage)}`}
       title={
         known
           ? usage?.fresh === false
             ? "Context usage (stale sample)"
             : "Context usage (fresh)"
-          : "Context sample unavailable"
+          : typeof usage?.compactionUsedPercentage === "number"
+            ? `Full window unknown; ${usage.compactionUsedPercentage}% compaction (Claude)`
+            : "Context sample unavailable"
       }
     >
       {known ? `${usage.usedPercentage}%` : "--"}

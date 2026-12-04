@@ -48,6 +48,13 @@ describe("seat card engine block", () => {
     expect(screen.getByTestId("seat-model").textContent).toBe("shell · no agent");
   });
 
+  it("colours the context bar from Claude's compaction figure and keeps its width on the full window", () => {
+    render(<ContextBar percent={18} compactionPercent={85} availability="known" fresh />);
+    const fill = screen.getByTestId("context-bar").firstElementChild as HTMLElement;
+    expect(fill.style.width).toBe("18%");
+    expect(fill.className).toContain("bg-red-600");
+  });
+
   it("fills the context bar only when the context usage is known", () => {
     const { rerender } = render(<ContextBar percent={64} availability="known" fresh />);
     const fill = screen.getByTestId("context-bar").firstElementChild as HTMLElement;

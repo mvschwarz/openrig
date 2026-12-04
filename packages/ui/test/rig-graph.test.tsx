@@ -1711,7 +1711,24 @@ describe("RigNode footer", () => {
     expect(tokenTotal.getAttribute("title")).toContain("Tokens: 134,000");
   });
 
-  it("shows Claude's compaction figure beside the full-window badge, tiered on the full window", () => {
+  it("shows an unknown full window beside Claude's compaction figure, coloured by it", () => {
+    render(
+      <ReactFlowProvider>
+        <RigNode data={{
+          logicalId: "dev.impl", role: "worker", runtime: "claude-code",
+          model: null, status: "running", binding: null,
+          contextAvailability: "known", contextUsedPercentage: null, contextFresh: true,
+          contextCompactionUsedPercentage: 85,
+        }} />
+      </ReactFlowProvider>
+    );
+
+    const badge = screen.getByTestId("context-badge");
+    expect(badge.textContent).toBe("?/ 85% compaction");
+    expect(badge.className).toContain("text-red-600");
+  });
+
+  it("shows Claude's compaction figure beside the full-window badge, tiered on Claude's figure", () => {
     render(
       <ReactFlowProvider>
         <RigNode data={{
@@ -1726,7 +1743,7 @@ describe("RigNode footer", () => {
 
     const badge = screen.getByTestId("context-badge");
     expect(badge.textContent).toBe("18%/ 69% compaction");
-    expect(badge.className).toContain("text-green-700");
+    expect(badge.className).toContain("text-amber-600");
   });
 
   it("renders stale context with reduced opacity", () => {

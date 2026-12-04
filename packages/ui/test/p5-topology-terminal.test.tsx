@@ -198,6 +198,18 @@ describe("TopologyTerminalView P5-7 grid", () => {
     expect(tokens.getAttribute("title")).toContain("Tokens: 54,615");
   });
 
+  it("colours terminal card context from Claude's compaction figure", async () => {
+    const seat = makeSeat({ logicalId: "driver.impl", contextUsedPercentage: 18 });
+    seat.contextUsage = { ...seat.contextUsage!, compactionUsedPercentage: 85 };
+    setupFetch({ rigs: [{ id: "rig-1", name: "test-rig" }], seatsByRig: { "rig-1": [seat] } });
+    const { findByTestId } = withQueryClient(
+      <TopologyTerminalView scope="rig" rigId="rig-1" />,
+    );
+    const context = await findByTestId("terminal-card-context-rig-1-driver.impl");
+    expect(context.textContent).toBe("18%");
+    expect(context.className).toContain("text-red-600");
+  });
+
   it("renders unknown context affordance when terminal cards have no sample", async () => {
     const seats = [makeSeat({ logicalId: "orch.lead" })];
     setupFetch({ rigs: [{ id: "rig-1", name: "test-rig" }], seatsByRig: { "rig-1": seats } });

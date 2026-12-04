@@ -470,7 +470,10 @@ left out. --all-peers lists every one (today's compact output).`)
         const ctx = data.contextUsage;
         if (ctx && ctx.availability === "known") {
           const compaction = typeof ctx.compactionUsedPercentage === "number" ? `; ${ctx.compactionUsedPercentage}% compaction (Claude)` : "";
-          console.log(`Context:    ${ctx.usedPercentage}% used (${ctx.remainingPercentage}% remaining, ${ctx.contextWindowSize} window)${compaction}`);
+          const usage = typeof ctx.usedPercentage === "number"
+            ? `${ctx.usedPercentage}% used (${ctx.remainingPercentage}% remaining, ${ctx.contextWindowSize} window)`
+            : "full window unknown";
+          console.log(`Context:    ${usage}${compaction}`);
         } else {
           console.log("Context:    unknown");
         }

@@ -401,8 +401,9 @@ function parseFilter(filter: string): ParsedFilter | { error: string } {
   return { key, value, op };
 }
 
-// PL-012: derive a context-usage tier from a numeric percent. Lockstep
-// with daemon-side computeContextHealthSummary thresholds.
+// PL-012: derive a context-usage tier from a numeric percent: Claude's
+// compaction figure where a sample has one, else the full-window percent.
+// Lockstep with daemon-side computeContextHealthSummary thresholds.
 function deriveContextUsageState(percent: number | null | undefined): "critical" | "warning" | "low" | "unknown" {
   if (typeof percent !== "number") return "unknown";
   if (percent >= 80) return "critical";
@@ -552,7 +553,8 @@ function applyNodeFilter(entries: NodeEntry[], filter: ParsedFilter): NodeEntry[
       }
     }
     if (filter.key === "contextUsage.state") {
-      const derived = n.contextUsage?.state ?? deriveContextUsageState(n.contextUsage?.usedPercentage ?? null);
+      const derived = n.contextUsage?.state
+        ?? deriveContextUsageState(n.contextUsage?.compactionUsedPercentage ?? n.contextUsage?.usedPercentage ?? null);
       return derived === filter.value;
     }
     return true;

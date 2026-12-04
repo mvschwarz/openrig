@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { QueueTransition } from "./queue-transition-log.js";
 import type { WatchdogHistoryEntry } from "./watchdog-history-log.js";
 import type { ContextUsage, NodeInventoryEntry } from "./types.js";
+import { hasFullWindowReading } from "./context-usage-store.js";
 import type { OperatingPosture } from "./rig-mode/operating-posture.js";
 
 export const HEALTH_RECORD_SCHEMA = "openrig.health/v0alpha1" as const;
@@ -254,7 +255,7 @@ export function adaptContextUsageEvidence(
     nodeId,
     sessionId: usage.sessionId,
     usedPercentage: usage.usedPercentage,
-    available: usage.availability === "known",
+    available: hasFullWindowReading(usage),
     fresh: usage.fresh,
   };
 }

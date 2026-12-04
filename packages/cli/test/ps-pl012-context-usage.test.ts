@@ -253,6 +253,25 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     expect(entries.map((e: { canonicalSessionName: string }) => e.canonicalSessionName)).toEqual(["demo-alpha"]);
   });
 
+  it("takes the context state from Claude's compaction figure and leaves contextUsage.percent on the full window", async () => {
+    const near = nodeAt("alpha", 18);
+    const noFullWindow = nodeAt("beta", 40);
+    nodesByRig["rig-1"] = [
+      { ...near, contextUsage: { ...near.contextUsage, compactionUsedPercentage: 85 } },
+      { ...noFullWindow, contextUsage: { ...noFullWindow.contextUsage, usedPercentage: null, compactionUsedPercentage: 90 } },
+      nodeAt("gamma", 30),
+    ];
+    const names = async (filter: string) => {
+      const { logs } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", "--filter", filter]);
+      });
+      const env = JSON.parse(logs.join(""));
+      return (Array.isArray(env) ? env : env.entries).map((e: { canonicalSessionName: string }) => e.canonicalSessionName);
+    };
+    expect(await names("contextUsage.state=critical")).toEqual(["demo-alpha", "demo-beta"]);
+    expect(await names("contextUsage.percent>=80")).toEqual([]);
+  });
+
   it("--filter contextUsage.state=unknown picks no-sample seats", async () => {
     nodesByRig["rig-1"] = [nodeAt("alpha", 90), nodeAt("delta", null)];
     const { logs } = await captureLogs(async () => {

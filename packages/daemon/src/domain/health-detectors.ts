@@ -15,7 +15,7 @@ import {
   type HealthSeverity,
   type HealthStatus,
 } from "./health-projection.js";
-import type { ContextUsageStore } from "./context-usage-store.js";
+import { hasFullWindowReading, type ContextUsageStore } from "./context-usage-store.js";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { ContextSampleMemo } from "./health-context-samples.js";
@@ -301,7 +301,7 @@ export class LiveContextHealthSource implements HealthObservationSource {
           evaluatedAt,
           newestSourceAt: usage.sampledAt,
           maxAgeSeconds: LIVE_CONTEXT_FRESHNESS_SECONDS,
-          available: usage.availability === "known",
+          available: hasFullWindowReading(usage),
         });
         observations.push({
           kind: "context-pressure",

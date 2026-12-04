@@ -478,6 +478,21 @@ describe("Whoami CLI", () => {
     }
   });
 
+  it("--full says the full window is unknown when only Claude's compaction figure is known", async () => {
+    const response = WHOAMI_RESPONSE as Record<string, unknown>;
+    const original = response.contextUsage;
+    response.contextUsage = { availability: "known", usedPercentage: null, remainingPercentage: null, contextWindowSize: null, compactionUsedPercentage: 69 };
+    try {
+      const full = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "whoami", "--node-id", "node-1", "--full"]);
+      });
+      expect(full.logs.join("\n")).toContain("full window unknown; 69% compaction (Claude)");
+      expect(full.logs.join("\n")).not.toContain("null");
+    } finally {
+      response.contextUsage = original;
+    }
+  });
+
   it("AC-6: --help teaches --full / --verbose", () => {
     let out = "";
     const cmd = whoamiCommand(runningDeps(port));

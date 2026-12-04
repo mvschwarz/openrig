@@ -95,7 +95,7 @@ window, on every Claude Code version:
   or against the full window when auto-compact is off. OpenRig computes raw usage
   from `total_input_tokens / context_window_size` as a whole percentage, and keeps
   Claude's figure beside it as `contextUsage.compactionUsedPercentage`. If either
-  token field is missing, usage reads as unknown.
+  token field is missing, raw usage reads as unknown and Claude's figure is kept.
 
 Claude has already applied its own settings to that figure, so a window set
 through `autoCompactWindow` shows in it. `rig ps --nodes`, the graph badge and its
@@ -126,12 +126,17 @@ seat context details retain the unknown budget. See Claude's
 The ratio uses current input, cache-read and cache-creation tokens, excluding
 output. Missing, invalid or all-zero current usage leaves the ratio unknown,
 including immediately after compaction. Budget data shares the raw sample's
-freshness and session/occupant checks. Existing watchdog thresholds, filters,
-health colors and compaction automation use raw usage, never the compaction
-figure or the budget. On 2.1.336 and later that means thresholds do not move
-closer to the compaction point when Claude's window is smaller than the model's.
-JSON exposes the additional value as `contextUsage.configuredBudget`, with
-`tokens`, `usedPercentage` and `source`; older samples have no known budget.
+freshness and session/occupant checks. JSON exposes the additional value as
+`contextUsage.configuredBudget`, with `tokens`, `usedPercentage` and `source`;
+older samples have no known budget.
+
+Managed compaction, automatic or requested, reads Claude's compaction figure when
+a sample has one and raw usage otherwise, including when it compares usage with
+its threshold. The `warning` and `critical` context states follow the same figure:
+the `contextUsage.state` filter, the health summary counts, and the context colors
+in the graph and topology views. The main percentage shown stays raw usage, and so
+do the `contextUsage.percent` filter, the `context-usage-threshold` watchdog policy
+and context-pressure health findings. The configured budget drives none of these.
 
 ## Claude usage-limit detection
 

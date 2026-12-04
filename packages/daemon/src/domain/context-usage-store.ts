@@ -286,9 +286,10 @@ export class ContextUsageStore {
     // OMP's extension writes this sidecar from its own accounting; its percentage is not Claude's.
     const compactionRelative = raw.source !== "omp_extension" && countsAgainstCompactWindow(raw.claude_version);
     // `usedPercentage` is always of the full model window. Where Claude's own figure is not, derive it from the tokens;
-    // without them it is unknown rather than the compaction figure under the wrong name.
+    // without them only that value is unknown, never the compaction figure under the wrong name. The sample stays
+    // known, so compaction and context states still have Claude's figure.
     const fullWindow = compactionRelative ? fullWindowPercentage(cw?.total_input_tokens, cw?.context_window_size) : null;
-    if (!cw || typeof cw.used_percentage !== "number" || (compactionRelative && fullWindow === null)) {
+    if (!cw || typeof cw.used_percentage !== "number") {
       // Still unknown, but the conversation the sidecar names is kept: the first sample after a /clear can carry no
       // percentage yet, and a held compaction for the previous conversation must see that it changed (#2682). The
       // session name goes with it, so the name guards that read this row (resume-token discovery, session_mismatch)
@@ -309,8 +310,8 @@ export class ContextUsageStore {
       reason: null,
       // An OMP seat's extension writes this same sidecar from OMP's own context accounting, and says so.
       source: raw.source === "omp_extension" ? "omp_extension_json" : "claude_statusline_json",
-      usedPercentage: fullWindow ?? cw.used_percentage,
-      remainingPercentage: fullWindow !== null ? 100 - fullWindow : cw.remaining_percentage ?? null,
+      usedPercentage: compactionRelative ? fullWindow : cw.used_percentage,
+      remainingPercentage: !compactionRelative ? cw.remaining_percentage ?? null : fullWindow !== null ? 100 - fullWindow : null,
       compactionUsedPercentage: compactionRelative ? cw.used_percentage : null,
       contextWindowSize: cw.context_window_size ?? null,
       totalInputTokens: cw.total_input_tokens ?? null,
@@ -659,6 +660,18 @@ export class ContextUsageStore {
 function clampPercentage(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.min(100, Math.max(0, value));
+}
+
+/** The percentage that predicts losing context, for compaction and context states: Claude's own compaction figure
+ *  where the sample carries one, else the full-window one. */
+export function compactionBasisPercentage(usage: Pick<ContextUsage, "usedPercentage" | "compactionUsedPercentage">): number | null {
+  return usage.compactionUsedPercentage ?? usage.usedPercentage;
+}
+
+/** Whether a sample can be read as a full-window measurement. A known sample carrying only Claude's compaction figure
+ *  cannot, so it neither raises nor clears a full-window finding. */
+export function hasFullWindowReading(usage: Pick<ContextUsage, "availability" | "usedPercentage" | "compactionUsedPercentage">): boolean {
+  return usage.availability === "known" && (usage.usedPercentage !== null || usage.compactionUsedPercentage == null);
 }
 
 /** From Claude Code 2.1.336 the status line's `used_percentage` counts against the auto-compact window (the full

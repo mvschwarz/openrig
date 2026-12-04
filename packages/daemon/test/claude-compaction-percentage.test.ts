@@ -61,9 +61,12 @@ describe("Claude compaction percentage telemetry", () => {
   });
 
   it.each([{ total_input_tokens: null }, { context_window_size: null }, { context_window_size: 0 }])(
-    "reads unknown rather than passing the compaction figure off as the full-window one: %o", (missing) => {
+    "keeps Claude's compaction figure and shows only the full window as unknown: %o", (missing) => {
       const usage = store().normalizeSample(collect("2.1.336", missing));
-      expect(usage).toMatchObject({ availability: "unknown", usedPercentage: null, sessionId: "native-1" });
-      expect(usage.compactionUsedPercentage ?? null).toBeNull();
+      expect(usage).toMatchObject({ availability: "known", usedPercentage: null, remainingPercentage: null, compactionUsedPercentage: 69, sessionId: "native-1" });
     });
+
+  it("reads a sample without Claude's percentage as unknown", () => {
+    expect(store().normalizeSample(collect("2.1.336", { used_percentage: null }))).toMatchObject({ availability: "unknown", usedPercentage: null });
+  });
 });

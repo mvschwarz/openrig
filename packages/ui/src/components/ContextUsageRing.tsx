@@ -18,7 +18,7 @@ import { configuredBudgetLabel, type ConfiguredContextBudget } from "../lib/conf
 interface ContextUsageRingProps {
   percent: number | null | undefined;
   configuredBudget?: ConfiguredContextBudget | null;
-  /** Claude's percentage of its auto-compact window; the ring and its tier stay on `percent`. */
+  /** Claude's percentage of its auto-compact window; sets the tier when present, while the label keeps `percent`. */
   compactionPercent?: number | null;
   fresh?: boolean;
   availability?: string;
@@ -27,13 +27,17 @@ interface ContextUsageRingProps {
 
 export type ContextUsageTier = "critical" | "warning" | "low" | "unknown";
 
+/** `compactionPercent`, Claude's own figure, decides the tier when present: it says how close the seat is to
+ *  losing context. */
 export function deriveContextTier(
   percent: number | null | undefined,
   availability?: string,
+  compactionPercent?: number | null,
 ): ContextUsageTier {
-  if (availability !== "known" || typeof percent !== "number") return "unknown";
-  if (percent >= 80) return "critical";
-  if (percent >= 60) return "warning";
+  const basis = compactionPercent ?? percent;
+  if (availability !== "known" || typeof basis !== "number") return "unknown";
+  if (basis >= 80) return "critical";
+  if (basis >= 60) return "warning";
   return "low";
 }
 
@@ -55,18 +59,19 @@ export function contextUsageTextClass(
   percent: number | null | undefined,
   fresh?: boolean,
   availability?: string | null,
+  compactionPercent?: number | null,
 ): string {
-  const tier = deriveContextTier(percent, availability ?? undefined);
+  const tier = deriveContextTier(percent, availability ?? undefined, compactionPercent);
   return `${TIER_TEXT_CLASS[tier]}${tier !== "unknown" && fresh === false ? " opacity-50" : ""}`;
 }
 
 export function ContextUsageRing({ percent, fresh, availability, testIdSuffix, configuredBudget, compactionPercent }: ContextUsageRingProps) {
-  const tier = deriveContextTier(percent, availability);
+  const tier = deriveContextTier(percent, availability, compactionPercent);
   const titleParts: string[] = [];
   if (tier === "unknown") {
     titleParts.push("context: unknown");
-  } else if (typeof percent === "number") {
-    titleParts.push(`context: ${percent}% (${tier})`);
+  } else {
+    titleParts.push(`context: ${typeof percent === "number" ? `${percent}%` : "full window unknown"} (${tier})`);
   }
   if (tier !== "unknown" && fresh === false) titleParts.push("stale sample");
   if (typeof compactionPercent === "number") titleParts.push(`${compactionPercent}% compaction (Claude)`);
