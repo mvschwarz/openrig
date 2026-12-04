@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { performance } from "node:perf_hooks";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
@@ -85,6 +85,83 @@ describe("OPR.0.4.3.21 — /healthz enrichment", () => {
     expect(typeof body.eventLoop.healthy).toBe("boolean");
     expect(body.routeTimings).toBeTypeOf("object");
 
+    monitor.stop();
+    db.close();
+  });
+});
+
+// #4342 — `eventLoop.recent` on /healthz, driven by injected clocks (only setInterval is faked, so the monitor cannot
+// tick for real during a case). The window is 600_000 ms, written as a literal.
+describe("#4342 — /healthz eventLoop.recent", () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  function drivenMonitor() {
+    const clock = { mono: 0, active: 0, idle: 0 };
+    const monitor = new EventLoopMonitor({
+      autoStart: false,
+      now: () => clock.mono,
+      monotonicNow: () => clock.mono,
+      eventLoopUtilization: () => ({ active: clock.active, idle: clock.idle }),
+    });
+    const tick = (ms: number, busyMs = 0) => {
+      clock.mono += ms;
+      clock.active += busyMs;
+      clock.idle += ms - busyMs;
+      monitor.recordTick();
+    };
+    return { clock, monitor, tick };
+  }
+
+  type Body = { eventLoop: Record<string, unknown> & { recent: Record<string, unknown> } };
+  const read = async (app: { request: (path: string) => Response | Promise<Response> }) =>
+    (await (await app.request("/healthz")).json()) as Body;
+
+  it("names the window and what was seen, beside the unchanged old fields", async () => {
+    const db = createFullTestDb();
+    const { monitor, tick } = drivenMonitor();
+    monitor.start();
+    for (let i = 0; i < 40; i++) tick(250, 100);
+    const { app } = createTestApp(db, { eventLoopMonitor: monitor });
+
+    const body = await read(app);
+    expect(body.eventLoop.recent).toEqual({
+      windowMs: 600_000, ageMs: 10_000, observedMs: 10_000, warmingUp: true, maxGapMs: 250, utilization: 0.4,
+    });
+    for (const key of ["lagMeanMs", "lagP99Ms", "utilization", "lastTickAgeMs", "healthy"]) {
+      expect(body.eventLoop).toHaveProperty(key);
+    }
+    monitor.stop();
+    db.close();
+  });
+
+  it("answers two polls alike and consumes nothing between them", async () => {
+    const db = createFullTestDb();
+    const { monitor, tick } = drivenMonitor();
+    monitor.start();
+    for (let i = 0; i < 8; i++) tick(250, 25);
+    const { app } = createTestApp(db, { eventLoopMonitor: monitor });
+
+    const first = await read(app);
+    const second = await read(app);
+    expect(second.eventLoop.recent).toEqual(first.eventLoop.recent);
+    tick(250, 25);
+    const third = await read(app);
+    expect(third.eventLoop.recent).toMatchObject({ observedMs: 2_250, maxGapMs: 250 });
+    monitor.stop();
+    db.close();
+  });
+
+  it("reports no data as null, never as a quiet window", async () => {
+    const db = createFullTestDb();
+    const { monitor } = drivenMonitor();
+    monitor.start();
+    const { app } = createTestApp(db, { eventLoopMonitor: monitor });
+
+    const body = await read(app);
+    expect(body.eventLoop.recent).toEqual({
+      windowMs: 600_000, ageMs: 0, observedMs: 0, warmingUp: true, maxGapMs: null, utilization: null,
+    });
     monitor.stop();
     db.close();
   });
