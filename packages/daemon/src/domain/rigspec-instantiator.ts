@@ -3033,7 +3033,8 @@ export class PodRigInstantiator {
     // replay nothing. The startup orchestrator rebuilds the file after this launch's projection.
     // OPR.0.7.0.13: the compatibility limit, named rather than silent, whichever writer puts a skill in a Claude seat's
     // storage (its loadout, a profile skill, a startup skill file). Nothing falls back to the project.
-    const versionNote = claudeSeatSkillsRoot
+    // #3245: with launch.claude_sideload off the skills don't go through that variable (the start sends their catalog).
+    const versionNote = claudeSeatSkillsRoot && launchResult.claudeSideload
       ? claudeSeatSkillsNote({ loadoutReceipts, planEntries: planResult.plan.entries, startupFiles: protectedFiltered }) : undefined;
     if (versionNote) (launchResult.warnings ??= []).push(`${canonicalSessionName}: ${versionNote}`);
     // OPR.0.7.0.13 (router, R1.1): the one-line seat-skills bootstrap is part of a seat's saved startup files whenever it
@@ -3190,6 +3191,7 @@ export class PodRigInstantiator {
       nodeId: input.nodeId,
       sessionId: launchResult.session.id,
       binding,
+      claudeSideload: launchResult.claudeSideload,
       adapter,
       plan: planResult.plan,
       resolvedStartupFiles: finalResolvedStartupFiles,
@@ -3376,6 +3378,7 @@ export class PodRigInstantiator {
       nodeId: input.nodeId,
       sessionId: launchResult.session.id,
       binding,
+      claudeSideload: launchResult.claudeSideload,
       adapter,
       plan: emptyPlan as any,
       resolvedStartupFiles: resolvedFiles,

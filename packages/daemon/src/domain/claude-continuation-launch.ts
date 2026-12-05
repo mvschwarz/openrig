@@ -5,6 +5,7 @@ import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import type { ClaudeAutoMode } from "./claude-auto-mode.js";
 import { ownClaudeSettings, type ClaudeSettingsSeat } from "../adapters/claude-settings-transport.js";
 import { shellWords } from "../adapters/shell-quote.js";
+import { SEAT_SKILL_PLUGIN_NAME } from "./seat-skill-storage.js";
 
 /** Transient argv/config selector only; no general environment values or positional startup input. */
 export interface ClaudeContinuationLaunch { args?: string[]; configDir?: string | null; warnings: string[];
@@ -59,6 +60,31 @@ export async function captureClaudeContinuation(pid: number, executable: string,
     if (mapped.args.some(a => a === "--settings" || a.startsWith("--settings="))) warnings.push("Custom --settings is retained; its credential precedence is not verified by this switch. Check Claude /status for the active billing source.");
     return { ...mapped, configDir, warnings: [...warnings, "Kept mapped running Claude options (including settings/model); the startup prompt is not replayed.", ...mapped.warnings] };
   } catch { return { configDir, warnings: [...warnings, "The running Claude options could not be mapped from its help; using the seat's ordinary arguments."] }; }
+}
+
+/** #3245: options that load a plugin, which Claude Code refuses under managed `disableSideloadFlags`. */
+const SIDELOADED_PLUGIN_OPTIONS = ["--plugin-dir", "--plugin-url"];
+
+/** #3245: a captured launch for a relaunch with `launch.claude_sideload` off, without what loads through a plugin it
+ *  doesn't pass, as a fresh launch leaves it off (seatLaunchAdditionsForLaunch): plugin folders and URLs, and the seat's
+ *  own agent (`--agent openrig:<name>`, registered only by the seat's generated plugin). Each is named. */
+export function withoutSideloadedOptions<T extends ClaudeContinuationLaunch>(launch: T): T {
+  if (!launch.args) return launch;
+  const args: string[] = [], left: string[] = [];
+  for (let n = 0; n < launch.args.length; n++) {
+    const arg = launch.args[n]!, flag = arg.split("=", 1)[0]!, inline = arg !== flag;
+    const value = inline ? arg.slice(flag.length + 1) : launch.args[n + 1];
+    if (!SIDELOADED_PLUGIN_OPTIONS.includes(flag) && !(flag === "--agent" && value?.startsWith(`${SEAT_SKILL_PLUGIN_NAME}:`))) {
+      args.push(arg);
+      continue;
+    }
+    left.push(`${flag} ${value ?? ""}`.trim());
+    if (!inline) n++;
+  }
+  if (!left.length) return launch;
+  return { ...launch, args,
+    warnings: [...launch.warnings, `claude_sideload_off: not carried from the running Claude, because launch.claude_sideload is off and each loads through a plugin: ${left.join(", ")}`],
+    dropped: [...new Set([...(launch.dropped ?? []), ...left.map(entry => entry.split(" ", 1)[0]!)])] };
 }
 
 /** Each settings value, including this seat's own hash-verified files; foreign files remain unknown. */

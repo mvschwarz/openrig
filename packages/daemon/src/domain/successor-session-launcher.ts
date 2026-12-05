@@ -1,7 +1,7 @@
 import { ActivityGrantStore } from "./activity-grants.js";
 import { ulid } from "ulid";
 import { SEAT_ENV_KEYS_VAR, diffSeatEnvKeys, parseSeatEnvKeys, seatEnvLaunchVars, type SeatEnv } from "./seat-env.js";
-import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
+import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV, claudeSideloadRemovedEnv } from "./claude-core-plugin-env.js";
 import { durableNodeExecutable } from "./durable-node-executable.js";
 import { launchDirEnv, recordSeatFolderEnvInSession, seatFolderEnvWarning } from "./seat-launch-environment.js";
 import type { PaneTerminal, SeatEnvironmentReconciliation, TmuxAdapter } from "../adapters/tmux.js";
@@ -52,6 +52,8 @@ export interface SuccessorNode {
   id: string;
   runtime: string | null;
   cwd: string | null;
+  /** #3245: `launch.claude_sideload` as the handover or switch read it, for the successor's pane and launch. */
+  claudeSideload: boolean;
   /** OPR.0.4.8.3 Seam B: the departing seat's PERSISTED resolved launch posture —
    *  the successor is a CONTINUITY edge of the same seat, so its policy posture
    *  carries (populated by the caller from node provenance; absent = env decision). */
@@ -372,8 +374,11 @@ export class SuccessorSessionLauncher {
     // <old-token>`), which is exactly how the 2026-08-22 wave's "fresh" successors booted 14-day-old
     // contexts. An explicit shell also resets the pane's respawn default, self-healing the pane.
     const blankShell = (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
+    // #3245: a Claude successor with launch.claude_sideload off mustn't get CLAUDE_CODE_PLUGIN_DIRS from the session's
+    // environment, which a launch with the setting on may have left there.
+    const removeEnv = claudeSideloadRemovedEnv(input.node.runtime, input.node.claudeSideload);
     const respawned = await this.tmuxAdapter.respawnPane(inputTarget, blankShell, {
-      cwd, env, processLimitsMode: "recovery", seatEnvironment,
+      cwd, env, processLimitsMode: "recovery", seatEnvironment, ...(removeEnv.length ? { removeEnv } : {}),
     });
     if (!respawned.ok) {
       return {
@@ -498,8 +503,9 @@ export class SuccessorSessionLauncher {
     // the successor then fails, a later step throwing included.
     let limitsNotice: { processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice } = {};
     try {
+      const removeEnv = claudeSideloadRemovedEnv(input.node.runtime ?? null, input.node.claudeSideload);
       const created = await this.tmuxAdapter.createSession(input.stagingSession, input.node.cwd ?? undefined, env,
-        { processLimitsMode: "recovery" });
+        { processLimitsMode: "recovery", ...(removeEnv.length ? { removeEnv } : {}) });
       if (!created.ok) return { ok: false, code: created.code ?? "successor_create_failed", message: created.message ?? "The staging session couldn't be created." };
       if (created.processLimits) limitsNotice = { processLimits: created.processLimits };
       const panes = await this.tmuxAdapter.listPanes(input.stagingSession);
@@ -732,6 +738,7 @@ function successorBinding(node: SuccessorNode, tmuxSession: string, tmuxPane: st
       updatedAt: "",
       cwd: cwd ?? "",
       launchGeneration: launchGeneration ?? undefined,
+      claudeSideload: node.claudeSideload,
       nonInterruptive: node.nonInterruptive,
       kernelAuthority: node.kernelAuthority,
       teamPermissionDefault: node.teamPermissionDefault,

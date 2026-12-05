@@ -1,6 +1,7 @@
 // #3766 — the Claude adapter's half of an in-place restart, run for real: the command buildRestartCommand composes for
 // the classic and managed launch shapes (the running arguments as given, one exact-id --resume, the resume marker, the
 // config selector, a wrapper, the seat's token step), and verifyRestartInPane, which never answers a native prompt.
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
@@ -79,6 +80,23 @@ describe("buildRestartCommand, classic launch", () => {
     const without = await bare.buildRestartCommand(binding(), { resumeToken: TOKEN, executable: CLAUDE, args: [], configDir: "/home/u/.claude-seat" });
     expect(without).toMatchObject({ ok: true, warnings: [expect.stringContaining("cannot privately apply the running Claude's config selector")] });
     if (without.ok) expect(without.command).not.toContain("CLAUDE_CONFIG_DIR");
+  });
+
+  // #3245: with launch.claude_sideload off, the relaunch typed into the pane's shell doesn't inherit the plugin folders a
+  // launch with the setting on exported there; Claude Code refuses them under managed disableSideloadFlags.
+  it("leaves CLAUDE_CODE_PLUGIN_DIRS out of the environment the classic relaunch inherits from the pane's shell, with the setting off", async () => {
+    const root = tmpdir(), claude = nodePath.join(root, "claude");
+    fs.writeFileSync(claude, '#!/bin/sh\nprintf "%s|%s" "${CLAUDE_CODE_PLUGIN_DIRS-unset}" "$1"\n', { mode: 0o755 });
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {} });
+    const run = async (claudeSideload: boolean) => {
+      const built = await adapter.buildRestartCommand(binding({ claudeSideload }), { resumeToken: TOKEN, executable: claude, args: ["--model", "opus"], configDir: null });
+      if (!built.ok) throw new Error(built.error);
+      return { core: built.core, out: execFileSync("/bin/sh", ["-c", built.core], { env: { PATH: process.env.PATH!, CLAUDE_CODE_PLUGIN_DIRS: "/seat/plugin" }, encoding: "utf8" }) };
+    };
+    const off = await run(false);
+    expect(off.core).toContain(`exec /usr/bin/env -u CLAUDE_CODE_PLUGIN_DIRS '${claude}' '--model' 'opus'`);
+    expect(off.out).toBe("unset|--model");
+    expect((await run(true)).out).toBe("/seat/plugin|--model");
   });
 
   it("runs through the seat's launch wrapper, resolved on the seat's PATH", async () => {

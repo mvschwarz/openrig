@@ -330,6 +330,49 @@ it.each([false, true])("legacy resume composes member deny rules with managed re
   expect(result.permissions.deny).toEqual(["Read(./private/**)"]);
 });
 
+// #3245: a seat launched with launch.claude_sideload off reads its skill list and skills by path, so the launch's one
+// --settings value allows those reads beside the restore reads, on a fresh launch and a resume. Native deny/ask still win.
+it.each(["fresh", "resume"])("%s: adds the sideload-off skill reads the launch is given when its launch.claude_sideload is off, and nothing otherwise", async (kind) => {
+  const f = fixture();
+  const seatRoot = path.join(f.home, "state", "seats", "rig", "dev.impl", "claude-code");
+  const reads = { files: [path.join(seatRoot, "catalog.md")], trees: [path.join(seatRoot, "plugin", "skills"), path.join(f.home, "plugins", "openrig-core", "skills")] };
+  const tmux = f.tmux;
+  const launch = async (sideloadOffReads: ((nodeId: string) => { files: string[]; trees: string[] }) | undefined, claudeSideload: boolean) => {
+    f.commands.length = 0;
+    if (kind === "resume") {
+      const adapter = new ClaudeResumeAdapter(tmux, { openrigHome: f.home, ...(sideloadOffReads ? { sideloadOffReads } : {}) });
+      vi.spyOn(adapter as any, "verifyResume").mockResolvedValue({ ok: true });
+      await adapter.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, undefined, "node", undefined, undefined, false, true,
+        ...Array(10).fill(undefined), claudeSideload);
+    } else {
+      const adapter = new ClaudeCodeAdapter({ tmux, stateDir: f.home, sessionIdFactory: () => CHILD, ...(sideloadOffReads ? { sideloadOffReads } : {}),
+        fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
+      vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+      expect((await adapter.launchHarness({ ...f.binding, claudeSideload }, { name: "owner@rig" })).ok).toBe(true);
+    }
+    return settings(f.commands[0]!).permissions.allow as string[];
+  };
+  const asked: string[] = [];
+  const reader = (nodeId: string) => { asked.push(nodeId); return reads; };
+  // The launch's own value decides, whatever the setting now says.
+  const on = await launch(reader, true);
+  expect(asked).toEqual([]);
+  expect(on.some((rule) => rule.includes("/state/seats/") || rule.endsWith("/skills/**)"))).toBe(false);
+  const allow = await launch(reader, false);
+  expect(asked).toEqual(["node"]);
+  for (const home of spellings(f.home)) {
+    const seat = path.join(home, "state", "seats", "rig", "dev.impl", "claude-code");
+    expect(allow).toContain(`Read(/${seat}/catalog.md)`);
+    expect(allow).toContain(`Read(/${seat}/plugin/skills/**)`);
+    expect(allow).toContain(`Read(/${home}/plugins/openrig-core/skills/**)`);
+  }
+  // Another seat's storage isn't named.
+  expect(allow.some((rule) => rule.includes("/state/seats/") && !rule.includes("/rig/dev.impl/"))).toBe(false);
+  const without = await launch(undefined, false);
+  expect(without.some((rule) => rule.includes("/state/seats/") || rule.endsWith("/skills/**)"))).toBe(false);
+});
+
+
 /** What the launched Claude gets in OPENRIG_COMPACTION_PACKET_ROOT, from the command as the pane shell runs it. */
 function packetVariable(command: string): string | undefined {
   const out = execFileSync("/bin/sh", ["-c", `claude() { printf '%s' "\${OPENRIG_COMPACTION_PACKET_ROOT-unset}"; }; ${command}`], { encoding: "utf8" });
@@ -449,5 +492,36 @@ it.each([
   vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
   await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "acceptEdits", "node", undefined, undefined, false, true, undefined,
     undefined, claudePermissions, undefined, "/native/claude", undefined, undefined, continuation);
+  granted(argvOf(f.commands.at(-1)!));
+});
+
+// #3245: a continuation keeps the running Claude's --settings, which can predate launch.claude_sideload off. The seat's
+// skill reads reach it with OpenRig's other Read grants, as --allowedTools, whatever form those settings take.
+it.each([
+  { shape: "inline JSON settings", captured: ["--settings", JSON.stringify({ permissions: { allow: ["Bash(ls)"], deny: ["Read(./private/**)"] } })] },
+  { shape: "a settings file", captured: ["--settings", "/elsewhere/settings.json"] },
+])("both Claude launch paths give a continuation with $shape the sideload-off skill reads", async ({ captured }) => {
+  const f = fixture(true);
+  const reads = { files: [path.join(f.home, "seat", "catalog.md")], trees: [path.join(f.home, "seat", "skills")] };
+  const continuation = { args: [...captured, "--permission-mode", "acceptEdits"], warnings: [] };
+  const expected = spellings(f.home).flatMap(home => [`Read(/${home}/seat/catalog.md)`, `Read(/${home}/seat/skills/**)`]);
+  const granted = (argv: string[]) => {
+    const at = argv.indexOf("--allowedTools"), end = argv.indexOf("--resume");
+    expect(at, argv.join(" ")).toBeGreaterThan(-1);
+    expect(argv.slice(at + 1, end)).toEqual(expect.arrayContaining(expected));
+    // The captured settings are sent as they were: one value, its deny rules kept.
+    expect(argv.filter(arg => arg === "--settings")).toHaveLength(1);
+    expect(argv[argv.indexOf("--settings") + 1]).toBe(captured[1]);
+  };
+  const adapter = new ClaudeCodeAdapter({ tmux: f.tmux, stateDir: f.home, sessionIdFactory: () => CHILD, claudeManagedLaunch: f.claudeManagedLaunch,
+    sideloadOffReads: () => reads, fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
+  vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+  expect((await adapter.launchHarness({ ...f.binding, claudeExecutable: "/native/claude", claudeLaunch: continuation, claudeSideload: false },
+    { name: "owner@rig", resumeToken: CHILD })).ok).toBe(true);
+  granted(argvOf(f.commands.at(-1)!));
+  const resume = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, claudeManagedLaunch: f.claudeManagedLaunch, sideloadOffReads: () => reads });
+  vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
+  await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "acceptEdits", "node", undefined, undefined, false, true,
+    undefined, undefined, undefined, undefined, "/native/claude", undefined, undefined, continuation, undefined, undefined, false);
   granted(argvOf(f.commands.at(-1)!));
 });

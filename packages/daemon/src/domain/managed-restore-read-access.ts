@@ -11,6 +11,9 @@ export interface RestoreReadContext {
   extraInstructionFile?: string | null;
   /** `policies.claude_compaction.preparation_root`: where restore maps go instead of the home's, when set. */
   preparationRoot?: string | null;
+  /** #3245: a seat with launch.claude_sideload off reads its skills by path: these files, and everything under these
+   *  folders (`sideloadOffSkillReads`). */
+  skillReads?: { files: string[]; trees: string[] };
   /** `workspace.root`: the work tree whose chain files (SPEC, NOTES, PROGRESS) the restore reads. */
   workspaceRoot?: string | null;
   /** `topology.root`: the topology tree whose chain files (LEARNED, and the seat's recap and maps) the restore reads. */
@@ -167,6 +170,8 @@ export function managedRestoreReadRules(context: RestoreReadContext): string[] {
     ...(extra ? spellings(extra) : []),
     ...(context.preparationRoot ? spellings(context.preparationRoot).flatMap(root => attemptFiles(`${root}/${seat}`)) : []),
     ...chainFileReads(context),
+    ...(context.skillReads?.files ?? []).flatMap(file => spellings(file)),
+    ...(context.skillReads?.trees ?? []).flatMap(tree => spellings(tree).map(dir => `${dir}/**`)),
   ];
   // Fresh/fork launches know their own UUID. Never grant the fork parent's or
   // another seat's packet directory; a legacy name is not a packet identity.

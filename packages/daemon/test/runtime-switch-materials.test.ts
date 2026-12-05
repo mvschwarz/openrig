@@ -91,7 +91,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
   });
 
   const plan = (node: Node, from: SwitchRuntime, to: SwitchRuntime, explicit: { model?: string; effort?: string } = {}) =>
-    planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: to, explicit,
+    planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true, runtime: to, explicit,
       saved: savedContext(node, from), openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
 
   it("Codex to Claude Code: the spec's Claude model applies; its Codex effort and the seat's Codex settings are dropped, and the plan says so", () => {
@@ -185,7 +185,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
       ? { ...file, absolutePath: nodePath.join(old, "guidance", "openrig-seat-skills.md"), ownerRoot: old } : file);
     saved.resolvedStartupFiles.push({ path: "CULTURE-default.md", absolutePath: nodePath.join(old, "guidance", "CULTURE-default.md"), ownerRoot: old,
       deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"] });
-    const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: "claude-code", explicit: {},
+    const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true, runtime: "claude-code", explicit: {},
       saved, openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
     const paths = materials.files.map((file) => file.absolutePath);
     expect(paths.filter((path) => path.startsWith(old))).toEqual([]);
@@ -232,7 +232,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
       return saved;
     };
     const planFrom = (node: Node, from: SwitchRuntime) =>
-      planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: "claude-code", explicit: {},
+      planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true, runtime: "claude-code", explicit: {},
         saved: contextless(node, from), openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
 
     it("resolves an absolute remainder without a recorded rig root", () => {
@@ -268,7 +268,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
       writeFileSync(nodePath.join(project, "agents", "impl", "agent.yaml"), "name: impl\nversion: \"1.0.0\"\nstartup:\n  files: []\n  actions: []\n");
       const node = seat("codex");
       node.cwd = project;
-      const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig",
+      const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true,
         runtime: "claude-code", explicit: {}, saved: contextless(node, "codex"), rigRoot: nodePath.join(tmp, "rig"),
         openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
       // The recorded root's spec wins; the project copy never stands in.
@@ -282,7 +282,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
   it("queues no send_text startup material for a community harness target", () => {
     const node = seat("codex");
     const saved = savedContext(node, "codex");
-    const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig",
+    const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true,
       runtime: "cursor", explicit: {}, saved, openrigHome: home,
       resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
     expect(materials.firstTurn).toContain("Identity:");
@@ -316,7 +316,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
       writeFileSync(culture, "Team culture, revised.\n");
       const saved = savedContext(node, "codex");
       saved.resolvedStartupFiles.push({ path: "culture.md", absolutePath: culture, ownerRoot: agentDir, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] });
-      const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: "claude-code",
+      const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true, runtime: "claude-code",
         explicit: {}, saved, openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
       const project = nodePath.join(tmp, "project");
       const guidance = nodePath.join(project, "CLAUDE.md");
