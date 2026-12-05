@@ -727,6 +727,18 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     expect(await other.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "native_logs" });
   });
 
+  it("r2 on 48b75fcc: refuses a resumed Codex whose record names another conversation, with no log evidence left", async () => {
+    const w = world({ evidence: { reason: "no_log_row", fullyReadable: true } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "argv" });
+    w.sessionRegistry.recordCodexThread(w.session.id, { pid: 200, startedAt: LSTART, threadId: "019fd98d-16a1-7981-8000-000000000002", by: "logs" });
+    for (const plan of [true, false]) {
+      expect(await w.service.restartInPlace({ seatRef: SEAT, ...(plan ? { plan: true } : { reason: "take the home's account" }) })).toMatchObject({ ok: false,
+        code: "resume_binding_unverified", detail: { reason: "recorded thread differs", recordedConversation: "019fd98d-16a1-7981-8000-000000000002" } });
+    }
+    expect(w.calls).toEqual([]);
+    expect(w.launches).toEqual([]);
+  });
+
   it("refuses a pane that is neither a shell running Codex nor Codex itself", async () => {
     const w = world();
     w.setRows([{ ...shellRow(100, 200), executableName: "python3", command: "python3 wrapper.py" }, codexRow(200, 100, `-m gpt-5.5 -s workspace-write resume ${TOKEN}`)]);

@@ -365,7 +365,7 @@ export class ResumeMetadataRefresher {
             }, seatHome);
             if (ctrl.signal.aborted) return undefined;
             // #4474: a gated hit binds this seat's process to its thread, and moves the binding when Codex switches conversation.
-            if (threadId && identity && opts?.nodeId) this.recordCodexThread(opts.nodeId, { pid: codexPid, startedAt: identity }, threadId);
+            if (threadId && identity && opts?.nodeId && opts.sessionId) this.recordCodexThread(opts.nodeId, opts.sessionId, { pid: codexPid, startedAt: identity }, threadId);
             if (threadId) return threadId;
           }
         }
@@ -398,10 +398,10 @@ export class ResumeMetadataRefresher {
     }
   }
 
-  private recordCodexThread(nodeId: string, process: { pid: number; startedAt: string }, threadId: string): void {
+  private recordCodexThread(nodeId: string, sessionId: string, process: { pid: number; startedAt: string }, threadId: string): void {
     try {
       if (this.sessionRegistry.codexThreadOfProcess(nodeId, process)?.threadId === threadId) return;
-      this.sessionRegistry.recordCodexThreadForNode(nodeId, { ...process, threadId, by: "logs" });
+      this.sessionRegistry.recordCodexThread(sessionId, { ...process, threadId, by: "logs" });
     } catch { /* best-effort: a registry without the record keeps capture unchanged */ }
   }
 

@@ -860,12 +860,6 @@ export class SessionRegistry {
       .run(JSON.stringify({ ...record, recordedAt: new Date().toISOString() }), sessionId);
   }
 
-  /** {@link recordCodexThread} on the node's latest session row. */
-  recordCodexThreadForNode(nodeId: string, record: Omit<CodexThreadRecord, "recordedAt">): void {
-    const latest = this.db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1").get(nodeId) as { id: string } | undefined;
-    if (latest) this.recordCodexThread(latest.id, record);
-  }
-
   private codexThreadColumn: boolean | undefined;
   private hasCodexThreadColumn(): boolean {
     this.codexThreadColumn ??= (this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>)

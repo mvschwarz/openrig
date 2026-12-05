@@ -21,8 +21,8 @@ export interface CodexThreadRecord {
 export interface CodexThreadRecordStore {
   /** The record for this process on any of the node's session rows, or null. */
   codexThreadOfProcess(nodeId: string, process: { pid: number; startedAt: string }): CodexThreadRecord | null;
-  /** Record the binding on the node's latest session row. */
-  recordCodexThreadForNode(nodeId: string, record: Omit<CodexThreadRecord, "recordedAt">): void;
+  /** Record the binding on the session row the process was observed for. */
+  recordCodexThread(sessionId: string, record: Omit<CodexThreadRecord, "recordedAt">): void;
 }
 
 export function parseCodexThreadRecord(json: string | null | undefined): CodexThreadRecord | null {
@@ -37,10 +37,12 @@ export function parseCodexThreadRecord(json: string | null | undefined): CodexTh
 
 /**
  * A seat's Codex thread for one process: this seat's record of that exact process when there is one, with no log read.
- * Only a process with no record yet reads the gated log join, once, and records what it names.
+ * Only a process with no record yet reads the gated log join, once, and records what it names on the observed session row;
+ * a record another capture made during that read stands and is the answer.
  */
 export async function readRecordedCodexThread(
   nodeId: string,
+  sessionId: string,
   process: { pid: number; startedAt: string },
   readLogs: (report?: CodexCaptureReporter) => Promise<string | undefined> | string | undefined,
   store: CodexThreadRecordStore,
@@ -49,6 +51,8 @@ export async function readRecordedCodexThread(
   const recorded = store.codexThreadOfProcess(nodeId, process);
   if (recorded) return recorded.threadId;
   const logged = await readLogs(report);
-  if (logged) try { store.recordCodexThreadForNode(nodeId, { ...process, threadId: logged, by: "logs" }); } catch { /* best-effort */ }
+  const meanwhile = store.codexThreadOfProcess(nodeId, process);   // same tick as the write: nothing interleaves
+  if (meanwhile) return meanwhile.threadId;
+  if (logged) try { store.recordCodexThread(sessionId, { ...process, threadId: logged, by: "logs" }); } catch { /* best-effort */ }
   return logged;
 }

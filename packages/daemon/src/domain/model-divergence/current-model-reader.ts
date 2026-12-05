@@ -37,7 +37,7 @@ export function unknownModelObservation(reason: string, generation: string | nul
 interface Seat { nodeId: string; sessionName: string; runtime: string | null; generation: string | null }
 interface Deps {
   runnerObservations?: Pick<AgentActivityStore, "getRunnerObservation">;
-  sessions: Pick<SessionRegistry, "currentOccupantTenure" | "getBindingForNode" | "currentOccupantGenerationForSession" | "isOccupantContinuedByAdoption">;
+  sessions: Pick<SessionRegistry, "currentOccupantTenure" | "getBindingForNode" | "currentOccupantGenerationForSession" | "isOccupantContinuedByAdoption" | "findResumeContextByName">;
   identities: Pick<SeatIdentityStore, "getForNode">;
   context: Pick<ContextUsageStore, "readSidecar">;
   codexRollout: (threadId: string, sessionName: string, reporting: boolean) => string | null;
@@ -78,9 +78,11 @@ export class CurrentModelReader {
   private async select(seat: Seat, native: CurrentGenerationDeps, target = seat.sessionName, reporting = false): Promise<Selection> {
     if (seat.runtime === "codex") {
       const records = this.deps.codexThreads;
-      const live = await resolveLiveCodexThreadId(target, records ? { ...native,
+      // The session row is fixed before any read, so a record lands on the row that was observed.
+      const sessionId = records ? this.deps.sessions.findResumeContextByName(seat.sessionName)?.sessionId : undefined;
+      const live = await resolveLiveCodexThreadId(target, records && sessionId ? { ...native,
         readThreadIdByPid: (pid, identity, report) => identity
-          ? readRecordedCodexThread(seat.nodeId, { pid, startedAt: identity }, miss => native.readThreadIdByPid(pid, identity, miss), records, report)
+          ? readRecordedCodexThread(seat.nodeId, sessionId, { pid, startedAt: identity }, miss => native.readThreadIdByPid(pid, identity, miss), records, report)
           : native.readThreadIdByPid(pid, identity, report),
       } : native);
       if (!live.ok) return live;

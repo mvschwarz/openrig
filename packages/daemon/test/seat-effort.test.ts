@@ -336,8 +336,15 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
     expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "not_verified" } });
     // #4474: the record is the answer from then on; only the refresher's capture moves it when Codex switches conversation.
     logsThread = undefined;
-    sessionRegistry.recordCodexThreadForNode(node.id, { pid: 200, startedAt: LSTART, threadId: "019a-thread", by: "logs" });
+    const sessionId = sessionRegistry.findResumeContextByName("dev-codex@eff")!.sessionId;
+    sessionRegistry.recordCodexThread(sessionId, { pid: 200, startedAt: LSTART, threadId: "019a-thread", by: "logs" });
     expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "observed", value: "low", outcome: "accepted" } });
+    // r2 on 48b75fcc: a resumed Codex whose argv names A but whose record (the refresher saw a /new) names B, with no
+    // log row left, is not on A: the record comes before the argv.
+    running(`-c model_reasoning_effort="low" resume 019a-thread`);
+    expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "observed", value: "low" } });
+    sessionRegistry.recordCodexThread(sessionId, { pid: 200, startedAt: LSTART, threadId: "019b-other", by: "logs" });
+    expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "not_verified" } });
   });
 
   it("joins the exact Codex argv after a spaced profile without attributing an option value as the conversation", async () => {

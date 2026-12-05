@@ -1126,12 +1126,14 @@ export class SeatLifecycleService {
       if (runtime === "codex") {
         const recorded = this.sessionResumeToken(session.id);
         if (!recorded) return { detail: "No Codex conversation is recorded for this session yet." };
-        let own = codexProcessResumeToken(process) ?? undefined;
+        // OpenRig's record of this exact process first, then its argv, then (for a fresh one) its own logs.
+        let own = (process.startedAt ? this.sessionRegistry.codexThreadOfProcess(nodeId, { pid: process.pid, startedAt: process.startedAt })?.threadId : undefined)
+          ?? codexProcessResumeToken(process) ?? undefined;
         if (own === undefined && process.startedAt) {
           const io = { ...defaultInPlaceRestartIo(), ...this.inPlaceRestartIo };
           const facts = await io.readProcess(process.pid);
           const home = facts?.env.CODEX_HOME ?? (facts?.env.HOME ? nodePath.join(facts.env.HOME, ".codex") : undefined);
-          own = home ? await readSeatCodexThread(io, this.sessionRegistry, nodeId, { pid: process.pid, startedAt: process.startedAt }, home) : undefined;
+          own = home ? await readSeatCodexThread(io, this.sessionRegistry, nodeId, session.id, { pid: process.pid, startedAt: process.startedAt }, home) : undefined;
         }
         if (own !== recorded) return { detail: mismatch };
         return { path: this.transcripts.readCodexTranscriptPath(recorded) };
