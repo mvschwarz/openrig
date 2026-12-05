@@ -37,18 +37,21 @@ export function referenceAction(origin: FileTarget, href: string): Action {
 export function referenceLines(text: string, origin: FileTarget, options: { prosePaths?: boolean } = {}): ContentLine[] {
   const links: ContentLine[] = [];
   const seen = new Set<string>();
+  function addReference(href: string, label: string) {
+    const action = referenceAction(origin, href);
+    const key = JSON.stringify(action.type === "file-open" ? action.target : href);
+    if (seen.has(key)) return;
+    seen.add(key);
+    links.push(listItem(label, action));
+  }
   const markdownLink = /\[([^\]\n]+)\]\((?:<([^<>\r\n]+)>|([^\s)<>]+))(?:\s+"[^"\n]*")?\)/g;
   for (const match of text.matchAll(markdownLink)) {
     const href = (match[2] ?? match[3])!;
-    if (seen.has(href)) continue;
-    seen.add(href);
-    links.push(listItem(`${match[1]} · ${/^https?:/i.test(href) ? "external URL" : href}`, referenceAction(origin, href)));
+    addReference(href, `${match[1]} · ${/^https?:/i.test(href) ? "external URL" : href}`);
   }
   if (options.prosePaths) {
     for (const match of text.replace(markdownLink, " ").matchAll(/(?:[\w.-]+\/)+[\w.-]+\.(?:md|txt|ya?ml)(?:#[\w-]+)?/g)) {
-      if (seen.has(match[0])) continue;
-      seen.add(match[0]);
-      links.push(listItem(`Reference: ${match[0]} · relative to source`, referenceAction(origin, match[0])));
+      addReference(match[0], `Reference: ${match[0]} · relative to source`);
     }
   }
   return links;

@@ -5,7 +5,7 @@ import { createViewState, emptySnapshot } from "../src/state.js";
 
 describe("installed Specs reading regressions", () => {
   it("lists each prose destination once, keeping different anchors", () => {
-    const lines = referenceLines("Read docs/plan.md#a, then docs/plan.md#b; see docs/plan.md#a again.",
+    const lines = referenceLines("Read [plan](./docs/plan.md#a), then docs/plan.md#b; see docs/plan.md#a and docs/plan.md#b again.",
       { root: "project", path: "spec.yaml" }, { prosePaths: true });
     expect(lines.map(line => line.action)).toEqual(["a", "b"].map(anchor => ({
       type: "file-open", target: { root: "project", path: "docs/plan.md", anchor },
