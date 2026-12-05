@@ -1,4 +1,4 @@
-// The reverse channel (C4): a machine with no route in (behind NAT, no tailnet) dials its home daemon and holds one WebSocket;
+// The reverse channel: a machine with no route in (behind NAT, no tailnet) dials its home daemon and holds one WebSocket;
 // the home serves its existing remote paths for that machine over it, exactly as if the machine were reachable by http.
 // Nothing new is built for the paths themselves: the home's read-through (read-through.ts), Talk (remote-talk.ts) and terminal
 // relay (terminal-ws.ts) already take a fetch, a registry loader and a socket opener from the request context. This module
@@ -10,7 +10,7 @@
 //   wraps unchanged (existing http and ssh hosts behave exactly as before);
 // - a socket opener that opens the machine's terminal socket over the channel, and real sockets for everything else.
 //
-// The grant is today's (C4 design revision 2; Root 12-05): the machine dials with its own operator token, which pairing handed
+// The grant is today's: the machine dials with its own operator token, which pairing handed
 // the home and the home keeps in the entry's bearer_file; every request the home sends carries that same token, and the
 // machine's own per-route checks decide, exactly as for a paired http host. The channel reaches what that token reaches, no
 // more and no less. A reverse entry never resolves to an address: there is no direct-dial fallback.
@@ -123,7 +123,7 @@ export class HomeChannel {
   private readonly pending = new Map<string, Pending>();
   private readonly sockets = new Map<string, ChannelSocket>();
   private closed = false;
-  /** When the machine last sent anything (a pong counts): the home's half of liveness (C4 rev 2: a half-open channel is noticed on both sides). */
+  /** When the machine last sent anything (a pong counts): the home's half of liveness (a half-open channel is noticed on both sides). */
   lastFrameAt = Date.now();
   constructor(readonly hostId: string, private readonly wire: ChannelWire) {}
 

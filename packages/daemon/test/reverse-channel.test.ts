@@ -1,4 +1,4 @@
-// PROOF (C4): a machine with no route in dials its home daemon and holds a reverse channel; the home serves its EXISTING
+// PROOF: a machine with no route in dials its home daemon and holds a reverse channel; the home serves its EXISTING
 // remote paths for that machine over it. Two daemons in one process on loopback:
 // - the HOME runs the real read-through edge, the real transport routes (Talk) and the real terminal relay, plus the
 //   channel route and context. Its registry has NO URL for the peer (a `transport: reverse` entry), and its outbound fetch
@@ -23,7 +23,7 @@ import {
   type DialerEvent,
 } from "../src/domain/hosts/reverse-channel.js";
 
-// Rev 2 (C4-DESIGN rev 2): ONE token, today's pairing grant. The machine's own operator token is what pairing handed the home, the home
+// ONE token, today's pairing grant. The machine's own operator token is what pairing handed the home, the home
 // holds it in its reverse entry's bearer, the machine presents it on the upgrade, and the home's requests carry it to the machine's routes.
 const PEER_LOCAL_TOKEN = "peer-own-daemon-token-not-a-secret";
 const LINK_TOKEN = PEER_LOCAL_TOKEN;
@@ -192,7 +192,7 @@ describe("reverse channel: what rides it", () => {
     const direct = hub.fetchVia(undefined);
     const crafted = await direct("http://reverse-channel.openrig.invalid/mini/api/admin-only");
     expect(crafted.status).toBe(401);
-    // The same path with the pairing token is the machine's to answer, exactly as for a paired http host (today's grant, C4 rev 2).
+    // The same path with the pairing token is the machine's to answer, exactly as for a paired http host (today's grant).
     const granted = await direct("http://reverse-channel.openrig.invalid/mini/api/admin-only", { headers: { authorization: `Bearer ${LINK_TOKEN}` } });
     expect(granted.status).toBe(200);
     // A dot-segment walk out of /api is refused on the machine before its daemon sees anything.
@@ -360,7 +360,7 @@ describe("reverse channel: registry", () => {
   });
 });
 
-// C4 rev 2, the home's half of liveness (found on the two-daemon run, 13:02Z: a frozen path left the home waiting out each read's 5 s
+// The home's half of liveness (found on a two-daemon run: a frozen path left the home waiting out each read's 5 s
 // deadline). The home pings; a machine that answers nothing for 2.5 pings is closed from the home, so reads fail at once.
 describe("the home notices a half-open channel", () => {
   const wire = (answer: boolean) => {

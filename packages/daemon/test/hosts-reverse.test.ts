@@ -1,4 +1,4 @@
-// C4: a machine that dials in (transport: reverse) on the home's /api/hosts surface: listed with its live channel status and its name
+// a machine that dials in (transport: reverse) on the home's /api/hosts surface: listed with its live channel status and its name
 // read over the channel; reachable by this daemon's own clients through /api/hosts/<id>/via/<path> with the pairing token; and
 // Forget closes its channel and deletes the token file pairing wrote, so pairing the same machine again starts clean.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";

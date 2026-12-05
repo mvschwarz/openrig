@@ -761,7 +761,7 @@ export function createApp(deps: AppDeps): Hono {
     app.use("*", createMutationTraceMiddleware(deps.mutationTrace));
   }
 
-  // The reverse channel (C4): a machine with no route in dials this home and holds one WebSocket; its `transport: reverse` entry is
+  // The reverse channel: a machine with no route in dials this home and holds one WebSocket; its `transport: reverse` entry is
   // served over that channel through the same fetch, registry and socket seams every remote path reads (domain/hosts/reverse-channel.ts).
   // On when OPENRIG_REVERSE_CHANNEL=1 (a Hosted home sets it); off, nothing below changes and no route exists.
   const reverseHub = process.env.OPENRIG_REVERSE_CHANNEL === "1" ? new ReverseChannelHub({ pingMs: 15_000 }) : null;
