@@ -174,7 +174,12 @@ export function followCurrentSeatSession(
   if (!seatEverStarted(db, nodeId) && !snapshotSourceToken?.trim() && !rigSessions.some(row => row.nodeId === nodeId && row.resumeToken?.trim())) return { kind: "snapshot" };
   const id = current.id;
   const notInstead = snapshotSourceId === null ? "nor is a fresh conversation started in its place" : "the snapshot's older conversation is not resumed in its place";
-  return { kind: "decide", error: (logicalId, freshCommand) => `${logicalId}'s current session (${id}) isn't the one this snapshot would resume, and its conversation id isn't recorded. No session was started: ${notInstead}. Launch it again once the id is recorded, or deliberately start only this seat fresh: ${freshCommand}.` };
+  // Only a running session can still record its id (its hooks and the process scan both need the process), so a session
+  // that isn't running is advised only the fresh start.
+  const next = current.status === "running"
+    ? (freshCommand: string) => `Launch it again once the id is recorded, or deliberately start only this seat fresh: ${freshCommand}.`
+    : (freshCommand: string) => `That session isn't running, so its id won't be recorded now; to start only this seat, start it fresh deliberately: ${freshCommand}.`;
+  return { kind: "decide", error: (logicalId, freshCommand) => `${logicalId}'s current session (${id}) isn't the one this snapshot would resume, and its conversation id isn't recorded. No session was started: ${notInstead}. ${next(freshCommand)}` };
 }
 
 export function snapshotMatchesCurrentOccupants(db: Database.Database, rig: RigWithRelations, snapshot: Snapshot): boolean {

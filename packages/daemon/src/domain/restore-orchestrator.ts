@@ -930,6 +930,14 @@ export class RestoreOrchestrator {
     if (!rig) return { ok: false, code: "rig_not_found", message: `Rig ${rigId} not found` };
 
     const selected = this.snapshotRepo.selectRestoreUsable(rigId, opts.snapshotId);
+    // A rig with no usable snapshot yet (a failed first rig up, or before its first periodic one) can't launch a seat from
+    // one. Say how to get one, since stop and restore advise this launch for a seat kept down.
+    if (!selected.ok && selected.code === "no_usable_snapshot") {
+      const name = rig.rig.name;
+      const again = logicalIds.length === 1 ? `rig launch ${name} ${logicalIds[0]}` : "the same launch";
+      return { ...selected, message: `Rig ${name} has no usable snapshot, so ${logicalIds.join(", ")} can't be launched from one yet. `
+        + `Take one with: rig snapshot ${name}, then run ${again} again.` };
+    }
     if (!selected.ok) return selected;
     const { snapshot, selection: snapshotSelection } = selected;
     const resumePeriodicCarry = opts.namedAgent === true && carriesDownSeatResumeSources(snapshot.kind)

@@ -35,6 +35,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
+import { followCurrentSeatSession } from "../src/domain/rehydrate-eligibility.js";
 import { PeriodicSnapshotScheduler } from "../src/domain/periodic-snapshot-scheduler.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { RestoreOrchestrator, rollupRestoreRigResult, snapshotLaunchOutcome } from "../src/domain/restore-orchestrator.js";
@@ -1211,12 +1212,21 @@ describe("RestoreOrchestrator", () => {
     });
 
     it("never resumes the older conversation when the current one's id isn't recorded", async () => {
-      const { original } = freshLaunchWithoutItsSnapshot({ token: null });
+      const { original, node, replaced, fresh } = freshLaunchWithoutItsSnapshot({ token: null });
       const claude = mockClaudeResume();
       const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "worker");
       expect(result.launched?.[0]?.status).toBe("awaiting-decision");
       expect(result.launched?.[0]?.error).toMatch(/current session/);
+      // The stopped session can't record its id any more, so only the deliberate fresh start is advised.
+      expect(result.launched?.[0]?.error).toContain("That session isn't running, so its id won't be recorded now; to start only this seat, start it fresh deliberately:");
+      expect(result.launched?.[0]?.error).not.toContain("once the id is recorded");
       expect(claude.resume).not.toHaveBeenCalled();
+      // A session still running can record it, so waiting for the id stays advised beside the fresh start.
+      sessionRegistry.updateStatus(fresh.id, "running");
+      const follow = followCurrentSeatSession(db, sessionRegistry.getSessionsForRig(original.rigId), original.rigId, node.id, replaced.id, "claude-code");
+      expect(follow.kind).toBe("decide");
+      expect(follow.kind === "decide" && follow.error("worker", "rig seat launch worker --fresh")).toContain(
+        "Launch it again once the id is recorded, or deliberately start only this seat fresh: rig seat launch worker --fresh.");
     });
 
     it("keeps a person's explicit snapshot choice", async () => {
