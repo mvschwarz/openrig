@@ -259,6 +259,20 @@ describe("rig seat restart, fleet form (#3766)", () => {
     expect(d.calls).toEqual([]);
   });
 
+  // PR #4488 review, round 4 (4813864317): with --json, a stopped daemon answers in JSON, as the single-seat form does.
+  it("with --json and the daemon stopped, the fleet form prints the guard's JSON on stdout and sends nothing", async () => {
+    const d = daemon({});
+    // Stopped: no daemon.json, and the health probe is refused.
+    d.deps.lifecycleDeps.exists = vi.fn(() => false);
+    d.deps.lifecycleDeps.readFile = vi.fn(() => null);
+    d.deps.lifecycleDeps.fetch = vi.fn(async () => { throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }); });
+    const { out, err, exitCode } = await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "--rig", "alpha", "--keep-conversation", "--json"]));
+    expect(JSON.parse(out)).toMatchObject({ ok: false, error: { code: "daemon_not_running", outcome: "not_delivered" } });
+    expect(err).toBe("");
+    expect(exitCode).toBe(1);
+    expect(d.calls).toEqual([]);
+  });
+
   it("the single-seat command is unchanged: a seat's plan still goes to restart-plan", async () => {
     const d = daemon({ "/api/seat/restart-plan/dev%40r": [{ status: 409, data: { ok: false, code: "no_session", message: "no session" } }] });
     await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--plan"]));

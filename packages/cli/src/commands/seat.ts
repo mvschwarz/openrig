@@ -2131,7 +2131,7 @@ Examples:
         }
         const deps = getDeps();
         const daemon = await getDaemonStatus(deps.lifecycleDeps);
-        if (!daemonStatusGuard(daemon)) return;
+        if (!daemonStatusGuard(daemon, { json: opts.json })) return;
         await runFleetRestart(opts, { client: deps.clientFactory(getDaemonUrl(daemon)),
           caller: readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim() || null });
         return;
