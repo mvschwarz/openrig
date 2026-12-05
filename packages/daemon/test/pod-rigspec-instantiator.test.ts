@@ -1085,14 +1085,13 @@ profiles:
     const content = readFileSync(assetPath, "utf8");
     // The thin overlay's positive guarantees: identity first, the two peer verbs,
     // the thin-transcript warning (guards a live per-runtime recording condition),
-    // and an explicit ask-don't-infer close.
+    // and a close that points to the rig's own onboarding and says to ask for orientation.
     expect(content).toContain("rig whoami --json");
     expect(content).toContain("rig send");
     expect(content).toContain("rig capture");
     // (wrap-safe fragments: the source is hard-wrapped markdown)
-    expect(content).toContain("transcript capture is unreliable");
-    expect(content).toContain("mean the session was quiet");
-    expect(content).toContain("say so rather than inferring");
+    expect(content).toContain("A short or empty transcript can miss activity");
+    expect(content).toContain("Ask for orientation if your rig hasn't provided it");
     // The product decision to keep the boot overlay thin, pinned as absences: no operating-model SDLC and
     // no skill-library routing may ride the default boot overlay (they are opt-in
     // layers, delivered by profile/startup config, never hardcoded here).
@@ -1100,8 +1099,7 @@ profiles:
     expect(content).not.toContain("plan-lock");
     expect(content).not.toContain("openrig-user");
     expect(content).not.toContain("openrig-skills");
-    expect(content).toContain("openrig-onboarding-01.md");
-    expect(content).toContain("onboarding.default_pack.enabled");
+    expect(content).toContain("Use your rig's onboarding");
     // Thin means thin: a hard ceiling so accretion back toward the 3.6KB pre-trim
     // overlay fails loudly instead of silently.
     expect(content.length).toBeLessThan(2500);
