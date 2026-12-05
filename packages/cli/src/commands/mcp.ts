@@ -66,6 +66,9 @@ OPENRIG_SEATS, a comma-separated list, names further seats beside OPENRIG_SESSIO
 token add --seats). Then each conversation behind this one connection can act as its own seat, with its own requests,
 claims and answers: it calls rig_join for its seat's handle and passes the handle as as on its calls. A call without as
 acts as OPENRIG_SESSION_NAME, and its result says so and how to choose another. A connection with one seat is unchanged.
+A handle comes from the connection's credential and seats, not from the conversation, so it works in any conversation
+configured the same way: two chats on one configuration can use each other's handles, and each keeping its own is what
+keeps them apart. Where conversations must not act as each other's seats, give them separate grants or configurations.
 
 rig_queue_wait waits for new work addressed to the seat, then returns it: an agent that calls it again after each answer
 picks up its own work without a person checking in. It waits 45 seconds a call by default; --wait-ceiling raises the most

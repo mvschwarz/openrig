@@ -16,6 +16,7 @@ import { createDaemon } from "./startup.js";
 import { removeParentSessionEnv } from "./domain/parent-session-env.js";
 import { resolveBindPlan } from "./domain/bind-plan.js";
 import { runQueueRetentionSweep, RETENTION_DEFAULTS } from "./domain/queue-retention.js";
+import { answerOpenQueueWaits } from "./domain/queue-read-wait.js";
 import {
   createStuckSweepStatus,
   resolveStuckSweepIntervalSeconds,
@@ -585,6 +586,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
       ["event-loop-monitor", () => eventLoopMonitor.stop()],
       ["host-cpu-sampler", () => deps.hostResources?.stop()],
+      // Before the connections close: an open queue wait (rig queue wait, a read's waitSeconds) holds its request for up to
+      // 50 s, so it answers now with what's there, and its caller gets an answer rather than a cut connection.
+      ["queue-waits", () => answerOpenQueueWaits()],
       // HTTP and WebSocket together: an upgraded socket (an open terminal) holds the HTTP server's close until it ends.
       ["connections", () => Promise.all([...servers.map((srv) => closeHttpServer(srv)), closeWebSocketConnections()])],
       // Before tmux control closes: each terminal's pipe stops, including one still opening or still detaching.

@@ -2887,6 +2887,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
 New work is a pending row addressed to the seat. With no --since, work already waiting is printed at once.
 The wait only listens: it claims nothing. Claim what you take with rig queue claim <qitemId>.
 Run it again with the printed cursor (--since) to wait for the next work, so a row is never printed twice.
+Run as a background task, an open wait is a running command: Claude Desktop asks before quitting while one runs, and
+Cancel is its default. Give --timeout so a wait nobody needs any more ends by itself.
 Examples:
   rig queue wait                          # wait until work for this seat arrives
   rig queue wait --since 568700 --timeout 600 --json`)

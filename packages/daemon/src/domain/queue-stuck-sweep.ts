@@ -33,6 +33,7 @@ import { resolveOperatorSeat, resolveRecoveryAgentSeat, resolveSessionNodeId } f
 import { nodeExecutorStoppedReason } from "./node-inventory.js";
 import { isBoundTerminalSeat } from "./terminal-seat.js";
 import { unclaimedReminderRecipient } from "./parked-owner-escalation.js";
+import { LISTENING_GRACE_MS } from "./queue-inbox-wait.js";
 import type Database from "better-sqlite3";
 import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { recordsNoWakeRoute } from "./gateway/destination-resolver.js";
@@ -1383,6 +1384,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       return polls;
     };
     const polledRow = (row: QueueItem): boolean => recordsNoWakeRoute(row.lastNudgeResult) && pollsForWork(row.destinationSession);
+    const listeningNow = (session: string): boolean => {
+      const checkIn = deps.queueRepo.lastInboxCheckIn(session);
+      return checkIn.state === "seen" && now.getTime() - Date.parse(checkIn.at) <= LISTENING_GRACE_MS;
+    };
     /** `row` comes from findUndelivered (it carries the delivery verdict). Call it after any wake retry the row needs. */
     const undeliveredCandidate = (row: QueueItem, recordSuppression: boolean): Candidate | null => {
       if (isSweepExempt(row)) return null;
@@ -1393,6 +1398,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (!humanNotice && row.claimedAt) return null;
       if (!humanNotice && deps.queueRepo.isLocalHumanDecisionWithoutGateway(row)) return null;
       if (!humanNotice && polledRow(row)) return null;
+      // A seat that's listening can hear its work though no wake reaches it: it read its own queue within the listening
+      // grace (an open `rig queue wait` or MCP wait records that, as a list of its inbox does). So its failed wake isn't a
+      // delivery problem, and no couldn't-wake finding goes to a seat that's waiting for work. One that stops listening is
+      // checked again on a later pass.
+      if (!humanNotice && listeningNow(row.destinationSession)) return null;
       const notification = humanNotice ? deps.queueRepo.transitionLog.latestOwnerNotificationForQitem(row.qitemId) : null;
       const resolutionNotice = notification?.ownerNotificationKind === "human-decision-resolved";
       // Match the notification source in slack/queue-access.ts, not the agent wake's escalator.

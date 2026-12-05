@@ -158,6 +158,8 @@ describe("per-chat seats on one MCP connection", () => {
       const result = await app.call("rig_queue_create", { as, destination: LEAD, body: "Should not be written." });
       expect(result.isError, as).toBe(true);
       expect(result.structured, as).toMatchObject({ code: "handle_not_recognized", seats: [CODE, REVIEW] });
+      // The code is in the text the model reads too, not only in the structured result.
+      expect(result.data, as).toMatchObject({ ok: false, code: "handle_not_recognized", seats: [CODE, REVIEW] });
     }
     expect((db.prepare("SELECT COUNT(*) AS n FROM queue_items").get() as { n: number }).n).toBe(before);
     const unknown = await app.call("rig_join", { seat: LEAD });

@@ -1,5 +1,6 @@
 import type { EventBus } from "./event-bus.js";
 import type { QueueRepository } from "./queue-repository.js";
+import { queueWaitsEnded, trackQueueWait } from "./queue-read-wait.js";
 
 /** One row of new work, as the waiter needs it to decide and claim: never its body (read it with rig queue show). */
 export interface InboxWork {
@@ -85,14 +86,18 @@ export function destinationReachability(repo: QueueRepository, seat: string, now
  *  an event's payload. An open wait is listening, not a pickup: the caller claims what it takes. */
 export function waitForInboxWork(repo: QueueRepository, bus: EventBus, seat: string, since: number | null, seconds: number,
   signal: AbortSignal): Promise<InboxWaitResult> {
+  // A daemon that's stopping answers with what's there now (answerOpenQueueWaits).
+  if (queueWaitsEnded()) seconds = 0;
   return new Promise((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unsubscribe = () => {};
     let settled = false;
+    const untrack = trackQueueWait(() => read(true));
     const cleanup = () => {
       settled = true;
       clearTimeout(timer);
       unsubscribe();
+      untrack();
       signal.removeEventListener("abort", abort);
     };
     const abort = () => { if (settled) return; cleanup(); reject(signal.reason ?? new Error("Inbox wait canceled")); };

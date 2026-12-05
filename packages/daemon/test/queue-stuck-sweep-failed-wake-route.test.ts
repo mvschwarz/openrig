@@ -46,6 +46,19 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
     .filter((item) => (item.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG) && (item.tags ?? []).includes(`stuck-sweep:undelivered-wake:${row.qitemId}`))
     .map((item) => queue.getById(item.qitemId)!);
 
+  it("a seat that's listening for its work gets no couldn't-wake finding; once it stops, it does", async () => {
+    seat("front", "door.root", "root@front");
+    const row = await failedWake("root@front");
+    const now = new Date();
+    // It read its own queue just now (a wait records that): it can hear the row, though no wake reached it.
+    queue.recordInboxCheckIn("root@front", now);
+    await sweep({ now });
+    expect(findingsFor(row)).toHaveLength(0);
+    // Past the listening grace with no further read, the failed wake is a finding again.
+    await sweep({ now: new Date(now.getTime() + 3 * 60_000) });
+    expect(findingsFor(row)).toHaveLength(1);
+  });
+
   it("sends the finding to the row's creator, and says why", async () => {
     seat("front", "door.root", "root@front");
     const row = await failedWake("root@front");

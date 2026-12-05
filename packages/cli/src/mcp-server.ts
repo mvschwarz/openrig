@@ -1385,7 +1385,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const chosen = handleSeat(as);
           if (chosen === null) {
             const message = `That handle isn't one this connection gave for one of its seats (${seatChoices.join(", ")}), so nothing was done. Call rig_join with the seat this conversation acts as for its handle${own ? `, or leave out as to act as ${own}` : ""}.`;
-            return errorResult(JSON.stringify({ ok: false, error: message }), "handle_not_recognized", message, { seats: seatChoices });
+            return errorResult(JSON.stringify({ ok: false, code: "handle_not_recognized", error: message, seats: seatChoices }), "handle_not_recognized", message, { seats: seatChoices });
           }
           seat = chosen;
         }
@@ -1411,7 +1411,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         }
         if (!seatChoices.includes(seat.trim())) {
           const message = `${seat} isn't one of this connection's seats: choose one of ${seatChoices.join(", ")}.`;
-          return errorResult(JSON.stringify({ ok: false, error: message }), "seat_not_offered", message, { seats: seatChoices });
+          return errorResult(JSON.stringify({ ok: false, code: "seat_not_offered", error: message, seats: seatChoices }), "seat_not_offered", message, { seats: seatChoices });
         }
         // Whether the seat is one of this daemon's, as rig_team finds seats. A credential's further seats aren't checked when
         // it connects, so a misspelled one is said here, once, rather than refused: work sent as or to it reaches nobody.
@@ -2399,7 +2399,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const seat = seatOf();
         if (!seat) {
           const message = "Waiting for work needs this server's seat (rig_whoami says how to give it one).";
-          return errorResult(JSON.stringify({ ok: false, error: message }), "seat_required", message);
+          return errorResult(JSON.stringify({ ok: false, code: "seat_required", error: message }), "seat_required", message);
         }
         const target = hostTarget(undefined);
         if ("content" in target) return target;
