@@ -116,17 +116,36 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     and check at each turn (SKILL.md step 2).
   - **Active means the plugin loaded,** not that a question from the team has arrived: keep the wait running while
     work is open (SKILL.md step 2).
-  - **Codex:** `codex plugin marketplace add "<plugins>/openrig-codex"`, then
-    `codex plugin add openrig@openrig-app`. If Codex says `openrig-app` is already added from a different source (an
-    earlier install from the `openrig` folder), run `codex plugin marketplace remove openrig-app`, then both again.
-    Codex runs hooks outside its sandbox, so it asks the person to trust the plugin's two hooks (session start and end)
-    before they run, and again after the plugin changes; untrusted, they don't run. They load when a Codex session
-    starts, so they don't run in this conversation yet, and they wake only the conversation that handed the work over.
+  - **Codex:** the offer comes with the shared Codex config writes you name before Codex seats first start
+    ([writes-and-scope.md](writes-and-scope.md)). Make it at the point above only if that moment has passed without it.
+    Before you run anything, read the selected config (`$CODEX_HOME/config.toml`, else `~/.codex/config.toml`). If
+    `[plugins."openrig@openrig-app"]` there has `enabled = false`, the plugin is off by the person's own choice: say so,
+    and install nothing unless they now ask for it, because `codex plugin add` sets it back to `enabled = true`.
+    On their yes: `codex plugin marketplace add "<plugins>/openrig-codex"`, then `codex plugin add openrig@openrig-app`.
+    - **What they write:** `[marketplaces.openrig-app]` (this folder, as a local source) and `[plugins."openrig@openrig-app"]`
+      with `enabled = true` in that file, and a copy of the plugin under `plugins/cache/openrig-app` in that Codex home.
+      Run again, they change nothing.
+    - **No plugin command:** if `codex plugin --help` has no such command, this Codex can't take the plugin. Say so, and
+      check at each turn.
+    - **A source conflict:** if Codex answers `marketplace 'openrig-app' is already added from a different source`, an
+      earlier install added it from another folder (the `openrig` one, say) and nothing changed. Tell them, and ask which
+      to use before changing anything. To keep theirs, run only `codex plugin add openrig@openrig-app`. To use this
+      install's folder, run `codex plugin marketplace remove openrig-app` (it leaves the plugin's entry in place), then
+      both commands again.
+    - **Versions:** these commands and `codex resume <id>` behave the same in Codex 0.162.1, 0.171.0 and 0.174.0.
+
+    Codex runs hooks outside its sandbox. So when it next starts this conversation, it shows "Hooks need review" for the
+    plugin's two hooks (session start and end), with "Review hooks", "Trust all and continue" and "Continue without
+    trusting (hooks won't run)". The choice is theirs, so don't answer it for them. Untrusted, the hooks don't run, and
+    Codex asks again after the plugin changes. They load when a Codex session starts, so they don't run in this
+    conversation yet: never say the install made it active here. They wake only the conversation that handed the work
+    over.
     A Codex whose `codex queue` has no `--resume` (0.162.1, say) gets the team's tasks only at the chat's next turn, and
     the hooks say so once in the chat: then tell the person the team's questions wait until they next write here, and
     offer the upgrade (Codex 0.171.0 starts the turn by itself).
-    Offer the step that keeps this conversation: they exit Codex, run `codex resume <id>` with this conversation's id,
-    and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
+    Offer the step that keeps this conversation, as its own short request soon after the install: before the handover if
+    it hasn't happened yet, since the team's first questions follow it. They exit Codex, run `codex resume <id>` with this
+    conversation's id, and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
     `--last` can pick a newer session. The hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at
     `OPENRIG_RIG_BIN`, on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or
     as that home records it. When this install's home or `rig` isn't found that way (OpenRig inside the project with

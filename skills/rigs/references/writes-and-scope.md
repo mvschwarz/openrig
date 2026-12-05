@@ -41,6 +41,25 @@ No such line isn't evidence that nothing changed: the record is held in the runn
 from a conversation takes it (a task it creates, or any update, a note or park included), and a daemon restart before
 then loses it.
 
+**When you are Codex, name the optional openrig plugin in that same message.** It's a separate choice, not one of the
+team's writes. Say:
+- what it adds: the team's questions and its result come into this conversation by themselves. Without it, nothing
+  wakes you between turns, so a question the team sends while they're away waits until they next write;
+- what it writes, in the same file: the `openrig-app` marketplace and the `openrig@openrig-app` entry (`enabled = true`),
+  plus a copy of the plugin under `plugins/cache` in that Codex home. When Codex next starts this conversation, it asks
+  them to trust the plugin's two hooks. It isn't the team's `openrig-core@openrig`;
+- that it works here only after one more step: they exit Codex and resume this same conversation
+  ([install-and-plugin.md](install-and-plugin.md)).
+
+Ask it as its own question after what the launch asks, for example "Separately: do you also want the openrig plugin for
+this conversation?" A yes to the launch, to the team's writes or to `openrig-core` isn't a yes to it. A reply that
+clearly answers it ("yes to both", "and the plugin too") counts, with no second confirmation. A bare "yes", or one that
+answers only the launch, doesn't: go on with the launch they approved, and ask about the plugin once more, alone, in
+your next message. Keep a no or a condition as they said it. If the config already has `[plugins."openrig@openrig-app"]`
+with `enabled = false`, it's off by their own choice: say so, and don't run the install, since `codex plugin add` turns
+it back on. Never add it without their answer, on a team or headless launch included. This placement is for Codex only:
+in Claude Code, the offer stays at its point in SKILL.md step 2.
+
 **Asked first, or kept inside: two different answers.** "Ask before you touch anything outside my project" is an
 approval rule: ask for each write outside it, the user-prefix install included ([install-and-plugin.md](install-and-plugin.md)),
 and go on as they answer. Keeping OpenRig itself inside the project is a choice only they make, once you've said what
@@ -77,7 +96,8 @@ again. Write only the settings their purpose needs.
 
 **The optional conversation plugin after a setup they limited:** a limited setup they approved (a Codex config diff with
 no plugin or hook entries, say) is neither a yes to the optional openrig plugin for this conversation nor a no to hearing
-about it. At the offer's point (SKILL.md step 2), make it once, as its own choice, and say:
+about it. At the offer's point (in Codex, with the writes you name before Codex seats start, above; otherwise SKILL.md
+step 2), make it once, as its own choice, and say:
 - when the team's questions reach them without it: while your wait runs, or when you read the queue in a turn. In Codex
   nothing wakes you between turns, so a question the team sends while they're away waits until they next write;
 - what it would write, in the actual file. In Codex, `CODEX_HOME/config.toml` (default `~/.codex/config.toml`) gains the
