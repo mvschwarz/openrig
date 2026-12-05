@@ -85,20 +85,36 @@ function readDeps(over: Partial<FleetInventoryReadDeps> = {}): FleetInventoryRea
   };
 }
 
-/** The account's connector routes: the enroll exchange, and the inventory with a settable answer. */
+/** The account's connector routes: the enroll exchange, the ownership read, and the inventory with a settable answer. */
 class Account {
   readonly paths: string[] = [];
   readonly puts: Array<{ auth: string | undefined; body: InventorySnapshot; site: string }> = [];
+  readonly studioReads: Array<{ url: string; method: string; auth: string | undefined; body: string | undefined }> = [];
   answer: () => { status: number; json: unknown; retryAfter?: string } = () => ({ status: 200, json: ACK });
   /** The inventory route can't be reached. */
   down = false;
+  /** What the ownership read says: this machine is (true) or isn't (false) the network owner's own computer, an older
+   *  account that doesn't say, a refusal's status, or no answer at all. */
+  own: boolean | "unsaid" | "down" | number = true;
+  /** The installation, and the network when the account names it, that an enroll answers. */
+  enrollAs = "inst-1";
+  enrollNetwork: { id: string; handle: string; label: string } | null = null;
   readonly fetch: AccountFetch = async (url, init) => {
     const path = new URL(url).pathname;
     this.paths.push(path);
     if (this.down && path === "/api/connector/inventory") throw new Error("connect ECONNREFUSED");
-    if (path === "/api/connector/enroll") return { status: 200, json: async () => ({ installation: { id: "inst-1", name: "lab" }, key: KEY }) };
+    if (path === "/api/connector/enroll") {
+      return { status: 200, json: async () => ({ installation: { id: this.enrollAs, name: "lab" }, key: KEY, ...(this.enrollNetwork ? { network: this.enrollNetwork } : {}) }) };
+    }
+    if (path === "/api/connector/studio" && init.method === "GET") {
+      this.studioReads.push({ url, method: init.method, auth: init.headers.Authorization, body: init.body });
+      const own = this.own;
+      if (own === "down") throw new Error("connect ECONNREFUSED");
+      if (typeof own === "number") return { status: own, json: async () => ({ error: own === 401 ? "not_enrolled" : own === 403 ? "ended" : "unavailable" }) };
+      return { status: 200, json: async () => ({ network: { id: "net-1", name: "Lab" }, ...(own === "unsaid" ? {} : { ownAccount: own }) }) };
+    }
     if (path === "/api/connector/inventory" && init.method === "PUT") {
-      this.puts.push({ auth: init.headers.Authorization, body: JSON.parse(init.body) as InventorySnapshot, site: new URL(url).origin });
+      this.puts.push({ auth: init.headers.Authorization, body: JSON.parse(init.body!) as InventorySnapshot, site: new URL(url).origin });
       const a = this.answer();
       return { status: a.status, json: async () => a.json, headers: { get: (name: string) => (name.toLowerCase() === "retry-after" ? a.retryAfter ?? null : null) } };
     }
@@ -148,8 +164,9 @@ it("sends one whole snapshot: this daemon and an http host read whole, an ssh ho
   expect(body.origins[2]).not.toHaveProperty("rigs");
   const wire = JSON.stringify(body);
   for (const secret of ["10.0.0.2", "10.0.0.3", "box2-secret-token", "BOX2_TOKEN", "/home/person", "tmux attach", "spawn failed", KEY]) expect(wire).not.toContain(secret);
-  // Only the enroll and the inventory reached the account: no participant list, no seat enrolled.
-  expect(account.paths).toEqual(["/api/connector/enroll", "/api/connector/inventory"]);
+  // Only the enroll, the ownership read and the inventory reached the account: no participant list, no seat enrolled.
+  expect(account.paths).toEqual(["/api/connector/enroll", "/api/connector/studio", "/api/connector/inventory"]);
+  expect(body.sharing).toBe("own");
   expect(exp.status().installations[0]).toMatchObject({ state: "accepted", lastAcceptedAt: "2026-12-03T19:00:00.000Z", nextAt: "2026-12-03T19:05:00.000Z",
     refreshSeconds: 300, staleAfterSeconds: 900, sent: { origins: 4, complete: 2, expected: 4, seats: 3 } });
 });
@@ -355,7 +372,7 @@ it("with no enrollment it makes no call at all", async () => {
   let reads = 0;
   const exp = new FleetInventoryExporter({
     ...readDeps({ readLocal: async () => { reads++; return { status: 200, body: [] }; } }),
-    installations: { list: () => [], putInventory: async () => { throw new Error("must not send"); } },
+    installations: { list: () => [], putInventory: async () => { throw new Error("must not send"); }, ownAccount: async () => { throw new Error("must not ask"); } },
   });
   exp.kick();
   await exp.round();
@@ -508,6 +525,7 @@ it("an enrollment wake during a send leaves one timer and stop clears it", async
     installations: {
       list: () => [installation],
       putInventory: async () => { started.release(); await finish.promise; return { status: 200, body: ACK, retryAfterSeconds: null }; },
+      ownAccount: async () => ({ ownAccount: true, reason: null }),
     },
   }, { startDelayMs: 10, tickMs: 1000 });
   exp.start();
@@ -610,8 +628,10 @@ it("two enrollments at one account site each get their own copy, with their own 
       const e = codes[(JSON.parse(init.body) as { code: string }).code]!;
       return { status: 200, json: async () => ({ installation: { id: e.id, name: "lab" }, key: e.key, network: e.network }) };
     }
+    // Both networks are this machine's person's own, so each copy goes without a choice.
+    if (path === "/api/connector/studio") return { status: 200, json: async () => ({ network: { id: "x", name: "x" }, ownAccount: true }) };
     if (path === "/api/connector/inventory" && init.method === "PUT") {
-      puts.push({ auth: init.headers.Authorization, body: JSON.parse(init.body) as InventorySnapshot });
+      puts.push({ auth: init.headers.Authorization, body: JSON.parse(init.body!) as InventorySnapshot });
       return { status: 200, json: async () => ACK, headers: { get: () => null } };
     }
     return { status: 404, json: async () => ({ error: "not_found" }) };
@@ -723,6 +743,7 @@ it("stop doesn't wait out a send the account holds: shutdown goes on after a sec
   const exp = new FleetInventoryExporter({ ...readDeps(), installations: {
     list: () => [installation],
     putInventory: async () => { started.release(); return new Promise(() => {}); },
+    ownAccount: async () => ({ ownAccount: true, reason: null }),
   } }, { startDelayMs: 10, tickMs: 1000 });
   exp.start();
   await vi.advanceTimersByTimeAsync(10);
@@ -735,4 +756,169 @@ it("stop doesn't wait out a send the account holds: shutdown goes on after a sec
   await stopping;
   expect(stopped).toBe(true);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+// Sharing: not until the person chooses it, except on a network they own; unknown ownership is off.
+const OFF = { schema: 1, instance: SELF, sharing: "off" };
+const NOT_SHARED = { status: 200, json: { accepted: false, reason: "not_shared" } };
+
+it("with no choice made, only the person's own network gets the inventory; not their own gets one opt-out with nothing of the fleet in it", async () => {
+  const account = new Account();
+  const { exp } = await exporter(account);
+  const state = () => exp.status().installations[0]!;
+  await exp.round();
+  expect(account.puts).toHaveLength(1);
+  expect(account.puts[0]!.body).toMatchObject({ schema: 1, instance: SELF, sharing: "own", origins: expect.any(Array) });
+  expect(state()).toMatchObject({ state: "accepted", sharing: { choice: null, ownAccount: true, mode: "own" } });
+
+  // No longer counted as theirs: the account is asked to hold none, once, until it confirms it holds none.
+  account.own = false;
+  account.answer = () => NOT_SHARED;
+  clock += 300_000;
+  await exp.round();
+  expect(account.puts).toHaveLength(2);
+  expect(account.puts[1]!.body).toEqual(OFF);
+  expect(state()).toMatchObject({ state: "not_shared", reason: "not_own_network", sent: null, sharing: { choice: null, ownAccount: false, mode: "off" } });
+  clock += 300_000;
+  await exp.round();
+  expect(account.puts).toHaveLength(2);
+  expect(state()).toMatchObject({ state: "not_shared", reason: "not_own_network" });
+
+  // An "own" copy the account doesn't count as the person's own: it holds none, which isn't an error.
+  account.own = true;
+  clock += 300_000;
+  await exp.round();
+  expect(account.puts.at(-1)!.body).toMatchObject({ sharing: "own" });
+  expect(state()).toMatchObject({ state: "not_shared", reason: "not_own_network", sharing: { mode: "own" } });
+});
+
+it("ownership that isn't known shares nothing and reads no machine: an older account that doesn't say, a refusal, or no answer; a removed installation stops", async () => {
+  const account = new Account();
+  let reads = 0;
+  const { exp } = await exporter(account, { readLocal: async (path) => { reads++; return routes([])(path); } });
+  const state = () => exp.status().installations[0]!;
+  for (const [own, reason] of [["unsaid", "not_said"], [503, "unavailable"], ["down", "account_unavailable"]] as const) {
+    account.own = own;
+    await exp.round();
+    expect(state()).toMatchObject({ state: "off", reason, sharing: { choice: null, ownAccount: null, mode: "unknown" } });
+    clock += 300_000;
+  }
+  expect(reads).toBe(0);
+  expect(account.puts).toHaveLength(0);
+  expect(exp.status().lastRound).toEqual({ at: new Date(clock - 300_000).toISOString() });
+  for (const [own, reason] of [[401, "not_enrolled"], [403, "ended"]] as const) {
+    account.own = own;
+    exp.kick(exp.status().installations[0]!.installation, { fresh: true });
+    await exp.round();
+    expect(state()).toMatchObject({ state: "stopped", reason, nextAt: null });
+  }
+  expect(account.puts).toHaveLength(0);
+});
+
+it("the person's choice decides without asking whose network it is: on shares it as chosen, off holds none even on their own network", async () => {
+  const account = new Account();
+  account.own = false;
+  const { exp, store, installation } = await exporter(account);
+  store.setInventorySharing(installation.id, "on");
+  await exp.round();
+  expect(account.studioReads).toHaveLength(0);
+  expect(account.puts[0]!.body).toMatchObject({ sharing: "chosen", origins: expect.any(Array) });
+  expect(exp.status().installations[0]).toMatchObject({ state: "accepted", sharing: { choice: "on", mode: "chosen" } });
+
+  // Turned off on their own network: the opt-out goes at once, not at the next refresh.
+  account.own = true;
+  account.answer = () => NOT_SHARED;
+  store.setInventorySharing(installation.id, "off");
+  expect(exp.status().installations[0]!.sharing.choice).toBe("off");
+  exp.kick(installation.id, { fresh: true });
+  await exp.round();
+  expect(account.studioReads).toHaveLength(0);
+  expect(account.puts.at(-1)!.body).toEqual(OFF);
+  expect(exp.status().installations[0]).toMatchObject({ state: "not_shared", reason: "chosen_off", sharing: { choice: "off", mode: "off" } });
+
+  // Back on: the inventory goes again at once.
+  account.answer = () => ({ status: 200, json: ACK });
+  store.setInventorySharing(installation.id, "on");
+  exp.kick(installation.id, { fresh: true });
+  await exp.round();
+  expect(account.puts.at(-1)!.body).toMatchObject({ sharing: "chosen" });
+  expect(exp.status().installations[0]).toMatchObject({ state: "accepted" });
+});
+
+it("a choice changed while the round read the machines isn't sent with the old one", async () => {
+  const account = new Account();
+  account.answer = () => NOT_SHARED;
+  let changed = false;
+  const { exp } = await exporter(account, { readLocal: async (path) => {
+    if (!changed) { changed = true; db.prepare("UPDATE network_installations SET inventory_sharing = 'off'").run(); }
+    return routes([{ id: "rig-a", name: "lab", nodes: [nodeRow("rig-a", 1)] }])(path);
+  } });
+  await exp.round();
+  expect(account.puts).toHaveLength(0);
+  await exp.round();
+  expect(account.puts.map((p) => p.body)).toEqual([OFF]);
+});
+
+it("the ownership read is a GET with this installation's key and this daemon's id, and no body", async () => {
+  const account = new Account();
+  const { store, installation } = await enrolled(account);
+  expect(await store.ownAccount(installation)).toEqual({ ownAccount: true, reason: null });
+  expect(account.studioReads).toEqual([{ url: `https://account.example/api/connector/studio?instance=${SELF}`, method: "GET", auth: `Bearer ${KEY}`, body: undefined }]);
+  account.own = "unsaid";
+  expect(await store.ownAccount(installation)).toEqual({ ownAccount: null, reason: "not_said" });
+});
+
+it("an enrollment starts with no choice; enroll can choose on; a replace keeps the choice only for the same network", async () => {
+  const account = new Account();
+  account.enrollNetwork = { id: "net-1", handle: "lab", label: "Lab" };
+  const { store, installation } = await enrolled(account);
+  expect(installation.inventorySharing).toBeNull();
+  expect(store.setInventorySharing("lab", "on").inventorySharing).toBe("on");
+  const bindings = new NetworkBindingStore(db, home);
+  account.enrollAs = "inst-2";
+  expect((await store.enroll(bindings, { code: "ec1.same", site: "https://account.example", replace: true })).inventorySharing).toBe("on");
+  account.enrollAs = "inst-3";
+  account.enrollNetwork = { id: "net-2", handle: "other", label: "Other" };
+  expect((await store.enroll(bindings, { code: "ec1.other", site: "https://account.example", replace: true })).inventorySharing).toBeNull();
+  account.enrollAs = "inst-4";
+  account.enrollNetwork = null;
+  expect((await store.enroll(bindings, { code: "ec1.third", site: "https://second.example", shareInventory: true })).inventorySharing).toBe("on");
+  expect(() => store.setInventorySharing("other", "maybe")).toThrow(/Choose on, off or auto/);
+  expect(store.setInventorySharing("other", "auto").inventorySharing).toBeNull();
+});
+
+it("the sharing route sets the choice and starts that enrollment's export over; enroll takes shareInventory", async () => {
+  const account = new Account();
+  const kicks: Array<[string, unknown]> = [];
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("rigRepo" as never, new RigRepository(db) as never);
+    c.set("fleetInventory" as never, { status: () => null, kick: (id: string, opts?: unknown) => { kicks.push([id, opts]); } } as never);
+    await next();
+  });
+  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000 }));
+  const post = (path: string, body: unknown) => app.request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const made = await (await post("/api/network/installations", { code: "ec1.good", site: "https://account.example", shareInventory: true })).json() as { id: string; inventorySharing: string | null };
+  expect(made.inventorySharing).toBe("on");
+  const off = await post(`/api/network/installations/${made.id}/sharing`, { sharing: "off" });
+  expect(off.status).toBe(200);
+  expect(await off.json()).toMatchObject({ id: made.id, inventorySharing: "off" });
+  expect(kicks.at(-1)).toEqual([made.id, { fresh: true }]);
+  expect(await (await post(`/api/network/installations/${made.id}/sharing`, { sharing: "auto" })).json()).toMatchObject({ inventorySharing: null });
+  const bad = await post(`/api/network/installations/${made.id}/sharing`, { sharing: "yes" });
+  expect([bad.status, (await bad.json() as { error: string }).error]).toEqual([400, "invalid_sharing"]);
+  const missing = await post("/api/network/installations/nope/sharing", { sharing: "on" });
+  expect([missing.status, (await missing.json() as { error: string }).error]).toEqual([404, "network_not_found"]);
+});
+
+it("an enrollment made before the sharing column existed reads as no choice after the upgrade, and the column takes only on or off", () => {
+  const upgraded = new Database(":memory:");
+  try {
+    migrate(upgraded, ALL_MIGRATIONS.filter((m) => m.name !== "212_network_installation_inventory_sharing.sql"));
+    upgraded.prepare("INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at) VALUES (?, ?, ?, ?, 0, ?)")
+      .run("neti-0123456789abcdef0123", "https://account.example/", "inst-1", "lab", "2026-12-01T00:00:00.000Z");
+    migrate(upgraded, ALL_MIGRATIONS);
+    expect(new NetworkInstallationStore(upgraded, home, { selfHostId: () => SELF }).list()).toMatchObject([{ id: "neti-0123456789abcdef0123", inventorySharing: null }]);
+    expect(() => upgraded.prepare("UPDATE network_installations SET inventory_sharing = 'maybe'").run()).toThrow(/CHECK/);
+  } finally { upgraded.close(); }
 });

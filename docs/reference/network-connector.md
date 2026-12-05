@@ -69,6 +69,34 @@ Each enrollment has its own installation and key, and the others keep working wh
   names the network it went through.
 - A seat is on one network at a time. `connect` never disconnects or moves a seat: disconnect it first.
 
+### Sharing this machine's fleet inventory
+
+An enrolled daemon can show its fleet inventory on the network's account page: this machine and the machines it has
+registered, with their rigs and seats and when each was last read. It's for display only: it connects nothing, lists no
+participant and uses no allowance. Joining and connecting work the same whether it's shared or not.
+
+It isn't shared until you choose to share it, with one exception: on a network you own, while your account has this
+machine registered as your own computer, it's shown without asking. Holding a network's code doesn't make the network
+yours, since someone you gave the code to enrolls the same way, and their machine's inventory stays theirs. When whether
+a network is yours isn't known (an older account that doesn't say, or no answer), nothing is shared.
+
+```bash
+rig network enroll <code> --site <site URL> --share-inventory   # share it from the start
+rig network sharing <network> on      # share it with this network
+rig network sharing <network> off     # don't, even on a network you own
+rig network sharing <network> auto    # the default: share it only on a network you own
+rig network sharing <network>         # show the current choice
+```
+
+- The choice is per network. It stays with the enrollment until you change it or unenroll; a replaced enrollment keeps
+  it only when the new code is for the same network.
+- Turning sharing off, or a network the account no longer counts as yours, asks the account to delete what it holds for
+  this machine. That request carries no inventory. `rig network status` says "the account holds none of it" once the
+  account confirms.
+- The account checks too: it keeps a copy sent as your own network's only while it counts that network as yours.
+- `rig network status` shows, under each enrollment, whether the inventory is shared and why (you chose it, or it's your
+  own network), or why it isn't.
+
 ### Enroll again after a lost key or a removed installation
 
 When the installation key is missing, or the account no longer recognizes the installation, the error says to enroll

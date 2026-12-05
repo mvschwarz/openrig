@@ -87,7 +87,7 @@ it.each([
   await cli({}, deps(readStdin)).parseAsync(argv);
   expect(process.exitCode).toBeUndefined();
   // The account stub enrolls only for this exact code, so enrolling proves the read code reached the enrollment body.
-  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nConnect a seat with rig network connect/);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nFleet inventory: not shared unless you choose to[^\n]*\nConnect a seat with rig network connect/);
   expect(posts.map((p) => p.url)).toEqual(["/api/network/installations"]);
   expect(readStdin).toHaveBeenCalledTimes(flag === "--code-stdin" ? 1 : 0);
   expect(argv.join(" ")).not.toContain(CODE);
@@ -196,7 +196,7 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
   await cli().parseAsync(["node", "rig", "network", "enroll", "ec1.page", "--site", "https://account.example"]);
   expect(process.exitCode).toBeUndefined();
-  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nConnect a seat with rig network connect <seat> --as <name>\.$/);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nFleet inventory: not shared unless you choose to[^\n]*\nConnect a seat with rig network connect <seat> --as <name>\.$/);
 
   await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", "alex@team"]);
   expect(process.exitCode).toBe(1);
@@ -541,4 +541,30 @@ it.each(["", "   "])("CR rejects supplied blank requesterOf %j without sending a
   const before = posts.length;
   await expect(cli().parseAsync(["node", "rig", "network", "request", "lead@team", `--requester-of=${value}`, "--id", "blank-requester", "--body-file", ask])).rejects.toThrow();
   expect(posts).toHaveLength(before);
+});
+
+it("enroll --share-inventory chooses to share, and rig network sharing shows and changes the choice", async () => {
+  listed.clear();
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE, "--share-inventory"]);
+  expect(process.exitCode).toBeUndefined();
+  const enrolledText = String(out.mock.calls.at(-1)?.[0]);
+  const id = /\((neti-[0-9a-f]{20})\)/.exec(enrolledText)![1]!;
+  expect(enrolledText).toContain(`\nFleet inventory: shared with this network, so its account page shows this machine's registered machines, rigs and seats. To stop: rig network sharing ${id} off.`);
+  await cli().parseAsync(["node", "rig", "network", "sharing", id]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain("Fleet inventory: shared with this network");
+  await cli().parseAsync(["node", "rig", "network", "sharing", id, "off"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(posts.at(-1)?.url).toBe(`/api/network/installations/${id}/sharing`);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/not shared with this network, as you chose[\s\S]*asked to delete what it holds for this machine/);
+  await cli().parseAsync(["node", "rig", "network", "sharing", id, "auto"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain("not shared unless you choose to, except on a network you own");
+  await cli().parseAsync(["node", "rig", "network", "sharing", id, "maybe"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe("'maybe' isn't a choice: use on, off or auto.");
+  process.exitCode = undefined;
+  await cli().parseAsync(["node", "rig", "network", "sharing", "nope"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toContain("No enrollment here is 'nope'");
 });

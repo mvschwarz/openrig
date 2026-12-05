@@ -29,6 +29,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   router.use("/bindings/:id", async (c, next) => (c.req.method === "GET" ? next() : requireAuth(c, next)));
   router.use("/installations", requireAuth);
   router.use("/installations/:id/unenroll", requireAuth);
+  router.use("/installations/:id/sharing", requireAuth);
 
   const home = opts?.home ?? OPENRIG_HOME;
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
@@ -93,10 +94,23 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     const body = await json(c);
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
-      const result = await installations(c).enroll(store(c), { code: body.code, site: body.site, allowHttp: body.allowHttp, replace: body.replace });
+      const result = await installations(c).enroll(store(c), { code: body.code, site: body.site, allowHttp: body.allowHttp, replace: body.replace,
+        shareInventory: body.shareInventory });
       // A new or replaced enrollment gets the fleet inventory soon, not at the next refresh.
       (c.get("fleetInventory" as never) as { kick(installation: string): void } | undefined)?.kick(result.id);
       return c.json(result, 201);
+    } catch (error) { return refused(c, error); }
+  });
+
+  // The person's choice about sharing this machine's fleet inventory with one network: on, off, or auto (only on a network
+  // they own). The export starts that enrollment over, so the choice reaches the account at once.
+  router.post("/installations/:id/sharing", async (c) => {
+    const body = await json(c);
+    if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
+    try {
+      const result = installations(c).setInventorySharing(c.req.param("id"), body.sharing);
+      (c.get("fleetInventory" as never) as { kick(installation: string, opts?: { fresh?: boolean }): void } | undefined)?.kick(result.id, { fresh: true });
+      return c.json(result);
     } catch (error) { return refused(c, error); }
   });
 

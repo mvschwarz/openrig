@@ -5,6 +5,10 @@
 // that same enrollment (`snapshotFor`). The wire is schema 1, `PUT /api/connector/inventory`, agreed between Core and the
 // account: per origin, a list counts only when it was read whole, and a machine that couldn't be read is always listed,
 // so it's never taken for one that was removed.
+//
+// Whether an enrollment gets it is the person's choice: not until they choose to share it, except on
+// a network they own, which the account says with `ownAccount`. Holding a network's code doesn't make it the person's own,
+// and ownership that isn't known is never read as consent: then nothing is sent. Joining and connecting don't depend on it.
 import { lstatSync } from "node:fs";
 import { getSelfHostId, resolvesToLocalHost } from "../hosts/fanout-contract.js";
 import { defaultHostRegistryPath, loadHostRegistry, type HostRegistryLoadResult, type HttpHostEntry } from "../hosts/hosts-registry-reader.js";
@@ -55,7 +59,18 @@ export interface InventoryOrigin {
 export interface InventorySnapshot {
   schema: typeof INVENTORY_SCHEMA; instance: string; generatedAt: string; primary: string;
   coverage: { expected: number; sent: number; complete: number }; origins: InventoryOrigin[];
+  /** Why this copy is shared: the person chose it, or it's their own network. The account stores "own" only while it
+   *  counts the network as theirs. */
+  sharing?: "chosen" | "own";
 }
+
+/** What an enrollment that isn't shared sends: no inventory at all, so an account that doesn't know `sharing` refuses it
+ *  rather than storing anything. The account deletes what it holds for the installation and answers not_shared. */
+export interface InventoryOptOut { schema: typeof INVENTORY_SCHEMA; instance: string; sharing: "off" }
+
+/** How a round shares one enrollment's copy: the person chose it, it's their own network, it's off (the account is
+ *  asked to hold none), or ownership isn't known (nothing is sent). */
+export type SharingMode = "chosen" | "own" | "off" | "unknown";
 
 /** One GET of a daemon's own route: its status and JSON body, or the transport failure that left none. */
 export type DaemonReply = { ok: true; status: number; body: unknown } | { ok: false; read: "unreachable" | "auth-failed" };
@@ -304,7 +319,7 @@ export async function buildFleetInventory(deps: FleetInventoryReadDeps): Promise
 export interface InventoryInstallationStatus {
   /** This daemon's id for the enrollment. */
   installation: string;
-  state: "pending" | "accepted" | "older" | "unsupported" | "refused" | "unavailable" | "throttled" | "stopped";
+  state: "pending" | "accepted" | "older" | "unsupported" | "refused" | "unavailable" | "throttled" | "stopped" | "off" | "not_shared";
   /** The account's code for a refusal, or this daemon's reason for not sending. */
   reason: string | null;
   lastSentAt: string | null;
@@ -314,6 +329,9 @@ export interface InventoryInstallationStatus {
   staleAfterSeconds: number | null;
   /** The last snapshot sent: origins listed, of them complete, the registration list's size, seats and bytes. */
   sent: { origins: number; complete: number; expected: number; seats: number; bytes: number } | null;
+  /** The person's choice for this enrollment, what the account last said about ownership, and how the last round
+   *  decided. */
+  sharing: { choice: "on" | "off" | null; ownAccount: boolean | null; mode: SharingMode | null };
 }
 
 export interface FleetInventoryStatus {
@@ -325,13 +343,17 @@ export interface FleetInventoryStatus {
 export interface FleetInventoryDeps extends FleetInventoryReadDeps {
   installations: {
     list(): NetworkInstallation[];
-    putInventory(installation: NetworkInstallation, snapshot: InventorySnapshot): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }>;
+    putInventory(installation: NetworkInstallation, snapshot: InventorySnapshot | InventoryOptOut): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }>;
+    /** Whether the enrollment's network is its person's own (the account's ownAccount): null, with why, when that isn't known. */
+    ownAccount(installation: NetworkInstallation): Promise<{ ownAccount: boolean | null; reason: string | null }>;
   };
   log?: (line: string) => void;
 }
 
 interface Due {
   account: string; state: InventoryInstallationStatus; nextAt: number;
+  /** The account confirmed it holds none of this enrollment's inventory (not_shared), so an opt-out isn't sent again. */
+  offConfirmed: boolean;
 }
 
 const ackOf = (body: unknown): { refreshSeconds: number; staleAfterSeconds: number } | null => {
@@ -361,6 +383,8 @@ export class FleetInventoryExporter {
   private started = false;
   private stopRequested = false;
   private readonly kicked = new Set<string>();
+  /** Enrollments whose sharing choice changed: their entries start over at the next round, so the choice goes at once. */
+  private readonly fresh = new Set<string>();
   private lastRound: FleetInventoryStatus["lastRound"] = null;
   private readonly due = new Map<string, Due>();
 
@@ -386,9 +410,10 @@ export class FleetInventoryExporter {
     if (waited) clearTimeout(waited);
   }
 
-  /** Check due enrollments soon, preserving retry delays. An accepted enrollment may resume its own stopped entry. */
-  kick(installation?: string): void {
-    if (installation) this.kicked.add(installation);
+  /** Check due enrollments soon, preserving retry delays. An accepted enrollment may resume its own stopped entry; one
+   *  whose sharing choice changed (`fresh`) starts over, so its new choice is sent at once. */
+  kick(installation?: string, opts: { fresh?: boolean } = {}): void {
+    if (installation) (opts.fresh ? this.fresh : this.kicked).add(installation);
     if (this.started) this.schedule(0);
   }
 
@@ -407,29 +432,56 @@ export class FleetInventoryExporter {
         if (state === "stopped" || state === "unavailable") this.due.delete(id);
       }
       this.kicked.clear();
+      for (const id of this.fresh) this.due.delete(id);
+      this.fresh.clear();
       const due = installations.filter((installation) => {
         const entry = this.entry(installation);
         if (entry.state.state === "stopped") return false;
         return entry.nextAt <= at.getTime();
       });
       if (due.length === 0) return;
-      const built = await buildFleetInventory(this.deps);
-      this.lastRound = { at: at.toISOString(), ...(built.ok ? {} : { skipped: built.why }) };
-      if (!built.ok) {
-        for (const installation of due) this.settle(installation, at, { state: "unavailable", reason: built.why }, this.refreshMs(installation));
-        this.deps.log?.(`fleet inventory: nothing sent (${built.why})`);
-        return;
-      }
-      const sent = { origins: built.snapshot.coverage.sent, complete: built.snapshot.coverage.complete, expected: built.snapshot.coverage.expected,
-        seats: built.seats, bytes: built.bytes };
+      // How each due enrollment is shared, decided before any machine is read: a round that shares with no one reads nothing.
+      const plans: Array<{ installation: NetworkInstallation; mode: SharingMode; ownAccount: boolean | null; why: string | null }> = [];
       for (const installation of due) {
+        if (this.stopRequested) return;
+        plans.push({ installation, ...(await this.decide(installation)) });
+      }
+      let built: InventoryBuild | null = null;
+      if (plans.some((plan) => plan.mode === "chosen" || plan.mode === "own")) {
+        built = await buildFleetInventory(this.deps);
+        this.lastRound = { at: at.toISOString(), ...(built.ok ? {} : { skipped: built.why }) };
+        if (!built.ok) this.deps.log?.(`fleet inventory: nothing sent (${built.why})`);
+      } else {
+        this.lastRound = { at: at.toISOString() };
+      }
+      const sent = built?.ok ? { origins: built.snapshot.coverage.sent, complete: built.snapshot.coverage.complete, expected: built.snapshot.coverage.expected,
+        seats: built.seats, bytes: built.bytes } : null;
+      for (const plan of plans) {
         if (this.stopRequested) break;
-        // The reads can take a while: an enrollment replaced or ended meanwhile is left for a fresh round, so an answer is
-        // never recorded against the account installation it no longer is.
+        const { installation } = plan;
+        // The reads can take a while: an enrollment replaced, ended or given another choice meanwhile is left for a fresh
+        // round, so nothing is sent or recorded for what it no longer is.
         const now = this.deps.installations.list().find((i) => i.id === installation.id);
-        if (!now || now.installationId !== installation.installationId) continue;
-        // Each destination's own copy: participants only for seats bound through that enrollment (ADDENDUM-2).
-        await this.send(installation, snapshotFor(built.snapshot, built.enrollments, installation), sent);
+        if (!now || now.installationId !== installation.installationId || now.inventorySharing !== installation.inventorySharing) continue;
+        const sharing = { choice: installation.inventorySharing, ownAccount: plan.ownAccount, mode: plan.mode };
+        const refreshMs = this.refreshMs(installation);
+        if (plan.mode === "chosen" || plan.mode === "own") {
+          if (!built?.ok) { this.settle(installation, at, { state: "unavailable", reason: built?.ok === false ? built.why : null, sharing }, refreshMs); continue; }
+          // Each destination's own copy: participants only for seats bound through that enrollment (ADDENDUM-2).
+          await this.send(installation, { ...snapshotFor(built.snapshot, built.enrollments, installation), sharing: plan.mode }, sent, sharing, plan.why);
+        } else if (plan.mode === "off") {
+          // Asked once, until the account confirms it holds none; a change of choice or a restart asks again.
+          if (this.entry(installation).offConfirmed) { this.settle(installation, at, { state: "not_shared", reason: plan.why, sharing }, refreshMs); continue; }
+          const instance = (this.deps.selfHostId ?? getSelfHostId)();
+          if (!instance) { this.settle(installation, at, { state: "unavailable", reason: "instance_unknown", sharing }, refreshMs); continue; }
+          await this.send(installation, { schema: INVENTORY_SCHEMA, instance, sharing: "off" }, null, sharing, plan.why);
+        } else if (plan.why === "not_enrolled" || plan.why === "ended") {
+          // The account no longer recognizes this installation, as a 401 to the inventory says: not asked again until it is.
+          this.settle(installation, at, { state: "stopped", reason: plan.why, sharing }, Number.POSITIVE_INFINITY);
+        } else {
+          // Ownership isn't known: nothing is sent, and the account is asked again at the next refresh.
+          this.settle(installation, at, { state: "off", reason: plan.why, sharing }, refreshMs);
+        }
       }
     })();
     try { await this.inFlight; } finally { this.inFlight = null; }
@@ -437,10 +489,31 @@ export class FleetInventoryExporter {
 
   status(): FleetInventoryStatus {
     return { running: this.started, lastRound: this.lastRound,
-      installations: this.deps.installations.list().map((installation) => ({ ...this.entry(installation).state })) };
+      installations: this.deps.installations.list().map((installation) => {
+        const state = this.entry(installation).state;
+        // The choice as it is now: a change shows at once, before the round that sends it.
+        return { ...state, sharing: { ...state.sharing, choice: installation.inventorySharing } };
+      }) };
   }
 
-  private async send(installation: NetworkInstallation, snapshot: InventorySnapshot, sent: NonNullable<InventoryInstallationStatus["sent"]>): Promise<void> {
+  /** How this enrollment's copy is shared this round. The person's choice decides; with none made, only a network the
+   *  account says is their own gets it, and anything else is unknown, which sends nothing (unknown isn't consent). */
+  private async decide(installation: NetworkInstallation): Promise<{ mode: SharingMode; ownAccount: boolean | null; why: string | null }> {
+    if (installation.inventorySharing === "on") return { mode: "chosen", ownAccount: null, why: null };
+    if (installation.inventorySharing === "off") return { mode: "off", ownAccount: null, why: "chosen_off" };
+    let answer: { ownAccount: boolean | null; reason: string | null };
+    try {
+      answer = await this.deps.installations.ownAccount(installation);
+    } catch (error) {
+      return { mode: "unknown", ownAccount: null, why: error instanceof NetworkBindingError ? error.code : "local_error" };
+    }
+    if (answer.ownAccount === true) return { mode: "own", ownAccount: true, why: null };
+    if (answer.ownAccount === false) return { mode: "off", ownAccount: false, why: "not_own_network" };
+    return { mode: "unknown", ownAccount: null, why: answer.reason ?? "ownership_unknown" };
+  }
+
+  private async send(installation: NetworkInstallation, snapshot: InventorySnapshot | InventoryOptOut, sent: InventoryInstallationStatus["sent"],
+    sharing: InventoryInstallationStatus["sharing"], why: string | null): Promise<void> {
     const sentAt = this.now().toISOString();
     const refreshMs = this.refreshMs(installation);
     let answer: { status: number; body: unknown; retryAfterSeconds: number | null };
@@ -449,20 +522,28 @@ export class FleetInventoryExporter {
     } catch (error) {
       const at = this.now();
       const code = error instanceof NetworkBindingError ? error.code : "local_error";
-      this.settle(installation, at, { state: "unavailable", reason: code, lastSentAt: sentAt, sent }, refreshMs);
+      this.settle(installation, at, { state: "unavailable", reason: code, lastSentAt: sentAt, sent, sharing }, refreshMs);
       this.deps.log?.(`fleet inventory: ${installation.id} not delivered (${code})`);
       return;
     }
     const at = this.now();
-    const base = { lastSentAt: sentAt, sent };
-    const ack = answer.status === 200 ? ackOf(answer.body) : null;
+    const base = { lastSentAt: sentAt, sent, sharing };
+    const ack = answer.status === 200 && snapshot.sharing !== "off" ? ackOf(answer.body) : null;
     if (ack) {
+      this.entry(installation).offConfirmed = false;
       const refreshSeconds = Math.min(REFRESH_CEILING_SECONDS, Math.max(REFRESH_FLOOR_SECONDS, ack.refreshSeconds));
       this.settle(installation, at, { ...base, state: "accepted", reason: null, lastAcceptedAt: at.toISOString(), refreshSeconds,
         staleAfterSeconds: ack.staleAfterSeconds }, refreshSeconds * 1000);
       return;
     }
     const code = codeOf(answer.body);
+    if (answer.status === 200 && (answer.body as { accepted?: unknown } | null)?.accepted === false && code === "not_shared") {
+      // The account holds none of this machine's inventory for this enrollment: what an opt-out asks for, and its answer
+      // to "own" when it doesn't count the network as the person's own. Not an error.
+      this.entry(installation).offConfirmed = true;
+      this.settle(installation, at, { ...base, state: "not_shared", reason: snapshot.sharing === "off" ? why : "not_own_network" }, refreshMs);
+      return;
+    }
     if (answer.status === 200 && (answer.body as { accepted?: unknown } | null)?.accepted === false && code === "older_than_stored") {
       this.settle(installation, at, { ...base, state: "older", reason: code }, refreshMs);
       return;
@@ -491,8 +572,9 @@ export class FleetInventoryExporter {
   private entry(installation: NetworkInstallation): Due {
     const known = this.due.get(installation.id);
     if (known && known.account === installation.installationId) return known;
-    const fresh: Due = { account: installation.installationId, nextAt: 0, state: { installation: installation.id, state: "pending", reason: null,
-      lastSentAt: null, lastAcceptedAt: null, nextAt: null, refreshSeconds: DEFAULT_REFRESH_SECONDS, staleAfterSeconds: null, sent: null } };
+    const fresh: Due = { account: installation.installationId, nextAt: 0, offConfirmed: false, state: { installation: installation.id, state: "pending", reason: null,
+      lastSentAt: null, lastAcceptedAt: null, nextAt: null, refreshSeconds: DEFAULT_REFRESH_SECONDS, staleAfterSeconds: null, sent: null,
+      sharing: { choice: installation.inventorySharing, ownAccount: null, mode: null } } };
     this.due.set(installation.id, fresh);
     return fresh;
   }
