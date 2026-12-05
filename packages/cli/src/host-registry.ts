@@ -1,10 +1,10 @@
 import { existsSync, lstatSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { getDefaultOpenRigPath } from "./openrig-compat.js";
+import { getDefaultOpenRigPath, getOpenRigHome } from "./openrig-compat.js";
 import { VIRTUAL_DOMAIN_TOKENS } from "./session-name.js";
 import type { FailedStep } from "./cross-host-types.js";
-import { DaemonClient } from "./client.js";
+import { DaemonClient, operatorAuthHeaders } from "./client.js";
 
 export type { FailedStep };
 
@@ -478,12 +478,18 @@ export function resolveHost(
 
 /** The http entry a reverse host resolves to: this machine's own daemon's relay for it. */
 export function reverseViaLocalDaemon(reverse: ReverseHostEntry, localBaseUrl: string = new DaemonClient().baseUrl): HttpHostEntry {
+  // Use the same own-daemon credential as a local operator call, keeping only its pointer in the projected entry.
+  const localAuth = operatorAuthHeaders();
+  const bearer = !localAuth.Authorization ? {}
+    : process.env.OPENRIG_AUTH_BEARER_TOKEN?.trim() ? { bearer_env: "OPENRIG_AUTH_BEARER_TOKEN" }
+    : process.env.OPENRIG_TERMINAL_BEARER_TOKEN?.trim() ? { bearer_env: "OPENRIG_TERMINAL_BEARER_TOKEN" }
+    : { bearer_file: join(getOpenRigHome(), "terminal-token") };
   return {
     id: reverse.id,
     ...(reverse.hostId !== undefined ? { hostId: reverse.hostId } : {}),
     transport: "http",
     url: `${localBaseUrl.replace(/\/+$/, "")}/api/hosts/${encodeURIComponent(reverse.id)}/via`,
-    ...(process.env.OPENRIG_AUTH_BEARER_TOKEN?.trim() ? { bearer_env: "OPENRIG_AUTH_BEARER_TOKEN" } : {}),
+    ...bearer,
     ...(reverse.notes !== undefined ? { notes: reverse.notes } : {}),
   };
 }

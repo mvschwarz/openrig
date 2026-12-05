@@ -385,13 +385,13 @@ export function registerReverseChannelRoute(
 // ---------------------------------------------------------------------------------------------------------------------
 // The peer (the machine with no route in).
 
-/** The path the home asks this machine for, normalised (so `..` can't climb out of /api) and locked to this machine's own origin.
+/** The path the home asks this machine for, normalised and locked to this machine's own origin: its API and plain health diagnostic.
  *  The grant is today's paired token, which the request carries: the machine's own routes check it, exactly as when a paired
  *  home calls it over http. Only the shape is refused here: a path that leaves the origin, or an upgrade other than a GET. */
 export function peerPath(method: string, path: string, upgrade: boolean): { ok: true; path: string } | { ok: false } {
   let url: URL;
   try { url = new URL(path, "http://machine.invalid"); } catch { return { ok: false }; }
-  if (url.origin !== "http://machine.invalid" || !url.pathname.startsWith("/api/")) return { ok: false };
+  if (url.origin !== "http://machine.invalid" || (!url.pathname.startsWith("/api/") && (upgrade || url.pathname !== "/healthz"))) return { ok: false };
   if (upgrade && method !== "GET") return { ok: false };
   return { ok: true, path: `${url.pathname}${url.search}` };
 }
