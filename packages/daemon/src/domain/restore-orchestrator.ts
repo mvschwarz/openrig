@@ -1891,6 +1891,8 @@ export class RestoreOrchestrator {
         if (node.runtime === "codex") {
           try {
             const catalog = writeSeatSkillCatalog(seatSkills);
+            // A file the scan can't index is named once, by the startup orchestrator's write of this catalog later in
+            // this restore.
             if (catalog.kept) warnings?.push(`Restore: ${seatCatalogKeptNote(catalog)}; the updated catalog was not sent`);
             else if (followsSources) restoredSkillCatalog = catalog.path;
           } catch (error) {

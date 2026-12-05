@@ -2856,6 +2856,8 @@ export class PodRigInstantiator {
       try {
         const catalog = writeSeatSkillCatalog(seatSkills);
         if (catalog.kept) keptSkillWarnings.push(seatCatalogKeptNote(catalog));
+        // A file the scan can't index is named once per launch, by the startup orchestrator's later write of this
+        // catalog: the one the seat starts with.
       } catch (error) {
         keptSkillWarnings.push(`seat_catalog_not_written: ${seatSkills.catalogPath}: ${(error as Error).message}`);
       }

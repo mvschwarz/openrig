@@ -947,6 +947,49 @@ profiles:
     } finally { db?.close(); fs.rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("names a Codex seat's skill file the catalog can't index exactly once in the launch result", async () => {
+    // The instantiator and the startup orchestrator both write the seat's catalog; only the later write, the one the seat
+    // starts with, names what it left out, so each rejected file is one warning, not one per writer.
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "instantiator-rejected-skill-codex-"));
+    let db: ReturnType<typeof createFullTestDb> | undefined;
+    try {
+      const installed = nodePath.join(root, "installed");
+      const plugin = nodePath.join(installed, "agents/impl/plugins/core");
+      const project = nodePath.join(root, "project");
+      fs.mkdirSync(nodePath.join(plugin, ".codex-plugin"), { recursive: true });
+      fs.writeFileSync(nodePath.join(plugin, ".codex-plugin/plugin.json"), '{"name":"core","version":"0.1.4"}');
+      fs.mkdirSync(nodePath.join(plugin, "skills/queue-handoff"), { recursive: true });
+      fs.writeFileSync(nodePath.join(plugin, "skills/queue-handoff/SKILL.md"), "---\nname: queue-handoff\ndescription: Use when handing work to another seat.\n---\nPlugin\n");
+      fs.writeFileSync(nodePath.join(installed, "agents/impl/agent.yaml"), 'name: impl\nversion: "1.0"\nresources:\n  plugins:\n    - id: core\n      source:\n        kind: local\n        path: plugins/core\nprofiles:\n  default:\n    uses:\n      plugins: [core]\n');
+      fs.mkdirSync(project, { recursive: true });
+      execFileSync("git", ["init", "-q", project]);
+      const fixture = setup(undefined, undefined, undefined, undefined, undefined, {
+        fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf8"), exists: fs.existsSync },
+        skillsRootResolver: () => nodePath.join(root, "no-catalog"), skillReconciler: vi.fn(reconcileSkillLoadout),
+      });
+      db = fixture.db;
+      const rig = makeRigSpec({ pods: [{ id: "dev", label: "Dev", edges: [], members: [
+        { id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex", cwd: project },
+      ] }] });
+      // A skill file already in the seat's storage before this launch (a person's, or from an earlier launch) whose plain
+      // YAML description holds ": ", so the scan can't index it; both catalog writes see it.
+      let rejected = "";
+      const result = await fixture.inst.instantiate(RigSpecCodec.serialize(rig), installed, { prelaunchHook: async (rigId) => {
+        rejected = nodePath.join(seatSkillsRoot(rigId, "dev.impl", "codex"), "tour-guide", "SKILL.md");
+        fs.mkdirSync(nodePath.dirname(rejected), { recursive: true });
+        fs.writeFileSync(rejected, "---\nname: tour-guide\ndescription: folders with tour: true\n---\nbody\n");
+        return { ok: true };
+      } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const seat = seatSkillsRoot(result.ok ? result.result.rigId : "", "dev.impl", "codex");
+      expect(rejected.startsWith(seat)).toBe(true);
+      expect(fs.existsSync(rejected)).toBe(true);
+      expect(fs.readFileSync(nodePath.join(nodePath.dirname(seat), "catalog.md"), "utf8")).not.toContain("tour-guide");
+      const text = JSON.stringify(result);
+      expect(text.split(`seat_skill_not_indexed: ${rejected}: `).length - 1, text).toBe(1);
+    } finally { db?.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("dedupes role guidance when the same file is referenced by resources.guidance and startup.files", async () => {
     const db = createFullTestDb();
     const rigRepo = new RigRepository(db);
