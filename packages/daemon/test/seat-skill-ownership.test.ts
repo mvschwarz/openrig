@@ -483,6 +483,35 @@ describe("F6: a Codex seat's first catalog lists every skill written before laun
     } finally { db.close(); }
   });
 
+  it("says whether startup's own catalog write ran (#4475 r2): yes on a start, no when projection fails first", async () => {
+    const db = createFullTestDb();
+    try {
+      const rigRepo = new RigRepository(db);
+      const sessionRegistry = new SessionRegistry(db);
+      const rig = rigRepo.createRig("own-catalog-scanned");
+      const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex" });
+      const session = sessionRegistry.registerSession(node.id, "dev-impl@own-catalog-scanned");
+      const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "codex" });
+      writeSeatSkillCatalog(paths);
+      const start = (failProjection: boolean) => new StartupOrchestrator({ db, sessionRegistry, eventBus: new EventBus(db), tmuxAdapter: {} as TmuxAdapter, sleep: async () => {} }).startNode({
+        rigId: rig.id, nodeId: node.id, sessionId: session.id, binding: binding(scratch("seat-own-project-scanned-")),
+        adapter: {
+          runtime: "codex", listInstalled: async () => [], checkReady: async () => ({ ready: true }), launchHarness: async () => ({ ok: true }),
+          project: async () => ({ projected: [], skipped: [], failed: failProjection ? [{ effectiveId: "x", error: "disk full" }] : [] }),
+          deliverStartup: async () => ({ delivered: 0, failed: [] }),
+        } as unknown as RuntimeAdapter,
+        plan: { runtime: "codex", cwd: ".", entries: [], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] } as never,
+        resolvedStartupFiles: [], startupActions: [], isRestore: false, skipHarnessLaunch: true,
+      });
+      const ran = await start(false);
+      expect(ran.ok).toBe(true);
+      expect(ran.seatCatalogScanned).toBe(true);
+      const failed = await start(true);
+      expect(failed.ok).toBe(false);
+      expect(failed.seatCatalogScanned).toBeUndefined();
+    } finally { db.close(); }
+  });
+
   it("names Claude's version limit for a seat whose skills come only from its profile or a startup file", () => {
     const none = { loadoutReceipts: 0, planEntries: [], startupFiles: [] };
     expect(claudeSeatSkillsNote(none)).toBeUndefined();

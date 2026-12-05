@@ -355,7 +355,7 @@ import type {
   ContinuityPolicyMaterializer,
 } from "./continuity-policy-materializer.js";
 import { isKeptPluginSkill, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime } from "./skill-catalog.js";
-import { claudeSeatSkillsNote, ensureSeatSkillPlugin, seatCatalogKeptNote, migrateLegacyProjectSkills, refusedSeatSkillsRootForNode, seatSkillLocation, seatSkillPaths, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, packagedSeatSkills } from "./seat-skill-storage.js";
+import { claudeSeatSkillsNote, ensureSeatSkillPlugin, seatCatalogKeptNote, seatSkillRejectionNotes, migrateLegacyProjectSkills, refusedSeatSkillsRootForNode, seatSkillLocation, seatSkillPaths, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, packagedSeatSkills } from "./seat-skill-storage.js";
 import { carrySeatLaunchAdditions, prepareSeatLaunchAdditions, type SeatLaunchAdditionsCarry } from "./seat-launch-additions.js";
 import type { SystemWorldResolution } from "./system-world.js";
 import type { SeatEnv } from "./seat-env.js";
@@ -2823,6 +2823,7 @@ export class PodRigInstantiator {
     const canonicalSessionName = input.keepPane && input.sessionName
       ? input.sessionName : deriveCanonicalSessionName(input.pod.id, input.member.id, input.rigSpec.name);
     const keptSkillWarnings: string[] = [];
+    const earlyRejections: string[] = [];
     // OPR.0.7.0.13 — a team seat's skills go to storage OpenRig owns for this rig and logical seat, not into the
     // person's project: for Claude, reached through the seat's own plugin; for Codex, through the catalog its per-seat
     // startup text delivers. Made for every Claude and Codex seat, so profile skills land there even with no loadout.
@@ -2856,8 +2857,9 @@ export class PodRigInstantiator {
       try {
         const catalog = writeSeatSkillCatalog(seatSkills);
         if (catalog.kept) keptSkillWarnings.push(seatCatalogKeptNote(catalog));
-        // A file the scan can't index is named once per launch, by the startup orchestrator's later write of this
-        // catalog: the one the seat starts with.
+        // A file the scan can't index is named here, for a launch that ends before startup's own catalog write. When
+        // that write runs, its notes replace these (#4475 r2), so each file is named once.
+        earlyRejections.push(...seatSkillRejectionNotes(catalog));
       } catch (error) {
         keptSkillWarnings.push(`seat_catalog_not_written: ${seatSkills.catalogPath}: ${(error as Error).message}`);
       }
@@ -3000,7 +3002,7 @@ export class PodRigInstantiator {
     // P17: a divergent target is never SILENT again — each conflict rides the
     // instantiate warnings surface with the file, reason, and consequence.
     (launchResult.warnings ??= []).push(
-      ...[...(configResult.config.skillWarnings ?? []), ...keptSkillWarnings].map(warning => `${canonicalSessionName}: ${warning}`),
+      ...[...(configResult.config.skillWarnings ?? []), ...keptSkillWarnings, ...earlyRejections].map(warning => `${canonicalSessionName}: ${warning}`),
       ...projectionConflictWarnings(planResult.plan),
     );
 
@@ -3211,6 +3213,12 @@ export class PodRigInstantiator {
       ...(rebuildArtifactsOpt ?? {}),
       ...(input.beforeNativeDispatch ? { beforeNativeLaunch: input.beforeNativeDispatch } : {}),
     });
+    // #4475 r2: the early catalog scan's rejection notes stand only when startup's own final scan didn't run (an early
+    // startup failure). When it ran, its notes name each file once, so the early ones go.
+    if (startupResult.seatCatalogScanned && earlyRejections.length && launchResult.warnings) {
+      const early = new Set(earlyRejections.map((warning) => `${canonicalSessionName}: ${warning}`));
+      launchResult.warnings = launchResult.warnings.filter((warning) => !early.has(warning));
+    }
 
     // Bump fork_count only on launch success. lastUsedAt already
     // updated optimistically in the agent_image dispatch branch above.
