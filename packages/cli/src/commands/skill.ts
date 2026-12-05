@@ -229,7 +229,7 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
       console.log(`            ${file.reason}`);
     }
     if (rejected.length > 0) {
-      console.log("            OpenRig's view, as the files are now: they're unchanged, and the seat's harness may still load them. Fix the front matter, then run this again.");
+      console.log("            OpenRig's view, as the files are now: they're unchanged, and the seat's harness may still load them. Resolve the reported read or front matter error, then run this again.");
     }
     if (seat.router) {
       const state = seat.router.written ? "" : seat.router.kept === "edited" ? " (kept as it is: it differs from what OpenRig wrote)"
