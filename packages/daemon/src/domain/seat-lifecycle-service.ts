@@ -75,6 +75,9 @@ import { neverStarted, recordStopBeforeStart } from "./seat-stop-before-start.js
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { recordedProcessEnded, recordedProcessStillRunning } from "./reconciler.js";
 import { readProcessTable, readProcessTableCensusNow, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
+import { SnapshotCapture } from "./snapshot-capture.js";
+import { SnapshotRepository } from "./snapshot-repository.js";
+import { CheckpointStore } from "./checkpoint-store.js";
 import { applySelectedHome, readRuntimeHomeState, recordRuntimeHome, revertSelectedHome, RECORDABLE_HOME_RUNTIMES, type RecordRuntimeHomeResult, type RuntimeHomeRecordRef,
   type RuntimeHomeState, type SelectedHomePlan } from "./seat-runtime-home-record.js";
 
@@ -2362,6 +2365,14 @@ export class SeatLifecycleService {
       } catch (error) {
         resultWarnings = [...(warnings ?? []), `continuity policy was not armed for ${seat.logicalId}: ${(error as Error).message}`];
       }
+    }
+    // The newest default restore describes the new occupant, as a runtime switch's does: an older automatic snapshot would
+    // resume the conversation this launch replaced.
+    try {
+      new SnapshotCapture({ db: this.db, rigRepo: this.rigRepo, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus,
+        snapshotRepo: new SnapshotRepository(this.db), checkpointStore: new CheckpointStore(this.db) }).captureSnapshot(seat.rigId, "fresh-launch");
+    } catch (error) {
+      resultWarnings = [...(resultWarnings ?? []), `No snapshot was taken after this fresh launch (${(error as Error).message}). Until the next one is taken, a launch can resume the conversation this launch replaced.`];
     }
 
     if (attentionRequired) {
