@@ -404,6 +404,27 @@ describe("host pairing with the kernel operator running: the person's answer goe
     expect(f.toPerson()[0]!.body).toBe(`Pairing request ${f.issued.code} from "requester@far-host": denied by ${OPERATOR}. Nothing was handed over.`);
   });
 
+  // An agent that heard the person elsewhere relays their answer (`rig queue relay-answer`). On an owned ask that answer is
+  // passed on to the receiving agent, like a click or words here: it decides nothing by itself, the request stays pending,
+  // and the receiving agent's own `rig host approve|deny` is the one decision.
+  it.each([
+    { said: "Approve", relay: { optionId: "approve", text: "Approve it" }, decision: "approve", expected: { status: "approved", token: BEARER } },
+    { said: "Deny", relay: { optionId: "deny", text: "Deny it" }, decision: "deny", expected: { status: "denied" } },
+    { said: "qualified words", relay: { text: "approve only if it's the lab box" }, decision: "approve", expected: { status: "approved", token: BEARER } },
+  ])("a relayed $said on an owned request goes to the receiving agent, and its own decision is the one decision", async ({ relay, decision, expected }) => {
+    const f = await fixture({ operator: "running" });
+    f.repo.writeRelayedAnswer({ qitemId: f.ask, actorSession: AGENT,
+      relay: { attributedTo: PERSON, channel: "voice call", questionId: "pair", ...relay } });
+    // Not a refusal: still pending for the requester, and nothing handed over.
+    expect(await f.poll()).toEqual({ http: 200, body: { status: "pending" }, leaksToken: false });
+    // The relayed answer reaches the receiving agent.
+    const returned = f.repo.list({ limit: 1000 }).filter((item) => item.destinationSession === OPERATOR && item.qitemId !== f.ask);
+    expect(returned.map((item) => item.body).join("\n")).toContain(relay.text);
+    // Its explicit decision is accepted, not refused as already decided.
+    expect(await f.decide(f.issued.code, decision, OPERATOR)).toMatchObject({ status: 200, body: { ok: true, decision, by: OPERATOR } });
+    expect(await f.poll()).toEqual({ http: 200, body: expected, leaksToken: decision === "approve" });
+  });
+
   it("a decision is made once: a second one, an unknown request or a malformed call changes nothing", async () => {
     const f = await fixture({ operator: "running" });
     expect((await f.decide(f.issued.code, "deny", OPERATOR)).status).toBe(200);
