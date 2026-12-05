@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import * as nativeResumeProbe from "../src/domain/native-resume-probe.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import type { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
@@ -887,6 +888,39 @@ describe("ClaudeResumeAdapter", () => {
 
       // The process the identity check proved is the launch's record of what it started (#1077).
       expect(result).toEqual({ ok: true, appliedLaunch: CLAUDE_FLOOR_EFFECT, launchedProcess: { pid: 1235, startedAt: "Sat Jan  1 12:00:00 2000" } });
+    });
+
+    it("forwards verified process identity as Claude auto-mode identity proof", async () => {
+      const probeSpy = vi.spyOn(nativeResumeProbe, "assessNativeResumeProbe");
+      const tmux = mockTmux({
+        getPanePid: vi.fn(async () => 1234),
+        getPaneCommand: vi.fn(async () => "2.1.310"),
+        capturePaneContent: vi.fn(async () => [
+          "Restored conversation",
+          "❯",
+          "⏵⏵ auto mode on (shift+tab to cycle)",
+        ].join("\n")),
+      });
+      const adapter = new ClaudeResumeAdapter(tmux, {
+        pollMs: 0,
+        maxWaitMs: 0,
+        sleep: async () => {},
+        listProcesses: async () => [
+          { pid: 1234, ppid: 1, pgid: 1234, tpgid: 1235, command: "bash", executableName: "bash", startedAt: "Sat Jan  1 12:00:00 2000" },
+          { pid: 1235, ppid: 1234, pgid: 1235, tpgid: 1235, command: "claude --permission-mode auto --resume resume-id", executableName: "claude", startedAt: "Sat Jan  1 12:00:00 2000" },
+        ],
+      });
+
+      const result = await adapter.resume("r99-demo1-lead", "claude_id", "resume-id", "/repo");
+
+      expect(result).toMatchObject({ ok: true, appliedLaunch: CLAUDE_FLOOR_EFFECT });
+      expect(probeSpy).toHaveBeenCalledWith(expect.objectContaining({
+        runtime: "claude-code",
+        paneCommand: "2.1.310",
+        claudeResumeIdentityVerified: true,
+        claudeAutoIdentityVerified: true,
+      }));
+      probeSpy.mockRestore();
     });
 
     // #2508: a classic resume whose launch subshell didn't exec Claude (an rc alias or function, or a launch whose
