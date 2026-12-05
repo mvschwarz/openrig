@@ -177,6 +177,7 @@ export interface SeatRefusal {
   code:
     | "terminal_policy_refused"
     | "terminal_policy_unavailable"
+    | "not_claude"
     | "seat_ref_required"
     | "seat_not_found"
     | "seat_ambiguous"
@@ -2446,7 +2447,14 @@ export class SeatLifecycleService {
     if (input.nodeId !== undefined && resolved.nodeId !== input.nodeId) {
       return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names the seat in rig ${resolved.entry.rigName} (${resolved.entry.rigId}), not the one this restart was for; nothing was restarted.` };
     }
-    if (!input.codexOnly && this.seatRuntime(resolved) === "claude-code") return this.restartClaudeInPlace(resolved, input, gone);
+    const fleet = input.fleetRun !== undefined || input.idleCheck !== undefined;
+    const runtime = fleet || !input.codexOnly ? this.seatRuntime(resolved) : null;
+    // #3766 fleet: a fleet run plans Claude seats only, and its fingerprint and idle check are a Claude restart's. A seat
+    // whose runtime changed by its turn is refused here, before either restart path; a single-seat request is unchanged.
+    if (fleet && runtime !== "claude-code") {
+      return { ok: false, code: "not_claude", message: `${input.seatRef} isn't a Claude Code seat now (${runtime ?? "runtime unknown"}); a fleet run restarts Claude Code seats only, so nothing was restarted.` };
+    }
+    if (!input.codexOnly && runtime === "claude-code") return this.restartClaudeInPlace(resolved, input, gone);
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
     if (input.plan) {

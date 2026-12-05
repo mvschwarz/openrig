@@ -67,8 +67,13 @@ export async function runFleetRestart(opts: FleetCliOptions, ctx: FleetCliContex
   if (opts.detach && opts.apply === undefined) {
     return fail(opts, { ok: false, code: "invalid_options", message: "--detach goes with --apply: it returns the run's handle without following it." });
   }
-  if (opts.waitForIdle !== undefined && !/^[1-9]\d*$/.test(opts.waitForIdle)) {
+  // A safe integer too: a larger one isn't exact, and one past a double's range is Infinity, which JSON sends as null (no wait).
+  if (opts.waitForIdle !== undefined && !(/^[1-9]\d*$/.test(opts.waitForIdle) && Number.isSafeInteger(Number(opts.waitForIdle)))) {
     return fail(opts, { ok: false, code: "invalid_wait", message: "--wait-for-idle takes a whole number of seconds above 0." });
+  }
+  // A blank handle would reach the daemon as no handle, which cancels whichever run is active: the CLI names its run.
+  if (opts.cancel !== undefined && !opts.cancel.trim()) {
+    return fail(opts, { ok: false, code: "invalid_options", message: "--cancel takes the run's handle (fleet-…), as the apply printed it." });
   }
   if (opts.cancel !== undefined) return cancel(opts, ctx);
   if (opts.follow !== undefined) return follow(opts, ctx, opts.follow);

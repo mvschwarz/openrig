@@ -242,6 +242,23 @@ describe("rig seat restart, fleet form (#3766)", () => {
     expect(d.calls).toEqual([]);
   });
 
+  // PR #4488 review: a wait too large for a number would be sent as JSON null (no wait), and a blank handle would reach
+  // the daemon as no handle, which cancels whichever run is active.
+  it("refuses a wait that isn't a safe whole number and a blank cancel handle, sending nothing", async () => {
+    const d = daemon({});
+    for (const wait of ["1" + "0".repeat(309), "9007199254740993"]) {
+      const out = await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "--rig", "alpha", "--keep-conversation", "--wait-for-idle", wait]));
+      expect(out, wait.slice(0, 20)).toMatchObject({ exitCode: 1 });
+      expect(out.err).toContain("--wait-for-idle takes a whole number of seconds above 0");
+    }
+    for (const handle of ["", "  "]) {
+      const out = await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "--cancel", handle]));
+      expect(out, JSON.stringify(handle)).toMatchObject({ exitCode: 1 });
+      expect(out.err).toContain("--cancel takes the run's handle");
+    }
+    expect(d.calls).toEqual([]);
+  });
+
   it("the single-seat command is unchanged: a seat's plan still goes to restart-plan", async () => {
     const d = daemon({ "/api/seat/restart-plan/dev%40r": [{ status: 409, data: { ok: false, code: "no_session", message: "no session" } }] });
     await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--plan"]));

@@ -126,7 +126,7 @@ export interface FleetRunView extends FleetRunSummary {
 }
 
 export type FleetRefusal = { ok: false; code: "runtime_not_supported" | "unknown_rig" | "rig_ambiguous" | "no_rigs_selected" | "missing_reason"
-  | "invalid_digest" | "invalid_wait" | "unknown_run" | "nothing_to_cancel"; message: string; guidance?: string; candidates?: string[] };
+  | "invalid_digest" | "invalid_wait" | "invalid_handle" | "unknown_run" | "nothing_to_cancel"; message: string; guidance?: string; candidates?: string[] };
 
 /** What the fleet needs from the daemon: the single-seat restart and its verify, the readiness reading, and the rigs. */
 export interface FleetDeps {
@@ -517,16 +517,20 @@ class FleetRuns {
     let waiting = [...pending];
     while (waiting.length > 0) {
       for (const row of [...waiting]) {
-        if (view.cancelRequested) break;
+        // The deadline is checked before each reading and again before each restart: nothing starts once the wait ended.
+        if (view.cancelRequested || now() >= deadline) break;
         view.current = { seat: row.seat, doing: "reading whether it's idle" };
         const reading = await observe(deps, row.seat, false, run.abort.signal);
         last.set(row.nodeId, reading.state);
         if (reading.state !== "idle") { view.current = { seat: row.seat, doing: `waiting: ${reading.state}` }; continue; }
+        if (now() >= deadline) { last.set(row.nodeId, "idle only as the wait ended"); break; }
         const restarted = await this.restartSeat(run, row, async (): Promise<FleetIdleCheck> => {
+          // Under the lease, which may have been a wait of its own.
+          if (now() >= deadline) return { idle: false, state: "wait_ended", detail: "the wait ended before its turn under the lease" };
           const pane = await observe(deps, row.seat, true);
           return { idle: pane.state === "idle", state: pane.state, detail: pane.detail };
         }, record);
-        if (restarted === "not_idle") { last.set(row.nodeId, "busy under the lease"); continue; }
+        if (restarted === "not_idle") { last.set(row.nodeId, now() >= deadline ? "the wait ended before its turn under the lease" : "busy under the lease"); continue; }
         waiting = waiting.filter((w) => w !== row);
       }
       if (view.cancelRequested) { notReached(waiting, NOT_REACHED_CANCELLED); return; }

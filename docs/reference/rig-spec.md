@@ -1271,7 +1271,14 @@ Following and cancelling restart nothing, so they don't take `--keep-conversatio
   digest, not the fingerprint each seat was shown, so it never restarts a seat it can't match to the plan you saw.
 - **A name that reaches another seat too** (`seat_name_shared`): the row says no single-seat command reaches that seat
   now, rather than printing one that would reach another.
-- **Two runs.** A second run waits for the first. Applying the same digest again follows the run already accepted.
+- **Two runs.** A second run waits for the first. Applying the same digest again follows the run already accepted,
+  while that run is waiting or running. Once it has ended, the same digest starts a new run, which plans again:
+  - if the first run restarted any seat, that seat's plan has changed, so the digest no longer matches and nothing
+    restarts;
+  - if it restarted none (every seat still busy when an idle-only wait ended, say), the new run restarts seats as
+    planned.
+
+  So an apply is never a read-only check: to look at a run, use `--follow <handle>`.
 - **A lost reply.** If the apply's answer is lost, the command asks the daemon once, read-only, for the runs it holds,
   and follows the one with this digest. It never applies again. With no such run, the run wasn't accepted or has
   already ended: the plan's `lastRestart` rows name the run that restarted each seat.

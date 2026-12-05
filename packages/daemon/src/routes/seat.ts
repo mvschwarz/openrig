@@ -804,14 +804,20 @@ export function fleetDeps(c: { get(key: never): unknown }): FleetDeps {
   };
 }
 
-function fleetRequest(body: Record<string, unknown>): FleetPlanRequest {
+function fleetRequest(body: Record<string, unknown>): FleetPlanRequest | FleetRefusal {
   const rigs = Array.isArray(body["rigs"]) ? body["rigs"].filter((r): r is string => typeof r === "string") : [];
+  // Absent or null means no wait; any other value that isn't a number is refused, never read as no wait (the domain checks
+  // a number is a whole one above 0).
+  const wait = body["waitForIdle"];
+  if (wait !== undefined && wait !== null && typeof wait !== "number") {
+    return { ok: false, code: "invalid_wait", message: "--wait-for-idle takes a whole number of seconds above 0." };
+  }
   return {
     rigs,
     allRigs: body["allRigs"] === true,
     runtime: typeof body["runtime"] === "string" ? body["runtime"] : null,
     caller: typeof body["caller"] === "string" ? body["caller"] : null,
-    waitForIdle: typeof body["waitForIdle"] === "number" ? body["waitForIdle"] : null,
+    waitForIdle: typeof wait === "number" ? wait : null,
   };
 }
 
@@ -821,7 +827,9 @@ function fleetStatus(code: FleetRefusal["code"]): 400 | 404 | 409 {
 
 seatRoutes.post("/restart-fleet-plan", async (c) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
-  const result = await planFleet(fleetDeps(c), fleetRequest(body));
+  const request = fleetRequest(body);
+  if ("ok" in request) return c.json(request, fleetStatus(request.code));
+  const result = await planFleet(fleetDeps(c), request);
   return result.ok ? c.json(result) : c.json(result, fleetStatus(result.code));
 });
 
@@ -829,8 +837,10 @@ seatRoutes.post("/restart-fleet-plan", async (c) => {
 // request. A second accepted run waits its turn; a request for a run already accepted follows it.
 seatRoutes.post("/restart-fleet", async (c) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  const request = fleetRequest(body);
+  if ("ok" in request) return c.json(request, fleetStatus(request.code));
   const result = fleetRuns.accept(fleetDeps(c), {
-    ...fleetRequest(body),
+    ...request,
     digest: typeof body["digest"] === "string" ? body["digest"] : "",
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
@@ -848,8 +858,14 @@ seatRoutes.get("/restart-fleet/:handle", (c) => {
 });
 
 seatRoutes.post("/restart-fleet-cancel", async (c) => {
-  const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
-  const result = fleetRuns.cancel(typeof body["handle"] === "string" ? body["handle"] : null);
+  // No handle cancels the active run, so only a readable object that leaves it out means that. A body that isn't one,
+  // or a handle that isn't a non-empty string, is refused rather than read as no handle.
+  const body: unknown = await c.req.json().catch(() => undefined);
+  const handle = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>)["handle"] : null;
+  if (handle === null || (handle !== undefined && (typeof handle !== "string" || !handle.trim()))) {
+    return c.json({ ok: false, code: "invalid_handle", message: "Name the run to cancel by its handle (fleet-…), or send no handle to cancel the active run." }, 400);
+  }
+  const result = fleetRuns.cancel(handle ?? null);
   return result.ok ? c.json(result) : c.json(result, fleetStatus(result.code));
 });
 

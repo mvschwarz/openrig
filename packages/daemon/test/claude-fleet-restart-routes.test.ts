@@ -9,6 +9,7 @@ import { fleetDeps } from "../src/routes/seat.js";
 describe("fleet restart routes (#3766)", () => {
   let db: Database.Database;
   let request: (method: "GET" | "POST", path: string, body?: unknown) => Promise<{ status: number; body: Record<string, any> }>;
+  let raw: (path: string, body: string) => Promise<{ status: number; body: Record<string, any> }>;
 
   beforeEach(() => {
     fleetRuns.reset();
@@ -20,6 +21,10 @@ describe("fleet restart routes (#3766)", () => {
     request = async (method, path, body) => {
       const res = await setup.app.request(`/api/seat/${path}`, { method, headers: { "Content-Type": "application/json" },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      return { status: res.status, body: await res.json() as Record<string, any> };
+    };
+    raw = async (path, body) => {
+      const res = await setup.app.request(`/api/seat/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body });
       return { status: res.status, body: await res.json() as Record<string, any> };
     };
   });
@@ -58,6 +63,28 @@ describe("fleet restart routes (#3766)", () => {
     const unknown = await request("GET", "restart-fleet/fleet-20261205000000-abcdef");
     expect([unknown.status, unknown.body.code]).toEqual([404, "unknown_run"]);
     expect(unknown.body.message).toContain("restarted since, or the run is older than the last ones it keeps");
+  });
+
+  // PR #4488 review: a supplied value of the wrong type must not fall back to a default that acts. A wait that isn't a
+  // number would plan (and apply) with no wait; a cancel whose handle is unreadable would cancel the active run.
+  it("400 for a wait of the wrong type, a malformed cancel body or a handle that isn't a non-empty string; absent still means the default", async () => {
+    const cases: Array<[string, unknown, number, string | undefined]> = [
+      ["restart-fleet-plan", { rigs: ["alpha"], waitForIdle: "60" }, 400, "invalid_wait"],
+      ["restart-fleet-plan", { rigs: ["alpha"], waitForIdle: true }, 400, "invalid_wait"],
+      ["restart-fleet", { rigs: ["alpha"], digest: "abcdef012345", reason: "x", waitForIdle: "60" }, 400, "invalid_wait"],
+      ["restart-fleet-plan", { rigs: ["alpha"], waitForIdle: null }, 200, undefined],
+      ["restart-fleet-cancel", { handle: "" }, 400, "invalid_handle"],
+      ["restart-fleet-cancel", { handle: 7 }, 400, "invalid_handle"],
+      ["restart-fleet-cancel", { handle: null }, 400, "invalid_handle"],
+      ["restart-fleet-cancel", [], 400, "invalid_handle"],
+      ["restart-fleet-cancel", {}, 409, "nothing_to_cancel"],
+    ];
+    for (const [path, body, status, code] of cases) {
+      const res = await request("POST", path, body);
+      expect([path, JSON.stringify(body), res.status, res.body.code], JSON.stringify(res.body)).toEqual([path, JSON.stringify(body), status, code]);
+    }
+    const malformed = await raw("restart-fleet-cancel", "{not json");
+    expect([malformed.status, malformed.body.code]).toEqual([400, "invalid_handle"]);
   });
 
   it("the readiness adapter: one observation, no draft allowed; the pane alone only under the lease", async () => {

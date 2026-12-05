@@ -18,6 +18,10 @@ interface Seat {
   activity?: string;
   /** Held until released: a restart under way. */
   hold?: Promise<void>;
+  /** How long (ms, on the test clock) each send-readiness reading takes. */
+  readingMs?: number;
+  /** Send-readiness readings taken so far. */
+  reads?: number;
   /** The restart (not the plan) throws this. */
   throws?: string;
 }
@@ -79,6 +83,7 @@ describe("fleet restart (#3766)", () => {
         conversation: { requested: "x", stored: "x", state: "same", detail: "" }, settings: [], versions: { target: null, observedAfter: { value: "2.1.5" } } }) as never,
       readiness: async (seat, opts) => {
         const s = seats.get(seat)!;
+        if (!opts.paneOnly) { clock += s.readingMs ?? 0; s.reads = (s.reads ?? 0) + 1; }
         const state = opts.paneOnly ? next(s.pane, "idle") : next(s.readiness, "idle");
         return { state, detail: state };
       },
@@ -264,6 +269,38 @@ describe("fleet restart (#3766)", () => {
     expect(by["b-claude@alpha"]![0]).toBe("restarted");
     expect(by["c-claude@alpha"]![0]).toBe("restarted");
     expect(by["d-claude@alpha"]).toEqual(["not_restarted_waiting", "not restarted: needs_input when the wait ended (unknown means not seen idle)"]);
+  });
+
+  // PR #4488 review: the deadline is checked before each reading and again before a restart, so no seat is restarted
+  // after the wait ended, however its last reading came out.
+  it("idle-only: nothing starts after the wait ended, whether the seat reads idle after a sleep or during a slow reading", async () => {
+    db = createFullTestDb();
+    rig("alpha", [["a.claude", "claude-code"]]);
+    // a: busy on the first pass, idle on the next (after the one-second wait has been slept through).
+    seats.set("a-claude@alpha", { fingerprint: "fa", applies: true, readiness: ["running", "running", "running", "idle"] });
+    const planned = await planFleet(deps(), { rigs: ["alpha"], waitForIdle: 1 });
+    if (!planned.ok) throw new Error(planned.message);
+    const accepted = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: planned.plan.digest, reason: "update", waitForIdle: 1 });
+    if (!accepted.ok) throw new Error(accepted.message);
+    const run = await fleetRuns.settled(accepted.run.handle);
+    expect(calls).toEqual([]);
+    expect(run!.results.map((r) => [r.seat, r.kind])).toEqual([["a-claude@alpha", "not_restarted_waiting"]]);
+    // Read by the plan, the run's own re-plan and its one pass: not again once the wait had been slept through.
+    expect(seats.get("a-claude@alpha")!.reads).toBe(3);
+
+    // b: idle, but its one reading takes two seconds of a one-second wait.
+    fleetRuns.reset(); calls = []; seats = new Map();
+    db.close(); db = createFullTestDb();
+    rig("beta", [["b.claude", "claude-code"]]);
+    seats.set("b-claude@beta", { fingerprint: "fb", applies: true, readiness: ["idle"] });
+    const plannedB = await planFleet(deps(), { rigs: ["beta"], waitForIdle: 1 });
+    if (!plannedB.ok) throw new Error(plannedB.message);
+    seats.get("b-claude@beta")!.readingMs = 2_000;
+    const acceptedB = fleetRuns.accept(deps(), { rigs: ["beta"], digest: plannedB.plan.digest, reason: "update", waitForIdle: 1 });
+    if (!acceptedB.ok) throw new Error(acceptedB.message);
+    const runB = await fleetRuns.settled(acceptedB.run.handle);
+    expect(calls).toEqual([]);
+    expect(runB!.results.map((r) => [r.seat, r.kind])).toEqual([["b-claude@beta", "not_restarted_waiting"]]);
   });
 
   it("without --wait-for-idle a busy seat is restarted as the single-seat restart does, its activity shown", async () => {
