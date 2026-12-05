@@ -25,9 +25,11 @@ const stringOrNull = (value: unknown): string | null => (typeof value === "strin
 function readWindow(window: "primary" | "secondary", raw: unknown): ReadWindow | null | "bad" {
   if (raw === null || raw === undefined) return null;
   if (!isRecord(raw) || typeof raw.usedPercent !== "number" || !Number.isFinite(raw.usedPercent)) return "bad";
-  const resetsAt = typeof raw.resetsAt === "number" && Number.isFinite(raw.resetsAt)
-    ? new Date(raw.resetsAt * 1000).toISOString()
+  const reset = typeof raw.resetsAt === "number" && Number.isFinite(raw.resetsAt)
+    ? new Date(raw.resetsAt * 1000)
     : null;
+  if (reset && !Number.isFinite(reset.getTime())) return "bad";
+  const resetsAt = reset?.toISOString() ?? null;
   const durationMins = typeof raw.windowDurationMins === "number" && Number.isFinite(raw.windowDurationMins)
     ? raw.windowDurationMins
     : null;
