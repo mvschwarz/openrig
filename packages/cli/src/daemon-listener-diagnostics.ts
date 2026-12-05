@@ -1,5 +1,6 @@
 import { BlockList, isIP } from "node:net";
-import type { BearerChecks, BindPlan } from "@openrig/daemon/bind-plan";
+import type { NetworkInterfaceInfo } from "node:os";
+import { classifyListenAddress, wildcardExposure, type BearerChecks, type BindPlan, type ListenAddressClass } from "@openrig/daemon/bind-plan";
 import { formatDaemonHostForUrl } from "./client.js";
 
 export interface DaemonListenerEvidence {
@@ -61,4 +62,55 @@ export function daemonListenerBearerWarning(evidence?: DaemonListenerEvidence, c
     if (planned?.length) return `Warning: If any of the planned hosts (${planned.join(", ")}) bind a non-loopback address, they have no ${detail} for their respective routes. Reachability is unverified.`;
   }
   return undefined;
+}
+
+const RANGE_WORDS: Record<ListenAddressClass, string> = { loopback: "loopback", tailnet: "tailnet", private: "local network",
+  "link-local": "link-local", wildcard: "every interface", public: "public" };
+
+/** What a local bind check can't see, said on every result so a clean one never reads as "safe from the internet". */
+const FORWARDING_UNKNOWN = "This doesn't show whether a tunnel, reverse proxy or port forward (cloudflared, Tailscale Serve or Funnel, ssh -R, nginx) passes outside traffic to it; forwarded traffic arrives from loopback and looks local.";
+
+export const DAEMON_EXPOSURE_FIX = "Listen on loopback and your tailnet instead: rig config reset daemon.host (or rig config set daemon.host 127.0.0.1 for this machine only), unset OPENRIG_BIND_HOST where the daemon starts, then rig daemon stop && rig daemon start. Use Tailscale ACLs to decide which machines reach the tailnet address. See docs/reference/daemon-http-clients.md.";
+
+export interface DaemonExposure { status: "pass" | "warn" | "skipped"; message: string; fix?: string }
+
+/** This machine's interfaces when the daemon reached at `host` runs here (a loopback or wildcard host, or one of this
+ *  machine's own addresses); otherwise undefined, because they'd say nothing about the daemon's machine. */
+export function interfacesWhenLocal(host: string, interfaces: NodeJS.Dict<NetworkInterfaceInfo[]>):
+  NodeJS.Dict<NetworkInterfaceInfo[]> | undefined {
+  const kind = classifyListenAddress(host);
+  const plain = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  const local = kind === "loopback" || kind === "wildcard"
+    || Object.values(interfaces).some(list => list?.some(info => info.address === plain));
+  return local ? interfaces : undefined;
+}
+
+/** Whether the daemon's bound listeners include a public address, by address range: a public listener, or a wildcard
+ *  that opens a public interface address. `interfaces` are this machine's, passed only when the daemon runs here;
+ *  without them a wildcard's addresses on the daemon's machine are unknown, and say so. No probe is made. */
+export function daemonExposure(evidence?: DaemonListenerEvidence, interfaces?: NodeJS.Dict<NetworkInterfaceInfo[]>): DaemonExposure {
+  if (!evidence?.bound) {
+    return { status: "skipped", message: "Exposure unknown: /healthz did not report bound addresses (the daemon didn't answer, or is 0.7.29 or earlier)." };
+  }
+  const exposed: string[] = [];
+  const notes: string[] = [];
+  for (const listener of evidence.bound) {
+    const kind = classifyListenAddress(listener.address);
+    if (kind === "public") exposed.push(`${endpoint(listener)}, a public address`);
+    else if (kind === "wildcard" && !interfaces) {
+      exposed.push(`${endpoint(listener)}, every interface of the daemon's machine (which addresses that opens can't be read from here: run rig doctor there)`);
+    } else if (kind === "wildcard") {
+      const opened = wildcardExposure(listener.address, interfaces!);
+      const listed = opened.map(({ address, class: range }) => `${address} (${RANGE_WORDS[range]})`).join(", ") || "no address beyond loopback";
+      if (opened.some(({ class: range }) => range === "public")) exposed.push(`${endpoint(listener)}, every interface; on this machine that includes ${listed}`);
+      else notes.push(`${endpoint(listener)} listens on every interface; on this machine that's ${listed}.`);
+    } else if (kind === "private" || kind === "link-local") {
+      notes.push(`${endpoint(listener)} is a ${RANGE_WORDS[kind]} address, which other machines on that network can reach.`);
+    }
+  }
+  const noted = notes.length ? ` ${notes.join(" ")}` : "";
+  if (exposed.length) {
+    return { status: "warn", fix: DAEMON_EXPOSURE_FIX, message: `The daemon is listening on ${exposed.join("; ")}. Anyone who can reach ${exposed.length > 1 ? "these" : "it"} can use this daemon's API: OPENRIG_AUTH_BEARER_TOKEN covers only the routes that check it, and /api/queue, /api/files, /api/config and others don't. Whether the internet can actually reach it depends on firewalls, NAT and port forwarding, which this check can't see.${noted}` };
+  }
+  return { status: "pass", message: `No public listener: ${evidence.bound.map(endpoint).join(", ") || "none"}.${noted} ${FORWARDING_UNKNOWN}` };
 }

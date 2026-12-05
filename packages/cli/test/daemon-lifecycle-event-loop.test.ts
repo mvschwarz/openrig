@@ -9,6 +9,13 @@ import {
 
 import { daemonCommand } from "../src/commands/daemon.js";
 
+// This machine's interfaces as rig daemon status reads them: none unless a test sets them.
+const fakeOs = vi.hoisted(() => ({ interfaces: {} as Record<string, Array<{ address: string; family: string; internal: boolean }>> }));
+vi.mock("node:os", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:os")>();
+  return { ...actual, networkInterfaces: () => fakeOs.interfaces };
+});
+
 // OPR.0.4.3.21 — getDaemonStatus reads event-loop wedge evidence from the
 // enriched /healthz body and reports process-present/UNHEALTHY honestly.
 
@@ -113,7 +120,40 @@ describe("rig daemon status — listener diagnostics", () => {
     expect(output).toContain("have no terminal bearer check configured");
     expect(output).not.toContain("no operator");
     expect(await statusOutput({ bind, listeners: [{ address: "::ffff:127.0.0.1", port: 7433 }] })).not.toContain("Warning:");
-    expect(await statusOutput({ bind, listeners }, { operator: "configured", terminal: "operator" })).not.toContain("Warning:");
+    expect(await statusOutput({ bind, listeners }, { operator: "configured", terminal: "operator" })).not.toContain("bearer check");
+  });
+
+  const checked = { operator: "configured", terminal: "operator" } as const;
+
+  it("warns when a bound listener is public, with the fix, and says nothing for loopback and tailnet", async () => {
+    const output = await statusOutput({ bind, listeners: [{ address: "203.0.113.7", port: 7433 }] }, checked);
+    expect(output).toContain("Warning: The daemon is listening on 203.0.113.7:7433, a public address.");
+    expect(output).toContain("Fix: Listen on loopback and your tailnet instead");
+    const tailnet = await statusOutput({ bind, listeners: [{ address: "127.0.0.1", port: 7433 }, { address: "100.101.102.103", port: 7433 }] }, checked);
+    expect(tailnet).not.toContain("Warning:");
+    expect(await statusOutput({ bind }, checked)).not.toContain("Warning:");
+  });
+
+  it("lists what a wildcard opens on this machine when the daemon runs here", async () => {
+    fakeOs.interfaces = { lo0: [{ address: "127.0.0.1", family: "IPv4", internal: true }], eth1: [{ address: "203.0.113.7", family: "IPv4", internal: false }] };
+    try {
+      expect(await statusOutput({ bind, listeners: [{ address: "0.0.0.0", port: 7433 }] }, checked))
+        .toContain("Warning: The daemon is listening on 0.0.0.0:7433, every interface; on this machine that includes 203.0.113.7 (public)");
+    } finally { fakeOs.interfaces = {}; }
+  });
+
+  it("doesn't read this machine's interfaces as a remote OPENRIG_URL daemon's", async () => {
+    vi.stubEnv("OPENRIG_URL", "http://198.51.100.9:7433");
+    fakeOs.interfaces = { eth1: [{ address: "203.0.113.7", family: "IPv4", internal: false }] };
+    const fetch = vi.fn(async () => ({ ok: true, json: async () => ({ pid: RUNNING_STATE.pid, bind, listeners: [{ address: "0.0.0.0", port: 7433 }] }) }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await daemonCommand(runningDeps(fetch)).parseAsync(["status"], { from: "user" });
+      expect(fetch).toHaveBeenCalledWith("http://198.51.100.9:7433/healthz");
+      const output = log.mock.calls.flat().join("\n");
+      expect(output).toContain("every interface of the daemon's machine (which addresses that opens can't be read from here");
+      expect(output).not.toContain("203.0.113.7");
+    } finally { log.mockRestore(); vi.unstubAllEnvs(); fakeOs.interfaces = {}; }
   });
 });
 
