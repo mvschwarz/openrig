@@ -32,6 +32,10 @@ interface Seat {
   nameMoved?: boolean;
   /** The restart (not the plan) throws this. */
   throws?: string;
+  /** Called during its send-readiness reading, with that reading's count (the plan's is 1). */
+  onReading?: (n: number) => void;
+  /** Called during its pane-only reading under the lease. */
+  onPane?: () => void;
 }
 
 describe("fleet restart (#3766)", () => {
@@ -106,7 +110,7 @@ describe("fleet restart (#3766)", () => {
       },
       readiness: async (seat, opts) => {
         const s = seats.get(seat)!;
-        if (!opts.paneOnly) { clock += s.readingMs ?? 0; s.reads = (s.reads ?? 0) + 1; } else clock += s.paneMs ?? 0;
+        if (!opts.paneOnly) { clock += s.readingMs ?? 0; s.reads = (s.reads ?? 0) + 1; s.onReading?.(s.reads); } else { clock += s.paneMs ?? 0; s.onPane?.(); }
         const state = opts.paneOnly ? next(s.pane, "idle") : next(s.readiness, "idle");
         return { state, detail: state };
       },
@@ -358,6 +362,33 @@ describe("fleet restart (#3766)", () => {
     expect(seats.get("d-claude@delta")!.fingerprint).toBe("fd");
     expect(runD!.results.map((r) => [r.seat, r.kind, r.detail])).toEqual([["d-claude@delta", "not_restarted_waiting",
       "not restarted: it read idle only after the wait ended"]]);
+  });
+
+  // PR #4488 review, round 4 (4813864344): a cancel accepted while a seat's idle reading is under way, or while its pane
+  // is read under the lease, starts no restart: the seat stays pending and is recorded as not reached.
+  it("idle-only: a cancel accepted during a seat's reading, or its reading under the lease, restarts nothing", async () => {
+    for (const during of ["reading", "lease"] as const) {
+      fleetRuns.reset(); calls = []; seats = new Map();
+      db?.close(); db = createFullTestDb();
+      rig("alpha", [["a.claude", "claude-code"], ["b.claude", "claude-code"]]);
+      seats.set("a-claude@alpha", { fingerprint: "fa", applies: true, readiness: ["idle"], pane: ["idle"] });
+      seats.set("b-claude@alpha", { fingerprint: "fb", applies: true, readiness: ["idle"], pane: ["idle"] });
+      const planned = await planFleet(deps(), { rigs: ["alpha"], waitForIdle: 60 });
+      if (!planned.ok) throw new Error(planned.message);
+      const a = seats.get("a-claude@alpha")!;
+      // Reading 1 is the plan's and 2 the run's own re-plan; 3 is the run's reading before a's restart.
+      if (during === "reading") a.onReading = (n) => { if (n === 3) fleetRuns.cancel(); };
+      else a.onPane = () => { fleetRuns.cancel(); };
+      const accepted = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: planned.plan.digest, reason: "update", waitForIdle: 60 });
+      if (!accepted.ok) throw new Error(accepted.message);
+      const run = await fleetRuns.settled(accepted.run.handle);
+      expect([during, run!.outcome]).toEqual([during, "cancelled"]);
+      expect([during, a.fingerprint]).toEqual([during, "fa"]);
+      expect([during, calls.map((c) => c.seat)]).toEqual([during, during === "lease" ? ["a-claude@alpha"] : []]);
+      expect([during, Object.fromEntries(run!.results.map((r) => [r.seat, [r.kind, r.detail]]))]).toEqual([during, {
+        "a-claude@alpha": ["not_reached", "The run was cancelled before this seat's turn; nothing was done to it."],
+        "b-claude@alpha": ["not_reached", "The run was cancelled before this seat's turn; nothing was done to it."] }]);
+    }
   });
 
   // PR #4488 review: the run verifies its own restart. Another restart that lands meanwhile lends it nothing.

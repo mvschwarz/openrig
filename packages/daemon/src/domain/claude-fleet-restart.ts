@@ -526,6 +526,8 @@ class FleetRuns {
         last.set(row.nodeId, reading.state);
         if (reading.state !== "idle") { view.current = { seat: row.seat, doing: `waiting: ${reading.state}` }; continue; }
         if (now() >= deadline) { late.set(row.nodeId, "not restarted: it read idle only after the wait ended"); break; }
+        // A cancel accepted during the reading: the seat stays pending and is recorded as not reached.
+        if (view.cancelRequested) break;
         // Why the check under the lease refused for the deadline, when it did: said as the seat's whole sentence.
         let leaseLate: string | null = null;
         const restarted = await this.restartSeat(run, row, async (): Promise<FleetIdleCheck> => {
@@ -535,6 +537,8 @@ class FleetRuns {
             return { idle: false, state: "wait_ended", detail: "the wait ended before its turn under the lease" };
           }
           const pane = await observe(deps, row.seat, true);
+          // A cancel accepted during that reading: refused here, nothing stopped; the seat is recorded as not reached.
+          if (view.cancelRequested) return { idle: false, state: "cancelled", detail: "cancellation was requested before the restart began" };
           if (pane.state === "idle" && now() >= deadline) {
             leaseLate = "not restarted: it read idle only after the wait ended";
             return { idle: false, state: "wait_ended", detail: "it read idle only after the wait ended" };
@@ -543,7 +547,7 @@ class FleetRuns {
         }, record);
         if (restarted === "not_idle") {
           if (leaseLate) late.set(row.nodeId, leaseLate);
-          else last.set(row.nodeId, "busy under the lease");
+          else if (!view.cancelRequested) last.set(row.nodeId, "busy under the lease");
           continue;
         }
         waiting = waiting.filter((w) => w !== row);
