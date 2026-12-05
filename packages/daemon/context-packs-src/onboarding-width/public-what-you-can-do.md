@@ -57,8 +57,8 @@ one command away. Your memory of the fleet is a claim about the past.
   Since 0.7.16 each human summary line ends with the daemon that answered (`· daemon <address>`),
   and `--nodes --json --fields activityState` returns each seat's whole activity object.
   Since 0.7.30, when a resumed Codex seat runs but OpenRig couldn't prove it reopened the requested
-  conversation, `rig ps --nodes` and `rig seat status` show `conversation unverified` beside the ready
-  runtime; a later match in Codex's own records marks it verified.
+  conversation, `rig ps --nodes` shows `conversation unverified` (and `rig seat status`
+  `Conversation: unverified since …`) beside the ready runtime; a later match in Codex's own records marks it verified.
   **`rig ps --resources`** shows this host's load and transcript capture cost. Since 0.7.30 it also reports
   CPU, memory and free space on the disks OpenRig uses; a paired machine's figures come through
   `GET /api/ps/resources?host=<id>`.
@@ -1293,7 +1293,7 @@ version, from checking the environment to a useful report to the OpenRig team.
   answer it with `rig seat decide-permission`.
   Since 0.7.30 `rig daemon status` also shows the addresses the daemon listens on, warns when a listener
   is on a public address (or on `0.0.0.0` or `::` on a machine with a public address) and gives the fix,
-  and no longer gives loopback and tailnet listeners a bearer reminder.
+  and warns when a listener outside loopback and the tailnet has no operator or terminal bearer check.
   Since 0.7.15 start gives the child it started a 180-second readiness budget, with a progress
   line about every 20 s: let it finish rather than starting again. Synchronous work can run past
   the budget, and it isn't a cure for a slow start. `rig config set daemon.start_readiness_wait_seconds <seconds>`
