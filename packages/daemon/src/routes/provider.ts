@@ -136,6 +136,29 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
       const { snapshot, selection } = selected;
       const carry = carriesDownSeatResumeSources(snapshot.kind) && selection.mode === "automatic";
       const node = rigRepo.getRig(rigId)?.nodes.find(current => current.id === nodeId);
+      // A seat with no pod: its plain launch is a node launch, which restores nothing (routes/sessions.ts). Only
+      // `--snapshot-id` reaches restore, as an explicit selection that neither follows the seat's current conversation nor
+      // uses the periodic carry. So its forecast is what naming this snapshot resumes, and the switch prints that launch.
+      if (node && !node.podId) {
+        const named = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", false, node.restorePolicy);
+        const occupant = resolveActiveSnapshotSession(snapshot.data, nodeId);
+        if (named.kind === "resume" && occupant.kind === "resolved") {
+          return { snapshotId: snapshot.id, resumes: true, via: "snapshot", conversation: occupant.session.resumeToken ?? null };
+        }
+        // Only the periodic carry would resume it (a pod seat's plain launch's case, with the same conditions), and no launch of
+        // a seat with no pod uses the carry: the switch saves the reference, as before, and promises no launch.
+        const carried = carry && occupant.kind === "none" ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
+        const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+        if (carried?.nodeId === nodeId && registry
+          && snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", true, node.restorePolicy).kind === "resume"
+          && periodicCarryIsCurrent(rigRepo.db, registry.getSessionsForRig(rigId), rigId, nodeId, carried, node.runtime,
+            snapshot.data.nodes.find((n) => n.id === nodeId)?.runtime, node.restorePolicy)) {
+          return { snapshotId: snapshot.id, resumes: false, saveOnly: true,
+            why: "holds this seat's conversation only for the periodic carry, which no launch of a seat with no pod uses" };
+        }
+        return { snapshotId: snapshot.id, resumes: false, why:`${named.kind === "resume" ? "names no single occupant for this seat" : named.why}, `
+          + "and this seat has no pod: only a launch with --snapshot-id restores it, which doesn't follow a newer conversation or use the periodic carry" };
+      }
       const sessionRegistry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
       // The seat's current session, when the snapshot's choice predates it, as the launch follows it.
       if (sessionRegistry && selection.mode === "automatic" && (node?.restorePolicy ?? "resume_if_possible") === "resume_if_possible") {

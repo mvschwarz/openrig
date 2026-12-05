@@ -896,7 +896,11 @@ launch would use, restore's automatic periodic carry, and a current conversation
 snapshot, which a plain launch follows. It then prints the launch that resumes:
 `rig launch <rig> <seat> --snapshot-id <id>` when it resumes that snapshot's own conversation, or a
 plain `rig launch <rig> <seat>` when it resumes through the periodic carry or follows the current
-conversation, because naming a snapshot turns both off. Otherwise it refuses and changes nothing. `rig provider precheck` gives the same answer.
+conversation, because naming a snapshot turns both off. A seat that belongs to no pod is the exception: its plain launch
+restores nothing, so only `--snapshot-id` resumes it, and that launch neither follows a newer conversation nor uses the
+periodic carry. For such a seat the switch predicts what naming the selected snapshot resumes, and prints that
+`--snapshot-id` launch. When only the periodic carry would have resumed it, the switch saves the reference for the seat's
+next Claude start and says only that, with no launch. Otherwise it refuses and changes nothing. `rig provider precheck` gives the same answer.
 A materialized Claude Code seat that has never launched has no conversation to resume: the switch
 saves its reference for its first launch, in the same write that checks the seat still has no
 session, records who asked (`node.claude_token_ref_changed`), and prints `rig launch <rig> <seat>`.

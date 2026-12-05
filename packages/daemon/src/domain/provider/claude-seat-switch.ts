@@ -11,7 +11,7 @@ type NextLaunch = ClaudeSeatRelaunch["nextLaunch"];
 type ClaudeCheck =
   | { ok: false; verdict: Extract<PrecheckResult, { safe: false }> }
   | { ok: true; verdict: Extract<PrecheckResult, { safe: true }>; ref: ClaudeSeatTokenRef | null; instead: string | null;
-    next?: Extract<ReturnType<NextLaunch>, { resumes: true }> };
+    next?: ReturnType<NextLaunch> };
 
 /** A Claude seat's checks, before anything changes: the reference it would get, that its file would give Claude the token,
  *  that nothing Claude Code ranks above the token is set, and for a stopped seat that its next launch resumes its
@@ -49,6 +49,9 @@ export async function checkClaudeSeat(input: ProviderPrecheckInput, seat: Claude
   if (seat.pristine) return { ok: true, verdict: { safe: true, claude }, ref, instead };
   if (!seat.running && nextLaunch) {
     const next = nextLaunch(seat.rigId, seat.nodeId);
+    // A seat with no pod whose conversation only the periodic carry would resume: no launch resumes it, but its reference is
+    // saved for its next Claude start, as it was before, and the switch says only that.
+    if (!next.resumes && next.saveOnly) return { ok: true, verdict: { safe: true, claude }, ref, instead, next };
     if (!next.resumes) {
       return refuse("conversation_not_resumable", `${input.seat} isn't running, and ${next.snapshotId ? `snapshot ${next.snapshotId}, which its next launch uses,` : "its next launch"} `
         + `${next.why}, so it wouldn't resume its conversation. Nothing changed.`, claude);
@@ -134,6 +137,14 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
     const next = checked.next;
     if (!next) return { outcome: "failed_safely", reasons: ["conversation_not_resumable"], message: `${input.seat} isn't running, and its next launch couldn't be checked. Nothing changed.` };
     relaunch.setTokenRef(nodeId, checked.ref);
+    if (!next.resumes) {
+      // Saved only: no launch resumes this seat's conversation (see checkClaudeSeat), so no launch or conversation is named.
+      const report = reportFor(null);
+      report.loginChanged = true;
+      report.next = `Its next Claude start uses ${uses}.`;
+      return { outcome: "succeeded", seat: report,
+        message: `${input.seat} isn't running, so nothing was relaunched. Its next Claude start uses ${uses}.` };
+    }
     const report = reportFor(next.conversation);
     report.loginChanged = true;
     // Only a resume of the snapshot's own conversation names it. The periodic carry and following the seat's current
