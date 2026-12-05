@@ -68,7 +68,8 @@ const WILDCARD = ranges([["0.0.0.0", 32, "ipv4"], ["::", 128, "ipv6"]]);
 function plainAddress(address: string): string {
   let plain = address.trim();
   if (plain.startsWith("[") && plain.endsWith("]")) plain = plain.slice(1, -1);
-  plain = plain.replace(/%.*$/, "");
+  const zone = plain.indexOf("%");
+  if (zone >= 0) plain = plain.slice(0, zone);
   const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(plain);
   return mapped ? mapped[1]! : plain;
 }
