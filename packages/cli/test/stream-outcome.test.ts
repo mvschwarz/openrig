@@ -91,7 +91,7 @@ describe("what became of a stream observation", () => {
       [`${NEXT}qitem-stream-S1`]: { status: 200, data: [{ qitemId: "q-2", handedOffFrom: "qitem-stream-S1" }] },
       "/api/queue/q-2": row("in-progress", { qitemId: "q-2", destinationSession: "qa-one@rig" }) }), "S1");
     expect(open).toMatchObject({ stage: "work_open", work: [{ qitemId: "q-2", owner: "qa-one@rig", state: "in-progress", handedOnFrom: ["qitem-stream-S1"] }] });
-    expect(open.summary).toContain("handed on to q-2; it's in-progress and now with qa-one@rig");
+    expect(open.summary).toContain("handed off to q-2; it's in-progress and now with qa-one@rig");
     const twice = await streamOutcome(client({ [DISP]: disposition({}), [S1]: handed,
       [`${NEXT}qitem-stream-S1`]: { status: 200, data: [{ qitemId: "q-2", handedOffFrom: "qitem-stream-S1" }] },
       "/api/queue/q-2": row("canceled", { qitemId: "q-2", closureReason: "superseded", closureTarget: "q-3" }),

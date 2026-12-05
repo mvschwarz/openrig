@@ -12,9 +12,10 @@
   - Inside tmux, my sender and reply address is `<member>@<rig>`, even when your tmux session is named `0`;
     `rig attach --self` returns it and `rig whoami` confirms it; `--display-name` does not change it.
   - Inside tmux, other agents can type into this window, and stopping the team (`rig down`) also closes this tmux
-    session (both from source, not hand-tested). Transcript recording and, for Claude Code, writing
-    `.openrig/context-collector.cjs` and `.claude/settings.local.json` for the status line were hand-tested on 0.6.11.
-    Updating an existing `.claude/settings.local.json`, keeping its custom status line, is from source.
+    session (both from source, not hand-tested). Transcript recording and, for Claude Code, writing the status line in
+    `.claude/settings.local.json` were hand-tested on 0.6.11; since 0.7.28 the collector script it runs stays in
+    OpenRig's own folder, not the project (from source). Updating an existing `.claude/settings.local.json`, keeping
+    its custom status line, is from source.
   - In a plain shell, other agents reply through the task queue because they can't type into this window, and
     stopping the team leaves this session running.
 
