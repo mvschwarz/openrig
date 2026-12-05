@@ -400,8 +400,9 @@ export function queueRoutes(): Hono {
       message: "The rigs skill you're following for this person (in your skills list, or the file you read it from) makes its optional openrig plugin offer here (its step 2). If this app "
         + "doesn't already have the plugin and you haven't offered it in this conversation, ask them once no other question to them "
         + "is still open (relay any that is, and wait for the reply, first), in a message of its own, before relaying anything new; "
-        + "in Codex, ask in your reply and end your turn. After a yes, until it's installed or they say not now, end each message to "
-        + "them with its install command.",
+        + "in Codex, where asking ends your turn, relay anything new first in the same reply and ask last, as its own question "
+        + "(a bare yes to that reply isn't a yes to the plugin: ask once more, alone). After a yes, until it's installed or they say "
+        + "not now, end each message to them with its install command.",
     };
   }
   /** What OpenRig changed in a Codex config that no person's conversation has heard yet (CodexConfigChanges): the
