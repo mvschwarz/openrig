@@ -120,7 +120,7 @@ describe("A3 Claude shell sampling", () => {
     const f = fixture();
     vi.mocked(f.tmux.getPaneCommand).mockResolvedValueOnce("claude");
     await f.rec.reconcileAll();
-    expect(f.verdict()?.verdict).toBe("mismatch");
+    expect(f.verdict()?.verdict).toBe("unconfirmed");
     expect(f.listProcesses).not.toHaveBeenCalled();
     await f.rec.reconcileAll();
     expect(f.verdict()?.verdict).toBe("verified");
@@ -141,7 +141,7 @@ describe("A3 Claude shell sampling", () => {
     if (mode === "null") vi.mocked(f.tmux.getPaneCommand).mockResolvedValueOnce(null);
     else vi.mocked(f.tmux.getPaneCommand).mockRejectedValueOnce(new Error("unavailable"));
     await f.rec.reconcileAll();
-    expect(f.verdict()?.verdict).toBe("mismatch");
+    expect(f.verdict()?.verdict).toBe("unconfirmed");
     expect(f.listProcesses).not.toHaveBeenCalled();
     await f.rec.reconcileAll();
     expect(f.verdict()?.verdict).toBe("verified");
@@ -205,6 +205,68 @@ describe("A3 Claude shell sampling", () => {
     expect(f.verdict()?.verdict).toBe("mismatch");
   });
 
+  it.each(["codex", "claude-code"])("keeps missing %s process proof unconfirmed after recreating the reconciler", async runtime => {
+    const f = fixture("sh", runtime);
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("verified");
+    f.listProcesses.mockRejectedValue(new Error("process read unavailable"));
+    const restarted = new SeatIdentityReconciler({ db: f.db, tmux: f.tmux, listProcesses: f.listProcesses,
+      now: () => new Date("2026-07-02T12:00:01.000Z") });
+    await restarted.reconcileAll();
+    expect(f.verdict()).toMatchObject({ verdict: "unconfirmed", reason: "process_identity_ambiguous" });
+  });
+
+  it("keeps an unchanged Codex with unreadable argv unconfirmed, not mismatched", async () => {
+    const f = fixture("sh", "codex");
+    f.listProcesses.mockImplementation(async () => f.rows().map(row => row.executableName === "codex" ? { ...row, argv: null } : row));
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("unconfirmed");
+  });
+
+  it("does not turn a changed ancestry label into a contradicted native identity", async () => {
+    const f = fixture("sh", "codex");
+    f.listProcesses.mockResolvedValueOnce(f.rows()).mockResolvedValueOnce(f.rows().map(row => row.pid === 10 ? { ...row, command: "sh changed-title" } : row));
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("unconfirmed");
+  });
+
+  it("keeps a genuinely replaced Codex process mismatched between the two observations", async () => {
+    const f = fixture("sh", "codex");
+    f.listProcesses.mockResolvedValueOnce(f.rows()).mockResolvedValueOnce(f.rows().map(row => row.pid === 11 ? { ...row, pid: 12, startedAt: "replacement-start" } : row));
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("mismatch");
+  });
+
+  it.each(["codex", "claude-code"])("keeps a different %s conversation mismatched", async runtime => {
+    const f = fixture("sh", runtime);
+    f.listProcesses.mockImplementation(async () => f.rows().map(row => row.pid === 11 ? { ...row,
+      command: runtime === "codex" ? "codex resume other-token" : "claude --resume other-token",
+      ...(runtime === "codex" ? { argv: ["codex", "resume", "other-token"] } : {}) } : row));
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("mismatch");
+  });
+
+  it("keeps the proven idle pane shell mismatched when its Codex process is gone", async () => {
+    const f = fixture("sh", "codex");
+    f.listProcesses.mockResolvedValue([{ ...f.rows()[0]!, pgid: 10, tpgid: 10 }]);
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("mismatch");
+  });
+
+  it("reports unreadable tmux for Codex without inventing an identity mismatch", async () => {
+    const f = fixture("sh", "codex");
+    vi.mocked(f.tmux.listSessions).mockRejectedValue(new Error("tmux unavailable"));
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("tmux_unavailable");
+  });
+
+  it("reports an absent binding for a live Codex session without inventing mismatch", async () => {
+    const f = fixture("sh", "codex");
+    f.db.prepare("UPDATE bindings SET tmux_pane = NULL").run();
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("binding_absent");
+  });
+
   it("leaves Codex sampling and command count unchanged", async () => {
     const f = fixture("codex", "codex");
     await f.rec.reconcileAll();
@@ -214,12 +276,12 @@ describe("A3 Claude shell sampling", () => {
     expect(f.tmux.getPaneCommand).toHaveBeenCalledTimes(1);
   });
 
-  it.each([null, [], ["codex", "resume", "saved-token", "bad\0argument"]])(
+  it.each([null, [], ["codex", "resume", "saved-token", "bad\0argument"]].map(argv => [argv]))(
     "does not mark a Codex identity verified from an opaque argv: %j", async argv => {
       const f = fixture("codex", "codex");
       f.listProcesses.mockImplementation(async () => f.rows().map(row => row.executableName === "codex" ? { ...row, argv } : row));
       await f.rec.reconcileAll();
-      expect(f.verdict()?.verdict).toBe("mismatch");
+      expect(f.verdict()?.verdict).toBe("unconfirmed");
     });
 
   it("fences a stop during the early command observation before process sampling or publication", async () => {
@@ -322,7 +384,7 @@ describe("SeatIdentityReconciler.reconcileAll", () => {
     expect(store.getForNode("c1")?.verdict).toBe("mismatch");
     listProcesses.mockResolvedValue([]);
     await rec.reconcileAll();
-    for (const n of [1, 2]) expect(store.getForNode(`c${n}`)?.verdict).toBe("mismatch");
+    for (const n of [1, 2]) expect(store.getForNode(`c${n}`)?.verdict).toBe("unconfirmed");
     db.close();
   });
 
@@ -337,7 +399,7 @@ describe("SeatIdentityReconciler.reconcileAll", () => {
     expect(new SeatIdentityStore(db).getForNode("c1")?.verdict).toBe("verified");
     vi.mocked(tmux.listSessions).mockRejectedValue(new Error("unavailable"));
     await rec.reconcileAll();
-    expect(new SeatIdentityStore(db).getForNode("c1")?.verdict).toBe("mismatch");
+    expect(new SeatIdentityStore(db).getForNode("c1")?.verdict).toBe("tmux_unavailable");
     db.close();
   });
 

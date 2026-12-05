@@ -827,7 +827,7 @@ export function subtreeNamesClaudeExecutable(rows: NativeProcessRow[], panePid: 
   return false;
 }
 
-/** Why `selectNativeProcess` rejects a snapshot, in the same order it checks. Used only to word a failed check;
+/** Why `selectNativeProcess` rejects a snapshot, in the same order it checks. Used to word failed checks and distinguish positive contradictions from missing proof;
  *  a test pins `kind: "passes"` to `selectNativeProcess` returning a process, so the two cannot drift apart. */
 export type NativeRejection =
   | { kind: "passes" }
@@ -876,6 +876,17 @@ export function explainNativeRejection(rows: NativeProcessRow[], panePid: number
     if (typeof named === "string") return { kind: "other_conversation", conversation: named };
   }
   return { kind: "passes" };
+}
+
+/** Positive contrary evidence from the snapshot identity proof reads. Missing, unreadable or ambiguous
+ * evidence is not a contradiction. Reuse the conversation selector and idle-shell proof, without another census. */
+export function nativeProcessContradicts(rows: NativeProcessRow[], panePid: number, runtime: NativeRuntime,
+  expectedToken?: string | null, rotation?: ClaudeResumeRotation | null): boolean {
+  if (idleShellRoot(rows, panePid)) return true;
+  if (typeof expectedToken !== "string" || !expectedToken.trim()) return false;
+  const rejected = explainNativeRejection(rows, panePid, runtime, expectedToken, false, rotation);
+  return rejected.kind === "other_conversation" || rejected.kind === "conflicting_conversations"
+    || rejected.kind === "rotation_process_mismatch";
 }
 
 async function observeNativePaneProcess(input: {
