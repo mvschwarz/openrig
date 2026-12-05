@@ -52,12 +52,8 @@ export const STUCK_SWEEP_MAX_ROWS_PER_PASS_KEY = "queue.stuck_sweep_max_rows_per
 export const DEFAULT_STUCK_SWEEP_MAX_ROWS_PER_PASS = 200;
 export const STUCK_SWEEP_CUSTODY_WINDOW_HOURS = 24;
 
-interface StuckSweepPassCursor {
-  timeMs: number;
-  qitemId: string;
-}
-/** In-memory round-robin cursor per daemon DB so capped passes rotate cleanly without starving newer candidates. */
-const passCursorByDb = new WeakMap<Database.Database, StuckSweepPassCursor>();
+/** Keep the prior pass's deferred order and retain custody rows beyond the collection window. */
+const deferredCandidatesByDb = new WeakMap<Database.Database, Map<string, Candidate["kind"]>>();
 
 /** Stamp tag on every routed finding row: the sweep's self-exclusion mark. */
 export const STUCK_SWEEP_FINDING_TAG = "stuck-sweep-finding";
@@ -1620,7 +1616,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
 
     const custodyHours = deps.custodyWindowHours ?? STUCK_SWEEP_CUSTODY_WINDOW_HOURS;
     const custodyCutoff = new Date(now.getTime() - custodyHours * 3_600_000).toISOString();
-    const openDanglingIds: string[] = [];
+    const previouslyDeferred = deferredCandidatesByDb.get(deps.db);
+    const custodyRecheckIds: string[] = [];
+    for (const [id, kind] of previouslyDeferred ?? []) {
+      if (kind === "dangling-closure") custodyRecheckIds.push(id);
+    }
     const danglingPrefix = "stuck-sweep:dangling-closure:";
     for (const { tags } of deps.db
       .prepare(`SELECT tags FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked') AND tags LIKE ?`)
@@ -1628,7 +1628,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       try {
         for (const tag of JSON.parse(tags) as string[]) {
           if (tag.startsWith(danglingPrefix)) {
-            openDanglingIds.push(tag.slice(danglingPrefix.length));
+            custodyRecheckIds.push(tag.slice(danglingPrefix.length));
           }
         }
       } catch {
@@ -1651,7 +1651,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             AND (q.handed_off_to IS NULL OR q.closure_target IS NOT q.handed_off_to)))
             AND (q.closure_target LIKE 'qitem-%' OR q.closure_reason = 'handed_off_to')`,
       )
-      .all(custodyCutoff, JSON.stringify(openDanglingIds)) as Array<{ qitem_id: string }>;
+      .all(custodyCutoff, JSON.stringify(custodyRecheckIds)) as Array<{ qitem_id: string }>;
     successors = createLinkedSuccessorLookup(deps.db, custodyRows.map((r) => r.qitem_id));
     const lookup = successors;
     for (const { qitem_id } of custodyRows) {
@@ -1662,8 +1662,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (c && !deliveryHeld(c.row)) candidates.push(c);
     }
 
-    // #3635: bound per-item work after collection, rotating an in-memory cursor per DB so deferred
-    // candidates never starve behind unresolved older rows; deferred ids keep their open findings.
+    // #3635: order newly eligible work by evidence age and preserve the prior deferral order.
     const candidateTimeMs = (c: Candidate): number => {
       const parsed = Date.parse(c.evidenceAt || c.row.tsCreated);
       return Number.isFinite(parsed) ? parsed : Number.MAX_SAFE_INTEGER;
@@ -1687,35 +1686,27 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (na !== nb) return na - nb;
       return a.row.qitemId.localeCompare(b.row.qitemId);
     });
-    const capDeferredIds = new Set<string>();
+    const deferredCandidates = new Map<string, Candidate["kind"]>();
     let activeCandidates = dedupedCandidates;
     if (maxRowsPerPass > 0 && dedupedCandidates.length > maxRowsPerPass) {
-      const cursor = passCursorByDb.get(deps.db);
-      let startIndex = 0;
-      if (cursor) {
-        const nextIndex = dedupedCandidates.findIndex((c) => {
-          const t = candidateTimeMs(c);
-          return t > cursor.timeMs || (t === cursor.timeMs && c.row.qitemId.localeCompare(cursor.qitemId) > 0);
-        });
-        startIndex = nextIndex >= 0 ? nextIndex : 0;
+      const waiting: Candidate[] = [];
+      for (const id of previouslyDeferred?.keys() ?? []) {
+        const candidate = consolidated.get(id);
+        if (candidate) waiting.push(candidate);
       }
-      activeCandidates = [];
-      const pickedIndices = new Set<number>();
-      for (let offset = 0; offset < maxRowsPerPass; offset++) {
-        const idx = (startIndex + offset) % dedupedCandidates.length;
-        pickedIndices.add(idx);
-        activeCandidates.push(dedupedCandidates[idx]!);
+      for (const candidate of dedupedCandidates) {
+        if (!previouslyDeferred?.has(candidate.row.qitemId)) waiting.push(candidate);
       }
-      for (let i = 0; i < dedupedCandidates.length; i++) {
-        if (!pickedIndices.has(i)) capDeferredIds.add(dedupedCandidates[i]!.row.qitemId);
+      activeCandidates = waiting.slice(0, maxRowsPerPass);
+      for (const candidate of waiting.slice(maxRowsPerPass)) {
+        deferredCandidates.set(candidate.row.qitemId, candidate.kind);
       }
-      const lastPicked = activeCandidates[activeCandidates.length - 1]!;
-      passCursorByDb.set(deps.db, { timeMs: candidateTimeMs(lastPicked), qitemId: lastPicked.row.qitemId });
-      log(`[stuck-sweep] pass row cap (${maxRowsPerPass}) deferred ${capDeferredIds.size} candidate(s)`);
+      deferredCandidatesByDb.set(deps.db, deferredCandidates);
+      log(`[stuck-sweep] pass row cap (${maxRowsPerPass}) deferred ${deferredCandidates.size} candidate(s)`);
     } else {
-      passCursorByDb.delete(deps.db);
+      deferredCandidatesByDb.delete(deps.db);
     }
-    const deferredCount = capDeferredIds.size;
+    const deferredCount = deferredCandidates.size;
 
     // A finding for a confirmed-missing session goes to a live recovery seat when one is available,
     // since nothing would ever wake the missing one (the ladder covers handed-off batons only): the
@@ -3085,7 +3076,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // prove resolution either: delivery/pickup findings need source evidence.
       if (suppressedTags.has(dedupTag)) continue;
       // #3635: candidates deferred beyond this pass's row cap stay eligible on the next pass; do not close their open findings.
-      if (stuckId && capDeferredIds.has(stuckId)) continue;
+      if (stuckId && deferredCandidates.has(stuckId)) continue;
       // #2661: a claim working only on a grace (a background shell, a pending managed restore) is not resolved: the
       // grace stops new detection, and an open stall recovery stays open, so the ceiling's expiry stays actionable.
       if (kind === "stalled-after-claim" && stuckId && deps.queueRepo.getById(stuckId, { waiting: false })?.pickup?.grace) continue;

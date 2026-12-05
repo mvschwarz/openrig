@@ -2572,6 +2572,33 @@ describe.each(["done", "handed-off"] as const)("#318 seat-target closure without
     expect(await findingsFor(recentRow.qitemId)).toHaveLength(1);
   });
 
+  it("processes deferred custody rows after they age out of the collection window", async () => {
+    const now = new Date();
+    const first = await mkRow();
+    const second = await mkRow();
+    const historical = await mkRow();
+    const updateTime = db.prepare("UPDATE queue_items SET ts_updated = ? WHERE qitem_id = ?");
+    for (const [row, minutesAgo] of [[first, 1439], [second, 1438], [historical, 1441]] as const) {
+      await repo.update({
+        qitemId: row.qitemId,
+        actorSession: "worker@r",
+        state: closureState,
+        closureReason: "handed_off_to",
+        closureTarget: "next@r",
+      });
+      updateTime.run(new Date(now.getTime() - minutesAgo * 60_000).toISOString(), row.qitemId);
+    }
+
+    const { result: firstPass } = await runSweep({ now, maxRowsPerPass: 1 });
+    expect(firstPass.deferredCount).toBe(1);
+    expect(await findingsFor(first.qitemId)).toHaveLength(1);
+    expect(await findingsFor(second.qitemId)).toHaveLength(0);
+
+    await runSweep({ now: new Date(now.getTime() + 5 * 60_000), maxRowsPerPass: 1 });
+    expect(await findingsFor(second.qitemId)).toHaveLength(1);
+    expect(await findingsFor(historical.qitemId)).toHaveLength(0);
+  });
+
   it("UPGRADE / RECENT WINDOW: custodyWindowHours in deps overrides the 24h window", async () => {
     const row = await mkRow();
     await repo.update({
@@ -3375,6 +3402,8 @@ describe("#3635 maxRowsPerPass pass bounding", () => {
     const created = new Date(Date.now() - (deadlineOffsetMinutes + 30) * 60_000).toISOString();
     db.prepare("UPDATE queue_items SET claimed_at = ?, closure_required_at = ?, ts_created = ? WHERE qitem_id = ?")
       .run(created, deadline, created, qitemId);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'claimed'")
+      .run(created, qitemId);
   }
 
   it("bounds work oldest-first, sets outcome partial + candidatesDeferred, preserves deferred open findings, and lets maxRowsPerPass=0 run unbounded", async () => {
@@ -3447,7 +3476,7 @@ describe("#3635 maxRowsPerPass pass bounding", () => {
     });
   });
 
-  it("advances a round-robin cursor across capped passes so newer candidates are never starved behind unresolved older ones", async () => {
+  it("processes deferred rows even when the previously selected row gains new evidence", async () => {
     const mod = await import("../src/domain/queue-stuck-sweep.js");
     const status = mod.createStuckSweepStatus();
 
@@ -3477,7 +3506,11 @@ describe("#3635 maxRowsPerPass pass bounding", () => {
     expect(pass1.findings.filter((f) => f.action === "created").map((f) => f.qitemId)).toEqual([older.qitemId]);
     const olderFinding = pass1.findings.find((f) => f.qitemId === older.qitemId && f.action === "created")!;
 
-    // Pass 2 stays capped at 1 while `older` still has its open finding: cursor advances to `newer`.
+    // This puts older's evidence between its prior evidence and newer's evidence.
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'claimed'")
+      .run(new Date(Date.now() - 120 * 60_000).toISOString(), older.qitemId);
+
+    // Pass 2 stays capped at 1 while older still has its open finding.
     const pass2 = await mod.runStuckSweep(commonDeps);
     expect(pass2.outcome).toBe("partial");
     expect(pass2.deferredCount).toBe(1);
