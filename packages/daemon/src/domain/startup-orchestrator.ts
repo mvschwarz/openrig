@@ -1152,6 +1152,16 @@ export class StartupOrchestrator {
       return owed(afterReadyResult.errors) ?? this.fail(deliveryInput, "failed", afterReadyResult.errors, undefined, false, undefined, false, "after_ready", true);
     }
 
+    // A fresh session that should know what came before: a resume that fell back to fresh, or a fresh launch that asked.
+    // Its recap, from the earlier session's own record, is the last startup input. It goes through the same checked send
+    // as the others, before the checks below, so a refusal holds it or leaves it staged and the start reads as owed,
+    // never ready. The row records only what this send showed.
+    const recap = !input.skipHarnessLaunch && continuityOutcome === "fresh"
+      ? await this.sendPredecessorRecap(deliveryInput, input.resumeToken?.trim()
+        ? { nativeId: input.resumeToken.trim(), runtime: input.adapter.runtime, why: "fallback" as const }
+        : input.predecessorRecap ? { ...input.predecessorRecap, why: "requested" as const } : null)
+      : "none";
+
     const held = owed();
     if (held) return held;
     if (deliveryInput.inputDeliveryFailure) {
@@ -1261,14 +1271,6 @@ export class StartupOrchestrator {
           emptyShell ? "returned_to_shell" : "runtime_identity_unverified");
       }
     }
-
-    // A fresh session that should know what came before: a resume that fell back to fresh, or a fresh launch that asked.
-    // Its recap, from the earlier session's own record, goes in last, and the row records only what the send showed.
-    const recap = !input.skipHarnessLaunch && continuityOutcome === "fresh"
-      ? await this.sendPredecessorRecap(deliveryInput, input.resumeToken?.trim()
-        ? { nativeId: input.resumeToken.trim(), runtime: input.adapter.runtime, why: "fallback" as const }
-        : input.predecessorRecap ? { ...input.predecessorRecap, why: "requested" as const } : null)
-      : "none";
 
     // 8. Mark ready only after the completion observation.
     this.sessionRegistry.updateStartupStatus(input.sessionId, "ready", new Date().toISOString());
@@ -1665,13 +1667,20 @@ export class StartupOrchestrator {
       input.warnings.push(`No earlier-session recap was sent: ${recap.unavailableReason}.`);
       return "none";
     }
+    const heldBefore = input.heldInputs ?? 0, sentBefore = input.sendOrder, stagedBefore = input.refusedWithStagedInput === true;
     const failure = await this.sendInteractiveText(input,
       buildFreshRecapPacket({ seatRef: input.sessionName ?? input.nodeId, why: from.why, recap: recap.recap, recordPath: recap.recordPath }),
       "predecessor_recap");
+    // Held, after a refused turn or an earlier input that failed: none of it was typed, and the start reads as owed.
+    if ((input.heldInputs ?? 0) > heldBefore) return "none";
     if (failure) {
       input.warnings.push(`The earlier-session recap may not have been submitted: ${failure.error}`);
       return "unconfirmed";
     }
+    // Typed, but Enter wasn't pressed because the turn before it was refused: it may still be in the input box.
+    if (input.refusedWithStagedInput && !stagedBefore) return "unconfirmed";
+    if (input.sendOrder === sentBefore) return "none";
+    // This send's own evidence only: it reset lastSubmissionConfirmed before typing, so an earlier input's doesn't count.
     if (input.adapter.runtime === "claude-code") return input.lastSubmissionConfirmed ? "consumed" : "unconfirmed";
     return "accepted";
   }

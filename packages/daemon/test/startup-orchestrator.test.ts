@@ -2629,6 +2629,106 @@ describe("StartupOrchestrator", () => {
       expect(sendText.mock.calls.filter((c) => c[1].includes("recap of the earlier one"))).toHaveLength(1);
       expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "unconfirmed" });
     });
+
+    // ARCH-C-F1: the recap is a startup input like any other, so a refused turn holds it or leaves it staged, the start reads
+    // as owed rather than ready, and "consumed" comes only from the recap's own send. Real Claude readiness reads the frames.
+    describe("on Claude, through the same refusal accounting as every startup input", () => {
+      let claudeHome: string;
+      let savedClaudeHome: string | undefined;
+      beforeEach(() => {
+        savedClaudeHome = process.env.CLAUDE_CONFIG_DIR;
+        claudeHome = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "recap-claude-"));
+        process.env.CLAUDE_CONFIG_DIR = claudeHome;
+        const dir = nodePath.join(claudeHome, "projects", "-fixture");
+        nodeFs.mkdirSync(dir, { recursive: true });
+        nodeFs.writeFileSync(nodePath.join(dir, "claude-before.jsonl"), [
+          { type: "user", sessionId: "claude-before", message: { role: "user", content: "earlier question about the parser" } },
+          { type: "assistant", sessionId: "claude-before", message: { role: "assistant", content: [{ type: "text", text: "earlier answer: it skips blank lines" }] } },
+        ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+      });
+      afterEach(() => {
+        if (savedClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedClaudeHome;
+        nodeFs.rmSync(claudeHome, { recursive: true, force: true });
+      });
+      const RECAP = "recap of the earlier one";
+      const readyEvents = (nodeId: string) => db.prepare("SELECT count(*) AS n FROM events WHERE node_id = ? AND type = 'node.startup_ready'").get(nodeId);
+      /** A Claude seat in a pane. `refuseFromCheck`: the login refusal shows from that readiness check after the first submit
+       *  on (1 = the first one). `refuseOnRecapPaste`: it arrives as the recap is pasted, before its Enter. */
+      function claudeSeat(refuse: { refuseFromCheck?: number; refuseOnRecapPaste?: boolean } = {}) {
+        const typed: string[] = [], submitted: string[] = [];
+        let refusal = false, composer = "", checksAfterSubmit = 0;
+        const frame = () => `${submitted.length ? "❯ First startup turn\n" : ""}${refusal
+          ? "● Login expired · Please run /login\n\n✻ Worked for 0s · done 7:22 PM\n" : ""}────────────────────\n❯ ${composer}\n────────────────────\n⏵⏵ accept edits on (shift+tab to cycle)\n`;
+        const t = mockTmux({
+          getPaneCommand: vi.fn(async () => "claude"),
+          capturePaneContent: vi.fn(async () => frame()),
+          sendText: vi.fn(async (_session: string, text: string) => {
+            typed.push(text); composer = text;
+            if (refuse.refuseOnRecapPaste && text.includes(RECAP)) refusal = true;
+            return { ok: true as const };
+          }),
+          sendKeys: vi.fn(async () => { submitted.push(composer); composer = ""; return { ok: true as const }; }),
+        });
+        const real = new ClaudeCodeAdapter({ tmux: t, sleep: async () => {}, fsOps: {
+          readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {}, listFiles: () => [],
+        } });
+        const adapter = mockAdapter({ runtime: "claude-code", checkReady: vi.fn(async (binding) => {
+          if (refuse.refuseFromCheck !== undefined && submitted.length > 0 && ++checksAfterSubmit >= refuse.refuseFromCheck) refusal = true;
+          return real.checkReady(binding);
+        }) });
+        return { typed, submitted, adapter, orchestrator: createOrchestrator({ tmux: t }), composer: () => composer };
+      }
+      const start = (seat: ReturnType<typeof claudeSeat>, seed: ReturnType<typeof seedSession>, recap = true) =>
+        seat.orchestrator.startNode(makeInput(seed, { adapter: seat.adapter, startupActions: [makeIdentityAction()],
+          ...(recap ? { predecessorRecap: { nativeId: "claude-before", runtime: "claude-code" } } : {}) }));
+
+      it("reads consumed only when its own send was seen to clear the input box, and the seat starts", async () => {
+        const seed = seedSession(), seat = claudeSeat();
+        const result = await start(seat, seed);
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "fresh" });
+        expect(seat.submitted.at(-1)).toContain(RECAP);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "consumed" });
+      });
+
+      it("types nothing and never reads consumed when the refusal is first seen at the recap's own check, and the start is owed", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 1 });
+        const result = await start(seat, seed);
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toEqual([]);
+        expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
+        expect(row(seed.sessionId).recap).not.toBe("consumed");
+      });
+
+      it("never marks a start ready on an earlier input's confirmation when the refusal arrives after another readiness check", async () => {
+        // The bug's own order: the earlier input was seen to clear, a check read the seat healthy, then the refusal showed.
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 2 });
+        const result = await start(seat, seed);
+        expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
+        expect(row(seed.sessionId).recap).not.toBe("consumed");
+        expect(seat.typed.filter((t) => t.includes(RECAP)).length).toBeLessThanOrEqual(1);
+      });
+
+      it("leaves a recap pasted into a refused turn staged, without Enter or a replay, and the start is owed", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseOnRecapPaste: true });
+        const result = await start(seat, seed);
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toHaveLength(1);
+        expect(seat.submitted.some((s) => s.includes(RECAP))).toBe(false);
+        expect(seat.composer()).toContain(RECAP);
+        expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect((result.ok ? [] : result.errors).join(" ")).toContain("OpenRig pasted the next startup input");
+        expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
+        expect(row(seed.sessionId).recap).not.toBe("consumed");
+      });
+
+      it("sends no recap to an explicit fresh start that didn't ask for one, and records none", async () => {
+        const seed = seedSession(), seat = claudeSeat();
+        const result = await start(seat, seed, false);
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+        expect(seat.typed.join("\n")).not.toContain(RECAP);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "none" });
+      });
+    });
   });
 
   it("issues a selected startup challenge (oriented=missing, challenge in prompt)", async () => {
