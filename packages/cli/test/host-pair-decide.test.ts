@@ -236,6 +236,7 @@ describe("rig host approve's disclosure (a person approving at a terminal)", () 
     // This machine's facts: the tailnet line when its daemon sees a tailnet; the terminal lines when it has its own terminal token.
     const facts = approveDisclosure({ requester: "S", code: "1", personal: false, tailnet: true, terminalSeparate: true }).lines.join("\n");
     expect(facts).toContain("Any device on your tailnet can already reach OpenRig here, linked or not, unless a Tailscale access rule limits it.");
+    expect(facts).toContain("https://openrig.dev/guides/lock-down-tailscale");   // the public guide, on the public site
     expect(facts).toContain("While this machine has its own terminal token, S can't talk to its agents");
     expect(facts).not.toContain("talk to them, act on their work");
     expect(server.lines.join("\n")).not.toContain("tailnet");

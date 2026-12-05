@@ -596,7 +596,7 @@ export function approveDisclosure(o: { requester: string; code: string; describe
     ...(o.terminalSeparate ? [`While this machine has its own terminal token, ${primary} can't talk to its agents or type into their terminal sessions, but it can still start them with a command it chooses.`] : []),
     `Everyone who can open ${primary}, and anything running on its machine, gets this access.`,
     "Its agents work with this machine's sign-ins, such as Claude or Codex, so anyone with that access uses those accounts through them.",
-    ...(o.tailnet ? ["Any device on your tailnet can already reach OpenRig here, linked or not, unless a Tailscale access rule limits it. https://openrig.ai/help/tailscale/"] : []),
+    ...(o.tailnet ? ["Any device on your tailnet can already reach OpenRig here, linked or not, unless a Tailscale access rule limits it. https://openrig.dev/guides/lock-down-tailscale"] : []),
     ...(o.personal ? ["", `This looks like a personal computer. Linking gives everyone who can open ${primary} full control of OpenRig on it, including choosing what its agents run.`] : []),
   ];
   return o.personal
