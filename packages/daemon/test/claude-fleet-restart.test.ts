@@ -42,9 +42,11 @@ describe("fleet restart (#3766)", () => {
   let db: Database.Database;
   let seats: Map<string, Seat>;
   let calls: Array<{ seat: string; fleetRun?: string; idleCheck: boolean; fingerprint?: string | null }>;
+  /** Each verify the run asked for, with the node it named. */
+  let verifies: Array<{ seat: string; nodeId?: string }>;
   let clock: number;
 
-  beforeEach(() => { fleetRuns.reset(); calls = []; seats = new Map(); clock = Date.parse("2026-12-05T03:00:00Z"); });
+  beforeEach(() => { fleetRuns.reset(); calls = []; verifies = []; seats = new Map(); clock = Date.parse("2026-12-05T03:00:00Z"); });
   afterEach(() => { fleetRuns.reset(); db?.close(); });
 
   function rig(name: string, members: Array<[string, string]>) {
@@ -93,6 +95,7 @@ describe("fleet restart (#3766)", () => {
           ...(outcome === "native_unknown" ? { remainingStep: "check the pane", recoveryCommand: "claude --resume x" } : {}) } as never;
       },
       verifyRestartInPlace: async (input) => {
+        verifies.push({ seat: input.seatRef, ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}) });
         // The seat's latest finished restart: another one's, when `since` says so.
         const since = seats.get(input.seatRef)?.since;
         // The name reaches the other seat now: a verify pinned to the restarted node is refused as the restart would be;
@@ -423,6 +426,8 @@ describe("fleet restart (#3766)", () => {
     expect(a.verify).toBeNull();
     expect(a.versions!.observedAfter).toBeNull();
     expect(a.detail).toBe("restarted Its live verification isn't available: the seat's name no longer reaches this seat alone.");
+    // Round 4 (4813864360): the verify names exactly the node the plan restarted.
+    expect(verifies).toEqual([{ seat: "a-claude@alpha", nodeId: planned.plan.rows[0]!.nodeId }]);
   });
 
   it("without --wait-for-idle a busy seat is restarted as the single-seat restart does, its activity shown", async () => {
