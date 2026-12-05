@@ -663,6 +663,34 @@ describe("Node Inventory Projection", () => {
       }
     });
 
+    it("stopped seats sharing one non-null launch snapshot each keep their own forecast", () => {
+      seedPodAwareRig(db);
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd, pod_id) VALUES ('node-3', 'rig-1', 'dev.qa', 'claude-code', '/project', 'pod-1')").run();
+      // A periodic capture taken while every seat was down: restore-usable, but it names no running occupant, so each seat
+      // reads the launch's own selection, and that selection is the same snapshot for both.
+      const data = {
+        rig: { id: "rig-1", name: "test-rig", createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
+        nodes: [{ id: "node-1", logicalId: "dev.impl", runtime: "claude-code" }, { id: "node-3", logicalId: "dev.qa", runtime: "claude-code" }],
+        edges: [], sessions: [], checkpoints: {},
+        activeOccupantsByNode: { "node-1": { kind: "absent" }, "node-3": { kind: "absent" } },
+      };
+      db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES ('snap-down', 'rig-1', 'auto-periodic', 'complete', ?)").run(JSON.stringify(data));
+      // dev.impl's current session holds a conversation id, so its relaunch follows it; dev.qa's never recorded one.
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-impl", status: "exited", resumeType: "claude_id", resumeToken: "impl-conversation" });
+      seedSession(db, "node-3", "dev-qa@test-rig", { id: "sess-qa", status: "exited" });
+      const select = vi.spyOn(SnapshotRepository.prototype, "findLatestRestoreUsable");
+      try {
+        for (const entries of [getNodeInventory(db, "rig-1"), getNodeInventoryForAllRigs(db).get("rig-1") ?? []]) {
+          expect(entries.find((e) => e.logicalId === "dev.impl")?.lifecycleState).toBe("recoverable");
+          expect(entries.find((e) => e.logicalId === "dev.qa")?.lifecycleState).toBe("detached");
+        }
+        expect(select).toHaveBeenCalledTimes(2); // one selection per build, shared by both seats
+        expect(select.mock.results.every((r) => (r.value as { id?: string } | null)?.id === "snap-down")).toBe(true);
+      } finally {
+        select.mockRestore();
+      }
+    });
+
     it("detached session + snapshot exists but resume token is null for this node -> lifecycleState=detached", () => {
       seedPodAwareRig(db);
       seedSession(db, "node-1", "dev-impl@test-rig", { status: "detached" });
