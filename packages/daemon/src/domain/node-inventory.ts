@@ -10,7 +10,7 @@ import type Database from "better-sqlite3";
 import { decodeTime } from "ulid";
 import { resolveActiveOccupantRow, resolveActiveSnapshotSession } from "./active-occupant.js";
 import { followCurrentSeatSession, type CurrentSeatSessionFollow } from "./rehydrate-eligibility.js";
-import { carriesDownSeatResumeSources } from "./snapshot-repository.js";
+import { carriesDownSeatResumeSources, SnapshotRepository } from "./snapshot-repository.js";
 import type { NodeInventoryEntry, NodeDetailEntry, NodeDetailPeer, NodeDetailEdge, NodeDetailCompactSpec, NodeRestoreOutcome, NodeOriented, NodeLifecycleState, Binding, RestoreResult, NodeRecoveryGuidance, Snapshot, Session, WorkspaceSpec, SeatIdentityVerdict, SeatIdentityVerdictKind, AgentActivity, SeatActivity } from "./types.js";
 import { identityVerdictConfirmsSessionMissing, identityVerdictConfirmsExecutorStopped, identityVerdictDownranksRunning } from "./types.js";
 import { isShellForeground } from "./shell-classifier.js";
@@ -466,8 +466,8 @@ export function deriveNodeLifecycleState(input: {
     if (identityVerdictDownranksRunning(input.identityVerdict)) return "attention_required";
     return "running";
   }
-  if (input.usableSnapshot && input.currentSeatSession?.kind === "resume") return "recoverable";
-  if (input.usableSnapshot && input.currentSeatSession?.kind === "decide") return "detached";
+  if (input.currentSeatSession?.kind === "resume") return "recoverable";
+  if (input.currentSeatSession?.kind === "decide") return "detached";
   if (input.usableSnapshot) {
     // OPR.0.5.7.1 — recoverability follows the RESOLVED occupant (the same
     // four-way ladder execution consumes), never the first matching row: a
@@ -1206,7 +1206,7 @@ function buildInventoryItem(
     nodeId: row.node_id,
     usableSnapshot,
     identityVerdict: identityVerdict?.verdict ?? null,
-    currentSeatSession: sessionStatus !== "running" && usableSnapshot
+    currentSeatSession: sessionStatus !== "running"
       ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot) : undefined,
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
@@ -1312,11 +1312,14 @@ function buildInventoryItem(
 }
 
 /** The explicit relaunch's current-session decision for a seat that isn't running, read from this projection's snapshot
- *  as the launch reads its occupant and carried source. */
+ *  as the launch reads its occupant and carried source. When the newest snapshot names no running occupant (every seat
+ *  was down), this projection has none, and the launch's own selection is read for this seat instead. */
 function psCurrentSeatSession(db: Database.Database, rigId: string, nodeId: string, runtime: string | null,
-  restorePolicy: string | null, snapshot: Snapshot): CurrentSeatSessionFollow | undefined {
+  restorePolicy: string | null, usable: Snapshot | null): CurrentSeatSessionFollow | undefined {
   if ((restorePolicy ?? "resume_if_possible") !== "resume_if_possible") return undefined;
   try {
+    const snapshot = usable ?? new SnapshotRepository(db).findLatestRestoreUsable(rigId);
+    if (!snapshot) return undefined;
     const captured = resolveActiveSnapshotSession(snapshot.data, nodeId);
     if (captured.kind === "ambiguous") return undefined;
     const carried = captured.kind === "none" && carriesDownSeatResumeSources(snapshot.kind) ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;

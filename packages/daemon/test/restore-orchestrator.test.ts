@@ -857,10 +857,14 @@ describe("RestoreOrchestrator", () => {
       db.prepare("UPDATE sessions SET resume_token = 'worker-conversation' WHERE node_id = ?").run(worker.id);
       const read = snapshotRepo.findLatestRestoreUsable(original.rigId)!;
       expect(read.data.sessions.find(row => row.id === fresh.id)?.resumeToken ?? null).toBeNull();
+      // The completion above never fills the occupant's id from another row. Which session the relaunch resumes is a
+      // separate selection (relaunch follow-up c): the newer row is this seat's current session, so it is resumed from its
+      // own record; the other agent's id is never used.
       const claude = mockClaudeResume();
-      const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "lead");
-      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
-      expect(claude.resume).not.toHaveBeenCalled();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "a-newer-row") }).launchSingleNode(original.rigId, "lead");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["a-newer-row"]));
+      expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("worker-conversation");
     });
 
     it("never replaces an id the snapshot saved, even after the session's record changes", async () => {
@@ -1008,6 +1012,16 @@ describe("RestoreOrchestrator", () => {
       const before = db.prepare("SELECT * FROM sessions ORDER BY id").all();
       const tmux = mockTmux();
       const claude = mockClaudeResume();
+      if (mode === "newer session" || mode === "fresh successor") {
+        // The newer row is the seat's current session with its own id: an explicit relaunch returns to it (relaunch
+        // follow-up c), and the retired carried conversation is still never resumed.
+        const followed = await createOrchestrator({ tmux, claude, listProcesses: nativeLineage("claude-code", "new-conversation") })
+          .launchSingleNode(original.rigId, "worker");
+        expect(followed.launched?.[0]?.status).toBe("resumed");
+        expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["new-conversation"]));
+        expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("retired-after-tick");
+        return;
+      }
       const result = await createOrchestrator({ tmux, claude, listProcesses: nativeLineage("claude-code", "retired-after-tick") })
         .launchSingleNode(original.rigId, "worker");
       expect(result.launched?.[0]?.status).toBe("awaiting-decision");
