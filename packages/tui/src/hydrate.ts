@@ -88,6 +88,7 @@ interface NodeInventoryRead {
   /** The seat's binding: `external_cli` is a seat joined with `rig attach`, run by an outside program. */
   attachmentType?: string | null;
   startupStatus?: string | null;
+  conversationUnverified?: { since: string; detail: string } | null;
   terminalActive?: boolean | null;
   /** arch 3a947fb1: raw window_activity ISO (owner idle-age is derived at the
    * renderer). Absent/null when the seat has no observation. */
@@ -260,6 +261,7 @@ function toAgentRow(node: NodeInventoryRead): AgentRow {
     needsAttention: node.needsAttention ?? null,
     arbitratedNeedsInput: node.arbitratedNeedsInput ?? null,
     needsInputEvidence: node.needsInputEvidence ?? null,
+    conversationUnverified: node.conversationUnverified ?? null,
     nodeId: node.nodeId,
     name: node.logicalId,
     runtime: node.runtime ?? "unknown",

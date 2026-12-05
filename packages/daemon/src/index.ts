@@ -471,6 +471,12 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     trackHttpServerResponses(guestServer);
     servers.push(guestServer);
   }
+  // Only the main daemon HTTP servers serve its API. Read the bound sockets, not the startup plan or guest listener.
+  const firstDaemonServer = servers.length;
+  deps.boundListeners = () => servers.slice(firstDaemonServer).flatMap(server => {
+    const address = server.address();
+    return address && typeof address !== "string" ? [{ address: address.address, port: address.port }] : [];
+  });
   for (const host of bindHosts) {
     const endBind = beginStartupPhase("bind", host === bindHosts[0] ? "primary" : "secondary");
     const srv = serve({ fetch: app.fetch, port: p, hostname: host }, (info) => {
@@ -564,6 +570,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],
+      ["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],
       ["watchdog", () => deps.watchdogScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],

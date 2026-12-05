@@ -555,6 +555,26 @@ describe("runDoctorChecks", () => {
   // The listener's OS user is what /healthz reports (pid and euid): its own report, compared with the caller's.
   const healthz = (body?: Record<string, unknown>) => async () => ({ ok: true, ...(body ? { json: async () => body } : {}) });
 
+  it("reports daemon listener evidence from the port check's existing health response", async () => {
+    const json = vi.fn(async () => ({
+      pid: 4242, euid: 1001,
+      bind: { mode: "default", hosts: ["127.0.0.1", "192.0.2.12"], tailscaleDetected: true },
+      listeners: [{ address: "127.0.0.1", port: 7433 }, { address: "192.0.2.12", port: 7433 }],
+    }));
+    const fetch = vi.fn(async (url: string) => ({ ok: url.endsWith("/healthz"), json }));
+    const deps = makeDeps({ callerUid: 1001, checkPort: async () => false, fetch, exec: cmd => {
+      if (cmd.startsWith("cmux ")) throw new Error("unavailable in fixture");
+      return cmd === "tmux -V" ? "tmux 3.4" : "";
+    } });
+    const checks = await Promise.all(runDoctorChecks(deps).asyncChecks);
+    expect(checks.find(check => check.name === "daemon_listeners")).toMatchObject({
+      status: "pass",
+      message: expect.stringContaining("Daemon-reported listeners: 127.0.0.1:7433, 192.0.2.12:7433"),
+    });
+    expect(fetch.mock.calls.filter(([url]) => url.endsWith("/healthz"))).toHaveLength(1);
+    expect(json).toHaveBeenCalledTimes(1);
+  });
+
   it("port in use by your own OpenRig daemon -> pass, naming the endpoint, the home and its pid", async () => {
     const deps = makeDeps({ checkPort: async () => false, callerUid: 1002, env: { OPENRIG_HOME: "/home/me/.openrig" },
       fetch: healthz({ ok: true, pid: 4242, euid: 1002 }) });

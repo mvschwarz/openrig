@@ -123,6 +123,9 @@ export interface Session {
   resumeProvenance?: string | null;
   resumeLastVerified?: string | null;
   resumeLastProbeStatus?: string | null;
+  /** On a snapshot's occupant row only: the snapshot was taken before this session's native id was known, and the id was
+   *  completed from the session's own record when the snapshot was read (completeOccupantResumeIds). */
+  resumeIdFromSessionRecord?: true;
   restorePolicy: string;
   lastSeenAt: string | null;
   createdAt: string;
@@ -1099,6 +1102,15 @@ export interface NodeInventoryEntry {
    *  own policy. It isn't proof the agent stopped: it can run behind a wrapper. Absent otherwise, which claims nothing. Read
    *  from the stored verdict; nothing new is probed. */
   agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  /** #4443: a running Codex seat whose startup reads ready from its pane while the conversation it was asked to resume
+   *  isn't proven. The current session's harness launch recorded that it couldn't prove the requested conversation
+   *  (a later ready event without proof doesn't end that), and no proof of that conversation ordered after it followed:
+   *  no strict reconcile of this occupant's restore recorded after it while the session holds that token, and no later
+   *  `resumable` stamp for the requested conversation from a reader of live state (an operator's token write doesn't
+   *  count; a node's historical continuity label isn't ordered against it). `startupStatus` then describes the runtime and pane only;
+   *  this keeps the failure's text as the receipt (`since` is its UTC time). It is not attention: the session runs and
+   *  takes work. Absent otherwise, which claims nothing. Read from records already kept; nothing new is probed. */
+  conversationUnverified?: { since: string; detail: string };
   /** OPR.0.3.4.11 — held reason derived from the latest `node.held` event.
    *  Null when no held event, or superseded by a running session / later launch. */
   heldReason?: string | null;
@@ -1907,6 +1919,8 @@ export interface ContextUsage {
   // threshold's reader treats runner_reported rows as non-samples, and `rig ps`
   // renders the two labels differently.
   source: "claude_statusline_json" | "codex_token_count_jsonl" | "pi_usage_entries" | "runner_reported" | "omp_extension_json" | null;
+  /** Claude: of the model's full context window, on every Claude Code version; null when a 2.1.336+ sample lacks the
+   *  token fields to derive it. */
   usedPercentage: number | null;
   remainingPercentage: number | null;
   contextWindowSize: number | null;
@@ -1914,6 +1928,10 @@ export interface ContextUsage {
   totalOutputTokens: number | null;
   currentUsage: string | null;
   configuredBudget?: ConfiguredContextBudget | null;
+  /** Claude Code 2.1.336+ only: Claude's own percentage of its auto-compact window (of the full window when
+   *  auto-compact is off). Managed compaction and the warning / critical context states use it when present; the
+   *  context-usage watchdog threshold and the displayed percentage use `usedPercentage`. */
+  compactionUsedPercentage?: number | null;
   transcriptPath: string | null;
   sessionId: string | null;
   sessionName: string | null;

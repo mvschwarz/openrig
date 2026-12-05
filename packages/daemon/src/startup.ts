@@ -1,4 +1,5 @@
 import { HookBridge } from "./domain/hook-bridge.js";
+import { durableNodeExecutable } from "./domain/durable-node-executable.js";
 import { ompSeatLocation } from "./domain/omp-seat-location.js";
 import { seatSkillPathsForNode } from "./domain/seat-skill-storage.js";
 import { beginStartupPhase, recordStartupPhase } from "./domain/startup-phase-timing.js";
@@ -1019,7 +1020,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events,
       throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
-      onComposed: collector && !input.keepProjectSettings ? () => claudeAdapter.removeLegacyLaunchSettings(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
+      prepareLocalCleanup: collector && !input.keepProjectSettings
+        ? () => claudeAdapter.prepareLegacyLaunchSettingsCleanup(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
     }, input.warnings);
   };
   // The compaction settings a managed restore reads, at each launch, so the launch grants those files too (#1940).
@@ -1120,7 +1122,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // The same `omp` preflight probes, pinned so a pane whose PATH differs still starts it. Absent: the pane's PATH.
     resolveOmpExecutable: () => launchSessionEnv.PATH ? launchExecutable("omp", launchSessionEnv.PATH, process.cwd()) : undefined,
     contextSidecarPath: (sessionName) => telemetrySidecarPath(contextUsageDirectory(OPENRIG_HOME), sessionName),
-    nodeExecutable: process.execPath,
+    nodeExecutable: durableNodeExecutable(),
   });
   const ompResume = new OmpResumeAdapter(
     tmuxAdapter,
@@ -1821,7 +1823,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     () => healthSettingsStore.resolveOne("workspace.root").value as string,
     configuredCatalogPath(healthSettingsStore));
   const passiveCeremony = new PassiveCeremonySource(healthSettingsStore.resolveOne("workspace.root").value as string, queueRepoInstance, healthPolicy, undefined, healthCheckpoints, { reader: operatingPosture, instanceId: OPENRIG_HOME });
-  const healthProjection = new HealthProjectionService([contextHealthSource, healthCheckpoints, passiveCeremony], () => healthPolicy.read(), (record) => operatingPosture.forHealth(record));
+  const { SavedSettingsHealthSource } = await import("./domain/saved-settings-health.js");
+  const savedSettingsHealth = new SavedSettingsHealthSource({
+    db,
+    sessionRegistry,
+    tmux: { getPanePid: async (target) => tmuxAdapter.getPanePid ? tmuxAdapter.getPanePid(target) : null },
+    observeModels: (nodes, listProcesses) => currentModelReader.observeInventory(nodes, listProcesses),
+  });
+  const healthProjection = new HealthProjectionService([contextHealthSource, savedSettingsHealth, healthCheckpoints, passiveCeremony], () => healthPolicy.read(), (record) => operatingPosture.forHealth(record));
   const healthDiagnosis = new HealthDiagnosisService({ queue: queueRepoInstance, projection: healthProjection, policy: healthPolicy,
     authority: (record) => healthAuthority(healthSettingsStore.resolveOne("workspace.root").value as string, healthCheckpoints, record),
     resolveEvidence: (path, finding) => readHealthArtifact(finding.operatingPosture?.context?.paths?.project ?? healthSettingsStore.resolveOne("workspace.root").value as string, path),
@@ -3313,6 +3322,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       });
       modelDivergenceMonitor.startPolling(60_000);
       deps.modelDivergenceMonitor = modelDivergenceMonitor;
+      savedSettingsHealth.startPolling(60_000);
+      deps.savedSettingsHealth = savedSettingsHealth;
     }
 
     // OPR.0.4.6.WF1 FR-4: the workflow startup resume sweep — re-arm

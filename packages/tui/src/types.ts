@@ -8,6 +8,8 @@ export interface AgentRow {
   needsAttention?: boolean | null;
   arbitratedNeedsInput?: boolean | null;
   needsInputEvidence?: { rung: string; observedAt: string } | null;
+  /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. Absent claims nothing. */
+  conversationUnverified?: { since: string; detail: string } | null;
   /** Stable daemon node identity used by canonical seat-scoped records. */
   nodeId?: string;
   name: string;
