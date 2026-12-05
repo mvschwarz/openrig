@@ -13,7 +13,7 @@
 // packages/daemon/test/hosts-registry-parity.test.ts, the same discipline as
 // the scope-audit CLI/daemon twins.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import { getDefaultOpenRigPath } from "../../openrig-compat.js";
 import { VIRTUAL_DOMAIN_TOKENS } from "../session-name.js";
@@ -78,7 +78,9 @@ export interface HostRegistry {
 
 export type HostRegistryLoadResult =
   | { ok: true; registry: HostRegistry }
-  | { ok: false; error: string };
+  /** `missing` is set only when the file is known to be absent (ENOENT): this machine declares no hosts. Any other
+   *  failure (permission, a read or parse error, an invalid entry) leaves it unset, so the registry's state is unknown. */
+  | { ok: false; error: string; missing?: true };
 
 export type HostResolution =
   | { ok: true; host: HostEntry }
@@ -110,6 +112,7 @@ export function loadHostRegistry(path: string = defaultHostRegistryPath()): Host
     return {
       ok: false,
       error: `host registry not found at ${path}. Create it with a 'hosts:' array; transport: ssh (target + user) or http (url; optional bearer_env or bearer_file — omit both for a tokenless daemon), or no transport with queue_delivery: pull for a host that receives queue rows by pull.`,
+      ...(registryFileMissing(path) ? { missing: true as const } : {}),
     };
   }
   let raw: string;
@@ -125,6 +128,17 @@ export function loadHostRegistry(path: string = defaultHostRegistryPath()): Host
     return { ok: false, error: `failed to parse host registry YAML at ${path}: ${(err as Error).message}` };
   }
   return validateHostRegistry(parsed, path);
+}
+
+/** `existsSync` is false for any failed check, a permission error included; only ENOENT on the path itself says the
+ *  file is absent. A dangling link or an unreadable directory isn't proof, so it reads as unknown. */
+function registryFileMissing(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
+  }
 }
 
 export function validateHostRegistry(parsed: unknown, sourcePath: string): HostRegistryLoadResult {

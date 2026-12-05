@@ -144,17 +144,21 @@ a deadline of 60 seconds, so one slow hub doesn't hold the others. With no activ
 1. It lists the participant's own items on the hub, claims each pending one, and creates a local queue item for the
    seat's current address. The local item comes from OpenRig itself, and it says where the work came from first: its
    summary starts "From <requester> via network hub", and its body opens with the requester, the hub and the hub item,
-   before the requester's own words.
+   before the requester's own words. Its next line names the id the requester can look up: "The requester knows this
+   work as <hub item>: use that id when you mention it to them or anywhere outside this OpenRig, not <local item>."
 2. It reports each stage on the hub item, kept apart:
    - **Queued:** the hub claim means the connector holds the item. The note says "Not picked up yet."
    - **Picked up:** once the seat claims the local item.
    - **The result:** once the local item closes, following any local handoffs to the item that finished. The hub item
      closes the way its queue closes one: done with the resolution and the closure reason (`no-follow-on`, `canceled`
      or `denied`), or failed when the local item failed. A close with no resolution sends the closer's own note on that
-     close, or "Closed without a stated result." No other note on the item is sent.
+     close as its resolution, or "Closed without a stated result." The close also carries its own note, "Closed on the
+     connected OpenRig.", which adds "It was picked up at <time>." when a pickup was recorded but wasn't reported
+     first. No other note on the local item is sent.
 
    A stage note goes out only while it's still true. An item the seat picked up before its queued note went out gets
-   the pickup note alone, and one that finished before its notes went out gets only its result.
+   the pickup note alone, and one that finished before its notes went out gets only its result, whose close note gives
+   the pickup time if one was recorded. So "Not picked up yet" is never a closed item's last note.
 3. Under a backlog, reporting keeps pace with intake. A pass reports up to twice as many items as it can take, results
    first, then pickups, then queued notes, so finished work doesn't sit behind work still open and the hub doesn't show
    it in progress. An item handed on here, once or along a chain of handoffs, whose last item is still open waits its
@@ -219,9 +223,17 @@ cancel the question to release the work. Recovering an existing question never r
 The same local work waits on the question receipt. The connector reports this explicit relation to the hub after
 confirming the question. Other local dependencies and progress notes stay private. The question's terminal outcome
 returns through its receipt and releases the local work to pending through the queue's ordinary dependency handling;
-a failure, refusal or cancellation is an outcome to read, never approval. The hub preserves its work's pre-wait state
-and pickup. If an outbound request is waiting remotely, its local receipt and any local work blocked on it carry
-`networkWait`: either the visible question's hub/local ids and state, or a generic wait without hidden ids. `observedAt`
+a failure or cancellation is an outcome to read, never approval.
+
+A question the hub refuses, for example with `requester_gone` or `qitem_closed`, brings no answer, so the work goes back
+the way it was when it asked, with no release and no wake: waiting again on what it waited on before, when that's still
+open here, in progress with the same claim, or pending. In progress comes back only when the seat's current occupant made that
+claim. This happens only while the work still waits on exactly that question; if its owner has parked it on something
+else since, or the claim was another occupant's, the queue's ordinary release runs instead. The asking command reports
+the refusal, and a refusal the connector finds on a later pass is noted on the work's history.
+
+The hub preserves its work's pre-wait state and pickup. If an outbound request is waiting remotely, its local receipt
+and any local work blocked on it carry `networkWait`: either the visible question's hub/local ids and state, or a generic wait without hidden ids. `observedAt`
 names the last successful observation, not a promise that the hub is reachable now.
 
 A person decision must come from the person through an available person/UI route. This Core path alone does not

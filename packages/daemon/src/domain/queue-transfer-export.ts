@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { getDaemonVersion } from "./daemon-version.js";
 import { keepsClosureTarget } from "./queue-erasure.js";
+import { REPLY_LINKED_NOTE_PREFIX, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 import { SelfHostIdentityStore } from "./seat-identity-store.js";
 import {
   canonicalQueueJson, checkQueueTransferSize, QUEUE_TRANSFER_FORMAT, QUEUE_TRANSFER_SHARED_ID_FORMAT, QUEUE_TRANSFER_MAX_BYTES,
@@ -123,6 +124,13 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
       checkQueueTransferSize(bytes, maxBytes);
       return value;
     };
+    // Whether a history row is the reply-link note: 0 on a store old enough to lack a column that decides it, which has no such note.
+    // Worked out once for the export, not for each row.
+    const linkNoteSql = (table: string) => {
+      const lacking = missingColumns.get(table) ?? [];
+      return ["transition_note", "actor_session", "closure_reason"].some((field) => lacking.includes(field)) ? "0" : replyLinkedNoteSqlFor(db, table, table);
+    };
+    const linkNotes = { live: linkNoteSql("queue_transitions"), archived: linkNoteSql("queue_transitions_archive") };
     const collect = (sql: string, bind: unknown, table: string | ((row: SqlRow) => string), scrub?: (row: SqlRow) => void) => {
       const rows: QueueTransferObject[] = [];
       for (const row of statement(sql).iterate(bind)) {
@@ -155,18 +163,23 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
         scrubClosureTarget(item);
       }
       const row = read(item, "queue_items");
-      const history = collect(`SELECT ${projections.queue_transitions}, NULL AS archived_at, 'queue_transitions' AS transfer_source
+      const history = collect(`SELECT ${projections.queue_transitions}, NULL AS archived_at, 'queue_transitions' AS transfer_source,
+        ${linkNotes.live} AS link_note
         FROM queue_transitions WHERE qitem_id = @id
-        UNION ALL SELECT ${projections.queue_transitions_archive}, 'queue_transitions_archive' AS transfer_source
+        UNION ALL SELECT ${projections.queue_transitions_archive}, 'queue_transitions_archive' AS transfer_source,
+        ${linkNotes.archived} AS link_note
         FROM queue_transitions_archive WHERE qitem_id = @id ORDER BY ts, transition_id`, { id }, transition => {
           const table = String(transition.transfer_source);
           delete transition.transfer_source;
           return table;
         }, transition => {
+          const linkNote = transition.link_note === 1;
+          delete transition.link_note;
           // Keep old v2 rows byte-equivalent when there is no runtime evidence.
           if (transition.writer_runtime === null) delete transition.writer_runtime;
           if (scrubbed) {
-            transition.transition_note = null;
+            // A reply-link note keeps its fixed prefix, as a scrub here leaves it, so the destination still tells it from a close.
+            transition.transition_note = linkNote ? REPLY_LINKED_NOTE_PREFIX : null;
             transition.identity_principal = null;
             scrubClosureTarget(transition);
           }

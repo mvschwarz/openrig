@@ -390,8 +390,8 @@ decisions, and posts its own replies.
   their original host and remain visible in `rig slack status`, even after the last entry is
   removed. An enabled connector retries them; disabling it pauses retry without deleting them.
   Let relays finish before removing a forward entry; `rig slack status` shows local in-flight attempts separately from retained records, but zero does not prove global quiescence.
-- **Who answered:** every post starts `From <seat> on <machine>`, using the machine's host id (set
-  it with `host.name`).
+- **Who answered:** every post starts `From <seat> on <machine>`. The machine is named by its
+  `host.name` when set, else its hostname, else the one rig it runs, and only then by its host id.
 - **The hub's own channels** are handled on the hub, as before. A channel can be relayed to one
   machine only, and never the hub's own default channel.
   Messages that match neither forwarding nor an existing thread or channel route fall back locally

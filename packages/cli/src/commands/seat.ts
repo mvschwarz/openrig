@@ -94,6 +94,8 @@ interface SeatStatusResponse {
   lifecycle_state?: string;
   /** Beside the lifecycle: the identity check saw a shell in the pane's foreground and didn't verify the seat's agent. */
   agent_liveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
+  conversation_unverified?: { since: string; detail: string };
   launch_cwd?: string | null;
   permissions_to?: string | null;
   runner?: boolean;
@@ -449,6 +451,7 @@ function printHuman(status: SeatStatusResponse): void {
     if (p.error) console.log(`  Unknown: ${p.error}`);
   }
   console.log(`Startup: ${display(status.startup_status, "unknown")}`);
+  if (status.conversation_unverified) console.log(conversationUnverifiedLine(status.conversation_unverified));
   console.log(`Occupant lifecycle: ${status.occupant_lifecycle}`);
   console.log(`Continuity outcome: ${display(status.continuity_outcome, "unverified")}`);
   console.log(`Handover result: ${display(status.handover_result)}`);
@@ -460,6 +463,12 @@ function printHuman(status: SeatStatusResponse): void {
       ? `committed; the ${sw.to} occupant holds the seat` : `not committed; the ${sw.from} occupant holds the seat`}, ${sw.phase}`);
     if (sw.attention) console.log(`  Needs attention: ${sw.attention} Finish it with rig seat set-runtime ${status.seat_ref} --recover.`);
   }
+}
+
+/** #4443: the runtime is ready, and the conversation it was asked to resume isn't proven yet. */
+export function conversationUnverifiedLine(unverified: { since: string; detail: string }): string {
+  return `Conversation: unverified since ${unverified.since}: the runtime is ready, but the conversation it was asked to `
+    + `resume isn't proven. A later match in Codex's own records marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
 }
 
 function printHumanHandoverPlan(plan: SeatHandoverPlan): void {
@@ -1606,7 +1615,7 @@ resume/successor launch reads it at call time. Examples:
     .option("--account-label <label>", "With --token-file, the selected account's label")
     .option("--permission-mode <mode>", "Target native permission choice; default: inherit the seat's member and rig policy")
     .option("--confirm-timeout <seconds>", "How long the successor has to confirm the handover (default 180)")
-    .option("--dry-run", "Show the plan (settings, what is cleared, costs) without changing anything")
+    .option("--dry-run", "Show the plan and any Claude permission mode blocker without changing anything")
     .option("--confirm <switch-id>", "For the staged successor only: confirm the handover (with --note)")
     .option("--note <text>", "With --confirm: what you'll do first")
     .option("--recover", "Finish an interrupted switch from its record")
@@ -1757,6 +1766,12 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       }
       const permission = data["permission"] as { mode: string; source: string } | undefined;
       if (permission) console.log(`  permissions: ${permission.source === "explicit" ? `${permission.mode} (as given)` : "the seat's member and rig policy"}`);
+      const permissionCheck = data["permissionCheck"] as { status: string; mode?: string; blocker?: { code: string; message: string } } | undefined;
+      if (data["dryRun"] && permissionCheck?.blocker) {
+        console.log(`Blocker (${permissionCheck.blocker.code}). ${permissionCheck.blocker.message}`);
+      } else if (data["dryRun"] && permissionCheck?.status === "offered") {
+        console.log(`The installed Claude offers permission mode '${permissionCheck.mode}'.`);
+      }
       const dropped = (data["dropped"] as Array<{ setting: string; value: string }> | undefined) ?? [];
       if (dropped.length) console.log(`Cleared from ${String(data["from"])}: ${dropped.map((d) => `${d.setting} ${d.value}`).join("; ")}.`);
       for (const line of (data["notRun"] as string[] | undefined) ?? []) console.log(`Not run: ${line}`);

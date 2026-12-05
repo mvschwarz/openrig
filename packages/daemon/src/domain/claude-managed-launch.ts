@@ -345,6 +345,26 @@ export class ClaudeManagedLaunch {
       fileIdentity: Object.freeze(identity(executable)), cwdIdentity: Object.freeze(identity(cwd).slice(0, 3)) });
   }
 
+  private async readPermissionModes(cwd: string, context: ReturnType<ClaudeManagedLaunch["context"]>): Promise<string[] | null> {
+    const help = await new Promise<string>((resolve, reject) => {
+      execFile(context.executable, ["--help"], { cwd, env: context.env, encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 },
+        (error, stdout) => error ? reject(new Error("Claude managed capability query failed; no fallback was selected.")) : resolve(stdout));
+    });
+    return parseClaudePermissionModes(help);
+  }
+
+  /** A switch preview can query the successor's capabilities before a staging pane exists. */
+  async runtimeSwitchPermissionModes(nodeId: string, fromRuntime: string, accountHome?: string | null): Promise<string[] | null> {
+    const before = this.target(nodeId, fromRuntime);
+    const cwd = before.cwd!;
+    const context = () => this.context(cwd, nodeId, accountHome === undefined ? this.accountHome(nodeId) : accountHome);
+    const launch = context();
+    const modes = await this.readPermissionModes(cwd, launch);
+    if (JSON.stringify(this.target(nodeId, fromRuntime)) !== JSON.stringify(before)
+      || JSON.stringify(context()) !== JSON.stringify(launch)) return null;
+    return modes;
+  }
+
   async prepare(request: ClaudeLaunchTarget, mode: string): Promise<{
     assertCurrent: () => void; command: (args: readonly string[], launchEnv?: Readonly<Record<string, string>>) => string; configDir: string; executable: string; launcher?: string; executableIsScript: boolean;
     /** Launch notes for the person, such as a seat token that won't apply. */
@@ -393,12 +413,9 @@ export class ClaudeManagedLaunch {
         throw new Error("Claude managed launch context changed during capability discovery/input; retry explicitly.");
       }
     };
-    const help = await new Promise<string>((resolve, reject) => {
-      execFile(context.executable, ["--help"], { cwd, env: context.env, encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 },
-        (error, stdout) => error ? reject(new Error("Claude managed capability query failed; no fallback was selected.")) : resolve(stdout));
-    });
+    const modes = await this.readPermissionModes(cwd, context);
     assertCurrent();
-    validateNativePermissionSelection("claude-code", mode, parseClaudePermissionModes(help));
+    validateNativePermissionSelection("claude-code", mode, modes);
     const generation = target.generation ?? before.generation;
     // #3328: the launch dir is the absolute folder this command cds into before Claude starts, whatever the pane holds.
     const identity: Record<string, string> = { OPENRIG_NODE_ID: target.nodeId, OPENRIG_RUNTIME: "claude-code",

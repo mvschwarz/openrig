@@ -4,6 +4,7 @@
  */
 import { runtimeBrand } from "../lib/runtime-brand.js";
 import { cn } from "../lib/utils.js";
+import { deriveContextTier } from "./ContextUsageRing.js";
 import { RuntimeBadge } from "./graphics/RuntimeMark.js";
 
 /** A model id split for display: "nvidia/google/gemma-4" gives provider "nvidia" and name "gemma-4". */
@@ -78,31 +79,46 @@ export function SeatEngine({
   );
 }
 
-/** A thin bar of the context used, in the same green, amber and red tiers as the percentage. */
+const TIER_OUTLINE_CLASS = { critical: "border-red-600", warning: "border-amber-600", low: "border-outline-variant", unknown: "border-outline-variant" } as const;
+const TIER_FILL_CLASS = { critical: "bg-red-600", warning: "bg-amber-600", low: "bg-green-700", unknown: "" } as const;
+
+/** A thin bar of the context used, in the same green, amber and red tiers as the percentage. Its width is
+ *  `percent`; Claude's compaction figure, when present, decides the tier. Without a width, that tier colours
+ *  the unknown outline. */
 export function ContextBar({
   percent,
   availability,
   fresh,
+  compactionPercent,
 }: {
   percent: number | null | undefined;
   availability: string | undefined;
   fresh: boolean | undefined;
+  compactionPercent?: number | null;
 }) {
   const known = availability === "known" && typeof percent === "number";
   const state = !known ? "unknown" : fresh ? "fresh" : "stale";
+  const compactionOnly = !known && availability === "known" && typeof compactionPercent === "number";
+  const outlineTier = compactionOnly ? deriveContextTier(null, "known", compactionPercent) : "unknown";
   // Unknown context draws a dashed outline instead of an empty track, so it never reads as 0% used.
   return (
     <div
-      className={cn("h-[3px]", known ? "bg-on-surface/10" : "border border-dashed border-outline-variant")}
+      className={cn(
+        "h-[3px]",
+        known ? "bg-on-surface/10" : cn("border border-dashed", TIER_OUTLINE_CLASS[outlineTier]),
+        compactionOnly && !fresh ? "opacity-50" : "",
+      )}
       data-testid="context-bar"
       data-state={state}
-      title={state === "unknown" ? "Context usage unknown" : state === "stale" ? "Context usage (stale sample)" : "Context usage (fresh)"}
+      title={compactionOnly
+        ? `Full window unknown; ${compactionPercent}% compaction (Claude)`
+        : state === "unknown" ? "Context usage unknown" : state === "stale" ? "Context usage (stale sample)" : "Context usage (fresh)"}
     >
       {known ? (
         <div
           className={cn(
             "h-full",
-            percent >= 80 ? "bg-red-600" : percent >= 60 ? "bg-amber-600" : "bg-green-700",
+            TIER_FILL_CLASS[deriveContextTier(percent, "known", compactionPercent)],
             fresh ? "" : "opacity-50",
           )}
           style={{ width: `${Math.min(100, Math.max(0, percent))}%` }}
