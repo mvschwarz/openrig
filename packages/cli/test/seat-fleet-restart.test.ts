@@ -141,7 +141,8 @@ describe("rig seat restart, fleet form (#3766)", () => {
     const { out, exitCode } = await following;
     expect(out).toContain("Stopped following; run fleet-1 goes on in the daemon");
     expect(d.calls.every((c) => c.method === "get")).toBe(true);
-    expect(exitCode).toBeUndefined();
+    // The run's result isn't known yet, so not 0 (every seat ended well): 130, Ctrl-C's usual code.
+    expect(exitCode).toBe(130);
   });
 
   it("a lost reply to the apply, with the daemon not answering after: says not to apply again, and doesn't resend it", async () => {
@@ -226,7 +227,7 @@ describe("rig seat restart, fleet form (#3766)", () => {
     expect(d.calls).toEqual([]);
   });
 
-  it("refuses a seat together with a rig selection, no selection at all, and an apply without a reason", async () => {
+  it("refuses a seat together with a rig selection, no selection at all, an apply without a reason, and --detach without --apply", async () => {
     const d = daemon({});
     const both = await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "a@alpha", "--rig", "alpha", "--keep-conversation"]));
     expect(both).toMatchObject({ exitCode: 1 });
@@ -235,6 +236,9 @@ describe("rig seat restart, fleet form (#3766)", () => {
     expect(none.err).toContain("Name the seat to restart");
     const noReason = await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "--rig", "alpha", "--apply", "abc123def456", "--keep-conversation"]));
     expect(noReason.err).toContain("requires --reason");
+    const detachAlone = await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "--rig", "alpha", "--keep-conversation", "--detach"]));
+    expect(detachAlone).toMatchObject({ exitCode: 1 });
+    expect(detachAlone.err).toContain("--detach goes with --apply");
     expect(d.calls).toEqual([]);
   });
 

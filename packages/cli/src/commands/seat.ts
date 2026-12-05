@@ -2078,7 +2078,8 @@ The run lives in the daemon's memory: results of seats that weren't restarted an
 the live progress don't survive a daemon restart; a restarted seat's result stays
 in its own journal: its plan shows it as lastRestart, naming the run. Nothing resumes or
 retries by itself. Exit 0 when every seat ends restarted, nothing_to_change, not
-running or not included; 1 otherwise; 2 when tmux or the daemon fails.
+running or not included; 1 otherwise; 2 when tmux or the daemon fails; 130 when
+Ctrl-C ends the following before the run ends.
 Examples:
   rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800
   rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800 --apply <digest> --reason "pick up the new Claude"

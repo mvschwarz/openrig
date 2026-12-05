@@ -150,6 +150,8 @@ export function fleetResultsOk(results: FleetSeatResult[]): boolean {
 /** Why a run isn't held: either cause, since a daemon that keeps running forgets runs older than the last ENDED_KEPT. */
 const NOT_HELD = `This daemon doesn't hold this run: it restarted since, or the run is older than the last ${ENDED_KEPT} it keeps.`;
 
+const NOT_REACHED_CANCELLED = "The run was cancelled before this seat's turn; nothing was done to it.";
+
 const NOT_SURVIVING = "Results for seats that weren't restarted (plan refusals, idle-wait skips, cancellations, seats not reached) "
   + "and the CLI's live progress live in this daemon's memory only: they don't survive a daemon restart. A restarted seat's "
   + "result is in its own restart journal, marked with this run's handle. No run resumes or retries by itself.";
@@ -471,7 +473,8 @@ class FleetRuns {
     if (!planned.ok) return this.finish(run, "failed", planned.message);
     // Answer 3: an apply whose selection no longer matches returns the current plan with no effects.
     if (planned.plan.digest !== view.digest) {
-      view.plan = planned.plan;
+      // The plan was read while this run was still the active one: it isn't a run to follow once it has ended here.
+      view.plan = { ...planned.plan, runs: planned.plan.runs.filter((r) => r.handle !== view.handle) };
       return this.finish(run, "plan_changed", `The plan changed since digest ${view.digest} was shown (now ${planned.plan.digest}); nothing was restarted. Review the plan now and apply its digest if it's still wanted.`);
     }
     for (const row of planned.plan.rows) {
@@ -479,7 +482,8 @@ class FleetRuns {
       record({ seat: row.seat, rigName: row.rigName, nodeId: row.nodeId, kind: row.verdict === "not_included" ? "not_included" : row.verdict,
         detail: row.verdict === "not_included" ? (planned.plan.caller?.note ?? "Left out.")
           : row.refusal ? `${row.refusal.code}: ${row.refusal.message}` : "Nothing to change; not restarted.",
-        ...(row.verdict === "refused" || row.verdict === "not_included" ? { recovery: recoveryFor(row, row.refusal?.code) } : {}) });
+        // A seat left out has its own command in the caller note already.
+        ...(row.verdict === "refused" ? { recovery: recoveryFor(row, row.refusal?.code) } : {}) });
     }
     const pending = planned.plan.rows.filter((r) => r.verdict === "would_restart");
     const notReached = (rows: FleetPlanRow[], why: string) => {
@@ -488,7 +492,7 @@ class FleetRuns {
     };
     if (!view.waitForIdle) {
       for (let i = 0; i < pending.length; i += 1) {
-        if (view.cancelRequested) { notReached(pending.slice(i), "not reached: cancelled"); break; }
+        if (view.cancelRequested) { notReached(pending.slice(i), NOT_REACHED_CANCELLED); break; }
         await this.restartSeat(run, pending[i]!, null, record);
       }
     } else {
@@ -525,7 +529,7 @@ class FleetRuns {
         if (restarted === "not_idle") { last.set(row.nodeId, "busy under the lease"); continue; }
         waiting = waiting.filter((w) => w !== row);
       }
-      if (view.cancelRequested) { notReached(waiting, "not reached: cancelled"); return; }
+      if (view.cancelRequested) { notReached(waiting, NOT_REACHED_CANCELLED); return; }
       if (waiting.length === 0) return;
       if (now() >= deadline) {
         for (const row of waiting) {
@@ -619,7 +623,8 @@ export function reconstructFleetRun(db: Database.Database, handle: string): Flee
         at: row.created_at });
     } else {
       bySeat.set(event.nodeId, { seat: event.sessionName, rigName: "", nodeId: event.nodeId, kind: (event.outcome ?? "native_unknown") as FleetSeatResultKind,
-        detail: `Restart ${event.outcome}.`, at: event.finishedAt ?? row.created_at });
+        detail: event.outcome === "restarted" ? "Restarted by this run (from its restart journal)."
+          : `Its restart in this run ended ${event.outcome ?? "unknown"} (from its restart journal).`, at: event.finishedAt ?? row.created_at });
     }
   }
   return {

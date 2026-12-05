@@ -1291,7 +1291,8 @@ itself.
 Exit codes:
 - 0: every seat ended restarted, nothing to change, not running or not included;
 - 1: otherwise;
-- 2: the daemon or tmux failed.
+- 2: the daemon or tmux failed;
+- 130: Ctrl-C ended the following before the run ended, so its result isn't known yet.
 
 ### Choosing the Claude instruction file
 

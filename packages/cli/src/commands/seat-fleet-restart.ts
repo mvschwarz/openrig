@@ -64,6 +64,9 @@ export async function runFleetRestart(opts: FleetCliOptions, ctx: FleetCliContex
   if (opts.plan && (opts.apply !== undefined || opts.cancel !== undefined)) {
     return fail(opts, { ok: false, code: "invalid_options", message: "--plan only previews; --apply and --cancel act. Pass one." });
   }
+  if (opts.detach && opts.apply === undefined) {
+    return fail(opts, { ok: false, code: "invalid_options", message: "--detach goes with --apply: it returns the run's handle without following it." });
+  }
   if (opts.waitForIdle !== undefined && !/^[1-9]\d*$/.test(opts.waitForIdle)) {
     return fail(opts, { ok: false, code: "invalid_wait", message: "--wait-for-idle takes a whole number of seconds above 0." });
   }
@@ -220,7 +223,9 @@ async function follow(opts: FleetCliOptions, ctx: FleetCliContext, handle: strin
       return;
     }
     if (signal.aborted) {
+      // The run's result isn't known yet: not 0, which says every seat ended well. 130 is Ctrl-C's usual code.
       if (!opts.json) console.log(`Stopped following; run ${handle} goes on in the daemon. Follow again: rig seat restart --follow ${handle}`);
+      process.exitCode = 130;
       return;
     }
     await new Promise<void>((resolve) => {

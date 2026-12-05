@@ -144,13 +144,14 @@ describe("fleet restart (#3766)", () => {
 
   it("restarts one seat at a time with the run's handle; an unknown on one seat doesn't stop the others", async () => {
     db = createFullTestDb();
-    rig("alpha", [["a.claude", "claude-code"], ["b.claude", "claude-code"], ["c.claude", "claude-code"]]);
+    rig("alpha", [["a.claude", "claude-code"], ["b.claude", "claude-code"], ["c.claude", "claude-code"], ["d.claude", "claude-code"]]);
     seats.set("a-claude@alpha", { fingerprint: "fa", applies: true, outcome: "native_unknown" });
     seats.set("b-claude@alpha", { fingerprint: "fb", applies: true });
     seats.set("c-claude@alpha", { fingerprint: "fc", applies: false });
-    const planned = await planFleet(deps(), { rigs: ["alpha"] });
+    seats.set("d-claude@alpha", { fingerprint: "fd", applies: true });
+    const planned = await planFleet(deps(), { rigs: ["alpha"], caller: "d-claude@alpha" });
     if (!planned.ok) throw new Error(planned.message);
-    const accepted = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: planned.plan.digest, reason: "update" });
+    const accepted = fleetRuns.accept(deps(), { rigs: ["alpha"], caller: "d-claude@alpha", digest: planned.plan.digest, reason: "update" });
     if (!accepted.ok) throw new Error(accepted.message);
     const run = await fleetRuns.settled(accepted.run.handle);
     expect(calls.map((c) => [c.seat, c.fleetRun, c.idleCheck])).toEqual([
@@ -158,7 +159,12 @@ describe("fleet restart (#3766)", () => {
       ["b-claude@alpha", accepted.run.handle, false],
     ]);
     const kinds = Object.fromEntries(run!.results.map((r) => [r.seat, r.kind]));
-    expect(kinds).toEqual({ "a-claude@alpha": "native_unknown", "b-claude@alpha": "restarted", "c-claude@alpha": "nothing_to_change" });
+    expect(kinds).toEqual({ "a-claude@alpha": "native_unknown", "b-claude@alpha": "restarted", "c-claude@alpha": "nothing_to_change",
+      "d-claude@alpha": "not_included" });
+    // The seat left out carries its own command in its detail (the caller note), and no second copy as a recovery.
+    const leftOut = run!.results.find((r) => r.seat === "d-claude@alpha")!;
+    expect(leftOut.detail).toContain("rig seat restart d-claude@alpha --keep-conversation");
+    expect(leftOut.recovery).toBeUndefined();
     const unknown = run!.results.find((r) => r.seat === "a-claude@alpha")!;
     expect(unknown.recovery).toEqual({ step: "check the pane", command: "claude --resume x" });
     expect(run!.results.find((r) => r.seat === "b-claude@alpha")!.verify).toMatchObject({ cutover: "verified", conversation: "same" });
@@ -177,6 +183,8 @@ describe("fleet restart (#3766)", () => {
     const run = await fleetRuns.settled(accepted.ok ? accepted.run.handle : "");
     expect(run).toMatchObject({ outcome: "plan_changed", results: [] });
     expect(run!.plan?.digest).not.toBe(planned.plan.digest);
+    // The plan was read while this run was active; once it has ended it isn't a run to follow.
+    expect(run!.plan!.runs.map((r) => r.handle)).not.toContain(run!.handle);
     expect(calls).toEqual([]);
   });
 
@@ -207,6 +215,7 @@ describe("fleet restart (#3766)", () => {
     const repeat = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: alpha.plan.digest, reason: "update" });
     const repeated = await fleetRuns.settled(repeat.ok ? repeat.run.handle : "");
     expect(repeated!.outcome).toBe("plan_changed");
+    expect(repeated!.plan!.runs.map((r) => r.handle)).not.toContain(repeated!.handle);
     expect(calls.map((c) => c.seat)).toEqual(["a-claude@alpha", "b-claude@beta"]);
   });
 
@@ -226,7 +235,7 @@ describe("fleet restart (#3766)", () => {
     const run = await fleetRuns.settled(accepted.run.handle);
     expect(run!.outcome).toBe("cancelled");
     expect(Object.fromEntries(run!.results.map((r) => [r.seat, [r.kind, r.detail]]))).toEqual({
-      "a-claude@alpha": ["restarted", "restarted"], "b-claude@alpha": ["not_reached", "not reached: cancelled"] });
+      "a-claude@alpha": ["restarted", "restarted"], "b-claude@alpha": ["not_reached", "The run was cancelled before this seat's turn; nothing was done to it."] });
     expect(calls.map((c) => c.seat)).toEqual(["a-claude@alpha"]);
     expect(fleetRuns.cancel(accepted.run.handle)).toMatchObject({ ok: false, code: "nothing_to_cancel" });
   });
@@ -289,6 +298,7 @@ describe("fleet restart (#3766)", () => {
     const view = reconstructFleetRun(db, "fleet-1");
     expect(view).toMatchObject({ reconstructed: true, state: "ended" });
     expect(Object.fromEntries(view!.results.map((x) => [x.seat, x.kind]))).toEqual({ "a-claude@alpha": "restarted", "b-claude@alpha": "native_unknown" });
+    expect(view!.results.find((x) => x.seat === "a-claude@alpha")!.detail).toBe("Restarted by this run (from its restart journal).");
     // Either cause is named: a daemon that kept running forgets runs older than the last ones it keeps.
     expect(view!.message).toMatch(/restarted since, or the run is older than the last 20 it keeps/);
     expect(view!.notKnown).toMatch(/restarted since, or the run is older than the last 20 it keeps/);
