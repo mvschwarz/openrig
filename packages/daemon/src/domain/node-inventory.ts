@@ -1326,7 +1326,8 @@ function psCurrentSeatSession(db: Database.Database, rigId: string, nodeId: stri
     const sessions = db.prepare("SELECT id, node_id AS nodeId, status, resume_type AS resumeType, resume_token AS resumeToken FROM sessions WHERE node_id = ?")
       .all(nodeId) as Session[];
     const source = captured.kind === "resolved" ? captured.session : carried?.nodeId === nodeId ? carried : null;
-    return followCurrentSeatSession(db, sessions, rigId, nodeId, source?.id ?? null, runtime, source?.resumeToken);
+    return followCurrentSeatSession(db, sessions, rigId, nodeId, source?.id ?? null, runtime, source?.resumeToken,
+      snapshot.data.sessions.filter(row => row.nodeId === nodeId).reduce<string | null>((max, row) => max === null || row.id > max ? row.id : max, null));
   } catch {
     return undefined; // a projection read never fails on this forecast
   }

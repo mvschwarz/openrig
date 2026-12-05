@@ -1074,7 +1074,7 @@ describe("RestoreOrchestrator", () => {
     }
 
     it("resumes the stopped fresh conversation, not the one the snapshot names", async () => {
-      const { original, periodic } = freshLaunchWithoutItsSnapshot();
+      const { original, periodic, fresh } = freshLaunchWithoutItsSnapshot();
       expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
       const claude = mockClaudeResume();
       const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
@@ -1083,6 +1083,11 @@ describe("RestoreOrchestrator", () => {
       expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
       expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("before-fresh");
       expect(result.warnings?.join(" ")).toMatch(/predates this seat's current conversation/);
+      // The result itself names what was launched, not only the warning.
+      expect(result.launched?.[0]).toMatchObject({ sourceSessionId: fresh.id,
+        followedCurrentSession: { sessionId: fresh.id, resumeType: "claude_id", nativeId: "the-fresh-conversation" } });
+      expect(result.launched?.[0]?.resultSessionId).toBeTruthy();
+      expect(result.launched?.[0]?.resultSessionId).not.toBe(fresh.id);
     });
 
     it("resumes it after a periodic snapshot taken while it was stopped", async () => {
@@ -1186,6 +1191,31 @@ describe("RestoreOrchestrator", () => {
       await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "successor") })
         .launchSingleNode(original.rigId, "worker");
       expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["successor"]));
+    });
+
+    it.each([true, false])("follows a lost session that started after a snapshot naming no occupant, and only then (started after: %s)", async (startedAfter) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: "known-to-the-snapshot" });
+      const node = original.data.nodes[0]!;
+      db.prepare("UPDATE sessions SET status = 'detached' WHERE node_id = ?").run(node.id); // lost, not stopped
+      const down = snapshotCapture.captureSnapshot(original.rigId, "auto-pre-down"); // names no occupant, carries nothing
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(down.id);
+      if (startedAfter) {
+        db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(node.id);
+        const later = sessionRegistry.registerSession(node.id, "r97-later");
+        sessionRegistry.updateResumeToken(later.id, "claude_id", "started-after-the-snapshot");
+        sessionRegistry.updateStatus(later.id, "detached");
+      }
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "started-after-the-snapshot") })
+        .launchSingleNode(original.rigId, "worker");
+      if (startedAfter) {
+        expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["started-after-the-snapshot"]));
+      } else {
+        // The snapshot already knew this lost session and recorded no occupant: the existing decision about earlier history stands.
+        expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+        expect(claude.resume).not.toHaveBeenCalled();
+      }
     });
 
     it("keeps a seat's relaunch_fresh policy", async () => {

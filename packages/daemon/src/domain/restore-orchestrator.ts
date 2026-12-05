@@ -1597,7 +1597,8 @@ export class RestoreOrchestrator {
       const snapshotSource = occupantResolution.kind === "resolved" ? occupantResolution.session
         : snapshotCarry?.nodeId === nodeId ? snapshotCarry : null;
       const follow = followCurrentSeatSession(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
-        snapshotSource?.id ?? null, liveNode.runtime ?? node.runtime, snapshotSource?.resumeToken);
+        snapshotSource?.id ?? null, liveNode.runtime ?? node.runtime, snapshotSource?.resumeToken,
+        data.sessions.filter(row => row.nodeId === nodeId).reduce<string | null>((max, row) => max === null || row.id > max ? row.id : max, null));
       if (follow.kind === "decide") {
         return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
           error: follow.error(node.logicalId, this.freshSeatCommand(rigId, data, node.logicalId)), ...notStarted };
@@ -2022,6 +2023,12 @@ export class RestoreOrchestrator {
       ...(keptPane ? { launchStarted: true as const } : {}),
       // #3253: the provisional shell's notice, unless a replacement retired it and reported its own (the key is set).
       ...(launchResult.processLimits && !("processLimits" in restored) ? { processLimits: launchResult.processLimits } : {}) };
+    if (currentSession) {
+      // The seat's current conversation was launched, not the selected snapshot's: say which, so a reader of the result
+      // (not only its warnings) gets the identity that runs.
+      return { ...checked, sourceSessionId: currentSession.id, resultSessionId: launchResult.session.id,
+        followedCurrentSession: { sessionId: currentSession.id, resumeType: currentSession.resumeType ?? null, nativeId: currentSession.resumeToken ?? null } };
+    }
     return selectedHistory ? { ...checked, sourceSessionId: selectedHistory.historySessionId, resultSessionId: launchResult.session.id,
       ...(compensation.ran ? { compensated: true as const } : {}) } : checked;
   }
