@@ -17,7 +17,7 @@
 //
 // Framing: JSON text frames on one WebSocket, multiplexed by a random id per request or per relayed socket.
 //   home -> machine: req {id, method, path, headers, body?} | cancel {id} | ws-open {id, path, auth?} | ws-data {id, s|b} |
-//                    ws-close {id, code?, reason?} | hello {v, hostId} | ping
+//                    ws-close {id, code?, reason?} | ws-ack {id, n} | hello {v, hostId, flow} | ping
 //   machine -> home: res {id, status, headers, body} | res-err {id, neverConnected} | ws-opened {id} | ws-data {id, s|b} |
 //                    ws-close {id, code, reason} | pong
 // Binary terminal frames (the geometry frame) ride as base64 in `b`.
@@ -60,6 +60,12 @@ const MAX_EARLY_FRAMES = 32;
  *  256 KB/s uplink (C4 production): without it the channel buffered 1.77 MB and quick reads waited up to the 5 s deadline. */
 export const CHANNEL_HIGH_WATER = 256 * 1024;
 export const CHANNEL_LOW_WATER = 64 * 1024;
+/** Credit on a relayed terminal: the home acknowledges each terminal frame as it relays it (ws-ack), and the machine keeps at most this
+ *  many unacknowledged bytes of one terminal's output in flight, end to end. The socket buffers along the path (the machine's, the
+ *  network's, the home's) are then bounded too, so an answer waits behind at most this much terminal output: measured on two TEST
+ *  daemons at 256 KB/s, the high-water mark alone left quick reads waiting up to 5 s behind those buffers. Only when the home says it
+ *  acknowledges (hello `flow: 1`), so a newer machine never stalls on an older home. */
+export const TERMINAL_CREDIT = 128 * 1024;
 /** Statuses a Response may not carry a body with. */
 const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 /** Connection errors meaning the peer's own daemon was never reached (remote-daemon-http.ts NOT_CONNECTED_CODES). */
@@ -113,8 +119,11 @@ class ChannelSocket {
   opened(): void { if (this.readyState === 0) { this.readyState = 1; this.onopen?.({}); } }
   data(frame: Frame): void {
     if (this.readyState !== 1) return;
-    if (typeof frame.s === "string") this.onmessage?.({ data: frame.s });
-    else if (typeof frame.b === "string") { const buf = Buffer.from(frame.b, "base64"); this.onmessage?.({ data: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) }); }
+    let n = 0;
+    if (typeof frame.s === "string") { n = Buffer.byteLength(frame.s); this.onmessage?.({ data: frame.s }); }
+    else if (typeof frame.b === "string") { const buf = Buffer.from(frame.b, "base64"); n = buf.byteLength; this.onmessage?.({ data: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) }); }
+    // Relayed: the machine may send that much more of this terminal (its credit, TERMINAL_CREDIT).
+    if (n > 0) { try { this.channel?.emit({ t: "ws-ack", id: this.id, n }); } catch { /* channel gone */ } }
   }
   ended(code: number, reason: string): void {
     if (this.readyState === 3) return;
@@ -276,7 +285,7 @@ export class ReverseChannelHub {
     const since = this.now();
     this.channels.set(hostId, { channel, ping, since });
     this.history.set(hostId, { lastConnectedAt: since });
-    channel.emit({ t: "hello", v: 1, hostId });
+    channel.emit({ t: "hello", v: 1, hostId, flow: 1 });
     return channel;
   }
 
@@ -486,11 +495,13 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
     let ended = false;
     let idle: ReturnType<typeof setTimeout> | null = null;
     const inflight = new Map<string, AbortController>();
-    const locals = new Map<string, { socket: WsClient; early: string[]; paused: boolean }>();
+    const locals = new Map<string, { socket: WsClient; early: string[]; paused: boolean; inflight: number }>();
+    let credit = false;   // the home acknowledges relayed terminal frames (hello flow: 1)
+    const mayRead = (l: { inflight: number }) => ws.bufferedAmount <= CHANNEL_LOW_WATER && (!credit || l.inflight <= TERMINAL_CREDIT / 2);
     // Resumes paused terminal reads once the channel has drained below the low-water mark.
     const drain = setInterval(() => {
-      if (ended || ws.bufferedAmount > CHANNEL_LOW_WATER) return;
-      for (const l of locals.values()) if (l.paused) { l.paused = false; try { l.socket.resume(); } catch { /* closing */ } }
+      if (ended) return;
+      for (const l of locals.values()) if (l.paused && mayRead(l)) { l.paused = false; try { l.socket.resume(); } catch { /* closing */ } }
     }, 25);
     drain.unref?.();
     let ws: WebSocket;
@@ -567,14 +578,16 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
       if (!allowed.ok) { send({ t: "ws-close", id, code: 4403, reason: "refused" }); return; }
       let socket: WsClient;
       try { socket = new WsClient(`${localWsBase}${allowed.path}`, { headers: typeof frame.auth === "string" ? { Authorization: frame.auth } : {} }); } catch { send({ t: "ws-close", id, code: 4503, reason: "unavailable" }); return; }
-      const entry = { socket, early: [] as string[], paused: false };
+      const entry = { socket, early: [] as string[], paused: false, inflight: 0 };
       locals.set(id, entry);
       let closedSent = false;
       const closeOnce = (code: number, reason: string) => { if (closedSent) return; closedSent = true; locals.delete(id); send({ t: "ws-close", id, code, reason }); };
       socket.on("open", () => { send({ t: "ws-opened", id }); while (entry.early.length) socket.send(entry.early.shift()!); });
       socket.on("message", (data: Buffer, isBinary: boolean) => {
-        send(isBinary ? { t: "ws-data", id, b: Buffer.from(data).toString("base64") } : { t: "ws-data", id, s: Buffer.from(data).toString("utf8") });
-        if (!entry.paused && ws.bufferedAmount > CHANNEL_HIGH_WATER) { entry.paused = true; socket.pause(); }
+        const bytes = Buffer.from(data);
+        send(isBinary ? { t: "ws-data", id, b: bytes.toString("base64") } : { t: "ws-data", id, s: bytes.toString("utf8") });
+        entry.inflight += bytes.byteLength;
+        if (!entry.paused && (ws.bufferedAmount > CHANNEL_HIGH_WATER || (credit && entry.inflight > TERMINAL_CREDIT))) { entry.paused = true; socket.pause(); }
       });
       socket.on("error", () => { closeOnce(4503, "unavailable"); });
       socket.on("close", (code: number, reason: Buffer) => { closeOnce(code === 1005 || code === 1006 ? 4503 : code, Buffer.from(reason ?? "").toString("utf8")); });
@@ -586,7 +599,15 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
       let frame: Frame;
       try { frame = JSON.parse(typeof e.data === "string" ? e.data : Buffer.from(e.data as ArrayBuffer).toString("utf8")) as Frame; } catch { return; }
       switch (frame.t) {
-        case "hello": delivered = true; opts.onEvent?.({ kind: "open" }); return;
+        case "hello": delivered = true; credit = frame.flow === 1; opts.onEvent?.({ kind: "open" }); return;
+        case "ws-ack": {
+          const l = locals.get(String(frame.id));
+          if (l && typeof frame.n === "number") {
+            l.inflight = Math.max(0, l.inflight - frame.n);
+            if (l.paused && mayRead(l)) { l.paused = false; try { l.socket.resume(); } catch { /* closing */ } }
+          }
+          return;
+        }
         case "ping": send({ t: "pong" }); return;
         case "req": void handleRequest(frame); return;
         case "cancel": inflight.get(String(frame.id))?.abort(); inflight.delete(String(frame.id)); return;
