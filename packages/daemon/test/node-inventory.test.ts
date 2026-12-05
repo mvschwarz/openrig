@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { getNodeInventory, getNodeInventoryForAllRigs, getNodeDetail, getNodeInventoryWithContext, getNodeDetailWithContext } from "../src/domain/node-inventory.js";
 import { setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
@@ -642,6 +643,23 @@ describe("Node Inventory Projection", () => {
         const all = getNodeInventoryForAllRigs(db);
         expect(all.get("rig-1")?.find((e) => e.logicalId === "dev.impl")?.lifecycleState).toBe("detached");
         expect(all.get("rig-2")?.find((e) => e.logicalId === "dev.ok")?.lifecycleState).toBe("recoverable");
+      }
+    });
+
+    it("a rig's stopped seats share one launch snapshot selection per inventory build", () => {
+      seedPodAwareRig(db);
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd, pod_id) VALUES ('node-3', 'rig-1', 'dev.qa', 'claude-code', '/project', 'pod-1')").run();
+      seedSession(db, "node-1", "dev-impl@test-rig", { status: "exited" });
+      seedSession(db, "node-3", "dev-qa@test-rig", { status: "exited" });
+      // No snapshot names a running occupant, so each stopped seat falls back to the launch's own selection.
+      const select = vi.spyOn(SnapshotRepository.prototype, "findLatestRestoreUsable");
+      try {
+        getNodeInventory(db, "rig-1");
+        expect(select).toHaveBeenCalledTimes(1);
+        getNodeInventoryForAllRigs(db);
+        expect(select).toHaveBeenCalledTimes(2);
+      } finally {
+        select.mockRestore();
       }
     });
 
