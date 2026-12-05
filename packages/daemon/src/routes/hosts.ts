@@ -54,6 +54,7 @@ import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import { addHostEntry, updateHostEntry, removeHostEntry } from "../domain/hosts/hosts-registry-writer.js";
 import { allRegistryEntries, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
+import { pairedMarkerOf, pairedTokenFileOf, recordPairedToken, removePairedToken } from "../domain/hosts/paired-token.js";
 import { reverseHostUrl, type ReverseChannelHub, type ReverseHostStatus } from "../domain/hosts/reverse-channel.js";
 import { resolveBearer } from "../domain/hosts/remote-daemon-http.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
@@ -185,16 +186,6 @@ function deriveHostId(url: URL): string {
 
 /** The pairing token file this daemon wrote for a host (`secrets/host-<id>.token`), when an entry's bearer_file is exactly that file.
  *  Forget deletes only this file, never a credential file a person pointed an entry at by hand. */
-/** The marker pairing writes beside a token file it created, so Forget can tell that file from one a person pointed an entry at. */
-const pairedMarkerOf = (tokenFile: string): string => `${tokenFile}.paired`;
-
-function pairingTokenFileOf(entry: { id: string; bearer_file?: string }): string | null {
-  if (typeof entry.bearer_file !== "string") return null;
-  const own = join(getOpenRigHome(), "secrets", `host-${entry.id}.token`);
-  // The path alone isn't ownership: a hand-written entry may name the same path (the reference shows that form).
-  return resolve(entry.bearer_file) === resolve(own) && existsSync(pairedMarkerOf(own)) ? own : null;
-}
-
 export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult; reverseHub?: ReverseChannelHub | null }): Hono {
   const router = new Hono();
   const bearerToken = opts?.bearerToken ?? null;
@@ -757,11 +748,12 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     }
     // Forget, finished: a machine that dials in loses its live channel at once (its next dial is refused, the entry being gone), and
     // the token file pairing wrote for this id goes too, so pairing the same machine again starts clean (pairing creates that file
-    // exclusively). Only that file: a credential file someone pointed an entry at by hand is theirs, and stays.
+    // exclusively). Only that file, and only while it still holds the bytes pairing wrote (paired-token.ts): a credential file someone
+    // pointed an entry at by hand, or put at that path in place of pairing's, is theirs, and stays.
     opts?.reverseHub?.forget(id.trim());
-    const tokenFile = pairingTokenFileOf(res.entry as { id: string; bearer_file?: string });
+    const tokenFile = pairedTokenFileOf(res.entry as { id: string; bearer_file?: string }, getOpenRigHome());
     let tokenFileRemoved = false;
-    if (tokenFile) { try { rmSync(tokenFile, { force: true }); rmSync(pairedMarkerOf(tokenFile), { force: true }); tokenFileRemoved = true; } catch { /* reported below */ } }
+    if (tokenFile) { try { removePairedToken(tokenFile); tokenFileRemoved = true; } catch { /* reported below */ } }
     return c.json({ ok: true, entry: res.entry, path: res.path, wasSelected: id.trim() === selectedHost(c), ...(tokenFile ? { tokenFileRemoved } : {}) });
   });
 
@@ -957,7 +949,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     }
     // Ownership, recorded as part of pairing: Forget removes this token file only while its marker says pairing created it. Without the
     // marker the pairing isn't finished: the token this attempt created (exclusively, above) goes, and nothing is added.
-    try { writeFileSync(pairedMarkerOf(tokenPath), "", { mode: 0o600 }); } catch (err) {
+    try { recordPairedToken(tokenPath); } catch (err) {
       rmSync(tokenPath, { force: true });
       clientPairs.delete(c.req.param("pairId"));
       return c.json({ error: "pair_token_write_failed", message: `the pairing's ownership marker couldn't be written: ${(err as Error).message}` }, 500);
