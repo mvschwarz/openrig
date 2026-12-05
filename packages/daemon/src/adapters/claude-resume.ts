@@ -360,6 +360,7 @@ export class ClaudeResumeAdapter {
           paneCommand: finalCommand,
           paneContent: finalScreen,
           claudeResumeIdentityVerified: true,
+          claudeAutoIdentityVerified: true,
         });
         if (verifiedProbe.status === "resumed") {
           // The process this check proved is the launch's record of what it started; the caller

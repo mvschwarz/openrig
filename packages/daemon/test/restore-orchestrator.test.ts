@@ -65,6 +65,7 @@ import { deriveRestoreAttemptReceipt } from "../src/domain/restore-attempt-recei
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { SeatAttentionReconciler } from "../src/domain/seat-attention-reconciler.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import * as nativeResumeProbe from "../src/domain/native-resume-probe.js";
 
 function setupDb(): Database.Database {
   return createFullTestDb();
@@ -7118,6 +7119,33 @@ describe("RestoreOrchestrator", () => {
       expect(db.prepare("SELECT * FROM events WHERE type = 'restore.outcome_reconciled'").all()).toHaveLength(1);
       expect(tmux.sendKeys).not.toHaveBeenCalled();
       expect(tmux.sendText).not.toHaveBeenCalled();
+    });
+
+    it("forwards verified process identity as Claude auto-mode proof during restore reconciliation", async () => {
+      const probeSpy = vi.spyOn(nativeResumeProbe, "assessNativeResumeProbe");
+      const tmux = mockTmuxForReconciler();
+      vi.mocked(tmux.hasSession).mockResolvedValue(true);
+      vi.mocked(tmux.getPaneCommand).mockResolvedValue("2.1.310");
+      vi.mocked(tmux.capturePaneContent).mockResolvedValue([
+        "Restored conversation",
+        "❯",
+        "⏵⏵ auto mode on (shift+tab to cycle)",
+      ].join("\n"));
+      const seeded = seedFailedAttempt({ restoreOutcome: "attention_required", withResumeToken: true });
+
+      const result = await createOrchestrator({
+        tmux,
+        listProcesses: async () => managedClaudeRows("tok-abc-123"),
+      }).reconcileNodeRuntimeTruth(seeded.rig.id, seeded.nodeId);
+
+      expect(result).toMatchObject({ ok: true, to: "operator_recovered" });
+      expect(probeSpy).toHaveBeenCalledWith(expect.objectContaining({
+        runtime: "claude-code",
+        paneCommand: "2.1.310",
+        claudeResumeIdentityVerified: true,
+        claudeAutoIdentityVerified: true,
+      }));
+      probeSpy.mockRestore();
     });
 
     it.each(["background", "ambiguous", "argv-lookalike", "missing-metadata"].flatMap((failure) =>
