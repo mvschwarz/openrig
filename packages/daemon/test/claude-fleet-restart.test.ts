@@ -301,7 +301,9 @@ describe("fleet restart (#3766)", () => {
     expect(view!.results.find((x) => x.seat === "a-claude@alpha")!.detail).toBe("Restarted by this run (from its restart journal).");
     // Either cause is named: a daemon that kept running forgets runs older than the last ones it keeps.
     expect(view!.message).toMatch(/restarted since, or the run is older than the last 20 it keeps/);
-    expect(view!.notKnown).toMatch(/restarted since, or the run is older than the last 20 it keeps/);
+    // Said once, in the message: notKnown says only what isn't known.
+    expect(view!.notKnown).not.toMatch(/doesn't hold this run/);
+    expect(view!.notKnown).toMatch(/^Results for seats that weren't restarted/);
     expect(reconstructFleetRun(db, "fleet-unknown")).toBeNull();
     expect(calls).toEqual([]);
   });

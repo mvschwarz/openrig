@@ -631,6 +631,7 @@ export function reconstructFleetRun(db: Database.Database, handle: string): Flee
     handle, digest: "", state: "ended", acceptedAt: rows[0]!.created_at, current: null, cancelRequested: false, waitingBehind: null,
     reason, waitForIdle: null, outcome: null, results: [...bySeat.values()], reconstructed: true,
     message: `${NOT_HELD} Shown from the seats' restart journals only. The run didn't resume and nothing was retried.`,
-    notKnown: `${NOT_HELD} Results for seats that weren't restarted (plan refusals, idle-wait skips, cancellations, seats not reached) and the run's progress were held in its memory only, so they aren't known here. A restarted seat's result is in its own restart journal, marked with this run's handle.`,
+    // The message already says why the run isn't held; this says only what that leaves unknown.
+    notKnown: `Results for seats that weren't restarted (plan refusals, idle-wait skips, cancellations, seats not reached) and the run's progress were held in its memory only, so they aren't known here. A restarted seat's result is in its own restart journal, marked with this run's handle.`,
   };
 }
