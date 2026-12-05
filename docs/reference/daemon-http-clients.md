@@ -46,6 +46,7 @@ in the case named:
 | `routeTimings` | With `eventLoop`, for the routes the recorder names only: `GET /api/ps`, `GET /api/rigs`, `GET /api/rigs/summary`, `GET /api/rigs/:id/graph` and `GET /api/rigs/:id/nodes`. For each, `lastMs` is the duration of the last observed request, and `maxMs` and `count` accumulate since the daemon started. A route with no request yet has no entry. |
 | `slowOperations` | When the slow-operation recorder runs. |
 | `bind` | The bind plan: `mode` (`explicit` or `default`), `hosts` (the addresses bound), `tailscaleDetected`, and `ignoredRoutingHost` when a routing value was ignored. |
+| `listeners` | The daemon's HTTP sockets as bound, each with `address` and `port`. The guest activity listener isn't included. |
 | `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one. |
 | `terminals` | Whether the daemon reaches its tmux server, from what it last observed (healthz doesn't call tmux). `state` is `ok`, `degraded` (a server doesn't answer) or `unknown` (none observed yet, or a server's last reading couldn't be made); each entry of `servers` has `socket`, `state` (`reachable`, `unreachable`, or `unknown` when the return probe couldn't be read: not held, with the loss it was watching in `lastLoss`), `since` (when that state began), `lastCheckedAt`, `transitions`, and in `cause` the tmux diagnostic while unreachable or why the reading is unknown. `status` stays `"ok"`: the daemon is up even when its terminals can't be reached. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
@@ -95,6 +96,18 @@ By default, the daemon binds to loopback and the tailnet address when Tailscale 
 bind (`rig daemon start --host`, the file's `daemon.host` setting or `OPENRIG_BIND_HOST`) can expose it on
 other networks. Startup requires a non-empty operator bearer token for an explicit bind outside loopback and
 tailnet (including hostnames that resolve outside them). Satisfying that startup check does not add bearer checks to other routes.
+
+**Keep the daemon off the internet.** Anyone who can reach a listener can use every route that checks neither token,
+such as `/api/queue`, `/api/files` and `/api/config`. Keep the default binds, and use Tailscale ACLs to decide which
+machines reach the tailnet address. When the daemon listens on a public address, or on `0.0.0.0` or `::` on a machine
+with a public interface address, `rig doctor` (check `daemon_exposure`), `rig daemon status` and the daemon's log at
+startup say so and name the address. The log does the same for the guest activity listener when
+`OPENRIG_GUEST_ACTIVITY_HOST` widens it, because `/healthz` doesn't report that listener. To fix it, run
+`rig config reset daemon.host` (or `rig config set daemon.host 127.0.0.1` for this machine only), unset
+`OPENRIG_BIND_HOST` (or `OPENRIG_GUEST_ACTIVITY_HOST`) where the daemon starts, then restart the daemon. These checks
+read address ranges only. Firewalls, NAT and port forwards aren't visible to them, and a tunnel or reverse proxy
+(cloudflared, Tailscale Serve or Funnel, `ssh -R`) delivers outside traffic from loopback, so a clean result doesn't
+show that the internet can't reach the daemon.
 
 The `/api/transcripts` routes (`GET /api/transcripts/<session>/tail`, `/grep` and `/full`) do not check either
 of these bearer tokens. On the default binds (loopback, and the tailnet address when Tailscale is active),
