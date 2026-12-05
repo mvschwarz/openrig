@@ -8,6 +8,7 @@ import type { ContextUsageStore } from "../context-usage-store.js";
 import { ompProcessInPane, type OmpSeatState } from "../../adapters/omp-seat-protocol.js";
 import { parseSqliteUtcMs } from "../sqlite-time.js";
 import { ProcessCensus } from "../process-census.js";
+import { readRecordedCodexThread, type CodexThreadRecordStore } from "../codex-thread-record.js";
 import {
   resolveIdentityVerifiedClaudeRecord, resolveIdentityVerifiedPiRecord,
   resolveLiveCodexThreadId, readCurrentPiOccupantModel,
@@ -42,6 +43,8 @@ interface Deps {
   codexRollout: (threadId: string, sessionName: string, reporting: boolean) => string | null;
   piRunner: (sessionName: string, runtime?: "pi" | "omp") => PiOccupantRecordInput["runner"];
   ompTuiState?: (sessionName: string) => OmpSeatState | null;
+  /** #4474: the seat's recorded Codex thread per process, read before (and instead of) the log join. */
+  codexThreads?: CodexThreadRecordStore;
   native: CurrentGenerationDeps;
   census: ProcessCensus;
   readAllPaneProcesses?: () => Promise<Map<string, { pid: number | null }> | null>;
@@ -53,7 +56,7 @@ type PendingObservation = {
   recheckOmpWriter?: boolean;
   finish: (pid: number | null, unavailableReason?: string, finalProcesses?: ProcessRow[] | null) => ModelObservation;
 };
-type Selection = { ok: true; path: string; notBeforeMs?: number } | { ok: false; reason: string };
+type Selection = { ok: true; path: string; notBeforeMs?: number } | { ok: false; reason: string; noLogRow?: true };
 type Binding = { tmuxSession: string | null; tmuxPane: string | null };
 /** The verified current Pi runner plus its newest own turn, read with the occupant unchanged throughout. */
 export type CurrentPiRecord = (PiRecordSelection & { ok: true; observation: PiModelObservation }) | { ok: false; reason: string };
@@ -74,7 +77,12 @@ export class CurrentModelReader {
 
   private async select(seat: Seat, native: CurrentGenerationDeps, target = seat.sessionName, reporting = false): Promise<Selection> {
     if (seat.runtime === "codex") {
-      const live = await resolveLiveCodexThreadId(target, native);
+      const records = this.deps.codexThreads;
+      const live = await resolveLiveCodexThreadId(target, records ? { ...native,
+        readThreadIdByPid: (pid, identity, report) => identity
+          ? readRecordedCodexThread(seat.nodeId, { pid, startedAt: identity }, miss => native.readThreadIdByPid(pid, identity, miss), records, report)
+          : native.readThreadIdByPid(pid, identity, report),
+      } : native);
       if (!live.ok) return live;
       const path = this.deps.codexRollout(live.id, seat.sessionName, reporting);
       return path ? { ok: true, path } : { ok: false, reason: "no readable rollout for the live thread" };
@@ -281,12 +289,13 @@ export class CurrentModelReader {
       // apply their existing identity/sidecar checks inside select().
       const reportingNative = { ...native,
         // Reporting never uses the monitor's explicitly legacy, identity-less thread lookup.
-        readThreadIdByPid: (pid: number, identity?: string) => identity
-          ? this.deps.native.readThreadIdByPid(pid, identity) : undefined,
+        readThreadIdByPid: (pid: number, identity?: string, report?: Parameters<CurrentGenerationDeps["readThreadIdByPid"]>[2]) => identity
+          ? this.deps.native.readThreadIdByPid(pid, identity, report) : undefined,
       };
       const seat = { ...node, sessionName, generation };
       const selected = await this.select(seat, reportingNative, binding.tmuxPane, true);
-      if (!selected.ok) return unknown("record-identity-missing-or-ambiguous");
+      // Pruned log rows with no record of this process are reported apart from a real conflict (#4474).
+      if (!selected.ok) return unknown(selected.noLogRow ? "record-identity-no-log-row" : "record-identity-missing-or-ambiguous");
       const fact = this.readFact(node, generation, pid, selected);
       return { pane: binding.tmuxPane, finish: (finalPid, unavailableReason = "pane-unavailable") => {
         // No await after this point: tenure/name/binding are sampled AFTER the final PID lookup.

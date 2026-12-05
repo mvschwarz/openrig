@@ -147,6 +147,31 @@ describe("ResumeMetadataRefresher", () => {
     );
   });
 
+  it("#4474: a gated capture records the seat's process-to-thread binding once, moves it when Codex switches conversation; an identity-less one records none", async () => {
+    const codexThreadOfProcess = vi.fn((): { threadId: string } | null => null);
+    let logged = "019a-thread";
+    const sessionRegistry = {
+      isForkClaimingHeldToken: vi.fn(() => false), updateResumeToken: vi.fn(),
+      codexThreadOfProcess, recordCodexThreadForNode: vi.fn(),
+    } as unknown as SessionRegistry;
+    const rows: Array<{ pid: number; ppid: number; command: string; startedAt?: string }> = [
+      { pid: 900, ppid: 1, command: "-zsh" }, { pid: 901, ppid: 900, command: "codex", startedAt: "Fri Dec  4 17:00:00 2026" }];
+    const refresher = new ResumeMetadataRefresher({ sessionRegistry, tmuxAdapter: mockTmux({ getPanePid: vi.fn(async () => 900) }),
+      listProcesses: () => rows, readCodexThreadIdByPid: (pid) => pid === 901 ? logged : undefined, sleep: async () => {} });
+    const session = { sessionId: "sess-1", nodeId: "node-1", sessionName: "dev-qa@demo-rig", runtime: "codex", resumeType: null, resumeToken: null };
+    await refresher.refresh([session]);
+    expect(sessionRegistry.recordCodexThreadForNode).toHaveBeenCalledWith("node-1", { pid: 901, startedAt: "Fri Dec  4 17:00:00 2026", threadId: "019a-thread", by: "logs" });
+    codexThreadOfProcess.mockReturnValue({ threadId: "019a-thread" });
+    await refresher.refresh([session]);
+    expect(sessionRegistry.recordCodexThreadForNode).toHaveBeenCalledTimes(1);
+    logged = "019b-thread"; // a /new inside the same process
+    await refresher.refresh([session]);
+    expect(sessionRegistry.recordCodexThreadForNode).toHaveBeenLastCalledWith("node-1", expect.objectContaining({ pid: 901, threadId: "019b-thread" }));
+    delete rows[1]!.startedAt;
+    await refresher.refresh([session]);
+    expect(sessionRegistry.recordCodexThreadForNode).toHaveBeenCalledTimes(2);
+  });
+
   it("refreshes missing Codex resume token from a nested wrapper -> vendor codex process tree", async () => {
     const sessionRegistry = {
       isForkClaimingHeldToken: vi.fn(() => false),

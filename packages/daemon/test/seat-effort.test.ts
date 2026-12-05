@@ -264,7 +264,7 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
       },
       inPlaceRestartIo: {
         readProcess: async () => ({ cwd: "/w", exe: "/usr/local/bin/codex", env: { CODEX_HOME: "/scratch/.codex" } }),
-        readThreadId: async () => logsThread,
+        readThreadEvidence: async () => (logsThread ? { thread: logsThread, fullyReadable: true } : { reason: "no_log_row", fullyReadable: true }),
       },
     });
   });
@@ -320,7 +320,7 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
   });
 
   it("attributes native effort only from the conversation the observed process is on", async () => {
-    codexSeat({ authored: "low" });
+    const node = codexSeat({ authored: "low" });
     transcript = file("rollout-a.jsonl", [
       { type: "turn_context", timestamp: at(5), payload: { turn_id: "a1", effort: "low" } },
       { type: "event_msg", timestamp: at(7), payload: { type: "task_complete", turn_id: "a1" } },
@@ -330,14 +330,14 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
     const b = await service.effortReport("dev-codex@eff");
     expect(b).toMatchObject({ emitted: { state: "observed", value: "high" }, observed: { state: "not_verified" } });
     expect((b as { observed: { detail: string } }).observed.detail).toContain("isn't on the conversation recorded");
-    // A fresh Codex names no conversation in argv: its own logs decide.
+    // A fresh Codex names no conversation in argv: its own logs fill the seat's record of the process, once.
     running(`-c model_reasoning_effort="low" -C /w`);
     logsThread = "019b-other";
     expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "not_verified" } });
-    logsThread = "019a-thread";
-    expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "observed", value: "low", outcome: "accepted" } });
+    // #4474: the record is the answer from then on; only the refresher's capture moves it when Codex switches conversation.
     logsThread = undefined;
-    expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "not_verified" } });
+    sessionRegistry.recordCodexThreadForNode(node.id, { pid: 200, startedAt: LSTART, threadId: "019a-thread", by: "logs" });
+    expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "observed", value: "low", outcome: "accepted" } });
   });
 
   it("joins the exact Codex argv after a spaced profile without attributing an option value as the conversation", async () => {
