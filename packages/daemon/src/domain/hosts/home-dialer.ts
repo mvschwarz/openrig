@@ -70,6 +70,7 @@ export class HomeDialer {
     this.running = ac;
     this.current = { state: "connecting", homeUrl: c.homeUrl, hostId: c.hostId, since: this.iso() };
     const onEvent = (e: DialerEvent) => {
+      if (this.running !== ac || ac.signal.aborted) return;
       if (e.kind === "open") this.current = { state: "connected", homeUrl: c.homeUrl, hostId: c.hostId, since: this.iso() };
       else if (e.kind === "closed") {
         const next = this.iso(this.now() + e.delayMs);
@@ -78,11 +79,17 @@ export class HomeDialer {
       }
     };
     void (this.deps.dial ?? runReverseChannelDialer)({ homeUrl: c.homeUrl, hostId: c.hostId, token: this.deps.token, localUrl, signal: ac.signal, idleTimeoutMs: IDLE_MS, onEvent,
-      onSocket: (ws) => { this.socket = ws; } })
+      onSocket: (ws) => { if (this.running === ac && !ac.signal.aborted) this.socket = ws; } })
       .finally(() => { if (this.running === ac) { this.running = null; this.current = { state: "off" }; } });
   }
 
-  stop(): void { this.running?.abort(); this.running = null; this.current = { state: "off" }; }
+  stop(): void {
+    if (this.current.state === "linking") this.lastLink = { outcome: "closed", at: this.iso() };
+    this.running?.abort();
+    this.running = null;
+    this.socket = null;
+    this.current = { state: "off" };
+  }
 
   /** Stops dialing and forgets where home is. */
   remove(): boolean {
@@ -93,26 +100,40 @@ export class HomeDialer {
   }
 
   /** Pairs over the home's attempt connection; on approval saves the file and starts the dialer. Resolves with the outcome. */
-  async link(homeUrl: string, attempt: string): Promise<AttemptDialResult> {
+  link(homeUrl: string, attempt: string): Promise<AttemptDialResult> {
     if (!HOME_URL.test(homeUrl)) throw new Error("the home's address must be an http(s) URL");
     if (!/^[A-Za-z0-9_-]{22}$/.test(attempt)) throw new Error("that isn't an attempt id from the home (22 letters, digits, '-' or '_')");
     if (this.current.state === "linking") throw new Error("already linking; wait for that to finish");
     const localUrl = this.deps.localUrl();
     if (!localUrl) throw new Error("this daemon isn't listening yet");
     this.stop();
+    const ac = new AbortController();
+    this.running = ac;
     this.current = { state: "linking", homeUrl, code: null, since: this.iso() };
-    const result = await (this.deps.attemptDial ?? runAttemptDial)({ homeUrl, attempt, localUrl,
-      onCode: (code) => { if (this.current.state === "linking") this.current = { ...this.current, code }; } });
-    this.lastLink = { outcome: result.outcome, at: this.iso() };
-    this.current = { state: "off" };
-    if (result.outcome === "approved" && result.hostId) {
-      const tmp = `${this.file()}.${randomBytes(4).toString("hex")}.tmp`;
-      writeFileSync(tmp, `${JSON.stringify({ homeUrl, hostId: result.hostId, pairedAt: this.iso() } satisfies DialHomeConfig, null, 2)}\n`, { mode: 0o600 });
-      renameSync(tmp, this.file());
-      this.start();
-    } else {
-      this.start();   // a refused or expired attempt leaves an earlier link, if any, as it was
-    }
-    return result;
+    return (async () => {
+      try {
+        const result = await (this.deps.attemptDial ?? runAttemptDial)({ homeUrl, attempt, localUrl, signal: ac.signal,
+          onCode: (code) => { if (this.running === ac && !ac.signal.aborted && this.current.state === "linking") this.current = { ...this.current, code }; } });
+        // Remove or a newer link owns the state now; this earlier approval must not recreate its saved link.
+        if (this.running !== ac || ac.signal.aborted) return { outcome: "closed" };
+        if (result.outcome === "approved" && result.hostId) {
+          const tmp = `${this.file()}.${randomBytes(4).toString("hex")}.tmp`;
+          writeFileSync(tmp, `${JSON.stringify({ homeUrl, hostId: result.hostId, pairedAt: this.iso() } satisfies DialHomeConfig, null, 2)}\n`, { mode: 0o600 });
+          renameSync(tmp, this.file());
+        }
+        this.lastLink = { outcome: result.outcome, at: this.iso() };
+        this.running = null;
+        this.current = { state: "off" };
+        this.start(); // A refused attempt leaves an earlier saved link as it was.
+        return result;
+      } catch (error) {
+        if (this.running !== ac || ac.signal.aborted) return { outcome: "closed" };
+        this.running = null;
+        this.lastLink = { outcome: "failed", at: this.iso() };
+        this.current = { state: "off" };
+        this.start();
+        throw error;
+      }
+    })();
   }
 }

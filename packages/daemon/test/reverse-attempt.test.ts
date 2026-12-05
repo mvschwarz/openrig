@@ -103,7 +103,7 @@ describe("pairing over an attempt connection", () => {
     const a = await newAttempt("mini");
     const d = dialer();
     const linking = d.link(`http://127.0.0.1:${homePort}`, a);
-    await until(() => d.status().state === "linking" && (d.status() as { code: string | null }).code !== null);
+    await until(() => d.status().state === "linking" && (d.status() as { code: string | null }).code !== null && attempts.get(a)?.code !== undefined);
     expect((d.status() as { code: string }).code).toBe(attempts.get(a)?.code);
     expect(handedOver).toEqual([]);                       // nothing crossed before the person decided
     const pairId = `00000000-0000-4000-8000-${String(Number(attempts.get(a)!.code) - 100000).padStart(12, "0")}`;
