@@ -113,7 +113,12 @@ export interface ClaudeRestartTarget {
 
 export type ClaudeRestartRefusalCode =
   | "pane_unverified" | "pane_shape_unknown" | "resume_binding_unverified" | "launch_unreadable"
-  | "restart_in_progress" | "relaunch_unavailable" | "tmux_probe_failed" | "plan_required" | "plan_changed";
+  | "restart_in_progress" | "relaunch_unavailable" | "tmux_probe_failed" | "plan_required" | "plan_changed"
+  /** #3766 fleet, idle-only mode: the seat's pane didn't read idle under the lease; nothing was stopped. */
+  | "not_idle";
+
+/** #3766 fleet, idle-only mode: one pane-only readiness observation, taken under the seat's lifecycle lease. */
+export interface FleetIdleCheck { idle: boolean; state: string; detail: string }
 
 export interface ClaudeRestartRefusal { ok: false; code: ClaudeRestartRefusalCode; message: string; guidance?: string; detail?: unknown; plan?: ClaudeRestartReport }
 
@@ -275,7 +280,12 @@ export class ClaudeInPlaceRestart {
 
   /** Under the caller's lifecycle lease: re-observe, compare with the plan the CLI showed, then restart once. */
   async execute(target: ClaudeRestartTarget, input: { reason: string; operator: string | null; seenStartedSeq: number;
-    fingerprint: string | null; restartAnyway: boolean }): Promise<ClaudeRestartReport | ClaudeRestartRefusal> {
+    fingerprint: string | null; restartAnyway: boolean;
+    /** #3766 fleet: the run this restart is part of, recorded on its events. */
+    fleetRun?: string;
+    /** #3766 fleet, idle-only mode: checked after the plan comparison, before any effect. A single-seat restart passes
+     *  none: there, activity is shown for the operator's judgment, not refused. */
+    idleCheck?: () => Promise<FleetIdleCheck> }): Promise<ClaudeRestartReport | ClaudeRestartRefusal> {
     const observed = await this.observe(target, input.seenStartedSeq);
     if ("code" in observed) return observed;
     const { report } = observed;
@@ -293,12 +303,23 @@ export class ClaudeInPlaceRestart {
     if (!report.change.applies && !input.restartAnyway) {
       return { ...report, outcome: "nothing_to_change", message: "Nothing to change; the seat was not restarted." };
     }
+    if (input.idleCheck) {
+      // The pane, not the hook: a draft typed since the turn ended is seen. Text typed after this reading isn't (as with
+      // the fingerprint check).
+      let check: FleetIdleCheck;
+      try { check = await input.idleCheck(); } catch (error) { check = { idle: false, state: "unknown", detail: error instanceof Error ? error.message : String(error) }; }
+      if (!check.idle) {
+        return { ok: false, code: "not_idle", plan: { ...report, message: "The plan now." }, detail: check,
+          message: `The seat's pane read ${check.state}, not idle, under its lease (${check.detail}); nothing was stopped.` };
+      }
+    }
+    const fleet = input.fleetRun ? { fleetRun: input.fleetRun } : {};
     const { sessionName, seat } = target;
     this.persist({
       type: RESTART_STARTED, runtime: "claude-code", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
       pane: report.pane, paneShape: report.paneShape, oldPid: observed.top.pid, oldStartedAt: observed.top.startedAt ?? null,
       conversationId: report.conversation.requested, fingerprint: report.fingerprint, restartAnyway: input.restartAnyway,
-      reason: input.reason.trim(), operator: input.operator,
+      reason: input.reason.trim(), operator: input.operator, ...fleet,
     });
     // From here every exit records a result, a throw included: a started restart with no result refuses later ones.
     const progress: Progress = { stage: "stop", paneHeld: undefined };
@@ -334,7 +355,7 @@ export class ClaudeInPlaceRestart {
       newPid: result.newProcess?.pid ?? null, newStartedAt: result.newProcess?.startedAt ?? null,
       conversationId: report.conversation.requested, executable: observed.executable, targetVersion: report.versions.target.value,
       settings: report.settings.map((s) => ({ name: s.name, result: s.result, composed: s.composed })),
-      paneHeld: !!result.paneHeld, finishedAt: this.now().toISOString(),
+      paneHeld: !!result.paneHeld, finishedAt: this.now().toISOString(), ...fleet,
     });
     return result;
   }

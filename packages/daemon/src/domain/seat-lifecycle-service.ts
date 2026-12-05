@@ -65,7 +65,7 @@ import {
 } from "./seat-restart-in-place.js";
 import {
   ClaudeInPlaceRestart, type ClaudeRestartIo, type ClaudeRestartRefusal, type ClaudeRestartReport, type ClaudeRestartTarget,
-  type ClaudeRestartVerifyResult, type InPlaceClaudeLauncher,
+  type ClaudeRestartVerifyResult, type FleetIdleCheck, type InPlaceClaudeLauncher,
 } from "./claude-restart-in-place.js";
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
@@ -241,6 +241,14 @@ export interface SeatRefusal {
   /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. */
   retryable?: boolean;
   processLimits?: SeatProcessLimitsProblem;
+}
+
+/** #3766 fleet: what a fleet run adds to one Claude seat's restart. A single-seat restart passes neither. */
+export interface FleetRestartOptions {
+  /** The run's handle, recorded on the seat's restart events so a later per-seat result can't pass for this run's. */
+  fleetRun?: string;
+  /** Idle-only mode: one pane-only readiness reading under the lease, after the plan comparison and before any effect. */
+  idleCheck?: () => Promise<FleetIdleCheck>;
 }
 
 export type RestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | ClaudeRestartReport | ClaudeRestartRefusal | SeatRefusal;
@@ -2415,9 +2423,9 @@ export class SeatLifecycleService {
   restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string; codexOnly: true }): Promise<CodexRestartInPlaceResult>;
   restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string;
     /** #3766, Claude seats: the plan the CLI showed, and whether to restart when there's nothing to change. */
-    fingerprint?: string | null; restartAnyway?: boolean }): Promise<RestartInPlaceResult>;
+    fingerprint?: string | null; restartAnyway?: boolean } & FleetRestartOptions): Promise<RestartInPlaceResult>;
   async restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string;
-    fingerprint?: string | null; restartAnyway?: boolean; codexOnly?: boolean }): Promise<RestartInPlaceResult> {
+    fingerprint?: string | null; restartAnyway?: boolean; codexOnly?: boolean } & FleetRestartOptions): Promise<RestartInPlaceResult> {
     if (!input.plan) {
       const required = this.requireReason(input.reason ?? "");
       if (required) return required;
@@ -2481,7 +2489,7 @@ export class SeatLifecycleService {
   /** #3766: a Claude seat's in-place restart. The plan is read-only; a restart takes the plan's fingerprint and runs
    *  under the seat's lifecycle lease, where the plan is observed again and compared before any effect. */
   private async restartClaudeInPlace(resolved: ResolvedSeat, input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null;
-    fingerprint?: string | null; restartAnyway?: boolean }, gone: <T>(r: T | SeatRefusal) => T | SeatRefusal): Promise<RestartInPlaceResult> {
+    fingerprint?: string | null; restartAnyway?: boolean } & FleetRestartOptions, gone: <T>(r: T | SeatRefusal) => T | SeatRefusal): Promise<RestartInPlaceResult> {
     const prepared = this.claudeRestarter();
     if ("code" in prepared) return prepared;
     if (input.plan) {
@@ -2494,7 +2502,8 @@ export class SeatLifecycleService {
       const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
       if ("code" in target) return target;
       return prepared.execute(target, { reason: input.reason ?? "", operator: input.operator ?? null, seenStartedSeq,
-        fingerprint: input.fingerprint ?? null, restartAnyway: input.restartAnyway === true });
+        fingerprint: input.fingerprint ?? null, restartAnyway: input.restartAnyway === true,
+        ...(input.fleetRun ? { fleetRun: input.fleetRun } : {}), ...(input.idleCheck ? { idleCheck: input.idleCheck } : {}) });
     };
     const guard = this.tmuxAdapter.deliveryGuard;
     return guard && !guard.ownsLifecycle(resolved.nodeId) ? guard.lifecycle([resolved.nodeId], run) : run();
