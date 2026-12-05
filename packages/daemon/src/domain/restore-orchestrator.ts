@@ -1592,8 +1592,9 @@ export class RestoreOrchestrator {
       ? data.periodicResumeSourcesByNode?.[nodeId] : undefined;
     // The seat's current session, when the snapshot's choice (its occupant, else its carried source) predates it.
     let currentSession: Session | undefined;
+    // A carried source that names another agent is a contradictory record: its own decision below stands.
     if (opts?.followCurrentSession && !selectedHistory && !freshRequested && liveNode?.id === nodeId
-      && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible") {
+      && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible" && !(snapshotCarry && snapshotCarry.nodeId !== nodeId)) {
       const snapshotSource = occupantResolution.kind === "resolved" ? occupantResolution.session
         : snapshotCarry?.nodeId === nodeId ? snapshotCarry : null;
       const follow = followCurrentSeatSession(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,

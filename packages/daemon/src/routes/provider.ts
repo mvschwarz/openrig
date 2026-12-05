@@ -141,7 +141,7 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
       if (sessionRegistry && selection.mode === "automatic" && (node?.restorePolicy ?? "resume_if_possible") === "resume_if_possible") {
         const captured = resolveActiveSnapshotSession(snapshot.data, nodeId);
         const carriedSource = carry && captured.kind === "none" ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
-        if (captured.kind !== "ambiguous") {
+        if (captured.kind !== "ambiguous" && !(carriedSource && carriedSource.nodeId !== nodeId)) {
           const source = captured.kind === "resolved" ? captured.session : carriedSource?.nodeId === nodeId ? carriedSource : null;
           const follow = followCurrentSeatSession(rigRepo.db, sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
             source?.id ?? null, "claude-code", source?.resumeToken);

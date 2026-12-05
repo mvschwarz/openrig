@@ -1323,6 +1323,7 @@ function psCurrentSeatSession(db: Database.Database, rigId: string, nodeId: stri
     const captured = resolveActiveSnapshotSession(snapshot.data, nodeId);
     if (captured.kind === "ambiguous") return undefined;
     const carried = captured.kind === "none" && carriesDownSeatResumeSources(snapshot.kind) ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
+    if (carried && carried.nodeId !== nodeId) return undefined; // a contradictory carried source keeps the launch's own decision
     const sessions = db.prepare("SELECT id, node_id AS nodeId, status, resume_type AS resumeType, resume_token AS resumeToken FROM sessions WHERE node_id = ?")
       .all(nodeId) as Session[];
     const source = captured.kind === "resolved" ? captured.session : carried?.nodeId === nodeId ? carried : null;
