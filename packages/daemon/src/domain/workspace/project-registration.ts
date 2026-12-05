@@ -213,7 +213,7 @@ export function registerBundleProject(input: ProjectRegistrationInput, opts: { p
     let defaultId = "default";
     const workspaceManifest = nodePath.join(input.workspaceRoot, "project.yaml");
     if (fs.existsSync(workspaceManifest)) {
-      try { defaultId = projectManifestId(parseYaml(fs.readFileSync(workspaceManifest, "utf-8"))) ?? "default"; } catch { /* work-install ignores an unreadable project.yaml too */ }
+      try { defaultId = projectManifestId(parseYaml(fs.readFileSync(workspaceManifest, "utf-8"))) || "default"; } catch { /* work-install ignores an unreadable project.yaml too */ }
     }
     if (defaultId === input.projectId) {
       return {

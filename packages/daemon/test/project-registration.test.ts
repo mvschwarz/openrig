@@ -102,6 +102,14 @@ describe("registerBundleProject", () => {
     expect(entries()[0]).toEqual({ id: "myapp", root: "." });
   });
 
+  it("uses the default ID when the workspace manifest declares an empty ID", () => {
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.writeFileSync(path.join(workspace, "project.yaml"), 'id: ""\n');
+
+    expect(register().status).toBe("registered");
+    expect(readProjectCatalog(catalogPath)?.[0]).toEqual({ id: "default", root: "." });
+  });
+
   it("with no catalog, a workspace project.yaml already using the bundle's id is a conflict and writes nothing", () => {
     fs.mkdirSync(workspace, { recursive: true });
     fs.writeFileSync(path.join(workspace, "project.yaml"), "schema: openrig.project/v0alpha1\nid: openrig\n");

@@ -62,6 +62,16 @@ describe("project-qualified proof scope (#132)", () => {
     expect(body.items[0].text).toContain("Prove legacy.");
     expect(body.warnings[0]).toMatch(/--project/);
   });
+  it("does not write an unqualified judgment to the workspace when a catalog row is invalid", async () => {
+    const f = fixture();
+    write(join(f.workspace, "workspace.yaml"), { projects: [
+      { id: "alpha", root: "alpha", rigs: ["rig"] }, { id: "beta", root: "" },
+    ] });
+    const res = await f.judge("m0/slices/01-t001", {}, f.legacy.slice);
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toBe("workspace_catalog_invalid");
+    expect(fs.existsSync(join(f.legacy.slice, "proof/judgments"))).toBe(false);
+  });
   // Windows filesystems do not permit ':' in a directory name.
   it.skipIf(process.platform === "win32")("resolves a literal colon path in the caller's rig project before a catalog prefix", async () => {
     const f = fixture();

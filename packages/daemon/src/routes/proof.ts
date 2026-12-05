@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { proofSourceObservation } from "../domain/proof/source-watch.js";
 import * as path from "node:path";
 import { ProofPreparations } from "./proof-preparations.js";
@@ -54,7 +54,7 @@ export function proofRoutes(): Hono {
     const value = c.get("sliceIndexer" as never) as SliceIndexer | undefined;
     return value?.isReady() ? value.slicesRoot : null;
   };
-  const target = (c: Parameters<typeof indexer>[0], rawScope: string | undefined, project: unknown, expectedRoot?: unknown, expectedProject?: unknown, expectedMissionsRoot?: unknown, receipt?: unknown) => {
+  const target = (c: Context, rawScope: string | undefined, project: unknown, expectedRoot?: unknown, expectedProject?: unknown, expectedMissionsRoot?: unknown, receipt?: unknown) => {
     const warnings: string[] = [];
     if (project !== undefined && typeof project !== "string") throw new JudgmentError("judgment_invalid", "Project must be a catalog project id");
     if (expectedRoot !== undefined && typeof expectedRoot !== "string") throw new JudgmentError("judgment_invalid", "projectRoot must be the root a prepared read returned");
@@ -93,6 +93,8 @@ export function proofRoutes(): Hono {
           const selected = selectRigProject(projectCatalogPaths(c).catalog, rig);
           if (selected) { id = selected.id; selectedBy = "rig"; }
         } catch (e) {
+          if (c.req.method === "POST" && e instanceof ProjectReadError && e.code === "workspace_catalog_invalid"
+            && (expectedProject === undefined || expectedMissionsRoot === undefined)) throw catalogError(e);
           warnings.push(`Rig project selection failed: ${e instanceof Error ? e.message : String(e)}; using configured workspace. Fix the catalog or select with --project or a project: prefix.`);
         }
       }
