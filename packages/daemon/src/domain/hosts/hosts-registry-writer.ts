@@ -27,6 +27,7 @@ import {
   allRegistryEntries,
   defaultHostRegistryPath,
   isPullReceiverEntry,
+  isReverseEntry,
   loadHostRegistry,
   validateHostRegistry,
   type RegistryEntry,
@@ -178,6 +179,21 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
   const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
   if (writeError) return { ok: false, error: writeError };
   return { ok: true, path, entry, previous };
+}
+
+/** Pairing again selects its newly approved grant, without changing a manually supplied credential file or environment. */
+export function replaceReversePairingCredential(id: string, file: string, path: string = defaultHostRegistryPath()): UpdateHostResult {
+  const loaded = loadExistingForWrite(path);
+  if (!loaded.ok) return loaded;
+  const previous = loaded.existing.find(h => h.id === id);
+  if (!previous || !isReverseEntry(previous)) return { ok: false, error: `host '${id}' is not a machine that dials in` };
+  const { bearer_env: _oldEnv, ...rest } = previous;
+  const updated = { ...rest, bearer_file: file };
+  const validated = validateHostRegistry({ hosts: loaded.existing.map(h => h.id === id ? updated : h) }, path);
+  if (!validated.ok) return { ok: false, error: validated.error };
+  const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
+  if (writeError) return { ok: false, error: writeError };
+  return { ok: true, path, entry: allRegistryEntries(validated.registry).find(h => h.id === id)!, previous };
 }
 
 /** Remove ONE entry — only the registry entry; nothing else is touched. */

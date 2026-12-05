@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:f
 import { join } from "node:path";
 import type { Context, Hono, Next } from "hono";
 import { constantTimeEqual } from "../../middleware/auth-bearer-token.js";
-import { addHostEntry } from "./hosts-registry-writer.js";
+import { addHostEntry, replaceReversePairingCredential } from "./hosts-registry-writer.js";
 import { allRegistryEntries, loadHostRegistry, defaultHostRegistryPath, isReverseEntry } from "./hosts-registry-reader.js";
 import type { ChannelWire, ReverseChannelHub } from "./reverse-channel.js";
 import { getOpenRigHome } from "../../openrig-compat.js";
@@ -43,14 +43,20 @@ export class ReverseAttempts {
     this.attempts.set(id, a);
     return a;
   }
-  get(id: string): Attempt | undefined { return this.attempts.get(id); }
+  get(id: string): Attempt | undefined {
+    const a = this.attempts.get(id);
+    if (a && this.now() - a.createdAt > ATTEMPT_TTL_MS && ["waiting-for-machine", "asking", "pending"].includes(a.status)) {
+      a.status = "expired"; this.note(a, "attempt expired");
+    }
+    return a;
+  }
 
   /** The machine's connection: accepted once, for an unexpired attempt (constant-time on the id). */
   claim(presented: string): Attempt | null {
     if (!ATTEMPT_ID.test(presented)) return null;
     for (const a of this.attempts.values()) {
       if (constantTimeEqual(presented, a.id)) {
-        if (a.used || this.now() - a.createdAt > ATTEMPT_TTL_MS) return null;
+        if (a.used || this.get(a.id)?.status === "expired") return null;
         a.used = true; this.note(a, "machine connected");
         return a;
       }
@@ -63,26 +69,33 @@ export class ReverseAttempts {
     const key = `attempt-${a.id}`;
     const fetchVia = this.hub.fetchVia(undefined);
     const base = `http://reverse-channel.openrig.invalid/${key}`;
+    const ac = new AbortController();
+    const deadline = setTimeout(() => ac.abort(new Error("attempt expired")), Math.max(0, ATTEMPT_TTL_MS - (this.now() - a.createdAt)));
+    deadline.unref?.();
     try {
+      if (this.get(a.id)?.status === "expired") return;
       a.status = "asking";
-      const r = await fetchVia(`${base}/api/hosts/pair-request`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requester: a.requester }) });
+      const r = await fetchVia(`${base}/api/hosts/pair-request`, { method: "POST", signal: ac.signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ requester: a.requester }) });
       const j = (await r.json().catch(() => ({}))) as { pairId?: string; code?: string; error?: string; message?: string };
       if (r.status !== 200 || !j.pairId) { a.status = "failed"; a.why = j.message ?? j.error ?? `pair-request ${r.status}`; this.note(a, `asked: ${a.why}`); return; }
       a.code = j.code; a.status = "pending"; this.note(a, `asked: code ${j.code}`);
       while (this.now() - a.createdAt <= ATTEMPT_TTL_MS) {
         await new Promise((res) => setTimeout(res, this.deps.pollMs ?? POLL_MS));
-        const p = await fetchVia(`${base}/api/hosts/pair-request/${encodeURIComponent(j.pairId)}`);
+        if (ac.signal.aborted) throw ac.signal.reason;
+        const p = await fetchVia(`${base}/api/hosts/pair-request/${encodeURIComponent(j.pairId)}`, { signal: ac.signal });
         const s = (await p.json().catch(() => ({}))) as { status?: string; token?: string };
         if (s.status === "pending" || s.status === undefined) continue;
         if (s.status !== "approved" || !s.token) { a.status = s.status === "expired" ? "expired" : "denied"; this.note(a, `decided: ${a.status}`); return; }
         this.note(a, "decided: approved; the token arrived on this read");
+        if (this.now() - a.createdAt > ATTEMPT_TTL_MS) { a.status = "expired"; this.note(a, "attempt expired"); return; }
         this.store(a, s.token);
         return;
       }
       a.status = "expired"; this.note(a, "expired waiting for the decision");
     } catch (e) {
-      a.status = "failed"; a.why = (e as Error).message; this.note(a, `failed: ${a.why}`);
+      a.status = ac.signal.aborted ? "expired" : "failed"; a.why = (e as Error).message; this.note(a, `${a.status}: ${a.why}`);
     } finally {
+      clearTimeout(deadline);
       try { this.hub.channelOf(key)?.emit({ t: "attempt-done", status: a.status, ...(a.status === "approved" ? { hostId: a.hostId } : {}) }); } catch { /* gone */ }
       this.hub.detach(key, 1000, "attempt finished");
     }
@@ -101,7 +114,10 @@ export class ReverseAttempts {
       const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
       writeFileSync(tmp, `${token}\n`, { mode: 0o600, flag: "wx" });
       renameSync(tmp, file);
-      if (!existing) {
+      if (existing) {
+        const changed = replaceReversePairingCredential(a.hostId, file, registryPath);
+        if (!changed.ok) { a.status = "failed"; a.why = changed.error; this.note(a, `entry refused: ${changed.error}`); return; }
+      } else {
         const added = addHostEntry({ id: a.hostId, transport: "reverse", bearer_file: file, notes: `paired over an attempt connection ${new Date(this.now()).toISOString().slice(0, 10)}` }, registryPath);
         if (!added.ok) { a.status = "failed"; a.why = added.error; this.note(a, `entry refused: ${added.error}`); return; }
       }
