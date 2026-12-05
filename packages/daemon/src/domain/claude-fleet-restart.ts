@@ -279,7 +279,8 @@ export async function planFleet(deps: FleetDeps, request: FleetPlanRequest): Pro
     selection: request.runtime ? `Claude Code seats in ${rigWords(selected.rigs, request.allRigs)}` : `Claude Code only, in ${rigWords(selected.rigs, request.allRigs)}`,
     waitForIdle: request.waitForIdle ?? null, caller: caller ? { ...caller, note: callerNote(caller) } : null, rows, otherRuntimeSeats, notes };
   const digest = fleetDigest(body);
-  const selection = request.allRigs ? "--all-rigs" : selected.rigs.map((r) => `--rig ${r.name}`).join(" ");
+  // By id, in the plan's order: a name two rigs share would make the apply refuse what this plan selected.
+  const selection = request.allRigs ? "--all-rigs" : selected.rigs.map((r) => `--rig ${r.id}`).join(" ");
   return { ok: true, plan: { ...body, digest, runs: fleetRuns.summaries(),
     suggestedApply: `rig seat restart ${selection} --keep-conversation --apply ${digest} --reason <text>${request.waitForIdle ? ` --wait-for-idle ${request.waitForIdle}` : ""}` } };
 }

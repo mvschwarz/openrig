@@ -523,6 +523,28 @@ describe("fleet restart (#3766)", () => {
     expect(a.recovery).toEqual({ step: expect.stringMatching(/No single-seat command reaches this seat/) });
   });
 
+  // PR #4488 review, round 4 (4813864334): the suggested apply names the rigs the plan selected by id, in order, so a name
+  // two rigs share doesn't make the apply refuse what the preview selected. An all-rigs preview keeps --all-rigs.
+  it("the suggested apply selects the plan's rigs by id, in order, and plans the same digest", async () => {
+    db = createFullTestDb();
+    const first = rig("alpha", [["a.claude", "claude-code"]]);
+    const twin = rig("alpha", [["b.claude", "claude-code"]]);
+    const beta = rig("beta", [["c.claude", "claude-code"]]);
+    seats.set("a-claude@alpha", { fingerprint: "fa", applies: true });
+    seats.set("b-claude@alpha", { fingerprint: "fb", applies: true });
+    seats.set("c-claude@beta", { fingerprint: "fc", applies: true });
+    const planned = await planFleet(deps(), { rigs: [beta.id, twin.id] });
+    if (!planned.ok) throw new Error(planned.message);
+    expect(planned.plan.suggestedApply).toBe(
+      `rig seat restart --rig ${beta.id} --rig ${twin.id} --keep-conversation --apply ${planned.plan.digest} --reason <text>`);
+    const rigs = [...planned.plan.suggestedApply.matchAll(/--rig (\S+)/g)].map((m) => m[1]!);
+    const again = await planFleet(deps(), { rigs });
+    expect(again.ok && again.plan.digest).toBe(planned.plan.digest);
+    expect(first.id).not.toBe(twin.id);
+    const all = await planFleet(deps(), { allRigs: true });
+    expect(all.ok && all.plan.suggestedApply).toMatch(/^rig seat restart --all-rigs --keep-conversation --apply /);
+  });
+
   it("an archived rig isn't selected by its id any more than by its name", async () => {
     db = createFullTestDb();
     const archived = rig("alpha", [["a.claude", "claude-code"]]);
