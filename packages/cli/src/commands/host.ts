@@ -25,7 +25,7 @@ import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, bearerAuthHeaders, isPullReceiverEntry, type HostEntry, type HttpHostEntry, type RegistryEntry } from "../host-registry.js";
+import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, bearerAuthHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry } from "../host-registry.js";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
 import { DaemonClient, operatorAuthHeaders } from "../client.js";
@@ -659,7 +659,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         return;
       }
       console.log(`Added host '${res.entry.id}' (${res.entry.transport}) to ${res.path}`);
-      printHostNextSteps(res.entry);
+      if (!isReverseEntry(res.entry)) printHostNextSteps(res.entry);
     });
 
   cmd
@@ -825,7 +825,20 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .argument("<id>", "A registered host id")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action((id: string, opts: { json?: boolean }) => {
+    .action(async (id: string, opts: { json?: boolean }) => {
+      // A machine that dials in is forgotten through this daemon, which also closes its live channel at once and deletes the token
+      // file pairing wrote (so pairing it again starts clean). Every other entry is edited here, as before.
+      const loaded = loadHostRegistry();
+      const reverse = loaded.ok ? loaded.registry.reverseHosts?.find((r) => r.id === id.trim()) : undefined;
+      if (reverse) {
+        let r: { status: number; data: { ok?: boolean; error?: string; message?: string; tokenFileRemoved?: boolean; path?: string } };
+        try { r = await new DaemonClient().post("/api/hosts/remove", { id: reverse.id }, { headers: operatorAuthHeaders() }); }
+        catch (err) { console.error(`${(err as Error).message}. Nothing was removed: a machine that dials in is forgotten through this daemon, so its live channel closes too.`); process.exitCode = 1; return; }
+        if (r.status !== 200 || !r.data?.ok) { console.error(r.data?.message ?? r.data?.error ?? `remove failed (HTTP ${r.status})`); process.exitCode = 1; return; }
+        if (opts.json) { console.log(JSON.stringify({ ok: true, entry: reverse, tokenFileRemoved: r.data.tokenFileRemoved ?? false })); return; }
+        console.log(`Forgot '${reverse.id}' (a machine that dials in): its live channel is closed${r.data.tokenFileRemoved ? " and its pairing token file deleted" : ""}. To link it again: rig host dial-home on that machine, with a new attempt from here.`);
+        return;
+      }
       const res = removeHostEntry(id.trim());
       if (!res.ok) {
         console.error(res.error);
@@ -1026,11 +1039,79 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         return;
       }
       console.log(`Paired. Host '${id}' registered (${targetBase}, bearer_file ${tokenPath}).`);
-      if (!isPullReceiverEntry(added.entry)) printHostNextSteps(added.entry);
+      if (!isPullReceiverEntry(added.entry) && !isReverseEntry(added.entry)) printHostNextSteps(added.entry);
     });
 
   // The explicit decision on a pairing request made to THIS host: run by the agent that reads the person's answer, or by
   // a person at a terminal here. One decision per request; the daemon records who made it.
+  // C4: this machine links to a home that can't reach it, and dials that home from then on (this daemon holds the channel).
+  cmd
+    .command("dial-home")
+    .description("Link this machine to a home that can't reach it: this machine dials the home and keeps the link, through restarts")
+    .argument("[home]", "The home's dial address, as its Studio shows it (https://<name>-r.<zone>)")
+    .option("--attempt <id>", "The link attempt the home's Studio made (single use, 10 minutes)")
+    .option("--status", "Show this machine's link to its home")
+    .option("--remove", "Stop dialing and forget the home (the home forgets this machine separately)")
+    .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN)")
+    .option("--json", "JSON output")
+    .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean }) => {
+      type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
+        lastLink?: { outcome: string; at: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean };
+      const client = new DaemonClient();
+      const say = (st: State): string => {
+        switch (st.state) {
+          case "connected": return `Linked to ${st.homeUrl} as '${st.hostId}': connected since ${st.since}.`;
+          case "connecting": return `Linked to ${st.homeUrl} as '${st.hostId}': connecting.`;
+          case "waiting": return `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home (next try ${st.nextDialAt}).`;
+          case "refused": return `Refused by the home (${st.homeUrl}): it no longer holds this machine's token. Link it again with a new attempt from the home's Studio.`;
+          case "no-token": return `Linked to ${st.homeUrl}, but not dialing: this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so it has no grant to present.`;
+          case "linking": return st.code ? `Waiting for approval on this machine: approve pairing code ${st.code} (Studio's Needs you, or rig host approve ${st.code}). The home's Studio shows the same code.` : `Connecting to ${st.homeUrl}…`;
+          default: return st.config ? `Linked to ${st.config.homeUrl}, not dialing right now.` : "This machine isn't linked to a home.";
+        }
+      };
+      try {
+        if (opts.remove) {
+          const r = await client.delete<State>("/api/hosts/dial-home", { headers: operatorAuthHeaders(opts.bearer) });
+          if (r.status !== 200) { console.error(r.data?.message ?? r.data?.error ?? `HTTP ${r.status}`); process.exitCode = 1; return; }
+          console.log(opts.json ? JSON.stringify(r.data) : r.data.removed ? "Stopped dialing and forgot the home. The home still lists this machine until it's forgotten there." : "This machine wasn't linked to a home.");
+          return;
+        }
+        if (opts.status || !homeUrl) {
+          const r = await client.get<State>("/api/hosts/dial-home");
+          console.log(opts.json ? JSON.stringify(r.data) : say(r.data));
+          return;
+        }
+        if (!opts.attempt) { console.error("Give the attempt from the home's Studio: rig host dial-home <home> --attempt <id>"); process.exitCode = 1; return; }
+        const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim() }, { headers: operatorAuthHeaders(opts.bearer) });
+        if (started.status === 401) { console.error("This daemon refused without its operator bearer token. Set OPENRIG_AUTH_BEARER_TOKEN, or pass --bearer <token>."); process.exitCode = 1; return; }
+        if (started.status !== 202) { console.error(started.data?.message ?? started.data?.error ?? `HTTP ${started.status}`); process.exitCode = 1; return; }
+        // Follow it to its end: the person approves the code on this machine; the attempt expires after 10 minutes.
+        let shownCode: string | null = null;
+        const until = Date.now() + 11 * 60_000;
+        for (;;) {
+          const r = await client.get<State>("/api/hosts/dial-home");
+          const st = r.data;
+          if (st.state === "linking") {
+            if (st.code && st.code !== shownCode && !opts.json) { shownCode = st.code; console.log(say(st)); }
+          } else {
+            const outcome = st.lastLink?.outcome ?? "unknown";
+            if (opts.json) console.log(JSON.stringify(st));
+            else if (outcome === "approved") console.log(`Approved. ${say(st)}`);
+            else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."
+              : outcome === "expired" ? "The attempt expired before it was approved. Make a new one in the home's Studio."
+              : `The link didn't complete (${outcome}). If the home's Studio still shows the attempt, try again; otherwise make a new one.`);
+            if (outcome !== "approved") process.exitCode = 1;
+            return;
+          }
+          if (Date.now() > until) { console.error("Still waiting after 11 minutes; check rig host dial-home --status."); process.exitCode = 1; return; }
+          await new Promise((res) => setTimeout(res, 1_500));
+        }
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exitCode = 1;
+      }
+    });
+
   for (const decision of ["approve", "deny"] as const) {
     cmd
       .command(decision)

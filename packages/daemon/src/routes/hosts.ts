@@ -56,6 +56,7 @@ import { addHostEntry, updateHostEntry, removeHostEntry } from "../domain/hosts/
 import { allRegistryEntries, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
 import { reverseHostUrl, type ReverseChannelHub, type ReverseHostStatus } from "../domain/hosts/reverse-channel.js";
 import { resolveBearer } from "../domain/hosts/remote-daemon-http.js";
+import type { HomeDialer } from "../domain/hosts/home-dialer.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { UNATTRIBUTED_ACTOR, type QueueItem, type QueueRepository } from "../domain/queue-repository.js";
 import { askBackRoute } from "../domain/receiver-context.js";
@@ -191,7 +192,7 @@ function pairingTokenFileOf(entry: { id: string; bearer_file?: string }): string
   return resolve(entry.bearer_file) === resolve(own) ? own : null;
 }
 
-export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult; reverseHub?: ReverseChannelHub | null }): Hono {
+export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult; reverseHub?: ReverseChannelHub | null; homeDialer?: HomeDialer | null }): Hono {
   const router = new Hono();
   const bearerToken = opts?.bearerToken ?? null;
   const issued = new Map<string, IssuedPair>();
@@ -207,6 +208,8 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
   router.use("/pair/:pairId", requireAuth);
   router.use("/pair-decision", requireAuth);
   router.use("/:hostId/via/*", requireAuth);
+  router.post("/dial-home", requireAuth);
+  router.delete("/dial-home", requireAuth);
 
   function getRepo(c: { get: (key: string) => unknown }): QueueRepository {
     return c.get("queueRepo" as never) as QueueRepository;
@@ -759,6 +762,28 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     let tokenFileRemoved = false;
     if (tokenFile) { try { rmSync(tokenFile, { force: true }); tokenFileRemoved = true; } catch { /* reported below */ } }
     return c.json({ ok: true, entry: res.entry, path: res.path, wasSelected: id.trim() === selectedHost(c), ...(tokenFile ? { tokenFileRemoved } : {}) });
+  });
+
+  // This machine's own link to its home, when it has one (`rig host dial-home`): its state, linking over an attempt the home's owner
+  // made, and removing it. Linking answers at once and runs in the background: the person approves the pairing code on this machine.
+  router.get("/dial-home", (c) => {
+    const d = opts?.homeDialer;
+    return c.json(d ? { ...d.status(), config: d.config() } : { state: "off", config: null });
+  });
+  router.post("/dial-home", async (c) => {
+    const d = opts?.homeDialer;
+    if (!d) return c.json({ error: "dial_home_unavailable" }, 503);
+    const b = (await c.req.json().catch(() => ({}))) as { homeUrl?: unknown; attempt?: unknown };
+    const homeUrl = typeof b.homeUrl === "string" ? b.homeUrl.trim() : "", attempt = typeof b.attempt === "string" ? b.attempt.trim() : "";
+    let linking: Promise<unknown>;
+    try { linking = d.link(homeUrl, attempt); } catch (e) { return c.json({ error: "bad_link", message: (e as Error).message }, 400); }
+    linking.catch(() => { /* its outcome is in the status */ });
+    await new Promise((r) => setTimeout(r, 50));
+    return c.json(d.status(), 202);
+  });
+  router.delete("/dial-home", (c) => {
+    const d = opts?.homeDialer;
+    return c.json({ ok: true, removed: d ? d.remove() : false });
   });
 
   // A machine that dials in, for this daemon's own clients (the CLI's --host verbs): `<method> /api/hosts/<id>/via/<path>` is sent over
