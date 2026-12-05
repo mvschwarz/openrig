@@ -20,7 +20,7 @@ it("says whether each network gets the fleet inventory, and why not", () => {
     .toBe("\n  fleet inventory: accepted 2026-12-03T19:00:00.000Z (your own network), 5 of 5 machines (4 read whole), 48 seats; next 2026-12-03T19:05:00.000Z");
   expect(inventoryLine({ ...base, state: "accepted", lastAcceptedAt: "2026-12-03T19:00:00.000Z", sent, sharing: { choice: "on", ownAccount: null, mode: "chosen" } }))
     .toContain("accepted 2026-12-03T19:00:00.000Z (you chose to share it), 5 of 5");
-  expect(inventoryLine({ ...base, state: "off", reason: "not_said" }))
+  expect(inventoryLine({ ...base, state: "not_sent", reason: "not_said" }))
     .toBe("\n  fleet inventory: not shared (not chosen, and whether this is a network you own isn't known: not_said); next 2026-12-03T19:05:00.000Z");
   expect(inventoryLine({ ...base, state: "not_shared", reason: "not_own_network" }))
     .toBe("\n  fleet inventory: not shared, and the account holds none of it (not chosen, and this isn't a network you own); next 2026-12-03T19:05:00.000Z");

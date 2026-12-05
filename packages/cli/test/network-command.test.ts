@@ -568,3 +568,35 @@ it("enroll --share-inventory chooses to share, and rig network sharing shows and
   expect(process.exitCode).toBe(1);
   expect(String(err.mock.calls.at(-1)?.[0])).toContain("No enrollment here is 'nope'");
 });
+
+it("rig network sharing names an enrollment as the daemon does: its id, its network's id or handle, then a label only one has", async () => {
+  // Two networks at one site: Alpha's handle is the other's label, and both are labelled "Shared".
+  const nets: Record<string, { id: string; handle: string; label: string }> = {
+    "a.1": { id: "netalpha", handle: "beta", label: "Shared" }, "b.1": { id: "netbeta", handle: "hhbeta", label: "beta" },
+  };
+  const named = async (url: string, init: { method: string; body: string }) => {
+    const path = new URL(url).pathname;
+    const body = JSON.parse(init.body) as { code?: string };
+    const reply = (status: number, json: unknown) => ({ status, json: async () => json });
+    const network = nets[body.code ?? ""];
+    if (path === "/api/connector/enroll" && network) return reply(200, { installation: { id: `inst-${network.id}`, name: "lab" }, key: `oik1_${network.id}_key`, network });
+    return reply(404, { error: "not_found" });
+  };
+  app = routesWith(null, named as never);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", "a.1", ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "enroll", "b.1", ...SITE]);
+  // "beta" is Alpha's handle and Beta's label: the handle wins, as in the daemon.
+  await cli().parseAsync(["node", "rig", "network", "sharing", "beta"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain("rig network sharing beta on");
+  await cli().parseAsync(["node", "rig", "network", "sharing", "Shared"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain("rig network sharing beta on");
+  nets["b.1"]!.label = "Shared";
+  db.prepare("UPDATE network_installations SET network_label = 'Shared'").run();
+  await cli().parseAsync(["node", "rig", "network", "sharing", "Shared"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toContain("names more than one enrollment here");
+});

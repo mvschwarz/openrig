@@ -89,7 +89,7 @@ export function inventoryLine(s: InventoryStatus | undefined): string {
   switch (s.state) {
     case "pending": return "\n  fleet inventory: not sent yet";
     case "accepted": return `\n  fleet inventory: accepted ${s.lastAcceptedAt}${s.sharing?.mode === "own" ? " (your own network)" : s.sharing?.mode === "chosen" ? " (you chose to share it)" : ""}, ${what}${next}`;
-    case "off": return `\n  fleet inventory: not shared${notSharedWhy(s)}${next}`;
+    case "not_sent": return `\n  fleet inventory: not shared${notSharedWhy(s)}${next}`;
     case "not_shared": return `\n  fleet inventory: not shared, and the account holds none of it${notSharedWhy(s)}${next}`;
     case "older": return `\n  fleet inventory: the account already had a newer one${next}`;
     case "unsupported": return `\n  fleet inventory: this account doesn't take it yet; asking again hourly${next}`;
@@ -348,9 +348,16 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       if (choice === undefined) {
         const res = await daemon.get<{ installations?: Installation[]; inventory?: { installations?: InventoryStatus[] } | null }>("/api/network/bindings");
         if (res.status >= 400) return finish(res.status, res.data, opts.json, () => "");
-        const found = (res.data.installations ?? []).filter((i) => i.id === network || i.network?.id === network || i.network?.handle === network || i.network?.label === network);
+        // As the daemon names one: its id here, else its network's id or handle, else a label only one enrollment has.
+        const among = res.data.installations ?? [];
+        const own = among.find((i) => i.id === network);
+        const named = own ? [own] : among.filter((i) => i.network?.id === network || i.network?.handle === network);
+        const labeled = among.filter((i) => i.network?.label === network);
+        const found = named.length === 1 ? named : named.length === 0 && labeled.length === 1 ? labeled : [];
         if (found.length !== 1) {
-          console.error(found.length ? `'${network}' names more than one enrollment here: use its id, which rig network status shows.` : `No enrollment here is '${network}'. rig network status lists them.`);
+          console.error(named.length > 1 || (named.length === 0 && labeled.length > 1)
+            ? `'${network}' names more than one enrollment here: use its id, which rig network status shows.`
+            : `No enrollment here is '${network}'. rig network status lists them.`);
           process.exitCode = 1;
           return;
         }

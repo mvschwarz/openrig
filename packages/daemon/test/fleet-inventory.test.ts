@@ -800,7 +800,7 @@ it("ownership that isn't known shares nothing and reads no machine: an older acc
   for (const [own, reason] of [["unsaid", "not_said"], [503, "unavailable"], ["down", "account_unavailable"]] as const) {
     account.own = own;
     await exp.round();
-    expect(state()).toMatchObject({ state: "off", reason, sharing: { choice: null, ownAccount: null, mode: "unknown" } });
+    expect(state()).toMatchObject({ state: "not_sent", reason, sharing: { choice: null, ownAccount: null, mode: "unknown" } });
     clock += 300_000;
   }
   expect(reads).toBe(0);

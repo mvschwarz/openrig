@@ -319,7 +319,7 @@ export async function buildFleetInventory(deps: FleetInventoryReadDeps): Promise
 export interface InventoryInstallationStatus {
   /** This daemon's id for the enrollment. */
   installation: string;
-  state: "pending" | "accepted" | "older" | "unsupported" | "refused" | "unavailable" | "throttled" | "stopped" | "off" | "not_shared";
+  state: "pending" | "accepted" | "older" | "unsupported" | "refused" | "unavailable" | "throttled" | "stopped" | "not_sent" | "not_shared";
   /** The account's code for a refusal, or this daemon's reason for not sending. */
   reason: string | null;
   lastSentAt: string | null;
@@ -480,7 +480,7 @@ export class FleetInventoryExporter {
           this.settle(installation, at, { state: "stopped", reason: plan.why, sharing }, Number.POSITIVE_INFINITY);
         } else {
           // Ownership isn't known: nothing is sent, and the account is asked again at the next refresh.
-          this.settle(installation, at, { state: "off", reason: plan.why, sharing }, refreshMs);
+          this.settle(installation, at, { state: "not_sent", reason: plan.why, sharing }, refreshMs);
         }
       }
     })();
