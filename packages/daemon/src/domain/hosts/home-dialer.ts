@@ -39,6 +39,7 @@ export class HomeDialer {
   private running: AbortController | null = null;
   private current: DialHomeState = { state: "off" };
   private lastLink: { outcome: string; at: string } | null = null;
+  private socket: WebSocket | null = null;
   constructor(private readonly deps: HomeDialerDeps) {}
   private now() { return (this.deps.now ?? Date.now)(); }
   private iso(t = this.now()) { return new Date(t).toISOString(); }
@@ -51,8 +52,11 @@ export class HomeDialer {
     } catch { return null; }
   }
 
-  status(): DialHomeState & { lastLink?: { outcome: string; at: string } } {
-    return { ...this.current, ...(this.lastLink ? { lastLink: this.lastLink } : {}) };
+  status(): DialHomeState & { lastLink?: { outcome: string; at: string }; bufferedBytes?: number } {
+    // What the channel holds that the home hasn't taken yet (the socket's own send buffer): the measure of a link slower than this
+    // machine's answers.
+    const buffered = this.current.state === "connected" && this.socket ? this.socket.bufferedAmount : undefined;
+    return { ...this.current, ...(this.lastLink ? { lastLink: this.lastLink } : {}), ...(buffered !== undefined ? { bufferedBytes: buffered } : {}) };
   }
 
   /** Starts the dialer from the saved file, if there is one (at daemon start, and after a link). */
@@ -73,7 +77,8 @@ export class HomeDialer {
           : { state: "waiting", homeUrl: c.homeUrl, hostId: c.hostId, nextDialAt: next, failures: e.failures };
       }
     };
-    void (this.deps.dial ?? runReverseChannelDialer)({ homeUrl: c.homeUrl, hostId: c.hostId, token: this.deps.token, localUrl, signal: ac.signal, idleTimeoutMs: IDLE_MS, onEvent })
+    void (this.deps.dial ?? runReverseChannelDialer)({ homeUrl: c.homeUrl, hostId: c.hostId, token: this.deps.token, localUrl, signal: ac.signal, idleTimeoutMs: IDLE_MS, onEvent,
+      onSocket: (ws) => { this.socket = ws; } })
       .finally(() => { if (this.running === ac) { this.running = null; this.current = { state: "off" }; } });
   }
 

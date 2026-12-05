@@ -428,6 +428,8 @@ export interface ReverseDialerOptions {
   idleTimeoutMs?: number;
   /** For the refusal check (tests). */
   fetchImpl?: typeof fetch;
+  /** Hears each channel's socket as it opens, so a caller can report what it has buffered (HomeDialer's status). */
+  onSocket?: (ws: WebSocket | null) => void;
   onEvent?: (e: DialerEvent) => void;
 }
 
@@ -495,6 +497,7 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
       if (ended) return;
       ended = true;
       if (idle) clearTimeout(idle);
+      opts.onSocket?.(null);
       opts.signal.removeEventListener("abort", onAbort);
       // GET reads in flight are abandoned; a POST already handed to this machine's daemon runs to its own end there, and
       // its answer is discarded (the home already reported it unknown). Nothing is kept for the next channel.
@@ -563,7 +566,7 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
       socket.onclose = (e) => { closeOnce(e.code === 1005 || e.code === 1006 ? 4503 : e.code, e.reason); };
     };
 
-    ws.onopen = () => { armIdle(); };
+    ws.onopen = () => { armIdle(); opts.onSocket?.(ws); };
     ws.onmessage = (e) => {
       armIdle();
       let frame: Frame;
