@@ -404,6 +404,13 @@ describe("RestoreOrchestrator", () => {
     return snapshotCapture.captureSnapshot(rig.id, "manual");
   }
 
+  /** Puts the rig's seats in a pod after its snapshots were taken, so `rig launch <rig> <seat>` takes restore's path
+   *  (routes/sessions.ts) and the provider switch forecasts a pod seat's launch. The snapshots keep their legacy nodes. */
+  function inPod(rigId: string): void {
+    db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES (?, ?, 'dev', 'Dev')").run(`pod-${rigId}`, rigId);
+    db.prepare("UPDATE nodes SET pod_id = ? WHERE rig_id = ?").run(`pod-${rigId}`, rigId);
+  }
+
   function updateSnapshotData(snapshot: Snapshot, mutate: (data: any) => void): Snapshot {
     const data = JSON.parse(JSON.stringify(snapshot.data));
     mutate(data);
@@ -935,6 +942,7 @@ describe("RestoreOrchestrator", () => {
     const periodic = snapshotRepo.findLatestRestoreUsable(original.rigId)!;
     expect(periodic.kind).toBe("auto-periodic");
     const worker = original.data.nodes.find(node => node.logicalId === "worker")!;
+    inPod(original.rigId); // a pod seat: its plain launch is restore's (a seat with no pod is forecast by its named snapshot)
     // The provider route's prediction, lent to the switch for one call.
     let lent!: ClaudeSeatRelaunch;
     const app = new Hono();
@@ -947,8 +955,12 @@ describe("RestoreOrchestrator", () => {
     });
     app.route("/api/provider", providerRoutes());
     await app.request("/api/provider/precheck?seat=worker@rig&toAccount=work&tokenFile=%2Ftokens%2Fwork");
-    // This fixture's seats belong to no pod, so the forecast marks it (#4520): the route's plain launch would be a node launch.
-    expect(lent.nextLaunch(original.rigId, worker.id)).toEqual({ snapshotId: periodic.id, resumes: true, via: "periodic-carry", conversation: "carried-conversation", noPod: true });
+    expect(lent.nextLaunch(original.rigId, worker.id)).toEqual({ snapshotId: periodic.id, resumes: true, via: "periodic-carry", conversation: "carried-conversation" });
+    // The same seat with no pod: its plain launch doesn't restore, and its named snapshot doesn't carry, so nothing resumes
+    // the carried conversation, and the forecast says so rather than print a plain launch.
+    db.prepare("UPDATE nodes SET pod_id = NULL WHERE rig_id = ?").run(original.rigId);
+    expect(lent.nextLaunch(original.rigId, worker.id)).toMatchObject({ snapshotId: periodic.id, resumes: false, why: expect.stringContaining("this seat has no pod") });
+    db.prepare("UPDATE nodes SET pod_id = ? WHERE rig_id = ?").run(`pod-${original.rigId}`, original.rigId);
     // Naming that snapshot makes the selection explicit, which turns the carry off, so a pinned launch wouldn't resume.
     expect(snapshotLaunchOutcome(periodic.data, worker.id, "claude-code", "claude-code", false).kind).not.toBe("resume");
     // The plain launch the switch recommends resumes the predicted conversation.
@@ -1202,25 +1214,40 @@ describe("RestoreOrchestrator", () => {
       expect(result.launched?.[0]?.resultSessionId).not.toBe(fresh.id);
     });
 
-    // A normal resume of the same conversation records a newer session row with the snapshot's own native id. A plain launch
-    // follows that row; a named snapshot doesn't follow, and resumes what the snapshot saved, which is the same conversation.
-    it("a named snapshot resumes what it saved, which can be the conversation the seat's newer session holds", async () => {
+    // A seat with no pod is restored only by --snapshot-id, which doesn't follow the seat's newer session. So the switch
+    // forecasts the selected snapshot's own conversation (A) and prints that launch, which resumes A: whether the newer
+    // session holds another conversation (B) or, after a normal resume, the same one. A pod seat keeps following.
+    it.each([["conv-B", "another conversation"], ["conv-A", "the same conversation"]])("a seat with no pod is forecast by its named snapshot, which resumes A, when its newer session holds %s (%s)", async (newer) => {
       const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }], edges: [],
-        resumeType: "claude_id", resumeToken: "conv-shared" });
+        resumeType: "claude_id", resumeToken: "conv-A" });
       const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
       const node = original.data.nodes.find(n => n.logicalId === "worker")!;
       const first = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(node.id) as { id: string };
       sessionRegistry.updateStatus(first.id, "exited");
       await new Promise(resolve => setTimeout(resolve, 2)); // a later session id
       const second = sessionRegistry.registerSession(node.id, "r99-worker");
-      sessionRegistry.updateResumeToken(second.id, "claude_id", "conv-shared");
+      sessionRegistry.updateResumeToken(second.id, "claude_id", newer);
       sessionRegistry.updateStatus(second.id, "exited");
       expect(second.id > first.id).toBe(true);
+      let lent!: ClaudeSeatRelaunch;
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        for (const [key, value] of Object.entries({ rigRepo, snapshotRepo, sessionRegistry,
+          providerService: { precheck: async (_i: unknown, _r: unknown, claudeSeat: ClaudeSeatRelaunch) => { lent = claudeSeat; return { safe: true }; } } })) c.set(key as never, value as never);
+        await next();
+      });
+      app.route("/api/provider", providerRoutes());
+      await app.request("/api/provider/precheck?seat=r99-worker&toAccount=work&tokenFile=%2Ftokens%2Fwork");
+      expect(lent.nextLaunch(original.rigId, node.id)).toEqual({ snapshotId: periodic.id, resumes: true, via: "snapshot", conversation: "conv-A" });
+      inPod(original.rigId);
+      expect(lent.nextLaunch(original.rigId, node.id)).toEqual({ snapshotId: periodic.id, resumes: true, via: "current-conversation", conversation: newer });
+      db.prepare("UPDATE nodes SET pod_id = NULL WHERE rig_id = ?").run(original.rigId);
+      // The launch the switch prints for the seat with no pod: --snapshot-id, through restore, without following.
       const claude = mockClaudeResume();
-      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "conv-shared") })
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "conv-A") })
         .launchSingleNode(original.rigId, "worker", { snapshotId: periodic.id });
       expect(result.launched?.[0]?.status).toBe("resumed");
-      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["conv-shared"]));
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["conv-A"]));
       expect(result.launched?.[0]?.followedCurrentSession).toBeUndefined();
     });
 
@@ -1275,6 +1302,7 @@ describe("RestoreOrchestrator", () => {
       { token: null, recoverable: "detached", resumes: false },
     ])("rig ps and the provider switch's prediction say what the launch then does (id recorded: $resumes)", async ({ token, recoverable, resumes }) => {
       const { original, node } = freshLaunchWithoutItsSnapshot({ token, tickAfterStop: true });
+      inPod(original.rigId); // a pod seat, whose plain launch is restore's
       expect(getNodeInventory(db, original.rigId).find(entry => entry.nodeId === node.id)?.lifecycleState).toBe(recoverable);
       let lent!: ClaudeSeatRelaunch;
       const app = new Hono();

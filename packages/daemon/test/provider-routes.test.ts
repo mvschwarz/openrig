@@ -317,8 +317,7 @@ describe("provider routes", () => {
       });
       const insert = db.prepare("INSERT INTO snapshots(id, rig_id, kind, data, created_at) VALUES (?, ?, 'auto-pre-down', ?, ?)");
       insert.run("snap-a", rig.id, saved("conv-9"), "2026-10-29 10:00:00");
-      // This seat belongs to no pod, so its plain launch is a node launch: the forecast says so (#4520).
-      expect(lent.nextLaunch(rig.id, node.id)).toEqual({ snapshotId: "snap-a", resumes: true, via: "snapshot", conversation: "conv-9", noPod: true });
+      expect(lent.nextLaunch(rig.id, node.id)).toEqual({ snapshotId: "snap-a", resumes: true, via: "snapshot", conversation: "conv-9" });
       // A later snapshot that saved the seat without its conversation is what the launch would use, so it doesn't resume.
       insert.run("snap-b", rig.id, saved(null), "2026-10-29 10:05:00");
       expect(lent.nextLaunch(rig.id, node.id)).toMatchObject({ snapshotId: "snap-b", resumes: false, why: "has no resume token for this seat" });
@@ -326,7 +325,7 @@ describe("provider routes", () => {
     } finally { db.close(); }
   });
 
-  it("a pod-less seat's newer session can hold the same conversation as the snapshot's occupant, and the forecast follows it", async () => {
+  it("a seat with no pod whose newer session holds the snapshot's own conversation is forecast by that snapshot", async () => {
     const { SnapshotCapture } = await import("../src/domain/snapshot-capture.js");
     const { CheckpointStore } = await import("../src/domain/checkpoint-store.js");
     const db = createFullTestDb();
@@ -353,8 +352,8 @@ describe("provider routes", () => {
       });
       app.route("/api/provider", providerRoutes());
       await app.request("/api/provider/precheck?seat=worker@same-conversation-fixture&toAccount=work&tokenFile=%2Ftokens%2Fwork");
-      // The snapshot's own occupant holds conv-shared too, so the named snapshot would resume the same conversation.
-      expect(lent.nextLaunch(rig.id, node.id)).toEqual({ snapshotId: snapshot.id, resumes: true, via: "current-conversation", conversation: "conv-shared", noPod: true });
+      // Only --snapshot-id restores a seat with no pod, and it resumes the snapshot's own occupant: conv-shared, through the snapshot.
+      expect(lent.nextLaunch(rig.id, node.id)).toEqual({ snapshotId: snapshot.id, resumes: true, via: "snapshot", conversation: "conv-shared" });
     } finally { db.close(); }
   });
 
@@ -368,6 +367,9 @@ describe("provider routes", () => {
       const capture = new SnapshotCapture({ db, rigRepo: repo, sessionRegistry: registry, eventBus: events, snapshotRepo: snapshots, checkpointStore: new CheckpointStore(db) });
       const rig = repo.createRig("forecast-current-fixture"), node = repo.addNode(rig.id, "worker", { runtime: "claude-code" });
       const lead = repo.addNode(rig.id, "lead", { runtime: "claude-code" });
+      // Pod seats: a plain launch takes restore's path, which follows the current conversation (a seat with no pod: below).
+      db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES ('pod-f', ?, 'dev', 'Dev')").run(rig.id);
+      db.prepare("UPDATE nodes SET pod_id = 'pod-f' WHERE rig_id = ?").run(rig.id);
       const sibling = registry.registerSession(lead.id, "lead@forecast-current-fixture");
       registry.updateResumeToken(sibling.id, "claude_id", "sibling-conversation"); registry.updateStatus(sibling.id, "running");
       const snapshot = capture.captureSnapshot(rig.id, "auto-periodic");
@@ -397,6 +399,11 @@ describe("provider routes", () => {
         expect(forecast).toMatchObject({snapshotId:snapshot.id,resumes:false,why:expect.stringContaining("stops for a decision")});
         expect(inventory?.lifecycleState).toBe("detached");
       }
+      // The same seat with no pod: only --snapshot-id restores it, and this snapshot recorded it absent, so no launch resumes
+      // its conversation and the switch's existing check says so (as 0.7.29 did), instead of printing a plain launch.
+      db.prepare("UPDATE nodes SET pod_id = NULL WHERE rig_id = ?").run(rig.id);
+      expect(lent.nextLaunch(rig.id, node.id)).toMatchObject({ snapshotId: snapshot.id, resumes: false,
+        why: expect.stringContaining("this seat has no pod: only a launch with --snapshot-id restores it") });
     } finally { db.close(); }
   });
 

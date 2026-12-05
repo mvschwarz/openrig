@@ -112,9 +112,9 @@ export interface ClaudeSeatRelaunch {
    *  - `periodic-carry`: restore's automatic periodic carry, which naming the snapshot turns off;
    *  - `current-conversation`: the seat's current conversation, which the snapshot predates. The plain launch follows it,
    *    and naming the snapshot would resume the snapshot's older one instead.
-   *  `noPod`: the seat belongs to no pod, so a plain `rig launch <rig> <seat>` starts only its terminal (no restore, no
-   *  Claude); only `--snapshot-id` goes through restore, which then follows nothing and carries nothing. */
-  nextLaunch(rigId: string, nodeId: string): { snapshotId: string; resumes: true; via: "snapshot" | "periodic-carry" | "current-conversation"; conversation: string | null; noPod?: true } | { snapshotId: string | null; resumes: false; why: string };
+   *  A seat that belongs to no pod is restored only by `--snapshot-id` (its plain launch is a node launch, with no restore),
+   *  so its forecast is always what naming the selected snapshot resumes: `snapshot`, or not resumable. */
+  nextLaunch(rigId: string, nodeId: string): { snapshotId: string; resumes: true; via: "snapshot" | "periodic-carry" | "current-conversation"; conversation: string | null } | { snapshotId: string | null; resumes: false; why: string };
   /** Runs `fn` holding the seat's lifecycle lease (the one its stop, launch and restore take), so no other one runs on the
    *  seat in between. A wait for it ends with the seat as it is then. */
   exclusive<T>(nodeId: string, fn: () => Promise<T>): Promise<T>;
