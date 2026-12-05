@@ -27,10 +27,11 @@ import { type OutboxHandler } from "../domain/outbox-handler.js";
 import { recordRefusal, refusalReason } from "../domain/refusal-trace.js";
 import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
-import { allRegistryEntries, loadHostRegistry, resolveHost, resolvePullReceiver } from "../domain/hosts/hosts-registry-reader.js";
+import { allRegistryEntries, loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
+import { pullReceiverId, resolveQueueWriteHost } from "../domain/hosts/queue-route.js";
 import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
 import { LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, possibleMatchesUnderId, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
-import { eligibleQueueBindings, ineligibleBindingDetail, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
+import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
@@ -616,15 +617,10 @@ export function queueRoutes(): Hono {
       loadHostRegistry;
     const reg = registryLoader();
     if (!reg.ok) return null;
-    const direct = resolvePullReceiver(reg.registry, token);
-    if (direct) return direct.id;
-    // A host's self-id can also name an entry through this daemon's learned bindings, as it does for a push: a
-    // pull-delivered entry reached that way is staged too, never pushed to its address.
     const bindingsLoader =
       (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ??
       loadLearnedHostBindings;
-    const resolved = resolveHost(reg.registry, token, eligibleQueueBindings(reg.registry, bindingsLoader()));
-    return resolved.ok && resolved.host.queue_delivery === "pull" ? resolved.host.id : null;
+    return pullReceiverId(reg.registry, token, bindingsLoader());
   }
 
   /** #3269: the registry entry a host token names for a retried create whose id is already staged here, whatever that
@@ -644,15 +640,6 @@ export function queueRoutes(): Hono {
       loadLearnedHostBindings;
     const resolved = resolveHost(reg.registry, token, eligibleQueueBindings(reg.registry, bindingsLoader()));
     return resolved.ok ? resolved.host.id : null;
-  }
-
-  /** #3269: a write other than create (a handoff) for a host that receives by pull: only creates are staged, so it's
-   *  refused before anything is written, never pushed to that entry's address. */
-  function pullDeliveredRefusal(registry: Parameters<typeof resolvePullReceiver>[0], hostId: string, resolved: { queue_delivery?: "pull" } | null): string | null {
-    if (resolvePullReceiver(registry, hostId) || resolved?.queue_delivery === "pull") {
-      return `host '${hostId}' receives queue rows by pull (queue_delivery: pull): only rig queue create is staged for it; this write isn't sent`;
-    }
-    return null;
   }
 
   /** #3269: an item whose sender can't be told apart from the sender of rows already here with its id arrives as its own
@@ -706,26 +693,11 @@ export function queueRoutes(): Hono {
     });
     const reg = registryLoader();
     if (!reg.ok) return fail(reg.error, "registry");
-    // #1642: this daemon's own learned bindings (its home's host-bindings.json) let a host's self-id
-    // name one of its registry entries, but only bindings that still match their entry. Any other
-    // binding leaves the refusal in place, before anything is forwarded, with the reason it isn't used.
     const bindingsLoader =
       (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ??
       loadLearnedHostBindings;
-    const learned = bindingsLoader();
-    const resolved = resolveHost(reg.registry, hostId, eligibleQueueBindings(reg.registry, learned));
-    const pullOnly = pullDeliveredRefusal(reg.registry, hostId, resolved.ok ? resolved.host : null);
-    if (pullOnly) return fail(pullOnly, "unsupported-transport");
-    if (!resolved.ok) {
-      const unused = ineligibleBindingDetail(reg.registry, learned, hostId);
-      return fail(unused ? `${resolved.error} ${unused}` : resolved.error, "unknown-host");
-    }
-    if (resolved.host.transport !== "http") {
-      return fail(
-        `host '${hostId}' is SSH-declared; cross-host queue writes require an http-transport registry entry (url; bearer optional)`,
-        "unsupported-transport",
-      );
-    }
+    const resolved = resolveQueueWriteHost(reg.registry, hostId, bindingsLoader());
+    if (!resolved.ok) return fail(resolved.detail, resolved.failureClass);
     const relay = relayIdentity ? relayedSenderHeaders(c) : undefined;
     const res = await remoteJsonRequest(resolved.host, path, {
       method: "POST",

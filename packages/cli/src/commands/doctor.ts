@@ -4,6 +4,7 @@ import path from "node:path";
 import net from "node:net";
 import { execSync } from "node:child_process";
 import { readTerminalsEvidence, resolveDaemonPath } from "../daemon-lifecycle.js";
+import { daemonListenerLines, readDaemonListenerEvidence } from "../daemon-listener-diagnostics.js";
 import { DaemonClient, ForeignLocalDaemonError, formatDaemonHostForUrl } from "../client.js";
 import { ConfigStore } from "../config-store.js";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
@@ -360,7 +361,7 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
       ]);
     } finally { clearTimeout(timer); }
   };
-  // #3315: the one /healthz body the port check reads also says whether the daemon reaches its tmux server.
+  // Reuse the port check's /healthz body for listener and tmux-server diagnostics.
   let healthBody: unknown = null;
   const portCheck = deps.checkPort(daemonPort, daemonHost).then(async (available): Promise<DoctorCheck> => {
     if (available) {
@@ -427,6 +428,12 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
   }
 
   asyncChecks.push(buildTmuxControlModeCheck(deps, daemonBase));
+  asyncChecks.push(portCheck.then((): DoctorCheck => {
+    const evidence = readDaemonListenerEvidence(healthBody);
+    const lines = daemonListenerLines(evidence);
+    if (evidence) lines.push("For bearer checks, run rig daemon status on the daemon's host using its OpenRig home.");
+    return { name: "daemon_listeners", status: evidence?.bound ? "pass" : "skipped", message: lines.join(" ") };
+  }));
   asyncChecks.push(portCheck.then(() => terminalServerCheck(healthBody)));
   asyncChecks.push(buildSpecConformanceCheck(deps));
 
