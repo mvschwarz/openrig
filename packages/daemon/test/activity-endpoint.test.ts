@@ -7,6 +7,7 @@ import os from "node:os";
 import nodePath from "node:path";
 import { ensureActivityHookToken, writeActivityEndpointFile, readActivityEndpointFile, deriveActivityUrl } from "../src/domain/activity-endpoint.js";
 import { pairedRigCommand } from "../src/domain/seat-launch-environment.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 
 describe("activity-endpoint (OPR.0.4.3.28 B2)", () => {
   let stateDir: string;
@@ -119,7 +120,7 @@ describe("activity-endpoint (OPR.0.4.3.28 B2)", () => {
 
   it("the rig command is this daemon's node and its paired CLI's rig, never a rig found on PATH", () => {
     const cli = nodePath.resolve(import.meta.dirname, "../../cli");
-    expect(pairedRigCommand()).toEqual([process.execPath, nodePath.join(cli, "dist", "bin-wrapper.js")]);
+    expect(pairedRigCommand()).toEqual([durableNodeExecutable(), nodePath.join(cli, "dist", "bin-wrapper.js")]);
   });
 
   it("readActivityEndpointFile returns null when absent or malformed", () => {

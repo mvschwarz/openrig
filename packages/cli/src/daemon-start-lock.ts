@@ -190,7 +190,7 @@ export function currentBootId(): string | undefined {
 
 /** Archives an abandoned reservation (see `acquireDaemonStartLock`) and returns the archive's path: one from an
  * earlier boot, or one from this boot whose recorded launcher and child are both positively dead in this shell's
- * pid namespace. Anything unreadable stays where it is, and so does one naming a PID that isn't positively dead.
+ * pid namespace. Incomplete records need earlier-boot evidence; a read failure or unknown boot keeps the reservation.
  * One launch wins, through `claimAndArchive`. */
 function archiveIfAbandoned(file: string, stale: StaleLockCheck): string | undefined {
   let text: string;
@@ -210,6 +210,9 @@ function archiveIfAbandoned(file: string, stale: StaleLockCheck): string | undef
     fs.closeSync(fd);
   }
   const pids: number[] = [];
+  let incomplete = false;
+  let namesCurrentBoot = false;
+  let hasCurrentStart = false;
   let startedAtMs = Number.NaN;
   let lockBootId: string | undefined;
   let hasLauncher = false;
@@ -223,20 +226,41 @@ function archiveIfAbandoned(file: string, stale: StaleLockCheck): string | undef
     try {
       record = JSON.parse(line);
     } catch {
-      return undefined;
+      incomplete = true;
+      continue;
+    }
+    if (!record || typeof record !== "object" || Array.isArray(record)) {
+      incomplete = true;
+      continue;
     }
     if (validPid(record.launcherPid)) { pids.push(record.launcherPid); hasLauncher = true; }
     if (validPid(record.childPid)) { pids.push(record.childPid); hasChild = true; }
-    if (typeof record.startedAt === "string") startedAtMs = Date.parse(record.startedAt);
-    if (typeof record.bootId === "string" && record.bootId) lockBootId = record.bootId;
+    if (typeof record.startedAt === "string") {
+      const at = Date.parse(record.startedAt);
+      if (Number.isFinite(at)) {
+        startedAtMs = at;
+        if (Number.isFinite(stale.bootedAtMs) && at >= stale.bootedAtMs) hasCurrentStart = true;
+      } else incomplete = true;
+    }
+    if (typeof record.bootId === "string" && record.bootId) {
+      lockBootId = record.bootId;
+      if (record.bootId === stale.bootId) namesCurrentBoot = true;
+    }
     if (typeof record.pidNamespace === "string" && record.pidNamespace) recordedNamespace = record.pidNamespace;
     if (record.retainedBy !== undefined) retainedByStop = true;
   }
-  if (!Number.isFinite(startedAtMs) || pids.length === 0) return undefined;
+  incomplete ||= !Number.isFinite(startedAtMs) || pids.length === 0;
   const allDead = (): boolean => pids.every((pid) => stale.processLiveness(pid) === "dead");
-  const earlierBoot = lockBootId && stale.bootId
-    ? lockBootId !== stale.bootId
-    : Math.max(startedAtMs, inspected.mtimeMs) < stale.bootedAtMs && allDead();
+  const earlierBoot = incomplete
+    ? !namesCurrentBoot && !hasCurrentStart && (lockBootId && stale.bootId
+      ? lockBootId !== stale.bootId
+      : Number.isFinite(stale.bootedAtMs)
+        && Math.max(Number.isFinite(startedAtMs) ? startedAtMs : inspected.mtimeMs, inspected.mtimeMs) < stale.bootedAtMs
+        && (pids.length === 0 || allDead()))
+    : lockBootId && stale.bootId
+      ? lockBootId !== stale.bootId
+      : Math.max(startedAtMs, inspected.mtimeMs) < stale.bootedAtMs && allDead();
+  if (incomplete && !earlierBoot) return undefined;
   if (!earlierBoot) {
     // This boot: only a launch whose launcher and recorded child are both positively gone, numbered in this shell's
     // pid namespace, and that no stop retained. A pending or unknown child keeps today's refusal.
@@ -244,9 +268,9 @@ function archiveIfAbandoned(file: string, stale: StaleLockCheck): string | undef
     if (retainedByStop || !(hasLauncher && hasChild && sameNamespace && allDead())) return undefined;
   }
   stale.afterInspect?.();
-  const stamp = new Date(startedAtMs).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  const stamp = new Date(Number.isFinite(startedAtMs) ? startedAtMs : inspected.mtimeMs).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const target = `${file}.abandoned-${stamp}-${inspected.ino}`;
-  if (!claimAndArchive(file, inspected, text, target)) return undefined;
+  if (!claimAndArchive(file, inspected, text, target, undefined, incomplete)) return undefined;
   if (!earlierBoot) {
     // Say that a start archived it, and why: the reservation itself only records the launch.
     try {
@@ -268,7 +292,7 @@ function archiveIfAbandoned(file: string, stale: StaleLockCheck): string | undef
  * holding the claim leaves it, and later removals of that inode refuse until it's cleared by hand.
  * `underClaim` runs after the content check and before the move, still under the claim: a start finishing this launch
  * publishes there. When it throws, nothing moves and its error is the caller's. */
-function claimAndArchive(file: string, inspected: fs.Stats, text: string, target: string, underClaim?: () => void): boolean {
+function claimAndArchive(file: string, inspected: fs.Stats, text: string, target: string, underClaim?: () => void, sameMtime = false): boolean {
   const claim = `${file}.claim-${inspected.ino}`;
   try {
     fs.linkSync(file, claim);
@@ -279,6 +303,8 @@ function claimAndArchive(file: string, inspected: fs.Stats, text: string, target
     try {
       const claimed = fs.statSync(claim);
       if (claimed.dev !== inspected.dev || claimed.ino !== inspected.ino) return false;
+      // An incomplete reservation can use mtime as its boot evidence; a touch invalidates that observation too.
+      if (sameMtime && claimed.mtimeMs !== inspected.mtimeMs) return false;
       if (fs.readFileSync(claim, "utf8") !== text) return false;
     } catch {
       return false;

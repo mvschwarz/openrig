@@ -13,6 +13,7 @@ type Load = () => Promise<Command>;
 
 /** Each top-level command by its name, in createProgram()'s order (a test keeps them equal). */
 export const COMMAND_LOADERS: ReadonlyMap<string, Load> = new Map<string, Load>([
+  ["resource", async () => (await import("./commands/resource.js")).resourceCommand()],
   ["start", async () => (await import("./commands/start.js")).startCommand()],
   ["daemon", async () => (await import("./commands/daemon.js")).daemonCommand()],
   ["status", async () => (await import("./commands/status.js")).statusCommand()],

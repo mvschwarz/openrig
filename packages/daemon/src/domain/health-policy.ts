@@ -4,7 +4,7 @@ import { createPrivateTextFile } from "./private-text-file.js";
 import { replaceWindowsFilePreservingMetadata } from "./windows-owned-text.js";
 import { join } from "node:path";
 
-export const HEALTH_DETECTORS = ["process.ceremony-amplification", "process.review-carousel", "process.redundant-wake-storm", "governance.stale-directive", "governance.scope-admission-drift", "context.pressure"] as const;
+export const HEALTH_DETECTORS = ["process.ceremony-amplification", "process.review-carousel", "process.redundant-wake-storm", "governance.stale-directive", "governance.scope-admission-drift", "context.pressure", "seat.saved-setting-mismatch"] as const;
 export interface HealthPolicy {
   schema: "openrig.health-policy/v0alpha1";
   disabledDetectors: string[];

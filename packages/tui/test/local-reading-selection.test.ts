@@ -30,6 +30,22 @@ describe("local reader listing selection", () => {
     await controller.key("enter");
     expect(requests.at(-1)).toEqual({ op: "read", root: "fixture", path: "b.md" });
   });
+  it("keeps Enter on the same file when siblings change on refresh or Back", async () => {
+    const { root, requests, controller } = fixture();
+    for (const name of ["b.md", "c.md"]) writeFileSync(join(root, name), name);
+    await controller.load({ op: "list", root: "fixture", path: "" });
+    await controller.key("select:1");
+    writeFileSync(join(root, "a.md"), "new sibling");
+    await controller.key("r");
+    await controller.key("enter");
+    expect(requests.at(-1)?.path).toBe("c.md");
+    rmSync(join(root, "a.md"));
+    await controller.key("escape");
+    expect(localLines(controller.state).some(line => line.text === "▶ c.md")).toBe(true);
+    await controller.key("enter");
+    expect(requests.at(-1)?.path).toBe("c.md");
+  });
+
   it("clamps a restored parent selection if its siblings disappear while reading a child", async () => {
     const { root, controller } = fixture();
     for (const name of ["a.md", "b.md", "c.md"]) writeFileSync(join(root, name), name);

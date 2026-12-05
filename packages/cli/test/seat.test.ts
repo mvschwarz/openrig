@@ -722,6 +722,21 @@ describe("rig seat status", () => {
     expect((await run({})).some(line => line.startsWith("Agent:"))).toBe(false);
   });
 
+  // #4443: a ready startup is the runtime; the conversation it was asked to resume is shown beside it until proven.
+  it("shows an unproven conversation beside a ready startup, and says nothing when the daemon serves none", async () => {
+    const run = async (extra: Record<string, unknown>) => {
+      const deps = makeDeps({ status: 200, data: { ...STATUS, runtime: "codex", startup_status: "ready", ...extra } }, []);
+      return (await captureLogs(async () => {
+        await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+      })).logs;
+    };
+    const shown = await run({ conversation_unverified: { since: "2026-12-04T15:00:20Z", detail: "Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted." } });
+    expect(shown).toContain("Startup: ready");
+    expect(shown).toContain("Conversation: unverified since 2026-12-04T15:00:20Z: the runtime is ready, but the conversation it was asked to "
+      + "resume isn't proven. A later match in Codex's own records marks it verified. Startup said: Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.");
+    expect((await run({})).some(line => line.startsWith("Conversation:"))).toBe(false);
+  });
+
   // A seat joined with rig attach runs in someone else's program: OpenRig can't see its process, only what it writes.
   it.each([
     [{ at: "2026-11-27T08:00:00.000Z", qitemId: "qitem-1", state: "in-progress" },

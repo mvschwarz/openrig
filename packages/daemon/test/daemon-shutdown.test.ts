@@ -243,6 +243,11 @@ it("stops the keep-alive supervisor as the first phase, after it was started onc
   expect(source).toMatch(/const srv = serve\([\s\S]*?if \(!monitorsStarted\) \{[\s\S]*?deps\.keepAliveSupervisor\?\.start\(\);[\s\S]*?\n {4}\}\);/);
 });
 
+it("stops the saved-settings health timer in a shutdown phase", () => {
+  const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+  expect(source).toContain('["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],');
+});
+
 it("the keep-alive phase prevents any new attempt and waits for a tick in flight only a bounded time", async () => {
   vi.useFakeTimers();
   const db = createFullTestDb();

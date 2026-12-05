@@ -225,7 +225,9 @@ function realCheckedStop(
   adapter.deliveryGuard = w.guard;
   const service = new SeatLifecycleService({ db: w.db, rigRepo: w.rigRepo, sessionRegistry: w.sessions, eventBus: w.bus, tmuxAdapter: adapter });
   w.stopSeat.mockImplementation(async ({ seatRef, reason, expected, recheck }) => {
-    const stopped = await service.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), ...(opts.retryable === false ? {} : { retryable: true }) });
+    // As the daemon wires the pool's stop (startup.ts): retryable, and no stop recorded before a first start.
+    const stopped = await service.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), ...(opts.retryable === false ? {} : { retryable: true }),
+      recordBeforeFirstStart: false });
     if (stopped.ok) return { ok: true };
     return { ok: false, code: stopped.code, message: stopped.message, ...(stopped.partialEffect ? { partialEffect: true } : {}) };
   });
@@ -1193,13 +1195,15 @@ describe("seat-pool: a live agent whose session ended outside the pool (#3395 Pi
       expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 0, attempt: null });
 
       // the next evaluation gives the slot back to `live`, and the gone check, which no longer reads it stopped on
-      // purpose, drains it: tmux finds the session absent
+      // purpose, drains it: tmux finds the session absent. This agent's session never reached ready, but the pool's own
+      // stop records no stop before a first start: its `drained` phase is the pool's hold.
       const second = await w.cycle(job.jobId);
       expect(w.stopSeat).toHaveBeenCalledTimes(2);
       expect(second.drains).toEqual([
         expect.objectContaining({ slotNumber: 1, outcome: "returned", phase: "live", code: "drain_not_finished" }),
         expect.objectContaining({ slotNumber: 1, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "absent" }) }),
       ]);
+      expect(w.db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start WHERE node_id = ?").get(s1.nodeId)).toEqual({ n: 0 });
       expect(w.phases(m)).toEqual(["drained"]);
       expect(stop.effectsSent()).toEqual([]);
     } finally {

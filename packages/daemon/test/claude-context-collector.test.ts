@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
 import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
@@ -733,14 +734,14 @@ describe("instance-owned collector provisioning", () => {
       collectorAssetPath: f.asset, fsOps: f.fsOps, isSharedLegacyCollector: () => adopted });
     const warnings: string[] = [];
     expect(adapter.stageContextCollector()).toBe(f.dest);
-    adapter.removeLegacyLaunchSettings(f.cwd, "new-seat", warnings);
+    adapter.prepareLegacyLaunchSettingsCleanup(f.cwd, "new-seat", warnings)?.apply();
     expect(warnings).toEqual([]);
     expect(JSON.parse(readFileSync(f.settings, "utf8"))).toEqual({
       statusLine: adopted ? line : { padding: 2 }, hooks: { Stop: [{ hooks: adopted ? [hook, userHook] : [userHook] }] }, env: { KEEP: "yes" },
     });
     expect(existsSync(legacy)).toBe(adopted);
     const first = statSync(f.settings).ino;
-    adapter.removeLegacyLaunchSettings(f.cwd, "new-seat", warnings);
+    adapter.prepareLegacyLaunchSettingsCleanup(f.cwd, "new-seat", warnings)?.apply();
     expect(statSync(f.settings).ino).toBe(first);
   });
 

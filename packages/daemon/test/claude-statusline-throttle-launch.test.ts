@@ -7,6 +7,7 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
@@ -94,7 +95,7 @@ describe("the status line throttle at launch (#3416 item 3)", () => {
   it.skipIf(process.platform === "win32").each(["fresh", "resume", "restore"])("puts the unthrottled collector into the %s launch's --settings", async mode => {
     const f = fixture(null);
     expect(await launch(f, mode)).toMatchObject({ ok: true });
-    const collectorArgs = [process.execPath, f.collector,
+    const collectorArgs = [durableNodeExecutable(), f.collector,
       path.join(f.state, "state", "context-usage"), path.join(f.state, "state", "provider-usage")];
     expect(f.settings()["statusLine"]).toEqual({ type: "command", command: `exec ${collectorArgs.map(shellQuote).join(" ")}` });
     expect(fs.existsSync(f.localSettings)).toBe(false);

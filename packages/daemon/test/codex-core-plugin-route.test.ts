@@ -9,6 +9,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { parse as parseToml } from "smol-toml";
@@ -123,12 +124,12 @@ describe("the launch signal: selected, unselected and personal", () => {
       expect((await launcher.launchNode(rig.id, "codex-selected", { pluginPaths: [dir] })).ok).toBe(true);
       expect((await launcher.launchNode(rig.id, "codex-unselected", { pluginPaths: [] })).ok).toBe(true);
       expect((await launcher.launchNode(rig.id, "claude-selected", { pluginPaths: [dir] })).ok).toBe(true);
-      expect(created[0]!.env).toMatchObject({ [SEAT_PROJECT_DIR_ENV]: "/work/codex-selected", [SEAT_NODE_ENV]: process.execPath });
+      expect(created[0]!.env).toMatchObject({ [SEAT_PROJECT_DIR_ENV]: "/work/codex-selected", [SEAT_NODE_ENV]: durableNodeExecutable() });
       expect(created[0]!.env).not.toHaveProperty("CLAUDE_CODE_PLUGIN_DIRS");
       expect(created[1]!.env).not.toHaveProperty(SEAT_PROJECT_DIR_ENV);
       expect(created[1]!.env).not.toHaveProperty(SEAT_NODE_ENV);
       expect(created[2]!.env).toMatchObject({ [SEAT_PROJECT_DIR_ENV]: "/work/claude-selected", CLAUDE_CODE_PLUGIN_DIRS: dir });
-      expect(created[2]!.env).toHaveProperty(SEAT_NODE_ENV, process.execPath);
+      expect(created[2]!.env).toHaveProperty(SEAT_NODE_ENV, durableNodeExecutable());
     } finally { db.close(); }
   });
 });

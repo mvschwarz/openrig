@@ -10,6 +10,7 @@
 // file (mode-guarded byte copy), never read into a printed value. CODEX_HOME defaults to $HOME/.codex
 // and is env-overridable (tests point it at a fixture); no personal/operator path is baked in.
 import path from "node:path";
+import { parseTomlRoot } from "./toml-tables.js";
 import { userInfo } from "node:os";
 
 /** The account's home from the OS account database. Unlike os.homedir() this does not echo
@@ -339,18 +340,16 @@ export function authValidate(paths: CodexAuthPaths, name: string): AuthValidateR
 }
 
 /** `cli_auth_credentials_store` from a Codex home's config.toml (top-level keys only): the value, null when the file or
- *  key is absent, undefined when the file can't be read. Codex keeps the login in auth.json only for the file store. */
+ *  key is absent, undefined when the file can't be read or parsed. Codex keeps the login in auth.json only for the file store. */
 export function codexCredentialStore(codexHome: string): string | null | undefined {
   let text: string;
   try { text = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8"); } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
   }
-  for (const line of text.split("\n")) {
-    if (/^\s*\[/.test(line)) break; // top-level keys only
-    const match = line.match(/^\s*cli_auth_credentials_store\s*=\s*["']([^"']*)["']/);
-    if (match) return match[1]!;
-  }
-  return null;
+  const root = parseTomlRoot(text.split("\n"));
+  if (root === null) return undefined;
+  const store = root.cli_auth_credentials_store;
+  return typeof store === "string" ? store : null;
 }
 
 export type AuthSaveResult =

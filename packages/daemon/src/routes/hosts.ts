@@ -62,6 +62,11 @@ import { askBackRoute } from "../domain/receiver-context.js";
 import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/default-receiver.js";
 import { MAX_QUESTION_TEXT, type HumanQuestion } from "../domain/human-questions.js";
 import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../domain/hosts/pairing-ask.js";
+import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
+import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
+
+/** The seat name the terminal check asks about: the check is a plain GET, so any name shows whether the route takes the credential. */
+const TERMINAL_CHECK_SESSION = "openrig-terminal-check";
 import { existsSync } from "node:fs";
 import { loadHumanRegistry, type LoadResult } from "../domain/gateway/human-registry.js";
 import { resolveDefaultPerson } from "../domain/gateway/participants.js";
@@ -359,6 +364,15 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     }
   }
 
+  /** The name that machine gives itself (its own GET /api/info), or null: an ssh entry, no answer, or an older daemon
+   *  that sends none. This daemon never names another machine itself, so an unknown name stays unknown. */
+  async function remoteMachineName(host: HostEntry, timeoutMs = 1500): Promise<string | null> {
+    if (host.transport !== "http") return null;
+    const res = await remoteJsonRequest(host, "/api/info", { method: "GET", timeoutMs });
+    const name = res.ok ? (res.payload as { name?: unknown } | null)?.name : undefined;
+    return typeof name === "string" && name.trim() ? name.trim() : null;
+  }
+
   router.get("/", async (c) => {
     const store = c.get("settingsStore" as never) as SettingsStore | undefined;
     const selected = (store?.resolveOne("host.selected").value as string | undefined) ?? "local";
@@ -371,11 +385,22 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     if (!loaded.ok) {
       return c.json({ error: "invalid_registry", message: loaded.error }, 500);
     }
-    const statuses = await Promise.all(loaded.registry.hosts.map((h) => probeHost(h)));
+    // Whether a client should offer a terminal there (remote-terminal.ts). `terminal` is false only for a confirmed outcome: that
+    // machine rejected the credential, or this daemon's entry or credential for it can't be used. With no usable answer (a
+    // server error, a timeout, no connection) the relay still makes the real attempt, so it stays true; terminalReason says why
+    // the check didn't confirm whenever it didn't.
+    const [statuses, terminals, names] = await Promise.all([
+      Promise.all(loaded.registry.hosts.map((h) => probeHost(h))),
+      Promise.all(loaded.registry.hosts.map((h) => remoteTerminalReach(h.id, TERMINAL_CHECK_SESSION, { loadRegistry: () => loaded, timeoutMs: 1500 }))),
+      Promise.all(loaded.registry.hosts.map((h) => remoteMachineName(h).catch(() => null))),
+    ]);
     return c.json({
       ownName,
       selected,
-      hosts: loaded.registry.hosts.map((h, i) => ({ ...h, selected: h.id === selected, status: statuses[i] })),
+      hosts: loaded.registry.hosts.map((h, i) => {
+        const terminal = terminals[i]!;
+        return { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }) };
+      }),
     });
   });
 
