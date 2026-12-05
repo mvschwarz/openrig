@@ -67,9 +67,21 @@ describe("project-qualified proof scope (#132)", () => {
     write(join(f.workspace, "workspace.yaml"), { projects: [
       { id: "alpha", root: "alpha", rigs: ["rig"] }, { id: "beta", root: "" },
     ] });
-    const res = await f.judge("m0/slices/01-t001", {}, f.legacy.slice);
-    expect(res.status).toBe(409);
-    expect((await res.json()).error).toBe("workspace_catalog_invalid");
+    const scope = "m0/slices/01-t001";
+    const read = await f.get(`scope=${scope}&evidence=proof%2Fevidence.md`, "judge@rig");
+    expect(read.status).toBe(200);
+    const view = await read.json();
+    expect(view.selection).toMatchObject({ selectedBy: "workspace", missionsRoot: f.legacy.missions });
+    for (const preparation of [{}, {
+      expectedProject: view.project?.id ?? null,
+      expectedMissionsRoot: view.selection.missionsRoot,
+      preparationReceipt: view.preparationReceipt,
+      expectedEvidence: view.preparedEvidence,
+    }]) {
+      const res = await f.judge(scope, preparation, f.legacy.slice);
+      expect(res.status).toBe(409);
+      expect((await res.json()).error).toBe("workspace_catalog_invalid");
+    }
     expect(fs.existsSync(join(f.legacy.slice, "proof/judgments"))).toBe(false);
   });
   // Windows filesystems do not permit ':' in a directory name.

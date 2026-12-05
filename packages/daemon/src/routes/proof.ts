@@ -94,7 +94,7 @@ export function proofRoutes(): Hono {
           if (selected) { id = selected.id; selectedBy = "rig"; }
         } catch (e) {
           if (c.req.method === "POST" && e instanceof ProjectReadError && e.code === "workspace_catalog_invalid"
-            && (expectedProject === undefined || expectedMissionsRoot === undefined)) throw catalogError(e);
+            && (typeof expectedProject !== "string" || expectedMissionsRoot === undefined)) throw catalogError(e);
           warnings.push(`Rig project selection failed: ${e instanceof Error ? e.message : String(e)}; using configured workspace. Fix the catalog or select with --project or a project: prefix.`);
         }
       }
