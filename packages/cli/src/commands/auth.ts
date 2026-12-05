@@ -81,8 +81,8 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
     await runOnSshHost(opts.host!, `auth ${verb}`, ["auth", verb, ...args, "--runtime", opts.runtime, ...home], {
       origin,
       // A switch or a save changes that home; status and list only read.
-      ...(verb === "switch" ? { changes: { check: `rig auth status --host ${operatorShellWord(opts.host!)}${operatorShellWord(homeFlag)} (a switch copies the same saved profile again if repeated)` } } : {}),
-      ...(verb === "save" ? { changes: { check: `rig auth list --host ${opts.host}${homeFlag} (it lists the profile names in that home; a name there doesn't show whether this save ran, replaced a profile, or which login it holds. A repeated save copies that home's login as it is then, which may have changed since, and replaces a profile of the same name)` } } : {}),
+      ...(verb === "switch" ? { changes: { check: `rig auth status --host ${operatorShellWord(opts.host!)}${homeFlag}`, note: "A switch copies the same saved profile again if repeated." } } : {}),
+      ...(verb === "save" ? { changes: { check: `rig auth list --host ${operatorShellWord(opts.host!)}${homeFlag}`, note: "It lists the profile names in that home; a name there doesn't show whether this save ran, replaced a profile, or which login it holds. A repeated save copies that home's login as it is then, which may have changed since, and replaces a profile of the same name." } } : {}),
     }, depsOverride?.host);
   };
 

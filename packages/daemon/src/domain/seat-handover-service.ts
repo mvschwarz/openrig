@@ -49,6 +49,9 @@ import { readClaudePidSessionId } from "./resume-metadata-refresher.js";
 import { claudeConfigRootFor } from "./seat-runtime-home.js";
 import nodePath from "node:path";
 import type { RuntimeHint } from "./discovery-types.js";
+import { SnapshotCapture } from "./snapshot-capture.js";
+import { SnapshotRepository } from "./snapshot-repository.js";
+import { CheckpointStore } from "./checkpoint-store.js";
 
 /** #2985 (#3044 review S6): what a guidance says once the unadopted successor is recorded, instead of "retry". */
 const NO_RETRY = "do not retry the handover; it ends the running successor.";
@@ -1587,6 +1590,15 @@ export class SeatHandoverService {
         cwd: input.node.cwd,
       });
     }
+    // The newest default restore describes the committed successor, as a runtime switch's commit does: an older automatic
+    // snapshot would resume the predecessor's conversation. Best-effort: the handover has committed.
+    let snapshotWarning: string | undefined;
+    try {
+      new SnapshotCapture({ db: this.db, rigRepo: this.rigRepo, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus,
+        snapshotRepo: new SnapshotRepository(this.db), checkpointStore: new CheckpointStore(this.db) }).captureSnapshot(input.status.rig_id, "handover");
+    } catch (error) {
+      snapshotWarning = `No snapshot was taken after this handover (${(error as Error).message}). Until the next one is taken, a launch can resume the predecessor's conversation.`;
+    }
     // Held messages are never replayed, so every source's result names them, as a started seat is told (#2431). The
     // successor is also told, typed as its packets are, unless OpenRig types nothing more into it: a discovered session it
     // didn't launch, or an unconfirmed packet, where an Enter could submit someone else's text. Best-effort: the handover
@@ -1608,6 +1620,7 @@ export class SeatHandoverService {
     // #2426: the successor's preparation is named on the result, as a launch names it.
     if (input.launchWarnings?.length && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), ...input.launchWarnings];
     if (sessionEnvWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), sessionEnvWarning];
+    if (snapshotWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), snapshotWarning];
     if (input.processLimits && "result" in committed) committed.result.processLimits = input.processLimits;
     return committed;
   }

@@ -8,6 +8,9 @@ import { ompSeatLocation } from "../src/domain/omp-seat-location.js";
 import { ompFiles } from "./helpers/omp-files.js";
 import { createHash } from "node:crypto";
 import { withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
+import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { shellQuote } from "../src/adapters/shell-quote.js";
+import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { providerRoutes } from "../src/routes/provider.js";
 // Slice 16: a live seat moves between Codex and Claude Code, successor first. Real repositories on an in-memory
 // database; tmux and the runtime adapters are fakes that keep which pane each session holds, so the exchange, the
@@ -1095,6 +1098,86 @@ profiles:
     expect(openSwitch()).toBeUndefined();
     expect(fakeTmux.createSession).not.toHaveBeenCalled();
     expect(nodeRow().runtime).toBe("codex");
+  });
+
+  function claudeHelpFixture(configDir: string) {
+    const project = path.join(home, "project");
+    fs.mkdirSync(project);
+    db.prepare("UPDATE nodes SET cwd = ? WHERE id = ?").run(project, nodeId);
+    const executable = path.join(home, "claude");
+    const writeHelp = (help?: string) => fs.writeFileSync(executable,
+      ["#!/bin/sh", 'test "$#" -eq 1 && test "$1" = --help || exit 71',
+        `test "$PWD" = ${shellQuote(project)} && test "$HOME" = ${shellQuote(home)} || exit 72`,
+        `test "$CLAUDE_CONFIG_DIR" = ${shellQuote(configDir)} || exit 73`,
+        help === undefined ? "exit 7" : `printf '%s\\n' ${shellQuote(help)}`, ""].join("\n"), { mode: 0o700 });
+    const managed = new ClaudeManagedLaunch(db, { PATH: home, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, "daemon-config") }, {});
+    return { managed, writeHelp };
+  }
+
+  const adjacentOptionHelp = '  --permission-mode <mode>  Permission mode\n  -o, --output-format <format>  Output format (choices: "default", "json")';
+  it.each([
+    { help: '--permission-mode <mode> (choices: "default", "manual")', status: "offered" },
+    { help: '--permission-mode <mode> (choices: "manual")', status: "not_offered", code: "claude_permission_mode_not_offered" },
+    { help: undefined, status: "unverified", code: "claude_permission_mode_unverified" },
+    { help: "Usage: claude [options]", status: "unverified", code: "claude_permission_mode_unverified" },
+    { help: adjacentOptionHelp, mode: "default", status: "unverified", code: "claude_permission_mode_unverified" },
+    { help: adjacentOptionHelp, mode: "manual", status: "unverified", code: "claude_permission_mode_unverified" },
+  ])("previews Claude permission support as $status in the successor account without changing it", async ({ help, mode = "default", status, code }) => {
+    const accountHome = path.join(home, "successor-account");
+    fs.mkdirSync(accountHome);
+    const { managed, writeHelp } = claudeHelpFixture(accountHome);
+    writeHelp(help);
+    const target = { ...adapter("claude-code"), claudeManagedLaunch: managed };
+    const prepare = vi.spyOn(managed, "prepare");
+    const files = fs.readdirSync(home, { recursive: true });
+    const changes = db.prepare("SELECT total_changes() AS count");
+    const before = changes.get();
+    const result = await service({ runtimeAdapters: { "claude-code": target } }).setRuntime({
+      seatRef: SEAT, runtime: "claude-code", permissionMode: mode, accountHome, reason: "Switch runtime", dryRun: true,
+    });
+    expect(result).toMatchObject({ ok: true, dryRun: true, changed: true, accountHome, permission: { mode, source: "explicit" },
+      permissionCheck: { mode, status, ...(code ? { blocker: { code, message: expect.stringContaining(mode) } } : {}) } });
+    if (!code) expect(result).not.toHaveProperty("permissionCheck.blocker");
+    expect(changes.get()).toEqual(before);
+    expect(fs.readdirSync(home, { recursive: true })).toEqual(files);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(fakeTmux.createSession).not.toHaveBeenCalled();
+    expect(target.launchHarness).not.toHaveBeenCalled();
+  });
+
+  it("checks the auto mode selected by the policy when the switch inherits it", async () => {
+    const { managed, writeHelp } = claudeHelpFixture(path.join(home, "daemon-config"));
+    writeHelp('--permission-mode <mode> (choices: "manual")');
+    db.prepare("UPDATE nodes SET permission_policy = 'builtin:auto', policy_origin = 'builtin', policy_launch_posture = 'auto' WHERE id = ?").run(nodeId);
+    const target = { ...adapter("claude-code"), claudeManagedLaunch: managed };
+    expect(await service({ runtimeAdapters: { "claude-code": target } }).setRuntime({
+      seatRef: SEAT, runtime: "claude-code", reason: "Switch runtime", dryRun: true,
+    })).toMatchObject({ ok: true, permission: { mode: "inherit", source: "member_or_rig_policy" },
+      permissionCheck: { mode: "auto", status: "not_offered", blocker: { code: "claude_permission_mode_not_offered" } } });
+    expect(fakeTmux.createSession).not.toHaveBeenCalled();
+  });
+
+  it("checks the installed Claude again at switch time and keeps the predecessor if the mode was removed", async () => {
+    const configDir = path.join(home, "member-claude");
+    fs.mkdirSync(configDir);
+    db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(JSON.stringify({ CLAUDE_CONFIG_DIR: configDir }), nodeId);
+    const { managed, writeHelp } = claudeHelpFixture(configDir);
+    writeHelp('--permission-mode <mode> (choices: "default", "manual")');
+    const target = new ClaudeCodeAdapter({ tmux: fakeTmux as unknown as TmuxAdapter, claudeManagedLaunch: managed, fsOps: {
+      readFile: file => fs.readFileSync(file, "utf8"), writeFile: (file, content) => fs.writeFileSync(file, content),
+      exists: fs.existsSync, mkdirp: dir => fs.mkdirSync(dir, { recursive: true }), copyFile: (src, dest) => fs.copyFileSync(src, dest),
+    } });
+    const svc = service({ runtimeAdapters: { "claude-code": target } });
+    const request = { seatRef: SEAT, runtime: "claude-code", permissionMode: "default", reason: "Switch runtime" };
+    expect(await svc.setRuntime({ ...request, dryRun: true })).toMatchObject({ ok: true, permissionCheck: { mode: "default", status: "offered" } });
+    writeHelp('--permission-mode <mode> (choices: "manual")');
+    expect(await svc.setRuntime(request)).toMatchObject({ ok: false, committed: false, code: "runtime_switch_failed",
+      message: expect.stringContaining("Claude permission mode 'default' is not supported by the installed harness") });
+    expect(openSwitch()?.phase).toBe("abandoned");
+    expect(nodeRow().runtime).toBe("codex");
+    expect(panes).toEqual(new Map([[SEAT, "%0"]]));
+    expect(typed).toEqual([]);
+    expect(swaps).toEqual([]);
   });
 
   it("a Codex seat moves to Claude Code: same address, the successor confirms first, the claim moves, the old runtime retires", async () => {

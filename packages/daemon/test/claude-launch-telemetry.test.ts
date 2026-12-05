@@ -1,11 +1,12 @@
 import { codexAuthFileMode } from "../src/domain/codex-auth.js";
 import fs from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { withClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
 import { ownClaudeSettings, transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
@@ -19,6 +20,7 @@ import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } f
 function collectorCommand(f: { collector: string; openrigHome: string }) {
   return managedClaudeNodeCommand(process.execPath, f.collector, contextUsageDirectory(f.openrigHome), providerUsageDirectory(f.openrigHome));
 }
+const CUSTOM_STATUS_LINE_NOTICE = "OpenRig kept your configured Claude status line and did not add its context collector. If your status line does not already collect OpenRig samples, see the wrapper: https://github.com/mvschwarz/openrig/blob/main/docs/reference/claude-status-line.md#feed-both-commands-the-same-input";
 
 const fixtureRoots: string[] = [];
 afterEach(() => { for (const root of fixtureRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -51,6 +53,7 @@ describe("Claude seat launch telemetry", () => {
     expect(f.read(composed)).toMatchObject({ ...prior, statusLine: { type: "command", command: collectorCommand(f) },
       hooks: { ...prior.hooks, SessionStart: [...prior.hooks.SessionStart, { hooks: [{ type: "command", command: managedClaudeNodeCommand(process.execPath, f.relay) }] }] } });
     expect(fs.existsSync(f.local)).toBe(false);
+    expect(f.warnings).toEqual([]);
   });
 
   it.each(["user", "project", "local", "flag"] as const)("keeps a %s status line while preparing selected activity hooks", layer => {
@@ -62,7 +65,22 @@ describe("Claude seat launch telemetry", () => {
     const result = f.read(f.compose(layer === "flag" ? ["--settings", JSON.stringify(renderer)] : []));
     expect(result.statusLine).toEqual(layer === "flag" ? renderer.statusLine : undefined);
     expect(result.hooks).toHaveProperty("SessionStart");
+    expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE]);
     if (filename) expect(fs.readFileSync(filename, "utf8")).toBe(JSON.stringify(renderer));
+  });
+
+  it("conditionally explains an opaque renderer wrapper without inspecting or running it", () => {
+    const f = fixture();
+    const wrapper = path.join(f.configDir, "wrapper.sh"), marker = path.join(f.configDir, "ran");
+    const script = `printf ran > '${marker}'\n`;
+    fs.writeFileSync(wrapper, script);
+    const settings = JSON.stringify({ statusLine: { type: "command", command: `sh '${wrapper}'` } });
+    fs.writeFileSync(path.join(f.configDir, "settings.json"), settings);
+    expect(f.read(f.compose()).statusLine).toBeUndefined();
+    expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE]);
+    expect(fs.readFileSync(path.join(f.configDir, "settings.json"), "utf8")).toBe(settings);
+    expect(fs.readFileSync(wrapper, "utf8")).toBe(script);
+    expect(fs.existsSync(marker)).toBe(false);
   });
 
   it.each(["user", "project", "launch"] as const)("keeps the complete %s renderer for this launch while a sibling uses the project collector", winner => {
@@ -107,6 +125,7 @@ describe("Claude seat launch telemetry", () => {
     const staged = first[first.indexOf("--settings") + 1]!;
     expect(codexAuthFileMode(staged)).toBe("600");
     expect(f.read(first)).toMatchObject({ ...explicit, statusLine: before });
+    expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE]);
     expect(JSON.parse(ownClaudeSettings(staged, f.material)!)).toEqual(explicit);
 
     fs.writeFileSync(source, JSON.stringify({ statusLine: after }));
@@ -115,7 +134,7 @@ describe("Claude seat launch telemetry", () => {
     expect(f.read(resumed)).toMatchObject({ ...explicit, statusLine: after });
     expect(fs.readFileSync(source, "utf8")).toBe(JSON.stringify({ statusLine: after }));
     expect(fs.readFileSync(f.local, "utf8")).toBe(retained);
-    expect(f.warnings).toEqual([]);
+    expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE, CUSTOM_STATUS_LINE_NOTICE]);
   });
 
   it("keeps one runnable fallback after local cleanup and leaves core-provided events to the plugin", () => {
@@ -124,15 +143,66 @@ describe("Claude seat launch telemetry", () => {
     const user = { type: "command", command: "printf observed" };
     const settings = { hooks: { SessionStart: [{ hooks: [prior, user] }], Stop: [{ hooks: [prior] }] } };
     fs.writeFileSync(f.local, JSON.stringify(settings));
-    const onComposed = () => {
+    const prepareLocalCleanup = () => ({ file: f.local, apply: () => {
       const local = JSON.parse(fs.readFileSync(f.local, "utf8"));
       removeOwnedClaudeSettings(local);
       fs.writeFileSync(f.local, JSON.stringify(local));
-    };
+    } });
     const args = ["--settings", JSON.stringify({ hooks: { SessionStart: [{ hooks: [prior] }], Stop: [{ hooks: [prior] }] } })];
-    const launch = f.read(withClaudeLaunchTelemetry(args, { ...f.material, events: [{ event: "Stop" }], onComposed }, f.warnings));
+    const launch = f.read(withClaudeLaunchTelemetry(args, { ...f.material, events: [{ event: "Stop" }], prepareLocalCleanup }, f.warnings));
     expect(JSON.parse(fs.readFileSync(f.local, "utf8"))).toEqual({ hooks: { SessionStart: [{ hooks: [user] }] } });
-    expect(launch.hooks).toEqual({ Stop: [{ hooks: [{ type: "command", command: managedClaudeNodeCommand(process.execPath, f.relay) }] }] });
+    expect(launch.hooks).toEqual({ Stop: [{ hooks: [{ type: "command", command: managedClaudeNodeCommand(durableNodeExecutable(), f.relay) }] }] });
+  });
+
+  it.skipIf(process.platform === "win32").each(["cleaned", "linked", "shared", "user"] as const)("keeps the right relay for a %s settings layer", layer => {
+    const f = fixture();
+    const prefix = fs.realpathSync(path.join(f.cwd, ".."));
+    const rack = path.join(prefix, "Cellar", "node@22");
+    const opt = path.join(prefix, "opt", "node@22");
+    const makeKeg = (version: string, output: string) => {
+      const node = path.join(rack, version, "bin", "node");
+      fs.mkdirSync(path.dirname(node), { recursive: true });
+      fs.writeFileSync(node, `#!/bin/sh\nprintf '%s\\n' '${output}'\n`, { mode: 0o755 });
+      return node;
+    };
+    const oldNode = makeKeg("22.14.0", "old");
+    makeKeg("22.14.0_1", "upgraded");
+    fs.mkdirSync(path.dirname(opt));
+    fs.symlinkSync("../Cellar/node@22/22.14.0", opt);
+    const oldCommand = managedClaudeNodeCommand(oldNode, f.relay);
+    const original = { hooks: { SessionStart: [{ hooks: [{ type: "command", command: oldCommand }] }] }, env: { KEEP: "yes" } };
+    fs.writeFileSync(f.local, JSON.stringify(original));
+    const userCommand = oldCommand.replace(/^exec /, "");
+    if (layer === "linked") fs.symlinkSync(f.local, path.join(f.cwd, ".claude", "settings.json"));
+    if (layer === "user") fs.writeFileSync(path.join(f.configDir, "settings.json"), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: "command", command: userCommand }] }] },
+    }));
+    const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, isSharedLegacyCollector: () => layer === "shared",
+      fsOps: { exists: fs.existsSync, readFile: file => fs.readFileSync(file, "utf8"), writeFile: fs.writeFileSync,
+        mkdirp: dir => { fs.mkdirSync(dir, { recursive: true }); }, copyFile: fs.copyFileSync },
+    });
+    const daemonNode = process.execPath;
+    process.execPath = oldNode;
+    try {
+      const launch = f.read(withClaudeLaunchTelemetry([], { ...f.material,
+        prepareLocalCleanup: () => adapter.prepareLegacyLaunchSettingsCleanup(f.cwd, "seat", f.warnings),
+      }, f.warnings));
+      expect(JSON.parse(fs.readFileSync(f.local, "utf8"))).toEqual(layer === "shared" ? original : { env: original.env });
+      expect(f.warnings).toEqual([]);
+      const command = launch.hooks.SessionStart[0].hooks[0].command;
+      if (layer === "shared" || layer === "user") {
+        expect(command).toBe(layer === "shared" ? oldCommand : userCommand);
+        return;
+      }
+      expect(command).toBe(managedClaudeNodeCommand(path.join(opt, "bin", "node"), f.relay));
+      fs.unlinkSync(opt);
+      fs.symlinkSync("../Cellar/node@22/22.14.0_1", opt);
+      fs.rmSync(path.join(rack, "22.14.0"), { recursive: true });
+      expect(durableNodeExecutable()).toBe(path.join(opt, "bin", "node"));
+      const result = spawnSync("/bin/sh", ["-c", command], { env: { PATH: "" }, encoding: "utf8" });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim()).toBe("upgraded");
+    } finally { process.execPath = daemonNode; }
   });
 
   it("retains captured and local activity hooks when a selected fallback cannot be staged", () => {
@@ -140,12 +210,12 @@ describe("Claude seat launch telemetry", () => {
     const hook = { type: "command", command: managedClaudeNodeCommand(process.execPath, f.relay) };
     const previous = JSON.stringify({ hooks: { Stop: [{ hooks: [hook] }] } });
     fs.writeFileSync(f.local, previous);
-    const onComposed = vi.fn();
+    const prepareLocalCleanup = vi.fn();
     const launch = f.read(withClaudeLaunchTelemetry(["--settings", previous],
-      { ...f.material, events: undefined, onComposed }, f.warnings));
+      { ...f.material, events: undefined, prepareLocalCleanup }, f.warnings));
     expect(launch.hooks).toEqual(JSON.parse(previous).hooks);
     expect(fs.readFileSync(f.local, "utf8")).toBe(previous);
-    expect(onComposed).not.toHaveBeenCalled();
+    expect(prepareLocalCleanup).not.toHaveBeenCalled();
   });
 
   it("keeps the local relay when the composed file-backed settings cannot be published", () => {
@@ -156,12 +226,13 @@ describe("Claude seat launch telemetry", () => {
     fs.writeFileSync(source, "{}");
     fs.writeFileSync(blockedHome, "not a directory");
     const args = ["--settings", source];
-    const onComposed = vi.fn();
-    const result = withClaudeLaunchTelemetry(args, { ...f.material, openrigHome: blockedHome, onComposed }, f.warnings);
+    const apply = vi.fn();
+    const prepareLocalCleanup = () => ({ file: f.local, apply });
+    const result = withClaudeLaunchTelemetry(args, { ...f.material, openrigHome: blockedHome, prepareLocalCleanup }, f.warnings);
     expect(result).toEqual(args);
     expect(f.warnings).toContainEqual(expect.stringContaining("could not be staged privately"));
     expect(fs.readFileSync(f.local, "utf8")).toBe(old);
-    expect(onComposed).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
   });
 
   it.each(["file", "inline"])("does not report a preserved renderer when its %s launch override could not be staged", origin => {
@@ -208,7 +279,7 @@ describe("Claude seat launch telemetry", () => {
     fs.writeFileSync(path.join(f.configDir, "renderer.json"), '{"statusLine":{"type":"command","command":"echo custom"}}');
     fs.symlinkSync("renderer.json", path.join(f.configDir, "settings.json"));
     expect(f.read(f.compose()).statusLine).toBeUndefined();
-    expect(f.warnings).toEqual([]);
+    expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE]);
   });
 
   it.each([true, false])("handles an unreadable worktree root when local settings enabled is %s", localEnabled => {
@@ -239,6 +310,7 @@ describe("Claude seat launch telemetry", () => {
     const f = fixture();
     fs.writeFileSync(path.join(f.configDir, "settings.json"), '{"statusLine":{"type":"command","command":"echo custom"}}');
     expect(f.read(f.compose(["--setting-sources=project,local"])).statusLine.command).toBe(collectorCommand(f));
+    expect(f.warnings).toEqual([]);
   });
 
   it("replaces an earlier launch's own collector when the throttle selection changes", () => {
@@ -271,10 +343,11 @@ describe("Claude seat launch telemetry", () => {
       const captured = JSON.stringify({ statusLine, env: { EXAMPLE: "kept" } });
       const resumed = f.read(f.compose(["--resume", "previous-id", "--settings", captured]));
       const expected = rebase
-        ? managedClaudeNodeCommand(process.execPath, contextCollectorPath(f.openrigHome),
+        ? managedClaudeNodeCommand(durableNodeExecutable(), contextCollectorPath(f.openrigHome),
           contextUsageDirectory(f.openrigHome), providerUsageDirectory(f.openrigHome))
         : command;
       expect(resumed).toMatchObject({ statusLine: { ...statusLine, command: expected }, env: { EXAMPLE: "kept" } });
+      expect(f.warnings).toEqual(rebase ? [] : [CUSTOM_STATUS_LINE_NOTICE]);
     });
   });
 

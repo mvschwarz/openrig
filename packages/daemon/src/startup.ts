@@ -1,4 +1,5 @@
 import { HookBridge } from "./domain/hook-bridge.js";
+import { durableNodeExecutable } from "./domain/durable-node-executable.js";
 import { ompSeatLocation } from "./domain/omp-seat-location.js";
 import { seatSkillPathsForNode } from "./domain/seat-skill-storage.js";
 import { beginStartupPhase, recordStartupPhase } from "./domain/startup-phase-timing.js";
@@ -204,6 +205,7 @@ import { PluginDiscoveryService } from "./domain/plugin-discovery-service.js";
 import { SkillLibraryDiscoveryService } from "./domain/skill-library-discovery.js";
 import { ContextPackLibraryService } from "./domain/context-packs/context-pack-library-service.js";
 import { openRigContextLibraryRoots } from "./domain/instance-initialization.js";
+import { runningShippedContextPacksRoot } from "./domain/builtin-startup-files.js";
 import { resolveSystemWorld } from "./domain/system-world.js";
 import { AgentImageLibraryService } from "./domain/agent-images/agent-image-library-service.js";
 import { SnapshotCapturer } from "./domain/agent-images/snapshot-capturer.js";
@@ -235,6 +237,7 @@ import { MissionControlNotificationDispatcher } from "./domain/mission-control/n
 import { notificationAdapterFromEnv } from "./domain/mission-control/notification-adapter-from-env.js";
 import { OPENRIG_HOME } from "./openrig-compat.js";
 import { homeIsolationAdvisory } from "./domain/home-isolation.js";
+import { CodexConfigChanges } from "./domain/codex-config-changes.js";
 import { materializeBuiltinPolicyReference } from "./domain/builtin-policy-reference.js";
 import { withCommunityHarnessResolver, withCommunityHarnesses } from "./adapters/community-harness-runtime-adapter.js";
 import { ensureActivityHookToken, writeActivityEndpointFile, deriveActivityUrl, readActivityEndpointFile } from "./domain/activity-endpoint.js";
@@ -304,6 +307,9 @@ interface DaemonResult {
   walCheckpointer: WalCheckpointer | null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   injectWebSocket: (server: any) => void;
+  /** Shutdown: close the daemon's WebSocket clients, then await the terminal route's cleanup (server.ts). */
+  closeWebSocketConnections: () => Promise<void>;
+  closeTerminalSessions: () => Promise<void>;
 }
 
 const KNOWN_PROVIDER_AUTH_ENV = new Set([
@@ -1021,7 +1027,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events,
       throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
-      onComposed: collector && !input.keepProjectSettings ? () => claudeAdapter.removeLegacyLaunchSettings(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
+      prepareLocalCleanup: collector && !input.keepProjectSettings
+        ? () => claudeAdapter.prepareLegacyLaunchSettingsCleanup(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
     }, input.warnings);
   };
   // The compaction settings a managed restore reads, at each launch, so the launch grants those files too (#1940).
@@ -1029,10 +1036,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     try {
       const settings = new ContextPackSettingsStore();
       const policy = settings.resolveClaudeCompactionPolicy();
-      // The work and topology trees whose chain files the restore reads.
-      const root = (key: "workspace.root" | "topology.root") => { const value = settings.resolveOne(key).value; return typeof value === "string" && value.trim() ? value : null; };
+      // The work and topology trees whose chain files the restore reads, and the context library its world profile serves.
+      const root = (key: "workspace.root" | "topology.root" | "context.root") => { const value = settings.resolveOne(key).value; return typeof value === "string" && value.trim() ? value : null; };
       return { extraInstructionFile: policy.messageFilePath || null, preparationRoot: policy.preparationRoot || null,
-        workspaceRoot: root("workspace.root"), topologyRoot: root("topology.root") };
+        workspaceRoot: root("workspace.root"), topologyRoot: root("topology.root"), contextRoot: root("context.root") };
     } catch { return null; }
   };
   const claudeResume = new ClaudeResumeAdapter(tmuxAdapter, { claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,
@@ -1125,7 +1132,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       return searchPath ? launchExecutable("omp", searchPath, process.cwd(), tmuxAdapter.isNativeWindows) : undefined;
     },
     contextSidecarPath: (sessionName) => telemetrySidecarPath(contextUsageDirectory(OPENRIG_HOME), sessionName),
-    nodeExecutable: process.execPath,
+    nodeExecutable: durableNodeExecutable(),
   });
   const ompResume = new OmpResumeAdapter(
     tmuxAdapter,
@@ -1391,7 +1398,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     }));
   };
   const claudeAdapter = new ClaudeCodeAdapter({ tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, restoreReadPolicy, hookBridgeLaunch: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => hookBridge.launchWanted(nodeId, executable, opts), launchTelemetry: claudeLaunchTelemetry, fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, replaceFragment: replaceClaudeFragment, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, regularFileSize: (p: string) => { try { const s = fs.lstatSync(p); return s.isFile() ? s.size : null; } catch { return null; } }, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, collectorAssetPath: claudeCollectorAssetPath, autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), managedBlockRecords: guidanceBlockRecords, readProjectionHash: (targetPath) => projectionManifestStore.lastHash(targetPath), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }), isSharedLegacyCollector });
-  const codexAdapter = new CodexRuntimeAdapter({ managedBlockRecords: guidanceBlockRecords, prepareTeamWorkspace, prepareSeatFolder, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: daemonHome }, codexHome: configuredCodexHome, seatHome: (nodeId: string, ignoreAccountHome?: boolean) => seatRuntimeHome(db, nodeId, "codex", ignoreAccountHome).home, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, activityRelayPath: codexActivityRelayPath ?? nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), resolveCorePluginDir: () => vendoredCorePluginDir(), resolveCorePluginSelected: (nodeId: string) => Boolean(seatCodexCorePluginDir({ id: nodeId, runtime: "codex" }, db)), listCodexSeats: () => db.prepare("SELECT n.id AS nodeId, b.tmux_session AS tmuxSession FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.runtime = 'codex'").all() as Array<{ nodeId: string; tmuxSession: string | null }>,resolveHooksEnabled: async () => {
+  const codexConfigChanges = new CodexConfigChanges();
+  const codexAdapter = new CodexRuntimeAdapter({ configChanges: codexConfigChanges, managedBlockRecords: guidanceBlockRecords, prepareTeamWorkspace, prepareSeatFolder, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: daemonHome }, codexHome: configuredCodexHome, seatHome: (nodeId: string, ignoreAccountHome?: boolean) => seatRuntimeHome(db, nodeId, "codex", ignoreAccountHome).home, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, activityRelayPath: codexActivityRelayPath ?? nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), resolveCorePluginDir: () => vendoredCorePluginDir(), resolveCorePluginSelected: (nodeId: string) => Boolean(seatCodexCorePluginDir({ id: nodeId, runtime: "codex" }, db)), listCodexSeats: () => db.prepare("SELECT n.id AS nodeId, b.tmux_session AS tmuxSession FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.runtime = 'codex'").all() as Array<{ nodeId: string; tmuxSession: string | null }>,resolveHooksEnabled: async () => {
     const { SettingsStore } = await import("./domain/user-settings/settings-store.js");
     return new SettingsStore().resolveOne("runtime.codex.hooks_enabled").value as boolean;
   }, resolveManagedConfigSettings: async () => {
@@ -1446,33 +1454,19 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   }
 
   const endManagedPlugins = beginStartupPhase("managed_plugins");
-  // plugin-primitive Phase 3a slice 3.2 — vendor openrig-core plugin to
-  // ~/.openrig/plugins/openrig-core/ on first launch. Auto-fetch from
-  // github.com/mvschwarz/openrig-plugins is best-effort + 404-tolerant
-  // (repo currently empty as of 2026-05-10; vendored
-  // copy is the source of truth at v0).
+  // plugin-primitive Phase 3a slice 3.2 — vendor the bundled openrig-core plugin into
+  // ~/.openrig/plugins/openrig-core/ (local only: the bundled copy is the source of truth).
   try {
     const { PluginVendorService, nodePluginVendorFs } = await import("./domain/plugin-vendor-service.js");
     const vendoredAssetsDir = nodePath.resolve(import.meta.dirname, "../assets/plugins");
     const userPluginsDir = getDefaultOpenRigPath("plugins");
-    const httpClient = async (url: string, opts?: { timeoutMs?: number }) => {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), opts?.timeoutMs ?? 5000);
-      try {
-        const resp = await fetch(url, { signal: ctrl.signal });
-        return { ok: resp.ok, status: resp.status };
-      } finally {
-        clearTimeout(timer);
-      }
-    };
     const vendorService = new PluginVendorService({
       vendoredAssetsDir,
       userPluginsDir,
       fs: nodePluginVendorFs(),
-      httpClient,
       logger: (...args) => console.log("[openrig]", ...args),
     });
-    await vendorService.ensureLatest("openrig-core");
+    await vendorService.ensureVendored("openrig-core");
     for (const skill of ["openrig-skills", "refocusing"]) {
       try {
         vendorService.ensureSkillGlobally("openrig-core", skill, [
@@ -1537,7 +1531,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         roots.push({ path: workspacePacksRoot, sourceType: "workspace" });
       }
     } catch { /* settings unavailable; fall through with user-file root only */ }
-    const builtinPacksRoot = nodePath.resolve(import.meta.dirname, "../context-packs");
+    const builtinPacksRoot = runningShippedContextPacksRoot();
     if (fs.existsSync(builtinPacksRoot)) {
       roots.unshift({ path: builtinPacksRoot, sourceType: "builtin" });
     }
@@ -1847,7 +1841,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     () => healthSettingsStore.resolveOne("workspace.root").value as string,
     configuredCatalogPath(healthSettingsStore));
   const passiveCeremony = new PassiveCeremonySource(healthSettingsStore.resolveOne("workspace.root").value as string, queueRepoInstance, healthPolicy, undefined, healthCheckpoints, { reader: operatingPosture, instanceId: OPENRIG_HOME });
-  const healthProjection = new HealthProjectionService([contextHealthSource, healthCheckpoints, passiveCeremony], () => healthPolicy.read(), (record) => operatingPosture.forHealth(record));
+  const { SavedSettingsHealthSource } = await import("./domain/saved-settings-health.js");
+  const savedSettingsHealth = new SavedSettingsHealthSource({
+    db,
+    sessionRegistry,
+    tmux: { getPanePid: async (target) => tmuxAdapter.getPanePid ? tmuxAdapter.getPanePid(target) : null },
+    observeModels: (nodes, listProcesses) => currentModelReader.observeInventory(nodes, listProcesses),
+  });
+  const healthProjection = new HealthProjectionService([contextHealthSource, savedSettingsHealth, healthCheckpoints, passiveCeremony], () => healthPolicy.read(), (record) => operatingPosture.forHealth(record));
   const healthDiagnosis = new HealthDiagnosisService({ queue: queueRepoInstance, projection: healthProjection, policy: healthPolicy,
     authority: (record) => healthAuthority(healthSettingsStore.resolveOne("workspace.root").value as string, healthCheckpoints, record),
     resolveEvidence: (path, finding) => readHealthArtifact(finding.operatingPosture?.context?.paths?.project ?? healthSettingsStore.resolveOne("workspace.root").value as string, path),
@@ -2112,6 +2113,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     shadowCapture: shadow.capture,
     shadowCaptureError: shadow.error,
     classifierLeaseManager: classifierLeaseManagerInstance,
+    codexConfigChanges,
     projectClassifier: new ProjectClassifier(db, eventBus, classifierLeaseManagerInstance),
     classificationAttemptLedger: new ClassificationAttemptLedger(db, classifierLeaseManagerInstance),
     viewProjector: viewProjectorInstance,
@@ -2864,8 +2866,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         },
         capture: (rigId) => ({ snapshotId: snapshotCapture.captureSnapshot(rigId, "auto-rehydrate").id }),
         stopSeat: async ({ seatRef, reason, expected, recheck }) => {
-          // The pool's own stop: one that had no effect stays retryable, even on a session already exited or gone.
-          const stopped = await seatPoolStops.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), retryable: true });
+          // The pool's own stop: one that had no effect stays retryable, even on a session already exited or gone. It records
+          // no stop before a first start, which is a person's choice: the pool's `drained` phase is its own hold.
+          const stopped = await seatPoolStops.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), retryable: true,
+            recordBeforeFirstStart: false });
           if (stopped.ok) return { ok: true, ...(stopped.alreadyDown ? { alreadyDown: true as const, ...(stopped.message ? { message: stopped.message } : {}) } : {}) };
           return { ok: false, code: stopped.code, message: stopped.message, ...(stopped.partialEffect ? { partialEffect: true } : {}) };
         },
@@ -3336,6 +3340,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       });
       modelDivergenceMonitor.startPolling(60_000);
       deps.modelDivergenceMonitor = modelDivergenceMonitor;
+      savedSettingsHealth.startPolling(60_000);
+      deps.savedSettingsHealth = savedSettingsHealth;
     }
 
     // OPR.0.4.6.WF1 FR-4: the workflow startup resume sweep — re-arm
@@ -3504,6 +3510,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const eventLoopMonitor = new EventLoopMonitor({ onTick: (at, previous) => requestPhaseObserver?.tick(at, previous) });
   const routeTimingRecorder = new RouteTimingRecorder();
   deps.eventLoopMonitor = eventLoopMonitor;
+  // The host CPU sampler starts here, so `GET /api/ps/resources` has a measurement one interval after boot.
+  const { HostResources } = await import("./domain/host-resources.js");
+  deps.hostResources = new HostResources({ openrigHome: getOpenRigHome(), database: dbPath });
   deps.terminalReachability = terminalReachability;
   deps.routeTimingRecorder = routeTimingRecorder;
   // S20 — bind provenance rides the health surface (absent = legacy healthz body).
@@ -3557,9 +3566,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   deps.webUiEnabled = opts?.webUiEnabled ?? new ContextPackSettingsStore().resolveOne("ui.enabled").value === true;
   // /api browser boundary: this machine's exact Tailscale MagicDNS name, looked up on demand.
   deps.selfNameDiscovery = () => discoverTailscaleSelfNames({ timeoutMs: 1500 });
-  const { app, injectWebSocket } = createAppWithWebSocket(deps);
+  const { app, injectWebSocket, closeWebSocketConnections, closeTerminalSessions } = createAppWithWebSocket(deps);
 
-  return { app, db, deps, contextMonitor, eventLoopMonitor, injectWebSocket, wakeRecovery, walCheckpointer };
+  return { app, db, deps, contextMonitor, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer };
 }
 
 /**

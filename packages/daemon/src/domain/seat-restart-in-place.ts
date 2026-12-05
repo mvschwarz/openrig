@@ -856,7 +856,7 @@ export class CodexInPlaceRestart {
     return {
       verdict: "unverified",
       credentialStore: store === undefined
-        ? { value: null, state: "unreadable", detail: "config.toml could not be read; the credential backend in effect is unknown." }
+        ? { value: null, state: "unreadable", detail: "config.toml could not be read or parsed; the credential backend in effect is unknown." }
         : store === null
           ? { value: null, state: "unset", detail: "config.toml sets no cli_auth_credentials_store; Codex's default applies. Administrator requirements were not read." }
           : { value: store, state: "read", detail: store === "file" ? "File-backed: a switched auth.json is what Codex reads." : `Backend "${store}": a copied auth.json may not change the account in use.` },

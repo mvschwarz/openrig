@@ -5,7 +5,7 @@ import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import type { QueueRepository } from "./queue-repository.js";
 
 /** What a launch or restore attempt did about the seats it positively left with no agent running: bare shells (no harness
- *  started), and seats whose failed resume was rolled back. */
+ *  started), and seats whose failed launch or resume was rolled back. */
 export interface HarnessNotStartedReport {
   /** One durable notice per resolved owner, keyed by the attempt. Its seats are the ones the stored notice names. */
   notices: Array<{ owner: string; qitemId: string; seats: string[] }>;
@@ -38,7 +38,7 @@ function noticeSeats(body: string): string[] {
 
 /**
  * Tells each seat's escalation owner, once per attempt, which seats an attempt left with no agent running: as bare shells,
- * or rolled back after a failed resume (`rolledBack`), each kind with its own lines. Grouped by the owner
+ * or rolled back after a failed launch or resume (`rolledBack`), each kind with its own lines. Grouped by the owner
  * `resolveEscalationOwner` actually resolves (a declared delegation parent or escalation destination). A seat with no
  * single destination stays in the report with that outcome and its reason, and nothing is sent for it. One owner's
  * failure is a warning, and the other owners still get theirs. Nothing here stops, relaunches, gates or waits: the
@@ -89,19 +89,19 @@ export async function noticeHarnessNotStarted(
       "fresh launch starts it without its original conversation.",
     ];
     const rolledLines = rolled.length === 0 ? [] : [
-      `${input.attempt} couldn't resume these seats' conversations. The blank session it launched for each was rolled back, so no`,
+      `${input.attempt} couldn't start these seats' harnesses. The blank session it launched for each was rolled back, so no`,
       "agent is running in them, and nothing was relaunched. Each line gives the seat's own cause and the steps it offers:",
       ...rolled.map(line),
       "",
-      "OpenRig's records can't tell a seat that was never used from one whose conversation is elsewhere (a moved account or",
-      `folder). Restore the original conversation if you know where it is; \`rig restore-check --rig ${rig}\` names the fix for`,
-      "each seat. Where a line offers a fresh launch, that starts the seat without its original conversation.",
+      "Fix each seat's cause before retrying. Restore the original conversation if you know where it is;",
+      `\`rig restore-check --rig ${rig}\` names the fix for each seat.`,
+      "Where a line offers a fresh launch, that starts the seat without its original conversation.",
     ];
     const summary = rolled.length === 0
       ? `${list.length} seat${list.length === 1 ? "" : "s"} left as a bare shell: no harness started (${input.attempt})`
       : shells.length === 0
-        ? `${list.length} seat${list.length === 1 ? "" : "s"} with no agent running: resume rolled back (${input.attempt})`
-        : `${list.length} seats with no agent running: ${shells.length} bare shell${shells.length === 1 ? "" : "s"}, ${rolled.length} resume${rolled.length === 1 ? "" : "s"} rolled back (${input.attempt})`;
+        ? `${list.length} seat${list.length === 1 ? "" : "s"} with no agent running: launch rolled back (${input.attempt})`
+        : `${list.length} seats with no agent running: ${shells.length} bare shell${shells.length === 1 ? "" : "s"}, ${rolled.length} launch${rolled.length === 1 ? "" : "es"} rolled back (${input.attempt})`;
     try {
       // The same attempt's notice to this owner has one ID, and the queue returns a stored row for it unchanged, with no
       // second row or wake. So the report names the seats the stored notice names.

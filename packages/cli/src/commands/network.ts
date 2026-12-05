@@ -26,13 +26,23 @@ interface Binding {
   providerRemovalReason?: string | null;
   /** For an ended binding made through the account: whether the account confirmed it stopped listing the name. */
   accountRemoval?: "confirmed" | "unconfirmed" | "old-installation" | null;
+  /** For a binding made through an enrollment: which one, its network when known, and whether it was unenrolled. */
+  network?: { enrollment: string; network: Network | null; ended?: boolean } | null;
 }
+
+interface Network { id: string; handle: string | null; label: string | null }
+
+/** A network as a person reads it: its label and handle. */
+const networkName = (network: Network): string => `${network.label ?? network.id}${network.handle ? ` (${network.handle})` : ""}`;
+/** " in <network>" when the network is known; nothing otherwise, so one enrollment reads as it always has. */
+const inNetwork = (network: Network | null | undefined): string => (network ? ` in ${networkName(network)}` : "");
 
 /** The network writes can wait on the account, which the daemon bounds at 30 s in all; the CLI waits past that so the
  *  account's own answer is shown rather than a daemon timeout. */
 const ACCOUNT_WRITE_TIMEOUT_MS = 45_000;
 
 const accountNote = (b: Binding): string => {
+  if (b.accountRemoval === "unconfirmed" && b.network?.ended) return `\n  couldn't confirm the account dropped ${b.participantName}: its network was unenrolled here, so remove it on the account page`;
   if (b.accountRemoval === "unconfirmed") return `\n  couldn't confirm the account dropped ${b.participantName}: run rig network disconnect ${b.id} again`;
   if (b.accountRemoval === "old-installation") return `\n  ${b.participantName} may still be listed under the old installation: remove it on the account page`;
   if (b.providerRemoval === "pending") return "\n  provider removal pending; the connection provider has not confirmed it";
@@ -42,9 +52,9 @@ const accountNote = (b: Binding): string => {
   return "";
 };
 
-interface Installation { id: string; site: string; installationId: string; name: string | null }
+interface Installation { id: string; site: string; installationId: string; name: string | null; network?: Network | null }
 
-const enrolled = (i: Installation) => `Enrolled at ${i.site} as installation ${i.name ?? i.installationId} (${i.id})`;
+const enrolled = (i: Installation) => `Enrolled at ${i.site}${inNetwork(i.network)} as installation ${i.name ?? i.installationId} (${i.id})`;
 
 /** A secret read from a file the person named, trimmed. It must be a regular file; one others can read is used, with a
  *  note that names the file and never what's in it. */
@@ -91,7 +101,8 @@ function line(b: Binding): string {
   const state = b.state === "active" ? contact : `${b.state}${b.stateReason ? ` (${b.stateReason})` : ""}`;
   const plain = b.unencrypted ? "  UNENCRYPTED (http, allowed for this binding)" : "";
   const conflicts = (b.closedElsewhere ?? []).map((c) => `\n  hub item ${c.hubItem} was closed elsewhere before its result arrived; the result stays on ${c.localItem}`).join("");
-  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${plain}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${conflicts}${accountNote(b)}${cleanup}`;
+  const through = b.network?.network ? `  in ${networkName(b.network.network)}` : "";
+  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${conflicts}${accountNote(b)}${cleanup}`;
 }
 
 /** `rig network`: connect a selected local seat to a participant of a remote hub (an account's network rig, or
@@ -144,8 +155,14 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .option("--code-stdin", "Read the one-time code from standard input")
     .option("--allow-http", "Accept a plain-http site: the installation key and tokens cross the network unencrypted")
     .option("--replace", "Replace this daemon's enrollment at the site, once the account accepts the new code (after a lost key or a removed installation)")
+    .option("--network <network>", "With --replace, when this daemon is enrolled in several networks at the site: the one to replace (its handle, id or label)")
     .option("--json", "Print JSON")
-    .action(async (codeArgument: string | undefined, opts: { site: string; codeFile?: string; codeStdin?: boolean; allowHttp?: boolean; replace?: boolean; json?: boolean }) => {
+    .action(async (codeArgument: string | undefined, opts: { site: string; codeFile?: string; codeStdin?: boolean; allowHttp?: boolean; replace?: boolean; network?: string; json?: boolean }) => {
+      if (opts.network !== undefined && !opts.replace) {
+        console.error("--network names the enrollment to replace, so it goes with --replace. A new code enrolls in the network it was made for.");
+        process.exitCode = 1;
+        return;
+      }
       // Exactly one source. The code is read here and sent in the request body; no message names its value.
       const sources = [codeArgument !== undefined, opts.codeFile !== undefined, opts.codeStdin === true].filter(Boolean).length;
       if (sources !== 1) {
@@ -171,14 +188,19 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       }
       const daemon = await client();
       if (!daemon) return;
-      const res = await daemon.post<Record<string, unknown>>("/api/network/installations", { code, site: opts.site, allowHttp: opts.allowHttp === true, replace: opts.replace === true },
+      // The daemon takes the network to replace as `replace`'s value, and true for the one enrollment at the site.
+      const replace = opts.replace === true ? (opts.network ?? true) : false;
+      const res = await daemon.post<Record<string, unknown>>("/api/network/installations", { code, site: opts.site, allowHttp: opts.allowHttp === true, replace },
         { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
       finish(res.status, res.data, opts.json, (i) => {
-        const replaced = (i as { replaced?: { endedBindings?: Array<{ id: string; localSession: string; participantName: string | null }>; problems?: string[] } }).replaced;
+        const replaced = (i as { replaced?: { endedBindings?: Array<{ id: string; localSession: string; participantName: string | null }>; oldAccount?: "confirmed" | "unconfirmed"; problems?: string[] } }).replaced;
         const ended = replaced?.endedBindings ?? [];
         const lines = [enrolled(i as unknown as Installation)];
+        if (replaced?.oldAccount === "confirmed") lines.push("The account ended the old installation, so the names it listed are dropped there.");
         if (ended.length) {
-          lines.push(`Ended ${ended.length} binding${ended.length === 1 ? "" : "s"} made through the old installation; their names may still be listed under it, so remove them on the account page:`);
+          lines.push(replaced?.oldAccount === "confirmed"
+            ? `Ended ${ended.length} binding${ended.length === 1 ? "" : "s"} made through the old installation:`
+            : `Ended ${ended.length} binding${ended.length === 1 ? "" : "s"} made through the old installation; their names may still be listed under it, so remove them on the account page:`);
           for (const b of ended) lines.push(`  ${b.id}  ${b.localSession} as ${b.participantName}`);
         }
         for (const problem of replaced?.problems ?? []) lines.push(`Replaced, with cleanup left over: ${problem}`);
@@ -194,14 +216,20 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .option("--hub <url>", "The hub's MCP URL, to connect without the account (with --token-file)")
     .option("--token-file <path>", "A file holding the participant's token (with --hub)")
     .option("--allow-http", "Accept a plain-http hub for this binding: its token and work cross the network unencrypted")
+    .option("--network <network>", "Through the account, when this daemon is enrolled in several networks: the one to connect through (its handle, id or label)")
     .option("--json", "Print JSON")
-    .action(async (seat: string, opts: { hub?: string; as: string; tokenFile?: string; allowHttp?: boolean; json?: boolean }) => {
+    .action(async (seat: string, opts: { hub?: string; as: string; tokenFile?: string; allowHttp?: boolean; network?: string; json?: boolean }) => {
       if (!opts.hub !== !opts.tokenFile) {
         console.error("Give both --hub and --token-file, or neither to connect through the enrolled account.");
         process.exitCode = 1;
         return;
       }
-      let body: Record<string, unknown> = { session: seat, participantName: opts.as };
+      if (opts.hub && opts.network !== undefined) {
+        console.error("--network chooses an enrolled account's network; with --hub the hub URL already says where.");
+        process.exitCode = 1;
+        return;
+      }
+      let body: Record<string, unknown> = { session: seat, participantName: opts.as, ...(opts.network !== undefined ? { network: opts.network } : {}) };
       if (opts.hub && opts.tokenFile) {
         let token: string;
         try { token = (getDeps().readTokenFile ?? defaultReadTokenFile)(opts.tokenFile); } catch (error) {
@@ -228,6 +256,31 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         const bindings = (d.bindings ?? []) as Binding[];
         const installations = (d.installations ?? []) as Installation[];
         return [...installations.map(enrolled), ...(bindings.length ? bindings.map(line) : ["No seats are connected to a hub."])].join("\n");
+      });
+    });
+
+  cmd.command("unenroll")
+    .description("End this daemon's enrollment in one network: its connected seats disconnect, and the account is asked to end the installation. Other networks are untouched")
+    .argument("<network>", "The network: its handle, id or label, or the enrollment id rig network status shows")
+    .option("--json", "Print JSON")
+    .action(async (network: string, opts: { json?: boolean }) => {
+      const daemon = await client();
+      if (!daemon) return;
+      const res = await daemon.post<Record<string, unknown>>(`/api/network/installations/${encodeURIComponent(network)}/unenroll`, {},
+        { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+      finish(res.status, res.data, opts.json, (raw) => {
+        const u = raw as unknown as Installation & { endedBindings?: Array<{ id: string; localSession: string; participantName: string | null }>; account?: string; accountProblem?: string; problems?: string[] };
+        const ended = u.endedBindings ?? [];
+        const lines = [`Unenrolled${u.network ? ` ${networkName(u.network)}` : ""} at ${u.site} (${u.id}).`];
+        if (ended.length) {
+          lines.push(`Disconnected ${ended.length} seat${ended.length === 1 ? "" : "s"}:`);
+          for (const b of ended) lines.push(`  ${b.id}  ${b.localSession} as ${b.participantName}`);
+        }
+        lines.push(u.account === "confirmed"
+          ? "The account ended the installation, so its names are dropped there."
+          : `The account couldn't confirm it ended the installation (${u.accountProblem ?? "no answer"}): remove it on the account page.`);
+        for (const problem of u.problems ?? []) lines.push(`Cleanup left over: ${problem}`);
+        return lines.join("\n");
       });
     });
 
@@ -259,10 +312,14 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       if (!daemon) return;
       const res = await daemon.get<Record<string, unknown>>(`/api/network/bindings/${encodeURIComponent(ref)}/peers`, { timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
       finish(res.status, res.status < 400 ? withoutOwnSeat(res.data) : res.data, opts.json, (d) => {
-        const team = (d.team ?? {}) as { seats?: Array<{ session?: string; label?: string | null }>; hostedMembers?: Array<{ session?: string; label?: string | null }> };
+        type Peer = { session?: string; label?: string | null; unavailable?: string | null; caveat?: string | null };
+        const team = (d.team ?? {}) as { seats?: Peer[]; hostedMembers?: Peer[] };
         const peers = [...(team.seats ?? []), ...(team.hostedMembers ?? [])].filter((p) => typeof p.session === "string");
         if (!peers.length) return `The hub lists no peers for ${String(d.hubSeat)}.`;
-        return [`Peers ${String(d.hubSeat)} can send to:`, ...peers.map((p) => `  ${p.session}${p.label ? `  ${p.label}` : ""}`)].join("\n");
+        return [`Peers ${String(d.hubSeat)} can send to:`, ...peers.map((p) => {
+          const note = p.unavailable || p.caveat;
+          return `  ${p.session}${p.label ? `  ${p.label}` : ""}${note ? `  ${note}` : ""}`;
+        })].join("\n");
       });
     });
 

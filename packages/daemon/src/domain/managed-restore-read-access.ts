@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { runningShippedSpecsRoot } from "./builtin-startup-files.js";
+import { runningShippedContextPacksRoot, runningShippedSpecsRoot } from "./builtin-startup-files.js";
 import { homedir, tmpdir } from "node:os";
 
 export interface RestoreReadContext {
@@ -18,19 +18,32 @@ export interface RestoreReadContext {
   topologyRoot?: string | null;
   /** User home of the selected pane, distinct from provider account/config homes. */
   userHome?: string;
+  /** `context.root`: the context library (with its `system` folder) whose packs the restore's world profile serves. */
+  contextRoot?: string | null;
 }
 
 /** The settings a launch passes so the restore can read the files they name. */
-export type RestoreReadPolicy = Pick<RestoreReadContext, "extraInstructionFile" | "preparationRoot" | "workspaceRoot" | "topologyRoot">;
+export type RestoreReadPolicy = Pick<RestoreReadContext, "extraInstructionFile" | "preparationRoot" | "workspaceRoot" | "topologyRoot" | "contextRoot">;
+
+/** The context packs a managed restore re-enters the world from: the restore skill runs `rig context profile … --situation
+ *  post-compaction` and `rig context get onboarding-width`, and a seat then opens the pack files the output names (or that
+ *  output too long to show). Their Markdown, wherever the daemon serves packs from: the running install's own, the context
+ *  library (context.root, its `system` folder included) and the workspace's `.openrig/context-packs`. */
+function contextPackReads(context: RestoreReadContext): string[] {
+  const roots = [runningShippedContextPacksRoot(), context.contextRoot,
+    context.workspaceRoot ? path.join(context.workspaceRoot, ".openrig", "context-packs") : null];
+  return roots.filter((root): root is string => !!root).flatMap(root => spellings(root).map(packs => `${packs}/**/*.md`));
+}
 
 /** The chain files a managed restore reads (its skill's own reading list, and the refocus trace it consumes), at the
  *  places they live: the work chain from the workspace root down to a slice, and the topology chain from its root to
- *  this seat's folder. Only these names, in these places, and only this seat's topology folder. */
+ *  this seat's folder. Only these names, in these places, and only this seat's topology folder. Also the workspace's
+ *  project declarations (`project.yaml` at its root and in its projects folder), which a restore opens to find its project. */
 function chainFileReads(context: RestoreReadContext): string[] {
   const work = ["SPEC.md", "NOTES.md", "PROGRESS.md"];
   const reads = context.workspaceRoot
-    ? spellings(context.workspaceRoot).flatMap(ws => work.flatMap(name => [`${ws}/${name}`, `${ws}/missions/*/${name}`,
-      `${ws}/missions/*/slices/*/${name}`]))
+    ? spellings(context.workspaceRoot).flatMap(ws => [...work.flatMap(name => [`${ws}/${name}`, `${ws}/missions/*/${name}`,
+      `${ws}/missions/*/slices/*/${name}`]), `${ws}/project.yaml`, `${ws}/projects/*/project.yaml`])
     : [];
   if (!context.topologyRoot) return reads;
   // A session `<seat>@<rig>` has its folder at rigs/<rig>/seats/<seat>.
@@ -160,6 +173,7 @@ export function managedRestoreReadRules(context: RestoreReadContext): string[] {
     // package's own Markdown specs, the root seats' role paths are re-anchored to (runningShippedSpecsRoot), without moving
     // that file or changing saved maps; native deny/ask still wins, and no other install files or writes are granted.
     ...spellings(runningShippedSpecsRoot()).map(root => `${root}/**/*.md`),
+    ...contextPackReads(context),
     ...spellings(context.openrigHome).flatMap(home => [
       `${home}/compaction/restore-pending/${seat}.json`,
       `${home}/plugins/openrig-core/skills/refocusing/SKILL.md`,

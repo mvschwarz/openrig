@@ -829,13 +829,27 @@ function keptDownEntry(c: StartCandidate): { rigName: string; restoreCommand: st
   return { rigName: c.rigName, restoreCommand: restoreCommand(c) };
 }
 
-function summarizeReadiness(c: StartCandidate): string {
+/** The kept-down reason restore gives a drained pool agent; any other kept-down seat was stopped before its first start. */
+const DRAINED_POOL_REASON = "drained pool agent, not started";
+
+/** What restore keeps down, by reason: drained pool agents, and seats stopped before their first start. */
+function keptDownText(nodes: PlanPreviewNode[]): string {
+  const kept = nodes.filter((n) => n.intendedAction === "kept-down");
+  const pool = kept.filter((n) => n.reason === DRAINED_POOL_REASON).length;
+  const stopped = kept.length - pool;
+  return [
+    ...(pool ? [`${pool} pool ${pool === 1 ? "agent" : "agents"} kept down`] : []),
+    ...(stopped ? [`${stopped} ${stopped === 1 ? "seat" : "seats"} stopped before first start, kept down`] : []),
+  ].join("; ");
+}
+
+export function summarizeReadiness(c: Pick<StartCandidate, "preview">): string {
   if (!c.preview) return "";
-  // Attached and drained pool agents are left alone by whole-rig restore.
-  const kept = c.preview.nodes.filter(n => n.intendedAction === "kept-down").length;
-  const suffix = kept ? `; ${kept} pool ${kept === 1 ? "agent" : "agents"} kept down` : "";
+  // Attached seats, drained pool agents and seats stopped before their first start are left alone by whole-rig restore.
+  const kept = keptDownText(c.preview.nodes);
+  const suffix = kept ? `; ${kept}` : "";
   const actions = c.preview.nodes.map((n) => n.intendedAction).filter((a) => a !== "leave-attached" && a !== "kept-down");
-  if (actions.length === 0) return kept ? `[${kept} pool ${kept === 1 ? "agent" : "agents"} kept down]` : "[left attached]";
+  if (actions.length === 0) return kept ? `[${kept}]` : "[left attached]";
   if (actions.every((a) => a === "resume-original")) return `[ready to resume${suffix}]`;
   if (actions.some((a) => a === "awaiting-decision")) return `[will ask before fresh${suffix}]`;
   if (actions.every((a) => a === "fresh-primed")) return `[fresh start${suffix}]`;
