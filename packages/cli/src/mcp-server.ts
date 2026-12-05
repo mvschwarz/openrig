@@ -406,7 +406,7 @@ function namesParty(fields: Record<string, unknown>): boolean {
 
 /** What a hidden closure target's note says instead: the fact, without the party. */
 const OUT_OF_SCOPE_NOTE: Readonly<Record<string, string>> = {
-  handed_off_to: "handed on (out of scope)", escalation: "escalated (out of scope)", superseded: "superseded (out of scope)",
+  handed_off_to: "handed off (out of scope)", escalation: "escalated (out of scope)", superseded: "superseded (out of scope)",
   blocked_on: "parked (out of scope)",
 };
 
@@ -737,10 +737,10 @@ export const PLAIN_WORDING: Readonly<Record<string, { title: string; replaces: s
     with: "Shows one request, who picked it up, and its answer." },
   rig_queue_create: { title: "Send a request", replaces: "Hand a task to another seat as a durable queue item.",
     with: "Sends a request to another assistant on your team. When it's picked up depends on that assistant: rig_team shows how each one checks for requests, where that's known." },
-  rig_queue_claim: { title: "Pick up a request", replaces: "Claim a queue item assigned to this seat before working on it.",
+  rig_queue_claim: { title: "Claim a request", replaces: "Claim a queue item assigned to this seat before working on it.",
     with: "Marks a request addressed to this assistant as picked up, so others see it's being worked on. Do it before working on the request." },
-  rig_queue_update: { title: "Answer a request", replaces: "Update a queue item: add a note, block it, close it, or reopen a closed one.",
-    with: "Adds this assistant's answer to a request, or a note while it works. It can also block, close or reopen one." },
+  rig_queue_update: { title: "Mark a request done", replaces: "Update a queue item: add a note, block it, close it, or reopen a closed one.",
+    with: "Marks a request done with this assistant's answer, or adds a note while it works. It can also block or reopen one." },
   rig_artifact_read: { title: "Read a shared file",
     replaces: "Read a finished item's artifact (its evidenceRef), or a named file, through the daemon's shared roots (OPENRIG_FILES_ALLOWLIST), as text:",
     with: "Reads a file attached to a request. It returns text:" },
@@ -883,7 +883,7 @@ export const MEMBER_WORKFLOW = [
 function sharedInstructions(has: (tool: string) => boolean): string[] {
   const finding = [has("rig_whoami") ? "rig_whoami shows which, and whether the caller is authenticated" : "",
     has("rig_team") ? "rig_team shows a rig's seats and its lead" : ""].filter(Boolean).join("; ");
-  const showing = "rig_queue_show, which names the next item when the work was handed on";
+  const showing = "rig_queue_show, which names the next item when the work was handed off";
   const handing = has("rig_queue_create")
     ? `To hand work to a seat, use rig_queue_create and keep its qitemId${has("rig_queue_show") ? `; read the answer later with ${showing}` : ""}. `
     : has("rig_queue_show") ? `Read an item's answer with ${showing}. ` : "";
@@ -936,7 +936,7 @@ export const FRONT_DOOR_WORKFLOW = [
 ].join("\n");
 /** The seat's basics for the front door, after its own lines: the shared paragraphs' facts, shortened to fit. The decision
  *  room's rule rides on rig_queue_decide's own description. */
-const FRONT_DOOR_BASICS = "This server acts as the seat OPENRIG_SESSION_NAME names or, over authenticated HTTP, the caller's grant's. The daemon records writes as that seat's. Hand a seat work with rig_queue_create and keep its qitemId; rig_queue_show reads its answer, and names the next item if it was handed on. Items outlive this conversation and server. A seat whose activity is unknown is not idle.";
+const FRONT_DOOR_BASICS = "This server acts as the seat OPENRIG_SESSION_NAME names or, over authenticated HTTP, the caller's grant's. The daemon records writes as that seat's. Hand a seat work with rig_queue_create and keep its qitemId; rig_queue_show reads its answer, and names the next item if it was handed off. Items outlive this conversation and server. A seat whose activity is unknown is not idle.";
 const FRONT_DOOR_INSTRUCTIONS = `${FRONT_DOOR_WORKFLOW}\n${FRONT_DOOR_BASICS}`;
 /** The front door's lines that must reach the agent, and the placement budget each must fit inside (see above). */
 export const FRONT_DOOR_MUST_REACH: ReadonlyArray<{ text: string; within: number }> = [
@@ -2178,7 +2178,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_queue_show")) server.registerTool(
     "rig_queue_show",
     {
-      ...worded("rig_queue_show", "Read one queue item and its transitions. For a task you handed off, this is where its answer is: the state, the closure reason and target, the notes the assignee recorded, and evidenceRef when it names an artifact (read it with rig_artifact_read). When the item was handed on, successor names the next item (on another host: its id and host); follow it with rig_queue_show. null means none was found. A revision names the work it revises in chainOfRecord. The item's sourceSession is who created it, and each transition's actorSession and identityPrincipal (with its grant) name who made that change, not necessarily you; for an external connection, viewer is you (this connection), and createdBy and each transition's actor say whether that one is you (you: null when no principal was recorded to tell). host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.", READ_ONLY),
+      ...worded("rig_queue_show", "Read one queue item and its transitions. For a task you handed off, this is where its answer is: the state, the closure reason and target, the notes the assignee recorded, and evidenceRef when it names an artifact (read it with rig_artifact_read). When the item was handed off, successor names the next item (on another host: its id and host); follow it with rig_queue_show. null means none was found. A revision names the work it revises in chainOfRecord. The item's sourceSession is who created it, and each transition's actorSession and identityPrincipal (with its grant) name who made that change, not necessarily you; for an external connection, viewer is you (this connection), and createdBy and each transition's actor say whether that one is you (you: null when no principal was recorded to tell). host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.", READ_ONLY),
       inputSchema: z.object({
         qitemId: z.string().describe("The qitemId returned by rig_queue_create (or any queue item)"),
         waitSeconds: z.number().int().min(0).max(50).optional().describe("Wait at most this many seconds while this item is pending or in-progress. Omitted or 0 reads immediately. Other states return immediately; no successor is followed. At the bound, waited names a timeout, not completion."),
@@ -2291,7 +2291,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         slice: z.string().optional().describe("Add the exact slice:<id> tag filter"),
         all: z.boolean().optional().describe("Without state: include closed items"),
         since: z.string().optional().describe("Only items updated at or after this ISO-8601 time, e.g. done work since Monday: state done, since 2026-10-19"),
-        handedOffFrom: z.string().optional().describe("The items handed on from this qitemId, in any state and any rig"),
+        handedOffFrom: z.string().optional().describe("The items handed off from this qitemId, in any state and any rig"),
         limit: z.number().int().positive().optional().describe("Result limit (default 100)"),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),

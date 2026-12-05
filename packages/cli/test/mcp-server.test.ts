@@ -1137,7 +1137,7 @@ describe("MCP Server", () => {
     const instructions = mcpClient.getInstructions() ?? "";
     for (const paragraph of [
       "This server reaches an OpenRig team as one seat: the one named by OPENRIG_SESSION_NAME where the server was configured, or, over authenticated HTTP, the seat of the caller's grant (rig_whoami shows which, and whether the caller is authenticated; rig_team shows a rig's seats and its lead). The daemon attributes this server's writes to that seat.",
-      "To hand work to a seat, use rig_queue_create and keep its qitemId; read the answer later with rig_queue_show, which names the next item when the work was handed on. To pass on work this seat holds, use rig_queue_handoff rather than closing it and creating another, so the work stays one chain. Queue items are durable: they outlive this conversation and this server.",
+      "To hand work to a seat, use rig_queue_create and keep its qitemId; read the answer later with rig_queue_show, which names the next item when the work was handed off. To pass on work this seat holds, use rig_queue_handoff rather than closing it and creating another, so the work stays one chain. Queue items are durable: they outlive this conversation and this server.",
       "Tools marked read-only change nothing. A seat whose activity is unknown is not idle, and an accepted request (a restore's attemptId) is not a finished one.",
       "A question reserved for a person is theirs to answer: don't answer it on their behalf. rig_queue_decide records a decision only inside the decision room of the mode they have on, beside their answers and never as one.",
     ]) expect(instructions).toContain(paragraph);
@@ -1151,8 +1151,8 @@ describe("MCP Server", () => {
       rig_queue_list: ["List my OpenRig requests", "Lists the requests addressed to this assistant, or that it sent."],
       rig_queue_show: ["Show one request", "Shows one request, who picked it up, and its answer."],
       rig_queue_create: ["Send a request", "Sends a request to another assistant on your team."],
-      rig_queue_claim: ["Pick up a request", "Marks a request addressed to this assistant as picked up, so others see it's being worked on."],
-      rig_queue_update: ["Answer a request", "Adds this assistant's answer to a request, or a note while it works."],
+      rig_queue_claim: ["Claim a request", "Marks a request addressed to this assistant as picked up, so others see it's being worked on."],
+      rig_queue_update: ["Mark a request done", "Marks a request done with this assistant's answer, or adds a note while it works."],
       rig_artifact_read: ["Read a shared file", "Reads a file attached to a request."],
       rig_team: ["Show my team", "Shows the assistants on your team, each one's address for sending it a request, and which one leads."],
       rig_whoami: ["Show this connection", "Shows which assistant this connection is and which team it belongs to."],
