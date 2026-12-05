@@ -477,15 +477,21 @@ export function resolveHost(
   // across the WHOLE registry before any join key — that tiebreak is defined rather than accidental,
   // even though a collision with a random self-id is near-impossible. A registry-declared `hostId`
   // outranks a sidecar-learned binding for the same reason: the operator wrote it down.
-  const match = registry.hosts.find((h) => h.id === id)
-    ?? registry.hosts.find((h) => h.hostId === id)
-    ?? (learnedBindings ? registry.hosts.find((h) => learnedBindings[h.id]?.hostId === id) : undefined);
-  if (match) return { ok: true, host: match };
+  // Reverse entries take part at every step, so an id is never shadowed by another entry's join key.
   // A machine that dials in has no address of its own: every --host verb reaches it through this machine's own daemon, which sends
   // the request over that machine's channel with the pairing token (the daemon's /api/hosts/<id>/via/<path>). The request to this
   // daemon carries this daemon's own operator bearer, as every local write does.
-  const reverse = registry.reverseHosts?.find((h) => h.id === id) ?? registry.reverseHosts?.find((h) => h.hostId === id);
-  if (reverse) return { ok: true, host: reverseViaLocalDaemon(reverse) };
+  const reverseHosts = registry.reverseHosts ?? [];
+  const pick = (test: (h: { id: string; hostId?: string }) => boolean): HostResolution | undefined => {
+    const direct = registry.hosts.find(test);
+    if (direct) return { ok: true, host: direct };
+    const reverse = reverseHosts.find(test);
+    return reverse ? { ok: true, host: reverseViaLocalDaemon(reverse) } : undefined;
+  };
+  const found = pick((h) => h.id === id)
+    ?? pick((h) => h.hostId === id)
+    ?? (learnedBindings ? pick((h) => learnedBindings[h.id]?.hostId === id) : undefined);
+  if (found) return found;
   const knownIds = [...registry.hosts, ...(registry.reverseHosts ?? [])].map((h) => h.id).slice(0, 10);
   const idsHint = knownIds.length > 0
     ? ` Known host ids: ${knownIds.join(", ")}${registry.hosts.length > knownIds.length ? ` (+${registry.hosts.length - knownIds.length} more)` : ""}.`
@@ -725,8 +731,9 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
 export function removePairingTokenFile(entry: { id: string; bearer_file?: string }, home: string = getOpenRigHome()): { path: string; removed: boolean } | null {
   if (typeof entry.bearer_file !== "string") return null;
   const own = join(home, "secrets", `host-${entry.id}.token`);
-  if (resolve(entry.bearer_file) !== resolve(own)) return null;
-  try { rmSync(own, { force: true }); return { path: own, removed: true }; } catch { return { path: own, removed: false }; }
+  // The path alone isn't ownership: pairing leaves a marker beside a file it created; a file written by hand at the same path stays.
+  if (resolve(entry.bearer_file) !== resolve(own) || !existsSync(`${own}.paired`)) return null;
+  try { rmSync(own, { force: true }); rmSync(`${own}.paired`, { force: true }); return { path: own, removed: true }; } catch { return { path: own, removed: false }; }
 }
 
 export function removeHostEntry(id: string, path: string = defaultHostRegistryPath()): RemoveHostResult {

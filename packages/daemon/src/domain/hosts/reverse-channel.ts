@@ -203,7 +203,8 @@ export class HomeChannel {
       }
       const status = typeof frame.status === "number" ? frame.status : 502;
       const headers = (frame.headers && typeof frame.headers === "object" ? frame.headers : {}) as Record<string, string>;
-      p.resolve(new Response(NULL_BODY_STATUSES.has(status) ? null : String(frame.body ?? ""), { status, headers }));
+      const body = typeof frame.b64 === "string" ? Buffer.from(frame.b64, "base64") : String(frame.body ?? "");
+      p.resolve(new Response(NULL_BODY_STATUSES.has(status) ? null : body, { status, headers }));
       return;
     }
     const socket = this.sockets.get(id);
@@ -560,8 +561,14 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
         if (!send({ t: "res-err", id, neverConnected: cause !== undefined && PEER_NOT_CONNECTED_CODES.has(cause) })) opts.onEvent?.({ kind: "discarded-answer", id });
         return;
       }
-      let body: string;
-      try { body = await res.text(); } catch {
+      // The answer's bytes cross unchanged: text that is valid UTF-8 goes as itself, anything else (an image from the files
+      // route) as base64 in `b64`, which the home turns back into the same bytes.
+      let answerBody: { body: string } | { b64: string };
+      try {
+        const bytes = Buffer.from(await res.arrayBuffer());
+        const text = bytes.toString("utf8");
+        answerBody = Buffer.from(text, "utf8").equals(bytes) ? { body: text } : { b64: bytes.toString("base64") };
+      } catch {
         inflight.delete(id);
         if (!send({ t: "res-err", id, neverConnected: false })) opts.onEvent?.({ kind: "discarded-answer", id });
         return;
@@ -569,7 +576,7 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
       inflight.delete(id);
       const answerHeaders: Record<string, string> = {};
       for (const name of PASSED_ANSWER_HEADERS) { const v = res.headers.get(name); if (v !== null) answerHeaders[name] = v; }
-      if (!send({ t: "res", id, status: res.status, headers: answerHeaders, body })) opts.onEvent?.({ kind: "discarded-answer", id });
+      if (!send({ t: "res", id, status: res.status, headers: answerHeaders, ...answerBody })) opts.onEvent?.({ kind: "discarded-answer", id });
     };
 
     const handleSocketOpen = (frame: Frame) => {

@@ -153,8 +153,13 @@ describe("removeHostEntry (rig host remove write path)", () => {
       fs.mkdirSync(path.join(home, "secrets"));
       const own = path.join(home, "secrets", "host-mini.token");
       fs.writeFileSync(own, "t");
+      // At the pairing path but with no marker: written by hand (the reference's own example), so it stays.
+      expect(removePairingTokenFile({ id: "mini", bearer_file: own }, home)).toBeNull();
+      expect(fs.existsSync(own)).toBe(true);
+      fs.writeFileSync(`${own}.paired`, "");   // what pairing leaves beside a file it created
       expect(removePairingTokenFile({ id: "mini", bearer_file: own }, home)).toEqual({ path: own, removed: true });
       expect(fs.existsSync(own)).toBe(false);
+      expect(fs.existsSync(`${own}.paired`)).toBe(false);
       const other = path.join(home, "secrets", "hand-made.token"); fs.writeFileSync(other, "t");
       expect(removePairingTokenFile({ id: "mini", bearer_file: other }, home)).toBeNull();
       expect(removePairingTokenFile({ id: "other", bearer_file: path.join(home, "secrets", "host-mini.token") }, home)).toBeNull();

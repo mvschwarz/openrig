@@ -25,7 +25,7 @@ import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry } from "../host-registry.js";
+import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
 import { headersFileOpenToOthers, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
@@ -588,7 +588,7 @@ function renderRows(rows: CheckRow[], json: boolean | undefined): void {
   }
 }
 
-function authPointer(h: HostEntry): string {
+function authPointer(h: HostEntry | ReverseHostEntry): string {
   if (h.transport === "ssh") return "ssh-key";
   return h.bearer_env ? `env:${h.bearer_env}` : h.bearer_file ? `file:${h.bearer_file}` : "—";
 }

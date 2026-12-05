@@ -186,10 +186,14 @@ function deriveHostId(url: URL): string {
 
 /** The pairing token file this daemon wrote for a host (`secrets/host-<id>.token`), when an entry's bearer_file is exactly that file.
  *  Forget deletes only this file, never a credential file a person pointed an entry at by hand. */
+/** The marker pairing writes beside a token file it created, so Forget can tell that file from one a person pointed an entry at. */
+const pairedMarkerOf = (tokenFile: string): string => `${tokenFile}.paired`;
+
 function pairingTokenFileOf(entry: { id: string; bearer_file?: string }): string | null {
   if (typeof entry.bearer_file !== "string") return null;
   const own = join(getOpenRigHome(), "secrets", `host-${entry.id}.token`);
-  return resolve(entry.bearer_file) === resolve(own) ? own : null;
+  // The path alone isn't ownership: a hand-written entry may name the same path (the reference shows that form).
+  return resolve(entry.bearer_file) === resolve(own) && existsSync(pairedMarkerOf(own)) ? own : null;
 }
 
 export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult; reverseHub?: ReverseChannelHub | null; homeDialer?: HomeDialer | null }): Hono {
@@ -760,7 +764,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     opts?.reverseHub?.forget(id.trim());
     const tokenFile = pairingTokenFileOf(res.entry as { id: string; bearer_file?: string });
     let tokenFileRemoved = false;
-    if (tokenFile) { try { rmSync(tokenFile, { force: true }); tokenFileRemoved = true; } catch { /* reported below */ } }
+    if (tokenFile) { try { rmSync(tokenFile, { force: true }); rmSync(pairedMarkerOf(tokenFile), { force: true }); tokenFileRemoved = true; } catch { /* reported below */ } }
     return c.json({ ok: true, entry: res.entry, path: res.path, wasSelected: id.trim() === selectedHost(c), ...(tokenFile ? { tokenFileRemoved } : {}) });
   });
 
@@ -808,7 +812,11 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     const body = method === "GET" || method === "HEAD" ? undefined : await c.req.text();
     try {
       const r = await hub.fetchVia(undefined)(`${reverseHostUrl(entry.id)}${path}`, { method, headers, signal: c.req.raw.signal, ...(body !== undefined ? { body } : {}) });
-      return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json" } });
+      // The headers the machine passed (its answer allowlist): the content type and the queue's page markers, so a --limit read still
+      // says when more rows matched.
+      const answer: Record<string, string> = { "content-type": r.headers.get("content-type") ?? "application/json" };
+      for (const name of ["x-openrig-limit", "x-openrig-truncated"]) { const v = r.headers.get(name); if (v !== null) answer[name] = v; }
+      return new Response(r.body, { status: r.status, headers: answer });
     } catch (err) {
       const code = (err as { cause?: { code?: string } }).cause?.code;
       // The same honesty as the channel's: never sent reads as unreachable; dropped in flight reads as unknown.
@@ -960,6 +968,8 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     try {
       mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
       writeFileSync(tokenPath, `${remote.token}\n`, { mode: 0o600, flag: "wx" });
+      // Ownership, recorded: Forget removes this token file only while its marker says pairing created it.
+      try { writeFileSync(pairedMarkerOf(tokenPath), "", { mode: 0o600 }); } catch { /* without it, Forget leaves the file: the safe side */ }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") {
         clientPairs.delete(c.req.param("pairId"));
@@ -978,7 +988,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       notes: `paired ${new Date().toISOString().slice(0, 10)}`,
     });
     if (!added.ok) {
-      rmSync(tokenPath, { force: true });
+      rmSync(tokenPath, { force: true }); rmSync(pairedMarkerOf(tokenPath), { force: true });
       clientPairs.delete(c.req.param("pairId"));
       return c.json({ error: "invalid_host_entry", message: added.error }, 400);
     }
