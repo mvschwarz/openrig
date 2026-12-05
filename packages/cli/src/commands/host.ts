@@ -856,7 +856,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       if (reverse) {
         let r: { status: number; data: { ok?: boolean; error?: string; message?: string; tokenFileRemoved?: boolean; path?: string } };
         try { r = await new DaemonClient().post("/api/hosts/remove", { id: reverse.id }, { headers: operatorAuthHeaders() }); }
-        catch (err) { console.error(`${(err as Error).message}. Nothing was removed: a machine that dials in is forgotten through this daemon, so its live channel closes too.`); process.exitCode = 1; return; }
+        catch (err) { console.error(`${(err as Error).message}. Couldn't confirm whether '${reverse.id}' was removed. Check rig host list before trying again; this daemon removes machines that dial in and closes their live channels.`); process.exitCode = 1; return; }
         if (r.status !== 200 || !r.data?.ok) { console.error(r.data?.message ?? r.data?.error ?? `remove failed (HTTP ${r.status})`); process.exitCode = 1; return; }
         if (opts.json) { console.log(JSON.stringify({ ok: true, entry: reverse, tokenFileRemoved: r.data.tokenFileRemoved ?? false })); return; }
         console.log(`Forgot '${reverse.id}' (a machine that dials in): its live channel is closed${r.data.tokenFileRemoved ? " and its pairing token file deleted" : ""}. To link it again: rig host dial-home on that machine, with a new attempt from here.`);
@@ -1074,15 +1074,18 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
   cmd
     .command("dial-home")
     .description("Link this machine to a home machine that can't reach it: this machine dials the home machine and keeps the link through restarts")
-    .argument("[address]", "The home machine's dial address, as given with the link attempt made there (an https URL)")
+    .argument("[address]", "The home machine's reachable HTTP(S) dial address; use dialUrl from its link attempt when supplied")
     .option("--attempt <id>", "The link attempt's ID, made on the home machine (single use, 10 minutes)")
     .option("--status", "Show this machine's link to its home machine")
     .option("--remove", "Stop dialing and forget the home machine (the home machine forgets this machine separately)")
     .addHelpText("after", `
-The home machine is the other OpenRig machine this one links to. Its owner makes a link attempt there
-(POST /api/hosts/reverse-attempts on its daemon), which gives the dial address and the attempt ID to use here.
-This machine then asks to pair; approve the request here with rig host approve <code>, after checking the code
-matches the one the home machine shows. On approval the home machine receives this machine's operator token.`)
+The home machine is the other OpenRig machine this one links to. Its daemon must have reverse-channel support enabled (OPENRIG_REVERSE_CHANNEL=1).
+
+On the home daemon, create an attempt with POST /api/hosts/reverse-attempts and JSON {"id":"office","requester":"home"}. Here, office is the name for this machine in the home's host list; home is the name shown on the pairing request. Use that daemon's operator bearer token if configured.
+
+The response gives the attempt ID. When OPENRIG_REVERSE_DIAL_URL is configured on the home daemon, it also gives dialUrl and the complete command. Otherwise, use the home's reachable HTTP(S) address.
+
+Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.`)
     .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN)")
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean }) => {
@@ -1114,7 +1117,7 @@ matches the one the home machine shows. On approval the home machine receives th
         }
         if (!opts.attempt) { console.error("Give the link attempt's ID from the home machine: rig host dial-home <address> --attempt <id>"); process.exitCode = 1; return; }
         const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim() }, { headers: operatorAuthHeaders(opts.bearer) });
-        if (started.status === 401) { console.error("This daemon refused without its operator bearer token. Set OPENRIG_AUTH_BEARER_TOKEN, or pass --bearer <token>."); process.exitCode = 1; return; }
+        if (started.status === 401) { console.error("Operator authentication failed (HTTP 401). Use this daemon's operator bearer token via OPENRIG_AUTH_BEARER_TOKEN or --bearer <token>."); process.exitCode = 1; return; }
         if (started.status !== 202) { console.error(started.data?.message ?? started.data?.error ?? `HTTP ${started.status}`); process.exitCode = 1; return; }
         // Follow it to its end: the person approves the code on this machine; the attempt expires after 10 minutes.
         let shownCode: string | null = null;
