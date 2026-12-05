@@ -342,6 +342,8 @@ import { ProjectionManifestStore } from "./projection-manifest-store.js";
 import { StartupOrchestrator } from "./startup-orchestrator.js";
 import { NativePermissionStore } from "./native-permission-store.js";
 import { PodRepository } from "./pod-repository.js";
+import { ProviderAccountAssignmentsRepository } from "./provider/provider-account-assignments.js";
+import { ProviderAccountRefsRepository, type AccountRef } from "./provider/provider-account-refs.js";
 import type { RigSpec as PodRigSpec, RigSpecPod, RigSpecPodMember, SkillResource, StartupAction, StartupFile } from "./types.js";
 import type { RuntimeAdapter, NodeBinding, ResolvedStartupFile } from "./runtime-adapter.js";
 import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
@@ -1256,6 +1258,18 @@ export class PodRigInstantiator {
     const member = rigSpec.pods[0]!.members[0]!;
     const qualifiedId = `${podNamespace}.${member.id}`;
 
+    // A Claude seat added to a rig with a Claude account assignment starts on that account, not the default login: its
+    // first launch may already be handing it work. A token the member names itself wins.
+    let assignedAccount: AccountRef | null = null;
+    if (member.runtime === "claude-code" && member.claudeTokenRef === undefined) {
+      const assigned = new ProviderAccountAssignmentsRepository(this.db).intent(rigId, "claude");
+      const account = assigned ? new ProviderAccountRefsRepository(this.db).get("claude", assigned.label) : null;
+      if (account?.file) {
+        assignedAccount = account;
+        member.claudeTokenRef = { label: account.label, tokenFile: account.file, ...(account.kind === "claude_api_key_file" ? { kind: "api-key" as const } : {}) };
+      }
+    }
+
     // 5. KEEP the per-member duplicate-logical-id guard (AC-3). The pod-exists
     // guard is lifted (we are adding to a live pod on purpose), but minting a
     // colliding logical id would be a real seat collision — reject it honestly.
@@ -1359,6 +1373,17 @@ export class PodRigInstantiator {
         return { ok: false, code: "member_conflict", message, ...(opts?.recordCreated && materialized.existingNodeId ? { existingNodeId: materialized.existingNodeId } : {}) };
       }
       return { ok: false, code: "materialize_error", message };
+    }
+
+    // The seat took the token from the rig's assignment, so it is recorded as an apply records a seat it put on the account:
+    // the plan then reads it as following the assignment, and a later assignment to another account moves it too.
+    const assignedNode = assignedAccount ? this.deps.rigRepo.getRig(rigId)?.nodes.find((node) => node.logicalId === qualifiedId) : undefined;
+    if (assignedAccount && assignedNode) {
+      new ProviderAccountAssignmentsRepository(this.db).saveResult({ rigId, provider: "claude", nodeId: assignedNode.id,
+        seat: deriveCanonicalSessionName(podNamespace, member.id, rig.rig.name), label: assignedAccount.label, kind: "unchanged",
+        detail: `started on ${assignedAccount.label}`, recovery: null, activity: "unknown", at: new Date().toISOString(),
+        applied: { file: assignedAccount.file, fileKind: assignedAccount.kind === "claude_api_key_file" ? "api-key" : "token", codexHome: null, codexLogin: null,
+          account: { kind: assignedAccount.kind, file: assignedAccount.file, codexHome: null, login: null } } });
     }
 
     // A fork's launch additions go only into the seat just validated and created above (OPR.0.7.0.9).

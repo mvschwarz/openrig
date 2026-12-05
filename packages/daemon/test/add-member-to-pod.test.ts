@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { prepareSeatLaunchAdditions, recordConversationPrompt, recordForkConversationPrompt, seatLaunchAdditions, systemPromptPendingNote } from "../src/domain/seat-launch-additions.js";
 import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { readClaudeSeatTokenRef } from "../src/domain/claude-seat-token.js";
+import { ProviderAccountAssignmentsRepository } from "../src/domain/provider/provider-account-assignments.js";
+import { ProviderAccountRefsRepository } from "../src/domain/provider/provider-account-refs.js";
+import { ProviderServiceImpl } from "../src/domain/provider/provider-service-impl.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp, mockTmuxAdapter } from "./helpers/test-app.js";
@@ -337,6 +341,38 @@ describe("a fork's launch additions through add-member (OPR.0.7.0.9)", () => {
       expect(result, `${rigId} ${pod}.${id}`).toMatchObject({ ok: false, code });
     }
     expect(snapshot()).toEqual(before);
+  });
+
+  it("a Claude seat added to a rig with a Claude account assignment starts on that account", async () => {
+    const { app, rig } = await claudeRig();
+    const tokenFile = join(home, "sub2.token");
+    writeFileSync(tokenFile, "token\n", { mode: 0o600 });
+    new ProviderAccountRefsRepository(db).add({ provider: "claude", label: "sub2", tokenFile });
+    new ProviderAccountAssignmentsRepository(db).setIntent({ rigId: rig.id, provider: "claude", label: "sub2", reference: tokenFile,
+      requestedBy: null, at: new Date().toISOString() });
+    const result = await app.podInstantiator.addMemberToPod(rig.id, "infra", claude("builder"), home);
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    const node = app.rigRepo.getRig(rig.id)!.nodes.find((n) => n.logicalId === "infra.builder")!;
+    expect(readClaudeSeatTokenRef(db, node.id)).toEqual({ label: "sub2", tokenFile });
+    // The seat follows the assignment: pointed at another account later, the plan moves it, it doesn't keep it as an override.
+    const sub3 = join(home, "sub3.token");
+    writeFileSync(sub3, "token\n", { mode: 0o600 });
+    new ProviderAccountRefsRepository(db).add({ provider: "claude", label: "sub3", tokenFile: sub3 });
+    const svc = new ProviderServiceImpl({ db, listRigs: () => db.prepare("SELECT id FROM rigs ORDER BY id").all() as Array<{ id: string }>,
+      env: { HOME: home }, platform: "linux", now: () => "2026-11-21T07:00:00.000Z",
+      claudePrecedence: async () => ({ conflicts: [], checked: ["the pane environment"], notChecked: [] }) });
+    const planned = await svc.assignmentPlan({ rig: rig.id, provider: "claude", label: "sub3", includeOverrides: false, daemon: "host-a" });
+    expect(planned.ok, JSON.stringify(planned)).toBe(true);
+    if (!planned.ok) return;
+    const row = planned.plan.rows.find((r) => r.seat.startsWith("infra-builder@"));
+    expect(row?.effect, JSON.stringify(planned.plan.rows)).toBe("change");
+    // A member that names its own token keeps it.
+    const own = join(home, "own.token");
+    writeFileSync(own, "token\n", { mode: 0o600 });
+    const named = await app.podInstantiator.addMemberToPod(rig.id, "infra", { ...claude("own"), claude_token: { label: "mine", file: own } }, home);
+    expect(named.ok, JSON.stringify(named)).toBe(true);
+    const ownNode = app.rigRepo.getRig(rig.id)!.nodes.find((n) => n.logicalId === "infra.own")!;
+    expect(readClaudeSeatTokenRef(db, ownNode.id)).toEqual({ label: "mine", tokenFile: own });
   });
 
   it("a source record that isn't launch additions is named and not carried, and the fork still launches", async () => {
