@@ -132,6 +132,22 @@ describe("0.5.8 provider-usage compatibility bridge", () => {
 });
 
 describe("collectClaudeSignalsFromProviderUsageDirectory — a malformed-only cache stays visible", () => {
+  it.each([
+    ["object", {}], ["array", []], ["number", 42],
+    ["non-string identity", { seatSession: 42 }], ["empty identity", { seatSession: "" }],
+  ])("keeps a cache without a usable seat identity visible: %s", (_name, value) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "provider-shape-"));
+    try {
+      fs.writeFileSync(path.join(home, "builder@rig.json"), JSON.stringify(value));
+      const signals = collectClaudeSignalsFromProviderUsageDirectory(home, () => ASOF);
+      expect(signals).toHaveLength(1);
+      expect(signals[0]).toMatchObject({ seatSession: "builder@rig", sourceClass: "unknown" });
+      expect(signals[0]!.usedPercent).toBeUndefined();
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("reports unreadable_cache for a seat known only from a malformed file's name", () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "provider-unreadable-"));
     const directory = path.join(home, "state", "provider-usage");

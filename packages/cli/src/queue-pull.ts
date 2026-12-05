@@ -114,6 +114,9 @@ export interface PullItemReport {
   localQitemId?: string;
   /** Accepted as its own row, but rows with the same remote id whose sender can't be told apart are already here. */
   possibleDuplicateOf?: string[];
+  /** Rows here under the same remote id that a registry entry's declared hostId links to this item's sender (#4345):
+   *  information only. */
+  possibleMatchOf?: string[];
   /** For conflict, refused and unknown: why it wasn't acknowledged. It stays staged on the sender. */
   reason?: string;
   acked: boolean;
@@ -345,13 +348,15 @@ async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: Pull
             : "a later pull can't tell it from that earlier delivery (the sender reports no host id), so it may arrive again"), acked: false });
       continue;
     }
-    const data = (res.data ?? {}) as { outcome?: unknown; localQitemId?: unknown; message?: unknown; error?: unknown; possibleDuplicateOf?: unknown };
+    const data = (res.data ?? {}) as { outcome?: unknown; localQitemId?: unknown; message?: unknown; error?: unknown; possibleDuplicateOf?: unknown; possibleMatchOf?: unknown };
     const localQitemId = typeof data.localQitemId === "string" ? data.localQitemId : undefined;
     if (res.status < 300 && (data.outcome === "accepted" || data.outcome === "already-accepted") && localQitemId) {
       if (data.outcome === "accepted") report.accepted += 1;
       else report.alreadyAccepted += 1;
       const duplicates = Array.isArray(data.possibleDuplicateOf) ? data.possibleDuplicateOf.filter((v): v is string => typeof v === "string") : [];
-      pageItems.push({ remoteQitemId: item.qitemId, outcome: data.outcome, localQitemId, ...(duplicates.length > 0 ? { possibleDuplicateOf: duplicates } : {}), acked: false });
+      const matches = Array.isArray(data.possibleMatchOf) ? data.possibleMatchOf.filter((v): v is string => typeof v === "string") : [];
+      pageItems.push({ remoteQitemId: item.qitemId, outcome: data.outcome, localQitemId, ...(duplicates.length > 0 ? { possibleDuplicateOf: duplicates } : {}),
+        ...(matches.length > 0 ? { possibleMatchOf: matches } : {}), acked: false });
       acks.push({ qitemId: item.qitemId, digest: item.digest, localQitemId });
     } else if (data.outcome === "conflict") {
       pageItems.push({ remoteQitemId: item.qitemId, outcome: "conflict", ...(localQitemId ? { localQitemId } : {}),
@@ -456,6 +461,9 @@ export function formatQueuePullReport(report: QueuePullReport): string {
         lines.push(`  ${i.remoteQitemId} -> ${i.localQitemId}${i.outcome === "already-accepted" ? " (already here)" : ""}${i.acked ? "" : unacked}`);
         if (i.possibleDuplicateOf) {
           lines.push(`    possible duplicate: ${i.possibleDuplicateOf.join(", ")} already here with the same remote id, from a sender that can't be told apart; check whether it is the same work`);
+        }
+        if (i.possibleMatchOf) {
+          lines.push(`    possible match: ${i.possibleMatchOf.join(", ")} already here with the same remote id, from the host this entry declares; if the sender's host id changed it may be the same work (information only)`);
         }
       } else {
         lines.push(`  ${i.remoteQitemId}: ${i.outcome}: ${i.reason ?? ""}`);

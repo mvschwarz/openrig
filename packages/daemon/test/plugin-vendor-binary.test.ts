@@ -13,7 +13,6 @@ afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: 
 /** A PNG header and bytes that aren't valid UTF-8, so a text round trip would change them. */
 const ICON = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from([0xff, 0xfe, 0x80, 0x00, 0xc3, 0x28, 0xa0, 0xa1])]);
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
-const httpClient = async () => ({ ok: false, status: 404 });
 
 function scratch(): { assets: string; plugins: string } {
   const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-vendor-binary-"));
@@ -32,7 +31,7 @@ function shipPlugin(assets: string, version: string, icon = ICON): void {
 }
 
 const service = (assets: string, plugins: string) =>
-  new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: plugins, fs: nodePluginVendorFs(), httpClient });
+  new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: plugins, fs: nodePluginVendorFs() });
 
 describe("vendoring a plugin with a binary file", () => {
   it("installs the icon byte for byte, and its text files as before", async () => {

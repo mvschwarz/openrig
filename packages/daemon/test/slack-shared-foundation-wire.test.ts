@@ -80,6 +80,9 @@ describe("one shared Slack app across two machines", () => {
 
   beforeEach(async () => {
     setSelfHostId("vps04"); // one process: both wires read the same host id, so only the VPS's posts are checked for it
+    // The sender label names the machine by its configured host.name before its hostname, so configure one: the label is
+    // then the same on every machine that runs this test, not the CI runner's hostname.
+    vi.stubEnv("OPENRIG_HOST_NAME", "vps04");
     sockets = []; hub = machine("hub"); vps = machine("vps");
     wireVps(); wireHub();
     await vi.waitFor(() => expect(sockets).toHaveLength(1));
@@ -88,6 +91,7 @@ describe("one shared Slack app across two machines", () => {
   afterEach(() => {
     for (const stop of stops.splice(0)) stop();
     setSelfHostId(null);
+    vi.unstubAllEnvs();
     for (const m of [hub, vps]) { m.db.close(); rmSync(m.home, { recursive: true, force: true }); }
   });
 

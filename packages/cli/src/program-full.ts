@@ -1,4 +1,5 @@
 import { environmentCommand, type EnvironmentCommandDeps } from "./commands/environment.js";
+import { resourceCommand } from "./commands/resource.js";
 import { Command } from "commander";
 import { daemonCommand } from "./commands/daemon.js";
 import { statusCommand, type StatusDeps } from "./commands/status.js";
@@ -276,5 +277,6 @@ export function createProgram(depsOverride?: ProgramDeps): Command {
   program.addCommand(proofCommand());
 
   program.addCommand(environmentCommand(depsOverride?.environmentDeps));
+  program.addCommand(resourceCommand());
   return program;
 }

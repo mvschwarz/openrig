@@ -449,12 +449,18 @@ describe("local startup reservation", () => {
       fs.utimesSync(file, later, later);
       expect(() => acquireDaemonStartLock(home, { bootedAtMs, processLiveness: dead })).toThrow(/already reserved/);
     }));
-    it("stays when it can't be read as a reservation", () => withHome((home) => {
+    it("archives an unreadable earlier-boot reservation using its observed mtime", () => withHome((home) => {
       const file = path.join(home, "daemon-start.lock");
       fs.writeFileSync(file, "not json\n");
-      fs.utimesSync(file, new Date(bootedAtMs - 60_000), new Date(bootedAtMs - 60_000));
-      expect(() => acquireDaemonStartLock(home, { bootedAtMs, processLiveness: dead })).toThrow(/already reserved/);
-      expect(fs.readFileSync(file, "utf8")).toBe("not json\n");
+      const observedAt = new Date(bootedAtMs - 60_000);
+      fs.utimesSync(file, observedAt, observedAt);
+      const stamp = observedAt.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+      const archive = archiveOf(file, stamp);
+      const lock = acquireDaemonStartLock(home, { bootedAtMs, processLiveness: dead });
+      try {
+        expect(lock.archived).toBe(archive);
+        expect(fs.readFileSync(archive, "utf8")).toBe("not json\n");
+      } finally { lock.release(); }
     }));
     it("is archived when it records an earlier boot's ID, even if a recorded PID is now someone else's", () => withHome((home) => {
       const file = leftover(home, "2026-11-10T20:50:00.000Z", "boot-a"), archive = archiveOf(file, "20261110T205000Z");

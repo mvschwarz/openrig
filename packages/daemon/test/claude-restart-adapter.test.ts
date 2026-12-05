@@ -6,6 +6,7 @@ import os from "node:os";
 import nodePath from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import { ClaudeManagedLaunch as RealClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
@@ -165,7 +166,7 @@ describe("buildRestartCommand, managed launch (a seat with a permission mode)", 
     expect(inputs).toEqual([expect.objectContaining({ nodeId: "n1", cwd, executable: CLAUDE, keepProjectSettings: true })]);
     const composed = JSON.parse(sent[sent.indexOf("--settings") + 1]!);
     expect(composed.permissions).toEqual({ allow: ["Read"] });
-    expect(composed.statusLine.command).toBe(managedClaudeNodeCommand(process.execPath, collector,
+    expect(composed.statusLine.command).toBe(managedClaudeNodeCommand(durableNodeExecutable(), collector,
       contextUsageDirectory(stateDir), providerUsageDirectory(stateDir)));
   });
 

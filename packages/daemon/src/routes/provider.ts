@@ -8,7 +8,7 @@ import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
 import type { ClaudeSeatRelaunch, ProviderService, SeatRestart } from "../domain/provider/provider-service.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SnapshotCapture } from "../domain/snapshot-capture.js";
-import type { SnapshotRepository } from "../domain/snapshot-repository.js";
+import { carriesDownSeatResumeSources, type SnapshotRepository } from "../domain/snapshot-repository.js";
 import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { periodicCarryIsCurrent, snapshotLaunchOutcome } from "../domain/restore-orchestrator.js";
@@ -133,7 +133,7 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
       const selected = snapshots.selectRestoreUsable(rigId);
       if (!selected.ok) return { snapshotId: null, resumes: false, why: `has no usable snapshot (${selected.message})` };
       const { snapshot, selection } = selected;
-      const carry = snapshot.kind === "auto-periodic" && selection.mode === "automatic";
+      const carry = carriesDownSeatResumeSources(snapshot.kind) && selection.mode === "automatic";
       const node = rigRepo.getRig(rigId)?.nodes.find(current => current.id === nodeId);
       const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", carry, node?.restorePolicy);
       if (outcome.kind !== "resume") return { snapshotId: snapshot.id, resumes: false, why: outcome.why };

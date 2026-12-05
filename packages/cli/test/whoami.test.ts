@@ -476,6 +476,35 @@ describe("Whoami CLI", () => {
     expect(full.logs.join("\n")).toContain("Context:");
   });
 
+  it("--full names Claude's compaction figure beside full-window usage", async () => {
+    const response = WHOAMI_RESPONSE as Record<string, unknown>;
+    const original = response.contextUsage;
+    response.contextUsage = { availability: "known", usedPercentage: 18, remainingPercentage: 82, contextWindowSize: 1000000, compactionUsedPercentage: 69 };
+    try {
+      const full = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "whoami", "--node-id", "node-1", "--full"]);
+      });
+      expect(full.logs.join("\n")).toContain("18% used (82% remaining, 1000000 window); 69% compaction (Claude)");
+    } finally {
+      response.contextUsage = original;
+    }
+  });
+
+  it("--full says the full window is unknown when only Claude's compaction figure is known", async () => {
+    const response = WHOAMI_RESPONSE as Record<string, unknown>;
+    const original = response.contextUsage;
+    response.contextUsage = { availability: "known", usedPercentage: null, remainingPercentage: null, contextWindowSize: null, compactionUsedPercentage: 69 };
+    try {
+      const full = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "whoami", "--node-id", "node-1", "--full"]);
+      });
+      expect(full.logs.join("\n")).toContain("full window unknown; 69% compaction (Claude)");
+      expect(full.logs.join("\n")).not.toContain("null");
+    } finally {
+      response.contextUsage = original;
+    }
+  });
+
   it("AC-6: --help teaches --full / --verbose", () => {
     let out = "";
     const cmd = whoamiCommand(runningDeps(port));

@@ -28,7 +28,7 @@ import {
 } from "../domain/node-inventory.js";
 import type { ContextUsageStore } from "../domain/context-usage-store.js";
 import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
-import type { SessionTransport } from "../domain/session-transport.js";
+import type { CaptureResult, SessionTransport } from "../domain/session-transport.js";
 import type { PreviewRateLimiter } from "../domain/preview/preview-rate-limiter.js";
 import type { ClaimService } from "../domain/claim-service.js";
 import type { PodRigInstantiator } from "../domain/rigspec-instantiator.js";
@@ -467,6 +467,24 @@ nodesRoutes.post("/launch-subset", async (c) => {
 // Returns 404 when the rig/node/session can't be resolved (UI surfaces
 // this as "preview unavailable on this rig"). Returns 503 when
 // SessionTransport is missing from context (degraded daemon).
+const previewCaptures = new WeakMap<SessionTransport, Map<string, Promise<CaptureResult>>>();
+
+/** Share only overlapping reads of the same seat and line count. Settled failures are never retained. */
+async function capturePreview(transport: SessionTransport, sessionName: string, lines: number): Promise<CaptureResult> {
+  let captures = previewCaptures.get(transport);
+  if (!captures) { captures = new Map(); previewCaptures.set(transport, captures); }
+  const key = JSON.stringify([sessionName, lines]);
+  const existing = captures.get(key);
+  if (existing) return existing;
+  const pending = transport.capture(sessionName, { lines });
+  captures.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    captures.delete(key);
+  }
+}
+
 nodesRoutes.get("/:logicalId/preview", terminalAuthGuard(), async (c) => {
   const rigId = c.req.param("rigId")!;
   const logicalId = c.req.param("logicalId")!;
@@ -512,7 +530,7 @@ nodesRoutes.get("/:logicalId/preview", terminalAuthGuard(), async (c) => {
     return c.json(cached.payload);
   }
 
-  const result = await sessionTransport.capture(sessionName, { lines });
+  const result = await capturePreview(sessionTransport, sessionName, lines);
   if (!result.ok) {
     return c.json({
       error: result.reason ?? "capture_failed",
@@ -622,7 +640,7 @@ sessionAdminRoutes.get("/:sessionName/preview", terminalAuthGuard(), async (c) =
   const cached = rateLimiter?.get(cacheKey);
   if (cached) return c.json(cached.payload);
 
-  const result = await sessionTransport.capture(sessionName, { lines });
+  const result = await capturePreview(sessionTransport, sessionName, lines);
   if (!result.ok) {
     return c.json({
       error: result.reason ?? "capture_failed",

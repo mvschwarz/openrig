@@ -95,6 +95,21 @@ describe("TopologyTableView P5.1-7 CMUX column + row click", () => {
     expect(tokens.getAttribute("title")).toContain("Tokens: 134,000");
   });
 
+  it("context tooltip names Claude's compaction figure beside the full window", async () => {
+    const base = mockFetch.getMockImplementation()!;
+    mockFetch.mockImplementation(async (url: string) => {
+      const response: Response = await base(url);
+      if (!url.includes("/api/rigs/rig-1/nodes")) return response;
+      const nodes = await response.json();
+      nodes[0].contextUsage.compactionUsedPercentage = 85;
+      return new Response(JSON.stringify(nodes));
+    });
+    const { findByTestId } = withQueryClient(<TopologyTableView />);
+    const context = await findByTestId("topology-table-context-orch.lead");
+    expect(context.textContent).toBe("42%");
+    expect(context.getAttribute("title")).toBe("Context usage (fresh): 42% / 85% compaction (Claude)");
+  });
+
   it("CMUX button click POSTs to /api/rigs/.../open-cmux (open-or-create launcher)", async () => {
     const { findByTestId } = withQueryClient(<TopologyTableView />);
     const cmux = await findByTestId("topology-table-cmux-orch.lead");

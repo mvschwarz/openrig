@@ -205,7 +205,12 @@ question can answer, and act, as if it still held the seat. Two rules close it:
   registry; absence from `rig ps` alone does not prove that history is gone.
 - **Recheck work at the boundary.** Queue items can arrive after the packet was
   frozen. The successor reads its current owned queue, reconciles transition-window
-  work and staged inputs, and records every remaining obligation.
+  work and staged inputs, and records every remaining obligation. The handover also
+  returns the retiring occupant's remaining in-progress claims stamped with its
+  generation to pending (transition note `released: claimant generation retired (seat
+  handover)`), so rows the packet lists as claimed come back unclaimed: the successor
+  claims again the ones it continues. A claim with no generation recorded, such as one
+  made before generation stamps were added, isn't released and stays in progress.
 - **Verify identity across surfaces.** Canonical binding, provider history,
   process environment, queue identity and attached clients must agree. Correct a
   staged identity residue through the supported cutover/reconciliation path;

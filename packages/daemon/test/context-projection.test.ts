@@ -82,6 +82,7 @@ describe("Context Usage Projection", () => {
     store.persist(node.id, { ...KNOWN_USAGE,
       currentUsage: JSON.stringify({ input_tokens: 100000, cache_read_input_tokens: 30000, cache_creation_input_tokens: 4000 }),
       configuredBudget: { tokens: 150000, usedPercentage: 89, source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW" },
+      compactionUsedPercentage: 92,
     });
 
     // Test via HTTP route which uses context-aware inventory
@@ -92,6 +93,7 @@ describe("Context Usage Projection", () => {
     expect(graphNode?.data?.contextAvailability).toBe("known");
     expect(graphNode?.data?.contextUsedPercentage).toBe(67);
     expect(graphNode?.data?.contextConfiguredBudget).toEqual({ tokens: 150000, usedPercentage: 89, source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW" });
+    expect(graphNode?.data?.contextCompactionUsedPercentage).toBe(92);
     expect(graphNode?.data?.contextTotalInputTokens).toBe(120000);
     expect(graphNode?.data?.contextTotalOutputTokens).toBe(14000);
   });

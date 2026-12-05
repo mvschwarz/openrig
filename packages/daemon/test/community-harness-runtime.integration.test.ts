@@ -276,11 +276,12 @@ exec "$@"
     expect(all.map((n: { rigName: string }) => n.rigName)).not.toContain("missing-app-rig");
   }, 90_000);
 
-  it("keeps an app's seat a community harness after its preset is removed, across a daemon restart and a snapshot", async () => {
+  it("keeps a removed preset recorded, rolls back its failed launch, and recovers after the preset returns", async () => {
     // A fresh start while the preset is installed: this occupant was launched for the app.
     const fresh = await rig(["up", "community-harness-rig", "--existing", "--fresh", "work.worker", "--json"], 120_000);
     expect(JSON.parse(fresh.stdout).nodes, fresh.stdout).toEqual([expect.objectContaining({ logicalId: "work.worker", status: "fresh-primed" })]);
     await until(async () => capture(), text => text.includes("synth-harness 1.0 started"));
+    const savedPreset = readFileSync(join(presetDir(), "synth-harness.yaml"), "utf8");
     rmSync(join(presetDir(), "synth-harness.yaml"));
     await daemon.restart();
     const seat = await until(node, n => n.identityVerdict?.verdict === "unconfirmed", 30_000);
@@ -301,9 +302,20 @@ exec "$@"
     expect(() => capture()).toThrow();
     const again = await rig(["up", "community-harness-rig", "--existing", "--fresh", "work.worker", "--json"], 120_000);
     expect(again.stdout + again.stderr).toContain("Harness not started: no synth-harness runtime adapter for work.worker.");
-    expect(capture()).not.toContain("synth-harness 1.0 started");
-    expect((await node()).communityHarness.presetError).toContain(`no community harness preset named "synth-harness" is installed`);
+    expect(() => capture()).toThrow();
+    const unavailable = await node();
+    expect(unavailable.sessionStatus).not.toBe("running");
+    expect(unavailable.communityHarness.presetError).toContain(`no community harness preset named "synth-harness" is installed`);
     expect(readFileSync(join(rigRoot, "community-harness-rig.yaml"), "utf-8")).toContain("runtime: synth-harness");
+    // Removing a preset makes the adapter unavailable. Cleanup leaves no live shell, but the earlier selection
+    // still lets the seat recover through the supported fresh-launch path once the preset is restored.
+    writePreset("synth-harness.yaml", savedPreset);
+    await daemon.restart();
+    const recovered = await rig(["seat", "launch", session, "--fresh", "--reason", "Recover after restoring the preset.", "--json"], 120_000);
+    expect(recovered.code, recovered.stdout + recovered.stderr).toBe(0);
+    expect(await until(async () => capture(), text => text.includes("synth-harness 1.0 started"))).toContain("app> ");
+    expect(await node()).toMatchObject({ runtime: "synth-harness", sessionStatus: "running",
+      communityHarness: { harness: "synth-harness" } });
   }, 300_000);
 
   /** Self-attach from a new pane on the private tmux server, the way a person runs `rig attach --self`. */

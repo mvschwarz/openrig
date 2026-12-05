@@ -36,6 +36,7 @@ interface RFNodeData {
   edgeCount: number;
   contextUsedPercentage: number | null;
   contextConfiguredBudget?: ConfiguredContextBudget | null;
+  contextCompactionUsedPercentage?: number | null;
   contextFresh: boolean;
   contextAvailability: string;
   contextTotalInputTokens: number | null;
@@ -87,6 +88,7 @@ export interface InventoryOverlay {
   oriented?: string;
   contextUsedPercentage?: number | null;
   contextConfiguredBudget?: ConfiguredContextBudget | null;
+  contextCompactionUsedPercentage?: number | null;
   contextFresh?: boolean;
   contextAvailability?: string;
   contextTotalInputTokens?: number | null;
@@ -175,6 +177,7 @@ export function projectRigToGraph(input: RigGraphInput, inventoryOverlay?: Inven
         edgeCount: rigEdges.filter((e) => e.sourceId === node.id || e.targetId === node.id).length,
         contextUsedPercentage: overlay?.contextUsedPercentage ?? null,
         contextConfiguredBudget: overlay?.contextConfiguredBudget ?? null,
+        contextCompactionUsedPercentage: overlay?.contextCompactionUsedPercentage ?? null,
         contextFresh: overlay?.contextFresh ?? false,
         contextAvailability: overlay?.contextAvailability ?? "unknown",
         contextTotalInputTokens: overlay?.contextTotalInputTokens ?? null,

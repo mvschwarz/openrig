@@ -74,6 +74,13 @@ describe("rig config get --with-source", () => {
     expect(json).toMatchObject({ value: 7555, source: "file" });
   });
 
+  it("distinguishes configured host from runtime listeners without changing JSON provenance", async () => {
+    expect(await run([])).toContain("daemon.host is a configuration value, not a listener list. See rig daemon status");
+    expect(JSON.parse(await run(["--json", "--with-source"]))["daemon.host"]).toEqual({
+      value: "127.0.0.1", source: "default", defaultValue: "127.0.0.1",
+    });
+  });
+
   it("reports the active environment override when setting or resetting a file value", async () => {
     process.env["OPENRIG_PORT"] = "7666";
     expect(await run(["set", "daemon.port", "7555"])).toContain("7666 (source: env; file override saved but masked)");

@@ -179,10 +179,10 @@ setInterval(() => {}, 1000);
       const binding = { tmuxSession: session, cwd } as never;
       expect(await readiness.checkReady(binding)).toEqual({ ready: true });
       await run("tmux", ["-S", socket, "send-keys", "-t", session, "C-c"]);
-      for (let attempt = 0; attempt < 100 && (await tmux.getPaneCommand(session)) === "node"; attempt++) {
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
-      expect(await readiness.checkReady(binding)).toMatchObject({ ready: false, code: "runner_exited" });
+      // Wait for the readiness reader's exit evidence, not a transient tmux command label.
+      await vi.waitFor(async () => {
+        expect(await readiness.checkReady(binding)).toMatchObject({ ready: false, code: "runner_exited" });
+      }, { timeout: 4000, interval: 20 });
     } finally {
       await run("tmux", ["-S", socket, "kill-server"]).catch(() => {});
       if (routeServer?.listening) await new Promise<void>(resolve => routeServer.close(() => resolve()));
@@ -414,10 +414,10 @@ await main();
       expect(await readiness.checkReady(binding)).toEqual({ ready: true });
 
       process.kill(received.piPid, "SIGTERM");
-      for (let i = 0; i < 100 && (await tmux.getPaneCommand(session)) === "node"; i++) {
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
-      expect(await readiness.checkReady(binding)).toMatchObject({ ready: false, code: "runner_exited" });
+      // Wait for the readiness reader's exit evidence, not a transient tmux command label.
+      await vi.waitFor(async () => {
+        expect(await readiness.checkReady(binding)).toMatchObject({ ready: false, code: "runner_exited" });
+      }, { timeout: 4000, interval: 20 });
     } finally {
       await run("tmux", ["-S", socket, "kill-server"]).catch(() => {});
       fs.rmSync(temp, { recursive: true, force: true });

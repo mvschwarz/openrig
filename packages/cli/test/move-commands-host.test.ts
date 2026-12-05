@@ -207,17 +207,17 @@ describe("rig auth --host", () => {
     const named = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
     expect(named.code).toBe(1);
     expect(named.err).toContain("remote-outcome-unknown: the connection to host=box-ssh (box.local) failed or dropped, so whether rig auth save ran there is unknown");
-    expect(named.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home /home/ubuntu/.codex (it lists the profile names in that home");
+    expect(named.err).toContain("Check before repeating it:\nrig auth list --host box-ssh --codex-home /home/ubuntu/.codex\nIt lists the profile names in that home");
     const unnamed = await auth(["save", "codex-2", "--host", "box-ssh"]);
     expect(unnamed.code).toBe(1);
-    expect(unnamed.err).toContain("Check before repeating it: rig auth list --host box-ssh (it lists the profile names in that home");
+    expect(unnamed.err).toContain("Check before repeating it:\nrig auth list --host box-ssh\nIt lists the profile names in that home");
     const spaced = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/srv/codex homes/a"]);
-    expect(spaced.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home '/srv/codex homes/a' (");
+    expect(spaced.err).toContain("Check before repeating it:\nrig auth list --host box-ssh --codex-home '/srv/codex homes/a'\n");
     // A literal ~ stays literal: left bare, the person's own shell would expand it to their home when they paste it.
     const tilde = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "~/codex"]);
-    expect(tilde.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home '~/codex' (");
+    expect(tilde.err).toContain("Check before repeating it:\nrig auth list --host box-ssh --codex-home '~/codex'\n");
     const quote = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/srv/it's"]);
-    expect(quote.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home '/srv/it'\\''s' (");
+    expect(quote.err).toContain("Check before repeating it:\nrig auth list --host box-ssh --codex-home '/srv/it'\\''s'\n");
     for (const res of [named, unnamed, spaced, tilde, quote]) {
       expect(res.err).not.toContain("undefined");
       // It doesn't call a repeat safe: the login may have changed, and a repeat replaces the profile.
@@ -232,7 +232,7 @@ describe("rig auth --host", () => {
       [tilde.err, ["--codex-home", "~/codex"]], [quote.err, ["--codex-home", "/srv/it's"]],
     ];
     for (const [err, home] of cases) {
-      const printed = /Check before repeating it: (rig auth list .*?) \(it lists/.exec(err)![1]!;
+      const printed = /Check before repeating it:\n(rig auth list [^\n]+)/.exec(err)![1]!;
       const words = execFileSync("sh", ["-c", `for w in ${printed}; do printf '%s\\0' "$w"; done`], {
         env: { PATH: process.env.PATH, HOME: "/home/person" }, encoding: "utf8",
       }).split("\0").slice(0, -1);
@@ -282,7 +282,7 @@ describe("rig auth --host", () => {
     const lost = await auth(["switch", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
     expect(lost.code).toBe(1);
     expect(lost.err).toContain("remote-outcome-unknown: the connection to host=box-ssh (box.local) failed or dropped, so whether rig auth switch ran there is unknown");
-    expect(lost.err).toContain("Check before repeating it: rig auth status --host box-ssh --codex-home /home/ubuntu/.codex");
+    expect(lost.err).toContain("Check before repeating it:\nrig auth status --host box-ssh --codex-home /home/ubuntu/.codex");
     const read = await auth(["status", "--host", "box-ssh"]);
     expect(read.err).toContain("ssh to host=box-ssh (target=box.local) failed");
     expect(read.err).not.toContain("remote-outcome-unknown");
@@ -354,5 +354,22 @@ describe("the origin's host id, as rig send reads it", () => {
     await capture(() => authCommand({ env: { HOME: home, OPENRIG_SESSION_NAME: SEAT, OPENRIG_URL: "http://host-b.example:7433" }, host: production })
       .parseAsync(["status", "--host", "box-ssh"], { from: "user" }));
     expect(ran.at(-1)?.origin).toBe(`${SEAT}@host-local`);
+  });
+});
+
+describe("#4321 pasteable auth checks", () => {
+  it.each([["save", "list"], ["switch", "status"]])("%s names literal shell arguments without the retry explanation", async (verb, readVerb) => {
+    const hostId = "box's place";
+    const codexHome = "/srv/codex homes/alice's";
+    const registry = { ok: true as const, registry: { hosts: [{ id: hostId, transport: "ssh", target: "box.local" }] as HostEntry[] } };
+    reply = { ok: false, failedStep: "ssh-unreachable", sshStderr: "connection lost" };
+    const res = await capture(() => authCommand({ env: { HOME: home }, host: { ...host, hostRegistryLoader: () => registry } })
+      .parseAsync([verb, "work", "--host", hostId, "--codex-home", codexHome], { from: "user" }));
+    expect(res.code).toBe(1);
+    const command = res.err.split("\n").find((line) => line.startsWith("rig auth "));
+    expect(command).toBeDefined();
+    const argv = execFileSync("sh", ["-c", "set -- " + command + "; printf '%s\\n' \"$@\""], { encoding: "utf8" }).trimEnd().split("\n");
+    expect(argv).toEqual(["rig", "auth", readVerb, "--host", hostId, "--codex-home", codexHome]);
+    expect(res.err).toContain(verb === "save" ? "which may have changed since" : "same saved profile");
   });
 });

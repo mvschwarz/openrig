@@ -22,6 +22,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type Database from "better-sqlite3";
+import { replyLinkedNoteSqlFor } from "../queue-transition-log.js";
 import type { SliceIndexer, SliceRecord, SliceProofPacket } from "./slice-indexer.js";
 import type { WorkflowSpecCache } from "../workflow-spec-cache.js";
 import type { WorkflowSpec } from "../workflow-types.js";
@@ -390,6 +391,7 @@ export class SliceDetailProjector {
         const trows = this.db.prepare(
           `SELECT qitem_id, ts, state, transition_note, actor_session, closure_reason
              FROM queue_transitions WHERE qitem_id IN (${placeholders})
+               AND NOT ${replyLinkedNoteSqlFor(this.db, "queue_transitions", "queue_transitions")}
              ORDER BY ts, transition_id`
         ).all(...slice.qitemIds) as Array<{
           qitem_id: string; ts: string; state: string;

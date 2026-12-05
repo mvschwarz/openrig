@@ -35,6 +35,10 @@ export interface OutboundPostPayload {
   humanQuestions?: import("../../human-questions.js").HumanQuestion[] | null;
   /** Posted into a registered shared channel (0.7.3): its questions render as text, never buttons. */
   sharedChannel?: boolean;
+  /** #4401: a sender-closed row's owed post, as a closed notice (see QitemLike.closedNotice). */
+  closedNotice?: { by: string; at: string; resolution: string | null } | null;
+  /** #4400: the same unanswered question asked again: a short reminder with its answer path (QitemLike.reminder). */
+  reminder?: { askedAt: string } | null;
   summary?: string | null;
   body?: string | null;
   destinationSession?: string | null;
@@ -189,6 +193,8 @@ export function toPayload(q: QueueItem): OutboundPostPayload {
     replyTo: q.replyTo,
     humanQuestions: q.humanQuestions,
     ...(q.sharedChannel ? { sharedChannel: true } : {}),
+    ...(q.closedNotice ? { closedNotice: q.closedNotice } : {}),
+    ...(q.reminder ? { reminder: q.reminder } : {}),
     summary: q.summary,
     body: q.body,
     destinationSession: q.destinationSession,

@@ -356,3 +356,17 @@ describe("rig capture reports the input box for agent seats only, leaving the pa
     }
   });
 });
+
+describe("annotateInputBox: Codex 0.171.0 at 80 columns, the status line wrapped (#14)", () => {
+  const read = (name: string) => readFileSync(new URL(`./fixtures/input-box/codex-0.171.0/${name}`, import.meta.url), "utf8");
+  const cursor = (name: string) => {
+    const [x, y, width, height] = read(`${name}.cursor.txt`).trim().split("|").map(Number);
+    return { x: x!, y: y!, width: width!, height: height! };
+  };
+  it("OpenRig's staged message reads typed, with high confidence", () => {
+    expect(annotateInputBox(read("staged-envelope.styled.txt"), cursor("staged-envelope"), "codex")).toMatchObject({ status: "typed", confidence: "high" });
+  });
+  it.each(["idle", "cleared-without-enter"])("%s reads empty", (name) => {
+    expect(annotateInputBox(read(`${name}.styled.txt`), cursor(name), "codex")).toMatchObject({ status: "empty", confidence: "high" });
+  });
+});

@@ -14,6 +14,7 @@ import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants
 import { resolveActiveSnapshotSession } from "./active-occupant.js";
 import { keepAliveIncidentAdopts } from "./keep-alive-supervisor.js";
 import { SeatPoolSlotsRepository } from "./seat-pool-slots.js";
+import { stopBeforeStart } from "./seat-stop-before-start.js";
 
 export interface ExistingRigRestoreDeps {
   rigRepo: RigRepository;
@@ -205,8 +206,10 @@ type SeatRow = { id: string; resumeType: string | null; resumeToken: string | nu
  *    not the attempt's;
  *  - a seat it has not launched still holds the session it is restoring, naming the snapshot's
  *    resume target, or, while the attempt runs, none: it stands the old session down before
- *    registering its own. */
-function seatsHeldByAttempt(db: Database.Database, rig: Rig, snapshot: Snapshot, attempt: AutomaticRestore, running: boolean): boolean {
+ *    registering its own. A seat its result kept down for a stop before its first start holds none
+ *    while that stop is in force (`keptDownStillHeld` checks the same occupant). */
+function seatsHeldByAttempt(db: Database.Database, rig: Rig, snapshot: Snapshot, attempt: AutomaticRestore, running: boolean,
+  kept: readonly KeptDown[] = []): boolean {
   const newest = db.prepare(
     `SELECT id, resume_type AS resumeType, resume_token AS resumeToken, resume_provenance AS provenance FROM sessions
       WHERE node_id = ? AND status NOT IN ('superseded', 'exited')
@@ -219,13 +222,24 @@ function seatsHeldByAttempt(db: Database.Database, rig: Rig, snapshot: Snapshot,
       && row.resumeType === (target.session.resumeType ?? null) && row.resumeToken === (target.session.resumeToken ?? null);
     const launched = attempt.launched.get(node.id);
     if (launched) return row?.id === launched && (!row.resumeToken || sameTarget || row.provenance !== "operator");
-    if (!row) return running;
+    if (!row) return running || (kept.some(k => k.nodeId === node.id && k.logicalId === node.logicalId) && stillStoppedBeforeStart(db, node.id));
     if (target.kind === "none") return !row.resumeToken;
     return sameTarget;
   });
 }
 
 type KeptDown = { nodeId: string; logicalId: string };
+
+/** A seat kept down for its stop before its first start is still that seat while the stop is in force and no session of
+ *  it is current: restore launches nothing for it, so a current session is someone else's start. A leftover shell that
+ *  reconcile detached isn't current. A check that can't be read reads false. */
+function stillStoppedBeforeStart(db: Database.Database, nodeId: string): boolean {
+  try {
+    return !!stopBeforeStart(db, nodeId) && !db.prepare(
+      "SELECT 1 FROM sessions WHERE node_id = ? AND status NOT IN ('superseded', 'exited', 'detached') LIMIT 1",
+    ).get(nodeId);
+  } catch { return false; }
+}
 
 /** The agents an outcome's restore kept down, as its result names them. */
 function keptDownOf(outcome: ExistingRigRestoreOutcome): KeptDown[] {
@@ -238,6 +252,8 @@ function keptDownOf(outcome: ExistingRigRestoreOutcome): KeptDown[] {
  *  A slot or session that can't be read reads false. The statement is prepared once per join; every check reads anew. */
 function keptDownStillHeld(db: Database.Database, node: Rig["nodes"][number], snapshot: Snapshot, newestStatement: Database.Statement | null): boolean {
   try {
+    // A seat stopped before its first start: held while that stop is in force and nobody else has started it.
+    if (stopBeforeStart(db, node.id)) return stillStoppedBeforeStart(db, node.id);
     if (!newestStatement || !new SeatPoolSlotsRepository(db).isDrainedPoolNode(node.id)) return false;
     const target = resolveActiveSnapshotSession(snapshot.data, node.id);
     const newest = newestStatement.get(node.id) as { id: string } | undefined;
@@ -248,8 +264,10 @@ function keptDownStillHeld(db: Database.Database, node: Rig["nodes"][number], sn
 }
 
 /** Only the classified probe's positive absence proves a kept-down terminal is absent. The boolean presence view
- *  also returns false for an unavailable transport, which cannot establish absence. */
-async function keptDownTerminalAbsent(snapshot: Snapshot, nodeId: string, probeSession: AutomaticRestore["probeSession"]): Promise<boolean> {
+ *  also returns false for an unavailable transport, which cannot establish absence. A seat stopped before its first
+ *  start has no terminal OpenRig launched to probe; its stop still in force is what this check can say about it. */
+async function keptDownTerminalAbsent(db: Database.Database, snapshot: Snapshot, nodeId: string, probeSession: AutomaticRestore["probeSession"]): Promise<boolean> {
+  try { if (stopBeforeStart(db, nodeId)) return true; } catch { return false; }
   const target = resolveActiveSnapshotSession(snapshot.data, nodeId);
   if (target.kind !== "resolved" || !probeSession) return false;
   try { return (await probeSession(target.session.sessionName)).state === "absent"; }
@@ -262,7 +280,7 @@ async function attemptTerminalsAsLeft(db: Database.Database, rig: Rig, snapshot:
   for (const node of rig.nodes) {
     const sessionId = attempt.launched.get(node.id);
     if (!sessionId) {
-      if (!(await keptDownTerminalAbsent(snapshot, node.id, attempt.probeSession))) return false;
+      if (!(await keptDownTerminalAbsent(db, snapshot, node.id, attempt.probeSession))) return false;
       continue;
     }
     if (!attempt.hasSession) continue;
@@ -317,16 +335,17 @@ export async function joinAutomaticRestore(
   try { newestStatement = db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1"); }
   catch { /* The kept-down check reads false, as when its own prepare failed. */ }
   const rig = () => deps.rigRepo.getRig(rigId);
-  const held = (running: boolean) => {
+  const held = (running: boolean, kept: readonly KeptDown[] = []) => {
     const current = rig();
-    return !!current && seatsHeldByAttempt(db, current, snapshot, attempt, running);
+    return !!current && seatsHeldByAttempt(db, current, snapshot, attempt, running, kept);
   };
   if (!attempt.settled) {
     if (!held(true)) return null;
     const outcome = await attempt.outcome.catch(() => null);
-    if (!outcome || !held(false)) return null;
+    if (!outcome) return null;
     // An agent it kept down may have changed while the request waited: it must still be what the restore kept down.
     const kept = keptDownOf(outcome);
+    if (!held(false, kept)) return null;
     const keptHeld = () => {
       const current = rig();
       return !!current && kept.every(k => {
@@ -335,16 +354,17 @@ export async function joinAutomaticRestore(
       });
     };
     if (!keptHeld()) return null;
-    for (const k of kept) if (!(await keptDownTerminalAbsent(snapshot, k.nodeId, attempt.probeSession))) return null;
+    for (const k of kept) if (!(await keptDownTerminalAbsent(db, snapshot, k.nodeId, attempt.probeSession))) return null;
     // The terminal checks awaited: recheck.
-    return held(false) && keptHeld() ? outcome : null;
+    return held(false, kept) && keptHeld() ? outcome : null;
   }
+  const settledKept = keptDownOf(attempt.settled);
   const current = rig();
-  if (!current || !held(false) || !attemptStillOwnsResult(db, current, snapshot, attempt, newestStatement)) return null;
+  if (!current || !held(false, settledKept) || !attemptStillOwnsResult(db, current, snapshot, attempt, newestStatement)) return null;
   if (!(await attemptTerminalsAsLeft(db, current, snapshot, attempt))) return null;
   // The terminal check awaited: a stop or another occupant may have come meanwhile.
   const after = rig();
-  return after && held(false) && attemptStillOwnsResult(db, after, snapshot, attempt, newestStatement) ? attempt.settled : null;
+  return after && held(false, settledKept) && attemptStillOwnsResult(db, after, snapshot, attempt, newestStatement) ? attempt.settled : null;
 }
 
 /** Restore an existing rig with no operator present (daemon start bringing back a lost kernel) and

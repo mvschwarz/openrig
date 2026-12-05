@@ -3,13 +3,18 @@ import type { PsProjectionService } from "../domain/ps-projection.js";
 import { projectionLane } from "../domain/projection-lane.js";
 
 import { availableParallelism, loadavg, platform } from "node:os";
+import type { HostResources } from "../domain/host-resources.js";
 import { getTranscriptCaptureStats } from "../domain/transcript-rotation.js";
 
 export const psRoutes = new Hono();
 
 // Separate opt-in payload: the ordinary /api/ps bare-array contract is unchanged.
-psRoutes.get("/resources", (c) => {
+psRoutes.get("/resources", async (c) => {
   const psService = c.get("psProjectionService" as never) as PsProjectionService;
+  // CPU comes from the sampler's cached measurement and storage from async statfs calls, so nothing here waits on a
+  // sample or blocks the event loop. A daemon built without the sampler (a test harness) leaves the three out.
+  const hostResources = c.get("hostResources" as never) as HostResources | undefined;
+  const host = hostResources ? await hostResources.read() : undefined;
   return projectionLane.run(() => {
     const cpuCount = availableParallelism();
     const load = platform() === "win32" ? null : loadavg();
@@ -20,6 +25,7 @@ psRoutes.get("/resources", (c) => {
       // measurements must count those running processes as well.
       runningSeats: psService.countRunningSeats(),
       capture: getTranscriptCaptureStats(),
+      ...(host ?? {}),
     });
   });
 });

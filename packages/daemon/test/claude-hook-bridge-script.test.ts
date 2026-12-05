@@ -49,7 +49,7 @@ describe("the hook bridge's waiter (slice 13)", () => {
 
   it("names its own pid on every request, and waits to arm while its seat's relaunch isn't published yet (#3766)", async () => {
     const pending = { status: 409, ok: false, code: "hook_bridge_fence_pending", retryAfterMs: 1000 };
-    const d = daemon({ arm: [pending, pending, { ok: true, armId: "a1", expireAfterSeconds: 7080 }],
+    const d = daemon({ arm: [{ ...pending, code: "hook_bridge_generation_pending" }, pending, { ok: true, armId: "a1", expireAfterSeconds: 7080 }],
       poll: [{ ok: true, action: "deliver", batchId: "b1", messages: [{ outboxId: "m1", text: "hello" }] }] });
     const waits: number[] = [];
     const code = await script.waiter({ hookEvent: "SessionStart", out: { write: (_s, done) => { done?.(); } },
@@ -58,6 +58,10 @@ describe("the hook bridge's waiter (slice 13)", () => {
     expect(d.calls.map((c) => c.route)).toEqual(["arm", "arm", "arm", "poll", "ack"]);
     expect(waits.slice(0, 2)).toEqual([1000, 1000]);
     for (const call of d.calls) expect(call.body.hookPid).toBe(process.pid);
+    const arms = d.calls.filter((call) => call.route === "arm");
+    expect(new Set(arms.map((call) => call.body.armId)).size).toBe(1);
+    expect(arms[0]!.body.generationPending).toBeUndefined();
+    expect(arms.slice(1).map((call) => call.body.generationPending)).toEqual([true, true]);
   });
 
   it("gives up arming after two minutes of \"try again\" and exits 0, so a fence left pending doesn't keep waiters polling (#3766)", async () => {

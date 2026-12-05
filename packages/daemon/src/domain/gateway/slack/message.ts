@@ -31,6 +31,12 @@ export interface QitemLike {
   evidenceRef?: string | null;
   /** The code fence an earlier part of a split brief left open; this body starts inside it. */
   bodyOpenFence?: string | null;
+  /** #4401: a row its sender closed before it was posted, delivered as a closed notice: its questions inert, no reply
+   *  hint, and who closed it with the recorded resolution. A sender's close is never the person's answer. */
+  closedNotice?: { by: string; at: string; resolution: string | null } | null;
+  /** #4400: the same unanswered question asked again of the same person on the same row: a short reminder that keeps
+   *  the question's answer path (its buttons and the reply hint) instead of the whole brief again. */
+  reminder?: { askedAt: string } | null;
 }
 
 /** #1013 — a workflow gate row parked on a human seat (the projector parks it
@@ -599,7 +605,26 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   // without it the human cannot find the referenced document.
   const gateEvidenceCarried = Boolean(opts.evidenceLink)
     || (opts.mediaRefs ?? []).some((m) => m.imageUrl === gateEvidence);
-  const body = humanGate
+  const closed = q.closedNotice ?? null;
+  const reminder = closed ? null : q.reminder ?? null;
+  // A closed notice names who closed it and the recorded resolution; a reminder says it's the same question again. The
+  // sender's resolution isn't written for Slack, so it's shown within what the status line has left once escaped (at most
+  // 1,000 units), cut at a word where it can and never inside an entity or a surrogate pair: a long or `&`-heavy one is
+  // shortened, never a reason the notice can't post.
+  const closedStatus = (c: NonNullable<QitemLike["closedNotice"]>) => {
+    const head = `Closed by ${inert(c.by)} at ${inert(c.at)}`, tail = " · No answer is needed.";
+    const said = c.resolution?.replace(/\s+/g, " ").trim();
+    if (!said) return bounded(head + tail, SLACK_SECTION_CAP, "status");
+    const room = Math.min(1000, SLACK_SECTION_CAP - head.length - tail.length - " · Resolution: …".length);
+    const [shown, ...cut] = splitForSlack(said, () => room);
+    return bounded(`${head} · Resolution: ${escapeSlackText(shown!)}${cut.length ? "…" : ""}${tail}`, SLACK_SECTION_CAP, "status");
+  };
+  const statusNote = closed
+    ? closedStatus(closed)
+    : reminder
+      ? bounded(`Reminder: still waiting on this question, asked again at ${inert(reminder.askedAt)}. Answer below or reply in this thread.`, SLACK_SECTION_CAP, "status")
+      : null;
+  const body = reminder ? "" : humanGate
     ? (!gateEvidence || gateEvidenceCarried
       ? ""
       : bounded(`Evidence: ${inert(gateEvidence)}`, SLACK_SECTION_CAP, "body"))
@@ -613,11 +638,11 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   const attachmentText = imageBlocks.map((b) => `Image: ${(b as { alt_text: string }).alt_text}`).join("\n");
   const evidence = buildEvidenceLink(opts.evidenceLink);
   const resolvedDecision = q.ownerNotificationKind === "human-decision-resolved";
-  const questionParts = q.humanQuestions?.length ? buildQuestionBlocks(q.humanQuestions, !q.sharedChannel, resolvedDecision) : null;
+  const questionParts = q.humanQuestions?.length ? buildQuestionBlocks(q.humanQuestions, !q.sharedChannel, resolvedDecision || !!closed) : null;
   if (opts.extraBlocks?.length) {
     throw new HumanMessageShapeError("Extra blocks have no complete accessible fallback. Use mediaRefs for images or author supplemental human detail.");
   }
-  const replyHint = q.ownerNotificationKind === "human-required"
+  const replyHint = q.ownerNotificationKind === "human-required" && !closed
     ? HUMAN_REQUIRED_REPLY_HINT : null;
   // The tail is computed per machine label: the sender line, the supplementary
   // context/repeat decisions that depend on it, and the complete fallback. A
@@ -631,7 +656,7 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
     const attrFor = bounded(`${sender}${machine}`, 2000, "sender");
     const fallback = (context: string | null, repeat: string | null = null) => {
       const render = (evidenceText?: string) =>
-        [attrFor, headline, repeat, context, body, questionParts?.text, replyHint, evidenceText, attachmentText, opts.reconcileMarker]
+        [attrFor, headline, statusNote, repeat, context, body, questionParts?.text, replyHint, evidenceText, attachmentText, opts.reconcileMarker]
           .filter(Boolean).join("\n");
       const text = render(evidence?.text);
       return evidence && text.length > SLACK_TEXT_CAP ? render(evidence.compactText) : text;
@@ -659,6 +684,7 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   const { attr, shownContext, shownRepeat } = tail;
   const text = bounded(tail.text, SLACK_TEXT_CAP, "complete fallback");
   const blocks: unknown[] = [{ type: "context", elements: [{ type: "mrkdwn", text: attr }] }, { type: "section", text: { type: "mrkdwn", text: headline } }];
+  if (statusNote) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: statusNote }] });
   const repeatBlock = shownRepeat ? { type: "context", elements: [{ type: "mrkdwn", text: shownRepeat }] } : null;
   if (repeatBlock) blocks.push(repeatBlock);
   if (shownContext) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: shownContext }] });

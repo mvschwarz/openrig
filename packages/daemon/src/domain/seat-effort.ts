@@ -2,6 +2,10 @@ import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { lstartToMinTs } from "./codex-thread-id.js";
 import { piThinkingValue } from "../adapters/pi-runner-protocol.js";
+import {
+  codexProcessArgv, observeClaudePaneRuntime, observeCodexPaneProcess, processArgv,
+  type NativeProcessRow,
+} from "./native-process-lineage.js";
 
 /**
  * OPR.0.7.0.7 — one seat's reasoning effort, from the saved choice to what the native session runs.
@@ -285,4 +289,23 @@ function readTail(filePath: string, maxBytes: number): string {
   } finally {
     closeSync(fd);
   }
+}
+
+/** The one Claude Code or Codex process in a seat's pane and the effort flag it was started with. Null when no single
+ *  process can be read; `emitted` is null when its exact arguments can't be. */
+export async function readLaunchedEffort(input: {
+  runtime: "claude-code" | "codex";
+  target: string;
+  tmux: { getPanePid(target: string): Promise<number | null> };
+  listProcesses?: () => NativeProcessRow[] | Promise<NativeProcessRow[]>;
+}): Promise<{ process: NativeProcessRow; emitted: { value: string | null } | null } | null> {
+  const { runtime, target, tmux, listProcesses } = input;
+  const observe = runtime === "claude-code" ? observeClaudePaneRuntime : observeCodexPaneProcess;
+  const process = (await observe({ target, tmux, ...(runtime === "codex" ? { requireArgv: true } : {}),
+    ...(listProcesses ? { listProcesses } : {}) }))?.process;
+  if (!process) return null;
+  const argv = runtime === "codex" ? codexProcessArgv(process) : processArgv(process.command);
+  if (!argv) return { process, emitted: null };
+  const flag = emittedEffortFromArgv(runtime, argv);
+  return { process, emitted: { value: flag.flag === "present" ? flag.value : null } };
 }

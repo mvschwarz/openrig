@@ -37,6 +37,7 @@ import { parseSessionName } from "./session-name.js";
 import type { RigSpec } from "./types.js";
 import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
 import { isPoolAgent, readStandbyStop, type StandbyStop } from "./seat-standby.js";
+import { stopBeforeStart } from "./seat-stop-before-start.js";
 
 /** Minimum time between cold-start attempts for one seat. */
 export const COLD_START_MIN_INTERVAL_MS = 60_000;
@@ -61,7 +62,7 @@ export type ColdStartStopIntent =
   | { kind: "dormant" }
   | { kind: "failed_start" }
   | { kind: "daemon_reclaim"; operator: string; reason: string }
-  | { kind: "intentional"; operator: string | null; reason: string | null };
+  | { kind: "intentional"; operator: string | null; reason: string | null; beforeFirstStart?: true };
 
 /** What the single-seat launch door reported for this one seat. Structural subset of the
  *  restore orchestrator's `NarrowLaunchResult`, so this module never imports it. */
@@ -100,6 +101,7 @@ function isRevivableStop(operator: string, reason: string): boolean {
  * legacy event without this exact session id is conservative, never revivable.
  *
  * | Latest session state | Classification | May cold-start |
+ * | A stop before the seat's first start (no launched session) | intentional | no |
  * | No row | dormant (never ran) | yes |
  * | Explicit stop + exact reaper/idle_reap attribution | daemon_reclaim | yes |
  * | Explicit stop + any other, legacy or absent attribution | intentional | no |
@@ -109,6 +111,9 @@ function isRevivableStop(operator: string, reason: string): boolean {
  * All yes cases still require opt-in, an unchanged seat, no live target and a live peer.
  */
 export function classifyColdStartStop(db: Database.Database, nodeId: string): ColdStartStopIntent {
+  // A person stopped this seat before its first start: queued work doesn't start it.
+  const before = stopBeforeStart(db, nodeId);
+  if (before) return { kind: "intentional", operator: before.operator, reason: before.reason, beforeFirstStart: true };
   const latest = db.prepare(`SELECT id AS sessionId, session_name AS sessionName, status, intentionally_stopped AS intentionallyStopped
     FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`)
     .get(nodeId) as { sessionId: string; sessionName: string; status: string; intentionallyStopped: number } | undefined;
@@ -436,6 +441,10 @@ export class SeatColdStarter {
   private stopRefusal(seat: SeatRow): string | null {
     if (readStandbyStop(this.deps.db, seat.nodeId)) return "recorded standby requires live queued work";
     const stop = classifyColdStartStop(this.deps.db, seat.nodeId);
+    if (stop.kind === "intentional" && stop.beforeFirstStart) {
+      return `seat was stopped before its first start${stop.operator ? ` by '${stop.operator}'` : ""}${stop.reason ? ` (${stop.reason})` : ""}; `
+        + "the work waits until the seat is started explicitly";
+    }
     if (stop.kind === "intentional") {
       return stop.operator
         ? `seat was stopped intentionally by '${stop.operator}'${stop.reason ? ` (${stop.reason})` : ""}`

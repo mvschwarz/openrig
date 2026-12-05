@@ -2,7 +2,7 @@
 import { describe, it, expect } from "vitest";
 import path from "node:path";
 import { readFileSync } from "node:fs";
-import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, runningBuiltinAssetsRoot, runningShippedSpecsRoot, withContextEntryFloor } from "../src/domain/builtin-startup-files.js";
+import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, runningBuiltinAssetsRoot, runningShippedContextPacksRoot, runningShippedSpecsRoot, withContextEntryFloor } from "../src/domain/builtin-startup-files.js";
 
 const RUNNING = "/new/lib/node_modules/@openrig/cli/daemon/assets";
 const OLD = "/mise/installs/npm-openrig-cli/0.6.2/node_modules/@openrig/cli/daemon/assets";
@@ -101,6 +101,10 @@ describe("reanchorShippedProjectionEntry", () => {
 
   it("defaults to this daemon's shipped specs root", () => {
     expect(runningShippedSpecsRoot()).toBe(path.resolve(import.meta.dirname, "../specs"));
+  });
+
+  it("names this daemon's shipped context packs beside its specs, where startup serves its built-in packs from", () => {
+    expect(runningShippedContextPacksRoot()).toBe(path.resolve(import.meta.dirname, "../context-packs"));
   });
 });
 

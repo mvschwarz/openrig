@@ -3,7 +3,8 @@ import { ConfigStore, ENV_MAP, VALID_KEYS, type ResolvedSetting, type ValidKey }
 import { initWorkspaceCommand } from "./config-init-workspace.js";
 
 function formatRow(key: string, value: unknown): string {
-  return `${key.padEnd(28)} ${value}`;
+  const hint = key === "daemon.host" ? " — daemon.host is a configuration value, not a listener list. See rig daemon status." : "";
+  return `${key.padEnd(28)} ${value}${hint}`;
 }
 
 function summarizeSettings(store: ConfigStore): Record<ValidKey, ResolvedSetting> {
@@ -92,6 +93,7 @@ Keys:
   daemon.*               port, host, seat_poll_interval_ms (startup-only seat-pollers cadence, 1000–2000; default 1000),
                          identity_poll_interval_ms (startup-only identity-reconciler cadence, 5000–30000; default 5000),
                          start_readiness_wait_seconds (how long a start waits for its child's readiness, in seconds; default 180)
+                         daemon.host is configuration, not a listener list. See rig daemon status.
   db.path
   transcripts.*          enabled, path, lines, poll_interval_seconds
                          (lines/poll_interval set scrollback CAPTURE depth + cadence.

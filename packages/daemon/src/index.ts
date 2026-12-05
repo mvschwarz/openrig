@@ -10,6 +10,7 @@ import { entryListenEndpoints, listenerPortHeld, listenerTally, ownPidNamespace,
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
 import { resolveDaemonDbPath } from "./daemon-db-path.js";
+import { daemonEntryArguments } from "./daemon-entry-arguments.js";
 import { createGuestActivityApp } from "./server.js";
 import { createDaemon } from "./startup.js";
 import { removeParentSessionEnv } from "./domain/parent-session-env.js";
@@ -438,7 +439,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 
   // The fresh-DB Codex probe runs inside createDaemon, before the shutdown handlers below exist.
   const disarmStartupSignals = endProbeGroupsOnStartupSignal();
-  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, wakeRecovery, walCheckpointer } = await createDaemon({
+  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer } = await createDaemon({
     dbPath,
     guestActivityPort: guestPort,
     bearerToken: bearer.operatorToken,
@@ -473,6 +474,12 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     trackHttpServerResponses(guestServer);
     servers.push(guestServer);
   }
+  // Only the main daemon HTTP servers serve its API. Read the bound sockets, not the startup plan or guest listener.
+  const firstDaemonServer = servers.length;
+  deps.boundListeners = () => servers.slice(firstDaemonServer).flatMap(server => {
+    const address = server.address();
+    return address && typeof address !== "string" ? [{ address: address.address, port: address.port }] : [];
+  });
   for (const host of bindHosts) {
     const endBind = beginStartupPhase("bind", host === bindHosts[0] ? "primary" : "secondary");
     const srv = serve({ fetch: app.fetch, port: p, hostname: host }, (info) => {
@@ -568,6 +575,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],
+      ["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],
       ["watchdog", () => deps.watchdogScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
@@ -581,7 +589,11 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["gateway", () => deps.gatewaySubsystem?.stop()],
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
       ["event-loop-monitor", () => eventLoopMonitor.stop()],
-      ["connections", () => Promise.all(servers.map((srv) => closeHttpServer(srv)))],
+      ["host-cpu-sampler", () => deps.hostResources?.stop()],
+      // HTTP and WebSocket together: an upgraded socket (an open terminal) holds the HTTP server's close until it ends.
+      ["connections", () => Promise.all([...servers.map((srv) => closeHttpServer(srv)), closeWebSocketConnections()])],
+      // Before tmux control closes: each terminal's pipe stops, including one still opening or still detaching.
+      ["terminal-sessions", () => closeTerminalSessions()],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
       ["recorder", async () => {
@@ -620,7 +632,15 @@ const isDirectRun = (() => {
   } catch { return false; }
 })();
 
-if (isDirectRun) {
+// The entry takes no arguments: a help or version request is answered before the daemon starts or its database opens;
+// any other argument gets a warning that it was ignored, and the daemon starts as it would without it.
+const entryAnswer = isDirectRun ? daemonEntryArguments(process.argv.slice(2)) : null;
+
+if (entryAnswer?.exit) {
+  process.stdout.write(entryAnswer.stdout);
+  process.exitCode = 0;
+} else if (isDirectRun) {
+  if (entryAnswer) process.stderr.write(entryAnswer.stderr);
   // Before anything spawns: the tmux server this daemon starts passes its
   // environment to every seat, so drop the launching session's identity.
   const removed = removeParentSessionEnv(process.env);

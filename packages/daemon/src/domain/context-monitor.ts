@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { ClaudeCompactionEnforcer } from "./claude-compaction-enforcer.js";
-import type { ContextUsageStore } from "./context-usage-store.js";
+import { compactionBasisPercentage, type ContextUsageStore } from "./context-usage-store.js";
 import {
   isAttentionRequiredReadinessCode,
   type NodeBinding,
@@ -184,13 +184,15 @@ export class ContextMonitor {
   ): Promise<void> {
     if (!this.compactionEnforcer) return;
     try {
-      if (usage && usage.availability === "known" && usage.fresh && usage.usedPercentage != null) {
+      // The enforcer compares Claude's compaction figure where there is one: it says how close Claude is to compacting.
+      const percentage = usage?.availability === "known" ? compactionBasisPercentage(usage) : null;
+      if (usage && usage.fresh && percentage != null) {
         await this.compactionEnforcer.maybeAutoCompact({
           nodeId: session.node_id,
           sessionName: session.session_name,
           cwd: session.cwd,
           runtime: session.runtime,
-          usedPercentage: usage.usedPercentage,
+          usedPercentage: percentage,
           sampledAt: usage.sampledAt,
           transcriptPath: usage.transcriptPath,
           sessionId: usage.sessionId,
@@ -202,7 +204,7 @@ export class ContextMonitor {
       // compacts (#2682).
       const prepared = await this.compactionEnforcer.drainPendingPreparedCompact?.({
         nodeId: session.node_id, sessionName: session.session_name, cwd: session.cwd, runtime: session.runtime,
-        lastUsedPercentage: usage?.availability === "known" ? usage.usedPercentage : null, sessionId: usage?.sessionId ?? null,
+        lastUsedPercentage: percentage, sessionId: usage?.sessionId ?? null,
         isObservationCurrent: () => this.isCurrentSession(session),
       });
       if (prepared && (prepared.triggered || prepared.reason !== "no_pending_stage")) return;

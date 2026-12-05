@@ -89,7 +89,7 @@ it("dry-runs without a manifest, stages across CLI invocations, and discards by 
 });
 
 it("exits nonzero with an explicit dry-run refusal for an unknown major", () => {
-  writeFileSync(file, '{"format":"openrig.queue-transfer/v3"}');
+  writeFileSync(file, '{"format":"openrig.queue-transfer/v4"}');
   const result = invoke("import", file, "--dry-run");
   expect(result.status, result.stderr).toBe(2);
   expect(JSON.parse(result.stdout)).toMatchObject({ status: "rejected", refusals: [{ code: "format_unsupported" }] });

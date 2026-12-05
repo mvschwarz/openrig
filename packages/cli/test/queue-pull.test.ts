@@ -618,6 +618,23 @@ describe("rig queue pull: items this host does not accept are never acknowledged
     expect(vmA.awaiting()).toEqual([]);
   });
 
+  // #4345: information only, so it changes neither the acknowledgement nor the pull's result.
+  it("an item delivered beside a possible match is acknowledged and named in the report; the pull is still ok", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.overrides.set("qitem-a1", async () => ({ status: 200, data: { outcome: "accepted", localQitemId: "qitem-local-9", possibleMatchOf: ["qitem-a1"] } }));
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(true);
+    const e = entryOf(report, "vm-a");
+    expect(e.items).toEqual([{ remoteQitemId: "qitem-a1", outcome: "accepted", localQitemId: "qitem-local-9", possibleMatchOf: ["qitem-a1"], acked: true }]);
+    expect(e.error).toBeUndefined();
+    expect(formatQueuePullReport(report)).toContain("    possible match: qitem-a1 already here with the same remote id, from the host this entry declares; if the sender's host id changed it may be the same work (information only)");
+    expect(vmA.awaiting()).toEqual([]);
+  });
+
   it("when nothing is accepted, no staged-ack is sent at all", async () => {
     const vmA = new FakeSender("host-a");
     vmA.stage("qitem-a1", "laptop-host");

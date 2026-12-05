@@ -182,7 +182,7 @@ export function renderTraceTree(
     lines.push(`  created ${instance.createdAt}${instance.createdBySession ? ` by ${instance.createdBySession}` : ""}  age ${humanAge(instance.createdAt, nowIso)}`);
   }
   lines.push("");
-  lines.push(`  ${fitCell("STEP", 22)}${fitCell("ACTOR", 28)}${fitCell("EXIT", 10)}DURATION`);
+  lines.push(`       ${fitCell("STEP", 20)}${fitCell("ACTOR", 28)}${fitCell("EXIT", 10)}DURATION`);
   let prevClosed = instance.createdAt;
   for (let i = 0; i < trail.length; i++) {
     const row = trail[i];

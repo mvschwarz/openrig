@@ -19,7 +19,7 @@ let database: Database.Database;
 let repo: QueueRepository;
 
 /** The selected daemon as the CLI sees it: the sender header it stamps, and the id the daemon's /healthz answers with. */
-interface Endpoint { sender?: string; selfHostId?: string }
+interface Endpoint { sender?: string; selfHostId?: string; advisories?: unknown[] }
 
 async function runUpdate(qitemId: string, args: string[], transform: UpdateTransform = (body) => body, transitionsRead?: TransitionsRead,
   endpoint: Endpoint = {}) {
@@ -54,12 +54,11 @@ async function runUpdate(qitemId: string, args: string[], transform: UpdateTrans
       post: async (_route: string, rawBody: unknown) => {
         posts += 1;
         const body = transform(structuredClone(rawBody as Record<string, unknown>));
-        return {
-          status: 200,
-          data: body === null
-            ? repo.getById(qitemId)
-            : repo.update({ ...body, qitemId, actorSession: "reviewer@fixture" }),
-        };
+        const data = body === null
+          ? repo.getById(qitemId)
+          : repo.update({ ...body, qitemId, actorSession: "reviewer@fixture" });
+        // The write's own advisories, as the daemon's update route returns them.
+        return { status: 200, data: endpoint.advisories ? { ...data, advisories: endpoint.advisories } : data };
       },
     }) as never,
   }));
@@ -194,6 +193,25 @@ describe("queue update canonical read-back against daemon domain semantics", () 
     // No note was asked for, so the action stays the row read alone.
     expect(result.errors.join("\n")).toContain(`rig queue show '${qitemId}' --full --json against the same daemon before retrying.`);
     expect(result.errors.join("\n")).not.toContain("rig queue transitions");
+  });
+
+  // The daemon takes what it reports on a Codex config with the write that carries it, so nothing repeats it: a read-back
+  // that fails still prints it, after the failure, and the run still fails.
+  it("a read-back that fails still prints the write's Codex config notice after its error, and keeps the failed status", async () => {
+    const qitemId = await claimedRow();
+    const told = "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them: OpenRig changed "
+      + "/home/sam/.codex/config.toml, which every Codex session using that Codex home reads: added [mcp_servers.exa].";
+    const result = await runUpdate(qitemId, [
+      "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "must persist",
+    ], (body) => {
+      delete body.resolution;
+      return body;
+    }, undefined, { advisories: [{ code: "codex_config_changed", message: told }] });
+
+    expect(result.code).toBe(1);
+    const failure = result.errors.findIndex((line) => line.includes("was not accepted as success"));
+    expect(failure).toBeGreaterThanOrEqual(0);
+    expect(result.errors.indexOf(told)).toBeGreaterThan(failure);
   });
 
   it("requires a newer canonical transition carrying the requested note", async () => {

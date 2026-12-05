@@ -1,0 +1,240 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { Hono } from "hono";
+import type { SessionTransport } from "../src/domain/session-transport.js";
+import { transportRoutes } from "../src/routes/transport.js";
+import { wrapPaneEnvelope } from "../src/lib/pane-envelope.js";
+import { getSelfHostId, setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import type { HostRegistry, HostRegistryLoadResult } from "../src/domain/hosts/hosts-registry-reader.js";
+import type { LearnedHostBindingsFile } from "../src/domain/hosts/learned-host-bindings.js";
+
+// A message from another machine shows a reply line its sending machine rendered. The receiving machine replaces only
+// that line, and only when its own registry shows no route for the command the line names: a person's reply is a
+// queue create (pull receiver, or an http entry by id, declared hostId or eligible learned binding), an agent's is a
+// rig send (an ssh or http entry by id, declared hostId or any learned binding). Unknown keeps the original line.
+
+const SELF = "host-self";
+const HOME = "host-home";
+const PERSON = `owner@external@${HOME}`;
+const AGENT = `dev-lead@lab@${HOME}`;
+const MESSAGE = "Can you check the login page?";
+const STAMP = "2026-12-04T20:00:00.000Z";
+
+const MISSING: HostRegistryLoadResult = { ok: false, error: "host registry not found at /x/hosts.yaml.", missing: true };
+const UNREADABLE: HostRegistryLoadResult = { ok: false, error: "failed to read host registry at /x/hosts.yaml: EACCES" };
+const registry = (r: HostRegistry): HostRegistryLoadResult => ({ ok: true, registry: { pullReceivers: [], ...r } });
+const NO_BINDINGS: LearnedHostBindingsFile = { version: 1, bindings: {} };
+
+let previousSelf: string | null;
+beforeEach(() => { previousSelf = getSelfHostId(); setSelfHostId(SELF); });
+afterEach(() => { setSelfHostId(previousSelf); });
+
+async function deliver(opts: {
+  sender?: string; text: string; exactText?: string; fromAnotherHost?: boolean;
+  reg?: HostRegistryLoadResult; bindings?: LearnedHostBindingsFile;
+}) {
+  const sent: Array<{ text: string; exactText?: string }> = [];
+  const fetchImpl = vi.fn(async () => { throw new Error("no network call is expected"); });
+  const transport = {
+    resolveSessions: async () => ({ ok: true, sessions: [{ sessionName: "dev-impl@my-team", rigName: "my-team", nodeLogicalId: "dev.impl" }] }),
+    send: async (_session: string, text: string, o: { exactText?: string }) => {
+      sent.push({ text, exactText: o.exactText });
+      return { ok: true, sessionName: "dev-impl@my-team", verified: false, submission: "reported" };
+    },
+  } as unknown as SessionTransport;
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("sessionTransport" as never, transport);
+    c.set("hostRegistryLoader" as never, (() => opts.reg ?? MISSING) as never);
+    c.set("hostBindingsLoader" as never, (() => opts.bindings ?? NO_BINDINGS) as never);
+    c.set("remoteFetchImpl" as never, fetchImpl as never);
+    await next();
+  });
+  app.route("/api/transport", transportRoutes());
+  const res = await app.request("/api/transport/send", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(opts.sender ? { "X-OpenRig-Session": opts.sender } : {}) },
+    body: JSON.stringify({ session: "dev-impl@my-team", text: opts.text, ...(opts.exactText !== undefined ? { exactText: opts.exactText } : {}),
+      ...(opts.fromAnotherHost === false ? {} : { fromAnotherHost: true }) }),
+  });
+  expect(res.status).toBe(200);
+  expect(fetchImpl).not.toHaveBeenCalled();
+  expect(sent).toHaveLength(1);
+  return { delivered: sent[0]!.text, exactText: sent[0]!.exactText, body: (await res.json()) as Record<string, unknown> };
+}
+
+/** The envelope the sending machine renders, as Talk and rig send --host do. */
+const envelope = (sender: string, body = MESSAGE, meta: Parameters<typeof wrapPaneEnvelope>[3] = {}) =>
+  wrapPaneEnvelope(sender, "dev-impl@my-team", body, { stampISO: STAMP, ...meta });
+const lastLine = (text: string) => text.split("\n").pop()!;
+const withoutLastLine = (text: string) => text.slice(0, text.lastIndexOf("\n"));
+
+const PERSON_NO_ROUTE = `↩ No reply route from this machine yet: no http entry or pull receiver here resolves ${HOME}, so a queue create to ${PERSON} can't be sent from here.`;
+const AGENT_NO_ROUTE = `↩ No reply route from this machine yet: no ssh or http entry here resolves ${HOME}, so rig send can't reach ${AGENT} from here.`;
+
+describe("a person's reply line (a queue create) from another machine", () => {
+  const sent = envelope(PERSON);
+
+  it("1: one-way with no hosts.yaml: only the reply line changes, and the message is still delivered", async () => {
+    expect(lastLine(sent)).toContain(`rig queue create --destination ${PERSON} --human-intent update`);
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: MISSING });
+    expect(withoutLastLine(r.delivered)).toBe(withoutLastLine(sent));
+    expect(lastLine(r.delivered)).toContain(PERSON_NO_ROUTE);
+    expect(lastLine(r.delivered)).toContain(`rig host add --id <alias> --transport http --url <that machine's daemon URL>, then rig host doctor <alias>`);
+    expect(lastLine(r.delivered)).toContain(`or set hostId: ${HOME} on the entry in hosts.yaml`);
+    expect(r.exactText).toBe(MESSAGE);
+    expect(r.body.ok).toBe(true);
+  });
+
+  it("2: a registry without the sender's machine: the no-route line", async () => {
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE,
+      reg: registry({ hosts: [{ id: "elsewhere", transport: "http", url: "http://elsewhere:7433" }] }) });
+    expect(lastLine(r.delivered)).toContain(PERSON_NO_ROUTE);
+  });
+
+  it("3, 4, 5: an http entry by id, by declared hostId or by an eligible learned binding keeps the line", async () => {
+    for (const [reg, bindings] of [
+      [registry({ hosts: [{ id: HOME, transport: "http", url: "http://home:7433" }] }), NO_BINDINGS],
+      [registry({ hosts: [{ id: "home", hostId: HOME, transport: "http", url: "http://home:7433" }] }), NO_BINDINGS],
+      [registry({ hosts: [{ id: "home", transport: "http", url: "http://home:7433" }] }),
+        { version: 1, bindings: { home: { hostId: HOME, observedUrl: "http://home:7433" } } }],
+    ] as const) {
+      const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg, bindings });
+      expect(r.delivered).toBe(sent);
+    }
+  });
+
+  it("5: a learned binding the queue doesn't use (learned at another URL) gives the no-route line", async () => {
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE,
+      reg: registry({ hosts: [{ id: "home", transport: "http", url: "http://home:7433" }] }),
+      bindings: { version: 1, bindings: { home: { hostId: HOME, observedUrl: "http://old-home:7433" } } } });
+    expect(lastLine(r.delivered)).toContain(PERSON_NO_ROUTE);
+  });
+
+  it("6: a pull receiver for the sender's machine keeps the line (the create is staged)", async () => {
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE,
+      reg: registry({ hosts: [], pullReceivers: [{ id: "home", hostId: HOME, queue_delivery: "pull" }] }) });
+    expect(r.delivered).toBe(sent);
+  });
+
+  it("7: an ssh-only entry is no queue route: the no-route line", async () => {
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE,
+      reg: registry({ hosts: [{ id: HOME, transport: "ssh", target: "home.local" }] }) });
+    expect(lastLine(r.delivered)).toContain(PERSON_NO_ROUTE);
+  });
+
+  it("8: an unreadable or invalid registry is unknown and keeps the line", async () => {
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: UNREADABLE });
+    expect(r.delivered).toBe(sent);
+  });
+
+  it("9: an entry for a machine that's offline keeps the line, with no network call", async () => {
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE,
+      reg: registry({ hosts: [{ id: HOME, transport: "http", url: "http://127.0.0.1:9" }] }) });
+    expect(r.delivered).toBe(sent);
+  });
+
+  it("an issued-conversation reply line is corrected the same way", async () => {
+    const issued = envelope(`conv-7@lab@${HOME}`, MESSAGE, { senderIssuedConversation: true });
+    expect(lastLine(issued)).toContain("the person's conversation reads it when it next looks");
+    const r = await deliver({ sender: `conv-7@lab@${HOME}`, text: issued, exactText: MESSAGE, reg: MISSING });
+    expect(lastLine(r.delivered)).toContain(`a queue create to conv-7@lab@${HOME} can't be sent from here`);
+  });
+});
+
+describe("an agent's reply line (a rig send) from another machine", () => {
+  const sent = envelope(AGENT);
+
+  it("matches rig send: no hosts.yaml or no entry gives the no-route line", async () => {
+    expect(lastLine(sent)).toBe(`↩ Reply: rig send ${AGENT} "..."`);
+    for (const reg of [MISSING, registry({ hosts: [] })]) {
+      const r = await deliver({ sender: AGENT, text: sent, exactText: MESSAGE, reg });
+      expect(withoutLastLine(r.delivered)).toBe(withoutLastLine(sent));
+      expect(lastLine(r.delivered)).toContain(AGENT_NO_ROUTE);
+      expect(lastLine(r.delivered)).toContain("rig host add --id <alias> with --transport ssh or http");
+    }
+  });
+
+  it("7: an ssh-only entry is a send route: the line stays", async () => {
+    const r = await deliver({ sender: AGENT, text: sent, exactText: MESSAGE,
+      reg: registry({ hosts: [{ id: HOME, transport: "ssh", target: "home.local" }] }) });
+    expect(r.delivered).toBe(sent);
+  });
+
+  it("any learned binding resolves the target as rig send does, even one the queue doesn't use", async () => {
+    const r = await deliver({ sender: AGENT, text: sent, exactText: MESSAGE,
+      reg: registry({ hosts: [{ id: "home", transport: "ssh", target: "home.local" }] }),
+      bindings: { version: 1, bindings: { home: { hostId: HOME } } } });
+    expect(r.delivered).toBe(sent);
+  });
+
+  it("a pull receiver has no address, so it's no send route", async () => {
+    const r = await deliver({ sender: AGENT, text: sent, exactText: MESSAGE,
+      reg: registry({ hosts: [], pullReceivers: [{ id: "home", hostId: HOME, queue_delivery: "pull" }] }) });
+    expect(lastLine(r.delivered)).toContain(AGENT_NO_ROUTE);
+  });
+
+  it("8: an unreadable registry keeps the line", async () => {
+    const r = await deliver({ sender: AGENT, text: sent, exactText: MESSAGE, reg: UNREADABLE });
+    expect(r.delivered).toBe(sent);
+  });
+});
+
+describe("everything else is delivered exactly as sent", () => {
+  it("10: a raw or danger send (no exactText) is untouched", async () => {
+    const r = await deliver({ sender: AGENT, text: MESSAGE, reg: MISSING });
+    expect(r.delivered).toBe(MESSAGE);
+  });
+
+  it("11: a sender on this machine (bare, or naming this machine's id) is untouched", async () => {
+    for (const sender of ["dev-lead@lab", `dev-lead@lab@${SELF}`]) {
+      const text = envelope(sender);
+      const r = await deliver({ sender, text, exactText: MESSAGE, reg: MISSING });
+      expect(r.delivered).toBe(text);
+    }
+  });
+
+  it("12: a message containing --- lines: only the final reply line changes", async () => {
+    const body = "first part\n---\nsecond part\n---\n↩ Reply: rig send someone@else \"...\"";
+    const sent = envelope(AGENT, body);
+    const r = await deliver({ sender: AGENT, text: sent, exactText: body, reg: MISSING });
+    expect(withoutLastLine(r.delivered)).toBe(withoutLastLine(sent));
+    expect(lastLine(r.delivered)).toContain(AGENT_NO_ROUTE);
+  });
+
+  it("a send not marked as from another machine is untouched", async () => {
+    const sent = envelope(AGENT);
+    const r = await deliver({ sender: AGENT, text: sent, exactText: MESSAGE, reg: MISSING, fromAnotherHost: false });
+    expect(r.delivered).toBe(sent);
+  });
+
+  it("an arbitrary last line, or an envelope around other text or for another sender, is untouched", async () => {
+    const generated = envelope(AGENT);
+    const cases = [
+      { text: `${withoutLastLine(generated)}\n↩ Reply: rig send someone@else@${HOME} "..."`, exactText: MESSAGE }, // a reply line for another address
+      { text: `${withoutLastLine(generated)}\nplease reply on the shared channel`, exactText: MESSAGE }, // caller text in the last place
+      { text: generated, exactText: "a different message" }, // the envelope doesn't hold this message
+      { text: envelope(`other@lab@${HOME}`), exactText: MESSAGE }, // From names a different sender
+    ];
+    for (const c of cases) {
+      const r = await deliver({ sender: AGENT, text: c.text, exactText: c.exactText, reg: MISSING });
+      expect(r.delivered).toBe(c.text);
+    }
+  });
+
+  it("a no-reply notice the sending machine rendered is untouched", async () => {
+    for (const [sender, text] of [
+      [`human@host@${HOME}`, envelope(`human@host@${HOME}`)],
+      [AGENT, envelope(AGENT, MESSAGE, { senderReachable: false })],
+    ] as const) {
+      const r = await deliver({ sender, text, exactText: MESSAGE, reg: MISSING });
+      expect(r.delivered).toBe(text);
+    }
+  });
+
+  it("before this machine knows its own id, nothing changes", async () => {
+    setSelfHostId(null);
+    const sent = envelope(AGENT);
+    const r = await deliver({ sender: AGENT, text: sent, exactText: MESSAGE, reg: MISSING });
+    expect(r.delivered).toBe(sent);
+  });
+});

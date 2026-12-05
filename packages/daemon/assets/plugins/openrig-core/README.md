@@ -89,8 +89,8 @@ Select `runtime: omp-tui` on a member to load the native extension. The `omp` ru
 ## Distribution
 
 The npm package includes an offline baseline under the daemon's
-`assets/plugins/openrig-core/`. The daemon resolves local plugin authority before
-attempting a network fetch, using the configured OpenRig home (normally
+`assets/plugins/openrig-core/`. At start, the daemon resolves local plugin authority from
+the configured OpenRig home (normally
 `$OPENRIG_HOME/plugins/openrig-core/` for the installed copy):
 
 | Installed state | Local vendoring behavior |
@@ -105,13 +105,9 @@ a manifest is left unchanged; invalid or disagreeing manifest versions are
 reported rather than guessed. Updating the CLI therefore does not unconditionally
 overwrite an equal/newer or independently managed plugin copy.
 
-After local resolution, the daemon attempts the GitHub release endpoint for
-`openrig-core.tar.gz` with a five-second timeout. This path currently fetches and
-logs the response only: it does not extract the archive, compare its version, or
-install its content. Fetch failures, including 404 and network errors, leave the
-resolved local copy in place. A successful fetch also leaves it unchanged.
-This describes the fetch implementation, not a claim that a release artifact is
-currently available at the external repository.
+Plugin setup at daemon start is local: it doesn't request this plugin from the
+external repository. (Earlier versions awaited a request for a GitHub release of
+`openrig-core.tar.gz` there, logged only its status, and installed nothing from it.)
 
 ## License
 

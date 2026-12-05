@@ -88,6 +88,41 @@ export interface DoctorDeps {
   replyRoute?: (hostId: string) => HostEntry | null;
   /** The self-id learned for a registry alias, if any. */
   learnedHostId?: (alias: string) => string | null;
+  /** #4345: how many rows this host still has staged for a pull receiver, null when that can't be read. `host edit` counts
+   *  them when an edit ends pull delivery. Optional like the others: absent reads this home's own daemon. */
+  stagedRowsFor?: (receiver: string) => Promise<number | null>;
+}
+
+/** #4345: the rows still awaiting a pull by `receiver` on this host, from this home's own daemon (never another
+ *  instance's). Null when the daemon can't be read: the caller says so and goes on. The listing is read unfiltered: once
+ *  an edit ends pull delivery, a listing `--for` that entry answers pull_receiver_unknown. */
+const PAGE_LIMIT = 1000;
+export async function stagedRowsFromDaemon(receiver: string, client?: Pick<DaemonClient, "isLocalInstance" | "get">): Promise<number | null> {
+  try {
+    // Built here, so a config the client can't read leaves the count unknown, not the applied edit unreported.
+    client ??= new DaemonClient();
+    if (!(await client.isLocalInstance())) return null;
+    let count = 0;
+    let after: string | undefined;
+    for (let page = 0; page < 100; page++) {
+      const params = new URLSearchParams({ state: "awaiting-pull", limit: String(PAGE_LIMIT) });
+      if (after) params.set("after", after);
+      const res = await client.get<{ items?: Array<{ receiver?: string }>; nextAfter?: string | null }>(`/api/queue/pull/staged?${params.toString()}`);
+      if (res.status !== 200 || !Array.isArray(res.data?.items)) return null;
+      // A row or cursor this can't read leaves the count unknown: a partial total would pass for a complete one, and so would a
+      // full page that names no cursor (the listing always names the last item of a page at its limit), or an empty one.
+      if (res.data.items.some((i) => !i || typeof i !== "object" || typeof i.receiver !== "string")) return null;
+      count += res.data.items.filter((i) => i.receiver === receiver).length;
+      const next = res.data.nextAfter;
+      // The daemon trims the cursor it is given, so one that is blank after trimming reads the first page again.
+      if (typeof next === "string" ? next.trim() === "" : next !== null && next !== undefined) return null;
+      if (next === null || next === undefined) return res.data.items.length >= PAGE_LIMIT ? null : count;
+      after = next.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /** Where `rig send` takes a target ending `@<hostId>`: registry id, then a declared hostId, then the
@@ -776,7 +811,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action((id: string, opts: { target?: string; user?: string; remoteShell?: string; rigPath?: string; url?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
+    .action(async (id: string, opts: { target?: string; user?: string; remoteShell?: string; rigPath?: string; url?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
       const changes: Record<string, unknown> = {};
       if (opts.target !== undefined) changes["target"] = opts.target;
       if (opts.user !== undefined) changes["user"] = opts.user;
@@ -796,8 +831,18 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         return;
       }
       const wasSelected = readSelectedHost() === res.entry.id;
+      // #4345: an edit that ends pull delivery leaves the rows staged for that receiver where they are, and they stop
+      // listing until it is set again. A warning only: the edit has happened, and a failed count read doesn't undo it.
+      const endedPull = (res.previous as HostEntry).queue_delivery === "pull" && (res.entry as HostEntry).queue_delivery !== "pull";
+      const stagedRows = endedPull ? await (doctorDepsOverride?.stagedRowsFor ?? stagedRowsFromDaemon)(res.entry.id) : undefined;
+      const pullWarning = stagedRows === undefined ? undefined
+        : stagedRows === null
+          ? `couldn't check whether rows are still staged for '${res.entry.id}'; any that are stay staged here, and its pull fails until you run: rig host edit ${res.entry.id} --queue-delivery pull`
+          : stagedRows > 0
+            ? `${stagedRows} staged ${stagedRows === 1 ? "row still waits" : "rows still wait"} for '${res.entry.id}' to pull. ${stagedRows === 1 ? "It stays" : "They stay"} staged here, and its pull fails until you run: rig host edit ${res.entry.id} --queue-delivery pull`
+            : undefined;
       if (opts.json) {
-        console.log(JSON.stringify({ ok: true, path: res.path, entry: res.entry, wasSelected }));
+        console.log(JSON.stringify({ ok: true, path: res.path, entry: res.entry, wasSelected, ...(stagedRows === undefined ? {} : { stagedRows }), ...(pullWarning ? { warning: pullWarning } : {}) }));
         return;
       }
       console.log(`Updated host '${res.entry.id}' (${entryKind(res.entry)}) at ${res.path}`);
@@ -810,6 +855,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         }
       }
       if (wasSelected) console.log(`note: '${res.entry.id}' is the selected host — it was edited in place and the selection still points at it.`);
+      if (pullWarning) console.log(`warning: ${pullWarning}`);
     });
 
   cmd

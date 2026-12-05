@@ -48,7 +48,8 @@ export class GraphCanvas {
   }
 
   hline(x1: number, x2: number, y: number, ch: string, token?: Token): void {
-    for (let x = Math.min(x1, x2); x <= Math.max(x1, x2); x++) {
+    const end = Math.min(this.width - 1, Math.max(x1, x2));
+    for (let x = Math.max(0, Math.min(x1, x2)); x <= end; x++) {
       // box-drawing crossings: a vertical run already present becomes ┼
       const existing = this.charAt(x, y);
       this.set(x, y, existing === "│" ? "┼" : ch, token);
@@ -56,7 +57,8 @@ export class GraphCanvas {
   }
 
   vline(x: number, y1: number, y2: number, ch: string, token?: Token): void {
-    for (let y = Math.min(y1, y2); y <= Math.max(y1, y2); y++) {
+    if (x < 0 || x >= this.width) return;
+    for (let y = Math.max(0, Math.min(y1, y2)); y <= Math.max(y1, y2); y++) {
       const existing = this.charAt(x, y);
       this.set(x, y, existing === "─" ? "┼" : ch, token);
     }
@@ -74,8 +76,11 @@ export class GraphCanvas {
    * edge lines drawn earlier never show through an interior, and sub-cell
    * (braille) passes must not dot inside them. */
   box(x: number, y: number, w: number, h: number, token?: Token, double = false, protect = true): void {
-    for (let row = y; row < y + h; row++)
-      for (let col = x; col < x + w; col++) this.set(col, row, " ");
+    const left = Math.max(0, x), right = Math.min(this.width, x + w);
+    if (left < right) {
+      for (let row = Math.max(0, y); row < y + h; row++)
+        for (let col = left; col < right; col++) this.set(col, row, " ");
+    }
     if (protect) this.protectedRects.push({ x, y, w, h });
     const [hz, vt, tl, tr, bl, br] = double ? ["═", "║", "╔", "╗", "╚", "╝"] : ["─", "│", "┌", "┐", "└", "┘"];
     this.hline(x + 1, x + w - 2, y, hz!, token);

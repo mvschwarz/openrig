@@ -1,6 +1,6 @@
 // Edit the posted primary, never re-render an old ask from its mutable queue body.
 // Queue receipts are the durable backlog; successful edits alone get an edited receipt.
-import type { QueueRepository } from "../../queue-repository.js";
+import { humanAnswerId, type QueueRepository } from "../../queue-repository.js";
 import type { QueueTransition } from "../../queue-transition-log.js";
 import { createHash } from "node:crypto";
 import { resolveRegisteredHumanAddress } from "../human-registry.js";
@@ -9,6 +9,7 @@ import { budgetLeft, HISTORY, REPLIES, MethodBackoff, newRecoveryBudget } from "
 import { parsePostedStamp } from "./thread-seat-map.js";
 import { TYPED_REPLY_HINT, CHANNEL_REPLY_HINT, HUMAN_REQUIRED_REPLY_HINT, QUESTION_BLOCK_PREFIX, SLACK_SECTION_CAP, recommendationLabel, escapeSlackText, redactSecrets } from "./message.js";
 import { chosenAnswers, type HumanAnswers, type HumanQuestion } from "../../human-questions.js";
+import { askedAgainUnanswered } from "./queue-access.js";
 
 const UPDATE = "chat.update";
 const EDITED = "slack-ask-settled";
@@ -72,12 +73,14 @@ function answeredLine(chosen: ReadonlyArray<string | null>): string {
     : `Answered: ${chosen.map((c) => c === null ? "a typed reply" : redactSecrets(c)).join("; ")}`;
 }
 
-function statusLine(t: QueueTransition, label?: string, chosen: ReadonlyArray<string | null> = []): string {
+/** resolution: the row's recorded resolution, shown once it has closed (redacted and folded like the note). */
+function statusLine(t: QueueTransition, label?: string, chosen: ReadonlyArray<string | null> = [], resolution?: string | null): string {
   const what = label ?? (t.closureReason === "denied" ? "Denied"
     : t.ownerNotificationKind === "human-decision-resolved" ? answeredLine(chosen) : t.state === "done" ? "Done"
     : t.state === "canceled" ? "Canceled" : terminal.has(t.state) ? t.state : "Handled");
   const note = redactSecrets((t.transitionNote ?? "").replace(/\s+/g, " ")).slice(0, 1000);
-  const text = [what, t.ts, `by ${t.actorSession}`, note].filter(Boolean).join(" · ");
+  const said = resolution ? redactSecrets(resolution.replace(/\s+/g, " ").trim()).slice(0, 1000) : "";
+  const text = [what, t.ts, `by ${t.actorSession}`, note, said && said !== note ? `Resolution: ${said}` : ""].filter(Boolean).join(" · ");
   const escaped = escapeSlackText(text);
   if (escaped.length <= SLACK_SECTION_CAP) return escaped;
   // The context text object has the same limit. Keep escaped entities and
@@ -206,25 +209,57 @@ export class SlackAskSettlement {
       "slack-posted ", "slack-owner-notification-posted ", EDITED + " ", RATE_LIMIT + " ", UNAVAILABLE + " ",
     ].some((prefix) => (t.transitionNote ?? "").startsWith(prefix)));
     const chosen = episodeChoices(item.humanQuestions ?? [], item.humanAnswers ?? {}, episode, transitions);
+    // Resolution belongs to the current terminal-state run, including notes while it stays closed.
+    // An earlier card must not borrow a later episode's answer.
+    let currentStateEntry: QueueTransition | undefined;
+    for (const t of after) {
+      if (t.state !== item.state) currentStateEntry = undefined;
+      else currentStateEntry ??= t;
+    }
     const make = (t: QueueTransition, label?: string) => {
-      const status = statusLine(t, label, chosen);
-      return { status, revision: createHash("sha256").update(status).digest("hex").slice(0, 24) };
+      // A closed row's recorded resolution shows on its card. The revision leaves it out, so a card settled before the
+      // resolution was shown isn't edited again (settlement revisits every posted ask at start).
+      const resolution = terminal.has(t.state) && terminal.has(item.state) && currentStateEntry !== undefined && t.transitionId >= currentStateEntry.transitionId ? item.resolution : null;
+      const status = statusLine(t, label, chosen, resolution);
+      return { status, revision: createHash("sha256").update(statusLine(t, label, chosen)).digest("hex").slice(0, 24) };
     };
+    const registry = this.opts.queue.humanRegistry();
+    const samePerson = (address: string | null) => address === recipient || (registry.ok &&
+      resolveRegisteredHumanAddress(recipient, registry.entities) !== null &&
+      resolveRegisteredHumanAddress(address, registry.entities) === resolveRegisteredHumanAddress(recipient, registry.entities));
     const exit = after.find((t) => terminal.has(t.state) || t.ownerNotificationKind === "human-decision-resolved"
       || (episode.state === "blocked" && t.state !== "blocked"));
     const replacement = after.find((t) => t.ownerNotificationKind === "human-required");
-    if (replacement) return exit && exit.transitionId < replacement.transitionId
-      ? make(exit) : make(replacement, "Asked again");
+    // A park on the same person that asks again what this episode asked, unanswered, is the same ask asked again, not
+    // handled (#4400), judged as the reminder judges it. A resume with no wake can carry an answer from elsewhere (the
+    // pane), so it stays "Handled"; a close or an answer still names what happened; a park on someone else still says the
+    // work moved on.
+    const index = (t: QueueTransition) => transitions.findIndex((x) => x.transitionId === t.transitionId);
+    if (replacement) {
+      // A resume can precede a recorded answer or close. That ends the earlier episode even if the row is
+      // subsequently reopened and parked again; the first non-blocked transition alone cannot decide this.
+      const settled = after.find((t) => t.transitionId < replacement.transitionId
+        && (terminal.has(t.state) || t.ownerNotificationKind === "human-decision-resolved"));
+      if (settled) return make(settled);
+      // A returned typed answer is its own row, even if the later close or resume was interrupted.
+      // Name its recorded person and time; the resume is not the answer.
+      const typedAnswer = this.opts.queue.getById(episode.state === "blocked"
+        ? humanAnswerId(id, id + ":" + episode.transitionId) : humanAnswerId(id));
+      if (typedAnswer) return make({ ...replacement, ts: typedAnswer.tsCreated,
+        actorSession: typedAnswer.sourceSession, transitionNote: null }, "Answered with a typed reply");
+      const sameRecipient = samePerson(replacement.closureTarget ?? null);
+      const askedAgain = sameRecipient && askedAgainUnanswered(id, transitions, index(episode), index(replacement), {
+        isPerson: (actor) => registry.ok && resolveRegisteredHumanAddress(actor, registry.entities) !== null,
+        hasAnswerRow: (answerId) => Boolean(this.opts.queue.getById(answerId)) });
+      return exit && exit.transitionId < replacement.transitionId && !askedAgain ? make(exit)
+        : make(replacement, sameRecipient ? "Asked again" : "Handled");
+    }
     const rerouted = after.find((t) => (t.transitionNote ?? "").startsWith("fallback-routed:"));
     if (rerouted) return make(rerouted, "Handled");
     if (terminal.has(item.state)) {
       const latest = after.filter((t) => t.state === item.state).at(-1);
       return latest ? make(latest) : undefined;
     }
-    const registry = this.opts.queue.humanRegistry();
-    const samePerson = (address: string | null) => address === recipient || (registry.ok &&
-      resolveRegisteredHumanAddress(recipient, registry.entities) !== null &&
-      resolveRegisteredHumanAddress(address, registry.entities) === resolveRegisteredHumanAddress(recipient, registry.entities));
     if (episode.state === "pending" && samePerson(item.destinationSession)) {
       const reopened = after.filter((t) => (t.transitionNote ?? "").startsWith("reopen acknowledged:")).at(-1);
       if (reopened) {

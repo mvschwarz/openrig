@@ -6,6 +6,7 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
+import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { HOOK_BRIDGE_LIVE_BOUND_MS, HOOK_BRIDGE_TURN_BOUND_MS, HookBridge, UNATTRIBUTED_ACTOR, type HookBridgeEvent } from "../src/domain/hook-bridge.js";
@@ -38,6 +39,19 @@ describe("the hook bridge (slice 13)", () => {
   const optIn = () => bridge.setPreference(nodeId, true, "human@team", "wake at turn boundaries");
   const queue = (text: string, id: string) => bridge.deposit(target(), session, text, { actorSession: "peer@team" }, [id]);
   const state = (id: string) => new OutboxHandler(db).getById(id)?.deliveryState;
+
+  it.each(["latest", "unobserved", undefined] as const)("records the pending retry order %s in the existing armed event", (pendingOrder) => {
+    optIn();
+    bridge.recordPendingEvent({ nodeId, generation: occupant, event: "arm", armId: "pending-observation" });
+    bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "SessionStart", pendingOrder });
+    const armed = events.find((event) => event.type === "transport.hook_bridge_armed");
+    expect(armed).toBeDefined();
+    new EventBus(db).emit(armed!);
+    const row = db.prepare("SELECT payload FROM events WHERE type = ? ORDER BY seq DESC LIMIT 1").get("transport.hook_bridge_armed") as { payload: string };
+    const payload = JSON.parse(row.payload);
+    if (pendingOrder) expect(payload.pendingOrder).toBe(pendingOrder);
+    else expect(payload).not.toHaveProperty("pendingOrder");
+  });
 
   it("records who opted a seat in and why, and routes only an occupant whose own waiter armed", async () => {
     expect(() => bridge.setPreference(nodeId, true, "human@team", " ")).toThrow(/reason is required/);

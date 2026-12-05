@@ -7,10 +7,13 @@ describe("JSON output selection respects the operand boundary", () => {
     expect(wantsJsonOutput(["send", "seat@rig", "--", "--json"])).toBe(false);
     expect(wantsJsonOutput(["send", "seat@rig", "--", "--format", "json"])).toBe(false);
     expect(wantsJsonOutput(["send", "seat@rig", "--", "--output=json"])).toBe(false);
+    expect(wantsJsonOutput(["send", "seat@rig", "--", "-ojson"])).toBe(false);
+    expect(wantsJsonOutput(["queue", "list", "-ojsonl"])).toBe(false);
   });
   it("retains explicit output options before --", () => {
     expect(wantsJsonOutput(["send", "--json", "seat@rig", "--", "text"])).toBe(true);
     expect(wantsJsonOutput(["send", "-o", "json", "--", "text"])).toBe(true);
+    expect(wantsJsonOutput(["send", "-ojson", "--", "text"])).toBe(true);
   });
 });
 

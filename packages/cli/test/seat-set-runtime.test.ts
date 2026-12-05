@@ -126,6 +126,26 @@ describe("rig seat set-runtime", () => {
     expect(exitCode).toBeFalsy();
   });
 
+  it.each([
+    { status: "offered", line: "The installed Claude offers permission mode 'default'." },
+    { status: "not_offered", blocker: { code: "claude_permission_mode_not_offered",
+      message: "Claude permission mode 'default' is not supported by the installed harness." } },
+    { status: "unverified", blocker: { code: "claude_permission_mode_unverified",
+      message: "Could not verify whether the successor's installed Claude offers permission mode 'default'." } },
+  ])("shows Claude permission support as $status in both dry-run formats and succeeds", async ({ status, line, blocker }) => {
+    const permissionCheck = { mode: "default", status, ...(blocker ? { blocker } : {}) };
+    const answer = { status: 200, data: { ...plan, permission: { mode: "default", source: "explicit" }, permissionCheck } };
+    const args = ["dev.impl@my-rig", "--runtime", "claude-code", "--permission-mode", "default", "--reason", "Switch runtime", "--dry-run"];
+    const human = await run(answer, args);
+    expect(human.logs[0]).toContain("Runtime switch plan");
+    expect(human.logs).toContain("  permissions: default (as given)");
+    expect(human.logs).toContain(blocker ? `Blocker (${blocker.code}). ${blocker.message}` : line);
+    expect(human.exitCode).toBeFalsy();
+    const json = await run(answer, [...args, "--json"]);
+    expect(JSON.parse(json.logs.join("\n"))).toEqual(answer.data);
+    expect(json.exitCode).toBe(0);
+  });
+
   it("a completed switch says the successor confirmed, and what happened to the seat's queue", async () => {
     const done = { ...plan, dryRun: false, switchId: "01SW", confirmation: { note: "picking up the review", at: "x" }, openRows: 3, claimsMoved: 1, recoveryPending: false };
     const { calls, logs, exitCode } = await run({ status: 200, data: done }, ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Codex limit", "--confirm-timeout", "120"]);

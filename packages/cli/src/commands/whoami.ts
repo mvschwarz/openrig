@@ -74,6 +74,7 @@ interface WhoamiResult {
     usedPercentage?: number | null;
     remainingPercentage?: number | null;
     contextWindowSize?: number | null;
+    compactionUsedPercentage?: number | null;
   };
 }
 
@@ -468,7 +469,11 @@ left out. --all-peers lists every one (today's compact output).`)
       if (full) {
         const ctx = data.contextUsage;
         if (ctx && ctx.availability === "known") {
-          console.log(`Context:    ${ctx.usedPercentage}% used (${ctx.remainingPercentage}% remaining, ${ctx.contextWindowSize} window)`);
+          const compaction = typeof ctx.compactionUsedPercentage === "number" ? `; ${ctx.compactionUsedPercentage}% compaction (Claude)` : "";
+          const usage = typeof ctx.usedPercentage === "number"
+            ? `${ctx.usedPercentage}% used (${ctx.remainingPercentage}% remaining, ${ctx.contextWindowSize} window)`
+            : "full window unknown";
+          console.log(`Context:    ${usage}${compaction}`);
         } else {
           console.log("Context:    unknown");
         }

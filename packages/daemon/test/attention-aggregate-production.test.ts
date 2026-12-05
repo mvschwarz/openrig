@@ -106,7 +106,8 @@ it("production aggregate exception is GET-only and leaves other queue reads unch
   try {
     const post = await fetch(home.origin + "/api/queue/attention-aggregate?host=other", { method: "POST" });
     expect(post.status).toBe(405); expect(await post.json()).toMatchObject({ error: "cross_host_write_refused" });
-    const list = await fetch(home.origin + "/api/queue/list?host=other");
+    // The queue list and one row now read through to a paired host; the other one-segment queue reads stay refused.
+    const list = await fetch(home.origin + "/api/queue/overdue?host=other");
     expect(list.status).toBe(403); expect(await list.json()).toMatchObject({ error: "read_through_path_not_allowed" });
   } finally { await home.close(); }
 }, 15_000);

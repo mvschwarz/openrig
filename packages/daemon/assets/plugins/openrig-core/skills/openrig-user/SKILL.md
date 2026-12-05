@@ -48,7 +48,7 @@ Use when you need to ask a quick question or give a teammate context that does n
 carry handoff semantics. **NOT for durable work.** NOT for state that must survive
 across turns. The message lands in the target's pane; there is no durable queue
 record. The CLI prints `Sent to ...`, or `Typed into <seat>, unconfirmed: …` when it can't confirm a
-Claude Code seat took it (and `Verified: yes/no` with `--verify`). For an unconfirmed one, look with
+Claude Code or Codex seat took it (and `Verified: yes/no` with `--verify`). For an unconfirmed one, look with
 `rig capture <seat>` before any resend (below); otherwise read
 the receipt and move on.
 
@@ -899,11 +899,17 @@ The legacy `Verified: yes/no` line is preserved verbatim (parser/test
 compatibility). A new `Delivery: <outcome>` line carries the named outcome
 above.
 
-A typed message to a Claude Code seat, with or without `--verify`, is also confirmed on Claude's
-own report that it took the prompt (#14). The JSON result's `submission` says `reported` (with
+A typed message to a Claude Code seat, with or without `--verify`, is also confirmed on Claude's own
+report that it took the prompt (#14). A Codex seat's is confirmed from its input box: OpenRig's own text
+still there gets Enter again, as below. A recognized empty box keeps the send's earlier result, with no `submission`
+field, or reads `reported` when Codex reported a prompt by then. A box it cannot read, or one showing different text,
+remains `unconfirmed`. Another queued message's report cannot confirm it. With `--verify`, only the input-box check's
+own before/after proof can verify that unconfirmed Codex send. The JSON result's `submission` says `reported` (with
 `verified: true`, except under `transport.verify_input_box` with `--verify`, whose own rule
-decides) or `unconfirmed` (the reason is in `warning`). An unconfirmed plain send reads `outcome: "rendered-unconfirmed"`. So does a `--verify` send, unless its own check verified that the text left the input box; then it reads `delivered`. If the first Enter never reached Claude, OpenRig pressed Enter again on
-its own message, at most twice, and the warning says so. An unconfirmed send, with or without `--verify`, prints
+decides) or `unconfirmed` (the reason is in `warning`). An unconfirmed plain send reads `outcome: "rendered-unconfirmed"`. So does a `--verify` send, unless its own check verified that the text left the input box; then it reads `delivered`. If the first Enter never reached the seat, OpenRig pressed Enter again on
+its own message, at most twice, and the warning says so. If that earlier message still remains after those attempts,
+a later send stops before typing its new text, even under `transport.draft_delivery: deliver`. Its result says
+`sent: false` and names the earlier message; inspect it before retrying. An unconfirmed send, with or without `--verify`, prints
 `Typed into <seat>, unconfirmed: OpenRig couldn't confirm the agent took it.` instead of
 `Sent to <seat>`. A plain one still exits 0. The message may be there, so look with `rig capture` before
 any resend. `ownPasteSubmitted: true` means OpenRig first submitted its own earlier message that
@@ -1063,8 +1069,10 @@ successor there with a handover). A Claude seat moves differently; see the next 
 
 1. **Save each login once, in that home:** `CODEX_HOME=<home> codex login` (the person signs in), then
    `rig auth save <name> --codex-home <home>`. `rig auth list --codex-home <home>` lists them. On another machine, sign in
-   there, then save from here with `--host <its SSH entry> --codex-home <home>`: the login stays on that machine. A save
-   replaces a profile of the same name and says so (`replaced_profile`).
+   there, then save from here with `--host <its SSH entry> --codex-home <home>`: the login stays on that machine. Then run
+   steps 2 to 4 on that machine, with its own `rig`: `rig provider precheck` and `rig provider switch` act on the daemon
+   `rig` talks to and take no `--host`, so run from here they neither check nor move a seat there. A save replaces a
+   profile of the same name and says so (`replaced_profile`).
 2. **Check:** `rig provider precheck --seat <seat> --to-account <name>` shows the home, what the seat is doing, and every
    peer on that home. A refusal says what's missing, and nothing changes.
 3. **Move:** `rig provider switch --seat <seat> --to-account <name>`. It saves the home's current login as

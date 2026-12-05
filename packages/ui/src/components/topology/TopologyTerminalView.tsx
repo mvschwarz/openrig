@@ -30,7 +30,7 @@ import { SectionHeader } from "../ui/section-header.js";
 import { cn } from "../../lib/utils.js";
 import { RuntimeBadge } from "../graphics/RuntimeMark.js";
 import { formatCompactTokenCount, formatTokenTotalTitle, sumTokenCounts } from "../../lib/token-format.js";
-import { contextUsageTextClass } from "../ContextUsageRing.js";
+import { contextUsageTextClass, contextSampleTitle } from "../ContextUsageRing.js";
 
 const SAFE_N = 12;
 
@@ -55,13 +55,13 @@ function ContextMetric({ seat }: { seat: NodeInventoryEntry }) {
   return (
     <span
       data-testid={`terminal-card-context-${seat.rigId}-${seat.logicalId}`}
-      className={`font-mono text-[8px] font-bold uppercase tracking-wide ${contextUsageTextClass(usage?.usedPercentage, usage?.fresh, usage?.availability)}`}
+      className={`font-mono text-[8px] font-bold uppercase tracking-wide ${contextUsageTextClass(usage?.usedPercentage, usage?.fresh, usage?.availability, usage?.compactionUsedPercentage)}`}
       title={
         known
-          ? usage?.fresh === false
-            ? "Context usage (stale sample)"
-            : "Context usage (fresh)"
-          : "Context sample unavailable"
+          ? contextSampleTitle(usage.usedPercentage!, usage.fresh, usage.compactionUsedPercentage)
+          : typeof usage?.compactionUsedPercentage === "number"
+            ? `Full window unknown; ${usage.compactionUsedPercentage}% compaction (Claude)`
+            : "Context sample unavailable"
       }
     >
       {known ? `${usage.usedPercentage}%` : "--"}

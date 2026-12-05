@@ -322,6 +322,17 @@ describe("deterministic health detectors", () => {
     expect(evaluateHealthDetectors([{ ...base, missionActive: false }])).toEqual([]);
   });
 
+  it("offers no full-window reading when only Claude's compaction figure is known", () => {
+    const evidence = adaptContextUsageEvidence("seat-a", {
+      availability: "known", reason: null, source: "claude_statusline_json",
+      usedPercentage: null, remainingPercentage: null, compactionUsedPercentage: 99, contextWindowSize: null,
+      totalInputTokens: null, totalOutputTokens: null, currentUsage: null,
+      transcriptPath: null, sessionId: "session-a", sessionName: "seat-a@rig-a",
+      sampledAt: "2026-09-03T10:30:00Z", fresh: true,
+    }, 0);
+    expect(evidence).toMatchObject({ available: false, usedPercentage: null });
+  });
+
   it("reports fresh pressure, a natural clear, and stale pressure honestly", () => {
     const scope = { type: "seat", rigId: "rig-a", seatId: "seat-a" } as const;
     const freshPressure = adaptContextUsageEvidence("seat-a", {

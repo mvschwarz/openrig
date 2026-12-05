@@ -431,6 +431,7 @@ function ContextUsageSection({ data }: { data: NodeDetailData }) {
           {contextUsage.source === "runner_reported" && <InfoRow label="Source" value="runner-reported" />}
           <InfoRow label="Used" value={contextUsage.usedPercentage != null ? `${contextUsage.usedPercentage}%` : null} />
           {contextUsage.source === "claude_statusline_json" && <InfoRow label="Configured budget" value={configuredBudgetLabel(contextUsage.configuredBudget)} />}
+          {typeof contextUsage.compactionUsedPercentage === "number" && <InfoRow label="Claude compaction" value={`${contextUsage.compactionUsedPercentage}% of Claude's auto-compact window`} />}
           <InfoRow label="Remaining" value={contextUsage.remainingPercentage != null ? `${contextUsage.remainingPercentage}%` : null} />
           <InfoRow label="Window" value={contextUsage.contextWindowSize?.toLocaleString()} />
           <InfoRow label="Input tokens" value={contextUsage.totalInputTokens?.toLocaleString()} />

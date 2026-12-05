@@ -28,6 +28,8 @@ export function completeCommand(line: string, ctx: CompletionContext, context = 
   if (!candidates.length) return { line, candidates, message: "No completion match; edit the text or use ? for help" };
   let common = candidates[0]!;
   for (const candidate of candidates) while (!candidate.startsWith(common)) common = common.slice(0, -1);
+  // A UTF-16 prefix can stop between the two halves of a supplementary character.
+  if (/[\uD800-\uDBFF]$/.test(common)) common = common.slice(0, -1);
   let completed = leading + head + common;
   if (!head && candidates.length === 1 && VERB_TABLE.get(common)?.args) completed += " ";
   return { line: completed, candidates, message: candidates.length === 1 ? "Completed · Enter runs · Esc clears" : `${candidates.length} matches · keep typing, then Tab` };

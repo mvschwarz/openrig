@@ -74,6 +74,15 @@ const attn = (over: Partial<QueueRead>): QueueRead => ({
 });
 
 describe("PULSE view increment 2 — Exceptions strip LIVE", () => {
+  it("reads SQLite times as UTC for age and ordering against ISO timestamps", () => {
+    const sqlite = attn({ summary: "first", tsUpdated: "2026-08-06 11:38:00" });
+    const later = attn({ summary: "second", tsUpdated: "2026-08-06T11:50:00Z" });
+    const ambiguous = attn({ tsUpdated: "2026-08-06T11:38:00" });
+    const model = buildPulseModel(liveSnap({ attention: [sqlite, ambiguous], recentlyFinished: [sqlite, later] }), NOW);
+    expect(model.exceptions[0]!.rows.map(row => row.meta)).toEqual([" · 22m", ""]);
+    expect(model.lanes[1].rows.map(row => row.label)).toEqual(["second", "first"]);
+  });
+
   it("▲ NEEDS YOU: rows built from the attention read (subject from summary, age from claimedAt)", () => {
     const snap = liveSnap({
       attention: [

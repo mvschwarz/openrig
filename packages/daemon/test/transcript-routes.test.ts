@@ -397,6 +397,40 @@ describe("transcript routes", () => {
     expect(body.content).toContain("trailing line");
   });
 
+  it("GET /tail applies route-level redaction like /full", async () => {
+    const fixture = [
+      "INFO startup",
+      "user pasted token sk-FakeAbCdEfGhIjKlMnOpQr in chat",
+      "trailing line",
+    ].join("\n");
+    const { store } = seedRigWithTranscript(fixture);
+    const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
+
+    const res = await app.request("/api/transcripts/dev-impl@my-rig/tail?lines=10");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.content).not.toContain("sk-FakeAbCdEfGhIjKlMnOpQr");
+    expect(body.content).toContain("[REDACTED]");
+    expect(body.content).toContain("INFO startup");
+    expect(body.content).toContain("trailing line");
+  });
+
+  it("GET /grep applies route-level redaction like /full", async () => {
+    const fixture = [
+      "INFO startup",
+      "user pasted token sk-FakeAbCdEfGhIjKlMnOpQr in chat",
+      "trailing line",
+    ].join("\n");
+    const { store } = seedRigWithTranscript(fixture);
+    const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
+
+    const res = await app.request("/api/transcripts/dev-impl@my-rig/grep?pattern=token");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.matches.join("\n")).not.toContain("sk-FakeAbCdEfGhIjKlMnOpQr");
+    expect(body.matches.join("\n")).toContain("[REDACTED]");
+  });
+
   it("GET /full with transcripts disabled returns 404 with guidance (disabled case)", async () => {
     seedRigWithTranscript("content");
     const disabledStore = new TranscriptStore({ transcriptsRoot: tmpDir, enabled: false });

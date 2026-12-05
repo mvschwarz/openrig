@@ -39,7 +39,7 @@ import { recordsNoWakeRoute } from "./gateway/destination-resolver.js";
 import { stalledPickupFinding } from "./queue-pickup.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
-import { loadHostRegistry, resolvePullReceiver } from "./hosts/hosts-registry-reader.js";
+import { allRegistryEntries, loadHostRegistry, resolvePullReceiver } from "./hosts/hosts-registry-reader.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { stagedPullGroups } from "./queue-pull.js";
 import { describeCheckIn, readWakeOutcome, type MemberCheckIn } from "./connection-contract.js";
@@ -460,6 +460,10 @@ export interface StuckSweepDeps {
   /** #3269: does this registry entry id still receive queue rows by pull? null when the registry can't be read (no
    *  verdict). Injectable for tests; default reads the local hosts.yaml once per sweep pass. */
   isPullReceiver?: (receiver: string) => boolean | null;
+  /** #4345: does the registry still have an entry with this id, whatever its queue_delivery? It decides whether the
+   *  pull-receiver-missing notice says to edit the entry or add it back. null when the registry can't be read (the notice
+   *  then names both). Injectable for tests; default reads the local hosts.yaml once per sweep pass, with isPullReceiver. */
+  hasHostEntry?: (receiver: string) => boolean | null;
   /** #331: what's already known about the seat a finding names (its held messages and latest context sample), read when
    *  the finding is written; null for a destination that isn't a seat. Absent, a finding names none of it. */
   seatEvidence?: (session: string) => SeatEvidence | null;
@@ -550,18 +554,32 @@ function defaultIsRegisteredHost(log: (line: string) => void): (hostId: string) 
 }
 
 /** #3269: the registry view for staged pull rows, read once per pass. An unreadable registry gives no verdict, so a
- *  receiver is never reported missing on a read failure. */
-function defaultIsPullReceiver(log: (line: string) => void): (receiver: string) => boolean | null {
+ *  receiver is never reported missing on a read failure. #4345: the same read also says whether an entry with that id is
+ *  still there (without queue_delivery: pull), which the pull-receiver-missing notice needs to name the right command. */
+function defaultPullRegistryView(log: (line: string) => void): {
+  isPullReceiver: (receiver: string) => boolean | null;
+  hasHostEntry: (receiver: string) => boolean | null;
+} {
   let loaded: ReturnType<typeof loadHostRegistry> | undefined;
   let logged = false;
-  return (receiver: string) => {
+  const read = () => {
     loaded ??= loadHostRegistry();
     if (!loaded.ok) {
       if (!logged) log(`[stuck-sweep] host registry unavailable — staged pull rows keep waiting unreported (${loaded.error})`);
       logged = true;
       return null;
     }
-    return resolvePullReceiver(loaded.registry, receiver)?.id === receiver;
+    return loaded.registry;
+  };
+  return {
+    isPullReceiver: (receiver: string) => {
+      const registry = read();
+      return registry === null ? null : resolvePullReceiver(registry, receiver)?.id === receiver;
+    },
+    hasHostEntry: (receiver: string) => {
+      const registry = read();
+      return registry === null ? null : allRegistryEntries(registry).some((e) => e.id === receiver);
+    },
   };
 }
 
@@ -591,7 +609,9 @@ function stagedPullNoticeGroups(db: Database.Database): Map<string, { seat: stri
   return groups;
 }
 
-function pullNoticeText(kind: "pull-wait" | "pull-receiver-missing", seat: string, receiver: string, count: number, since: string): { summary: string; body: string } {
+/** entryExists: the registry still has an entry with the receiver's id (null when that isn't known). Only the
+ *  pull-receiver-missing notice reads it, to give the command that works: `host add` refuses an id that exists. */
+function pullNoticeText(kind: "pull-wait" | "pull-receiver-missing", seat: string, receiver: string, count: number, since: string, entryExists: boolean | null = null): { summary: string; body: string } {
   const rows = `${count} staged ${count === 1 ? "row" : "rows"}`;
   return kind === "pull-wait"
     ? {
@@ -606,9 +626,18 @@ function pullNoticeText(kind: "pull-wait" | "pull-receiver-missing", seat: strin
         summary: `No pull receiver ${receiver}: ${rows} from ${seat} that nothing will collect`,
         body: `STUCK SWEEP FINDING (pull-receiver-missing)\nreceiver: ${receiver}\nsource: ${seat}\ncount: ${rows}, oldest staged ${since}\n` +
           `This host's registry no longer has an entry '${receiver}' with queue_delivery: pull, so no receiver will list these rows. ` +
-          `Restore the entry (rig host add --id ${receiver} --queue-delivery pull) or send the work again to another destination.\n` +
+          `${pullRestoreAdvice(receiver, entryExists)} or send the work again to another destination.\n` +
           `list: rig queue staged --state all`,
       };
+}
+
+/** The command that brings a pull receiver back: `host edit` while its entry exists, `host add` once it was removed. */
+function pullRestoreAdvice(receiver: string, entryExists: boolean | null): string {
+  const edit = `rig host edit ${receiver} --queue-delivery pull`;
+  const add = `rig host add --id ${receiver} --queue-delivery pull`;
+  if (entryExists === true) return `The entry still exists without it: set it again (${edit})`;
+  if (entryExists === false) return `Restore the entry (${add})`;
+  return `Set it again if the entry still exists (${edit}), or restore the entry if it was removed (${add})`;
 }
 
 /** Custody verification for a human destination belongs to its closing agent.
@@ -3070,7 +3099,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // sweep closed itself (its condition went away) doesn't hold the same rows back. Each closes in the resolution below
     // once its condition no longer holds.
     {
-      const isPullReceiver = deps.isPullReceiver ?? defaultIsPullReceiver(log);
+      // An injected isPullReceiver without hasHostEntry leaves the entry's existence unknown, rather than read from the real registry.
+      const pullRegistry = deps.isPullReceiver ? null : defaultPullRegistryView(log);
+      const isPullReceiver = deps.isPullReceiver ?? pullRegistry!.isPullReceiver;
+      const hasHostEntry = deps.hasHostEntry ?? pullRegistry?.hasHostEntry ?? (() => null);
       const pullAgeMinutes = deps.unclaimedAgeMinutes ?? resolveStuckSweepUnclaimedAgeMinutes();
       const withTag = (open: boolean, tag: string) => deps.db.prepare(
         `SELECT qitem_id, state, ts_updated, body, summary FROM queue_items
@@ -3095,7 +3127,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         if (!kind) continue;
         const tag = findingDedupTag(kind, key);
         liveDedupTags.add(tag);
-        const text = pullNoticeText(kind, seat, group.receiver, group.count, group.oldestStagedAt);
+        const entryExists = kind === "pull-receiver-missing" ? hasHostEntry(group.receiver) : null;
+        const text = pullNoticeText(kind, seat, group.receiver, group.count, group.oldestStagedAt, entryExists);
         const open = withTag(true, tag);
         if (open) {
           // The open notice keeps its id and custody; only its count and oldest time follow the rows still staged.
@@ -3113,7 +3146,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // The new notice states the rows that wait now (part of the group may have cleared since it was read).
         const current = stagedPullNoticeGroups(deps.db).get(key);
         if (!current) continue;
-        const fresh = pullNoticeText(kind, seat, group.receiver, current.count, current.oldestStagedAt);
+        const fresh = pullNoticeText(kind, seat, group.receiver, current.count, current.oldestStagedAt, entryExists);
         try {
           const created = await deps.queueRepo.create({
             sourceSession: STUCK_SWEEP_SESSION,

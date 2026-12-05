@@ -120,8 +120,10 @@ export function collectClaudeSignalsFromProviderUsageDirectory(
         if (!file.endsWith(".json")) continue;
         try {
           const parsed = JSON.parse(fs.readFileSync(nodePath.join(candidateDirectory, file), "utf-8")) as { seatSession?: unknown };
-          if (typeof parsed.seatSession === "string") {
+          if (typeof parsed.seatSession === "string" && parsed.seatSession.length > 0) {
             seats.set(parsed.seatSession, { seatSession: parsed.seatSession });
+          } else {
+            unreadableFiles.add(file.slice(0, -".json".length));
           }
         } catch {
           // A cache file that exists but cannot be read or parsed still names its seat in the

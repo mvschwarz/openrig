@@ -105,7 +105,12 @@ Everything your predecessor handed you is **their testimony at the moment they r
 
 - **A packet is a snapshot; the world may have moved since.** Work can land during the
   swap window itself. **Re-check your queue as a first act** (`rig queue list` by
-  destination / `--mine`) rather than trusting the packet's snapshot of it.
+  destination / `--mine`) rather than trusting the packet's snapshot of it. Rows the
+  packet calls claimed or in progress come back pending: the handover releases your
+  predecessor's remaining in-progress claims stamped with its generation (transition
+  note `released: claimant generation retired (seat handover)`). Claim again the ones
+  you continue. A claim with no generation recorded, such as one made before
+  generation stamps were added, isn't released and stays in progress.
 - **Your wide-angle world model is your armor.** Knowing what durable surfaces *should*
   exist lets you catch a claim that does not fit. The protective layer is
   **know-what-exists**, not deep expertise — that alone prevents the confidently-wrong

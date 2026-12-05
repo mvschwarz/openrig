@@ -243,6 +243,17 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     expect(await response.json()).toMatchObject({ preparation: { delivery: "uncertain", compact: "not_sent" } });
   });
 
+  it("gives a manual compaction Claude's compaction figure when the sample carries one", async () => {
+    const { claudeNodeId } = seed();
+    usageStore.persist(claudeNodeId, { ...knownUsage("dev-impl@my-rig", 18), compactionUsedPercentage: 69 });
+    const { app, enforcer } = buildApp();
+    const trigger = vi.spyOn(enforcer, "triggerManualCompact");
+    const res = await app.request("/api/compaction/trigger", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session: "dev-impl@my-rig" }) });
+    expect(res.status).toBe(200);
+    expect(trigger).toHaveBeenCalledWith(expect.objectContaining({ usedPercentage: 69 }), expect.anything());
+  });
+
   it.each([undefined, false])("keeps the blocking response with earlyAck=%s", async (earlyAck) => {
     const { claudeNodeId } = seed();
     usageStore.persist(claudeNodeId, knownUsage("dev-impl@my-rig", 42));

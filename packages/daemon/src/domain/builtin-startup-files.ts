@@ -46,6 +46,11 @@ export function runningShippedSpecsRoot(): string {
   return nodePath.resolve(import.meta.dirname, "../../specs");
 }
 
+/** The running daemon's shipped context packs (packages/daemon/context-packs, or <cli>/daemon/context-packs when packaged). */
+export function runningShippedContextPacksRoot(): string {
+  return nodePath.resolve(import.meta.dirname, "../../context-packs");
+}
+
 /** The layout of the OpenRig install whose daemon/<dir> root is `parts[0..i+1]`, if recognized. */
 function layoutAt(parts: string[], i: number): InstallLayout | null {
   if (i >= 2 && parts[i - 1] === "cli" && parts[i - 2] === "@openrig") return "packaged";

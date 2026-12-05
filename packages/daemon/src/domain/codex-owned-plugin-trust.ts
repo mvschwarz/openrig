@@ -7,7 +7,7 @@ import { CODEX_CORE_PLUGIN_KEY, type CodexConfigLayerRead } from "./codex-core-p
 import { findTomlTable } from "./toml-tables.js";
 import { platformPluginFile } from "./windows-claude-plugin-hooks.js";
 
-const { computeCodexHookTrust } = createRequire(import.meta.url)("../../assets/plugins/openrig-core/hooks/scripts/codex-hook-trust.cjs");
+const { computeCodexHookTrust, EVENT_LABELS } = createRequire(import.meta.url)("../../assets/plugins/openrig-core/hooks/scripts/codex-hook-trust.cjs");
 // Published openrig-core0.1.17: Codex0.164's native baseline and the complete shipped tree agree.
 const LEGACY_CONTENT = process.platform === "win32" ? "sha256:f94b92a51872b7a5c0ba57d762a8cd68208a10f4e4ffed701220feafab626889" : "sha256:3317076e0df0d10402c17f26a17f26a21264980a6f0b551a1e21a3c0f785efca";
 const LEGACY_DECLARATIONS: Record<string, string> = {
@@ -96,7 +96,10 @@ export function codexLegacyPluginTrustPath(configPath: string): string {
   return path.join(path.dirname(configPath), ".hook-trust", hash.digest("hex"));
 }
 
-interface OwnedApproval { schema: 1; plugin: string; contentHash: string; declarations: Record<string, string> }
+/** `mirrors` (P1): the relay keys OpenRig itself set to `enabled = false` to mirror the person's activity-hook choice, each
+ *  with its event. Only these does OpenRig ever undo; an older daemon reading this record ignores the field. */
+// Declaration keys may be a partial first grant. Content renewal still proves all current keys against native state.
+interface OwnedApproval { schema: 1; plugin: string; contentHash: string; declarations: Record<string, string>; mirrors?: Record<string, string> }
 export const ownedCodexApprovalPath = (configPath: string) => path.join(path.dirname(configPath), ".openrig-core-hook-trust.json");
 
 /**
@@ -106,6 +109,8 @@ export const ownedCodexApprovalPath = (configPath: string) => path.join(path.dir
  */
 export function planOwnedCodexContentApproval(input: {
   configPath: string; content: string; layers: CodexConfigLayerRead[]; shipped: string; installed: string; freshGrant?: boolean;
+  /** P1: relay keys OpenRig keeps off as the person's activity choice (this grant's, or the owned record's). */
+  mirrors?: Record<string, string>;
 }): { hashes: Record<string, string>; trustedHashes: Record<string, string>; approval: OwnedApproval } | undefined {
   try {
     if (shippedCodexPluginContentHash(input.shipped, true) !== codexPluginContentHash(input.installed, true)) return;
@@ -135,19 +140,18 @@ export function planOwnedCodexContentApproval(input: {
     const states = doc.hooks?.state ?? {};
     for (const [key, hash] of Object.entries(declarations)) {
       const state = states[key];
-      if (!state || (state.enabled !== undefined && state.enabled !== true) || typeof state.trusted_hash !== "string"
+      const mirrored = !!input.mirrors?.[key] && state?.enabled === false;
+      if (!state || (state.enabled !== undefined && state.enabled !== true && !mirrored) || typeof state.trusted_hash !== "string"
         || Object.keys(state).some(field => !["enabled", "trusted_hash", "trusted_content_hash"].includes(field))
         || findTomlTable(input.content.split("\n"), ["hooks", "state", key]) < 0
         || docs.some(layer => otherChoice(layer.doc, key, layer.path !== input.configPath))) return;
     }
-    const approval: OwnedApproval = { schema: 1, plugin: CODEX_CORE_PLUGIN_KEY, contentHash, declarations };
+    const mirrors = Object.fromEntries(Object.entries(input.mirrors ?? {}).filter(([key]) => states[key]?.enabled === false));
+    const approval: OwnedApproval = { schema: 1, plugin: CODEX_CORE_PLUGIN_KEY, contentHash, declarations,
+      ...(Object.keys(mirrors).length > 0 ? { mirrors } : {}) };
     const hashes = Object.fromEntries(Object.keys(declarations).map(key => [key, contentHash]));
     const changed = Object.entries(declarations).filter(([key, hash]) => states[key].trusted_hash !== hash);
-    const parseRecord = (saved: string): OwnedApproval | undefined => {
-      const previous: OwnedApproval = JSON.parse(saved);
-      return previous.schema === 1 && previous.plugin === CODEX_CORE_PLUGIN_KEY && /^sha256:[a-f0-9]{64}$/.test(previous.contentHash)
-        && Object.keys(previous.declarations).length === 6 ? previous : undefined;
-    };
+    const parseRecord = parseOwnedCodexApproval;
     if (changed.length > 0) {
       // Only OpenRig's own saved record proves these approvals are its earlier grant; the legacy fallback below doesn't.
       const saved = readOwnedCodexRecord(ownedCodexApprovalPath(input.configPath));
@@ -181,6 +185,32 @@ export function writeOwnedCodexRecord(file: string, content: string | undefined)
   try { fs.writeFileSync(temporary, content, { flag: "wx", mode: 0o600 }); fs.renameSync(temporary, file); }
   finally { try { fs.unlinkSync(temporary); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } }
 }
+
+/** OpenRig's own approval record, or undefined when it isn't a well-formed record of OpenRig's (unknown ownership). */
+export function parseOwnedCodexApproval(saved: string): OwnedApproval | undefined {
+  const previous: OwnedApproval = JSON.parse(saved);
+  const hash = (value: unknown): value is string => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
+  const prefix = CODEX_CORE_PLUGIN_KEY + ":hooks/codex.json:";
+  const declarations = previous?.declarations;
+  if (previous?.schema !== 1 || previous.plugin !== CODEX_CORE_PLUGIN_KEY || !hash(previous.contentHash)
+    || !declarations || typeof declarations !== "object" || Array.isArray(declarations)) return;
+  const entries = Object.entries(declarations);
+  if (entries.length === 0 || entries.length > 6 || !entries.every(([key, value]) => key.startsWith(prefix) && hash(value))) return;
+  const mirrors = previous.mirrors;
+  if (mirrors !== undefined && (!mirrors || typeof mirrors !== "object" || Array.isArray(mirrors)
+    || !Object.entries(mirrors).every(([key, event]) => typeof event === "string"
+      && ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"].includes(event)
+      && key === prefix + EVENT_LABELS[event] + ":0:0" && declarations[key] !== undefined))) return;
+  return previous;
+}
+
+/** P1: OpenRig's owned approval record for this config, or undefined (absent, unreadable or not OpenRig's). */
+export function readOwnedCodexApproval(configPath: string): OwnedApproval | undefined {
+  try { const saved = readOwnedCodexRecord(ownedCodexApprovalPath(configPath)); return saved === undefined ? undefined : parseOwnedCodexApproval(saved); }
+  catch { return undefined; }
+}
+
+export type { OwnedApproval };
 
 export function recordOwnedCodexApproval(configPath: string, approval: OwnedApproval): void {
   writeOwnedCodexRecord(ownedCodexApprovalPath(configPath), `${JSON.stringify(approval, null, 2)}\n`);

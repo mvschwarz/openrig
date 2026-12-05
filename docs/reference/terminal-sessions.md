@@ -435,6 +435,13 @@ If the exact endpoint or workspace cannot be qualified, the result asks for manu
 inspection instead of supplying an ambiguous command. Records remain until confirmed
 absence. This does not change the separate single-view `herdr-app` close path.
 
+After an upgrade or reboot, Herdr can restore an older OpenRig workspace without
+a corresponding entry in OpenRig's ownership ledger. `no OpenRig rig viewers
+recorded` means bulk close found no records for the selected provider and session.
+The workspace can still be open in Herdr. If it came back with bare shells, inspect
+it on the Herdr server that restored it. Once you've confirmed it's the stale
+workspace, close it in Herdr and reopen the rig with `rig terminal open rig:<rig>`.
+
 Unmodified tmux `rig:` viewers are closed (`closed`) while their underlying agent
 sessions continue running. A server-side `if-shell -F` compares session identity,
 nonce, complete proof option and original window/pane inventory before it selects the close action. Failed

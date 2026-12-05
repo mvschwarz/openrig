@@ -3315,9 +3315,36 @@ describe("#4181 — the bearer checks a start records and status shows", () => {
     expect(bearerChecksPhrase(statusBearerChecks(status))).toMatch(/^unknown/);
   });
 
-  it("status reads unknown for a daemon reached through OPENRIG_URL, whatever daemon.json says", async () => {
-    process.env.OPENRIG_URL = "http://127.0.0.1:7433";
+  it.each([
+    "http://127.0.0.1:7433",
+    "http://localhost:7433",
+    "http://[::1]:7433",
+  ])("status shows the recorded checks for %s when the port and PID match", async (url) => {
+    process.env.OPENRIG_URL = url;
     const status = await getDaemonStatus(running(record(), { pid: 4181 }));
+    expect(status.state).toBe("running");
+    expect(statusBearerChecks(status)).toEqual(RECORDED);
+  });
+
+  it.each([
+    ["the port differs", "http://127.0.0.1:9999", { pid: 4181 }],
+    ["the URL uses the HTTP default port instead of the recorded port", "http://127.0.0.1", { pid: 4181 }],
+    ["the PID differs", "http://127.0.0.1:7433", { pid: 9999 }],
+    ["the health response omits the PID", "http://127.0.0.1:7433", {}],
+    ["the URL is remote", "http://daemon.example:7433", { pid: 4181 }],
+  ] as const)("explicit URL status leaves the checks unknown when %s", async (_case, url, health) => {
+    process.env.OPENRIG_URL = url;
+    const deps = running(record(), health);
+    const status = await getDaemonStatus(deps);
+    expect(status.state).toBe("running");
+    expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
+    if (url === "http://daemon.example:7433") expect(deps.readFile).not.toHaveBeenCalled();
+  });
+
+  it("explicit loopback status leaves the checks unknown without a local record", async () => {
+    process.env.OPENRIG_URL = "http://127.0.0.1:7433";
+    const deps = mockDeps({ fetch: vi.fn(async () => ({ ok: true, json: async () => ({ pid: 4181 }) })) });
+    const status = await getDaemonStatus(deps);
     expect(status.state).toBe("running");
     expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
   });

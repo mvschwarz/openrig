@@ -3,6 +3,13 @@
 The skill carries the current practice. This changelog retains portable change
 rationale, not local session outcomes or current runtime acceptance evidence.
 
+## 2026-12-03 — claimed rows come back pending after a handover
+
+Rule 2 told a successor to re-check its queue rather than trust the packet's snapshot, without naming the most common
+difference: committing a handover returns the predecessor's in-progress claims stamped with its generation to pending
+(transition note `released: claimant generation retired (seat handover)`). It now names it, says to claim again the
+rows the successor continues, and says a claim with no generation recorded isn't released.
+
 ## 2026-11-12 — follow the current row over a stale prompt
 
 The stale-prompt guidance named the real hazard, leftover automation still aimed at

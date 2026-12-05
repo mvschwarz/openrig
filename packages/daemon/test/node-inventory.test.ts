@@ -679,6 +679,54 @@ describe("Node Inventory Projection", () => {
       expect(entry?.lifecycleState).toBe("recoverable");
     });
 
+    it("a snapshot taken before its occupant's native id was recorded reads recoverable once that session's own record has it (#4467)", () => {
+      seedPodAwareRig(db);
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-late", status: "detached" });
+      const occupant = { id: "sess-late", nodeId: "node-1", sessionName: "dev-impl@test-rig", status: "running", resumeType: null, resumeToken: null,
+        restorePolicy: "resume_if_possible", lastSeenAt: null, createdAt: "2026-04-28T00:00:00Z", origin: "launched", startupStatus: "ready", startupCompletedAt: null };
+      const data = {
+        rig: { id: "rig-1", name: "rig-name", createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
+        nodes: [{ id: "node-1", logicalId: "dev.impl", runtime: "claude-code" }], edges: [], sessions: [occupant], checkpoints: {},
+        activeSessionIdByNode: { "node-1": "sess-late" }, activeOccupantsByNode: { "node-1": { kind: "resolved", sessionId: "sess-late" } },
+      };
+      db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES ('snap-late', 'rig-1', 'fresh-launch', 'complete', ?)").run(JSON.stringify(data));
+      const state = () => getNodeInventory(db, "rig-1").find((e) => e.logicalId === "dev.impl")?.lifecycleState;
+      expect(state()).toBe("detached"); // nothing recorded yet: nothing to resume
+      db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'reported-after-the-snapshot' WHERE id = 'sess-late'").run();
+      expect(state()).toBe("recoverable");
+      // Another session's id never counts: a different row of this node with an id, while the occupant has none.
+      db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE id = 'sess-late'").run();
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-other", status: "exited", resumeType: "claude_id", resumeToken: "other-session" });
+      expect(state()).toBe("detached");
+    });
+
+    it("a stored snapshot whose occupant token isn't text is skipped without throwing, and other rigs still read (#4467 R3-C-F1)", () => {
+      seedPodAwareRig(db);
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-bad", status: "detached", resumeType: "claude_id", resumeToken: "in-the-record" });
+      db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-2', 'healthy-rig')").run();
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-9', 'rig-2', 'dev.ok', 'claude-code', '/project')").run();
+      seedSession(db, "node-9", "dev-ok@healthy-rig", { id: "sess-ok", status: "detached", resumeType: "claude_id", resumeToken: "healthy-token" });
+      const snapshot = (rigId: string, nodeId: string, sessionId: string, resumeToken: unknown) => JSON.stringify({
+        rig: { id: rigId, name: rigId, createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
+        nodes: [{ id: nodeId, logicalId: "dev.x", runtime: "claude-code" }], edges: [], checkpoints: {},
+        sessions: [{ id: sessionId, nodeId, sessionName: "x", status: "running", resumeType: "claude_id", resumeToken,
+          restorePolicy: "resume_if_possible", lastSeenAt: null, createdAt: "2026-04-28T00:00:00Z", origin: "launched", startupStatus: "ready", startupCompletedAt: null }],
+        activeSessionIdByNode: { [nodeId]: sessionId }, activeOccupantsByNode: { [nodeId]: { kind: "resolved", sessionId } },
+      });
+      db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES ('snap-ok', 'rig-2', 'fresh-launch', 'complete', ?)")
+        .run(snapshot("rig-2", "node-9", "sess-ok", "healthy-token"));
+      for (const [i, malformed] of [42, false, { id: "x" }].entries()) {
+        db.prepare("DELETE FROM snapshots WHERE rig_id = 'rig-1'").run();
+        db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES (?, 'rig-1', 'fresh-launch', 'complete', ?)")
+          .run(`snap-bad-${i}`, snapshot("rig-1", "node-1", "sess-bad", malformed));
+        // Left as read, not completed from the record: the seat reads detached, as it did before #4467.
+        expect(getNodeInventory(db, "rig-1").find((e) => e.logicalId === "dev.impl")?.lifecycleState).toBe("detached");
+        const all = getNodeInventoryForAllRigs(db);
+        expect(all.get("rig-1")?.find((e) => e.logicalId === "dev.impl")?.lifecycleState).toBe("detached");
+        expect(all.get("rig-2")?.find((e) => e.logicalId === "dev.ok")?.lifecycleState).toBe("recoverable");
+      }
+    });
+
     it("detached session + snapshot exists but resume token is null for this node -> lifecycleState=detached", () => {
       seedPodAwareRig(db);
       seedSession(db, "node-1", "dev-impl@test-rig", { status: "detached" });

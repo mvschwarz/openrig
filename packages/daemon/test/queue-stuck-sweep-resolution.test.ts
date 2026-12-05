@@ -60,6 +60,28 @@ describe("stuck-sweep resolution uses source evidence", () => {
     return repo.list({ limit: 100 }).filter((item) => item.tags?.includes(`recovery-for:${row.qitemId}`));
   }
 
+  it("round-trips an informational expiry date and leaves both the decision and dependent open after it", async () => {
+    const expiresAt = "2025-01-01T13:01:00+01:00";
+    const decision = await repo.create({
+      sourceSession: "sender@r", destinationSession: person.address, body: "Choose A or B",
+      summary: "A or B?", evidenceRef: "fixture", humanIntent: "decision", expiresAt, nudge: false,
+    });
+    const dependent = await work();
+    await repo.update({
+      qitemId: dependent.qitemId, actorSession: dependent.destinationSession,
+      state: "blocked", blockedOn: decision.qitemId,
+    });
+    expect(repo.getById(decision.qitemId)).toMatchObject({ expiresAt, state: "pending" });
+    const blocked = { state: "blocked", blockedOn: decision.qitemId };
+    expect(repo.getById(dependent.qitemId)).toMatchObject(blocked);
+
+    advance(2);
+    await sweep();
+
+    expect(repo.getById(decision.qitemId)).toMatchObject({ expiresAt, state: "pending" });
+    expect(repo.getById(dependent.qitemId)).toMatchObject(blocked);
+  });
+
   async function failedWake() {
     const row = await work();
     repo.recordNudgeAttempt(row.qitemId, "failed:transport unavailable");

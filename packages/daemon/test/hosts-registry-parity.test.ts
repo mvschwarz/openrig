@@ -8,7 +8,7 @@
 // here means one twin drifted.
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -18,7 +18,7 @@ import {
   resolvePlacementHost,
   resolvePullReceiver as daemonResolvePullReceiver,
 } from "../src/domain/hosts/hosts-registry-reader.js";
-import { validateHostRegistry as cliValidate, resolvePullReceiver as cliResolvePullReceiver, addHostEntry as cliAddHostEntry, updateHostEntry as cliUpdateHostEntry, removeHostEntry as cliRemoveHostEntry } from "../../cli/src/host-registry.js";
+import { loadHostRegistry as cliLoadHostRegistry, validateHostRegistry as cliValidate, resolvePullReceiver as cliResolvePullReceiver, addHostEntry as cliAddHostEntry, updateHostEntry as cliUpdateHostEntry, removeHostEntry as cliRemoveHostEntry } from "../../cli/src/host-registry.js";
 import { addHostEntry as daemonAddHostEntry, updateHostEntry as daemonUpdateHostEntry, removeHostEntry as daemonRemoveHostEntry } from "../src/domain/hosts/hosts-registry-writer.js";
 
 const SRC = "/fixture/hosts.yaml";
@@ -294,5 +294,46 @@ describe("hosts-registry reader — daemon behaviors", () => {
     expect(sshRes.ok).toBe(false);
     if (!sshRes.ok) expect(sshRes.error).toContain("cannot carry remote rig-up");
     expect(resolvePlacementHost(reg, "http-host").ok).toBe(true);
+  });
+});
+
+// The reply hint for a message from another machine (reply-route-hint.ts) treats a registry it couldn't load as
+// known-empty only when the file is absent. Both twins mark exactly that case, and nothing else.
+describe("hosts-registry loaders — the missing-file marker means ENOENT only (both twins)", () => {
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "hosts-missing-")); });
+  afterEach(() => { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); });
+
+  const both = (p: string) => [loadHostRegistry(p), cliLoadHostRegistry(p)];
+
+  it("an absent file is marked missing, with the same error as before", () => {
+    for (const res of both(join(dir, "hosts.yaml"))) {
+      expect(res).toMatchObject({ ok: false, missing: true });
+      if (!res.ok) expect(res.error).toContain(`host registry not found at ${join(dir, "hosts.yaml")}`);
+    }
+  });
+
+  it("an unreadable directory, a dangling link, a parse error or an invalid entry is not marked missing", () => {
+    const locked = join(dir, "locked");
+    mkdirSync(locked);
+    writeFileSync(join(locked, "hosts.yaml"), "hosts: []\n");
+    chmodSync(locked, 0o000);
+    const dangling = join(dir, "dangling.yaml");
+    symlinkSync(join(dir, "nowhere.yaml"), dangling);
+    const unparseable = join(dir, "bad.yaml");
+    writeFileSync(unparseable, "hosts: [\n");
+    const invalid = join(dir, "invalid.yaml");
+    writeFileSync(invalid, "hosts: {}\n");
+    try {
+      const paths = [dangling, unparseable, invalid];
+      // Permission bits don't stop root, so the locked directory is only a case for an ordinary user.
+      if (process.getuid?.() !== 0) paths.push(join(locked, "hosts.yaml"));
+      for (const p of paths) {
+        for (const res of both(p)) {
+          expect(res.ok).toBe(false);
+          expect(res).not.toHaveProperty("missing");
+        }
+      }
+    } finally { chmodSync(locked, 0o700); }
   });
 });

@@ -26,6 +26,8 @@ interface TestNode {
   startupStatus: string | null;
   tmuxAttachCommand: string | null;
   resumeCommand: string | null;
+  resumeType?: string | null;
+  resumeToken?: string | null;
   contextUsage?: {
     usedPercentage: number | null;
     remainingPercentage: number | null;
@@ -34,6 +36,10 @@ interface TestNode {
     availability: string | null;
     sampledAt: string | null;
     fresh: boolean;
+    compactionUsedPercentage?: number | null;
+    totalInputTokens?: number | null;
+    configuredBudget?: { tokens: number; usedPercentage: number | null; source: string } | null;
+    sessionId?: string | null;
   };
 }
 
@@ -216,6 +222,8 @@ describe("rig compact-plan", () => {
       automaticCompactionEnabled: false,
       automaticCompactionThresholdPercent: 80,
       automaticCompactionUnavailableReason: null,
+      automaticCompactionThresholdSource: "default",
+      thresholdRoomAssumptions: { claudeBufferTokens: 33_000, preparationAllowanceTokens: 40_000, minimumFigureForWindowEstimate: 10 },
       oneSeatAtATime: true,
       autoCompactAllowed: false,
       explicitAuthorizationRequired: true,
@@ -562,5 +570,171 @@ describe("rig compact-plan", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  describe("the room the automatic compaction threshold leaves before Claude's own compaction", () => {
+    // A Claude Code 2.1.336+ sample: Claude's figure is a percent of its auto-compact window, and the full-window
+    // percentage is separate. The full-window figure here is deliberately unrelated, to show the window comes from the
+    // observed input and Claude's figure, never from the plan's own token estimate.
+    const claude = (session: string, input: number, compaction: number, extra: Partial<NonNullable<TestNode["contextUsage"]>> = {},
+      seat: Partial<TestNode> = {}) => node({
+      logicalId: session.split("@")[0]!.replace("-", "."),
+      canonicalSessionName: session,
+      ...seat,
+      contextUsage: {
+        usedPercentage: 3, remainingPercentage: 97, contextWindowSize: 1_000_000, source: "claude_statusline_json",
+        availability: "known", sampledAt: freshSample(), fresh: true,
+        compactionUsedPercentage: compaction, totalInputTokens: input, sessionId: `${session}-conversation`, ...extra,
+      },
+    });
+
+    it("estimates the room for each Claude seat and flags a 200K window where the default 80 leaves too little", async () => {
+      const { deps, requestedPaths, mutationMethods } = makeDeps({ nodesByRig: { "rig-0": [
+        // 400K window: 80% is 320,000, Claude near 367,000. Its sample is from the seat's recorded conversation.
+        claude("big-window@test-rig", 276_000, 69, {}, { resumeType: "claude_id", resumeToken: "big-window@test-rig-conversation" }),
+        // 200K window: 80% is 160,000, Claude near 167,000. No recorded conversation to match the sample against.
+        claude("small-window@test-rig", 100_000, 50),
+      ] } });
+
+      await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+      const json = JSON.parse(logs.join(""));
+      const big = json.thresholdRoom.find((room: { session: string }) => room.session === "big-window@test-rig");
+      expect(big).toMatchObject({
+        basis: "claude_compaction_figure", basisPercentage: 69, observedInputTokens: 276_000, configuredWindowTokens: null,
+        estimatedWindowTokens: 400_000, estimatedThresholdTokens: 320_000, assumedClaudeCompactionTokens: 367_000,
+        estimatedMarginTokens: 47_000, room: "estimated", unknownReason: null,
+        sample: { sessionId: "big-window@test-rig-conversation", freshness: "fresh", conversationBinding: "verified" },
+      });
+      const small = json.thresholdRoom.find((room: { session: string }) => room.session === "small-window@test-rig");
+      expect(small).toMatchObject({ estimatedWindowTokens: 200_000, estimatedThresholdTokens: 160_000,
+        assumedClaudeCompactionTokens: 167_000, estimatedMarginTokens: 7_000, room: "may_be_too_small",
+        sample: { conversationBinding: "unverified" } });
+      // It reads nothing beyond the plan's own inventory, and changes nothing.
+      expect(requestedPaths).toEqual(["/api/ps", "/api/rigs/rig-0/nodes"]);
+      for (const mutate of Object.values(mutationMethods)) expect(mutate).not.toHaveBeenCalled();
+
+      logs = [];
+      await compactPlanCommand(deps).parseAsync(["node", "rig"]);
+      const output = logs.join("\n");
+      expect(output).toContain("Threshold room at 80% (the default; automatic compaction is off): estimated for 2 of 2 Claude seats "
+        + "(1 not matched to the seat's recorded conversation), 1 may be too small; 0 unknown");
+      expect(output).toContain("small-window@test-rig: about 7,000 tokens between the threshold (160,000 of an estimated 200,000-token window) "
+        + "and where Claude is assumed to compact on its own (167,000). OpenRig's preparation turn needs about 40,000. "
+        + "(The sample couldn't be matched to the seat's recorded conversation.)");
+      expect(output).not.toContain("big-window@test-rig: about");
+      expect(output).toContain("Estimates assume Claude compacts about 33,000 tokens below its auto-compact window");
+      expect(output).toContain("raise Claude's autoCompactWindow");
+    });
+
+    it("says why the room is unknown instead of guessing, and never reads unknown as zero", async () => {
+      const { deps } = makeDeps({ nodesByRig: { "rig-0": [
+        claude("older-claude@test-rig", 276_000, 0, { compactionUsedPercentage: null, usedPercentage: 28 }),
+        claude("stale@test-rig", 276_000, 69, { sampledAt: staleSample(), fresh: false }),
+        claude("just-started@test-rig", 12_000, 3),
+        claude("no-input@test-rig", 0, 69, { totalInputTokens: null }),
+        claude("unavailable@test-rig", 276_000, 69, { availability: "unknown" }),
+        // A fresh, known sample, but from another conversation than the one the seat records.
+        claude("mismatched@test-rig", 276_000, 69, {}, { resumeType: "claude_id", resumeToken: "an-earlier-conversation" }),
+      ] } });
+
+      await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+      const rooms = JSON.parse(logs.join("")).thresholdRoom as Array<{ session: string; room: string; unknownReason: string; estimatedMarginTokens: number | null }>;
+      const reason = (session: string) => rooms.find((room) => room.session === session)!;
+      for (const room of rooms) {
+        expect(room.room).toBe("unknown");
+        expect(room.estimatedMarginTokens).toBeNull();
+      }
+      expect(reason("older-claude@test-rig").unknownReason).toContain("no Claude compaction figure (Claude Code before 2.1.336)");
+      expect(reason("stale@test-rig").unknownReason).toBe("the sample is stale");
+      expect(reason("just-started@test-rig").unknownReason).toContain("Claude's figure is 3%, too small");
+      expect(reason("no-input@test-rig").unknownReason).toBe("the sample has no input token count");
+      expect(reason("unavailable@test-rig").unknownReason).toBe("there's no usable context sample");
+      expect(reason("mismatched@test-rig").unknownReason).toBe("the sample is from another conversation than the seat's recorded one");
+
+      logs = [];
+      await compactPlanCommand(deps).parseAsync(["node", "rig"]);
+      const output = logs.join("\n");
+      expect(output).toContain("estimated for 0 of 6 Claude seats, 0 may be too small; 6 unknown (--json says why).");
+      expect(output).not.toContain("Estimates assume");
+    });
+
+    it("binds the sample to the seat's recorded conversation: a match is verified, a missing id unverified, a different one unknown", async () => {
+      const { deps } = makeDeps({ nodesByRig: { "rig-0": [
+        claude("matching@test-rig", 276_000, 69, {}, { resumeType: "claude_id", resumeToken: "matching@test-rig-conversation" }),
+        claude("no-sample-id@test-rig", 276_000, 69, { sessionId: null }, { resumeType: "claude_id", resumeToken: "recorded-conversation" }),
+        claude("different@test-rig", 276_000, 69, {}, { resumeType: "claude_id", resumeToken: "an-earlier-conversation" }),
+      ] } });
+
+      await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+      const rooms = JSON.parse(logs.join("")).thresholdRoom as Array<{ session: string; room: string; estimatedMarginTokens: number | null;
+        unknownReason: string | null; sample: { conversationBinding: string } }>;
+      const room = (session: string) => rooms.find((entry) => entry.session === session)!;
+      expect(room("matching@test-rig")).toMatchObject({ room: "estimated", estimatedMarginTokens: 47_000, sample: { conversationBinding: "verified" } });
+      expect(room("no-sample-id@test-rig")).toMatchObject({ room: "estimated", estimatedMarginTokens: 47_000, sample: { conversationBinding: "unverified" } });
+      expect(room("different@test-rig")).toMatchObject({ room: "unknown", estimatedMarginTokens: null, sample: { conversationBinding: "mismatched" },
+        unknownReason: "the sample is from another conversation than the seat's recorded one" });
+
+      // A comfortable unverified estimate has no seat line of its own, so the summary says how many estimates are unverified.
+      logs = [];
+      await compactPlanCommand(deps).parseAsync(["node", "rig"]);
+      expect(logs.join("\n")).toContain("estimated for 2 of 3 Claude seats (1 not matched to the seat's recorded conversation), 0 may be too small; 1 unknown");
+    });
+
+    it("estimates from a fresh sample that carries Claude's figure without the full-window one, and plans that seat as before", async () => {
+      const { deps } = makeDeps({ nodesByRig: { "rig-0": [claude("no-full-window@test-rig", 276_000, 69, { usedPercentage: null })] } });
+
+      await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+      const json = JSON.parse(logs.join(""));
+      expect(json.thresholdRoom[0]).toMatchObject({ room: "estimated", estimatedWindowTokens: 400_000, estimatedMarginTokens: 47_000,
+        unknownReason: null, sample: { freshness: "fresh" } });
+      // The plan's own triage still needs the full-window percentage, as it did.
+      const blocked = json.blocked.find((entry: { session: string }) => entry.session === "no-full-window@test-rig");
+      expect(blocked.reasons).toContain("context_unknown");
+      expect(blocked.contextFreshness).toBe("unknown");
+    });
+
+    it("shows the configured window beside the estimate, labelled configured, and where the threshold came from", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "openrig-compact-plan-room-"));
+      try {
+        const configPath = join(dir, "config.json");
+        writeFileSync(configPath, JSON.stringify({ policies: { claudeCompaction: { enabled: true, thresholdPercent: 60 } } }));
+        const { deps } = makeDeps({ configPath, nodesByRig: { "rig-0": [
+          claude("raised@test-rig", 300_000, 40, { configuredBudget: { tokens: 750_000, usedPercentage: 40, source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW" } }),
+        ] } });
+
+        await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+        const json = JSON.parse(logs.join(""));
+        expect(json.policy.automaticCompactionThresholdSource).toBe("file");
+        expect(json.thresholdRoom[0]).toMatchObject({ configuredWindowTokens: 750_000, estimatedWindowTokens: 750_000,
+          estimatedThresholdTokens: 450_000, assumedClaudeCompactionTokens: 717_000, estimatedMarginTokens: 267_000, room: "estimated" });
+
+        logs = [];
+        await compactPlanCommand(deps).parseAsync(["node", "rig"]);
+        expect(logs.join("\n")).toContain("Threshold room at 60% (set in the config file): estimated for 1 of 1 Claude seats "
+          + "(1 not matched to the seat's recorded conversation), 0 may be too small; 0 unknown");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("reports the room unknown for every seat when the threshold can't be read, and prints no room line", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "openrig-compact-plan-room-bad-"));
+      try {
+        const configPath = join(dir, "config.json");
+        writeFileSync(configPath, "{ not valid json");
+        const { deps } = makeDeps({ configPath, nodesByRig: { "rig-0": [claude("any@test-rig", 276_000, 69)] } });
+
+        await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+        const json = JSON.parse(logs.join(""));
+        expect(json.policy.automaticCompactionThresholdSource).toBeNull();
+        expect(json.thresholdRoom[0]).toMatchObject({ room: "unknown", unknownReason: "the automatic compaction threshold couldn't be read", estimatedMarginTokens: null });
+
+        logs = [];
+        await compactPlanCommand(deps).parseAsync(["node", "rig"]);
+        expect(logs.join("\n")).not.toContain("Threshold room");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });

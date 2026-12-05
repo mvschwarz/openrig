@@ -107,7 +107,7 @@ function render(sessionName, messages) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-/** How long a waiter keeps asking to arm while its seat answers "try again" (#3766). */
+/** How long a waiter keeps asking to arm while its seat answers "try again" (#3766, #4340). */
 const ARM_RETRY_MS = 2 * 60 * 1000;
 
 /** Write the batch and wait until the stream has taken all of it: a pipe write is asynchronous, so writing isn't
@@ -131,15 +131,16 @@ async function waiter({ hookEvent, out = process.stderr, deps = {} } = {}) {
   const call = (route, body) => post(route, body, deps);
   const now = deps.now ?? Date.now;
   const wait = deps.sleep ?? sleep;
-  // A seat whose Claude is being relaunched in place answers "try again" until the new launch's process is published:
-  // this waiter may be that launch's own, so it waits and arms then (#3766). A restart publishes within seconds; one
-  // that ended without publishing leaves the fence pending until the seat's next launch, so the wait is a restart's
-  // length, not the waiter's: after ARM_RETRY_MS it gives up and exits 0, and the seat's next turn starts another.
+  // One identity per hook process, retained through handover and in-place restart retries. After the bounded wait,
+  // a launch that never publishes exits 0; the seat's next turn starts another waiter.
+  const requestedArmId = "arm-" + randomUUID();
   const armBy = now() + ARM_RETRY_MS;
-  let armed = await call("arm", { hookEvent });
+  let generationPending = false;
+  let armed = await call("arm", { hookEvent, armId: requestedArmId });
   while (armed && armed.ok !== true && !armed.stop && Number(armed.retryAfterMs) > 0 && now() < armBy) {
-    await wait(Math.min(Number(armed.retryAfterMs), 5000));
-    armed = await call("arm", { hookEvent });
+    generationPending ||= armed.code === "hook_bridge_generation_pending" || armed.code === "activity_grant_pending";
+    await wait(Math.min(Number(armed.retryAfterMs), 5000, armBy - now()));
+    armed = await call("arm", { hookEvent, armId: requestedArmId, ...(generationPending ? { generationPending: true } : {}) });
   }
   if (!armed || armed.ok !== true || armed.stop || typeof armed.armId !== "string") return 0;
   const armId = armed.armId;

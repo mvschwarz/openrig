@@ -5,7 +5,7 @@ import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RUL
 import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { operationalLaunchArgs } from "./kernel-authority.js";
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
-import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
+import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs } from "../domain/claude-mcp.js";
 import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
 import nodePath from "node:path";
@@ -32,6 +32,7 @@ import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } fro
 import { shellQuote, shellWord } from "./shell-quote.js";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/resource-directory-name.js";
 import { validateClaudeActivityHookDelivery, claudeActivityRelayPath, managedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
+import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 import { isOwnedCollectorCommand, removeOwnedClaudeSettings, removeRepointedLegacyCollector, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
 import { type ClaudeJsonFragmentType } from "../domain/types.js";
 import { insideMissingFolder, isFilesystemRoot } from "../domain/cwd-resolution.js";
@@ -221,7 +222,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.launchTelemetry = deps.launchTelemetry;
     this.collectorAssetPath = deps.collectorAssetPath ?? null;
     this.isSharedLegacyCollector = deps.isSharedLegacyCollector ?? (() => false);
-    this.nodeExecutable = deps.nodeExecutable ?? process.execPath;
+    this.nodeExecutable = deps.nodeExecutable ?? durableNodeExecutable();
     this.autoDriveProviderPrompts = deps.autoDriveProviderPrompts ?? false;
     this.listProcesses = deps.listProcesses;
     this.readinessTimeoutMs = deps.readinessTimeoutMs;
@@ -868,24 +869,28 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.provisionContextCollector(binding);
   }
 
-  /** Called after launch settings were composed successfully. A live sibling may still read the project collector and relay hooks. */
-  removeLegacyLaunchSettings(cwd: string, nodeId: string, warnings: string[], paneSession?: string): void {
-    const settingsPath = nodePath.join(cwd, ".claude", "settings.local.json");
-    if (!this.fs.exists(settingsPath)) return;
+  /** Identify the layer that will lose its owned entries; apply only after the replacement launch settings are ready. */
+  prepareLegacyLaunchSettingsCleanup(cwd: string, nodeId: string, warnings: string[], paneSession?: string): ClaudeLocalSettingsCleanup | undefined {
+    const file = nodePath.join(cwd, ".claude", "settings.local.json");
+    if (!this.fs.exists(file)) return;
+    const warn = () => warnings.push("OpenRig left the prior Claude project settings in place because their ownership or contents could not be verified.");
+    const shared = () => this.isSharedLegacyCollector(cwd, file, nodeId, { paneSession });
     try {
-      if (!fs.lstatSync(nodePath.dirname(settingsPath)).isDirectory()) return;
-      const previous = readSettingsFile(settingsPath);
+      if (!fs.lstatSync(nodePath.dirname(file)).isDirectory()) return;
+      const previous = readSettingsFile(file);
       const parsed: unknown = JSON.parse(previous);
-      if (!isPlainObject(parsed)) return;
-      if (this.isSharedLegacyCollector(cwd, settingsPath, nodeId, { paneSession })) return;
+      if (!isPlainObject(parsed) || shared()) return;
       const oldCommand = isPlainObject(parsed.statusLine) ? parsed.statusLine.command : undefined;
-      if (removeOwnedClaudeSettings(parsed)) {
-        replaceClaudeFragment(settingsPath, JSON.stringify(parsed, null, 2), previous, cwd);
-        removeRepointedLegacyCollector(cwd, oldCommand, path => this.isSharedLegacyCollector(cwd, path, nodeId));
-      }
-    } catch {
-      warnings.push("OpenRig left the prior Claude project settings in place because their ownership or contents could not be verified.");
-    }
+      if (!removeOwnedClaudeSettings(parsed)) return;
+      if (fs.lstatSync(file).nlink !== 1) throw new Error("Project settings are not a private file");
+      return { file, apply: () => {
+        try {
+          if (shared()) return;
+          replaceClaudeFragment(file, JSON.stringify(parsed, null, 2), previous, cwd);
+          removeRepointedLegacyCollector(cwd, oldCommand, path => this.isSharedLegacyCollector(cwd, path, nodeId));
+        } catch { warn(); }
+      } };
+    } catch { warn(); }
   }
 
   /** Best-effort public seam for user-scope Claude bootstrap used by managed sessions. */

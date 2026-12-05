@@ -20,17 +20,21 @@ function clockFor(timeZone: string) {
   return clock;
 }
 
-export function displayTime(value: unknown, timeZone = DEFAULT_TIME_ZONE): string {
-  if (typeof value !== "string") return "time unknown";
+export function timestampMs(value: unknown): number {
+  if (typeof value !== "string") return NaN;
   // SQLite datetime('now') is UTC. Zone-less ISO timestamps are ambiguous, not local time.
   const stamp = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value)
     ? value.replace(" ", "T") + "Z" : value;
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(stamp)) return "time unknown";
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(stamp)) return NaN;
   const calendarDay = new Date(stamp.slice(0, 10) + "T00:00:00Z");
   if (!Number.isFinite(calendarDay.getTime()) || calendarDay.toISOString().slice(0, 10) !== stamp.slice(0, 10)
-    || Number(stamp.slice(11, 13)) > 23) return "time unknown";
-  const date = new Date(stamp);
-  if (!Number.isFinite(date.getTime())) return "time unknown";
+    || Number(stamp.slice(11, 13)) > 23) return NaN;
+  return Date.parse(stamp);
+}
+
+export function displayTime(value: unknown, timeZone = DEFAULT_TIME_ZONE): string {
+  const date = timestampMs(value);
+  if (!Number.isFinite(date)) return "time unknown";
   const { zone, format } = clockFor(timeZone);
   const parts = format.formatToParts(date);
   const p = (name: string) => parts.find((part) => part.type === name)?.value ?? "?";

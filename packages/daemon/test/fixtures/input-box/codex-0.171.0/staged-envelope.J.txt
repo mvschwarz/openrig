@@ -1,0 +1,24 @@
+  Sent: 12-03 05:42Z                                                            
+                                                                              
+  ## Queue handoff: qitem-20261203054213-19081a90 - check your queue. Summary:
+  R14 c2 handoff DLV-c2M2-6e563e07                                          
+                                                                             
+  ↩ No reply by rig send: fixture@r14 has no session.                       
+                                                                                
+                                                                              
+• ok DLV-c2M1-6e563e07                                                         
+                                                                               
+  Worked for <1s • 05:42                                                        
+                                                                               
+                                                                              
+› From: <unknown sender>                                                     
+  To: p-seat@r14                                                                
+  Sent: 12-03 06:02Z                                                         
+  ---                                                                           
+  R14 frames staged DLV-frames-1796277770
+  ---
+  ↩ Reply: rig send <unknown sender> "..."                                     
+                              
+  gpt-5.1-codex default · ~/i14/work · OpenRig-generated identity context (not a
+  project task): p-…                                 
+                                                       ⚠ 1 warning · f2 to view

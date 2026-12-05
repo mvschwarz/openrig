@@ -2,7 +2,8 @@
 // SHIPPED shell: one view-state, one reducer, the shipped renderScreen/
 // stylize/hit-map (PIN-1 on the real path, not the spike store). New file;
 // shipped floors untouched.
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { GraphCanvas } from "../src/topology/canvas.js";
 import { createViewState } from "../src/state.js";
 import { parseCommand } from "../src/grammar.js";
 import { renderScreen } from "../src/render.js";
@@ -423,6 +424,15 @@ describe("R2 c47219f1 — offscreen nodes are neither keyboard-selectable nor ac
     const screen = renderScreen(s.get(), snap, { cols, rows: 34 });
     return { s, snap, screen };
   }
+
+  it("paints only the visible part of a wide container", () => {
+    const canvas = new GraphCanvas(12);
+    const writes = vi.spyOn(canvas, "set");
+    canvas.box(2, 0, 1000, 3);
+    expect(canvas.plainLines()).toEqual(["  ┌─────────", "  │         ", "  └─────────"]);
+    expect(canvas.isProtected(900, 1)).toBe(true);
+    expect(writes.mock.calls.length).toBeLessThan(80);
+  });
 
   it("every content target's hit region intersects the VISIBLE pane at 140x34 AND 80x34 (zones derive from the clipped truth)", () => {
     for (const cols of [140, 80]) {

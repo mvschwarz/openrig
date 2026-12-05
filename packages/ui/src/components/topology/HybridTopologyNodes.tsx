@@ -21,6 +21,7 @@ import { formatRuntimeModel } from "../../lib/runtime-brand.js";
 import { ToolMark } from "../graphics/RuntimeMark.js";
 import { CopySessionNameButton } from "../CopySessionNameButton.js";
 import { ContextBar, SeatEngine } from "../SeatEngine.js";
+import { contextSampleTitle } from "../ContextUsageRing.js";
 import { useSelectedHostId } from "../../hooks/useHosts.js";
 import { LOCAL_HOST_ID } from "../../lib/host-param.js";
 
@@ -47,6 +48,7 @@ interface HybridAgentNodeData {
   resolvedSpecName?: string | null;
   profile?: string | null;
   contextUsedPercentage?: number | null;
+  contextCompactionUsedPercentage?: number | null;
   contextFresh?: boolean;
   contextAvailability?: string | null;
   contextTotalInputTokens?: number | null;
@@ -269,11 +271,19 @@ function HybridAgentNodeInner({ data }: { data: HybridAgentNodeData }) {
           percent={data.contextUsedPercentage}
           availability={data.contextAvailability ?? undefined}
           fresh={data.contextFresh}
+          compactionPercent={data.contextCompactionUsedPercentage}
         />
         <div className="flex items-end justify-between gap-2 pt-0.5">
           <div
-            className={cn("font-mono text-[14px] font-bold leading-none", contextClass(data.contextUsedPercentage, data.contextFresh))}
+            className={cn("font-mono text-[14px] font-bold leading-none", contextClass(data.contextCompactionUsedPercentage ?? data.contextUsedPercentage, data.contextFresh))}
             data-testid="hybrid-context-badge"
+            title={contextKnown
+              ? typeof data.contextCompactionUsedPercentage === "number"
+                ? contextSampleTitle(data.contextUsedPercentage!, data.contextFresh, data.contextCompactionUsedPercentage)
+                : undefined
+              : typeof data.contextCompactionUsedPercentage === "number"
+                ? `Full window unknown; ${data.contextCompactionUsedPercentage}% compaction (Claude)`
+                : undefined}
           >
             {contextKnown ? `${data.contextUsedPercentage}%` : "--"}
           </div>
@@ -332,6 +342,7 @@ export const HybridAgentNode = memo(HybridAgentNodeInner, (prev, next) => {
     a.resolvedSpecName === b.resolvedSpecName &&
     a.profile === b.profile &&
     a.contextUsedPercentage === b.contextUsedPercentage &&
+    a.contextCompactionUsedPercentage === b.contextCompactionUsedPercentage &&
     a.contextFresh === b.contextFresh &&
     a.contextAvailability === b.contextAvailability &&
     a.contextTotalInputTokens === b.contextTotalInputTokens &&
