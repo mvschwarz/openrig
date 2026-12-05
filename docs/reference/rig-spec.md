@@ -1219,7 +1219,7 @@ setting took effect.
   replacement, a Claude later started by hand in the pane, once that replacement is gone, is adopted as the seat's
   launch. After `incomplete`, or `native_unknown` before the replacement was recorded, running the recovery command
   by hand doesn't lift the fence; relaunching the seat through OpenRig does.
-- It restarts one seat; there's no `--rig` or `--runtime` sequencing.
+- It restarts one seat. To restart a rig's Claude Code seats one after another, see the fleet form below.
 - An npm install of Claude Code 2.1.100 or older runs as `node …/cli.js` and isn't recognised as Claude. Native npm
   installs (about 2.1.120 and later) are.
 - A native install under `$XDG_DATA_HOME/claude/versions/` isn't recognised as Claude unless a managed launch pinned
@@ -1229,6 +1229,54 @@ setting took effect.
 - A seat with no launch record and no readable environment (no `PATH` to look `claude` up on) refuses with
   `launch_unreadable` once an update (brew, say) has removed the version it runs, until the seat's next OpenRig launch
   records its launcher.
+
+### Restarting a rig's Claude Code seats in place
+
+`rig seat restart --rig <rig> --keep-conversation` (repeat `--rig`, or `--all-rigs` for every rig on this machine's
+daemon) plans every Claude Code seat in those rigs. Nothing is stopped. Each seat gets one row:
+
+- **would restart**, with its reasons and versions, as its own `--plan` shows them;
+- **nothing to change**;
+- **not running**: no live session, or never launched. Its next launch uses the installed version;
+- **refused**, with its single-seat refusal;
+- **not included**: the seat running the command. The row gives that seat's own single-seat command.
+
+Seats of other runtimes are counted and named as not supported, not checked. `--runtime claude-code` is optional:
+Claude Code is the only runtime the fleet form supports.
+
+The plan ends with a digest. Apply exactly that plan with it:
+
+```sh
+rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800
+rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800 --apply <digest> --reason "pick up Claude 2.1.301"
+rig seat restart --follow <handle> --keep-conversation
+rig seat restart --cancel <handle> --keep-conversation
+```
+
+- **The run.** The daemon accepts the run at once and returns a handle. The command then follows the run, printing
+  each seat's result as it lands. Ctrl-C ends the following, not the run; `--detach` returns the handle without
+  following.
+- **One seat at a time.** Each seat is restarted as `rig seat restart <seat> --keep-conversation` restarts it: pinned
+  to its node, checked against its own plan's fingerprint under its lifecycle lease, and verified afterwards. Its
+  restart journal (`lastRestart`) carries the run's handle and the reason.
+- **Changed plans and outcomes.** A plan that changed since it was shown restarts nothing and is shown again. An
+  `incomplete` or `native_unknown` result is reported with its recovery, and the run carries on with the other seats.
+  Nothing is retried.
+- **Two runs.** A second run waits for the first. Applying the same digest again follows the run already accepted.
+- **`--wait-for-idle <seconds>`** (give it to the plan and the apply alike; it is part of the digest) restarts only
+  seats confirmed idle. It passes over busy seats and returns to them until one deadline for the whole run. Each
+  seat's pane is read once more under its lease before anything stops. Text typed after that reading isn't seen.
+  Seats never seen idle are reported as not restarted. Without it, activity is shown, not refused, as for one seat.
+- **`--cancel [<handle>]`** starts no further seat. A restart already under way finishes.
+
+The run lives in the daemon's memory. After a daemon restart, `--follow <handle>` rebuilds what the seats' journals
+show: the seats it restarted. The results of seats it didn't restart, and the live progress, don't survive the
+daemon restart, and nothing resumes by itself.
+
+Exit codes:
+- 0: every seat ended restarted, nothing to change, not running or not included;
+- 1: otherwise;
+- 2: the daemon or tmux failed.
 
 ### Choosing the Claude instruction file
 
