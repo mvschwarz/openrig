@@ -338,6 +338,8 @@ export class RestoreCheckService {
       ]);
     }
     checks.push(daemonCheck);
+    // #3245: one read of launch.claude_sideload for the whole check.
+    const claudeSideload = claudeSideloadEnabled();
     checks.push(this.checkStateDirWritable());
     const hostInfraCheck = this.checkHostInfraDeclaration();
     checks.push(hostInfraCheck.check);
@@ -464,7 +466,7 @@ export class RestoreCheckService {
           rigChecks.push(queueCheck);
         }
         if (!opts.noHooks) {
-          const hooksCheck = this.checkHooks(node);
+          const hooksCheck = this.checkHooks(node, claudeSideload);
           checks.push(hooksCheck);
           rigChecks.push(hooksCheck);
         }
@@ -1278,7 +1280,7 @@ export class RestoreCheckService {
     };
   }
 
-  private checkHooks(node: NodeInventoryEntry): CheckEntry {
+  private checkHooks(node: NodeInventoryEntry, sideload: boolean): CheckEntry {
     const session = node.canonicalSessionName ?? node.logicalId;
 
     if (node.nodeKind !== "agent") {
@@ -1306,7 +1308,7 @@ export class RestoreCheckService {
     if (startup?.status === "ok" && !startup.projectionEntries.some((entry) => (
       entry.category === "runtime_resource" && entry.resourceType === "claude_activity_hooks"
     ))) {
-      return this.checkOtherHookChannels(node, startup);
+      return this.checkOtherHookChannels(node, startup, sideload);
     }
     if (startup?.status === "ok") {
       if (!node.cwd) {
@@ -1364,7 +1366,7 @@ export class RestoreCheckService {
       }
       const missingEvents = events.filter((event) => !this.hasActivityRelayHook(settings, event, relayPath));
       if (missingEvents.length === 0) {
-        const plugin = this.inspectCorePlugin(startup.projectionEntries);
+        const plugin = this.inspectCorePlugin(startup.projectionEntries, sideload);
         return {
           check: `seat.${session}.hooks`, status: plugin?.status ?? "green",
           evidence: `Selected Claude activity hooks are projected in ${settingsPath}, with relay present at ${relayPath}; hook execution is not verified${plugin ? `; ${plugin.evidence}` : ""}`,
@@ -1396,9 +1398,9 @@ export class RestoreCheckService {
     return (this.deps.getClaudeActivityHookEvents?.() ?? []).filter(event => !optional.has(event));
   }
 
-  private inspectCorePlugin(entries: StartupContextProjectionEntry[]): { status: "green" | "yellow"; evidence: string } | null {
+  private inspectCorePlugin(entries: StartupContextProjectionEntry[], sideload: boolean): { status: "green" | "yellow"; evidence: string } | null {
     // #3245: with launch.claude_sideload off a restore doesn't load the plugin, so it isn't one of the seat's hook channels.
-    if (!claudeSideloadEnabled()) return null;
+    if (!sideload) return null;
     // A plugin selected under the OpenRig home is read in this instance's home, as restore will launch it.
     const dir = selectedCorePluginDir(pluginPathsOf(entries.map(entry => ({
       category: entry.category ?? "", absolutePath: entry.absolutePath, resourcePath: entry.resourcePath, sourcePath: entry.sourcePath,
@@ -1422,9 +1424,9 @@ export class RestoreCheckService {
     }
   }
 
-  private checkOtherHookChannels(node: NodeInventoryEntry, startup: Extract<StartupContextProbeResult, { status: "ok" }>): CheckEntry {
+  private checkOtherHookChannels(node: NodeInventoryEntry, startup: Extract<StartupContextProbeResult, { status: "ok" }>, sideload: boolean): CheckEntry {
     const check = `seat.${node.canonicalSessionName ?? node.logicalId}.hooks`;
-    const plugin = this.inspectCorePlugin(startup.projectionEntries);
+    const plugin = this.inspectCorePlugin(startup.projectionEntries, sideload);
     if (plugin) {
       if (!node.cwd) return { check, status: "yellow", evidence: `${plugin.evidence}; seat cwd unavailable for hook-disable inspection`, remediation: "" };
       const settingsPath = join(node.cwd, ".claude", "settings.local.json");
