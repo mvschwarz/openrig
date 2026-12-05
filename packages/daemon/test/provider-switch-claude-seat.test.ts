@@ -390,6 +390,21 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     expect(JSON.stringify(r)).not.toContain("periodic carry");
   });
 
+  it("a stopped seat with no pod whose conversation only the periodic carry holds gets its reference saved, and is told only that", async () => {
+    // No launch of a seat with no pod uses the carry, so no launch or conversation is named; the save works as before.
+    const retired = { label: "retired", tokenFile: "/tokens/retired" };
+    const saveOnly = { snapshotId: "snap-p", resumes: false as const, saveOnly: true as const, why: "holds this seat's conversation only for the periodic carry" };
+    const h = harness({ running: false, ref: retired, nextLaunch: saveOnly });
+    const file = tokenFile();
+    expect(await h.svc.precheck(to("work", file), h.seatRestart, h.claudeSeat)).toMatchObject({ safe: true });
+    const r = await h.svc.switchAccount(to("work", file), h.seatRestart, h.claudeSeat);
+    expect(r).toMatchObject({ outcome: "succeeded", seat: { account: "work", tokenFile: file, conversation: null, loginChanged: true,
+      next: `Its next Claude start uses its token reference "work".` } });
+    expect(r.message).toBe(`dev-a@rig isn't running, so nothing was relaunched. Its next Claude start uses its token reference "work".`);
+    expect(JSON.stringify(r)).not.toMatch(/rig launch|resume/);
+    expect(h.ref()).toEqual({ label: "work", tokenFile: file });
+  });
+
   it("a stopped seat's --stored-login with an inherited CLAUDE_CODE_OAUTH_TOKEN says that token is what its next launch uses", async () => {
     const inherited = { name: "CLAUDE_CODE_OAUTH_TOKEN", source: "the daemon's environment, which every managed Claude launch receives", remedy: "unset it where the daemon starts" };
     const h = harness({ running: false, ref: { label: "work", tokenFile: tokenFile() }, precedence: { ...CLEAR, instead: [inherited] } });

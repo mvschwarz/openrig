@@ -145,7 +145,18 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
         if (named.kind === "resume" && occupant.kind === "resolved") {
           return { snapshotId: snapshot.id, resumes: true, via: "snapshot", conversation: occupant.session.resumeToken ?? null };
         }
-        return { snapshotId: snapshot.id, resumes: false, why: `${named.kind === "resume" ? "names no single occupant for this seat" : named.why}, `
+        // Only the periodic carry would resume it (a pod seat's plain launch's case, with the same conditions), and no launch of
+        // a seat with no pod uses the carry: the switch saves the reference, as before, and promises no launch.
+        const carried = carry && occupant.kind === "none" ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
+        const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+        if (carried?.nodeId === nodeId && registry
+          && snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", true, node.restorePolicy).kind === "resume"
+          && periodicCarryIsCurrent(rigRepo.db, registry.getSessionsForRig(rigId), rigId, nodeId, carried, node.runtime,
+            snapshot.data.nodes.find((n) => n.id === nodeId)?.runtime, node.restorePolicy)) {
+          return { snapshotId: snapshot.id, resumes: false, saveOnly: true,
+            why: "holds this seat's conversation only for the periodic carry, which no launch of a seat with no pod uses" };
+        }
+        return { snapshotId: snapshot.id, resumes: false, why:`${named.kind === "resume" ? "names no single occupant for this seat" : named.why}, `
           + "and this seat has no pod: only a launch with --snapshot-id restores it, which doesn't follow a newer conversation or use the periodic carry" };
       }
       const sessionRegistry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
