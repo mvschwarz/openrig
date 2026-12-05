@@ -73,7 +73,7 @@ describe("rig daemon status — listener diagnostics", () => {
   it("shows bound addresses and warns about both missing checks without asserting peer reachability", async () => {
     const output = await statusOutput({ bind, listeners });
     expect(output).toContain("Daemon-reported listeners: 127.0.0.1:7433, 192.0.2.12:7433");
-    expect(output).toContain("Warning: non-loopback listener(s) 192.0.2.12:7433 have no operator or terminal bearer checks configured");
+    expect(output).toContain("Warning: listener(s) outside loopback and the tailnet (192.0.2.12:7433) have no operator or terminal bearer checks configured");
     expect(output).toContain("Reachability from other hosts was not tested");
   });
 
@@ -82,7 +82,7 @@ describe("rig daemon status — listener diagnostics", () => {
     try {
       const output = await statusOutput({ bind, listeners });
       expect(output).toContain("Bearer checks it started with: operator not configured, terminal not configured");
-      expect(output).toContain("Warning: non-loopback listener(s) 192.0.2.12:7433 have no operator or terminal bearer checks configured");
+      expect(output).toContain("Warning: listener(s) outside loopback and the tailnet (192.0.2.12:7433) have no operator or terminal bearer checks configured");
     } finally { vi.unstubAllEnvs(); }
   });
 
@@ -90,7 +90,7 @@ describe("rig daemon status — listener diagnostics", () => {
     const planned = await statusOutput({ bind });
     expect(planned).toContain("Bind plan (default; Tailscale detected): 127.0.0.1, 192.0.2.12");
     expect(planned).toContain("Daemon-reported listeners: unknown");
-    expect(planned).toContain("If any of the planned hosts (192.0.2.12) bind a non-loopback address");
+    expect(planned).toContain("If any of the planned hosts (192.0.2.12) bind an address outside loopback and the tailnet");
     const unknown = await statusOutput({});
     expect(unknown).toContain("Daemon-reported listeners: unknown");
     expect(unknown).not.toContain("Warning:");
@@ -104,7 +104,7 @@ describe("rig daemon status — listener diagnostics", () => {
     const legacyPlan = (host: string) => ({ bind: { mode: "explicit", hosts: [host], tailscaleDetected: true } });
     const output = await statusOutput(legacyPlan("rig.example"));
     expect(output).toContain("Daemon-reported listeners: unknown");
-    expect(output).toContain("Warning: If any of the planned hosts (rig.example) bind a non-loopback address");
+    expect(output).toContain("Warning: If any of the planned hosts (rig.example) bind an address outside loopback and the tailnet");
     expect(output).toContain("have no operator or terminal bearer checks configured");
     for (const host of ["localhost", "LOCALHOST.", "127.42.0.1", "[::1]", "::ffff:127.0.0.1"]) {
       expect(await statusOutput(legacyPlan(host))).not.toContain("Warning:");
@@ -121,6 +121,19 @@ describe("rig daemon status — listener diagnostics", () => {
     expect(output).not.toContain("no operator");
     expect(await statusOutput({ bind, listeners: [{ address: "::ffff:127.0.0.1", port: 7433 }] })).not.toContain("Warning:");
     expect(await statusOutput({ bind, listeners }, { operator: "configured", terminal: "operator" })).not.toContain("bearer check");
+  });
+
+  // The tailnet is reached under Tailscale's access controls, so a default Tailscale install gets no bearer reminder.
+  it("gives no bearer reminder for a tailnet listener or a planned tailnet address, and still does for a local network one", async () => {
+    const tailnetBind = { mode: "default", hosts: ["127.0.0.1", "100.101.102.103"], tailscaleDetected: true };
+    const tailnet = await statusOutput({ bind: tailnetBind, listeners: tailnetBind.hosts.map(address => ({ address, port: 7433 })) });
+    expect(tailnet).toContain("Bearer checks it started with: operator not configured, terminal not configured");
+    expect(tailnet).not.toContain("Warning:");
+    expect(await statusOutput({ bind: tailnetBind })).not.toContain("Warning:");
+    expect(await statusOutput({ bind: { mode: "default", hosts: ["fd7a:115c:a1e0::5"], tailscaleDetected: true },
+      listeners: [{ address: "fd7a:115c:a1e0::5", port: 7433 }] })).not.toContain("Warning:");
+    expect(await statusOutput({ bind, listeners: [{ address: "192.168.1.20", port: 7433 }] }))
+      .toContain("Warning: listener(s) outside loopback and the tailnet (192.168.1.20:7433) have no operator or terminal bearer checks configured");
   });
 
   const checked = { operator: "configured", terminal: "operator" } as const;

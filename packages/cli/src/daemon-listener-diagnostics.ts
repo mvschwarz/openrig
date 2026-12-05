@@ -1,4 +1,4 @@
-import { BlockList, isIP } from "node:net";
+import { isIP } from "node:net";
 import type { NetworkInterfaceInfo } from "node:os";
 import { classifyListenAddress, wildcardExposure, type BearerChecks, type BindPlan, type ListenAddressClass } from "@openrig/daemon/bind-plan";
 import { formatDaemonHostForUrl } from "./client.js";
@@ -24,15 +24,11 @@ export function readDaemonListenerEvidence(body: unknown): DaemonListenerEvidenc
   return bound ? { bound } : undefined;
 }
 
-const loopback = new BlockList();
-loopback.addSubnet("127.0.0.0", 8);
-loopback.addAddress("::1", "ipv6");
-
-function isLoopbackHost(host: string): boolean {
-  if (/^localhost\.?$/i.test(host)) return true;
-  const address = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  const ip = isIP(address);
-  return ip !== 0 && loopback.check(address, ip === 6 ? "ipv6" : "ipv4");
+/** Loopback and tailnet addresses get no bearer reminder: on the tailnet, Tailscale's access controls decide who reaches it.
+ *  A hostname counts as outside them, since its scope is unknown without resolving it. */
+function outsideLoopbackAndTailnet(host: string): boolean {
+  const kind = classifyListenAddress(host);
+  return kind !== "loopback" && kind !== "tailnet";
 }
 
 const endpoint = ({ address, port }: { address: string; port: number }) => `${formatDaemonHostForUrl(address)}:${port}`;
@@ -54,12 +50,12 @@ export function daemonListenerBearerWarning(evidence?: DaemonListenerEvidence, c
   if (!missing.length) return undefined;
   const detail = `${missing.join(" or ")} bearer check${missing.length === 2 ? "s" : ""} configured`;
   if (evidence?.bound) {
-    const addresses = evidence.bound.filter(({ address }) => !isLoopbackHost(address)).map(endpoint);
-    if (addresses.length) return `Warning: non-loopback listener(s) ${addresses.join(", ")} have no ${detail} for their respective routes.`;
+    const addresses = evidence.bound.filter(({ address }) => outsideLoopbackAndTailnet(address)).map(endpoint);
+    if (addresses.length) return `Warning: listener(s) outside loopback and the tailnet (${addresses.join(", ")}) have no ${detail} for their respective routes.`;
   } else {
     // A hostname's scope is unknown without a bound address. Do not resolve it from this CLI.
-    const planned = evidence?.plan?.hosts.filter(host => !isLoopbackHost(host));
-    if (planned?.length) return `Warning: If any of the planned hosts (${planned.join(", ")}) bind a non-loopback address, they have no ${detail} for their respective routes. Reachability is unverified.`;
+    const planned = evidence?.plan?.hosts.filter(outsideLoopbackAndTailnet);
+    if (planned?.length) return `Warning: If any of the planned hosts (${planned.join(", ")}) bind an address outside loopback and the tailnet, they have no ${detail} for their respective routes. Reachability is unverified.`;
   }
   return undefined;
 }
