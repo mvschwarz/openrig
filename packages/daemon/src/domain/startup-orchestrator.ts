@@ -753,7 +753,7 @@ export class StartupOrchestrator {
       const claudeSeatSkills = seatSkillPathsForNode(this.db, input.nodeId);
       if (claudeSeatSkills) {
         try {
-          const catalog = writeSeatSkillCatalog(claudeSeatSkills, { claudeWithoutPlugin: true, extraSkillsRoots });
+          const catalog = writeSeatSkillCatalog(claudeSeatSkills, { claudeWithoutPlugin: true, extraSkillsRoots, coreNotLoaded: !!coreDir });
           if (catalog.kept) warnings.push(`${seatCatalogKeptNote(catalog)}${catalog.reason === "edited" ? ", and that file is what the seat's startup text sends" : ""}`);
           const sends = catalog.count > 0 || catalog.reason === "edited";
           // A resume types nothing into the resumed conversation, which may predate the setting: it's named instead.

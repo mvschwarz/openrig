@@ -1109,6 +1109,7 @@ profiles:
       ]) });
       // The seat doesn't load the plugin, so its list names the plugin's own copy of the skill to read.
       expect(fs.readFileSync(paths.catalogPath, "utf8")).toContain(`Read before you use it: \`${path.join(home, "plugins", "openrig-core", "skills", "alpha", "SKILL.md")}\``);
+      expect(fs.readFileSync(paths.catalogPath, "utf8")).toContain("OpenRig's openrig-core plugin isn't loaded in this session (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run here.");
       // Its router, a file it reads too, lists the same copy and says it isn't an installed skill.
       const router = fs.readFileSync(path.join(paths.skillsRoot, "openrig-seat-router", "SKILL.md"), "utf8");
       expect(router).toContain(`Read before you use it: \`${path.join(home, "plugins", "openrig-core", "skills", "alpha", "SKILL.md")}\``);

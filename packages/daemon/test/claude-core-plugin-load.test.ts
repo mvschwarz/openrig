@@ -392,6 +392,8 @@ describe("#3245 rig up with launch.claude_sideload off", () => {
       const list = sentFiles.find((f) => f.path === "openrig-seat-skills.md");
       expect(list, JSON.stringify(sentFiles.map((f) => f.path))).toBeDefined();
       expect(readFileSync(list!.absolutePath, "utf8")).toContain(`Read before you use it: \`${join(vendored, "skills", "refocusing", "SKILL.md")}\``);
+      // The agent is told, in the list it reads, that the plugin's hooks don't run in its session.
+      expect(readFileSync(list!.absolutePath, "utf8")).toContain("OpenRig's openrig-core plugin isn't loaded in this session (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run here.");
     } finally {
       db.close();
     }
@@ -1016,6 +1018,7 @@ describe("handover successor, on a real tmux server", () => {
       ]));
       // Its first turn points to the skill list, which names core's skill where the vendored plugin keeps it.
       expect(readFileSync(catalogPath, "utf8")).toContain(`Read before you use it: \`${coreSkill}\``);
+      expect(readFileSync(catalogPath, "utf8")).toContain("OpenRig's openrig-core plugin isn't loaded in this session (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run here.");
       expect(pane).toContain(catalogPath);
     } finally {
       rmSync(join(vendored, "skills"), { recursive: true, force: true });

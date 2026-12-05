@@ -241,7 +241,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
         // #3245: a Claude target that selected openrig-core lists its skills where the vendored plugin keeps them.
         const coreDir = runtime === "claude-code" && vendoredCorePluginDir() ? selectedCorePluginDir(pluginPaths ?? []) : undefined;
         const sideloadOff = runtime === "claude-code"
-          ? { claudeWithoutPlugin: true, extraSkillsRoots: coreDir ? [nodePath.join(coreDir, "skills")] : [] } : undefined;
+          ? { claudeWithoutPlugin: true, extraSkillsRoots: coreDir ? [nodePath.join(coreDir, "skills")] : [], coreNotLoaded: !!coreDir } : undefined;
         const catalog = writeSeatSkillCatalog(seatSkills, sideloadOff);
         if (catalog.kept) notes.push(seatCatalogKeptNote(catalog));
         // The router the seat reads as a file lists the same skills, as a start writes it.

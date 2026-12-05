@@ -208,7 +208,7 @@ export async function applySeatSkills(input: {
   // both listing openrig-core's skills where the vendored plugin keeps them, and it's sent its list as a Codex seat is.
   const claudeWithoutPlugin = seat.runtime === "claude-code" && !claudeSideloadEnabled();
   const extraSkillsRoots = claudeWithoutPlugin ? sideloadOffExtraSkillsRoots({ id: seat.nodeId, runtime: seat.runtime }, db) : [];
-  const sideloadOff = claudeWithoutPlugin ? { claudeWithoutPlugin: true, extraSkillsRoots } : undefined;
+  const sideloadOff = claudeWithoutPlugin ? { claudeWithoutPlugin: true, extraSkillsRoots, coreNotLoaded: extraSkillsRoots.length > 0 } : undefined;
   if (disk.ok && fs.existsSync(paths.root)) {
     try { writeSeatSkillRouter(paths, sideloadOff); } catch { /* reported by the inspection: the router isn't there as written */ }
   }

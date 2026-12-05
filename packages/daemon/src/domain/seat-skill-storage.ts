@@ -1126,6 +1126,9 @@ export function writeSeatSkillCatalog(paths: SeatSkillPaths, opts?: {
   /** #3245: further skills folders listed after the seat's own, by where they are: the vendored openrig-core's, for a
    *  seat that selected it and doesn't load it. A skill the seat keeps under the same id is the one listed. */
   extraSkillsRoots?: readonly string[];
+  /** #3245: the seat selected openrig-core and its launch doesn't load it, so the list tells the agent that the plugin's
+   *  refocus and compaction-restore hooks don't run. */
+  coreNotLoaded?: boolean;
 }): SeatSkillCatalog {
   const lines: string[] = [];
   let ids: string[] = [];
@@ -1155,6 +1158,9 @@ export function writeSeatSkillCatalog(paths: SeatSkillPaths, opts?: {
       : "No OpenRig skills are kept for this seat.",
     ...(opts?.claudeWithoutPlugin && lines.length > 0
       ? ["", "These are files to read, not Claude Code skills: none is installed in Claude Code, none has a slash command, and none starts on its own."]
+      : []),
+    ...(opts?.claudeWithoutPlugin && opts.coreNotLoaded
+      ? ["", "OpenRig's openrig-core plugin isn't loaded in this session (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run here."]
       : []),
     "",
     ...lines,

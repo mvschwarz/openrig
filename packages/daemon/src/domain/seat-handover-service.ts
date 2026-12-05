@@ -1390,7 +1390,7 @@ export class SeatHandoverService {
     if (!paths) return [];
     try {
       const coreDir = seatCorePluginSelection(node, this.db, undefined, this.pluginsDir);
-      const catalog = writeSeatSkillCatalog(paths, { claudeWithoutPlugin: true, extraSkillsRoots: coreDir ? [nodePath.join(coreDir, "skills")] : [] });
+      const catalog = writeSeatSkillCatalog(paths, { claudeWithoutPlugin: true, extraSkillsRoots: coreDir ? [nodePath.join(coreDir, "skills")] : [], coreNotLoaded: !!coreDir });
       return catalog.count > 0 || catalog.reason === "edited" ? [{ absolutePath: catalog.path, required: false, present: true, role: false }] : [];
     } catch { return []; }
   }

@@ -166,11 +166,12 @@ describe("a Claude seat's skill list when the setting is off", () => {
     const text = readFileSync(paths.catalogPath, "utf8");
     expect(text).toContain("These are files to read, not Claude Code skills: none is installed in Claude Code, none has a slash command, and none starts on its own.");
     expect(text).toContain(`- **review**: Use for review.\n  Read before you use it: \`${join(paths.skillsRoot, "review", "SKILL.md")}\``);
+    expect(text).not.toContain("openrig-core");
     // A Codex seat's list is unchanged.
     expect(writeSeatSkillCatalog(seatSkillPaths({ rigId: "rig", logicalId: "dev.cx", runtime: "codex" }))).toMatchObject({ count: 0 });
   });
 
-  it("lists openrig-core's skills where the vendored plugin keeps them, after the seat's own, which win on the same id", () => {
+  it("lists openrig-core's skills where the vendored plugin keeps them, after the seat's own, which win on the same id, and says its hooks don't run", () => {
     const paths = seatSkillPaths({ rigId: "rig", logicalId: "dev.impl", runtime: "claude-code" });
     skill(paths, "review");
     const coreSkills = join(home, "plugins", "openrig-core", "skills");
@@ -178,8 +179,9 @@ describe("a Claude seat's skill list when the setting is off", () => {
       mkdirSync(join(coreSkills, id), { recursive: true });
       writeFileSync(join(coreSkills, id, "SKILL.md"), `---\nname: ${id}\ndescription: Core ${id}.\n---\n\nUse it.\n`);
     }
-    expect(writeSeatSkillCatalog(paths, { claudeWithoutPlugin: true, extraSkillsRoots: [coreSkills] })).toMatchObject({ count: 2 });
+    expect(writeSeatSkillCatalog(paths, { claudeWithoutPlugin: true, extraSkillsRoots: [coreSkills], coreNotLoaded: true })).toMatchObject({ count: 2 });
     const text = readFileSync(paths.catalogPath, "utf8");
+    expect(text).toContain("OpenRig's openrig-core plugin isn't loaded in this session (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run here.");
     expect(text).toContain(`- **refocusing**: Core refocusing.\n  Read before you use it: \`${join(coreSkills, "refocusing", "SKILL.md")}\``);
     expect(text).toContain(`- **review**: Use for review.`);
     expect(text).not.toContain("Core review.");
