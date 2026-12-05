@@ -1,10 +1,15 @@
 // Verifies that a sharded Vitest run executed EVERY expected test file exactly once, passed
-// cleanly, merged faithfully, and kept timing-isolated files running in isolation.
+// cleanly, merged faithfully (both globally and per file), and showed no test-interval overlap
+// for timing-isolated files within their shard.
 //
-// Fail-closed: any missing/empty shard blob or JSON, unreadable or malformed report, non-passing
-// shard/merged verdict, failed file or assertion, missing/extra/duplicate test file, per-status
-// count mismatch between shards and merged report, or wall-clock overlap on a timing-isolated file
-// exits non-zero so the aggregator check can never falsely report success.
+// Fail-closed: any missing/empty shard blob or JSON, unreadable or malformed report, declared vs
+// recorded `numTotalTests` mismatch, non-passing shard/merged verdict, failed file or assertion,
+// missing/extra/duplicate test file, global or per-file status count mismatch between shards and
+// merged report, or overlapping recorded `[startTime, endTime]` test intervals on a timing-isolated
+// file sets exit code 1 so the aggregator check cannot falsely report success.
+// Note: Vitest's JSON reporter derives each file's `startTime`/`endTime` from its individual test
+// results (excluding module collection and suite hooks such as `afterAll`), so the overlap check
+// covers recorded test intervals only, not full worker-hold spans.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -81,6 +86,17 @@ export function validateVitestReport(parsed, label) {
       }
     }
   }
+  if (parsed.numTotalTests !== undefined) {
+    if (typeof parsed.numTotalTests !== "number" || !Number.isSafeInteger(parsed.numTotalTests) || parsed.numTotalTests < 0) {
+      throw new Error(`Invalid Vitest JSON report (${label}): invalid numTotalTests=${String(parsed.numTotalTests)}`);
+    }
+    const recordedAssertions = parsed.testResults.reduce((sum, file) => sum + file.assertionResults.length, 0);
+    if (parsed.numTotalTests !== recordedAssertions) {
+      throw new Error(
+        `Invalid Vitest JSON report (${label}): declared numTotalTests=${parsed.numTotalTests} does not match recorded assertion count=${recordedAssertions}`,
+      );
+    }
+  }
   return parsed;
 }
 
@@ -98,20 +114,21 @@ function emptyCounts() {
   return { passed: 0, failed: 0, skipped: 0, todo: 0, other: 0 };
 }
 
-function tallyAssertions(results, counts) {
+function tallyFileAssertions(file, counts) {
+  const fileCounts = emptyCounts();
   let total = 0;
-  for (const file of results) {
-    for (const assertion of file.assertionResults) {
-      total++;
-      const st = assertion.status;
-      if (st === "passed" || st === "failed" || st === "skipped" || st === "todo") {
-        counts[st]++;
-      } else {
-        counts.other++;
-      }
+  for (const assertion of file.assertionResults) {
+    total++;
+    const st = assertion.status;
+    if (st === "passed" || st === "failed" || st === "skipped" || st === "todo") {
+      counts[st]++;
+      fileCounts[st]++;
+    } else {
+      counts.other++;
+      fileCounts.other++;
     }
   }
-  return total;
+  return { total, fileCounts };
 }
 
 function validInterval(file) {
@@ -167,6 +184,7 @@ export function verifyShardCompleteness({
   }
 
   const fileOwners = new Map();
+  const shardFileCounts = new Map();
   const shardCounts = emptyCounts();
   const failedShardFiles = [];
   let shardFileSum = 0;
@@ -201,8 +219,10 @@ export function verifyShardCompleteness({
       if (file.status !== "passed") {
         failedShardFiles.push(`${shard.label}:${rel} (${file.status})`);
       }
+      const { total, fileCounts } = tallyFileAssertions(file, shardCounts);
+      shardTestSum += total;
+      if (!shardFileCounts.has(rel)) shardFileCounts.set(rel, fileCounts);
     }
-    shardTestSum += tallyAssertions(results, shardCounts);
   }
 
   if (failedShardFiles.length > 0) {
@@ -226,6 +246,7 @@ export function verifyShardCompleteness({
   }
 
   const mergedCounts = emptyCounts();
+  const mergedFileCounts = new Map();
   const mergedFiles = [];
   const mergedSeen = new Set();
   const failedMergedFiles = [];
@@ -248,8 +269,10 @@ export function verifyShardCompleteness({
       if (file.status !== "passed") {
         failedMergedFiles.push(`${rel} (${file.status})`);
       }
+      const { total, fileCounts } = tallyFileAssertions(file, mergedCounts);
+      mergedTestSum += total;
+      if (!mergedFileCounts.has(rel)) mergedFileCounts.set(rel, fileCounts);
     }
-    mergedTestSum = tallyAssertions(mergedReport.testResults, mergedCounts);
   }
 
   if (failedMergedFiles.length > 0) {
@@ -291,11 +314,21 @@ export function verifyShardCompleteness({
         errors.push(`Assertion status '${key}' mismatch between shards (${shardCounts[key]}) and merged report (${mergedCounts[key]})`);
       }
     }
+    for (const [rel, sCounts] of shardFileCounts.entries()) {
+      const mCounts = mergedFileCounts.get(rel);
+      if (!mCounts) continue;
+      for (const key of STATUS_KEYS) {
+        if (sCounts[key] !== mCounts[key]) {
+          errors.push(`Per-file assertion status '${key}' mismatch for ${rel}: shard=${sCounts[key]}, merged=${mCounts[key]}`);
+        }
+      }
+    }
   }
 
-  // Observational timing-isolation verification: check directly from each shard's recorded
-  // [startTime, endTime] timestamps that every isolated file ran with zero wall-clock overlap
-  // against every other file in its shard.
+  // Recorded test-interval non-overlap check: Vitest's JSON reporter computes each file's
+  // [startTime, endTime] from its individual test results (not file collection or suite hooks
+  // such as afterAll), so this checks that each isolated file's recorded test interval did not
+  // overlap any other file's recorded test interval in the same shard.
   const isolation = [];
   for (const targetRel of isolatedList) {
     const owners = validShards.filter((shard) =>
@@ -339,11 +372,11 @@ export function verifyShardCompleteness({
 
     overlappingFiles.sort();
     if (invalidPeerCount > 0) {
-      errors.push(`${owner.label} has ${invalidPeerCount} file(s) with missing/invalid timestamps; cannot prove isolation for ${targetRel}`);
+      errors.push(`${owner.label} has ${invalidPeerCount} file(s) with missing/invalid timestamps; cannot check test-interval overlap for ${targetRel}`);
     }
     if (overlappingFiles.length > 0) {
       errors.push(
-        `Timing-isolated file ${targetRel} in ${owner.label} overlapped with ${overlappingFiles.length} other file(s) (first: ${overlappingFiles[0]})`,
+        `Timing-isolated file ${targetRel} in ${owner.label} overlapped test intervals with ${overlappingFiles.length} other file(s) (first: ${overlappingFiles[0]})`,
       );
     }
 
@@ -381,7 +414,7 @@ export function verifyShardCompleteness({
 }
 
 export function formatCompletenessMarkdown(verdict) {
-  const status = verdict.ok ? "VERIFIED" : "FAILED";
+  const status = verdict.ok ? "PASSED" : "FAILED";
   const lines = [
     `### Shard completeness & pass integrity (${status})`,
     "",
@@ -390,11 +423,11 @@ export function formatCompletenessMarkdown(verdict) {
     `- Assertions: ${verdict.mergedTestSum} merged (${verdict.mergedCounts.passed} passed, ${verdict.mergedCounts.failed} failed, ${verdict.mergedCounts.skipped} skipped, ${verdict.mergedCounts.todo} todo${verdict.mergedCounts.other ? `, ${verdict.mergedCounts.other} other` : ""}) — shard sum ${verdict.shardTestSum}`,
   ];
   if (verdict.isolation.length > 0) {
-    lines.push("", "Timing-isolated files (observed from per-shard `[startTime, endTime]` intervals):");
+    lines.push("", "Timing-isolated files (recorded test intervals `[startTime, endTime]` within each shard; excludes file collection and suite hooks):");
     for (const item of verdict.isolation) {
-      const gap = item.minGapBeforeMs === null ? "first in shard" : `gap before: ${item.minGapBeforeMs}ms`;
+      const gap = item.minGapBeforeMs === null ? "first recorded test interval in shard" : `gap before: ${item.minGapBeforeMs}ms`;
       lines.push(
-        `- \`${item.file}\`: ${item.ok ? "isolated" : "OVERLAP/ERROR"} in \`${item.shard ?? "missing"}\` (${item.overlappingFiles.length} overlapping files, ${item.durationMs ?? "?"}ms, ${gap})`,
+        `- \`${item.file}\`: ${item.ok ? "no test-interval overlap" : "OVERLAP/ERROR"} in \`${item.shard ?? "missing"}\` (${item.overlappingFiles.length} overlapping files, ${item.durationMs ?? "?"}ms, ${gap})`,
       );
     }
   }
@@ -441,9 +474,9 @@ function parseArgs(argv) {
 
 export function runCli(argv = process.argv.slice(2), exec = execFileSync) {
   const opts = parseArgs(argv);
-  if (!opts.packageDir || !opts.mergedJson || !opts.shardsDir || !opts.shardCount) {
+  if (!opts.packageDir || !opts.mergedJson || !opts.shardsDir || !Number.isSafeInteger(opts.shardCount) || opts.shardCount < 1) {
     throw new Error(
-      "usage: ci-shard-completeness.mjs --package-dir <dir> --shard-count <n> --merged <vitest.json> --shards-dir <dir> [--blobs-dir <dir>] [--isolated-file <relPath> ...] [--expected-files <json>] [--out <verdict.json>]",
+      "usage: ci-shard-completeness.mjs --package-dir <dir> --shard-count <positive-integer> --merged <vitest.json> --shards-dir <dir> [--blobs-dir <dir>] [--isolated-file <relPath> ...] [--expected-files <json>] [--out <verdict.json>]",
     );
   }
 
@@ -508,9 +541,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   try {
     const verdict = runCli();
     process.stdout.write(formatCompletenessMarkdown(verdict));
-    if (!verdict.ok) process.exit(1);
+    if (!verdict.ok) process.exitCode = 1;
   } catch (error) {
     console.error(`ci-shard-completeness failed: ${error.message}`);
-    process.exit(1);
+    process.exitCode = 1;
   }
 }

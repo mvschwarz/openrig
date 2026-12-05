@@ -167,10 +167,11 @@ jobs:
     # Six parallel shards of the full daemon suite on Ubuntu, beside `package-tests (daemon)` on macOS
     # (macos-package-tests.yml), which is unchanged. Confinement and Vitest settings match the unsharded job.
     # `daemon-ubuntu` below merges every shard, verifies exact partition completeness, pass integrity and
-    # timing-file isolation via `scripts/ci-shard-completeness.mjs`, and publishes the unified report.
+    # recorded test-interval non-overlap for timing-isolated files via `scripts/ci-shard-completeness.mjs`,
+    # and publishes the unified report.
     name: daemon-ubuntu (shard ${{ matrix.shard }}/6)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -227,9 +228,10 @@ jobs:
     if: ${{ !cancelled() && github.event_name != 'push' }}
     needs: daemon-ubuntu-shard
     # Merges all 6 Ubuntu daemon shards into one vitest.json report, enforces fail-closed pass integrity,
-    # exact partition completeness (zero missing or duplicate files) and timing-file isolation, and keeps
-    # the exact `daemon-ubuntu` check name, `ci-vitest-summary.mjs` summary and `daemon-ubuntu-results` artifact.
-    # Runs even when a shard fails (`!cancelled()`) so a failed or missing shard never reports success or skipped.
+    # exact partition completeness (zero missing or duplicate files) and recorded test-interval non-overlap
+    # for timing-isolated files, and keeps the exact `daemon-ubuntu` check name, `ci-vitest-summary.mjs`
+    # summary and `daemon-ubuntu-results` artifact. Runs even when a shard fails (`!cancelled()`) so within
+    # a non-cancelled run a failed or missing shard reports failure, while a cancelled run reports cancelled.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

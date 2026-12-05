@@ -320,9 +320,9 @@ packages.
   processes and `/proc` stay shared; see `docs/as-built/test-layers.md`),
   `daemon-ubuntu` (the full daemon suite on Ubuntu split across 6 parallel Vitest shards under
   that confinement and merged by `daemon-ubuntu`, which verifies pass integrity, exact partition
-  completeness and timing-file isolation via `scripts/ci-shard-completeness.mjs`, with a summary
-  of the tests that failed or did not run and the full JSON report as an artifact; macOS daemon
-  coverage is unchanged), `linux-seat-environment` and
+  completeness and recorded test-interval non-overlap for timing-isolated files via
+  `scripts/ci-shard-completeness.mjs`, with a summary of the tests that failed or did not run and
+  the full JSON report as an artifact; macOS daemon coverage is unchanged), `linux-seat-environment` and
   `installed-scenario`.
 
 ## Pointers

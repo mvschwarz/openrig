@@ -79,8 +79,8 @@ test("passes when every expected file ran once, all passed, merged cleanly, and 
   assert.deepEqual(verdict.isolation[0].overlappingFiles, []);
   assert.equal(verdict.isolation[0].minGapBeforeMs, 50);
   const md = formatCompletenessMarkdown(verdict);
-  assert.match(md, /Shard completeness & pass integrity \(VERIFIED\)/);
-  assert.match(md, /`test\/timing\.test\.ts`: isolated in `shard-1` \(0 overlapping files/);
+  assert.match(md, /Shard completeness & pass integrity \(PASSED\)/);
+  assert.match(md, /`test\/timing\.test\.ts`: no test-interval overlap in `shard-1` \(0 overlapping files/);
 });
 
 test("fails loudly when a test failed even if file sets and total counts match", () => {
@@ -159,6 +159,46 @@ test("fails loudly on per-status mismatch even when total assertion count matche
   assert.ok(verdict.errors.some((e) => /Assertion status 'skipped' mismatch/.test(e)));
 });
 
+test("fails loudly on per-file status misattribution even when global status totals match", () => {
+  const expected = ["test/a.test.ts", "test/b.test.ts"];
+  const shard1 = makeReport([{ rel: "test/a.test.ts", assertions: ["passed", "skipped"] }]);
+  const shard2 = makeReport([{ rel: "test/b.test.ts", assertions: ["passed", "passed"] }]);
+  const merged = makeReport([
+    { rel: "test/a.test.ts", assertions: ["passed", "passed"] },
+    { rel: "test/b.test.ts", assertions: ["passed", "skipped"] },
+  ]);
+
+  const verdict = verifyShardCompleteness({
+    expectedFiles: expected,
+    mergedReport: merged,
+    shardReports: [
+      { label: "shard-1", report: shard1 },
+      { label: "shard-2", report: shard2 },
+    ],
+    expectedShardCount: 2,
+    packageDir: pkgDir,
+  });
+
+  assert.equal(verdict.ok, false);
+  assert.ok(verdict.errors.some((e) => /Per-file assertion status 'skipped' mismatch for test\/a\.test\.ts/.test(e)));
+  assert.ok(verdict.errors.some((e) => /Per-file assertion status 'skipped' mismatch for test\/b\.test\.ts/.test(e)));
+});
+
+test("rejects reports declaring more numTotalTests than recorded assertion results", () => {
+  const expected = ["test/a.test.ts"];
+  const truncated = makeReport([{ rel: "test/a.test.ts", assertions: ["passed"] }], { extra: { numTotalTests: 2 } });
+  const verdict = verifyShardCompleteness({
+    expectedFiles: expected,
+    mergedReport: truncated,
+    shardReports: [{ label: "shard-1", report: truncated }],
+    expectedShardCount: 1,
+    packageDir: pkgDir,
+  });
+
+  assert.equal(verdict.ok, false);
+  assert.ok(verdict.errors.some((e) => /declared numTotalTests=2 does not match recorded assertion count=1/.test(e)));
+});
+
 test("fails loudly when an expected file is missing, duplicated, or a shard/report is missing or malformed", () => {
   const expected = ["test/a.test.ts", "test/b.test.ts", "test/c.test.ts"];
   const shard1 = makeReport([{ rel: "test/a.test.ts" }]);
@@ -221,7 +261,21 @@ test("fails loudly when a timing-isolated file overlaps in wall-clock time with 
   assert.equal(verdict.ok, false);
   assert.equal(verdict.isolation[0].ok, false);
   assert.deepEqual(verdict.isolation[0].overlappingFiles, ["test/a.test.ts"]);
-  assert.ok(verdict.errors.some((e) => /overlapped with 1 other file/.test(e)));
+  assert.ok(verdict.errors.some((e) => /overlapped test intervals with 1 other file/.test(e)));
+});
+
+test("CLI rejects non-integer or non-positive --shard-count immediately before enumerating files", () => {
+  for (const bad of ["Infinity", "0", "-1", "1.5", "NaN"]) {
+    const res = spawnSync(process.execPath, [
+      script,
+      "--package-dir", pkgDir,
+      "--shard-count", bad,
+      "--merged", "/nonexistent/merged.json",
+      "--shards-dir", "/nonexistent/json",
+    ], { encoding: "utf8" });
+    assert.equal(res.status, 1, `expected exit 1 for --shard-count ${bad}`);
+    assert.match(res.stderr, /usage: ci-shard-completeness\.mjs/, `bad=${bad}`);
+  }
 });
 
 test("CLI fails loudly on missing or empty shard blob files", (t) => {
@@ -362,7 +416,8 @@ it(${JSON.stringify(rel)}, async () => {
   ], { encoding: "utf8" });
 
   assert.equal(res.status, 0, res.stderr || res.stdout);
-  assert.match(res.stdout, /Shard completeness & pass integrity \(VERIFIED\)/);
+  assert.match(res.stdout, /Shard completeness & pass integrity \(PASSED\)/);
+  assert.match(res.stdout, /no test-interval overlap/);
   const verdict = JSON.parse(readFileSync(outJson, "utf8"));
   assert.equal(verdict.ok, true);
   assert.equal(verdict.mergedFileCount, 6);
@@ -417,8 +472,22 @@ test("CLI rejects a real Vitest 2-shard run when one shard has a failing test ev
     `--mergeReports=${blobsDir}`,
     "--reporter=json",
     `--outputFile.json=${mergedJson}`,
-  ], { cwd: fixturePkg, stdio: "pipe" });
-  assert.notEqual(mergeRun.status, 0, "vitest --mergeReports must also exit non-zero on failure");
+  ], { cwd: fixturePkg, encoding: "utf8", stdio: "pipe" });
+  assert.equal(
+    mergeRun.error,
+    undefined,
+    `vitest --mergeReports failed to spawn: ${mergeRun.error?.message}`,
+  );
+  assert.equal(
+    mergeRun.signal,
+    null,
+    `vitest --mergeReports terminated by signal ${mergeRun.signal}; stderr:\n${mergeRun.stderr}`,
+  );
+  assert.equal(
+    mergeRun.status,
+    1,
+    `vitest --mergeReports must exit 1 on test failure (got ${mergeRun.status}); stderr:\n${mergeRun.stderr}`,
+  );
 
   const expectedPath = path.join(dir, "expected.json");
   writeFileSync(expectedPath, JSON.stringify(testFiles));
@@ -451,6 +520,7 @@ test("tests.yml shards daemon-ubuntu into 6 confined shards, keeps triggers unch
   assert.ok(shardJob, "daemon-ubuntu-shard exists");
   assert.equal(shardJob.if, "${{ github.event_name != 'push' }}");
   assert.equal(shardJob["runs-on"], "ubuntu-latest");
+  assert.equal(shardJob["timeout-minutes"], 90);
   assert.equal(shardJob.strategy?.["fail-fast"], false);
   assert.deepEqual(shardJob.strategy?.matrix?.shard, [1, 2, 3, 4, 5, 6]);
   const shardRun = shardJob.steps.map((s) => String(s?.run ?? "")).join("\n");
@@ -461,6 +531,7 @@ test("tests.yml shards daemon-ubuntu into 6 confined shards, keeps triggers unch
   const aggJob = doc.jobs?.["daemon-ubuntu"];
   assert.ok(aggJob, "daemon-ubuntu aggregator preserves exact job id/check name");
   assert.equal(aggJob.if, "${{ !cancelled() && github.event_name != 'push' }}");
+  assert.equal(aggJob["timeout-minutes"], 15);
   assert.equal(aggJob.needs, "daemon-ubuntu-shard");
   const aggRun = aggJob.steps.map((s) => String(s?.run ?? "")).join("\n");
   assert.match(aggRun, /--mergeReports=/);
