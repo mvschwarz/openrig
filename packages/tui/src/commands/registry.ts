@@ -32,7 +32,9 @@ function resourceNames(resource: ResourceKind, snap: FleetSnapshot): string[] {
       if (resource === "agent") for (const a of p.agents) entries.push({ name: a.name, qualified: `${h.name}/${r.name}/${p.name}/${a.name}` });
     }
   }
-  return entries.map((entry) => entries.filter((e) => e.name === entry.name).length > 1 ? entry.qualified : entry.name);
+  const counts = new Map<string, number>();
+  for (const { name } of entries) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return entries.map(({ name, qualified }) => counts.get(name)! > 1 ? qualified : name);
 }
 
 function workflowArgs(ctx: CompletionContext, packets: boolean): string[] {

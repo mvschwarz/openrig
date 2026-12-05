@@ -2,7 +2,8 @@
 // the activity route binds it, once the body has arrived: a pending, stale or wrong-generation grant, one for another
 // seat, and one revoked while its body arrives are all refused, and nothing is claimed. A person's terminal with no seat
 // identity can opt a seat in; the change is recorded as unattributed.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createRequire } from "node:module";
 import { Hono } from "hono";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -39,7 +40,9 @@ function fixture() {
     resolveOccupantGeneration: (id) => sessions.currentOccupantTenure(id)?.generationUuid ?? null,
     isRegisteredOccupantGeneration: (id, generation) => sessions.isOccupantGenerationRegistered(id, generation) });
   const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name), async () => {});
-  const bridge = new HookBridge(db, { lease: (id, fn) => guard.exclusive(id, fn) });
+  const clock = { now: Date.now() };
+  const newBridge = () => new HookBridge(db, { now: () => clock.now, lease: (id, fn) => guard.exclusive(id, fn) });
+  let bridge = newBridge();
   const app = new Hono();
   app.use("*", async (c, next) => {
     c.set("agentActivityStore" as never, store as never);
@@ -71,7 +74,7 @@ function fixture() {
       .then(async (res) => ({ status: res.status, body: await res.json() as Record<string, unknown> }));
     return { reading, release, response };
   }
-  return { db, seat, other, sessions, guard, bridge, grants, generation, issue, post, heldPost, replace: (reserved?: string) => occupy(seat.id, SEAT, "handover", reserved) };
+  return { db, seat, other, sessions, guard, bridge, grants, generation, issue, post, heldPost, app, clock, restartBridge: () => { bridge = newBridge(); return bridge; }, replace: (reserved?: string) => occupy(seat.id, SEAT, "handover", reserved) };
 }
 
 const armBody = (f: ReturnType<typeof fixture>, extra: Record<string, unknown> = {}) => ({ sessionName: SEAT, generation: f.generation(f.seat.id), hookEvent: "Stop", ...extra });
@@ -184,5 +187,219 @@ describe("the hook bridge's routes (slice 13, #3270 round 1)", () => {
     const f = fixture();
     const res = await f.post(`seat/${SEAT}`, null, null);
     expect(res.status).toBe(400);
+  });
+});
+
+// #4340: the shipped waiter, real HTTP router, ledger and bridge; fetch only adapts the in-process wire.
+const hookScript = createRequire(import.meta.url)("../assets/claude-hook-bridge.cjs") as {
+  waiter(opts: { hookEvent: string; out: { write(s: string, done?: (error?: Error | null) => void): unknown };
+    deps: Record<string, unknown> }): Promise<number>;
+};
+describe("successor early waiter (#4340)", () => {
+  for (const credential of ["install token", "activity grant"] as const) {
+    function pending() {
+      const f = fixture(); f.bridge.setPreference(f.seat.id, true, "human@team", "first-turn delivery");
+      const generation = f.sessions.reserveOccupantGeneration()!;
+      const grant = f.issue(f.seat.id, generation);
+      const token = credential === "install token" ? INSTALL_TOKEN : grant.token;
+      const env = { OPENRIG_URL: "http://bridge.test", OPENRIG_ACTIVITY_HOOK_TOKEN: token,
+        OPENRIG_SESSION_NAME: SEAT, OPENRIG_NODE_ID: f.seat.id, OPENRIG_OCCUPANT_GENERATION: generation };
+      const calls: Array<{ route: string; response: Record<string, unknown> }> = [];
+      const fetchImpl = async (url: string, init: RequestInit) => {
+        const response = await f.app.request(new URL(url).pathname, init);
+        calls.push({ route: new URL(url).pathname.split("/").at(-1)!, response: await response.clone().json() });
+        return response;
+      };
+      const queue = () => f.bridge.deposit({ nodeId: f.seat.id, session: SEAT, occupant: generation, pane: "%1" },
+        SEAT, "From: peer@team\n---\ncontinue the successor's work\n---", { actorSession: "peer@team" }, ["successor-message"]);
+      let output = "";
+      const out = { write: (text: string, done?: (error?: Error | null) => void) => { output += text; done?.(); } };
+      const deps = { env, fetchImpl, now: () => f.clock.now };
+      return { f, generation, grant, token, calls, queue, out, deps, output: () => output };
+    }
+    it(credential + ": same pending boundary waiter retries after commit and delivers the real message once", async () => {
+      const p = pending(); let sleeps = 0;
+      const code = await hookScript.waiter({ hookEvent: "Stop", out: p.out, deps: { ...p.deps, sleep: async (ms: number) => {
+        p.f.clock.now += ms; expect(++sleeps).toBe(1);
+        expect(p.f.bridge.preference(p.f.seat.id)?.armedGeneration).toBeNull();
+        p.f.replace(p.generation); p.queue();
+      } } });
+      expect(code).toBe(2); expect(sleeps).toBe(1);
+      expect(p.calls[0]!.response).toMatchObject({ ok: false, retryAfterMs: 1000 });
+      expect(p.calls.filter(c => c.route === "arm")).toHaveLength(2);
+      expect(p.output().match(/continue the successor's work/g)).toHaveLength(1);
+      expect(p.f.db.prepare("SELECT delivery_state FROM outbox_entries WHERE outbox_id = ?").get("successor-message"))
+        .toEqual({ delivery_state: "delivered" });
+    });
+    it(credential + ": delayed SessionStart waits on an uncertain first turn until the real Stop waiter delivers", async () => {
+      const p = pending(); let sleeps = 0; let stopCode: number | undefined;
+      const code = await hookScript.waiter({ hookEvent: "SessionStart", out: p.out, deps: { ...p.deps, sleep: async (ms: number) => {
+        p.f.clock.now += ms;
+        if (++sleeps === 1) { p.f.replace(p.generation); p.queue(); return; }
+        expect(sleeps).toBe(2);
+        expect(p.f.bridge.status(p.f.seat.id, p.generation)).toMatchObject({ turn: { state: "unknown" } });
+        expect(p.f.bridge.queued(p.f.seat.id).map(r => r.outboxId)).toEqual(["successor-message"]);
+        stopCode = await hookScript.waiter({ hookEvent: "Stop", out: p.out, deps: { ...p.deps,
+          sleep: async () => { throw new Error("Stop should deliver immediately"); } } });
+      } } });
+      expect(code).toBe(0); expect(stopCode).toBe(2);
+      expect(p.output().match(/continue the successor's work/g)).toHaveLength(1);
+      expect(p.calls.some(c => c.route === "poll" && c.response.action === "superseded")).toBe(true);
+    });
+    it(credential + ": an accepted newer prompt stays running when the pending SessionStart retries", async () => {
+      const p = pending(); let sleeps = 0;
+      await hookScript.waiter({ hookEvent: "SessionStart", out: p.out, deps: { ...p.deps, sleep: async (ms: number) => {
+        p.f.clock.now += ms;
+        if (++sleeps === 1) {
+          p.f.replace(p.generation);
+          expect(await p.f.post("turn", p.token, { sessionName: SEAT, generation: p.generation })).toMatchObject({ status: 200 });
+          p.queue(); return;
+        }
+        expect(sleeps).toBe(2);
+        expect(p.f.bridge.status(p.f.seat.id, p.generation)).toMatchObject({ turn: { state: "user" } });
+        expect(p.f.bridge.queued(p.f.seat.id)).toHaveLength(1);
+        await p.f.post("arm", p.token, { sessionName: SEAT, generation: p.generation, hookEvent: "Stop" });
+      } } });
+      expect(sleeps).toBe(2); expect(p.output()).toBe("");
+    });
+    it(credential + ": a newer Stop arm wins over the pending SessionStart retry", async () => {
+      const p = pending(); let newerArm: unknown; let sleeps = 0;
+      const code = await hookScript.waiter({ hookEvent: "SessionStart", out: p.out, deps: { ...p.deps, sleep: async (ms: number) => {
+        p.f.clock.now += ms; expect(++sleeps).toBe(1); p.f.replace(p.generation); p.queue();
+        newerArm = (await p.f.post("arm", p.token, { sessionName: SEAT, generation: p.generation, hookEvent: "Stop" })).body.armId;
+      } } });
+      expect(code).toBe(0); expect(sleeps).toBe(1);
+      expect(p.calls.at(-1)!.response).toMatchObject({ stop: true });
+      expect(p.f.bridge.queued(p.f.seat.id)).toHaveLength(1);
+      expect(await p.f.post("poll", p.token, { sessionName: SEAT, generation: p.generation, armId: newerArm }))
+        .toMatchObject({ body: { action: "deliver" } });
+      expect(p.output()).toBe("");
+    });
+    it.each(["failed", "abandoned"])(credential + ": %s launch without a commit exhausts only the bounded retry", async () => {
+      const p = pending(); let sleeps = 0;
+      const code = await hookScript.waiter({ hookEvent: "SessionStart", out: p.out, deps: { ...p.deps, sleep: async (ms: number) => {
+        p.f.clock.now += ms; expect(++sleeps).toBeLessThanOrEqual(120);
+        // Both failure paths leave the reservation unregistered; this control deliberately never commits.
+      } } });
+      expect(code).toBe(0); expect(sleeps).toBe(120);
+      expect(p.f.bridge.preference(p.f.seat.id)?.armedGeneration).toBeNull();
+      expect(p.calls.every(c => c.route === "arm")).toBe(true); expect(p.output()).toBe("");
+    });
+    it(credential + ": both early hooks keep the later Stop boundary after commit", async () => {
+      const p = pending();
+      const post = (hookEvent: string, generationPending = false) => p.f.post("arm", p.token,
+        { sessionName: SEAT, generation: p.generation, hookEvent, generationPending, armId: "pending-" + hookEvent });
+      expect(await post("SessionStart")).toMatchObject({ status: 409, body: { retryAfterMs: 1000 } });
+      // A fast first turn can also end before the handover commits.
+      expect(await post("Stop")).toMatchObject({ status: 409, body: { retryAfterMs: 1000 } });
+      p.f.replace(p.generation);
+      expect(await post("SessionStart", true)).toMatchObject({ status: 200, body: { stop: true } });
+      const stopped = await post("Stop", true);
+      expect(stopped).toMatchObject({ status: 200, body: { armId: expect.any(String) } });
+      expect(stopped.body.stop).not.toBe(true);
+      p.queue();
+      expect(await p.f.post("poll", p.token, { sessionName: SEAT, generation: p.generation, armId: stopped.body.armId }))
+        .toMatchObject({ status: 200, body: { action: "deliver" } });
+    });
+    it(credential + ": Stop retry first still wins, and pending retries do not reorder first observations", async () => {
+      const p = pending();
+      const post = (hookEvent: string, generationPending = false) => p.f.post("arm", p.token,
+        { sessionName: SEAT, generation: p.generation, hookEvent, generationPending, armId: "pending-" + hookEvent });
+      expect((await post("SessionStart")).status).toBe(409);
+      expect((await post("Stop")).status).toBe(409);
+      // An older waiter's retry while still pending must not become the newest event.
+      expect((await post("SessionStart", true)).status).toBe(409);
+      p.f.replace(p.generation);
+      const stopped = await post("Stop", true);
+      expect(stopped.body).toMatchObject({ armId: "pending-Stop" });
+      expect((await post("SessionStart", true)).body).toMatchObject({ stop: true });
+      p.queue();
+      expect(await p.f.post("poll", p.token, { sessionName: SEAT, generation: p.generation, armId: stopped.body.armId }))
+        .toMatchObject({ body: { action: "deliver" } });
+    });
+    it(credential + ": a later pending prompt supersedes both boundaries until its real Stop", async () => {
+      const p = pending();
+      const post = (hookEvent: string, generationPending = false) => p.f.post("arm", p.token,
+        { sessionName: SEAT, generation: p.generation, hookEvent, generationPending, armId: "pending-" + hookEvent });
+      await post("SessionStart"); await post("Stop");
+      expect(await p.f.post("turn", p.token, { sessionName: SEAT, generation: p.generation }))
+        .toMatchObject({ status: 409 });
+      p.f.replace(p.generation);
+      expect((await post("SessionStart", true)).body).toMatchObject({ stop: true });
+      expect((await post("Stop", true)).body).toMatchObject({ stop: true });
+      expect(p.f.bridge.preference(p.f.seat.id)?.armedGeneration).toBeNull();
+      expect(p.f.bridge.status(p.f.seat.id, p.generation)).toMatchObject({ turn: { state: "unknown" } });
+      p.queue();
+      const currentStop = await p.f.post("arm", p.token, { sessionName: SEAT, generation: p.generation,
+        hookEvent: "Stop", armId: "current-Stop" });
+      expect(currentStop.body).toMatchObject({ armId: "current-Stop" });
+      expect(await p.f.post("poll", p.token, { sessionName: SEAT, generation: p.generation, armId: currentStop.body.armId }))
+        .toMatchObject({ body: { action: "deliver" } });
+    });
+    it(credential + ": losing pending order on daemon restart stays unknown until a fresh boundary", async () => {
+      const p = pending();
+      const post = (hookEvent: string, generationPending = false) => p.f.post("arm", p.token,
+        { sessionName: SEAT, generation: p.generation, hookEvent, generationPending, armId: "pending-" + hookEvent });
+      await post("SessionStart"); await post("Stop");
+      await p.f.post("turn", p.token, { sessionName: SEAT, generation: p.generation });
+      const restarted = p.f.restartBridge(); p.f.replace(p.generation);
+      const uncertain = await post("Stop", true);
+      expect(uncertain.body).toMatchObject({ armId: "pending-Stop" });
+      expect(restarted.status(p.f.seat.id, p.generation)).toMatchObject({ turn: { state: "unknown" } });
+      p.queue();
+      expect(await p.f.post("poll", p.token, { sessionName: SEAT, generation: p.generation, armId: uncertain.body.armId }))
+        .toMatchObject({ body: { action: "wait" } });
+      const current = await p.f.post("arm", p.token, { sessionName: SEAT, generation: p.generation, hookEvent: "Stop", armId: "current-Stop" });
+      expect(await p.f.post("poll", p.token, { sessionName: SEAT, generation: p.generation, armId: current.body.armId }))
+        .toMatchObject({ body: { action: "deliver" } });
+    });
+    it(credential + ": a registered same-generation SessionStart still replaces its prior waiter", async () => {
+      const p = pending(); p.f.replace(p.generation);
+      const prior = await p.f.post("arm", p.token, { sessionName: SEAT, generation: p.generation, hookEvent: "Stop", armId: "prior-Stop" });
+      const resumed = await p.f.post("arm", p.token, { sessionName: SEAT, generation: p.generation, hookEvent: "SessionStart", armId: "resumed-Start" });
+      expect(resumed.body).toMatchObject({ armId: "resumed-Start" });
+      expect(await p.f.post("poll", p.token, { sessionName: SEAT, generation: p.generation, armId: prior.body.armId }))
+        .toMatchObject({ body: { action: "superseded" } });
+    });
+    it(credential + ": pending metadata does not make a cold predecessor bridge live", async () => {
+      const p = pending();
+      await p.f.post("arm", INSTALL_TOKEN, armBody(p.f));
+      const cold = p.f.restartBridge();
+      const current = p.f.generation(p.f.seat.id);
+      const before = cold.status(p.f.seat.id, current);
+      expect(cold.live(p.f.seat.id)).toBe(false);
+      expect(await p.f.post("arm", p.token, { sessionName: SEAT, generation: p.generation,
+        hookEvent: "SessionStart", armId: "pending-Start" })).toMatchObject({ status: 409 });
+      expect(cold.status(p.f.seat.id, current)).toEqual(before);
+      expect(cold.live(p.f.seat.id)).toBe(false);
+    });
+    it(credential + ": a registered replaced generation is terminal without retry", async () => {
+      const p = pending(); p.f.replace(p.generation); p.f.replace();
+      expect(await hookScript.waiter({ hookEvent: "SessionStart", out: p.out, deps: { ...p.deps,
+        sleep: async () => { throw new Error("stale waiter retried"); } } })).toBe(0);
+      expect(p.calls).toHaveLength(1); expect(p.f.bridge.preference(p.f.seat.id)?.armedGeneration).toBeNull();
+    });
+    if (credential === "activity grant") it("a grant revoked while pending never arms", async () => {
+      const p = pending(); let sleeps = 0;
+      expect(await hookScript.waiter({ hookEvent: "Stop", out: p.out, deps: { ...p.deps, sleep: async (ms: number) => {
+        p.f.clock.now += ms; expect(++sleeps).toBe(1);
+        p.f.grants.revoke({ grantId: p.grant.grantId }, "handover failed"); p.f.replace(p.generation);
+      } } })).toBe(0);
+      expect(sleeps).toBe(1); expect(p.calls.at(-1)!.response).toMatchObject({ code: "activity_grant_revoked" });
+      expect(p.f.bridge.preference(p.f.seat.id)?.armedGeneration).toBeNull();
+    });
+  }
+  it("a precommit turn leaves the predecessor untouched; an unreadable ledger is not stale", async () => {
+    const f = fixture(); f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    await f.post("arm", INSTALL_TOKEN, armBody(f)); await f.post("turn", INSTALL_TOKEN, armBody(f));
+    const before = f.bridge.status(f.seat.id, f.generation(f.seat.id)), generation = f.sessions.reserveOccupantGeneration()!;
+    expect(await f.post("turn", INSTALL_TOKEN, { sessionName: SEAT, generation }))
+      .toMatchObject({ status: 409, body: { code: "hook_bridge_generation_pending" } });
+    expect(f.bridge.status(f.seat.id, f.generation(f.seat.id))).toEqual(before);
+    const spy = vi.spyOn(f.sessions, "isOccupantGenerationRegistered").mockImplementation(() => { throw new Error("unreadable ledger"); });
+    try {
+      expect(await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation, hookEvent: "SessionStart" }))
+        .toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    } finally { spy.mockRestore(); }
   });
 });

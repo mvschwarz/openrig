@@ -1,4 +1,5 @@
 import { parse as parseYaml } from "yaml";
+import { isClaudeJsonFragmentType } from "./types.js";
 import type {
   AgentSpec, ImportSpec, StartupBlock, StartupFile, StartupAction,
   LifecycleDefaults, AgentResources, ProfileSpec,
@@ -104,6 +105,9 @@ function validateLifecycle(raw: unknown, prefix: string): { errors: string[]; ad
   }
   if (obj["restore_policy"] !== undefined && !VALID_RESTORE_POLICIES.has(obj["restore_policy"] as string)) {
     errors.push(`${prefix}.restore_policy: must be one of ${[...VALID_RESTORE_POLICIES].join(", ")} (got "${obj["restore_policy"]}")`);
+  }
+  if (obj["keep_alive"] !== undefined && typeof obj["keep_alive"] !== "boolean") {
+    errors.push(`${prefix}.keep_alive: must be true or false (got ${JSON.stringify(obj["keep_alive"])})`);
   }
   return { errors, advisories };
 }
@@ -298,6 +302,11 @@ export function validateAgentSpec(raw: unknown): ValidationResult {
               if (!entries[i]!["type"] || typeof entries[i]!["type"] !== "string") {
                 errors.push(`resources.runtime_resources[${i}].type: required non-empty string`);
               }
+              const onRestore = entries[i]!["on_restore"];
+              if (onRestore !== undefined && onRestore !== "keep_saved"
+                  && (onRestore !== "follow_source" || entries[i]!["runtime"] !== "claude-code" || !isClaudeJsonFragmentType(entries[i]!["type"]))) {
+                advisories.push(`resources.runtime_resources[${i}].on_restore: follow_source is supported for Claude MCP and settings fragments; using "keep_saved"`);
+              }
             }
           }
         }
@@ -457,6 +466,9 @@ function normalizeLifecycle(raw: Record<string, unknown>): LifecycleDefaults {
     restorePolicy: raw["restore_policy"] !== undefined
       ? (raw["restore_policy"] as LifecycleDefaults["restorePolicy"])
       : undefined,
+    // #2940: absent stays absent at every level, the defaults one included (off is the resolver's default), so a spec
+    // without keep_alive normalizes exactly as before.
+    ...(typeof raw["keep_alive"] === "boolean" ? { keepAlive: raw["keep_alive"] } : {}),
   };
 }
 
@@ -488,6 +500,8 @@ function normalizeResources(raw: unknown): AgentResources {
       ? (obj["runtime_resources"] as Record<string, unknown>[]).map((r) => ({
           id: r["id"] as string, path: r["path"] as string,
           runtime: r["runtime"] as string, type: r["type"] as string,
+          ...(r["on_restore"] === "follow_source" && r["runtime"] === "claude-code" && isClaudeJsonFragmentType(r["type"])
+            ? { onRestore: "follow_source" as const } : {}),
         }))
       : [],
   };

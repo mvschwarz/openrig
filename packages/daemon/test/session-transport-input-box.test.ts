@@ -1119,8 +1119,6 @@ describe("transport.verify_input_box production wiring", () => {
       try { return await fn(); } finally { this.records.push({ site }); }
     }
   }
-  const pluginVendorUrl = "https://github.com/mvschwarz/openrig-plugins/releases/latest/download/openrig-core.tar.gz";
-
   it.each([
     ["W1 on", "1"],
     ["W2 off", "0"],
@@ -1137,8 +1135,7 @@ describe("transport.verify_input_box production wiring", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (url !== pluginVendorUrl) throw new Error(`unexpected startup fetch: ${url}`);
-      return new Response(null, { status: 404 });
+      throw new Error(`unexpected startup fetch: ${url}`);
     };
     let daemon: Awaited<ReturnType<typeof createDaemon>>;
     try {
@@ -1178,13 +1175,15 @@ describe("transport.verify_input_box production wiring", () => {
         // Off: today's transcript verdict, no box read, no pid read, no new stage.
         expect(result).toMatchObject({ verified: true, outcome: "delivered" });
         expect(between.filter((command) => !command.includes("list-panes"))).toEqual([]);
-        // After Enter only the existing post capture (the existing Claude recipient check reads the pid before the paste).
+        // After Enter: one look at the box (#14; this seat's hooks don't report, so it's the only look and no report is
+        // waited for), then the existing post capture (the existing Claude recipient check reads the pid before the paste).
         expect(commands.slice(enter + 1).map((command) => command.includes("capture-pane") ? "capture" : command.includes("#{pane_pid}") ? "pid" : "other"))
-          .toEqual(["capture"]);
+          .toEqual(["capture", "capture"]);
         expect(timer.records.map((record) => record.site)).toEqual([
           "session_transport.pre_capture",
           "session_transport.send_text",
           "session_transport.submit",
+          "session_transport.submit_confirm_capture",
           "session_transport.post_capture",
         ]);
         return;
@@ -1195,14 +1194,16 @@ describe("transport.verify_input_box production wiring", () => {
       expect(between.findLastIndex((command) => command.includes("list-panes"))).toBe(between.length - 1);
       expect(between.filter((command) => command.includes("capture-pane"))).toEqual([expect.stringMatching(/capture-pane -p -t \S+ -S -30$/)]);
       expect(between.filter((command) => command.includes("#{pane_pid}"))).toHaveLength(1);
+      // After Enter: #14's one look at the box (this seat's hooks don't report), then the post capture and the pid.
       const after = commands.slice(enter + 1);
       expect(after.map((command) => command.includes("capture-pane") ? "capture" : command.includes("#{pane_pid}") ? "pid" : "other"))
-        .toEqual(["capture", "pid"]);
+        .toEqual(["capture", "capture", "pid"]);
       expect(timer.records.map((record) => record.site)).toEqual([
         "session_transport.pre_capture",
         "session_transport.send_text",
         "session_transport.input_box_capture",
         "session_transport.submit",
+        "session_transport.submit_confirm_capture",
         "session_transport.post_capture",
         "session_transport.input_box_pane_pid",
       ]);

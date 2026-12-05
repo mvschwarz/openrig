@@ -12,6 +12,8 @@ import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { managedBlockBodyHash } from "../src/domain/managed-block-records.js";
+import { SeatActivityService } from "../src/domain/seat-activity-service.js";
+import { CODEX_ACTIVITY_RUNG_INVENTORY } from "../src/domain/activity-taxonomy.js";
 
 describe("SeatStatusService", () => {
   let db: Database.Database;
@@ -34,6 +36,38 @@ describe("SeatStatusService", () => {
     db.close();
   });
 
+  it("exposes the cached needs-input oracle without another pane read", () => {
+    const rig = rigRepo.createRig("hook-status");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "codex" });
+    const name = "worker@hook-status";
+    const session = sessionRegistry.registerSession(node.id, name);
+    sessionRegistry.updateStatus(session.id, "running");
+    const oracle = new SeatActivityService({ tmux: { readPaneLastActivity: async () => { throw new Error("no pane reads"); } } });
+    oracle.declareRungInventory({ seatNodeId: node.id, sessionName: name }, CODEX_ACTIVITY_RUNG_INVENTORY);
+    oracle.reportEvidence({ seatNodeId: node.id, sessionName: name, rung: "needs-input-chrome", sourceId: "test:current-menu",
+      seq: 1, observedAt: new Date().toISOString(), needsInput: { count: 1, reason: "hook_trust_gate" } });
+    expect(new SeatStatusService({ rigRepo, seatActivity: oracle }).getStatus(name)).toMatchObject({ ok: true, status: {
+      activityState: { display: "needs-input", needsInput: { count: 1, reason: "hook_trust_gate" } },
+    } });
+  });
+
+  it("reports a recorded standby only for the stopped session that owns the pane", () => {
+    const rig = rigRepo.createRig("standby-status");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "pi" });
+    const session = sessionRegistry.registerSession(node.id, "worker@standby-status");
+    sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: session.sessionName, tmuxPane: "%1" });
+    sessionRegistry.markIntentionallyStopped(session.id);
+    new EventBus(db).emit({ type: "session.stopped", rigId: rig.id, nodeId: node.id, sessionId: session.id,
+      sessionName: session.sessionName, operator: "daemon:seat-reaper", reason: "idle_reap", standbyPane: "$1|42|100|%1" });
+    expect(service.getStatus(session.sessionName)).toMatchObject({ ok: true, status: { session_status: "exited", standby_stopped: true } });
+
+    const resumed = sessionRegistry.registerSession(node.id, session.sessionName);
+    sessionRegistry.updateStatus(resumed.id, "running");
+    const status = service.getStatus(session.sessionName);
+    expect(status).toMatchObject({ ok: true, status: { session_status: "running" } });
+    expect(status.ok && status.status).not.toHaveProperty("standby_stopped");
+  });
+
   it("reads only the selected node input route and observes route changes", () => {
     const rig = rigRepo.createRig("routes");
     const node = rigRepo.addNode(rig.id, "worker", { runtime: "pi" });
@@ -46,6 +80,37 @@ describe("SeatStatusService", () => {
     expect(service.getStatus(session.sessionName)).toMatchObject({ ok: true, status: { inputRoute: "native" } });
     expect(graph).not.toHaveBeenCalled();
     graph.mockRestore();
+  });
+
+  it("#4003: names each seat's origin, launched or adopted, from its newest session", () => {
+    const rig = rigRepo.createRig("origins");
+    const launched = rigRepo.addNode(rig.id, "launched", { runtime: "claude-code" });
+    const adopted = rigRepo.addNode(rig.id, "adopted", { runtime: "claude-code" });
+    rigRepo.addNode(rig.id, "none", { runtime: "claude-code" });
+    const a = sessionRegistry.registerSession(launched.id, "launched@origins");
+    const b = sessionRegistry.registerClaimedSession(adopted.id, "adopted@origins");
+    expect(service.getStatus(a.sessionName)).toMatchObject({ ok: true, status: { origin: "launched" } });
+    expect(service.getStatus(b.sessionName)).toMatchObject({ ok: true, status: { origin: "claimed" } });
+    // A seat with no session yet has no origin to name.
+    expect(service.getStatus("none@origins")).toMatchObject({ ok: true, status: { origin: null } });
+  });
+
+  it("uses registration order for origin even after a wall-clock rollback", () => {
+    const rig = rigRepo.createRig("origin-clock");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "claude-code" });
+    const a = sessionRegistry.registerSession(node.id, "worker@origin-clock");
+    const b = sessionRegistry.registerClaimedSession(node.id, a.sessionName);
+    db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run("2030-01-01 00:00:00", a.id);
+    db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run("2020-01-01 00:00:00", b.id);
+    expect(service.getStatus(b.sessionName)).toMatchObject({ ok: true, status: { origin: "claimed" } });
+  });
+
+  it("reports an unreadable origin as unknown rather than launched", () => {
+    const rig = rigRepo.createRig("origin-unknown");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "claude-code" });
+    const session = sessionRegistry.registerSession(node.id, "worker@origin-unknown");
+    db.prepare("UPDATE sessions SET origin = 'unreadable' WHERE id = ?").run(session.id);
+    expect(service.getStatus(session.sessionName)).toMatchObject({ ok: true, status: { origin: null } });
   });
 
   it("does not attach a last tool, another actor's prompt or completed activity to a permission diagnostic", () => {
@@ -112,6 +177,40 @@ describe("SeatStatusService", () => {
     const observer = { recoverSeat: () => {}, observedCompaction: () => ({ stage: "compacting" as const, detail: owedRestore.detail }), getOwedRestore: () => owedRestore };
     const status = new SeatStatusService({ rigRepo, compactionEnforcer: observer }).getStatus(session.sessionName);
     expect(status.ok && status.status.compaction).toEqual({ stage: "compacting", detail: owedRestore.detail, owedRestore });
+  });
+
+  it("shows a managed attempt beside the observed count as context, never counted (#4219)", () => {
+    const rig = rigRepo.createRig("observed-status");
+    const node = rigRepo.addNode(rig.id, "writer", { runtime: "claude-code" });
+    const session = sessionRegistry.registerSession(node.id, "writer@observed-status");
+    sessionRegistry.updateStatus(session.id, "running");
+    const observer = { recoverSeat: () => {}, observedCompaction: () => ({ stage: "compacting" as const, detail: "being compacted: /compact was submitted" }),
+      getOwedRestore: () => ({ stage: "turn_boundary" as const, held: false, detail: "" }) };
+    const status = new SeatStatusService({ rigRepo, compactionEnforcer: observer }).getStatus(session.sessionName);
+    expect(status.ok && status.status.observed_compactions).toMatchObject({ status: "known", reader: "claude_session_start_compact",
+      occupants: [{ current: true, count: 0, unresolvedCount: 0, foreignCount: 0, observations: [] }],
+      managedAttemptContext: { stage: "compacting", detail: "being compacted: /compact was submitted", counted: false } });
+  });
+
+  it("a managed attempt beside a recorded observation leaves the count at one (#4219)", () => {
+    const rig = rigRepo.createRig("observed-count");
+    const node = rigRepo.addNode(rig.id, "writer", { runtime: "claude-code" });
+    const session = sessionRegistry.registerSession(node.id, "writer@observed-count");
+    sessionRegistry.updateStatus(session.id, "running");
+    db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'own-session' WHERE id = ?").run(session.id);
+    new AgentActivityStore({ db, eventBus: new EventBus(db) }).recordHookEvent({ runtime: "claude-code", sessionName: session.sessionName, hookEvent: "SessionStart",
+      subtype: "compact", occurredAt: "2026-04-24T12:00:00.000Z", generation: sessionRegistry.currentOccupantTenure(node.id)!.generationUuid, sessionId: "own-session" });
+    const read = (observer: unknown) => {
+      const status = new SeatStatusService({ rigRepo, compactionEnforcer: observer as never }).getStatus(session.sessionName);
+      return status.ok ? status.status.observed_compactions as any : null;
+    };
+    const idle = read({ recoverSeat: () => {}, observedCompaction: () => null, getOwedRestore: () => ({ stage: "turn_boundary", held: false, detail: "" }) });
+    const attempt = read({ recoverSeat: () => {}, observedCompaction: () => ({ stage: "preparing", detail: "preparing for a managed compaction" }),
+      getOwedRestore: () => ({ stage: "turn_boundary", held: false, detail: "" }) });
+    expect(idle.occupants[0]).toMatchObject({ current: true, count: 1 });
+    expect(idle.managedAttemptContext).toBeUndefined();
+    expect(attempt.occupants[0].count).toBe(1);
+    expect(attempt.managedAttemptContext).toMatchObject({ stage: "preparing", counted: false });
   });
 
   it("reports a confirmed missing current session as detached while preserving its registration", async () => {

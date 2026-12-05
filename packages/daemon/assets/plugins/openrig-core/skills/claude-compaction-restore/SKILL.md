@@ -111,6 +111,17 @@ You are about to lose every connection you have built. Spend this turn making th
    assignment (apart from a few known-safe variables), and an ask or deny rule still wins, so such a command can stop at
    an approval prompt, and OpenRig won't send `/compact` while it waits. If your world profile has a seat
    recap atom, it loads this recap, and an old recap would be served as if it were current.
+
+   In both the map summary and the recap, give each carried hold, constraint or decision that affects
+   the next work a source and the date you last verified it against that source. Keep the last-check
+   date separate from the decision date and the map date. Related claims can share a source and date.
+   Stable background can keep its existing references.
+
+   Prefix a claim carried forward without rereading its source with `UNVERIFIED:` in both places.
+   Keep its original source and dates. Write `unknown` for a missing source or date. The marker describes
+   the evidence's freshness. The governing source determines whether a hold applies. If a recheck finds
+   that a newer decision supersedes the carried one, put the newer decision and its source in the current
+   summary and recap, and link the earlier decision. Keep earlier maps and recaps as historical records.
 4. **Then write the connections.** Choose what this seat needs; these are examples, not a template:
    - **State:** rows you hold (id, state), branches and PR heads, the hold or release in force and who gave
      it, the mission and slice you work in.
@@ -166,8 +177,10 @@ is not a restore request.
 1. **Check for a hold first.** Read the restore request, the per-seat instruction file
    (`<OPENRIG_HOME>/compaction/post-compact-extra/<session>.md`, named after your full session, such as
    `dev-impl@my-rig` with `.md` added) when it exists, the newest row or message from whoever routes your work, and any hold
-   from the authority above them. A hold you verified as live, a release order or an operator's own restore map overrides
-   the default order below for the work it covers; do the unaffected work. Before any write, also run `rig whoami --json` and `rig queue whoami`.
+   from the authority above them. Read the records that govern the action too, including applicable policy,
+   mission decisions and per-seat instructions. A hold you verified as live, a release order or an operator's own
+   restore map overrides the default order below for the work it covers; do the unaffected work. Before any write, also run
+   `rig whoami --json` and `rig queue whoami`.
 2. **Name your class and state its read budget** before reading (see "Two restore classes"), with a
    checkpoint at each step below. The budget exists so that the restore leaves room for the work it was
    restored to do. Step 5 takes a high-context seat to its Tier 2 line; the extra sources under "Two restore classes" apply only
@@ -186,9 +199,12 @@ is not a restore request.
    request or compaction summary. Only when none names a path, look for the newest `RESTORE-MAP-*.md`
    in your seat folder. If the selected map points to an earlier map for context you need, read that too.
 5. **Read down the map's ranked list** to your class's tier line, reading exactly the parts each entry names.
-   Then check every row you hold (`rig queue show <id> --full --json`) and anything that may have changed since
-   the map was written: merged PRs, new rows, a new hold. The map records what was true when it was written;
-   current state still has to be derived.
+   Read the current queue for assigned work and blockers, within the scope you can actually see. Check
+   every row you hold (`rig queue show <id> --full --json`). Verify other facts that affect the next action,
+   such as a PR merge, and read the governing records even when the queue view is empty or partial.
+   A blocked row can outlive its reason. If the row and its governing record disagree, check with the
+   owner and use the usual queue procedure for any change. If a source you need is unreadable, record
+   the gap and ask its owner to resolve it. Keep the action that source governs pending, and continue the work it doesn't.
 6. **Use the packet and the JSONL as lookups**, not as reading lists: go to a specific line range when a
    specific question needs it. The packet's `restore-instructions.md` and `touched-files.md` help find
    things the map does not cover.

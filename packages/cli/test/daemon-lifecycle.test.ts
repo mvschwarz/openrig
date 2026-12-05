@@ -21,13 +21,15 @@ import {
   daemonNotRunningError,
   printDaemonNotRunning,
   daemonStatusGuard,
+  bearerChecksPhrase,
+  statusBearerChecks,
   STATE_FILE,
   LOG_FILE,
   OPENRIG_DIR,
   type LifecycleDeps,
   type DaemonState,
 } from "../src/daemon-lifecycle.js";
-import { archiveSpentReservation } from "../src/daemon-start-lock.js";
+import { acquireDaemonStartLock, archiveSpentReservation, markReservationRetained } from "../src/daemon-start-lock.js";
 
 afterEach(() => vi.useRealTimers());
 
@@ -103,6 +105,73 @@ describe("Daemon Lifecycle", () => {
     const deps = startableDeps({ exists: vi.fn((p: string) => p === STATE_FILE), readFile: vi.fn((p: string) => p === STATE_FILE ? JSON.stringify(state) : null), processLiveness: vi.fn(() => "dead") });
     await startDaemon({ port: 7433 }, deps);
     expect(deps.spawn).toHaveBeenCalledOnce();
+  });
+
+  describe("start over a stale daemon.json checks the launch port before spawning", () => {
+    const staleState: DaemonState = { pid: 999, port: 7433, db: "fixture.db", startedAt: "2026-01-01T00:00:00Z" };
+    const stale = (state: DaemonState = staleState): Partial<LifecycleDeps> => ({
+      exists: vi.fn((p: string) => p === STATE_FILE),
+      readFile: vi.fn((p: string) => p === STATE_FILE ? JSON.stringify(state) : null),
+    });
+
+    it("refuses when the recorded PID is dead and the port is held, and releases the reservation", async () => {
+      const recordChild = vi.fn();
+      const release = vi.fn();
+      const deps = startableDeps({ ...stale(), processLiveness: vi.fn(() => "dead"), isPortOccupied: vi.fn(async () => true), acquireStartLock: () => ({ recordChild, release }) });
+      const error = await startDaemon({ port: 7433, host: "127.0.0.2" }, deps).catch((e) => e as Error);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toMatch(/EADDRINUSE.*port 7433/);
+      expect(error.message).toContain("--port <unused-port>");
+      expect(deps.isPortOccupied).toHaveBeenCalledWith("127.0.0.2", 7433);
+      expect(deps.spawn).not.toHaveBeenCalled();
+      expect(deps.mkdirp).not.toHaveBeenCalled();
+      expect(deps.openForAppend).not.toHaveBeenCalled();
+      expect(deps.writeFile).not.toHaveBeenCalled();
+      expect(recordChild).not.toHaveBeenCalled();
+      expect(release).toHaveBeenCalledWith(false);
+    });
+
+    it("refuses when the recorded PID is alive but not an OpenRig daemon (refused probe) and the launch port is held", async () => {
+      // The recorded daemon was on another port; something else now holds the one this start binds.
+      const deps = startableDeps({
+        ...stale({ ...staleState, port: 7999 }),
+        processLiveness: vi.fn(() => "alive"),
+        fetch: vi.fn(async () => { throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" }); }),
+        isPortOccupied: vi.fn(async () => true),
+      });
+      await expect(startDaemon({ port: 7433 }, deps)).rejects.toThrow(/EADDRINUSE.*port 7433/);
+      expect(deps.fetch).toHaveBeenCalledWith("http://127.0.0.1:7999/healthz");
+      expect(deps.isPortOccupied).toHaveBeenCalledWith("127.0.0.1", 7433);
+      expect(deps.spawn).not.toHaveBeenCalled();
+      expect(deps.mkdirp).not.toHaveBeenCalled();
+      expect(deps.openForAppend).not.toHaveBeenCalled();
+    });
+
+    it("refuses on a real held loopback port when the recorded PID is dead", async () => {
+      const listener = createServer();
+      await new Promise<void>((resolve, reject) => {
+        listener.once("error", reject);
+        listener.listen(0, "127.0.0.1", resolve);
+      });
+      try {
+        const port = (listener.address() as { port: number }).port;
+        const deps = startableDeps({ ...stale({ ...staleState, port }), processLiveness: vi.fn(() => "dead"), isPortOccupied: realDeps().isPortOccupied });
+        await expect(startDaemon({ port }, deps)).rejects.toThrow(/EADDRINUSE/);
+        expect(deps.spawn).not.toHaveBeenCalled();
+        expect(deps.mkdirp).not.toHaveBeenCalled();
+        expect(listener.listening).toBe(true);
+      } finally {
+        await new Promise<void>((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
+      }
+    });
+
+    it("checks the launch address once and starts when the recorded PID is dead and the port is free", async () => {
+      const deps = startableDeps({ ...stale(), processLiveness: vi.fn(() => "dead") });
+      await startDaemon({ port: 7433 }, deps);
+      expect(deps.isPortOccupied).toHaveBeenCalledOnce();
+      expect(deps.isPortOccupied).toHaveBeenCalledWith("127.0.0.1", 7433);
+      expect(deps.spawn).toHaveBeenCalledOnce();
+    });
   });
 
   it("does not signal or remove state when recorded process liveness is unknown", async () => {
@@ -387,6 +456,33 @@ describe("Daemon Lifecycle", () => {
     expect(state.startedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
+  // `rig daemon start --port 0` gave the child port 0 and probed :0, so it never saw its own child ready and kept the
+  // start reservation, while the child listened on a port nothing recorded.
+  it("start: port 0 uses one free port for the child, the readiness probe and daemon.json", async () => {
+    const pickFreePort = vi.fn(async () => 41234);
+    const deps = startableDeps({ pickFreePort });
+    const result = await startDaemon({ port: 0, db: "test.sqlite" }, deps);
+
+    expect(pickFreePort).toHaveBeenCalledWith("127.0.0.1");
+    const [, , opts] = (deps.spawn as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(opts.env.OPENRIG_PORT).toBe("41234");
+    expect(deps.fetch).toHaveBeenCalledWith("http://127.0.0.1:41234/healthz");
+    expect((deps.fetch as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[0])).not.toContainEqual(expect.stringContaining(":0/"));
+    expect(result.port).toBe(41234);
+    expect(writtenState(deps).port).toBe(41234);
+  });
+
+  it("start: port 0 without an injected picker gets a free port from the OS", async () => {
+    const deps = startableDeps();
+    const result = await startDaemon({ port: 0, db: "test.sqlite" }, deps);
+
+    expect(result.port).toBeGreaterThan(0);
+    const [, , opts] = (deps.spawn as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(opts.env.OPENRIG_PORT).toBe(String(result.port));
+    expect(deps.fetch).toHaveBeenCalledWith(`http://127.0.0.1:${result.port}/healthz`);
+    expect(writtenState(deps).port).toBe(result.port);
+  });
+
   // Test 4: start already running -> error
   it("start: already running -> throws error", async () => {
     const deps = mockDeps({
@@ -442,6 +538,19 @@ describe("Daemon Lifecycle", () => {
     expect(deps.kill).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["resets the connection", Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })],
+    ["is blocked", Object.assign(new Error("connect EPERM"), { code: "EPERM" })],
+  ])("start: a no-state probe that %s on an occupied port refuses before any initialization", async (_case, failure) => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const deps = mockDeps({ fetch: vi.fn(async () => { throw failure; }), isPortOccupied: vi.fn(async () => true) });
+    const outcome = await startDaemon({ port: 17433, host: "127.0.0.2" }, deps).catch((error) => error as Error);
+    expect((outcome as Error).message).toMatch(/EADDRINUSE.*port 17433/);
+    expect(deps.isPortOccupied).toHaveBeenCalledWith("127.0.0.2", 17433);
+    expect(deps.spawn).not.toHaveBeenCalled();
+    expect(deps.openForAppend).not.toHaveBeenCalled();
+  });
+
   it("start: an immediate connection refusal does not bind-probe the port", async () => {
     const deps = startableDeps();
     await startDaemon({}, deps);
@@ -494,6 +603,32 @@ describe("Daemon Lifecycle", () => {
     expect(error.message).toContain("--port <unused-port>");
     expect(deps.writeFile).not.toHaveBeenCalledWith(STATE_FILE, expect.anything());
     expect(deps.kill).not.toHaveBeenCalled();
+  });
+
+  it("start: a child that exits with the daemon's listen-failure line reports that line", async () => {
+    vi.useFakeTimers();
+    let log = "Earlier daemon log\n";
+    const child = Object.assign(new EventEmitter(), { pid: 12345, exitCode: null as number | null, signalCode: null, unref: vi.fn() });
+    const deps = mockDeps({
+      fetch: vi.fn().mockRejectedValue(new Error("refused")),
+      readFile: vi.fn((p: string) => p === LOG_FILE ? log : null),
+      spawn: vi.fn(() => {
+        setTimeout(() => {
+          log += "OPENRIG_LISTEN_FAILED EADDRNOTAVAIL 100.64.0.9:7433 listen EADDRNOTAVAIL: address not available 100.64.0.9:7433\n";
+          child.exitCode = 69;
+          child.emit("exit", 69, null);
+        }, 1);
+        return child as unknown as ChildProcess;
+      }),
+    });
+    const pending = startDaemon({ port: 7433 }, deps).catch((error) => error as Error);
+    await vi.runAllTimersAsync();
+    const error = await pending;
+
+    expect(error.message).toMatch(/exited before startup completed \(code 69/);
+    expect(error.message).toContain("OPENRIG_LISTEN_FAILED EADDRNOTAVAIL 100.64.0.9:7433 listen EADDRNOTAVAIL: address not available 100.64.0.9:7433");
+    expect(error.message).not.toContain("See ");
+    expect(deps.writeFile).not.toHaveBeenCalledWith(STATE_FILE, expect.anything());
   });
 
   it("start reports the current child's database-conflict stop and one-start remedy", async () => {
@@ -1569,6 +1704,10 @@ describe("startDaemon env sanitization", () => {
 });
 
 describe("buildDaemonEnv", () => {
+  it("tells the child this launcher publishes daemon.json, so the daemon doesn't publish its own (#4101)", () => {
+    expect(buildDaemonEnv({}, { port: 7433, db: "/tmp/test.db" })["OPENRIG_DAEMON_STATE_BY_LAUNCHER"]).toBe("1");
+  });
+
   it("preserves only CODEX_HOME because it is topology/config-root state", () => {
     const result = buildDaemonEnv({
       CODEX_HOME: "/Users/tester/.codex-custom",
@@ -2281,6 +2420,7 @@ describe("#3315 — stop: unpublished start-reservation child", () => {
         pid === CHILD && opts.token !== null ? opts.token ?? "linux:777" : undefined),
       pidNamespace: () => (opts.pidNamespace === null ? undefined : opts.pidNamespace ?? "host"),
       releaseStartReservation: vi.fn(archiveSpentReservation),
+      retainStartReservation: vi.fn(markReservationRetained),
       sleep: async () => {},
       kill: vi.fn((pid: number) => {
         signalled = true;
@@ -2322,11 +2462,15 @@ describe("#3315 — stop: unpublished start-reservation child", () => {
     expect(await stop(deps)).toBe("stopped");
     expect(deps.kill).toHaveBeenCalledTimes(1);
     expect(deps.kill).toHaveBeenCalledWith(CHILD, "SIGTERM");
-    expect(deps.releaseStartReservation).toHaveBeenCalledWith(lockFile(), raw);
     expect(fs.existsSync(lockFile())).toBe(false);
     const archived = fs.readdirSync(home).filter((name) => name.startsWith("daemon-start.lock.stopped-"));
     expect(archived).toHaveLength(1);
-    expect(fs.readFileSync(path.join(home, archived[0]!), "utf8")).toBe(raw);
+    // The archive is the reservation stop read, with the mark it set before the signal,
+    // and the release names that same text.
+    const archivedText = fs.readFileSync(path.join(home, archived[0]!), "utf8");
+    expect(archivedText.startsWith(raw)).toBe(true);
+    expect(JSON.parse(archivedText.slice(raw.length))).toMatchObject({ retainedBy: "stop", reason: "stopping" });
+    expect(deps.releaseStartReservation).toHaveBeenCalledWith(lockFile(), archivedText);
   });
 
   it("stops the child when the listener answers with the child's own PID", async () => {
@@ -2519,6 +2663,142 @@ describe("#3315 — stop: unpublished start-reservation child", () => {
     expect(fs.existsSync(lockFile())).toBe(true);
   });
 
+  it("a reservation stop retained after a shutdown it couldn't verify keeps a later start refused, though both PIDs are gone", async () => {
+    // The start's same-boot check, as realDeps passes it: this boot, this shell's namespace, both PIDs dead.
+    const nextStart = () => acquireDaemonStartLock(home, { bootId: "boot-A", bootedAtMs: Date.parse(STARTED_AT) - 60_000, processLiveness: () => "dead", pidNamespace: "host" });
+    const timedOut = (pid: number) => JSON.stringify({ ...JSON.parse(cleanReceipt(pid)), outcome: "timed-out", phase: "drain" });
+    for (const [receipt, reason] of [[timedOut, "incomplete-shutdown"], [null, "no-receipt"]] as const) {
+      const deps = reservedDeps({ receipt });
+      const raw = validLock();
+      const outcome = (await stop(deps)) as Error;
+      expect(outcome).toBeInstanceOf(Error);
+      expect(outcome.message).toMatch(/start reservation retained/);
+      const kept = fs.readFileSync(lockFile(), "utf8");
+      expect(kept.startsWith(raw)).toBe(true);
+      expect(kept.slice(raw.length).trim().split("\n").map((line) => JSON.parse(line).reason)).toEqual(["stopping", reason]);
+      expect(() => nextStart()).toThrow(/already reserved/);
+      expect(fs.readdirSync(home).filter((name) => name.startsWith("daemon-start.lock."))).toEqual([]);
+      fresh();
+    }
+  });
+
+  it("a start that runs while stop verifies the shutdown refuses, though both PIDs are already gone", async () => {
+    const deps = reservedDeps({ receipt: null });
+    const kill = deps.kill;
+    let during: unknown;
+    deps.kill = vi.fn((pid: number, signal: string) => {
+      const sent = kill(pid, signal);
+      // The child is gone and the launcher is dead; stop hasn't verified anything yet.
+      try { acquireDaemonStartLock(home, { bootId: "boot-A", bootedAtMs: Date.parse(STARTED_AT) - 60_000, processLiveness: () => "dead", pidNamespace: "host" }); } catch (error) { during = error; }
+      return sent;
+    });
+    expect((await stop(deps)) as Error).toBeInstanceOf(Error);
+    expect((during as Error).message).toMatch(/already reserved/);
+    expect(fs.existsSync(lockFile())).toBe(true);
+  });
+
+  describe("the stopping mark that couldn't be written", () => {
+    const startNow = () => acquireDaemonStartLock(home, { bootId: "boot-A", bootedAtMs: Date.parse(STARTED_AT) - 60_000, processLiveness: () => "dead", pidNamespace: "host" });
+    const warned = () => vi.mocked(console.warn).mock.calls.map((call) => String(call[0]));
+
+    it("an ordinary write failure doesn't refuse: the stop goes on, says why, and no start archives it while it verifies", async () => {
+      const deps = reservedDeps();
+      const write = fs.writeSync;
+      const failing = vi.spyOn(fs, "writeSync").mockImplementation(((fd: number, data: unknown, ...rest: unknown[]) => {
+        if (typeof data === "string" && data.includes('"retainedBy"')) throw Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
+        return (write as (...args: unknown[]) => number)(fd, data, ...rest);
+      }) as typeof fs.writeSync);
+      // The child is gone and the launcher is dead, and no mark is there: a start tried at the signal and while stop
+      // checks the listener, before it has verified anything.
+      const during: unknown[] = [];
+      const tryStart = () => { try { startNow().release(); during.push("started"); } catch (error) { during.push(error); } };
+      const kill = deps.kill, fetch = deps.fetch;
+      let signalled = false;
+      deps.kill = vi.fn((pid: number, signal: string) => { const sent = kill(pid, signal); signalled = true; tryStart(); return sent; });
+      deps.fetch = vi.fn(async (...args: Parameters<LifecycleDeps["fetch"]>) => {
+        if (signalled) tryStart();
+        return fetch(...args);
+      }) as LifecycleDeps["fetch"];
+      try {
+        expect(await stop(deps)).toBe("stopped");
+      } finally {
+        failing.mockRestore();
+      }
+      expect(deps.kill).toHaveBeenCalledTimes(1);
+      expect(deps.kill).toHaveBeenCalledWith(CHILD, "SIGTERM");
+      expect(during.length).toBeGreaterThanOrEqual(2);
+      for (const outcome of during) expect((outcome as Error).message).toMatch(/already reserved/);
+      expect(warned()).toContainEqual(expect.stringMatching(/the "stopping" mark was not written: the write failed \(EIO\); stop checked the child again and goes on/));
+      expect(fs.existsSync(lockFile())).toBe(false);
+      expect(fs.readdirSync(home).filter((name) => name.includes(".claim-"))).toEqual([]);
+    });
+
+    it("a reservation that really changed before the mark still refuses, and says how; no signal", async () => {
+      const deps = reservedDeps();
+      const retain = deps.retainStartReservation!;
+      deps.retainStartReservation = vi.fn((file: string, raw: string, reason: string) => {
+        // The path now names another child.
+        fs.writeFileSync(`${file}.next`, header() + childRecord({ childPid: CHILD + 1 }));
+        fs.renameSync(`${file}.next`, file);
+        return retain(file, raw, reason);
+      });
+      await expectRefused(deps, /the reservation changed while stop was checking it: its content changed; no signal sent\.$/);
+      expect(fs.readFileSync(lockFile(), "utf8")).toBe(header() + childRecord({ childPid: CHILD + 1 }));
+      expect(fs.readdirSync(home).filter((name) => name.includes(".claim-"))).toEqual([]);
+    });
+
+    it("a claim left by an interrupted operation doesn't refuse the stop for good: it goes on and names the claim", async () => {
+      const deps = reservedDeps();
+      const claim = `${lockFile()}.claim-${fs.statSync(lockFile()).ino}`;
+      fs.linkSync(lockFile(), claim);
+      expect(await stop(deps)).toBe("stopped");
+      expect(deps.kill).toHaveBeenCalledTimes(1);
+      expect(deps.kill).toHaveBeenCalledWith(CHILD, "SIGTERM");
+      expect(warned()).toContainEqual(expect.stringContaining(`the "stopping" mark was not written: the claim file ${claim} is present`));
+      // The claim isn't this stop's to remove: it stays, so the reservation does too, and stop says it wasn't released.
+      expect(fs.existsSync(claim)).toBe(true);
+      expect(warned()).toContainEqual(expect.stringMatching(/was not released/));
+    });
+
+    it("a claim that can't be taken (a link error other than EEXIST) is an I/O failure: the stop goes on and says what failed", async () => {
+      const deps = reservedDeps();
+      const link = fs.linkSync;
+      const failing = vi.spyOn(fs, "linkSync").mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
+        if (String(to).includes(".claim-")) throw Object.assign(new Error("EPERM: operation not permitted, link"), { code: "EPERM" });
+        return link(from, to);
+      }) as typeof fs.linkSync);
+      try {
+        expect(await stop(deps)).toBe("stopped");
+      } finally {
+        failing.mockRestore();
+      }
+      expect(deps.kill).toHaveBeenCalledTimes(1);
+      expect(deps.kill).toHaveBeenCalledWith(CHILD, "SIGTERM");
+      expect(warned()).toContainEqual(expect.stringMatching(/the "stopping" mark was not written: the claim on it couldn't be taken \(EPERM\); stop checked the child again and goes on/));
+    });
+
+    it("a claim held by a removal in progress, which only follows a dead child, refuses on the second look: no signal", async () => {
+      const liveness: Record<number, "alive" | "dead" | "unknown"> = {};
+      const deps = reservedDeps({ liveness });
+      fs.linkSync(lockFile(), `${lockFile()}.claim-${fs.statSync(lockFile()).ino}`);
+      const retain = deps.retainStartReservation!;
+      deps.retainStartReservation = vi.fn((file: string, raw: string, reason: string) => {
+        const mark = retain(file, raw, reason);
+        liveness[CHILD] = "dead"; // the remover saw the child gone
+        return mark;
+      });
+      await expectRefused(deps, /child PID \d+ is absent after the stopping mark; no signal sent\.$/);
+    });
+  });
+
+  it("a later stop still reads a reservation an earlier stop retained, and releases it after a clean shutdown", async () => {
+    fs.writeFileSync(lockFile(), validLock() + JSON.stringify({ retainedBy: "stop", reason: "no-receipt", at: NOW.toISOString() }) + "\n");
+    const deps = reservedDeps({ lock: null });
+    expect(await stop(deps)).toBe("stopped");
+    expect(deps.kill).toHaveBeenCalledWith(CHILD, "SIGTERM");
+    expect(fs.existsSync(lockFile())).toBe(false);
+  });
+
   it("stopped, but a reservation that changed before its release is left in place", async () => {
     const deps = reservedDeps();
     deps.releaseStartReservation = vi.fn((file: string, raw: string) => {
@@ -2544,10 +2824,359 @@ describe("#3315 — stop: unpublished start-reservation child", () => {
   });
 });
 
+// ===================================================================
+// #3953 — stop with no daemon.json and no start reservation stop can act on (none, or an older CLI's whose launcher is
+// gone): the daemon is identified as the daemon identifies a database's holder: its listener names its PID, and that
+// PID writes this home's daemon.log on stdout and stderr. Every pid is fictional; kill is a vi.fn and liveness is
+// simulated, so no real process is signalled.
+// ===================================================================
+describe("#3953 — stop: a live daemon whose record is missing", () => {
+  const DAEMON = 6262;
+  const LAUNCHER = 4242;
+  const ENDPOINT = "http://127.0.0.1:7433";
+  const receiptPath = path.join(path.dirname(STATE_FILE), "daemon-shutdown.json");
+  let home: string;
+  let savedUrl: string | undefined;
+
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "stop-unrecorded-"));
+    savedUrl = process.env["OPENRIG_URL"];
+    process.env["OPENRIG_URL"] = ENDPOINT;
+    vi.useFakeTimers({ now: new Date("2026-11-25T21:00:00.000Z") });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    fs.rmSync(home, { recursive: true, force: true });
+    if (savedUrl !== undefined) process.env["OPENRIG_URL"] = savedUrl;
+    else delete process.env["OPENRIG_URL"];
+  });
+
+  const lockFile = () => path.join(home, "daemon-start.lock");
+  /** An older CLI's reservation: a launcher record, then a child record with no identity. */
+  const olderLock = () => JSON.stringify({ launcherPid: LAUNCHER, startedAt: "2026-11-20T10:37:00.000Z" }) + "\n" + JSON.stringify({ childPid: DAEMON }) + "\n";
+
+  function unrecordedDeps(opts: {
+    /** The listener's body before the signal (default: this daemon's PID); after the signal it refuses. */
+    answers?: unknown;
+    /** The listener before the signal: answers (default), refuses, or never answers. */
+    listener?: "answers" | "refused" | "hangs";
+    /** Whether the answering PID writes this home's log; null = this CLI has no such probe. */
+    writes?: boolean | { failure: string } | null;
+    lock?: string;
+    alive?: number[];
+    exits?: boolean;
+    receipt?: boolean;
+    unreadableState?: boolean;
+  } = {}): LifecycleDeps {
+    if (opts.lock) fs.writeFileSync(lockFile(), opts.lock);
+    const alive = new Set(opts.alive ?? [DAEMON]);
+    let signalled = false;
+    let receipt: string | null = null;
+    const underHome = (p: string) => p.startsWith(home + path.sep) && fs.existsSync(p);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    return mockDeps({
+      homeDir: home,
+      exists: vi.fn((p: string) => (opts.unreadableState && p === STATE_FILE) || underHome(p)),
+      readFile: vi.fn((p: string) => {
+        if (p === receiptPath) return receipt;
+        if (opts.unreadableState && p === STATE_FILE) return "{not json";
+        return underHome(p) ? fs.readFileSync(p, "utf8") : null;
+      }),
+      isProcessAlive: vi.fn((pid: number) => alive.has(pid)),
+      processLiveness: vi.fn((pid: number) => (alive.has(pid) ? "alive" : "dead")),
+      ...(opts.writes === null ? {} : {
+        writesOutputTo: vi.fn((pid: number, file: string) => typeof opts.writes === "object" ? opts.writes
+          : pid === DAEMON && file === LOG_FILE && (opts.writes ?? true)),
+      }),
+      kill: vi.fn((pid: number) => {
+        signalled = true;
+        if (opts.exits !== false) { alive.delete(pid); if (opts.receipt !== false) receipt = cleanReceipt(pid); }
+        return true;
+      }),
+      fetch: vi.fn(async () => {
+        if (signalled || opts.listener === "refused") throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+        if (opts.listener === "hangs") return neverFetch();
+        return { ok: true, json: async () => (opts.answers === undefined ? { pid: DAEMON } : opts.answers) };
+      }),
+    });
+  }
+
+  async function stop(deps: LifecycleDeps): Promise<"stopped" | "no-target" | Error> {
+    const outcome = stopDaemon(deps).catch((e: Error) => e);
+    await vi.runAllTimersAsync();
+    return outcome;
+  }
+
+  async function expectRefused(deps: LifecycleDeps, reason: RegExp): Promise<string> {
+    const outcome = await stop(deps);
+    expect(outcome).toBeInstanceOf(Error);
+    const message = (outcome as Error).message;
+    expect(message).toMatch(/^Daemon state is missing — cannot stop safely\. Checked \S+; listener (unavailable|responding)\./);
+    expect(message).toMatch(reason);
+    expect(deps.kill).not.toHaveBeenCalled();
+    return message;
+  }
+
+  it("stops the live daemon its listener and this home's log both name: one SIGTERM, a clean receipt, and a note saying how it was identified", async () => {
+    const deps = unrecordedDeps();
+    expect(await stop(deps)).toBe("stopped");
+    expect(deps.kill).toHaveBeenCalledTimes(1);
+    expect(deps.kill).toHaveBeenCalledWith(DAEMON, "SIGTERM");
+    expect(deps.writesOutputTo).toHaveBeenCalledWith(DAEMON, LOG_FILE);
+    expect(console.warn).toHaveBeenCalledWith(`daemon.json was missing, so this stop identified the daemon: PID ${DAEMON} answered ${ENDPOINT}/healthz with its PID and writes ${LOG_FILE}. It stopped cleanly; 'rig daemon start' records a new daemon.json.`);
+    expect(deps.removeFile).not.toHaveBeenCalled();
+  });
+
+  it("checks the identified PID again just before the signal, and sends none when it no longer writes this home's log", async () => {
+    const deps = unrecordedDeps();
+    // Identified a moment ago; by the signal, that PID belongs to a process that writes elsewhere.
+    vi.mocked(deps.writesOutputTo!).mockReturnValueOnce(true).mockReturnValueOnce(false);
+    const outcome = await stop(deps);
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toBe(`Cannot stop safely: PID ${DAEMON} no longer shows as writing ${LOG_FILE}; no signal sent, no daemon.json was recorded.`);
+    expect(deps.writesOutputTo).toHaveBeenCalledTimes(2);
+    expect(deps.kill).not.toHaveBeenCalled();
+  });
+
+  it("a listener that sends its headers and stalls before the body isn't identified: the read is bounded, aborted, and nothing is signalled", async () => {
+    const deps = unrecordedDeps();
+    const signals: AbortSignal[] = [];
+    vi.mocked(deps.fetch).mockImplementation(async (_url: string, init?: { signal?: AbortSignal }) => {
+      if (init?.signal) signals.push(init.signal);
+      return { ok: true, json: () => new Promise<unknown>(() => {}) };
+    });
+    const outcome = await stop(deps);
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toMatch(/Not identified as this home's daemon: the listener at \S+ gave no readable answer \(healthz probe timed out for \S+\); no signal sent\.$/);
+    expect(signals.length).toBeGreaterThan(0);
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    expect(deps.kill).not.toHaveBeenCalled();
+  });
+
+  it("a check just before the signal that can't read stops the daemon as identified, and the report says the check couldn't read", async () => {
+    const deps = unrecordedDeps();
+    vi.mocked(deps.writesOutputTo!).mockReturnValueOnce(true).mockReturnValueOnce({ failure: "lsof timed out" });
+    expect(await stop(deps)).toBe("stopped");
+    expect(deps.kill).toHaveBeenCalledTimes(1);
+    expect(deps.kill).toHaveBeenCalledWith(DAEMON, "SIGTERM");
+    expect(console.warn).toHaveBeenCalledWith(`daemon.json was missing, so this stop identified the daemon: PID ${DAEMON} answered ${ENDPOINT}/healthz with its PID and writes ${LOG_FILE}; whether it still writes ${LOG_FILE} couldn't be read again just before the signal (lsof timed out), so it was signalled as identified. It stopped cleanly; 'rig daemon start' records a new daemon.json.`);
+  });
+
+  it("a daemon that exits on its own before the signal isn't signalled, and its stop is judged as one that already exited", async () => {
+    const deps = unrecordedDeps();
+    vi.mocked(deps.writesOutputTo!).mockReturnValueOnce(true).mockImplementationOnce(() => {
+      // It exits cleanly between identification and the check: no process, a clean receipt, a refusing listener.
+      vi.mocked(deps.isProcessAlive).mockReturnValue(false);
+      vi.mocked(deps.readFile).mockImplementation((p: string) => (p === receiptPath ? cleanReceipt(DAEMON) : null));
+      vi.mocked(deps.fetch!).mockRejectedValue(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }));
+      return false;
+    });
+    expect(await stop(deps)).toBe("stopped");
+    expect(deps.writesOutputTo).toHaveBeenCalledTimes(2);
+    expect(deps.kill).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalledWith(`daemon.json was missing, so this stop identified the daemon: PID ${DAEMON} answered ${ENDPOINT}/healthz with its PID and writes ${LOG_FILE}. It stopped cleanly; 'rig daemon start' records a new daemon.json.`);
+  });
+
+  it("never chooses a process that only owns the port: a listener whose PID doesn't write this home's log is refused", async () => {
+    const message = await expectRefused(unrecordedDeps({ answers: { pid: 999 } }),
+      /Not identified as this home's daemon: the listener at \S+ is PID 999, which doesn't write \S+daemon\.log, so it isn't shown to be this home's daemon; no signal sent\.$/);
+    expect(message).not.toMatch(/stopped/);
+    await expectRefused(unrecordedDeps({ writes: false }), /is PID 6262, which doesn't write/);
+  });
+
+  it("a listener that names no PID, or a process whose files can't be read, refuses and says why", async () => {
+    await expectRefused(unrecordedDeps({ answers: {} }), /the listener at \S+ names no PID; no signal sent\.$/);
+    await expectRefused(unrecordedDeps({ writes: { failure: "lsof isn't installed" } }), /whether PID 6262 writes \S+ couldn't be read \(lsof isn't installed\)/);
+    await expectRefused(unrecordedDeps({ writes: null }), /this CLI can't read which file a process writes/);
+  });
+
+  it("an older CLI's reservation whose launcher is gone doesn't block the identification; one whose launcher is alive (a start in progress) does", async () => {
+    const stale = unrecordedDeps({ lock: olderLock() });
+    expect(await stop(stale)).toBe("stopped");
+    expect(stale.kill).toHaveBeenCalledWith(DAEMON, "SIGTERM");
+    // Both PIDs it names are gone now: the next start archives it, as it archives any abandoned reservation.
+    expect(fs.existsSync(lockFile())).toBe(true);
+    fs.rmSync(lockFile());
+    const starting = await expectRefused(unrecordedDeps({ lock: olderLock(), alive: [DAEMON, LAUNCHER] }),
+      /records no child identity .*; launcher PID 4242 is alive, so a start may be in progress; no signal sent\./);
+    expect(starting).not.toMatch(/Not identified/);
+  });
+
+  it("a reservation stop can't act on for any other reason is never bypassed", async () => {
+    const lock = JSON.stringify({ launcherPid: LAUNCHER, startedAt: "2026-11-20T10:37:00.000Z", bootId: "boot-A" }) + "\n"
+      + JSON.stringify({ childPid: DAEMON, startToken: "lstart:x", pidNamespace: "host", host: "127.0.0.1", port: 7433 }) + "\n";
+    const message = await expectRefused(unrecordedDeps({ lock }), /boot ID/);
+    expect(message).not.toMatch(/Not identified/);
+  });
+
+  it("an unreadable daemon.json is never bypassed", async () => {
+    const deps = unrecordedDeps({ unreadableState: true });
+    const message = await expectRefused(deps, /listener responding\.$/);
+    expect(deps.writesOutputTo).not.toHaveBeenCalled();
+    expect(message).not.toMatch(/Not identified/);
+  });
+
+  it("a listener that doesn't answer in time (a wedge) isn't identified; no listener is still no-target", async () => {
+    const wedged = unrecordedDeps({ listener: "hangs" });
+    await expectRefused(wedged, /listener unavailable\.$/);
+    expect(wedged.writesOutputTo).not.toHaveBeenCalled();
+    const none = unrecordedDeps({ listener: "refused" });
+    expect(await stop(none)).toBe("no-target");
+    expect(none.kill).not.toHaveBeenCalled();
+    expect(none.writesOutputTo).not.toHaveBeenCalled();
+  });
+
+  it("an identified daemon that doesn't exit, or exits with no matching receipt, is reported without claiming a state file", async () => {
+    const stuck = await stop(unrecordedDeps({ exits: false })) as Error;
+    expect(stuck.message).toMatch(/^Daemon did not exit after SIGTERM within \d+ms; targeted \S+; checked \S+; PID 6262 present; listener \w+; SIGTERM requested at \S+; no daemon\.json was recorded\.$/);
+    const silent = await stop(unrecordedDeps({ receipt: false })) as Error;
+    expect(silent.message).toMatch(/drain completion unverified \(no matching shutdown receipt\); no daemon\.json was recorded\./);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("#3953 — realDeps reads a process's stdout and stderr with lsof", () => {
+  it("names the file a process writes on stdout and stderr, and no other", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "writes-output-"));
+    const log = path.join(dir, "daemon.log");
+    const other = path.join(dir, "other.log");
+    fs.writeFileSync(other, "");
+    const fd = fs.openSync(log, "a");
+    const { spawn } = await import("node:child_process");
+    const child = spawn("sleep", ["30"], { stdio: ["ignore", fd, fd] });
+    fs.closeSync(fd);
+    try {
+      const probe = realDeps().writesOutputTo!;
+      const first = probe(child.pid!, log);
+      if (typeof first === "object" && first.failure === "lsof isn't installed") return; // nothing to read with here
+      expect(first).toBe(true);
+      expect(probe(child.pid!, other)).toBe(false);
+      expect(probe(process.pid, log)).toBe(false);
+    } finally {
+      child.kill("SIGKILL");
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // The whole stop, with real processes, HTTP and signals: a stand-in for a daemon (not OpenRig) that writes this test
+  // home's daemon.log, answers /healthz with its PID on its own port, and on SIGTERM closes its listener and connections,
+  // drains briefly and writes a clean shutdown receipt, as the daemon does.
+  const STAND_IN = `const http=require("node:http"),fs=require("node:fs"),path=require("node:path");const dir=process.argv[1],instant=process.argv[2]==="instant";
+const server=http.createServer((q,r)=>{r.setHeader("content-type","application/json");r.end(JSON.stringify({status:"ok",pid:process.pid}))});
+server.listen(0,"127.0.0.1",()=>console.log("listening "+server.address().port));
+process.on("SIGTERM",()=>{const t=new Date().toISOString();const done=()=>{fs.writeFileSync(path.join(dir,"daemon-shutdown.json"),JSON.stringify({schema:"openrig.daemon-shutdown/v1",pid:process.pid,startedAt:t,completedAt:new Date().toISOString(),outcome:"clean",phase:"complete",failures:[]}));process.exit(0)};
+if(instant)return done();server.close();server.closeAllConnections();setTimeout(done,200)});`;
+
+  /** `instant`: exits the moment it's signalled, closing nothing first (the case that left a pooled socket to reset). */
+  async function standIn(output: string, exit: "drain" | "instant" = "drain"): Promise<{ child: import("node:child_process").ChildProcess; port: number }> {
+    const fd = fs.openSync(output, "a");
+    const { spawn } = await import("node:child_process");
+    const child = spawn(process.execPath, ["-e", STAND_IN, path.dirname(STATE_FILE), exit], { stdio: ["ignore", fd, fd] });
+    fs.closeSync(fd);
+    for (let i = 0; i < 100; i++) {
+      const port = /listening (\d+)/.exec(fs.readFileSync(output, "utf8"))?.[1];
+      if (port) return { child, port: Number(port) };
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    child.kill("SIGKILL");
+    throw new Error("the stand-in never listened");
+  }
+
+  it("stops a live process with no daemon.json once its listener and this home's daemon.log both name it, and leaves one that writes elsewhere running", async () => {
+    const savedUrl = process.env["OPENRIG_URL"];
+    const receipt = path.join(path.dirname(STATE_FILE), "daemon-shutdown.json");
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "other-home-"));
+    expect(fs.existsSync(STATE_FILE)).toBe(false);
+    const ours = await standIn(LOG_FILE);
+    const theirs = await standIn(path.join(elsewhere, "daemon.log"));
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // Another home's process on the checked port: refused, nothing signalled.
+      process.env["OPENRIG_URL"] = `http://127.0.0.1:${theirs.port}`;
+      await expect(stopDaemon(realDeps())).rejects.toThrow(new RegExp(`is PID ${theirs.child.pid}, which doesn't write .*daemon\\.log, so it isn't shown to be this home's daemon; no signal sent\\.$`));
+      expect(theirs.child.exitCode).toBeNull();
+      expect(theirs.child.signalCode).toBeNull();
+
+      // This home's: stopped the normal way.
+      process.env["OPENRIG_URL"] = `http://127.0.0.1:${ours.port}`;
+      expect(await stopDaemon(realDeps())).toBe("stopped");
+      expect(ours.child.exitCode ?? ours.child.signalCode).not.toBeNull();
+      expect(console.warn).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^daemon\\.json was missing, so this stop identified the daemon: PID ${ours.child.pid} answered`)));
+    } finally {
+      if (savedUrl !== undefined) process.env["OPENRIG_URL"] = savedUrl;
+      else delete process.env["OPENRIG_URL"];
+      ours.child.kill("SIGKILL");
+      theirs.child.kill("SIGKILL");
+      fs.rmSync(LOG_FILE, { force: true });
+      fs.rmSync(receipt, { force: true });
+      fs.rmSync(elsewhere, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  // #3957: a stop's probes must not reuse a pooled connection the daemon has since closed: reused, it resets, and a stop
+  // that worked read "listener unavailable … unverified". Each probe asks for a connection of its own.
+  it("sends every health probe on a connection of its own", async () => {
+    const { createServer } = await import("node:http");
+    const seen: Array<string | undefined> = [];
+    let connections = 0;
+    const server = createServer((req, res) => { seen.push(req.headers.connection); res.end(JSON.stringify({ pid: 1 })); });
+    server.on("connection", () => { connections++; });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/healthz`;
+      const probe = realDeps().fetch;
+      for (let i = 0; i < 3; i++) expect(await (await probe(url)).json?.()).toEqual({ pid: 1 });
+      expect(seen).toEqual(["close", "close", "close"]);
+      expect(connections).toBe(3);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("a daemon that exits the moment it's signalled, closing nothing first, still reads as stopped", async () => {
+    const savedUrl = process.env["OPENRIG_URL"];
+    const receipt = path.join(path.dirname(STATE_FILE), "daemon-shutdown.json");
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (let round = 0; round < 3; round++) {
+        fs.rmSync(LOG_FILE, { force: true });
+        fs.rmSync(receipt, { force: true });
+        const ours = await standIn(LOG_FILE, "instant");
+        try {
+          process.env["OPENRIG_URL"] = `http://127.0.0.1:${ours.port}`;
+          expect(await stopDaemon(realDeps())).toBe("stopped");
+        } finally {
+          ours.child.kill("SIGKILL");
+        }
+      }
+    } finally {
+      if (savedUrl !== undefined) process.env["OPENRIG_URL"] = savedUrl;
+      else delete process.env["OPENRIG_URL"];
+      fs.rmSync(LOG_FILE, { force: true });
+      fs.rmSync(receipt, { force: true });
+    }
+  }, 60_000);
+});
+
 describe("#3315 — archiveSpentReservation", () => {
   let home: string;
   beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), "spent-reservation-")); });
   afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  it.each(["same inode", "other file", "symlink"])("resumes a partial stop archive only for the same inode: %s", (kind) => {
+    const file = path.join(home, "daemon-start.lock");
+    const raw = "a\nb\n";
+    fs.writeFileSync(file, raw);
+    const archive = `${file}.stopped-${fs.statSync(file).ino}`;
+    if (kind === "same inode") fs.linkSync(file, archive);
+    else if (kind === "symlink") fs.symlinkSync(file, archive);
+    else fs.writeFileSync(archive, "other");
+    expect(archiveSpentReservation(file, raw)).toBe(kind === "same inode" ? archive : undefined);
+    expect(fs.existsSync(file)).toBe(kind !== "same inode");
+    expect(fs.readFileSync(archive, "utf8")).toBe(kind === "other file" ? "other" : raw);
+  });
 
   it("archives the reservation under its inode only while it holds exactly the expected bytes, and only once", () => {
     const file = path.join(home, "daemon-start.lock");
@@ -2584,5 +3213,122 @@ describe("#3315 — realDeps fetch forwards the caller's abort signal", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+// #4181: the bearer checks a daemon started with, recorded from the environment its launcher gave it, and shown only
+// for the daemon a record describes. The token values are disposable, distinct, and must appear in nothing written.
+describe("#4181 — the bearer checks a start records and status shows", () => {
+  const OPERATOR = `op-${Math.random().toString(36).slice(2)}-4181`;
+  const TERMINAL = `term-${Math.random().toString(36).slice(2)}-4181`;
+  const KEYS = ["OPENRIG_AUTH_BEARER_TOKEN", "OPENRIG_TERMINAL_BEARER_TOKEN", "OPENRIG_BIND_HOST", "OPENRIG_URL"] as const;
+  let saved: Record<string, string | undefined>;
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
+    for (const key of KEYS) delete process.env[key];
+  });
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  async function startWith(env: Partial<Record<(typeof KEYS)[number], string>>, host?: string) {
+    Object.assign(process.env, env);
+    const recordChild = vi.fn();
+    const deps = startableDeps({ acquireStartLock: () => ({ recordChild, release: vi.fn() }) });
+    await startDaemon({ port: 7433, ...(host ? { host } : {}), db: "/tmp/test-4181.db" }, deps);
+    const written = (deps.writeFile as ReturnType<typeof vi.fn>).mock.calls.map((call) => String(call[1])).join("\n");
+    const reserved = JSON.stringify(recordChild.mock.calls);
+    for (const token of [OPERATOR, TERMINAL]) {
+      expect(written, "a token reached daemon.json").not.toContain(token);
+      expect(reserved, "a token reached the start reservation").not.toContain(token);
+    }
+    return { state: writtenState(deps), reservedChild: recordChild.mock.calls[0]![1] as Record<string, unknown> };
+  }
+
+  it.each([
+    ["no token", {}, undefined, { operator: "absent", terminal: "absent" }],
+    ["the operator token on the default bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, undefined, { operator: "configured", terminal: "absent" }],
+    ["an empty operator token", { OPENRIG_AUTH_BEARER_TOKEN: "" }, undefined, { operator: "empty", terminal: "absent" }],
+    ["both tokens", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR, OPENRIG_TERMINAL_BEARER_TOKEN: TERMINAL }, "127.0.0.1", { operator: "configured", terminal: "configured" }],
+    ["the operator token on an explicit loopback bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "127.0.0.1", { operator: "configured", terminal: "absent" }],
+    ["the operator token on an explicit bind outside loopback and tailnet", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "0.0.0.0", { operator: "configured", terminal: "operator" }],
+    ["the operator token and an OPENRIG_BIND_HOST the child inherits", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR, OPENRIG_BIND_HOST: "0.0.0.0" }, undefined, { operator: "configured", terminal: "operator" }],
+  ] as const)("with %s, records the checks in daemon.json and the reservation, and no token", async (_case, env, host, checks) => {
+    const { state, reservedChild } = await startWith(env, host);
+    expect(state.bearerChecks).toEqual(checks);
+    expect(reservedChild.bearerChecks).toEqual(checks);
+  });
+
+  const running = (state: DaemonState, health: Record<string, unknown> | null) => mockDeps({
+    exists: vi.fn((p: string) => p === STATE_FILE),
+    readFile: vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(state) : null)),
+    isProcessAlive: vi.fn(() => true),
+    fetch: vi.fn(async () => (health ? { ok: true, json: async () => health } : { ok: true })),
+  });
+  const RECORDED = { operator: "configured", terminal: "operator" } as const;
+  const record = (extra: Partial<DaemonState> | Record<string, unknown> = {}): DaemonState =>
+    ({ pid: 4181, port: 7433, db: "x.db", startedAt: "2026-11-29T18:00:00Z", bearerChecks: RECORDED, ...extra }) as DaemonState;
+
+  it("status shows a record's checks when /healthz names that record's PID", async () => {
+    const status = await getDaemonStatus(running(record(), { pid: 4181 }));
+    expect(status).toMatchObject({ state: "running", pid: 4181, healthy: true, bearerChecks: RECORDED });
+    expect(bearerChecksPhrase(statusBearerChecks(status))).toBe("operator configured, terminal uses the operator token");
+  });
+
+  it.each([
+    ["/healthz names another PID", record(), { pid: 9999 }],
+    ["/healthz names no PID", record(), null],
+    ["the record predates the field", record({ bearerChecks: undefined }), { pid: 4181 }],
+    ["the record's value isn't one of the labels", record({ bearerChecks: { operator: "yes", terminal: "absent" } }), { pid: 4181 }],
+  ] as const)("status reads unknown, not absent, when %s", async (_case, state, health) => {
+    const status = await getDaemonStatus(running(state as DaemonState, health));
+    expect(status.state).toBe("running");
+    expect(status.bearerChecks).toBeUndefined();
+    expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
+    expect(bearerChecksPhrase(statusBearerChecks(status))).toMatch(/^unknown/);
+  });
+
+  it.each([
+    "http://127.0.0.1:7433",
+    "http://localhost:7433",
+    "http://[::1]:7433",
+  ])("status shows the recorded checks for %s when the port and PID match", async (url) => {
+    process.env.OPENRIG_URL = url;
+    const status = await getDaemonStatus(running(record(), { pid: 4181 }));
+    expect(status.state).toBe("running");
+    expect(statusBearerChecks(status)).toEqual(RECORDED);
+  });
+
+  it.each([
+    ["the port differs", "http://127.0.0.1:9999", { pid: 4181 }],
+    ["the URL uses the HTTP default port instead of the recorded port", "http://127.0.0.1", { pid: 4181 }],
+    ["the PID differs", "http://127.0.0.1:7433", { pid: 9999 }],
+    ["the health response omits the PID", "http://127.0.0.1:7433", {}],
+    ["the URL is remote", "http://daemon.example:7433", { pid: 4181 }],
+  ] as const)("explicit URL status leaves the checks unknown when %s", async (_case, url, health) => {
+    process.env.OPENRIG_URL = url;
+    const deps = running(record(), health);
+    const status = await getDaemonStatus(deps);
+    expect(status.state).toBe("running");
+    expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
+    if (url === "http://daemon.example:7433") expect(deps.readFile).not.toHaveBeenCalled();
+  });
+
+  it("explicit loopback status leaves the checks unknown without a local record", async () => {
+    process.env.OPENRIG_URL = "http://127.0.0.1:7433";
+    const deps = mockDeps({ fetch: vi.fn(async () => ({ ok: true, json: async () => ({ pid: 4181 }) })) });
+    const status = await getDaemonStatus(deps);
+    expect(status.state).toBe("running");
+    expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
+  });
+
+  it("says a check with no token lets its routes' requests through this check, and names an empty operator token", () => {
+    expect(bearerChecksPhrase({ operator: "absent", terminal: "absent" }))
+      .toBe("operator not configured, terminal not configured (a check with no token lets its routes' requests through this check)");
+    expect(bearerChecksPhrase({ operator: "configured", terminal: "configured" })).toBe("operator configured, terminal configured");
+    expect(bearerChecksPhrase({ operator: "empty", terminal: "configured" })).toBe("operator set to an empty value, terminal configured");
   });
 });

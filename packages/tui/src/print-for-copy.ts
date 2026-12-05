@@ -5,16 +5,24 @@
 // soft-wrapped line is the terminal's behavior; this module only controls the bytes it prints.
 // It writes nothing to the clipboard, opens nothing, and reads no input other than the Enter
 // that returns.
+import { finished, type Readable } from "node:stream";
 import { ALT_SCREEN_OFF, ALT_SCREEN_ON, MOUSE_DISABLE, MOUSE_ENABLE, PASTE_DISABLE, PASTE_ENABLE } from "./input.js";
+import { terminalSafeText } from "./terminal-safe-text.js";
 
 export const PRINT_FOR_COPY_RETURN_HINT = "Select the line above to copy it. Press Enter to return to OpenRig.";
 const LEAVE = PASTE_DISABLE + MOUSE_DISABLE + ALT_SCREEN_OFF;
 const RESTORE = ALT_SCREEN_ON + MOUSE_ENABLE + PASTE_ENABLE;
 
-/** The exact text printed on the normal screen: heading, the value on its own unbroken line, hint. */
+/** The exact text printed on the normal screen: heading, the value on its own unbroken line, hint.
+ *
+ *  The value is cleaned of terminal control here, at the one sink that writes it: this function puts
+ *  bytes on the operator's terminal, and a value that arrived from a daemon answer or a socket path
+ *  must not be able to move the cursor (or push a clipboard payload) while the operator is selecting
+ *  the line. Elements are separated by a space, so a control byte between two fields cannot glue them
+ *  together in what gets copied. */
 export function printForCopyText(label: string, value: string): string {
-  const oneLine = value.replace(/[\r\n]+/g, "");
-  return `\r\n${label}\r\n\r\n${oneLine}\r\n\r\n${PRINT_FOR_COPY_RETURN_HINT}\r\n`;
+  const oneLine = terminalSafeText(value).replace(/[\r\n]+/g, "");
+  return `\r\n${terminalSafeText(label)}\r\n\r\n${oneLine}\r\n\r\n${PRINT_FOR_COPY_RETURN_HINT}\r\n`;
 }
 
 /** How the wait ended: the user pressed Enter, or terminal input ended, closed or failed. */
@@ -43,24 +51,25 @@ export async function printForCopy(term: CopyTerminal, label: string, value: str
   }
 }
 
-type InputStream = Pick<NodeJS.EventEmitter, "on" | "off">;
-
 /** A terminal over given streams. Only Enter (CR or LF) counts as input; other input is ignored.
  *  End, close and error also settle the wait. Every listener is removed when it settles. */
-export function streamCopyTerminal(stdin: InputStream, stdout: { write(text: string): unknown }, setRaw: (on: boolean) => void): CopyTerminal {
+export function streamCopyTerminal(stdin: Readable, stdout: { write(text: string): unknown }, setRaw: (on: boolean) => void): CopyTerminal {
   return {
     write: (text) => { stdout.write(text); },
     setRawMode: setRaw,
     waitForEnter: () => new Promise<CopyWaitEnd>((resolve) => {
       const done = (how: CopyWaitEnd) => {
-        stdin.off("data", onData); stdin.off("end", onEnd); stdin.off("close", onClose); stdin.off("error", onError);
+        cleanup();
+        stdin.off("data", onData);
         resolve(how);
       };
       const onData = (chunk: Buffer | string) => { if (/[\r\n]/.test(String(chunk))) done("enter"); };
-      const onEnd = () => done("end");
-      const onClose = () => done("close");
-      const onError = () => done("error");
-      stdin.on("data", onData); stdin.on("end", onEnd); stdin.on("close", onClose); stdin.on("error", onError);
+      const cleanup = finished(stdin, { writable: false }, error => {
+        if (stdin.readableEnded) done("end");
+        else if (error && (error as NodeJS.ErrnoException).code !== "ERR_STREAM_PREMATURE_CLOSE") done("error");
+        else done("close");
+      });
+      stdin.on("data", onData);
     }),
   };
 }

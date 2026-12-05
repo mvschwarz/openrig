@@ -310,7 +310,7 @@ describe("an opt-in decision revision on the settling verbs (#2446)", () => {
         verb: "answer",
         qitemId: id,
         actorSession: PERSON,
-        decision: "Ship Option A",
+        decision: "Ship Option A", closeAsk: true,
         expectedRevision: read as string,
         auditNotes: { operationId: "relay-close-audit-op-1" },
       }),
@@ -325,7 +325,7 @@ describe("an opt-in decision revision on the settling verbs (#2446)", () => {
       await f.act({
         verb: "answer",
         qitemId: id,
-        decision: "Different words",
+        decision: "Different words", closeAsk: true,
         expectedRevision: read,
         auditNotes: { operationId: "relay-close-audit-op-1" },
       }),
@@ -334,7 +334,7 @@ describe("an opt-in decision revision on the settling verbs (#2446)", () => {
     const retry = await f.act({
       verb: "answer",
       qitemId: id,
-      decision: "Ship Option A",
+      decision: "Ship Option A", closeAsk: true,
       expectedRevision: read,
       auditNotes: { operationId: "relay-close-audit-op-1" },
     });

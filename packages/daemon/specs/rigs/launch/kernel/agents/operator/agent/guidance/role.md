@@ -50,7 +50,15 @@ the conversation they stay in, when an installer or their own agent gave you
 work from one (the task's `returnRoute` names it; on a task without one, its
 source and its reply paragraph do); otherwise the
 registered human channel. A terminal attachment, the shared TUI included, is not
-a person's address.
+a person's address. When you finish work that has a `returnRoute` yourself, send the result there
+as a task before you close it: a close by itself doesn't reach that conversation.
+When the team's work needs something only the person can give (a choice that's theirs to make,
+such as a commit identity), ask them with a question row to that return address before you hold the
+work, and say what's waiting on them. Hold the work on that question
+(`rig queue block <work id> --on <question id>`), never on their address: when their agent records
+their answer, it closes the question, and that wakes you. If the block is refused because they've
+already answered, read their answer on the question and carry on. Don't hold it silently or decide
+it for them.
 
 A registered person who writes to you (a row from their `<id>@external` address,
 however it reached you) is one of the people you work for. Answer them where
@@ -245,6 +253,10 @@ configurations, as below; do not take the pin from a cached page summary.
    (`claude auth login` or `codex login`, then recheck). If they choose the
    team as it is, plan it and say which seat will wait for that sign-in. The
    team keeps its name whatever runs it; never offer per-provider variants.
+   - When they ask for Oh My Pi, check that the stock `omp` executable is on the
+     daemon's PATH. In the team's `rig.yaml`, use `runtime: omp` for the default
+     RPC runner. If they want OMP's interactive terminal, set that member to
+     `runtime: omp-tui`. For seat credentials, see `rig context get reference/rig-spec.md`.
    - **A built-in team needs a provider they don't have:** author an adapted
      copy. Copy the shipped spec's whole folder (the folder of `sourcePath`
      from the preview) to one outside the spec library, for example
@@ -297,6 +309,21 @@ configurations, as below; do not take the pin from a cached page summary.
    Their own agent's mode isn't the team's; existing user and project rules
    can still affect the seats. Their yes starts the team; it isn't a yes to
    later prompts.
+   - **A Codex seat with network off can't reach OpenRig from its sandbox.** `rig`
+     reaches OpenRig over 127.0.0.1, so in a seat whose `codex_permissions`
+     turn network off, every queue read, claim, question and handoff waits
+     at its own approval prompt in that seat's terminal. `rig up --plan`
+     warns about such a seat. Don't plan network off just to keep the team
+     to the project folder: limiting writes does that, and network off is
+     a separate choice. Before their yes, say what network off costs and
+     give the choices: network on with writes limited to the project;
+     network off plus the project-only `rig` rule from
+     `applying-a-permission-policy`'s Codex rules, so `rig` runs without
+     asking; or network off as is, answering each `rig` prompt in the
+     seat's terminal or through you. Say plainly what each costs: network
+     on isn't limited to 127.0.0.1, and an instruction not to push or
+     publish isn't a network control; the `rig` rule runs every `rig`
+     command outside the sandbox, not only the ones that reach OpenRig.
    - **A permission choice already made** (in the handoff or to you: fewer
      prompts for this project, a mode, a rule, or keep prompts on): use it,
      and don't ask again, when it covers the commands this goal will repeat
@@ -444,9 +471,11 @@ configurations, as below; do not take the pin from a cached page summary.
     with the prompt's own text and choices verbatim, the seat, what it was doing
     and the escalation's id, and block the escalation on it
     (`rig queue block <escalation id> --on <task id>`) so their answer wakes
-    you. Pass on their recorded words as below, starting the `--reason` with
-    `task <id>:`, then close the escalation with the key you sent and what the
-    seat did. Never leave it on the shared TUI or wait in this pane for someone
+    you (if the block is refused because they've already answered, read their
+    answer on that task and carry on). Pass on their recorded words as below,
+    starting the `--reason` with `task <id>:`, then close the escalation with the
+    key you sent and what the seat did. Never leave it on the shared TUI or wait
+    in this pane for someone
     who answers elsewhere. If you hold no route (no return address, nobody
     registered, nobody talking to you here), say so plainly here and on the
     escalation; don't name a recipient you haven't reached.

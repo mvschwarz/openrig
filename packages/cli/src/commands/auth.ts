@@ -3,12 +3,15 @@
 // per conventions/cli-read-command-grammar. Every line printed here is built ONLY from the structured,
 // non-secret result fields of the secret-safe lib — a token value can never reach stdout/stderr.
 import { Command } from "commander";
+import { userInfo } from "node:os";
+import nodePath from "node:path";
 import {
   resolveCodexHome,
   authStatus,
   authList,
   authSave,
   authSwitch,
+  authSignOut,
   authValidate,
   authSeatSet,
   authSeatsList,
@@ -31,6 +34,17 @@ export interface AuthCommandDeps {
   host?: RunOnHostDeps;
 }
 
+/** The OS account this command runs as: with --host, the host entry's user on that machine. */
+function accountName(): string {
+  try { return userInfo().username; } catch { return "unknown"; }
+}
+
+/** A word a person can paste into a shell as it is: quoted only when it needs to be. A ~ is quoted, so their shell
+ * doesn't expand it to their own home. */
+function shellWord(value: string): string {
+  return /^[\w./:@%+=-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 function fail(reason: string): void {
   console.error(`rig auth: ${reason}`);
   process.exitCode = 1;
@@ -48,7 +62,9 @@ function ensureRuntime(runtime: string): boolean {
 
 export function authCommand(depsOverride?: AuthCommandDeps): Command {
   const env = depsOverride?.env ?? process.env;
-  const paths = (codexHome?: string): CodexAuthPaths => resolveCodexHome(codexHome ? { ...env, CODEX_HOME: codexHome } : env);
+  // A named home is resolved against this process's folder (over SSH, the entry's login folder), so the home printed is
+  // the one acted on.
+  const paths = (codexHome?: string): CodexAuthPaths => resolveCodexHome(codexHome ? { ...env, CODEX_HOME: nodePath.resolve(codexHome) } : env);
   const withRuntime = (c: Command): Command => c.option("--runtime <runtime>", "Runtime axis (MVP: codex)", "codex");
   // Slice 18: the commands that move a Codex home act on a named home, here or on another registered machine.
   const withHome = (c: Command): Command => c
@@ -59,10 +75,13 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
     const seat = (env.OPENRIG_SESSION_NAME ?? env.RIGGED_SESSION_NAME)?.trim() || undefined;
     const origin = await originFor(seat, depsOverride?.host?.selfHostId ?? (() => localSelfHostId(realDeps())));
     const home = opts.codexHome ? ["--codex-home", opts.codexHome] : [];
+    // The read to run before repeating it names only what was given: without --codex-home, that machine's own default.
+    const homeFlag = opts.codexHome ? ` --codex-home ${shellWord(opts.codexHome)}` : "";
     await runOnSshHost(opts.host!, `auth ${verb}`, ["auth", verb, ...args, "--runtime", opts.runtime, ...home], {
       origin,
-      // A switch changes that home; status and list only read.
-      ...(verb === "switch" ? { changes: { check: `rig auth status --host ${opts.host} --codex-home ${opts.codexHome} (a switch copies the same saved profile again if repeated)` } } : {}),
+      // A switch or a save changes that home; status and list only read.
+      ...(verb === "switch" ? { changes: { check: `rig auth status --host ${shellWord(opts.host!)}${homeFlag}`, note: "A switch copies the same saved profile again if repeated." } } : {}),
+      ...(verb === "save" ? { changes: { check: `rig auth list --host ${shellWord(opts.host!)}${homeFlag}`, note: "It lists the profile names in that home; a name there doesn't show whether this save ran, replaced a profile, or which login it holds. A repeated save copies that home's login as it is then, which may have changed since, and replaces a profile of the same name." } } : {}),
     }, depsOverride?.host);
   };
 
@@ -93,13 +112,29 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
       for (const name of authList(paths(opts.codexHome))) console.log(name);
     });
 
-  withRuntime(auth.command("save <profile>"))
+  withHome(withRuntime(auth.command("save <profile>")))
     .description("Snapshot the active auth state into a named profile (file copy; contents never echoed).")
-    .action((profile: string, opts: { runtime: string }) => {
+    .addHelpText("after", `
+It copies the home's active login (auth.json) as it is now. It replaces a profile of the same name, and says so
+(replaced_profile). It starts no sign-in, activates nothing and restarts no seat: rig auth switch activates a profile.
+A home whose config.toml keeps the login in the OS keyring (cli_auth_credentials_store) has no auth.json to save.
+
+With --host, the save runs on that machine, over its SSH entry, as the entry's user, and saves that machine's login there.
+Without --codex-home it uses that user's default Codex home there (its CODEX_HOME, else ~/.codex), the home
+rig auth status --host <id> shows; --codex-home names another. Only the command and its output cross the connection;
+the login stays on that machine.`)
+    .action(async (profile: string, opts: HomeOpts) => {
       if (!ensureRuntime(opts.runtime)) return;
-      const r = authSave(paths(), profile);
-      if (!r.ok) return fail(r.reason);
+      if (opts.host) return onHost("save", [profile], opts);
+      const home = paths(opts.codexHome);
+      const r = authSave(home, profile);
+      if (!r.ok) {
+        return fail(r.store ? `${r.reason} (no auth.json in ${home.codexHome}, whose config.toml sets cli_auth_credentials_store = "${r.store}": Codex may keep this login in the OS keyring, which rig auth doesn't read)` : r.reason);
+      }
+      console.log(`codex_home: ${home.codexHome}`);
+      console.log(`user: ${accountName()}`);
       console.log(`saved_profile: ${r.name}`);
+      console.log(`replaced_profile: ${r.replaced ? "yes" : "no"}`);
       console.log(`profile_path: ${r.path}`);
       console.log(`profile_mode: ${r.mode}`);
     });
@@ -123,6 +158,50 @@ cross the connection.`)
       console.log(`active_mode: ${r.mode}`);
       console.log("note: Restored saved credential bytes only; sign-in is unverified. Saved credentials may expire, be revoked, or be superseded by refresh elsewhere. Restart the affected seat and use the existing account verification; fresh sign-in may be required.");
       console.log(`note: ${r.note}`);
+    });
+
+  withRuntime(auth.command("sign-out"))
+    .description("Remove one Codex login's matching active and saved login files (auth.json, auth-profiles/*.json) from a Codex home.")
+    .option("--profile <profile>", "Sign out the login saved in this profile (default: the active login)")
+    .option("--codex-home <dir>", "The Codex home to act on (default: CODEX_HOME, else ~/.codex)")
+    .option("--json", "Print the result as JSON (names and counts only)")
+    .addHelpText("after", `
+Removes the active auth.json, if it holds that login, and the saved profiles (auth-profiles/*.json) holding the same
+login, whatever saved them: rig auth save, a provider switch's before-switch copy, or another application using that
+profile store. The same login means the same person in the same ChatGPT workspace, so a refreshed copy counts and a
+colleague's login in a shared workspace stays. An API-key login matches only identical copies. Other logins and other
+homes stay, and other locations in the home aren't scanned.
+
+Files it can't check are kept and named: links, unreadable files, files that aren't a login, and logins it can't tell
+apart from this one because a person or workspace is missing. If any are left, or a copy couldn't be removed, it reports
+the sign-out as incomplete and exits 1. Run again, it reports that the profile (or active login) it was given is gone.
+
+It doesn't revoke the login at OpenAI. Native Codex logout, this local cleanup and revocation at the provider are separate
+operations. Codex sessions already running keep their login until restarted, and a login kept in the OS keyring isn't in
+these files. A sign-in, refresh or switch running at the same moment isn't covered. To remove saved profiles after the
+active auth.json has gone, name one that's still there with --profile.`)
+    .action((opts: { runtime: string; profile?: string; codexHome?: string; json?: boolean }) => {
+      if (!ensureRuntime(opts.runtime)) return;
+      const r = authSignOut(paths(opts.codexHome), opts.profile);
+      if (opts.json) {
+        console.log(JSON.stringify(r));
+        if (!r.ok || r.outcome === "incomplete") process.exitCode = 1;
+        return;
+      }
+      if (!r.ok) return fail(r.reason);
+      const which = opts.profile ? `the login saved in ${opts.profile}` : "the active login";
+      console.log(r.target === "absent" ? `signed_out: nothing (${opts.profile ? `no profile named ${opts.profile}` : "no active login"} in this home)`
+        : r.target === "unchecked" ? `incomplete: nothing removed (${which} could not be checked)`
+        : r.outcome === "incomplete" ? `incomplete: ${which} (see ${[r.notRemoved.length ? "not_removed" : "", r.unchecked.length ? "unchecked" : ""].filter(Boolean).join(" and ")})`
+        : `signed_out: ${which}`);
+      console.log(`removed_active: ${r.removedActive ? "yes" : "no"}`);
+      console.log(`removed_profiles: ${r.removedProfiles.length ? r.removedProfiles.join(", ") : "none"}`);
+      if (r.notRemoved.length) console.log(`not_removed: ${r.notRemoved.join(", ")}`);
+      if (r.savedProfiles !== undefined) console.log(`saved_profiles: ${r.savedProfiles} (not checked; name one with --profile to sign out the login it holds)`);
+      else if (r.target !== "absent") console.log(`kept_profiles: ${r.keptProfiles}`);
+      if (r.unchecked.length) console.log(`unchecked (kept; couldn't check whose login): ${r.unchecked.join(", ")}`);
+      console.log(`note: ${r.note}`);
+      if (r.outcome === "incomplete") process.exitCode = 1;
     });
 
   withRuntime(auth.command("validate <profile>"))

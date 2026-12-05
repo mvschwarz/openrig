@@ -18,7 +18,7 @@ import type { ProcessRow } from "./model-divergence/current-generation-record.js
 
 export interface ProcessCensusOpts {
   /** The underlying enumeration (default: the shared process-table lister). */
-  list?: () => Promise<ProcessRow[]>;
+  list?: (opts?: { fresh?: boolean }) => Promise<ProcessRow[]>;
   /** Reuse window for a successful census. Default 2000ms. */
   freshnessMs?: number;
   /** Injectable clock (tests). */
@@ -26,7 +26,7 @@ export interface ProcessCensusOpts {
 }
 
 export class ProcessCensus {
-  private readonly listFn: () => Promise<ProcessRow[]>;
+  private readonly listFn: (opts?: { fresh?: boolean }) => Promise<ProcessRow[]>;
   private readonly freshnessMs: number;
   private readonly now: () => number;
   private inFlight: Promise<ProcessRow[]> | null = null;
@@ -39,25 +39,42 @@ export class ProcessCensus {
     this.now = opts.now ?? Date.now;
   }
 
-  async list(): Promise<ProcessRow[]> {
-    if (this.lastRows && this.now() - this.lastAt <= this.freshnessMs) {
-      return this.lastRows;
+  /** `fresh`: start an enumeration now even when one is cached or running, for a caller that must see the table after
+   *  something it awaited; later callers share it. */
+  async list(opts: { fresh?: boolean } = {}): Promise<ProcessRow[]> {
+    if (!opts.fresh) {
+      if (this.lastRows && this.now() - this.lastAt <= this.freshnessMs) {
+        return this.lastRows;
+      }
+      if (this.inFlight) return this.inFlight;
     }
-    if (this.inFlight) return this.inFlight;
-    this.inFlight = this.listFn().then(
+    const run: Promise<ProcessRow[]> = (opts.fresh ? this.listFn({ fresh: true }) : this.listFn()).then(
       (rows) => {
-        this.lastRows = rows;
-        this.lastAt = this.now();
-        this.inFlight = null;
+        // An enumeration a fresh one replaced still answers its own callers, but doesn't overwrite the newer one.
+        if (this.inFlight === run) {
+          this.lastRows = rows;
+          this.lastAt = this.now();
+          this.inFlight = null;
+        }
         return rows;
       },
       (err) => {
-        // Honest failure: nothing cached, next call retries.
-        this.inFlight = null;
+        // Only the latest enumeration can invalidate the cached rows.
+        if (this.inFlight === run) {
+          this.lastRows = null;
+          this.inFlight = null;
+        }
         throw err;
       },
     );
-    return this.inFlight;
+    this.inFlight = run;
+    return run;
+  }
+
+  /** Concurrent identity rechecks can share a census started after their final pane lookup. */
+  async listFresh(): Promise<ProcessRow[]> {
+    try { await this.inFlight; } catch { /* The earlier enumeration cannot satisfy this recheck. */ }
+    return this.inFlight ?? this.list({ fresh: true });
   }
 
   /** A CYCLE-SCOPED lister: at most one census underneath for the closure's
@@ -70,10 +87,10 @@ export class ProcessCensus {
   }
 }
 
-async function defaultCensusList(): Promise<ProcessRow[]> {
+async function defaultCensusList(opts?: { fresh?: boolean }): Promise<ProcessRow[]> {
   // r2-B2: the STRICT lister — a failed `ps` must REJECT here so the census's
   // honest-failure path is reachable in production (the lenient variant's []
   // would have been cached as an empty SUCCESS for the freshness window).
   const { defaultListProcessesStrict } = await import("./resume-metadata-refresher.js");
-  return defaultListProcessesStrict();
+  return defaultListProcessesStrict(opts);
 }

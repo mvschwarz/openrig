@@ -444,6 +444,17 @@ describe("PluginDiscoveryService", () => {
   });
 
   describe("getPlugin", () => {
+    it.each([".claude", ".codex"])("resolves a listed plugin when the cwd itself is inside %s/plugins", (runtimeDir) => {
+      // Keep the public cwd spelling portable, including the path markers on Windows.
+      const cwd = join(dirs.root, runtimeDir, "plugins", "workspace").replace(/\\/g, "/");
+      const pluginDir = join(cwd, ".claude", "plugins", "tool");
+      writeClaudePluginManifest(pluginDir, { name: "tool", version: "1.0.0" });
+      const service = new PluginDiscoveryService(dirs);
+      const entry = service.listPlugins({ cwdScanRoots: [cwd] }).find((p) => p.source === "rig-cwd");
+      expect(entry).toBeDefined();
+      expect(service.getPlugin(entry!.id)?.entry).toEqual(entry);
+    });
+
     it("returns null when plugin not found", () => {
       const service = new PluginDiscoveryService({
         openrigPluginsDir: dirs.openrigPluginsDir,

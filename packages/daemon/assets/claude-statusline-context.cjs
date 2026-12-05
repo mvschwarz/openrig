@@ -41,6 +41,11 @@ process.stdin.on("end", () => {
         total_output_tokens: contextWindow.total_output_tokens ?? null,
         current_usage: contextWindow.current_usage ?? null,
       },
+      // What `used_percentage` is measured against depends on the Claude Code version, so the daemon needs it.
+      claude_version: typeof raw.version === "string" ? raw.version : null,
+      // Capture the session environment, never the daemon's environment. This reads no
+      // settings files and guesses no runtime default.
+      configured_budget_tokens: configuredBudgetTokens(contextWindow.context_window_size),
       session_id: raw.session_id ?? null,
       session_name: raw.session_name ?? null,
       occupant_generation: process.env.OPENRIG_OCCUPANT_GENERATION || process.env.RIGGED_OCCUPANT_GENERATION || null,
@@ -77,6 +82,17 @@ process.stdin.on("end", () => {
     process.exit(0);
   }
 });
+
+function configuredBudgetTokens(windowSize) {
+  const value = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW || "";
+  // Plain token counts in the documented range work across versions. Suffixes,
+  // invalid values and native defaults have version-dependent interpretations.
+  if (!/^[0-9]+$/.test(value)) return null;
+  const tokens = Number(value);
+  if (!Number.isSafeInteger(tokens) || tokens < 100000 || tokens > 1000000
+    || !Number.isSafeInteger(windowSize) || windowSize <= 0) return null;
+  return Math.min(tokens, windowSize);
+}
 
 function resolveOutputPath(target, raw) {
   if (target.endsWith(".json")) {

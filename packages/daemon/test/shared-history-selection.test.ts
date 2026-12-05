@@ -21,7 +21,7 @@ describe("authenticated shared history selection", () => {
       ...(body ? { body: JSON.stringify(body) } : {}) });
   }
 
-  function fixture(runtime: "codex" | "claude-code" = "codex") {
+  function fixture(runtime: "codex" | "claude-code" = "codex", savedPolicy?: "relaunch_fresh" | "resume_if_possible") {
     const rig = setup.rigRepo.createRig(`selection-${runtime}`);
     const node = setup.rigRepo.addNode(rig.id, "desk.lead", { runtime });
     const other = setup.rigRepo.addNode(rig.id, "desk.other", { runtime });
@@ -33,6 +33,7 @@ describe("authenticated shared history selection", () => {
     setup.sessionRegistry.updateStatus(foreign.id, "running");
     const type = runtime === "codex" ? "codex_id" : "claude_id";
     for (const session of [old, current, foreign]) db.prepare("UPDATE sessions SET resume_type=?, resume_token=? WHERE id=?").run(type, secret, session.id);
+    if (savedPolicy) db.prepare("UPDATE nodes SET restore_policy=? WHERE id=?").run(savedPolicy, node.id);
     const snapshot = setup.snapshotCapture.captureSnapshot(rig.id, "auto-pre-down");
     const path = `/api/startup/${rig.id}/nodes/${node.id}/history`;
     return { rig, node, other, old, current, foreign, snapshot, path };
@@ -66,6 +67,49 @@ describe("authenticated shared history selection", () => {
     expect(await validated.json()).toMatchObject({ ok: true, eligibleForAttempt: true, history: { historySessionId: f.old.id }, mutated: false });
     expect((db.prepare("SELECT total_changes() AS n").get() as { n: number }).n).toBe(writesBefore);
     expect(paneProbe).not.toHaveBeenCalled();
+  });
+
+  it.each(["omp", "omp-tui"])("lists only recorded %s identities for the selected seat without a snapshot", async runtime => {
+    const f = fixture();
+    db.prepare("DELETE FROM snapshots WHERE rig_id=?").run(f.rig.id);
+    db.prepare("UPDATE nodes SET runtime=? WHERE id IN (?,?)").run(runtime, f.node.id, f.other.id);
+    const type = runtime === "omp" ? "omp_session_file" : "omp_tui_session_file";
+    db.prepare("UPDATE sessions SET resume_type=?, resume_token=? WHERE id IN (?,?)").run(type, "/private/seat/session.jsonl", f.current.id, f.foreign.id);
+    db.prepare("UPDATE sessions SET resume_type=?, resume_token=? WHERE id=?").run(type, "/invalid-token", f.old.id);
+    const writes = () => (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+    const before = writes();
+    const response = await request(f.path);
+    const raw = await response.text();
+    expect(response.status).toBe(200);
+    expect(JSON.parse(raw)).toMatchObject({ snapshotId: null, histories: [], recordedHistories: [{ historySessionId: f.current.id, resumeType: type }] });
+    expect(raw).not.toContain("/private");
+    expect(raw).not.toContain(f.foreign.id);
+    expect((await request(f.path, undefined, false)).status).toBe(401);
+    expect((await request(`${f.path}/validate`, { snapshotId: f.snapshot.id, historySessionId: f.current.id })).status).toBe(409);
+    expect(writes()).toBe(before);
+    const earlierType = runtime === "omp" ? "omp_tui_session_file" : "omp_session_file";
+    db.prepare("UPDATE sessions SET resume_type=?, resume_token=? WHERE id=?").run(earlierType, "/private/old/session.jsonl", f.old.id);
+    const histories = await (await request(f.path)).json();
+    expect(histories.recordedHistories).toContainEqual({ historySessionId: f.old.id, resumeType: earlierType });
+    expect(histories.histories).toEqual([]);
+    setup.rigRepo.archiveRig(f.rig.id);
+    expect((await request(f.path)).status).toBe(404);
+  });
+
+  it.each([
+    ["relaunch_fresh", undefined, false], [null, "relaunch_fresh", false],
+    ["resume_if_possible", "relaunch_fresh", true], [null, "resume_if_possible", true],
+  ] as const)("shared history admission follows live declaration then saved declaration (%s/%s)", async (live, saved, offered) => {
+    const f = fixture("codex", saved);
+    db.prepare("UPDATE nodes SET restore_policy=? WHERE id=?").run(live, f.node.id);
+    expect(db.prepare("SELECT restore_policy FROM sessions WHERE id=?").get(f.old.id)).toEqual({ restore_policy: "resume_if_possible" });
+    const writes = (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+    const response = await request(f.path);
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.histories.map((item: { historySessionId: string }) => item.historySessionId).sort())
+      .toEqual(offered ? [f.old.id, f.current.id].sort() : []);
+    expect((db.prepare("SELECT total_changes() AS n").get() as { n: number }).n).toBe(writes);
   });
 
   it("requires terminal auth and validates the exact request body", async () => {

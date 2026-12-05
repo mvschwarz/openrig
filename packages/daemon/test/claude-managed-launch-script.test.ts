@@ -32,7 +32,9 @@ async function prepared(file: string, link?: boolean, recordedExecutable?: boole
     CREATE TABLE occupant_tenures(node_id TEXT, generation_uuid TEXT, generation_ordinal INTEGER);`);
   db.prepare("INSERT INTO nodes VALUES ('node','claude-code',?)").run(cwd);
   db.exec("INSERT INTO bindings VALUES ('binding','node','seat','%1'); INSERT INTO occupant_tenures VALUES ('node','generation-1',1)");
-  const managed = new ClaudeManagedLaunch(db, { PATH: `${bin}:/usr/bin:/bin`, HOME: path.join(root, "home") }, {});
+  // The recorded-executable control must not discover a real Claude installed on the host.
+  // These fixtures use /bin/sh explicitly and shell builtins, so their own bin is the complete test PATH.
+  const managed = new ClaudeManagedLaunch(db, { PATH: bin, HOME: path.join(root, "home") }, {});
   const selectedHome = path.join(root, "selected-account");
   if (isolatedHome) mkdirSync(selectedHome);
   return { managed: await managed.prepare({ nodeId: "node", ...(recordedExecutable ? { executable: target } : {}),
@@ -50,12 +52,16 @@ it("reports it through a symlink, whose realpath is the frozen executable", asyn
   const { managed, target } = await prepared(`#!/bin/sh\n${printsHelp}`, true);
   expect(managed.executable).toBe(target);
   expect(managed.executableIsScript).toBe(true);
+  // #3766: the launcher is the `claude` found on the PATH, not the file it resolves to.
+  expect(managed.launcher).toBe(path.join(path.dirname(target), "bin", "claude"));
 });
 
 it.each([false, true])("continues with the recorded executable outside daemon PATH and isolated home=%s", async isolated => {
   const { managed, target, resolver, selectedHome } = await prepared(`#!/bin/sh\n${printsHelp}`, false, true, isolated);
   if (isolated) expect(managed.configDir).toBe(selectedHome);
   expect(managed.executable).toBe(target);
+  // #3766: a selected executable (a kept pane's resolved file) is no launcher.
+  expect(managed.launcher).toBeUndefined();
   expect(managed.command(["--resume", "same-conversation"])).toContain(target);
   await expect(resolver.prepare({ nodeId: "node" }, "auto")).rejects.toThrow("unavailable on the intended PATH");
   writeFileSync(target, `#!/bin/sh\n${printsHelp}\n# changed`);

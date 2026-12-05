@@ -174,6 +174,13 @@ describe("rig edge", () => {
     ]);
   });
 
+  it("names the existing fallback when the topology selects no recovery owner", async () => {
+    const post = vi.fn(async () => ({ status: 201, data: { ok: true, rigId: "rig-1", outcome: "added", edge,
+      routing: { orchestrator: { seat: "dev-qa@rig", from: "orch-lead@rig", to: null } } } }));
+    const result = await run({ post } as never, ["add", "rig-1", "orch.lead", "dev.qa", "--kind", "delegates_to"]);
+    expect(result.out).toContain("         routing: dev-qa@rig's orchestrator (its stuck-row findings and recovery) is now the existing fallback (no recovery owner resolved), was orch-lead@rig");
+  });
+
   it("sends plan: true and prints the JSON receipt for a plan", async () => {
     const { id: _id, ...planned } = edge;
     const post = vi.fn(async () => ({ status: 200, data: { ok: true, rigId: "rig-1", outcome: "would_add", edge: planned } }));

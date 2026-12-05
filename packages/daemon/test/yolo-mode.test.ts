@@ -1,5 +1,5 @@
 import { mockShellCommand } from "./helpers/shell-command-mock.js";
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { afterAll, beforeAll, describe, it, expect, vi, afterEach } from "vitest";
 import { yoloEnabled, codexPostureArg, piTrust } from "../src/adapters/yolo-mode.js";
 import { buildCodexResumeCore } from "../src/domain/native-resume-probe.js";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
@@ -11,6 +11,11 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 // OPR.0.4.8.2 seam 3 — OpenRig YOLO mode (opt-in, default OFF; launch-flag surface only, zero
 // config writes). RED-first: on f81018fb yoloEnabled/the bypass flags don't exist yet.
 
+// These tests exercise the default and the opt-in flag. Keep an ambient operator override out of
+// them, and put it back when the file ends whether or not a test failed.
+beforeAll(() => { vi.stubEnv("OPENRIG_YOLO", undefined); });
+afterAll(() => { vi.unstubAllEnvs(); });
+
 afterEach(() => {
   delete process.env.OPENRIG_YOLO;
 });
@@ -20,7 +25,8 @@ function mockTmux(): TmuxAdapter {
     sendText: vi.fn(async () => ({ ok: true as const })),
     hasSession: vi.fn(async () => true),
     getPaneCommand: vi.fn(async () => "claude"),
-    capturePaneContent: vi.fn(async () => ""),
+    // A resumed Claude's drawn screen: Claude's process alone, with nothing drawn, only stands when the resume's wait runs out.
+    capturePaneContent: vi.fn(async () => `Claude Code v2.1.310\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)`),
     createSession: vi.fn(async () => ({ ok: true as const })),
     killSession: vi.fn(async () => ({ ok: true as const })),
     listSessions: vi.fn(async () => []),

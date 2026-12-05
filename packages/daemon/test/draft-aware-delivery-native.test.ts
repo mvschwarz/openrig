@@ -15,6 +15,9 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
 
 const run = promisify(execFile);
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -58,7 +61,9 @@ describe.skipIf(process.platform === "win32")("native draft-aware terminal deliv
       const guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)); adapter.deliveryGuard = guard;
       transport = new SessionTransport({ db, tmuxAdapter: adapter, rigRepo: new RigRepository(db), sessionRegistry: new SessionRegistry(db),
         now: () => new Date(at), sleep: async ms => { if (ms === 200) await hooks.beforeEnter?.(); await pause(ms); } });
-      const send = (id: string, text: string) => transport!.send("worker@test", text, { deliveryId: id, actorSession: "sender@test", verify: true });
+      // Each probe is its own sender: a held message is typed later in its sender's order, so a shared sender would make
+      // one probe's held message decide the next probe's reading (draft_held_behind_earlier) instead of the guard.
+      const send = (id: string, text: string) => transport!.send("worker@test", text, { deliveryId: id, actorSession: `${id}@test`, verify: true });
       await guard.set("a", { mode: "draft-aware" }, "human@test", "native fixture");
       await vi.waitFor(async () => expect(inspectComposerInput(await adapter.captureComposerSnapshot(panes.a!)).state).toBe("empty"), { timeout: 5000 });
 
@@ -72,7 +77,11 @@ describe.skipIf(process.platform === "win32")("native draft-aware terminal deliv
       expect(await send("deferred", "one\nmessage")).toMatchObject({ outcome: "retained" });
       expect(state()).toEqual({ input: "unfinished human draft", submissions: [] });
       await tmux(["send-keys", "-t", panes.a!, "C-u"]); await waitInput("");
-      expect(await send("deferred", "one\nmessage")).toMatchObject({ ok: true, sent: true });
+      // The held message itself goes once the input is clear, through the draft-held pass: no resend, which would wait
+      // behind it (same sender).
+      const repo = new QueueRepository(db, new EventBus(db), { transport, loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+      repo.attachOutbox(new OutboxHandler(db));
+      expect(await repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle")).toBe("done");
       await vi.waitFor(() => expect(state().submissions).toEqual(["one\nmessage"]));
 
       hooks.beforeEnter = async () => {
@@ -85,9 +94,13 @@ describe.skipIf(process.platform === "win32")("native draft-aware terminal deliv
       await send("late", "second message"); expect(state().submissions).toHaveLength(1);
       await tmux(["send-keys", "-t", panes.a!, "C-u"]); await waitInput("");
 
+      // #4272: copy mode alone is no sign of a draft. The guard leaves it, as deliver() does (#331), and reads the input: a
+      // person's draft there is still held, and their text stays as it was.
+      await tmux(["send-keys", "-t", panes.a!, "-l", "draft while scrolling"]); await waitInput("draft while scrolling");
       await tmux(["copy-mode", "-t", panes.a!]);
-      expect(await send("copy-mode", "held during copy")).toMatchObject({ outcome: "retained", reason: "draft_input_unknown" });
-      await tmux(["send-keys", "-t", panes.a!, "-X", "cancel"]);
+      expect(await send("copy-mode", "held during copy")).toMatchObject({ outcome: "retained", reason: "draft_input_busy" });
+      expect(state().input).toBe("draft while scrolling");
+      await tmux(["send-keys", "-t", panes.a!, "C-u"]); await waitInput("");
       await guard.set("a", { mode: "hold" }, "human@test", "manual terminal");
       expect(await send("inbox", "stay in the inbox")).toMatchObject({ outcome: "retained", reason: "typing_guard_enabled" });
       expect(await transport.send("sibling@test", "sibling delivery", { verify: true })).toMatchObject({ ok: true });
@@ -190,6 +203,54 @@ describe.skipIf(process.platform === "win32")("native draft-aware terminal deliv
       expect(await transport.send("worker@test", "another message", { deliveryId: "draft", verify: false }))
         .toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
       expect(state()).toEqual({ input: "person's draft", submissions: [text] });
+    } finally {
+      await transport?.guardedDelivery?.stop();
+      await tmux(["kill-server"]).catch(() => {});
+      db.close(); rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  // #4272: a person attached to a seat who scrolls back leaves its pane in tmux copy mode. The guard read the input there
+  // first and held every automatic delivery as unreadable, before deliver()'s own exit from the mode (#331) could run.
+  it("leaves tmux copy mode before reading the input, and still keeps a real draft through it", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "draft-copymode-"));
+    const socket = join(scratch, "s");
+    const env = { ...process.env }; delete env.TMUX; delete env.TMUX_TMPDIR;
+    const tmux = async (args: string[]) => (await run("tmux", ["-S", socket, ...args], { env })).stdout;
+    const stateFile = join(scratch, "state.json");
+    const state = () => JSON.parse(readFileSync(stateFile, "utf8")) as { input: string; submissions: string[] };
+    const db = new Database(":memory:");
+    let transport: SessionTransport | undefined;
+    try {
+      const command = [process.execPath, composer, "claude", stateFile, "context-hint"].map(shellQuote).join(" ");
+      const pane = (await tmux(["-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}", "-x", "68", "-y", "30", "-s", "worker@test", command])).trim();
+      await vi.waitFor(() => expect(state().input).toBe(""), { timeout: 5000 });
+      migrate(db, ALL_MIGRATIONS);
+      db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
+        INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','terminal');
+        INSERT INTO sessions(id,node_id,session_name,status) VALUES ('sa','a','worker@test','running');
+        INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('ga','a',1,'g1','fresh');`);
+      db.prepare("INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('binding','a','worker@test',?)").run(pane);
+      const adapter = new TmuxAdapter(async () => { throw new Error("Fixture requires argv execution"); }, undefined,
+        async args => tmux(args.slice(1)));
+      const guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)); adapter.deliveryGuard = guard;
+      transport = new SessionTransport({ db, tmuxAdapter: adapter, rigRepo: new RigRepository(db), sessionRegistry: new SessionRegistry(db) });
+      await guard.set("a", { mode: "draft-aware" }, "human@test", "protect fixture input");
+      await vi.waitFor(async () => expect(inspectComposerInput(await adapter.captureComposerSnapshot(pane), "claude-code").state).toBe("empty"));
+      const inMode = async () => (await tmux(["display-message", "-p", "-t", pane, "#{pane_in_mode}"])).trim();
+      await tmux(["copy-mode", "-t", pane]);
+      expect(await inMode()).toBe("1");
+      const result = await transport.send("worker@test", "after a scroll back", { deliveryId: "copymode", actorSession: "sender@test", verify: false });
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true, sent: true });
+      await vi.waitFor(() => expect(state()).toEqual({ input: "", submissions: ["after a scroll back"] }));
+      expect(await inMode()).toBe("0");
+      // A real draft is still a draft once the mode is left: held, and the person's text untouched.
+      await tmux(["send-keys", "-t", pane, "-l", "person's draft"]);
+      await vi.waitFor(() => expect(state().input).toBe("person's draft"));
+      await tmux(["copy-mode", "-t", pane]);
+      expect(await transport.send("worker@test", "another message", { deliveryId: "copymode-draft", actorSession: "sender@test", verify: false }))
+        .toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
+      expect(state()).toEqual({ input: "person's draft", submissions: ["after a scroll back"] });
     } finally {
       await transport?.guardedDelivery?.stop();
       await tmux(["kill-server"]).catch(() => {});

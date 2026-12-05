@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import type { QueueDeps } from "../src/commands/queue.js";
+import { DaemonConnectionError } from "../src/client.js";
 import { createProgram } from "../src/index.js";
 import { compactOutputEnabled } from "../src/queue-receipt.js";
 import { ConfigStore } from "../src/config-store.js";
@@ -48,10 +49,15 @@ function row(over: Row = {}, waiting: Row = {}): Row {
   };
 }
 
-function makeDeps(routes: Record<string, { status: number; data: unknown } | Array<{ status: number; data: unknown }>>): QueueDeps {
+let requestPaths: string[] = [];
+
+type RouteEntry = { status: number; data: unknown } | Error;
+
+function makeDeps(routes: Record<string, RouteEntry | RouteEntry[]>): QueueDeps {
+  let lastCreate: Record<string, unknown> | undefined;
   const transitions: Array<{ transitionId: number; transitionNote: string | null; actorSession: string }> =
     [{ transitionId: 1, transitionNote: null, actorSession: "stub@rig" }];
-  const pick = (key: string, fallback: { status: number; data: unknown }) => {
+  const pick = (key: string, fallback: { status: number; data: unknown }): RouteEntry => {
     const r = routes[key];
     return (Array.isArray(r) ? r.shift() : r) ?? fallback;
   };
@@ -61,18 +67,37 @@ function makeDeps(routes: Record<string, { status: number; data: unknown } | Arr
       // The sender this stub stamps; the transitions it records carry it as their actor, as the daemon does.
       senderIdentity: async () => ({ session: "stub@rig", originUnknown: false }),
       get: vi.fn(async (p: string) => {
+        requestPaths.push(p);
         const explicit = routes[`GET ${p}`];
-        if (explicit) return Array.isArray(explicit) ? explicit.shift()! : explicit;
+        if (explicit) {
+          const entry = Array.isArray(explicit) ? explicit.shift() : explicit;
+          if (entry instanceof Error) throw entry;
+          if (entry) return entry;
+        }
         if (p.endsWith("/transitions")) return { status: 200, data: transitions };
+        // #3269: a current daemon answers the by-sender read with this sender's row: the row this stub holds under the
+        // id, with the create fields it received (a daemon stores them unchanged), or the route's own 404.
+        // A daemon reports its host id unless a test says otherwise.
+        if (p === "/healthz") return { status: 200, data: { selfHostId: "h1" } };
+        const bySender = /^\/api\/queue\/by-sender\/([^?]+)\?/.exec(p);
+        if (bySender) {
+          const held = routes[`GET /api/queue/${bySender[1]}`];
+          const row = Array.isArray(held) ? held[0] : held;
+          if (!row || row instanceof Error || row.status !== 200) return { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } };
+          const stored = Object.fromEntries(["summary", "priority", "tier", "humanIntent", "humanAlert", "humanDetail", "humanQuestions", "evidenceRef", "targetRepo"].flatMap((k) => lastCreate && lastCreate[k] !== undefined ? [[k, lastCreate[k]]] : []));
+          return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!) } };
+        }
         const update = routes[`POST ${p}/update`];
         if (update) {
           const response = Array.isArray(update) ? update[0] : update;
-          return { status: 200, data: response?.data ?? {} };
+          return { status: 200, data: response && !(response instanceof Error) ? response.data : {} };
         }
         return { status: 200, data: {} };
       }),
       post: vi.fn(async (p: string, body: unknown) => {
+        if (p === "/api/queue/create") lastCreate = body as Record<string, unknown>;
         const response = pick(`POST ${p}`, { status: 500, data: { error: "unrouted" } });
+        if (response instanceof Error) throw response;
         const transitionNote = body && typeof body === "object" ? (body as { transitionNote?: unknown }).transitionNote : undefined;
         if (response.status < 400 && typeof transitionNote === "string") {
           transitions.push({ transitionId: transitions.length + 1, transitionNote, actorSession: "stub@rig" });
@@ -123,6 +148,7 @@ describe("queue write receipt (output.compact)", () => {
   beforeEach(() => {
     vi.unstubAllEnvs();
     vi.stubEnv("OPENRIG_SESSION_NAME", "worker@r");
+    requestPaths = [];
     logs = []; errors = []; stderr = [];
     vi.spyOn(console, "log").mockImplementation((...a) => { logs.push(a.join(" ")); });
     vi.spyOn(console, "error").mockImplementation((...a) => { errors.push(a.join(" ")); });
@@ -151,6 +177,28 @@ describe("queue write receipt (output.compact)", () => {
 
   describe("switch on: the receipt", () => {
     beforeEach(() => { vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "1"); });
+
+    it("describes the stored expiry date as informational in create help and the receipt", async () => {
+      const program = createProgram({ queueDeps: makeDeps({}) });
+      const create = program.commands.find((command) => command.name() === "queue")?.commands
+        .find((command) => command.name() === "create");
+      let help = "";
+      create?.configureOutput({ writeOut: (chunk) => { help += chunk; } });
+      create?.outputHelp();
+
+      const expiresAt = "2026-10-10T19:00:00+01:00";
+      const plain = await run(
+        ["create", "--destination", "worker@r", "--body", BODY, "--summary", "s",
+          "--id", "qitem-20261010180000-aaaa", "--expires-at", expiresAt],
+        { "POST /api/queue/create": { status: 201, data: row({ expiresAt }) } },
+      );
+
+      expect(help).toMatch(/--expires-at <iso>\s+Informational ISO timestamp/);
+      expect(plain).toContain(`expiry date (informational) ${expiresAt}`);
+      for (const output of [help, plain]) {
+        expect(output).toContain("rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>");
+      }
+    });
 
     for (const v of VERBS) {
       it(`${v.verb}: shows identity, state, owner, tsCreated and body size, never the body, and names the full read`, async () => {
@@ -331,6 +379,168 @@ describe("queue write receipt (output.compact)", () => {
       const out = await create(["--no-nudge"], row());
       expect(out).toContain("wake: --no-nudge: no wake was requested");
     });
+
+    it("an unconfirmed park stays a request in the compact receipt", async () => {
+      const id = "qitem-20261010180000-aaaa";
+      const message = "An older receiving daemon may save this row as pending, where work can start early.";
+      const data = row({
+        qitemId: id,
+        sourceSession: "stub@rig",
+        state: "pending",
+        parkReceipt: { confirmed: false, state: "pending", blockedOn: null, wakeKind: null, wakeAfterSeconds: null },
+        parkWarning: { code: "qitem_park_not_confirmed", message },
+      });
+      const out = await create(["--id", id, "--wake-after", "15m"], data);
+      expect(out).toContain("park: not confirmed");
+      expect(out).toContain("wake: park request: no immediate terminal wake was requested; the returned row did not confirm the park");
+      expect(out).toContain(`WARNING: ${message}`);
+
+      logs = [];
+      const json = JSON.parse(await create(["--id", id, "--wake-after", "15m", "--json"], data)) as Row;
+      expect(json).toMatchObject({ qitemId: id });
+      expect(json).not.toHaveProperty("persisted");
+      expect(json).not.toHaveProperty("parkReceipt");
+      expect((json.receipt as { omitted: string[] }).omitted).toContain("parkReceipt");
+      expect(json.parkWarning).toMatchObject({ code: "qitem_park_not_confirmed" });
+      expect(json.parkWarning.message).toBe(message);
+      expect(json.wake).toMatchObject({
+        evidence: "suppressed",
+        detail: "park request: no immediate terminal wake was requested; the returned row did not confirm the park",
+      });
+    });
+
+    it("explicit parkWarning: null on a direct blocked create confirms the park in compact output", async () => {
+      const id = "qitem-20261010180000-aaaa";
+      const data = row({
+        qitemId: id,
+        sourceSession: "stub@rig",
+        state: "blocked",
+        blockedOn: "external:release",
+        parkWarning: null,
+      });
+      const out = await create(["--id", id, "--blocked-on", "external:release", "--wake-after", "15m"], data);
+      expect(out).toContain("  park: confirmed");
+      expect(out).not.toContain("park: not confirmed");
+      expect(out).toContain("wake: parked create: no immediate terminal wake was requested; the returned row confirms the blocked state");
+
+      logs = [];
+      const json = JSON.parse(await create(["--id", id, "--blocked-on", "external:release", "--wake-after", "15m", "--json"], data)) as Row;
+      expect(json.wake).toEqual({
+        evidence: "suppressed",
+        detail: "parked create: no immediate terminal wake was requested; the returned row confirms the blocked state",
+      });
+    });
+
+    it.each(["blocked", "pending"] as const)(
+      "an older daemon create response without parkWarning (%s) never claims park confirmation in compact output",
+      async (state) => {
+        const id = "qitem-20261010180000-aaaa";
+        const data = row({
+          qitemId: id,
+          sourceSession: "stub@rig",
+          state,
+          ...(state === "blocked" ? { blockedOn: "external:release" } : {}),
+        });
+        const out = await create(["--id", id, "--blocked-on", "external:release", "--wake-after", "15m"], data);
+        expect(out).toContain("  park: not confirmed");
+        expect(out).not.toContain("park: confirmed");
+        expect(out).toContain("wake: park request: no immediate terminal wake was requested; the returned row did not confirm the park");
+
+        logs = [];
+        const json = JSON.parse(await create(["--id", id, "--blocked-on", "external:release", "--wake-after", "15m", "--json"], data)) as Row;
+        expect(json.wake).toEqual({
+          evidence: "suppressed",
+          detail: "park request: no immediate terminal wake was requested; the returned row did not confirm the park",
+        });
+      },
+    );
+
+    it.each<readonly [string, Row]>([
+      ["without parkWarning", {}],
+      ["even when GET payload carries parkWarning: null", { parkWarning: null }],
+    ])(
+      "a GET-recovered parked create (%s) never claims park confirmation in compact output",
+      async (_label, extraRowFields) => {
+        const id = "qitem-20261010180000-aaaa";
+        const recoveredRow = row({
+          qitemId: id,
+          sourceSession: "stub@rig",
+          state: "blocked",
+          blockedOn: "external:release",
+          ...extraRowFields,
+        });
+        const baseArgv = [
+          "create", "--destination", "worker@r", "--body", BODY, "--summary", "s",
+          "--id", id, "--blocked-on", "external:release", "--wake-after", "15m",
+        ];
+
+        const out = await run(baseArgv, {
+          "POST /api/queue/create": new DaemonConnectionError("connection dropped", "ECONNRESET"),
+          // #3269: the read-back names this daemon as the sender, so it reads its host id first.
+          "GET /healthz": { status: 200, data: { selfHostId: "h1" } },
+          [`GET /api/queue/${id}`]: { status: 200, data: recoveredRow },
+        });
+        expect(requestPaths.some((path) => path.startsWith(`/api/queue/by-sender/${id}?`))).toBe(true);
+        expect(out).toContain("  park: not confirmed");
+        expect(out).not.toContain("park: confirmed");
+        expect(out).toContain("wake: park request: no immediate terminal wake was requested; the returned row did not confirm the park");
+
+        logs = [];
+        requestPaths = [];
+        const json = JSON.parse(await run([...baseArgv, "--json"], {
+          "POST /api/queue/create": new DaemonConnectionError("connection dropped", "ECONNRESET"),
+          // #3269: the read-back names this daemon as the sender, so it reads its host id first.
+          "GET /healthz": { status: 200, data: { selfHostId: "h1" } },
+          [`GET /api/queue/${id}`]: { status: 200, data: recoveredRow },
+        })) as Row;
+        expect(requestPaths.some((path) => path.startsWith(`/api/queue/by-sender/${id}?`))).toBe(true);
+        expect(json.wake).toEqual({
+          evidence: "suppressed",
+          detail: "park request: no immediate terminal wake was requested; the returned row did not confirm the park",
+        });
+      },
+    );
+
+    it.each<readonly [string, { status: number; data: unknown }]>([
+      ["502 indeterminate forwarded response", { status: 502, data: { error: "remote_queue_write_failed", failureClass: "unreachable", outcome: "indeterminate", detail: "socket hang up" } }],
+    ])(
+      "a parked create recovered after %s never claims park confirmation in compact output",
+      async (_label, postReply) => {
+        const id = "qitem-20261010180000-aaaa";
+        const recoveredRow = row({
+          qitemId: id,
+          sourceSession: "stub@rig",
+          state: "blocked",
+          blockedOn: "external:release",
+        });
+        const baseArgv = [
+          "create", "--destination", "worker@r", "--body", BODY, "--summary", "s",
+          "--id", id, "--blocked-on", "external:release", "--wake-after", "15m",
+        ];
+
+        const out = await run(baseArgv, {
+          "POST /api/queue/create": postReply,
+          [`GET /api/queue/${id}`]: { status: 200, data: recoveredRow },
+        });
+        expect(requestPaths.some((path) => path.startsWith(`/api/queue/by-sender/${id}?`))).toBe(true);
+        expect(out).toContain("  park: not confirmed");
+        expect(out).not.toContain("park: confirmed");
+        expect(out).toContain("wake: park request: no immediate terminal wake was requested; the returned row did not confirm the park");
+
+        logs = [];
+        requestPaths = [];
+        const json = JSON.parse(await run([...baseArgv, "--json"], {
+          "POST /api/queue/create": postReply,
+          [`GET /api/queue/${id}`]: { status: 200, data: recoveredRow },
+        })) as Row;
+        expect(requestPaths.some((path) => path.startsWith(`/api/queue/by-sender/${id}?`))).toBe(true);
+        expect(json).not.toHaveProperty("persisted");
+        expect(json.wake).toEqual({
+          evidence: "suppressed",
+          detail: "park request: no immediate terminal wake was requested; the returned row did not confirm the park",
+        });
+      },
+    );
 
     it("staging failed: the row saved, the wake did not", async () => {
       const out = await create([], row({ lastNudgeResult: "failed:wake not retained: outbox locked", lastNudgeAttempt: "2026-10-10T18:00:00.500Z" }));

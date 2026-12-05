@@ -38,6 +38,12 @@ function canonical(path: string): string {
   try { return realpathSync(absolute); } catch { return absolute; }
 }
 
+/** Claude ignores relative environment entries. Callers resolving argv entries use the launch cwd. */
+export function includesPluginDir(paths: readonly string[], dir: string): boolean {
+  const want = canonical(dir);
+  return paths.some((entry) => isAbsolute(entry) && canonical(entry) === want);
+}
+
 /** The resolved plugin locations in a node's persisted startup context (what the profile resolver selected for it). A
  *  plugin selected under the OpenRig home (`openrig-home:`) is read in `openrigHome`, the running home by default, so a
  *  home that moved still names its own plugins. */
@@ -125,8 +131,7 @@ export function withPluginDirs(seatEnv: SeatEnv, dirs: ReadonlyArray<string | un
     }
     // Claude skips a relative entry in the list, so only an absolute one can already be this plugin. The seat's
     // entries stay as written and the plugin's absolute path goes after them.
-    const want = canonical(dir);
-    if (own.split(":").some((entry) => isAbsolute(entry) && canonical(entry) === want)) continue;
+    if (includesPluginDir(own.split(":"), dir)) continue;
     env = { ...env, [CLAUDE_PLUGIN_DIRS_ENV]: `${own}:${dir}` };
   }
   return env;

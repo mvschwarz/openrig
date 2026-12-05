@@ -1,0 +1,10 @@
+version: "0.2"
+name: pool-stub
+culture_file: culture.md
+pods:
+  - id: work
+    label: Work
+    members:
+      # The model of a seat pool of one: its pool agent, work-worker-s1, is cloned from it and shares its folder.
+      - {id: worker, agent_ref: "local:agents/worker", profile: default, runtime: stub, cwd: ., pool: {max: 1, dispatch_after_s: 0}}
+    edges: []
