@@ -439,7 +439,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         mark("pickup_sent_at", receipt);
       }
       if (!end) {
-        await unknown("This item was handed on here without one successor, so its outcome is unknown. It won't be run again.");
+        await unknown("This item was handed off here without one successor, so its outcome is unknown. It won't be run again.");
         continue;
       }
       if (end.state === "blocked" && end.blockedOn) {
