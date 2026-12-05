@@ -119,9 +119,9 @@ export type CurrentSeatSessionFollow =
  * snapshot's choice is an earlier session (its fresh-launch or handover snapshot wasn't taken, or a periodic one copied
  * an older source), the current session is resumed from its own record when that holds an id of the seat's runtime;
  * without one the seat stops for a decision, and the older conversation is never resumed as if it were the current one.
- * When the snapshot names no occupant, the current session is resumed whenever it holds such an id, stopped, lost or
- * exited; without one the existing path decides. The same session whose Claude resume rotated away from the id the
- * snapshot saved is resumed at its recorded rotation.
+ * When the snapshot names no occupant, the same holds: the current session is resumed when it holds such an id, stopped,
+ * lost or exited, and without one the seat stops for a decision. A runtime that resumes nothing keeps the existing path.
+ * The same session whose Claude resume rotated away from the id the snapshot saved is resumed at its recorded rotation.
  */
 export function followCurrentSeatSession(
   db: Database.Database,
@@ -160,13 +160,15 @@ export function followCurrentSeatSession(
   }
   if (snapshotSourceId !== null && current.id < snapshotSourceId) return { kind: "snapshot" };
   const kind = resumeTypeForRuntime(runtime ?? null);
-  const usable = !!kind && current.resumeType === kind && !!current.resumeToken?.trim();
-  // The snapshot names no occupant: the seat's current session is followed whenever it holds an id of the seat's runtime,
-  // stopped, lost or exited, whether or not the snapshot knew it. Without one, the existing path decides.
-  if (snapshotSourceId === null) return usable ? { kind: "resume", session: current } : { kind: "snapshot" };
-  if (usable) return { kind: "resume", session: current };
+  // A runtime that resumes nothing has no conversation to follow: the existing path decides.
+  if (!kind) return { kind: "snapshot" };
+  // The seat's current session is followed whenever it holds an id of the seat's runtime: stopped, lost or exited, and
+  // whether the snapshot names an earlier occupant or none. Without that id the seat stops for a decision (Root 568148):
+  // its current conversation is known but can't be resumed, so neither an older one nor a fresh start replaces it.
+  if (current.resumeType === kind && current.resumeToken?.trim()) return { kind: "resume", session: current };
   const id = current.id;
-  return { kind: "decide", error: (logicalId, freshCommand) => `${logicalId}'s current session (${id}) isn't the one this snapshot would resume, and its conversation id isn't recorded. No session was started: the snapshot's older conversation is not resumed in its place. Launch it again once the id is recorded, or deliberately start only this seat fresh: ${freshCommand}.` };
+  const notInstead = snapshotSourceId === null ? "nor is a fresh conversation started in its place" : "the snapshot's older conversation is not resumed in its place";
+  return { kind: "decide", error: (logicalId, freshCommand) => `${logicalId}'s current session (${id}) isn't the one this snapshot would resume, and its conversation id isn't recorded. No session was started: ${notInstead}. Launch it again once the id is recorded, or deliberately start only this seat fresh: ${freshCommand}.` };
 }
 
 export function snapshotMatchesCurrentOccupants(db: Database.Database, rig: RigWithRelations, snapshot: Snapshot): boolean {

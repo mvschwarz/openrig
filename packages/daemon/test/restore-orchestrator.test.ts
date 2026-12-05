@@ -1102,6 +1102,41 @@ describe("RestoreOrchestrator", () => {
       expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
     });
 
+    it.each([
+      ["claude-code", "detached"], ["claude-code", "exited-unintentional"], ["claude-code", "exited-intentional"],
+      ["codex", "detached"], ["codex", "exited-unintentional"], ["codex", "exited-intentional"],
+    ] as const)("QA F2 keeps a known %s %s conversation without an id awaiting decision after an empty snapshot", async (runtime, mode) => {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "worker", role: "worker", runtime },
+        { logicalId: "lead", role: "lead", runtime: "claude-code" },
+      ], edges: [] });
+      const node = original.data.nodes.find(n => n.logicalId === "worker")!;
+      const lead = original.data.nodes.find(n => n.logicalId === "lead")!;
+      const sibling = sessionRegistry.registerSession(lead.id, "r99-f2-lead");
+      sessionRegistry.updateResumeToken(sibling.id, "claude_id", "sibling-conversation");
+      sessionRegistry.updateStatus(sibling.id, "running");
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      expect(periodic.data.activeOccupantsByNode?.[node.id]).toEqual({ kind: "absent" });
+      expect(periodic.data.periodicResumeSourcesByNode?.[node.id]).toBeUndefined();
+      expect(periodic.data.sessions.some(row => row.nodeId === node.id)).toBe(false);
+      const fresh = sessionRegistry.registerSession(node.id, "r99-f2-fresh", "fresh");
+      sessionRegistry.updateStatus(fresh.id, "running"); // real session, whose native id has not landed
+      if (mode === "exited-intentional") sessionRegistry.markIntentionallyStopped(fresh.id);
+      else sessionRegistry.updateStatus(fresh.id, mode === "detached" ? "detached" : "exited");
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
+      const before = db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all();
+      const tmux = mockTmux(), claude = mockClaudeResume(), codex = mockCodexResume();
+      const result = await createOrchestrator({ tmux, claude, codex }).launchSingleNode(original.rigId, "worker");
+      console.log("QA_F2", JSON.stringify({runtime,mode,result,createCalls:vi.mocked(tmux.createSession).mock.calls.length,
+        claudeResumeCalls:vi.mocked(claude.resume).mock.calls.length,codexResumeCalls:vi.mocked(codex.resume).mock.calls.length,
+        rowsBefore:before,rowsAfter:db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all()}));
+      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      expect(tmux.createSession).not.toHaveBeenCalled();
+      expect(claude.resume).not.toHaveBeenCalled();
+      expect(codex.resume).not.toHaveBeenCalled();
+      expect(db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all()).toEqual(before);
+    });
+
     it("resumes the stopped fresh conversation, not the one the snapshot names", async () => {
       const { original, periodic, fresh } = freshLaunchWithoutItsSnapshot();
       expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
