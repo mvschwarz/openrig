@@ -65,7 +65,7 @@ import {
 } from "./seat-restart-in-place.js";
 import {
   ClaudeInPlaceRestart, type ClaudeRestartIo, type ClaudeRestartRefusal, type ClaudeRestartReport, type ClaudeRestartTarget,
-  type ClaudeRestartVerifyResult, type InPlaceClaudeLauncher,
+  type ClaudeRestartVerifyResult, type FleetIdleCheck, type InPlaceClaudeLauncher,
 } from "./claude-restart-in-place.js";
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
@@ -177,6 +177,7 @@ export interface SeatRefusal {
   code:
     | "terminal_policy_refused"
     | "terminal_policy_unavailable"
+    | "not_claude"
     | "seat_ref_required"
     | "seat_not_found"
     | "seat_ambiguous"
@@ -241,6 +242,14 @@ export interface SeatRefusal {
   /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. */
   retryable?: boolean;
   processLimits?: SeatProcessLimitsProblem;
+}
+
+/** #3766 fleet: what a fleet run adds to one Claude seat's restart. A single-seat restart passes neither. */
+export interface FleetRestartOptions {
+  /** The run's handle, recorded on the seat's restart events so a later per-seat result can't pass for this run's. */
+  fleetRun?: string;
+  /** Idle-only mode: one pane-only readiness reading under the lease, after the plan comparison and before any effect. */
+  idleCheck?: () => Promise<FleetIdleCheck>;
 }
 
 export type RestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | ClaudeRestartReport | ClaudeRestartRefusal | SeatRefusal;
@@ -2415,9 +2424,9 @@ export class SeatLifecycleService {
   restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string; codexOnly: true }): Promise<CodexRestartInPlaceResult>;
   restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string;
     /** #3766, Claude seats: the plan the CLI showed, and whether to restart when there's nothing to change. */
-    fingerprint?: string | null; restartAnyway?: boolean }): Promise<RestartInPlaceResult>;
+    fingerprint?: string | null; restartAnyway?: boolean } & FleetRestartOptions): Promise<RestartInPlaceResult>;
   async restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string;
-    fingerprint?: string | null; restartAnyway?: boolean; codexOnly?: boolean }): Promise<RestartInPlaceResult> {
+    fingerprint?: string | null; restartAnyway?: boolean; codexOnly?: boolean } & FleetRestartOptions): Promise<RestartInPlaceResult> {
     if (!input.plan) {
       const required = this.requireReason(input.reason ?? "");
       if (required) return required;
@@ -2438,7 +2447,14 @@ export class SeatLifecycleService {
     if (input.nodeId !== undefined && resolved.nodeId !== input.nodeId) {
       return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names the seat in rig ${resolved.entry.rigName} (${resolved.entry.rigId}), not the one this restart was for; nothing was restarted.` };
     }
-    if (!input.codexOnly && this.seatRuntime(resolved) === "claude-code") return this.restartClaudeInPlace(resolved, input, gone);
+    const fleet = input.fleetRun !== undefined || input.idleCheck !== undefined;
+    const runtime = fleet || !input.codexOnly ? this.seatRuntime(resolved) : null;
+    // #3766 fleet: a fleet run plans Claude seats only, and its fingerprint and idle check are a Claude restart's. A seat
+    // whose runtime changed by its turn is refused here, before either restart path; a single-seat request is unchanged.
+    if (fleet && runtime !== "claude-code") {
+      return { ok: false, code: "not_claude", message: `${input.seatRef} isn't a Claude Code seat now (${runtime ?? "runtime unknown"}); a fleet run restarts Claude Code seats only, so nothing was restarted.` };
+    }
+    if (!input.codexOnly && runtime === "claude-code") return this.restartClaudeInPlace(resolved, input, gone);
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
     if (input.plan) {
@@ -2458,14 +2474,14 @@ export class SeatLifecycleService {
   }
 
   /** `--verify`: report `moved` only with a completed tool turn since the restart and account-specific evidence. */
-  async verifyRestartInPlace(input: { seatRef: string; expectAccount?: string | null }): Promise<VerifyRestartInPlaceResult> {
+  async verifyRestartInPlace(input: { seatRef: string; expectAccount?: string | null; /** #3766 fleet: verify this run's restart only. */ fleetRun?: string }): Promise<VerifyRestartInPlaceResult> {
     const resolved = this.resolveSeat(input.seatRef);
     if ("code" in resolved) return resolved;
     if (this.seatRuntime(resolved) === "claude-code") {
       const claude = this.claudeRestarter();
       if ("code" in claude) return claude;
       const target = await this.claudeInPlaceTarget(resolved, input.seatRef);
-      return "code" in target ? target : claude.verify(target);
+      return "code" in target ? target : claude.verify(target, input.fleetRun !== undefined ? { fleetRun: input.fleetRun } : {});
     }
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
@@ -2481,7 +2497,7 @@ export class SeatLifecycleService {
   /** #3766: a Claude seat's in-place restart. The plan is read-only; a restart takes the plan's fingerprint and runs
    *  under the seat's lifecycle lease, where the plan is observed again and compared before any effect. */
   private async restartClaudeInPlace(resolved: ResolvedSeat, input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null;
-    fingerprint?: string | null; restartAnyway?: boolean }, gone: <T>(r: T | SeatRefusal) => T | SeatRefusal): Promise<RestartInPlaceResult> {
+    fingerprint?: string | null; restartAnyway?: boolean } & FleetRestartOptions, gone: <T>(r: T | SeatRefusal) => T | SeatRefusal): Promise<RestartInPlaceResult> {
     const prepared = this.claudeRestarter();
     if ("code" in prepared) return prepared;
     if (input.plan) {
@@ -2494,7 +2510,8 @@ export class SeatLifecycleService {
       const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
       if ("code" in target) return target;
       return prepared.execute(target, { reason: input.reason ?? "", operator: input.operator ?? null, seenStartedSeq,
-        fingerprint: input.fingerprint ?? null, restartAnyway: input.restartAnyway === true });
+        fingerprint: input.fingerprint ?? null, restartAnyway: input.restartAnyway === true,
+        ...(input.fleetRun ? { fleetRun: input.fleetRun } : {}), ...(input.idleCheck ? { idleCheck: input.idleCheck } : {}) });
     };
     const guard = this.tmuxAdapter.deliveryGuard;
     return guard && !guard.ownsLifecycle(resolved.nodeId) ? guard.lifecycle([resolved.nodeId], run) : run();

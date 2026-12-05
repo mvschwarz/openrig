@@ -1,0 +1,71 @@
+// PR #4488 review (#3766 fleet): with typing protection off, the fleet's idle-only check under a seat's lease is what keeps
+// a restart from discarding a draft. The shared pane classifier reads a Claude pane idle from its mode footer even with a
+// draft in the box above it; that reading is unchanged here, and the fleet asks the box itself for positive evidence that
+// it's empty. A typed, unreadable or unrecognised box is not.
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import type Database from "better-sqlite3";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { SessionTransport } from "../src/domain/session-transport.js";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { createFullTestDb } from "./helpers/test-app.js";
+
+const RULE = "─".repeat(80);
+const ACCEPT_EDITS = "  ⏵⏵ accept edits on (shift+tab to cycle)";
+const framed = (prompt: string) => ["● Done.", "", RULE, prompt, RULE, ACCEPT_EDITS, ""].join("\n");
+const FAINT = "\x1b[2m";
+const RESET = "\x1b[0m";
+
+describe("the fleet's composer check under the lease (#3766 fleet)", () => {
+  let db: Database.Database;
+  let transport: SessionTransport;
+  let plain = "";
+  let styled: string | null = null;
+
+  beforeEach(() => {
+    db = createFullTestDb();
+    const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
+    const node = rigRepo.addNode(rigRepo.createRig("my-rig").id, "worker", { role: "worker", runtime: "claude-code" });
+    const session = sessionRegistry.registerSession(node.id, "worker@my-rig");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: "worker@my-rig" });
+    const tmux = {
+      hasSession: async () => true, probeSession: async () => ({ state: "present" as const }), readWindow: async () => null,
+      capturePaneContent: async (_target: string, _lines: number, opts?: { escapeSequences?: boolean }) => opts?.escapeSequences ? styled ?? plain : plain,
+      getPaneCommand: async () => null, getPanePid: async () => null,
+    } as unknown as TmuxAdapter;
+    transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus,
+      agentActivityStore: new AgentActivityStore({ db, eventBus }) });
+    plain = ""; styled = null;
+  });
+  afterEach(() => db.close());
+
+  it("a draft above the accept-edits footer: the pane reads idle, the box doesn't read empty", async () => {
+    plain = framed("❯ unfinished note");
+    // The shared reading, unchanged: idle from the footer.
+    expect(await transport.waitUntilIdle("worker@my-rig", 2_000, undefined, { singleObservation: true, readinessFromPaneOnly: true }))
+      .toMatchObject({ ok: true });
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: false });
+  });
+
+  it("an empty box reads empty, and so does one holding only Claude's faint suggestion", async () => {
+    plain = framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ empty: true, detail: "the input box reads empty" });
+    plain = framed("❯ run the tests");
+    styled = framed(`❯ ${FAINT}run the tests${RESET}`);
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: true });
+  });
+
+  it("a box partly typed over a suggestion, no box, or no capture: not empty", async () => {
+    plain = framed("❯ run the tests");
+    styled = framed(`❯ run ${FAINT}the tests${RESET}`);
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: false });
+    styled = null;
+    plain = "● Done.\n\n  ⏵⏵ accept edits on (shift+tab to cycle)\n";
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: false });
+    plain = "";
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: false });
+  });
+});
