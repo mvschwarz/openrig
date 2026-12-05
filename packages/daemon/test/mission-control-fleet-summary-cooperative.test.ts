@@ -1,7 +1,7 @@
 // The fleet rollup's per-rig queue summary matches sessions by a suffix LIKE, which no index serves, so its statement
 // walks rows until it has a rig's latest 100: every row, for a quiet rig, in one synchronous stretch. On a WAL file it
 // now reads the same rows cooperatively (rowid windows on a read-only connection) and orders them here. These cells pin
-// that both reads give the same rollup, ties and LIKE's own matching included, and that the main handle stays free.
+// that both reads give the same rollup, ties and literal rig names included, and that the main handle stays free.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
@@ -29,8 +29,8 @@ function rng(seed: number): () => number {
   return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 0x100000000; };
 }
 
-/** The same rows, in the same rowid order, on any database: three busy rigs, a quiet one, a rig whose `_` LIKE reads
- *  as any one character (`rigXgamma` matches it), case LIKE folds, ts ties, and rowid order unlike ts order. */
+/** The same rows, in the same rowid order, on any database: three busy rigs, a quiet one, a neighbor whose name
+ *  differs at an underscore, case LIKE folds, ts ties, and rowid order unlike ts order. */
 function seed(db: Database.Database, rows: number): void {
   migrate(db, [coreSchema, eventsSchema, queueItemsSchema, rigArchiveSchema]);
   RIGS.forEach((name, i) => db.prepare("INSERT INTO rigs (id, name) VALUES (?, ?)").run(`r-${i}`, name));
@@ -87,6 +87,21 @@ describe("the fleet rollup's per-rig queue summary on a WAL file", () => {
     expect(synchronous.rows.find((row) => row.rigName === "rig-quiet")).toMatchObject({ activityState: "blocked", attentionReason: "blocked-on: q-1" });
   });
 
+  it.each(["source", "destination"])("keeps an underscore literal in the %s on both readers", async (column) => {
+    for (const db of [file, memory]) {
+      db.prepare("DELETE FROM queue_items").run();
+      db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, body)
+        VALUES ('neighbor', '2026-11-22T00:00:00Z', '2026-11-22T00:00:00Z', ?, ?, 'blocked', 'routine', 'x')`)
+        .run(at(column === "source" ? "rigXgamma" : "elsewhere", "src"), at(column === "destination" ? "rigXgamma" : "elsewhere", "dst"));
+      const fleet = await capability(db).rollupFleet();
+      expect(fleet.rows.find((row) => row.rigName === "rig_gamma")).toMatchObject({ activityState: "idle", lifecycleState: null });
+      db.prepare("UPDATE queue_items SET source_session = ?, destination_session = ?")
+        .run(at(column === "source" ? "rig_gamma" : "elsewhere", "src"), at(column === "destination" ? "rig_gamma" : "elsewhere", "dst"));
+      const ownFleet = await capability(db).rollupFleet();
+      expect(ownFleet.rows.find((row) => row.rigName === "rig_gamma")).toMatchObject({ activityState: "blocked" });
+    }
+  });
+
   it("prepares no summary statement on the main handle, and lets the event loop turn", async () => {
     const sql: string[] = [];
     const original = file.prepare;
@@ -117,7 +132,7 @@ describe("the fleet rollup's per-rig queue summary on a WAL file", () => {
 
 /** The rows the summary is computed from: a rig's latest 100. */
 function rigRows(cap: MissionControlFleetCliCapability, rig: string): Promise<Array<Record<string, unknown>>> {
-  return (cap as unknown as { readRigQueueRows: (pattern: string) => Promise<Array<Record<string, unknown>>> }).readRigQueueRows(`%@${rig}`);
+  return (cap as unknown as { readRigQueueRows: (pattern: string) => Promise<Array<Record<string, unknown>>> }).readRigQueueRows(`%@${rig.replace(/[\\%_]/g, "\\$&")}`);
 }
 
 describe("the window read's plan and its tie boundary", () => {
