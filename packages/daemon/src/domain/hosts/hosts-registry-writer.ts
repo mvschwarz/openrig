@@ -86,10 +86,12 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 // ---------------------------------------------------------------------------
 
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
-const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull", readonly string[]> = {
+const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly string[]> = {
   ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
   http: ["url", "notes", "queue_delivery"],
   pull: ["notes"],
+  // A machine that dials in: its notes only; its credential changes by pairing again.
+  reverse: ["notes"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
