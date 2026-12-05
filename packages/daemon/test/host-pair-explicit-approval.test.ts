@@ -416,7 +416,7 @@ describe("host pairing with the kernel operator running: the person's answer goe
     f.repo.writeRelayedAnswer({ qitemId: f.ask, actorSession: AGENT,
       relay: { attributedTo: PERSON, channel: "voice call", questionId: "pair", ...relay } });
     // Not a refusal: still pending for the requester, and nothing handed over.
-    expect(await f.poll()).toEqual({ http: 200, body: { status: "pending" }, leaksToken: false });
+    expect(await f.poll()).toMatchObject({ http: 200, body: { status: "pending", code: f.issued.code }, leaksToken: false });
     // The relayed answer reaches the receiving agent.
     const returned = f.repo.list({ limit: 1000 }).filter((item) => item.destinationSession === OPERATOR && item.qitemId !== f.ask);
     expect(returned.map((item) => item.body).join("\n")).toContain(relay.text);
