@@ -56,7 +56,12 @@ one command away. Your memory of the fleet is a claim about the past.
   positions.
   Since 0.7.16 each human summary line ends with the daemon that answered (`· daemon <address>`),
   and `--nodes --json --fields activityState` returns each seat's whole activity object.
-  **`rig ps --resources`** shows this host's load and transcript capture cost.
+  Since 0.7.30, when a resumed Codex seat runs but OpenRig couldn't prove it reopened the requested
+  conversation, `rig ps --nodes` shows `conversation unverified` (and `rig seat status`
+  `Conversation: unverified since …`) beside the ready runtime; a later match in Codex's own records marks it verified.
+  **`rig ps --resources`** shows this host's load and transcript capture cost. Since 0.7.30 it also reports
+  CPU, memory and free space on the disks OpenRig uses; a paired machine's figures come through
+  `GET /api/ps/resources?host=<id>`.
 - **`rig ps --all-hosts --nodes -A`** — the same across every registered machine. Rollup-only
   unless you ask for nodes.
 - **`rig discover`** — what is running on this box that OpenRig is *not* managing.
@@ -102,6 +107,8 @@ one command away. Your memory of the fleet is a claim about the past.
   same records when a human also needs to see them. Empty output is never a healthy assertion,
   list/explain never mutate, and diagnostic presentation remains explicit opt-in policy.
   INFO is a severity; Unknown and stale describe assessment or freshness, not a healthy result.
+  Since 0.7.30 it warns `seat.saved-setting-mismatch` when a running Claude Code or Codex seat is on a
+  model or effort other than the one saved for it, naming what it runs, what is saved and what to inspect.
 - **`rig health diagnosis show <qitem-id>`** — inspect a retained diagnosis alongside current
   selected guidance before carrying an old restriction forward; `--full --json` expands the
   evidence. `docs/reference/health-diagnosis.md#current-selected-context-and-correction` explains
@@ -1284,6 +1291,9 @@ version, from checking the environment to a useful report to the OpenRig team.
   say which bearer checks the running daemon started with, and `rig status`, `rig daemon start` and
   `rig terminal` say to read a waiting seat with `rig capture` and, when its ask is in your queue,
   answer it with `rig seat decide-permission`.
+  Since 0.7.30 `rig daemon status` also shows the addresses the daemon listens on, warns when a listener
+  is on a public address (or on `0.0.0.0` or `::` on a machine with a public address) and gives the fix,
+  and warns when a listener outside loopback and the tailnet has no operator or terminal bearer check.
   Since 0.7.15 start gives the child it started a 180-second readiness budget, with a progress
   line about every 20 s: let it finish rather than starting again. Synchronous work can run past
   the budget, and it isn't a cure for a slow start. `rig config set daemon.start_readiness_wait_seconds <seconds>`
@@ -1390,6 +1400,9 @@ version, from checking the environment to a useful report to the OpenRig team.
   Since 0.7.26 it checks whether `rig` can be found the way apps started outside a terminal find it
   (a desktop app, for one) and gives the exact line to add to the shell profile; `rig setup` lists
   that warning at its end. Run it before hand-fixing a desktop app's PATH.
+  Since 0.7.30 its `daemon_exposure` check warns when the daemon listens on a public address, says what
+  the bearer token doesn't cover, and names the fix (`rig config reset daemon.host`, or unset
+  `OPENRIG_BIND_HOST` where the daemon starts, then restart).
   **`rig preflight`** asks whether this machine can run OpenRig at all.
 - **Bare `rig`** — the same TUI for first setup, daemon-down startup and ordinary work.
   After a successful daemon read it opens the ordinary work views, even when no rig is running;
@@ -1644,6 +1657,11 @@ version, from checking the environment to a useful report to the OpenRig team.
   changes no native permissions or typing-guard level. `rig seat status` shows it.
 - **`rig compact-plan`** → **`rig compact`** — who is near the context wall, then act on it.
   **Ordering matters: running `compact` without the plan is guessing which seat needed it.**
+  Since 0.7.30 the plan shows how much room the automatic compaction threshold leaves before Claude
+  compacts on its own (`thresholdRoom` in `--json`) and names seats where it may be too small. On Claude
+  Code 2.1.336 and later the threshold is a percent of Claude's auto-compact window; on a 200K window the
+  default 80% leaves about 7,000 tokens. On those versions the context figure is a share of the full
+  window, with Claude's own compaction figure beside it, which managed compaction uses.
   Since 0.7.18 `rig compact <pi-seat>` requests Pi's own compaction through the seat's guarded send
   path instead of refusing, and `--state` reports that attempt.
   Managed compaction waits for the seat's restore map before compacting; `rig compact --state`,
@@ -2005,6 +2023,10 @@ reaching them is ordinary work rather than an escalation.
   question to its requester is refused, and goes back as it was when a question is refused
   outright. The seat is told the id its requester knows the work by, hub items close with a note
   instead of reading "Not picked up yet", and `rig network peers` says why a peer is unavailable.
+  Since 0.7.30 one OpenRig can be enrolled in several of an account's networks: each network's code adds
+  its own enrollment, removing one leaves the others working, `rig network connect --network <handle,
+  id or label>` picks the one to connect through, and `rig network enroll --replace --network` the one
+  a new code replaces.
 - **A cross-host queue write that times out reads INDETERMINATE, not failed.** The CLI waits 15
   seconds for the daemon's answer, and `rig queue create` with no answer reads the row back once by
   its ID. Reconcile by that ID before any retry; don't send the write twice.
@@ -2269,9 +2291,13 @@ your circumstances is configuration, and the ones that are not, another agent ca
 - **Programs using the daemon's HTTP API** (since 0.7.29) can send to a seat on another registered
   machine, read its reply and read that machine's queue, only for a host registered over HTTP and
   with that host's registry credential, so a machine whose terminal needs a different credential
-  can't be reached this way. Only a transcript's tail is read from the other machine. There's no CLI
-  verb, TUI screen or interactive terminal for it: people keep using `rig send --host` and
-  `rig capture --host` where those already work.
+  can't be reached this way. Only a transcript's tail is read from the other machine. Since 0.7.30 a
+  client of this daemon's terminal socket can also open, watch and type into a seat's terminal on such
+  a machine by naming it (`?host=<id>`): this daemon presents that host's registry credential, and the
+  client never connects to the machine itself. `GET /api/hosts` says for each machine whether its
+  terminals open from here (`terminal`, with `terminalReason` when not). There's still no CLI verb or
+  TUI screen for these: people keep using `rig send --host` and `rig capture --host` where those
+  already work.
 - **`rig provider account add|list|remove`** and **`rig provider assign <rig>`** (since 0.7.25) —
   name a Claude or Codex account by label, then move a whole rig's seats of one provider to it
   through a plan you read first. `rig provider assign <rig> --provider <claude|codex> --account <label>`
@@ -2456,7 +2482,11 @@ your circumstances is configuration, and the ones that are not, another agent ca
   shell command. Its queue tools (`rig_queue_create`, `rig_queue_show`, `rig_queue_list`,
   `rig_queue_claim`, `rig_queue_update`, `rig_queue_handoff`, `rig_queue_unclaim`) act as the seat
   named by `OPENRIG_SESSION_NAME`, so an agent with no shell can hand work to the team, read the
-  closing note as its answer, and pass on or put back work it holds. Since 0.7.28 a question to a
+  closing note as its answer, and pass on or put back work it holds. Since 0.7.30
+  `docs/reference/mcp-requests.md` is one short reference for requests through these tools: choosing a
+  recipient, one id per request reused on a retry with a readback, what the create warnings mean,
+  following a request and its successors, answering items addressed to you, and the errors the tools
+  return. Since 0.7.28 a question to a
   selected lead can opt in (`lateAnswer: true`) to have the lead's recorded answer sent to the
   connection's person if the wait ends first. Since 0.7.17, for an external
   connection, `rig_queue_show` labels who acted apart from the reader (`viewer`, `item.createdBy`,
