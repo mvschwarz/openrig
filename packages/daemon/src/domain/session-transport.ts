@@ -4841,14 +4841,14 @@ export class SessionTransport {
     const meta = this.getSessionMeta(sessionName);
     const target = meta.pane ?? sessionName;
     const plain = await this.tmuxAdapter.capturePaneContent(target, 20).catch(() => null);
-    let reading = readInputBox(plain, "claude-code", "");
+    let reading = fleetComposerReading(plain);
     if (reading !== "empty" && reading !== "unavailable" && reading !== "unrecognized") {
       const styled = await this.tmuxAdapter.capturePaneContent(target, 20, { escapeSequences: true }).catch(() => null);
       if (styled && promptTextIsFaint(styled)) {
         const lines = styledLines(styled).map((cells) => cells.map((cell) => cell.ch).join(""));
         const last = lastPromptLine(lines);
         lines[last] = /^\s*[❯›]/.exec(lines[last]!)![0];
-        reading = readInputBox(lines.join("\n"), "claude-code", "");
+        reading = fleetComposerReading(lines.join("\n"));
       }
     }
     return reading === "empty" ? { empty: true, detail: "the input box reads empty" }
@@ -5945,6 +5945,25 @@ export interface InputBoxBudget {
 }
 // Claude Code's input frame rule, as findClaudeComposer and the composer-boundary reader match it (a label may sit in it).
 const CLAUDE_FRAME_RULE = /^─{3,}(?: .+ ─+)?$/;
+
+/** #3766 fleet only: readInputBox for an empty-box check, which also needs nothing above the box's input row. The input
+ *  row is the box's last prompt-glyph row (composerRegion, shared with startup and send, unchanged), so a draft with a
+ *  later row starting with the glyph reads "empty" there; any text between the box's opening rule and that row is a
+ *  draft. No opening rule at the prompt's indent means the box isn't shown to be empty. */
+function fleetComposerReading(pane: string | null): InputBoxReading | "text_above_input_row" {
+  const reading = readInputBox(pane, "claude-code", "");
+  if (reading !== "empty") return reading;
+  const { markerLine } = composerRegion(pane, "claude-code");
+  if (markerLine === null) return "unrecognized";
+  const lines = pane!.split("\n");
+  const indent = /^[ \t]*/.exec(lines[markerLine - 1]!)![0];
+  for (let i = markerLine - 2; i >= 0; i--) {
+    const row = lines[i]!;
+    if (row.startsWith(indent) && CLAUDE_FRAME_RULE.test(row.slice(indent.length).trimEnd())) return "empty";
+    if (row.trim()) return "text_above_input_row";
+  }
+  return "unrecognized";
+}
 
 /** The input box's rows on the screen: Claude Code's prompt row inside its frame (the opening rule directly above it,
  *  through the row before the closing rule), or Codex's box as codexInputBox reads it. A committed prompt row in the

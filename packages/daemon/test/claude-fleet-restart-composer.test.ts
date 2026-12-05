@@ -58,6 +58,17 @@ describe("the fleet's composer check under the lease (#3766 fleet)", () => {
     expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: true });
   });
 
+  // PR #4488 review, round 2: the box's input row is its last prompt-glyph row, so a draft with a later row that starts
+  // with the glyph read as an empty box. Text above that row, inside the box, is a draft.
+  it("a draft whose later row starts with the prompt glyph isn't an empty box; a box with only the prompt row is", async () => {
+    plain = ["● Done.", "", RULE, "❯ unfinished note", "  ❯", RULE, ACCEPT_EDITS, ""].join("\n");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: false });
+    plain = ["● Done.", "", RULE, "❯ unfinished note", "❯ ", RULE, ACCEPT_EDITS, ""].join("\n");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: false });
+    plain = ["❯ an earlier prompt, in the transcript", "● Done.", "", RULE, "❯ ", RULE, ACCEPT_EDITS, ""].join("\n");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ empty: true, detail: "the input box reads empty" });
+  });
+
   it("a box partly typed over a suggestion, no box, or no capture: not empty", async () => {
     plain = framed("❯ run the tests");
     styled = framed(`❯ run ${FAINT}the tests${RESET}`);
