@@ -220,23 +220,28 @@ export async function planFleet(deps: FleetDeps, request: FleetPlanRequest): Pro
   if (wait) return wait;
   const selected = selectRigs(deps.db, request);
   if (!selected.ok) return selected;
-  const inventory = selected.rigs.flatMap((rig) => getNodeInventory(deps.db, rig.id)
-    .filter((entry) => entry.canonicalSessionName)
-    .map((entry) => ({ rig, entry })));
+  const inventory = selected.rigs.flatMap((rig) => getNodeInventory(deps.db, rig.id).map((entry) => ({ rig, entry })));
+  // A seat never launched has no session name: it is shown by its logical id, not running, and planned no further.
+  const seatOf = (entry: (typeof inventory)[number]["entry"]) => entry.canonicalSessionName ?? entry.logicalId;
   const caller = resolveCaller(deps.db, request.caller ?? null);
   const rows: FleetPlanRow[] = [];
   let otherRuntimeSeats = 0;
   for (const rig of selected.rigs) {
     const seats = inventory.filter((i) => i.rig.id === rig.id)
-      .sort((a, b) => a.entry.canonicalSessionName!.localeCompare(b.entry.canonicalSessionName!));
+      .sort((a, b) => seatOf(a.entry).localeCompare(seatOf(b.entry)));
     for (const { entry } of seats) {
       if (entry.runtime !== FLEET_RUNTIME) { otherRuntimeSeats += 1; continue; }
-      const seat = entry.canonicalSessionName!;
+      const seat = seatOf(entry);
       const base = { rigId: rig.id, rigName: rig.name, nodeId: entry.nodeId, logicalId: entry.logicalId, seat,
         reasons: [], unknown: [], versions: null, fingerprint: null, refusal: null, activity: null, readiness: null,
         childProcesses: [], lastRestart: null, singleSeatCommand: singleSeatCommand(seat) };
       if (caller?.nodeId === entry.nodeId) {
         rows.push({ ...base, verdict: "not_included" });
+        continue;
+      }
+      if (!entry.canonicalSessionName) {
+        rows.push({ ...base, verdict: "not_running",
+          refusal: { code: "no_session", message: `${seat} in ${rig.name} has never been launched: its first launch uses the installed version.` } });
         continue;
       }
       rows.push(await planRow(deps, base, request.waitForIdle ?? null));
