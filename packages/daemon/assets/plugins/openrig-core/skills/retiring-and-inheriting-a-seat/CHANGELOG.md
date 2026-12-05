@@ -4,6 +4,15 @@ The skill carries the current handover practice. This changelog records public
 mechanism and wording changes without substituting local experiments for product
 verification.
 
+## 2026-12-04 — a handover stops the retiring occupant's watchdog jobs for its own seat
+
+Committing a handover stops the armed watchdog jobs the retiring generation registered to wake this seat. It keeps a
+job registered for another seat, a job someone else registered for this seat, a blocked row's current `queue block`
+timer and a workflow keepalive, and it stops nothing when the retiring generation is unknown. The boundary step told
+the successor to recheck its queue but did not say that the predecessor's recurring wakes for the seat could have
+stopped. It now says what is stopped and kept, and how to list the stopped jobs (`rig watchdog list --all --full`;
+without `--full` the list stops at 100 records by default) and register again the ones still needed.
+
 ## 2026-12-03 — a handover returns the retiring occupant's claims to pending
 
 Committing a handover releases the retiring generation's in-progress rows back to pending, with the transition note

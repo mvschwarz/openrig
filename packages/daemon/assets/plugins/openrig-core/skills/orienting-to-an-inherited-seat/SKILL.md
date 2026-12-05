@@ -110,7 +110,15 @@ Everything your predecessor handed you is **their testimony at the moment they r
   predecessor's remaining in-progress claims stamped with its generation (transition
   note `released: claimant generation retired (seat handover)`). Claim again the ones
   you continue. A claim with no generation recorded, such as one made before
-  generation stamps were added, isn't released and stays in progress.
+  generation stamps were added, isn't released and stays in progress. The handover also
+  stops the armed watchdog jobs recorded as registered by your predecessor's generation to
+  wake this seat, so a recurring reminder it set for itself may have stopped. A job with no
+  registering generation recorded, a blocked row's current `queue block` timer and a
+  workflow keepalive keep running. List the stopped jobs with
+  `rig watchdog list --all --full` (without `--full` the list stops at 100 records by
+  default), check
+  each one with `rig watchdog show <jobId>` (policy, target and spec), and register again
+  only the ones you still need.
 - **Your wide-angle world model is your armor.** Knowing what durable surfaces *should*
   exist lets you catch a claim that does not fit. The protective layer is
   **know-what-exists**, not deep expertise — that alone prevents the confidently-wrong

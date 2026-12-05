@@ -181,6 +181,31 @@ under some conditions, with no delay guarantee. So:
   task arrives pending, with its body and `watch` tag but no timer: the new owner sets it aside again with a fresh
   timer using the **Re-arm** command (`rig queue block <task> --on external:<what> --wake-after <interval>`).
 
+**Registered watchdog jobs.** A seat handover also stops the armed watchdog jobs that the retiring occupant registered
+to wake its own seat, so a stale reminder doesn't fire into the successor's context. The occupant that registered a
+job is the generation OpenRig recorded for its `--registered-by` session at registration (`registeredByGeneration` in
+`rig watchdog show`). What a handover does to each kind of job:
+
+| Job | At a handover |
+|---|---|
+| Armed job the retiring occupant registered that wakes this seat, such as a `periodic-reminder`, other than the two kinds kept below | **Stopped.** Its `terminalReason` reads `registering generation retired (seat handover)` |
+| Job the retiring occupant registered to wake another seat | Kept |
+| Job another session registered to wake this seat | Kept |
+| A blocked task's current `queue block` timer | Kept, as above |
+| A `workflow-keepalive` job | Kept |
+| A job with no registering generation recorded, even if it names a `registeredBySession` | Kept |
+
+If OpenRig doesn't know the retiring occupant's generation, it stops nothing. A fresh replacement of a seat and a
+runtime switch run the same cleanup.
+
+A stopped job stays stopped, so the successor registers again the wakes it still needs:
+
+- **List the stopped jobs:** `rig watchdog list --all --full`. The default list shows only active jobs, and without
+  `--full` it returns at most 100 records by default, actionable jobs first, so a stopped job can be left out. The
+  full records also name each job's `registeredBySession`.
+- **Read each one:** `rig watchdog show <jobId>` gives its policy, target and spec.
+- **Register it again** with `rig watchdog register` (see [Recurring reminders for agents](#recurring-reminders-for-agents)).
+
 ## A usage warning: "warn me when my allowance runs low"
 
 This is a conditional watch like any other: the same task, timer, re-arm, stop and human channel. Only the check is
@@ -289,9 +314,11 @@ Unknown: not said yet.
 ## What not to use
 
 - **`rig watchdog register --policy periodic-reminder` for a person's watch.** It repeats every interval until it's
-  stopped (the first fire comes one interval after you register it), and it stops when the agent that registered it
-  is replaced. It's fine for agent-to-agent reminders. Your own watch timers also show as `periodic-reminder` in
-  `rig watchdog list`: that's the one-shot timer `--wake-after` arms, not a registered repeating reminder. It's retired
+  stopped (the first fire comes one interval after you register it), and it can stop when the agent that registered it
+  is replaced, if it wakes that same agent (which jobs stop is in
+  [Across a restart or handover](#across-a-restart-or-handover)). It's fine for agent-to-agent reminders. Your own
+  watch timers also show as `periodic-reminder` in `rig watchdog list`: that's the one-shot timer `--wake-after` arms,
+  not a registered repeating reminder. It's retired
   after delivery, when the occurrence ends, or when the task stops being set aside. A wake held back because you were typing (a retained
   delivery) wasn't delivered, so it doesn't use the timer up. A failure known to have happened before input reached
   the seat also keeps the same wake owed and retries on the existing cadence until delivery or the park ends. If input
