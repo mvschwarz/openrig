@@ -144,8 +144,7 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
         if (captured.kind !== "ambiguous") {
           const source = captured.kind === "resolved" ? captured.session : carriedSource?.nodeId === nodeId ? carriedSource : null;
           const follow = followCurrentSeatSession(rigRepo.db, sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
-            source?.id ?? null, "claude-code", source?.resumeToken,
-            snapshot.data.sessions.filter(row => row.nodeId === nodeId).reduce<string | null>((max, row) => max === null || row.id > max ? row.id : max, null));
+            source?.id ?? null, "claude-code", source?.resumeToken);
           if (follow.kind === "resume") return { snapshotId: snapshot.id, resumes: true, automatic: false, conversation: follow.session.resumeToken ?? null };
           if (follow.kind === "decide") return { snapshotId: snapshot.id, resumes: false, why: `stops for a decision: ${follow.error(node?.logicalId ?? nodeId, "rig seat launch --fresh")}` };
         }

@@ -116,12 +116,12 @@ export type CurrentSeatSessionFollow =
  * stopped or lost row stays current here: an explicit relaunch asks for that seat's own conversation.
  *
  * The snapshot's choice stands when it is that session, names a later one, or the seat has no current session. When the
- * snapshot predates the current session (its fresh-launch or handover snapshot wasn't taken, or a periodic one copied an
- * older source), whether or not the snapshot names an occupant, or the snapshot recorded no occupant and the current session
- * is a supported stop, the current session is
- * resumed from its own record when that holds an id of the seat's runtime; so is the same session whose Claude resume
- * rotated away from the id the snapshot saved. Without an id the seat stops for a decision:
- * the older conversation is never resumed as if it were the current one.
+ * snapshot's choice is an earlier session (its fresh-launch or handover snapshot wasn't taken, or a periodic one copied
+ * an older source), the current session is resumed from its own record when that holds an id of the seat's runtime;
+ * without one the seat stops for a decision, and the older conversation is never resumed as if it were the current one.
+ * When the snapshot names no occupant, the current session is resumed whenever it holds such an id, stopped, lost or
+ * exited; without one the existing path decides. The same session whose Claude resume rotated away from the id the
+ * snapshot saved is resumed at its recorded rotation.
  */
 export function followCurrentSeatSession(
   db: Database.Database,
@@ -131,9 +131,6 @@ export function followCurrentSeatSession(
   snapshotSourceId: string | null,
   runtime: string | null | undefined,
   snapshotSourceToken?: string | null,
-  /** The newest session the snapshot records for this seat (null: none), so a current session that started after the
-   *  snapshot is followed even when the snapshot names no occupant. */
-  snapshotNewestSessionId?: string | null,
 ): CurrentSeatSessionFollow {
   const rows = rigSessions.filter(row => row.nodeId === nodeId && row.status !== "superseded");
   const recorded = readFreshOccupantRelations(db, rigId);
@@ -162,18 +159,12 @@ export function followCurrentSeatSession(
     return rotatedFrom === saved ? { kind: "resume", session: current } : { kind: "snapshot" };
   }
   if (snapshotSourceId !== null && current.id < snapshotSourceId) return { kind: "snapshot" };
-  if (snapshotSourceId === null) {
-    // The snapshot names no occupant. A session that started after everything it records is followed, lost or stopped,
-    // as when the snapshot names an earlier one. One the snapshot already knew is followed only as a supported stop; any
-    // other keeps the existing decision about the seat's earlier history.
-    const startedAfter = snapshotNewestSessionId !== undefined && (snapshotNewestSessionId === null || current.id > snapshotNewestSessionId);
-    if (!startedAfter) {
-      const stop = db.prepare("SELECT status, intentionally_stopped FROM sessions WHERE id = ?").get(current.id) as { status: string; intentionally_stopped: number | null } | undefined;
-      if (stop?.status !== "exited" || stop.intentionally_stopped !== 1) return { kind: "snapshot" };
-    }
-  }
   const kind = resumeTypeForRuntime(runtime ?? null);
-  if (kind && current.resumeType === kind && current.resumeToken?.trim()) return { kind: "resume", session: current };
+  const usable = !!kind && current.resumeType === kind && !!current.resumeToken?.trim();
+  // The snapshot names no occupant: the seat's current session is followed whenever it holds an id of the seat's runtime,
+  // stopped, lost or exited, whether or not the snapshot knew it. Without one, the existing path decides.
+  if (snapshotSourceId === null) return usable ? { kind: "resume", session: current } : { kind: "snapshot" };
+  if (usable) return { kind: "resume", session: current };
   const id = current.id;
   return { kind: "decide", error: (logicalId, freshCommand) => `${logicalId}'s current session (${id}) isn't the one this snapshot would resume, and its conversation id isn't recorded. No session was started: the snapshot's older conversation is not resumed in its place. Launch it again once the id is recorded, or deliberately start only this seat fresh: ${freshCommand}.` };
 }

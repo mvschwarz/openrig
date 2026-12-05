@@ -1073,6 +1073,35 @@ describe("RestoreOrchestrator", () => {
       return { original, periodic, node, replaced, fresh };
     }
 
+    it.each(["detached", "exited-unintentional", "exited-intentional"])("QA F1B follows a current %s session after a real empty-worker snapshot", async mode => {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "worker", role: "worker", runtime: "claude-code" },
+        { logicalId: "lead", role: "lead", runtime: "claude-code" },
+      ], edges: [] }); // configured worker has never run
+      const node = original.data.nodes.find(n => n.logicalId === "worker")!;
+      const lead = original.data.nodes.find(n => n.logicalId === "lead")!;
+      const sibling = sessionRegistry.registerSession(lead.id, "r99-lead");
+      sessionRegistry.updateResumeToken(sibling.id, "claude_id", "sibling-conversation");
+      sessionRegistry.updateStatus(sibling.id, "running");
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      expect(periodic.data.activeOccupantsByNode?.[node.id]).toEqual({ kind: "absent" });
+      expect(periodic.data.periodicResumeSourcesByNode?.[node.id]).toBeUndefined();
+      expect(periodic.data.sessions.some(row => row.nodeId === node.id)).toBe(false);
+      const fresh = sessionRegistry.registerSession(node.id, "r99-first-fresh", "fresh");
+      sessionRegistry.updateResumeToken(fresh.id, "claude_id", "the-fresh-conversation");
+      if (mode === "exited-intentional") sessionRegistry.markIntentionallyStopped(fresh.id);
+      else sessionRegistry.updateStatus(fresh.id, mode === "detached" ? "detached" : "exited");
+      // No fresh snapshot was captured, matching the selected missed-capture outcome.
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
+      const beforeSibling = db.prepare("SELECT id,status,resume_token FROM sessions WHERE node_id = ?").all(lead.id);
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(db.prepare("SELECT id,status,resume_token FROM sessions WHERE node_id = ?").all(lead.id)).toEqual(beforeSibling);
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
+    });
+
     it("resumes the stopped fresh conversation, not the one the snapshot names", async () => {
       const { original, periodic, fresh } = freshLaunchWithoutItsSnapshot();
       expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
@@ -1193,7 +1222,7 @@ describe("RestoreOrchestrator", () => {
       expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["successor"]));
     });
 
-    it.each([true, false])("follows a lost session that started after a snapshot naming no occupant, and only then (started after: %s)", async (startedAfter) => {
+    it.each([true, false])("follows a lost session with a recorded id after a snapshot naming no occupant (started after it: %s)", async (startedAfter) => {
       const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
         edges: [], resumeType: "claude_id", resumeToken: "known-to-the-snapshot" });
       const node = original.data.nodes[0]!;
@@ -1207,15 +1236,11 @@ describe("RestoreOrchestrator", () => {
         sessionRegistry.updateStatus(later.id, "detached");
       }
       const claude = mockClaudeResume();
-      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "started-after-the-snapshot") })
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", startedAfter ? "started-after-the-snapshot" : "known-to-the-snapshot") })
         .launchSingleNode(original.rigId, "worker");
-      if (startedAfter) {
-        expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["started-after-the-snapshot"]));
-      } else {
-        // The snapshot already knew this lost session and recorded no occupant: the existing decision about earlier history stands.
-        expect(result.launched?.[0]?.status).toBe("awaiting-decision");
-        expect(claude.resume).not.toHaveBeenCalled();
-      }
+      // Started after the snapshot or known to it, a lost current session with a recorded id is the seat's conversation.
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining([startedAfter ? "started-after-the-snapshot" : "known-to-the-snapshot"]));
+      expect(result.launched?.[0]?.followedCurrentSession?.nativeId).toBe(startedAfter ? "started-after-the-snapshot" : "known-to-the-snapshot");
     });
 
     it("keeps a seat's relaunch_fresh policy", async () => {
