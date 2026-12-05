@@ -10,6 +10,7 @@ import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
 import { resolveContextRef, walkSizedWarning } from "../context-resolve.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
 import { heldSuffix, refuseEmptyMessage } from "./send.js";
+import { readMessageFile, TEXT_FILE_HELP } from "../prose-input.js";
 
 /**
  * OPR.0.4.6.MH4 C3 — the cross-host broadcast deadline, named at the call
@@ -39,7 +40,8 @@ export function broadcastCommand(depsOverride?: BroadcastDeps): Command {
   };
 
   cmd
-    .argument("[text]", "Message text to broadcast (optional with --context)")
+    .argument("[text]", "Message text to broadcast (optional with --context; or --text-file)")
+    .option("--text-file <path>", TEXT_FILE_HELP)
     .option("--rig <name>", "Broadcast to all sessions in a rig")
     .option("--pod <name>", "Broadcast to matching pod names across all rigs unless --rig is set")
     .option("--force", "Send even if targets appear mid-task")
@@ -72,11 +74,16 @@ waiting first, the daemon keeps going through the recipients (an older daemon
 stops the ones it had not started): check each recipient's outcome with
 rig queue outbox-list <your seat> before any retry, since retrying the whole
 broadcast can duplicate the message.`)
-    .action(async (text: string | undefined, opts: { rig?: string; pod?: string; force?: boolean; host?: string; context?: string; timeout?: string; json?: boolean }) => {
+    .action(async (text: string | undefined, opts: { textFile?: string; rig?: string; pod?: string; force?: boolean; host?: string; context?: string; timeout?: string; json?: boolean }) => {
       // OPR.0.4.6.MH4 C3 — explicit --host > persisted selection. Broadcast
       // has NO session-target operand (the positional is message text, which
       // must never be sugar-parsed), so the §4 sugar does not apply here.
       opts.host = resolveEffectiveHost(opts.host);
+      if (opts.textFile !== undefined) {
+        const fileText = await readMessageFile(opts.textFile, text);
+        if (fileText === undefined) return;
+        text = fileText;
+      }
       const deps = getDeps();
 
       // Atom 6b: --context is a LOCAL broadcast in v1 (cross-host --context is a

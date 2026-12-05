@@ -12,6 +12,7 @@ import { runCrossHostCommand, SEND_FROM_ANOTHER_HOST_ENV, type RunCrossHostComma
 import { emitCrossHostError, emitCrossHostFailure, emitRemoteHttpFailure } from "../cross-host-cli-helpers.js";
 import { resolveCrossHostTarget } from "../cross-host-target.js";
 import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
+import { readMessageFile, TEXT_FILE_HELP } from "../prose-input.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
 import { COMPOSER_PROMPT_CLASS } from "@openrig/daemon/composer-prompts";
@@ -199,7 +200,7 @@ export function refuseEmptyMessage(body: string, verb: "send" | "broadcast", jso
   if (explicitInteraction ? body.length > 0 : body.trim().length > 0) return false;
   const fact = `rig ${verb}: message is empty or whitespace-only.`;
   const consequence = "The message transport did not run and nothing was delivered.";
-  const action = "Check whether shell backtick or $() substitution collapsed the argument, or whether a --body-file/stdin source resolved to 0 bytes; provide non-empty content.";
+  const action = "Check whether shell backtick or $() substitution collapsed the argument (pass the message with --text-file <path|-> so the shell never parses it), or whether a --text-file or stdin source resolved to 0 bytes; provide non-empty content.";
   if (json) {
     console.log(JSON.stringify({ ok: false, error: { fact, consequence, action } }));
   } else {
@@ -273,7 +274,8 @@ export function sendCommand(depsOverride?: SendDeps): Command {
     // targeting flag (`rig send --pod x "text"`). Disambiguated in the action: with a
     // targeting flag the FIRST positional IS the message; without one it's `<session> <text>`.
     .argument("[session]", "Target session name for a single-seat send (e.g. dev-impl@my-rig)")
-    .argument("[text]", "Message text to send")
+    .argument("[text]", "Message text to send (or --text-file)")
+    .option("--text-file <path>", TEXT_FILE_HELP)
     .option("--to <sessions>", "Multi-recipient: comma-list or repeated (--to a,b or --to a --to b)", collectSessions, [] as string[])
     .option("--pod <name>", "Send to every seat in a pod (fan-out, per-recipient results)")
     .option("--rig <name>", "Send to every seat in a rig (fan-out, per-recipient results)")
@@ -399,7 +401,7 @@ result and verify verdict are the REMOTE's, verbatim. A target of the form
 agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
 (explicit --host > target sugar > persisted selection; a conflict between
 --host and the sugar is an error).`)
-    .action(async (session: string | undefined, text: string | undefined, opts: { to?: string[]; pod?: string; rig?: string; verify?: boolean; force?: boolean; waitForIdle?: string; raw?: boolean; dangerouslyInteract?: boolean; typeWithoutChecking?: boolean; reason?: string; urgent?: boolean; host?: string; from?: string; context?: string; json?: boolean }) => {
+    .action(async (session: string | undefined, text: string | undefined, opts: { textFile?: string; to?: string[]; pod?: string; rig?: string; verify?: boolean; force?: boolean; waitForIdle?: string; raw?: boolean; dangerouslyInteract?: boolean; typeWithoutChecking?: boolean; reason?: string; urgent?: boolean; host?: string; from?: string; context?: string; json?: boolean }) => {
       // OPR.0.4.6.MH1 FR-2: selected-host routing — explicit --host wins;
       // else the persisted selection feeds the SHIPPED --host path; no
       // selection = today exactly. OPR.0.4.6.MH4 §4: the raw flag is kept
@@ -444,6 +446,13 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
         return;
       }
       const isFanOut = fanModes.length === 1;
+      // A message from a file or stdin takes the text argument's place (the first positional with --to/--pod/--rig),
+      // so the shell never parses it.
+      if (opts.textFile !== undefined) {
+        const fileText = await readMessageFile(opts.textFile, isFanOut ? session : text);
+        if (fileText === undefined) return;
+        if (isFanOut) session = fileText; else text = fileText;
+      }
 
       // --context is single-seat LOCAL in v1. Reject fan-out here; the
       // cross-host check follows target resolution so a self-qualified target
@@ -496,7 +505,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       // --- Single-seat path (byte-identical to pre-0.4.3.30) ---
       // Atom 6b: --context supplies the payload, so <text> is optional with it.
       if (session === undefined || (text === undefined && !opts.context)) {
-        console.error("Usage: rig send <session> <text>  (or rig send <session> --context <ref>, or --to/--pod/--rig <message> for fan-out)");
+        console.error("Usage: rig send <session> <text>  (or rig send <session> --text-file <path|->, rig send <session> --context <ref>, or --to/--pod/--rig <message> for fan-out)");
         process.exitCode = 1;
         return;
       }
