@@ -322,17 +322,20 @@ describe("POST /api/queue/erase", () => {
       .toEqual({ origin_host_id: "ledger-origin", record_kind: null });
   });
 
-  it("refuses an unrecognized marker kind on an entry outside the ledger", async () => {
-    const qitemId = "p-kept";
+  it.each([
+    ["missing", {}],
+    ["unrecognized", { markerKind: "future-kind" }],
+  ])("erases a row outside ledger replay when the marker kind is %s", async (_kind, fields) => {
+    const qitemId = "p-erased";
     await row(qitemId, A, B, [{ state: "done", daysAgo: 2 }]);
     const res = await post(app(), { apply: true, ids: [
-      { qitemId, action: "delete", record: "queue-row", markerKind: "future-kind" },
+      { qitemId, action: "delete", record: "queue-row", ...fields },
     ] });
 
-    expect(res.status).toBe(400);
-    expect(await res.json()).toMatchObject({ error: "erase_entry_invalid" });
-    expect(exists(qitemId)).toBe(true);
-    expect(marker(qitemId)).toBeUndefined();
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ applied: true, complete: true, qitems: [{ qitemId, action: "delete" }] });
+    expect(exists(qitemId)).toBe(false);
+    expect(marker(qitemId)).toMatchObject({ qitem_id: qitemId, origin_host_id: null, record_kind: "queue-row" });
   });
 
   it("routine reads this daemon's own windows", async () => {
