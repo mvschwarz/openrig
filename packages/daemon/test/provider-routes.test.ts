@@ -326,6 +326,38 @@ describe("provider routes", () => {
     } finally { db.close(); }
   });
 
+  it("a pod-less seat's newer session can hold the same conversation as the snapshot's occupant, and the forecast follows it", async () => {
+    const { SnapshotCapture } = await import("../src/domain/snapshot-capture.js");
+    const { CheckpointStore } = await import("../src/domain/checkpoint-store.js");
+    const db = createFullTestDb();
+    try {
+      const repo = new RigRepository(db), registry = new SessionRegistry(db), events = new EventBus(db), snapshots = new SnapshotRepository(db);
+      const capture = new SnapshotCapture({ db, rigRepo: repo, sessionRegistry: registry, eventBus: events, snapshotRepo: snapshots, checkpointStore: new CheckpointStore(db) });
+      const rig = repo.createRig("same-conversation-fixture"), node = repo.addNode(rig.id, "worker", { runtime: "claude-code" });
+      const first = registry.registerSession(node.id, "worker@same-conversation-fixture");
+      registry.updateResumeToken(first.id, "claude_id", "conv-shared"); registry.updateStatus(first.id, "running");
+      const snapshot = capture.captureSnapshot(rig.id, "auto-periodic");
+      expect(snapshot.data.activeOccupantsByNode?.[node.id]).toEqual({ kind: "resolved", sessionId: first.id });
+      registry.updateStatus(first.id, "exited");
+      await new Promise((resolve) => setTimeout(resolve, 2)); // a later session id
+      // A normal resume of the same conversation records a newer session row with the same native id.
+      const second = registry.registerSession(node.id, "worker@same-conversation-fixture");
+      registry.updateResumeToken(second.id, "claude_id", "conv-shared"); registry.updateStatus(second.id, "exited");
+      expect(second.id > first.id).toBe(true);
+      let lent!: ClaudeSeatRelaunch;
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        for (const [key, value] of Object.entries({ rigRepo: repo, snapshotRepo: snapshots, sessionRegistry: registry,
+          providerService: { ...stubService, precheck: async (_i: unknown, _r: unknown, claudeSeat: ClaudeSeatRelaunch) => { lent = claudeSeat; return { safe: true }; } } })) c.set(key as never, value as never);
+        await next();
+      });
+      app.route("/api/provider", providerRoutes());
+      await app.request("/api/provider/precheck?seat=worker@same-conversation-fixture&toAccount=work&tokenFile=%2Ftokens%2Fwork");
+      // The snapshot's own occupant holds conv-shared too, so the named snapshot would resume the same conversation.
+      expect(lent.nextLaunch(rig.id, node.id)).toEqual({ snapshotId: snapshot.id, resumes: true, via: "current-conversation", conversation: "conv-shared", noPod: true });
+    } finally { db.close(); }
+  });
+
   it.each(["current-recorded-id", "current-missing-id"])("the provider forecast and ps follow %s after a real empty-worker snapshot", async mode => {
     const { SnapshotCapture } = await import("../src/domain/snapshot-capture.js");
     const { CheckpointStore } = await import("../src/domain/checkpoint-store.js");

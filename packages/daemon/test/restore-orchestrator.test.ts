@@ -1201,6 +1201,28 @@ describe("RestoreOrchestrator", () => {
       expect(result.launched?.[0]?.resultSessionId).not.toBe(fresh.id);
     });
 
+    // A normal resume of the same conversation records a newer session row with the snapshot's own native id. A plain launch
+    // follows that row; a named snapshot doesn't follow, and resumes what the snapshot saved, which is the same conversation.
+    it("a named snapshot resumes what it saved, which can be the conversation the seat's newer session holds", async () => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }], edges: [],
+        resumeType: "claude_id", resumeToken: "conv-shared" });
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const node = original.data.nodes.find(n => n.logicalId === "worker")!;
+      const first = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(node.id) as { id: string };
+      sessionRegistry.updateStatus(first.id, "exited");
+      await new Promise(resolve => setTimeout(resolve, 2)); // a later session id
+      const second = sessionRegistry.registerSession(node.id, "r99-worker");
+      sessionRegistry.updateResumeToken(second.id, "claude_id", "conv-shared");
+      sessionRegistry.updateStatus(second.id, "exited");
+      expect(second.id > first.id).toBe(true);
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "conv-shared") })
+        .launchSingleNode(original.rigId, "worker", { snapshotId: periodic.id });
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["conv-shared"]));
+      expect(result.launched?.[0]?.followedCurrentSession).toBeUndefined();
+    });
+
     it("resumes it after a periodic snapshot taken while it was stopped", async () => {
       const { original } = freshLaunchWithoutItsSnapshot({ tickAfterStop: true });
       const claude = mockClaudeResume();
