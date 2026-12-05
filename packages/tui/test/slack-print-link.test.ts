@@ -3,6 +3,7 @@
 // printForCopy over test streams. Proves the EMITTED bytes: the exact link as one unbroken line.
 // It cannot prove what a given terminal's mouse selection copies from soft-wrapped output.
 import { describe, expect, it } from "vitest";
+import { once } from "node:events";
 import { PassThrough } from "node:stream";
 import { buildSlackAppManifest } from "../../daemon/src/domain/gateway/slack/manifest.js";
 import { createViewState, emptySnapshot, computeExplorerRows } from "../src/state.js";
@@ -137,11 +138,32 @@ describe("Print link to copy — emitted bytes and normal return", () => {
   });
 
   it("a value that contains a line break is still printed as one line", () => {
-    expect(printForCopyText("l", "a\nb\r\nc").split("\r\n")).toContain("abc");
+    // A line break is a control byte, and control bytes become spaces rather than disappearing: two
+    // fields a break separated must not run together in what the operator copies.
+    expect(printForCopyText("l", "a\nb\r\nc").split("\r\n")).toContain("a b  c");
   });
 });
 
 describe("Print link to copy — input ends, closes or fails while waiting", () => {
+  it("handles the pending error when input is destroyed just before the prompt", async () => {
+    const f = new FakeTerminal();
+    f.stdin.destroy(new Error("EIO"));
+    expect(await printForCopy(f.term, "label", bundle.url)).toBe("error");
+    await tick();
+    expect(listeners(f.stdin)).toBe(0);
+  });
+
+  it.each(["end", "close"] as const)("returns if input already emitted %s before the prompt", async how => {
+    const f = new FakeTerminal();
+    const ended = once(f.stdin, how);
+    if (how === "end") { f.stdin.resume(); f.stdin.end(); }
+    else f.stdin.destroy();
+    await ended;
+    expect(await printForCopy(f.term, "label", bundle.url)).toBe(how);
+    expect(f.raw).toEqual([false, true]);
+    expect(listeners(f.stdin)).toBe(0);
+  });
+
   for (const [how, trigger] of [
     ["end", (s: PassThrough) => { s.end(); }],
     ["close", (s: PassThrough) => { s.emit("close"); }],

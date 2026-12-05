@@ -1,7 +1,8 @@
 import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
 import type { Context } from "hono";
-import { expectedConversation, resolveExpectedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
+import { expectedConversation, resolveExpectedConversation, resolveVerifiedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { unknownModelObservation, type CurrentModelReader } from "../domain/model-divergence/current-model-reader.js";
+import { RemoteControlObservationStore } from "../domain/remote-control-observations.js";
 import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-capture.js";
 import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
@@ -27,7 +28,7 @@ import {
 } from "../domain/node-inventory.js";
 import type { ContextUsageStore } from "../domain/context-usage-store.js";
 import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
-import type { SessionTransport } from "../domain/session-transport.js";
+import type { CaptureResult, SessionTransport } from "../domain/session-transport.js";
 import type { PreviewRateLimiter } from "../domain/preview/preview-rate-limiter.js";
 import type { ClaimService } from "../domain/claim-service.js";
 import type { PodRigInstantiator } from "../domain/rigspec-instantiator.js";
@@ -40,15 +41,8 @@ import type { MiddlewareHandler } from "hono";
 import type { EventBus } from "../domain/event-bus.js";
 import { validateResumeToken } from "../domain/resume-token-validation.js";
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
-import { ProcessCensus } from "../domain/process-census.js";
-import { CodexThreadIdResolver } from "../domain/codex-thread-id.js";
-import { resolveLiveCodexThreadId } from "../domain/model-divergence/current-generation-record.js";
-import { SeatIdentityStore } from "../domain/seat-identity-store.js";
-import { parseSqliteUtcMs } from "../domain/sqlite-time.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
 
-const generationCensus = new ProcessCensus({ freshnessMs: 0 }); // coalesce concurrent receipts; recheck each later read
-const generationThreadIds = new CodexThreadIdResolver({ codexHome: process.env.CODEX_HOME || undefined });
 
 /** The node inventory's synchronous steps run one at a time, each after a turn of the event loop. They're SQLite work
  *  that can't yield, so concurrent requests ran their whole builds back to back and a read queued behind a burst (a
@@ -228,8 +222,20 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
   const hostSelfId = getSelfHostId();
   const modelReader = c.get("currentModelReader" as never) as CurrentModelReader | undefined;
   const observations = modelReader ? await modelReader.observeInventory(withTerminalAndWork) : null;
+  // #3513: the Remote Control session the seat's own hooks last reported, for its current occupant and conversation;
+  // null when none applies. An observation with its time ("last seen"), not proof of a live connection.
+  const remoteControlStore = new RemoteControlObservationStore(deps.rigRepo.db);
+  const remoteControlOf = (nodeId: string) => {
+    try {
+      return remoteControlStore.current({ nodeId,
+        isCurrentOccupant: (generation) => deps.sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation) });
+    } catch {
+      return null;
+    }
+  };
   const nodes = withTerminalAndWork.map((n, i) => ({ ...n, hostSelfId,
     modelObservation: observations?.[i] ?? unknownModelObservation("observer-unavailable"),
+    remoteControl: remoteControlOf(n.nodeId),
   }));
   return c.json(nodes);
 });
@@ -461,6 +467,24 @@ nodesRoutes.post("/launch-subset", async (c) => {
 // Returns 404 when the rig/node/session can't be resolved (UI surfaces
 // this as "preview unavailable on this rig"). Returns 503 when
 // SessionTransport is missing from context (degraded daemon).
+const previewCaptures = new WeakMap<SessionTransport, Map<string, Promise<CaptureResult>>>();
+
+/** Share only overlapping reads of the same seat and line count. Settled failures are never retained. */
+async function capturePreview(transport: SessionTransport, sessionName: string, lines: number): Promise<CaptureResult> {
+  let captures = previewCaptures.get(transport);
+  if (!captures) { captures = new Map(); previewCaptures.set(transport, captures); }
+  const key = JSON.stringify([sessionName, lines]);
+  const existing = captures.get(key);
+  if (existing) return existing;
+  const pending = transport.capture(sessionName, { lines });
+  captures.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    captures.delete(key);
+  }
+}
+
 nodesRoutes.get("/:logicalId/preview", terminalAuthGuard(), async (c) => {
   const rigId = c.req.param("rigId")!;
   const logicalId = c.req.param("logicalId")!;
@@ -506,7 +530,7 @@ nodesRoutes.get("/:logicalId/preview", terminalAuthGuard(), async (c) => {
     return c.json(cached.payload);
   }
 
-  const result = await sessionTransport.capture(sessionName, { lines });
+  const result = await capturePreview(sessionTransport, sessionName, lines);
   if (!result.ok) {
     return c.json({
       error: result.reason ?? "capture_failed",
@@ -616,7 +640,7 @@ sessionAdminRoutes.get("/:sessionName/preview", terminalAuthGuard(), async (c) =
   const cached = rateLimiter?.get(cacheKey);
   if (cached) return c.json(cached.payload);
 
-  const result = await sessionTransport.capture(sessionName, { lines });
+  const result = await capturePreview(sessionTransport, sessionName, lines);
   if (!result.ok) {
     return c.json({
       error: result.reason ?? "capture_failed",
@@ -814,6 +838,8 @@ sessionAdminRoutes.post("/:sessionRef/unclaim", terminalAuthGuard(), async (c) =
 // Round-2 (r2 HIGH-2): raw conversation bytes with no transcript redaction — a TERMINAL-CLASS
 // surface behind the same bearer gate as its neighbors (401/401/200; null-token loopback passes).
 const generationRecord = async (c: Context) => {
+  // #3886: load before identity checks; no await may separate their closing read from openSync.
+  const fs = await import("node:fs");
   const sessionName = c.req.param("sessionName")!;
   let expected: ExpectedConversation | undefined;
   if (c.req.path.endsWith("/generation-record-expected")) {
@@ -837,47 +863,13 @@ const generationRecord = async (c: Context) => {
       sessionId = original.identity.nativeId; transcriptPath = original.path;
     } catch (error) { return c.json({ error: error instanceof DeliveryGuardError ? error.code : "expected_identity_unavailable", message: (error as Error).message }, 409); }
   } else if (runtime === "codex") {
-    const binding = registry.getBindingForNode(context!.nodeId);
-    const identity = new SeatIdentityStore(registry.db).getForNode(context!.nodeId);
-    if (!occupant || !binding?.tmuxPane || binding.tmuxSession !== sessionName
-      || identity?.verdict !== "verified" || identity.sessionName !== sessionName
-      || identity.evidence.registeredPane !== binding.tmuxPane
-      || !(Date.parse(identity.observedAt) >= parseSqliteUtcMs(occupant.bootAt))) {
-      return c.json({ error: "record_identity_unverified", message: `No verified current occupant/pane binding for '${sessionName}'.` }, 409);
-    }
     try {
-      const pid = await tmuxAdapter?.getPanePid?.(binding.tmuxPane);
-      // A shell or launcher can be the pane root; legacy verdicts only recorded one PID.
-      const verifiedPanePid = identity.evidence.observedPanePid ?? identity.evidence.observedPid;
-      if (!pid || pid !== verifiedPanePid) {
-        return c.json({ error: "record_identity_unverified", message: `The bound pane for '${sessionName}' no longer matches its verified occupant.` }, 409);
-      }
-      let verifiedNativeThreadId: string | undefined;
-      const live = await resolveLiveCodexThreadId(binding.tmuxPane, {
-        getPanePid: async () => pid,
-        listProcesses: () => generationCensus.list(),
-        readThreadIdByPid: async (nativePid, startedAt) => {
-          const threadId = startedAt ? await generationThreadIds.resolve(nativePid, startedAt) : undefined;
-          if (nativePid === identity.evidence.observedPid) verifiedNativeThreadId = threadId;
-          return threadId;
-        },
-      });
-      if (!live.ok) return c.json({ error: "record_identity_unverified", message: live.reason }, 409);
-      sessionId = live.id;
-      transcriptPath = store.readCodexTranscriptPath(sessionId);
-      // Dual-PID verdicts must name the process whose thread was selected; legacy verdicts only identify the root. A different
-      // conversation under a surviving wrapper isn't a binding change, so it says what it is.
-      if (identity.evidence.observedPanePid != null && verifiedNativeThreadId !== sessionId) {
-        return c.json({ error: "record_identity_unverified", message: `The Codex conversation in the pane for '${sessionName}' isn't the one its verified process owned, so no generation record is served.` }, 409);
-      }
-      if (registry.currentOccupantTenure(context!.nodeId)?.generationUuid !== occupant.generationUuid
-        || registry.getBindingForNode(context!.nodeId)?.tmuxPane !== binding.tmuxPane
-        || await tmuxAdapter.getPanePid?.(binding.tmuxPane) !== pid) {
-        return c.json({ error: "record_identity_unverified", message: `The occupant binding changed while resolving '${sessionName}'.` }, 409);
-      }
-    } catch (err) {
-      return c.json({ error: "record_identity_unverified", message: `Cannot resolve '${sessionName}': ${(err as Error).message}` }, 409);
-    }
+      original = await resolveVerifiedConversation({ nodeId: context!.nodeId, sessionName, runtime: "codex" }, registry, tmuxAdapter, store);
+      sessionId = original.identity.nativeId;
+      transcriptPath = original.path;
+    } catch (error) { return c.json({ error: "record_identity_unverified",
+      message: error instanceof DeliveryGuardError && error.code === "expected_identity_mismatch"
+        ? `The occupant binding changed while resolving '${sessionName}'.` : (error as Error).message }, 409); }
   } else {
     const usage = store.readAndNormalize(sessionName);
     transcriptPath = usage.transcriptPath;
@@ -886,7 +878,6 @@ const generationRecord = async (c: Context) => {
   if (!transcriptPath || !sessionId) {
     return c.json({ error: "unsupported_runtime", message: `No current-generation record resolves for '${sessionName}' (${runtime}) — consumption cannot be verified for this seat.` }, 409);
   }
-  const fs = await import("node:fs");
   const sinceRaw = c.req.query("sinceBytes");
   const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
   if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
@@ -896,6 +887,7 @@ const generationRecord = async (c: Context) => {
   const MAX_SUFFIX_BYTES = 8 * 1024 * 1024;
   try {
     if (expected) { original = await resolveExpectedConversation(expected, registry, tmuxAdapter, store); transcriptPath = original.path; }
+    original?.assertCurrent();
     const fd = fs.openSync(original?.path ?? transcriptPath, "r");
     try {
       const stat = fs.fstatSync(fd);
@@ -941,7 +933,8 @@ const generationRecord = async (c: Context) => {
       fs.closeSync(fd);
     }
   } catch (err) {
-    return c.json({ error: expected ? err instanceof DeliveryGuardError ? err.code : "expected_identity_unavailable" : "record_unreadable", message: `Generation record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
+    return c.json({ error: expected ? err instanceof DeliveryGuardError ? err.code : "expected_identity_unavailable"
+      : err instanceof DeliveryGuardError ? "record_identity_unverified" : "record_unreadable", message: `Generation record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
   }
 };
 sessionAdminRoutes.get("/:sessionName/generation-record", terminalAuthGuard(), generationRecord);

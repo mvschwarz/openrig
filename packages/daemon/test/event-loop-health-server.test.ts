@@ -1,9 +1,10 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { performance } from "node:perf_hooks";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { EventLoopMonitor, HEALTHZ_RESPONSIVENESS_BUDGET_MS } from "../src/domain/event-loop-monitor.js";
 import { RouteTimingRecorder } from "../src/domain/route-timing-recorder.js";
+import { TerminalServerReachability } from "../src/domain/terminal-server-reachability.js";
 
 function seedRigWithNodes(db: Database.Database, name: string, nodeCount: number): string {
   const rigId = `rig-${name}`;
@@ -18,12 +19,62 @@ function seedRigWithNodes(db: Database.Database, name: string, nodeCount: number
 }
 
 describe("OPR.0.4.3.21 — /healthz enrichment", () => {
+  it("reports missing-pane background work as unknown without changing daemon health", async () => {
+    const db = createFullTestDb();
+    const backgroundWork = [{ nodeId: "n1", rigId: "rig1", sessionName: "worker@rig", state: "unknown", reason: "pane_pid_gone", observedAt: "2026-11-19T00:00:00.000Z", processes: [{ pid: 42, startedAt: "2026-11-18T00:00:00Z", command: "/usr/bin/node --token=private-token" }] }];
+    const { app } = createTestApp(db, { appDeps: { seatIdentityReconciler: { backgroundWorkUnknown: () => backgroundWork } as never } });
+    const body = await (await app.request("/healthz")).json() as Record<string, unknown>;
+    expect(body.status).toBe("ok");
+    expect(body.backgroundWork).toEqual([{ ...backgroundWork[0], processes: [{ pid: 42, startedAt: "2026-11-18T00:00:00Z", command: "node" }] }]);
+    db.close();
+  });
+
+  it("keeps health readable when background-work diagnostics fail", async () => {
+    const db = createFullTestDb();
+    const { app } = createTestApp(db, { appDeps: { seatIdentityReconciler: {
+      backgroundWorkUnknown: () => { throw new Error("database unavailable"); },
+    } as never } });
+    const body = await (await app.request("/healthz")).json() as Record<string, unknown>;
+    expect(body).toMatchObject({ status: "ok", backgroundWorkUnavailable: true });
+    expect(body).not.toHaveProperty("backgroundWork");
+    db.close();
+  });
+
+  it.each([false, true])("keeps planned and bound addresses separate on /healthz (monitor: %s)", async (monitored) => {
+    const db = createFullTestDb();
+    const monitor = monitored ? new EventLoopMonitor() : undefined;
+    const bindPlan = { mode: "default" as const, hosts: ["127.0.0.1", "192.0.2.12"], tailscaleDetected: true };
+    const listeners = [{ address: "127.0.0.1", port: 7433 }];
+    const { app } = createTestApp(db, { eventLoopMonitor: monitor, appDeps: { bindPlan, boundListeners: () => listeners } });
+    try {
+      expect(await (await app.request("/healthz")).json()).toMatchObject({ bind: bindPlan, listeners });
+      listeners.push({ address: "192.0.2.12", port: 7433 });
+      expect(await (await app.request("/healthz")).json()).toMatchObject({ bind: bindPlan, listeners });
+    } finally {
+      monitor?.stop();
+      db.close();
+    }
+  });
+
   it("reports process identity without requiring the event-loop monitor", async () => {
     const db = createFullTestDb();
     const { app } = createTestApp(db);
     const res = await app.request("/healthz");
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: "ok", pid: process.pid, euid: process.geteuid?.() });
+    db.close();
+  });
+
+  it("#3315 keeps status ok and adds the terminals it reaches, apart from the daemon being up", async () => {
+    const db = createFullTestDb();
+    const terminalReachability = new TerminalServerReachability();
+    terminalReachability.observe("/tmp/openrig-3315.sock", { reachable: false, cause: "no server running on /tmp/openrig-3315.sock" });
+    const { app } = createTestApp(db, { terminalReachability });
+    const body = await (await app.request("/healthz")).json() as Record<string, unknown>;
+    expect(body.status).toBe("ok");
+    expect(body.terminals).toMatchObject({ state: "degraded",
+      servers: [{ socket: "/tmp/openrig-3315.sock", state: "unreachable", cause: "no server running on /tmp/openrig-3315.sock" }] });
+    terminalReachability.stop();
     db.close();
   });
 
@@ -50,6 +101,83 @@ describe("OPR.0.4.3.21 — /healthz enrichment", () => {
     expect(typeof body.eventLoop.healthy).toBe("boolean");
     expect(body.routeTimings).toBeTypeOf("object");
 
+    monitor.stop();
+    db.close();
+  });
+});
+
+// #4342 — `eventLoop.recent` on /healthz, driven by injected clocks (only setInterval is faked, so the monitor cannot
+// tick for real during a case). The window is 600_000 ms, written as a literal.
+describe("#4342 — /healthz eventLoop.recent", () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  function drivenMonitor() {
+    const clock = { mono: 0, active: 0, idle: 0 };
+    const monitor = new EventLoopMonitor({
+      autoStart: false,
+      now: () => clock.mono,
+      monotonicNow: () => clock.mono,
+      eventLoopUtilization: () => ({ active: clock.active, idle: clock.idle }),
+    });
+    const tick = (ms: number, busyMs = 0) => {
+      clock.mono += ms;
+      clock.active += busyMs;
+      clock.idle += ms - busyMs;
+      monitor.recordTick();
+    };
+    return { clock, monitor, tick };
+  }
+
+  type Body = { eventLoop: Record<string, unknown> & { recent: Record<string, unknown> } };
+  const read = async (app: { request: (path: string) => Response | Promise<Response> }) =>
+    (await (await app.request("/healthz")).json()) as Body;
+
+  it("names the window and what was seen, beside the unchanged old fields", async () => {
+    const db = createFullTestDb();
+    const { monitor, tick } = drivenMonitor();
+    monitor.start();
+    for (let i = 0; i < 40; i++) tick(250, 100);
+    const { app } = createTestApp(db, { eventLoopMonitor: monitor });
+
+    const body = await read(app);
+    expect(body.eventLoop.recent).toEqual({
+      windowMs: 600_000, ageMs: 10_000, observedMs: 10_000, warmingUp: true, maxGapMs: 250, utilization: 0.4,
+    });
+    for (const key of ["lagMeanMs", "lagP99Ms", "utilization", "lastTickAgeMs", "healthy"]) {
+      expect(body.eventLoop).toHaveProperty(key);
+    }
+    monitor.stop();
+    db.close();
+  });
+
+  it("answers two polls alike and consumes nothing between them", async () => {
+    const db = createFullTestDb();
+    const { monitor, tick } = drivenMonitor();
+    monitor.start();
+    for (let i = 0; i < 8; i++) tick(250, 25);
+    const { app } = createTestApp(db, { eventLoopMonitor: monitor });
+
+    const first = await read(app);
+    const second = await read(app);
+    expect(second.eventLoop.recent).toEqual(first.eventLoop.recent);
+    tick(250, 25);
+    const third = await read(app);
+    expect(third.eventLoop.recent).toMatchObject({ observedMs: 2_250, maxGapMs: 250 });
+    monitor.stop();
+    db.close();
+  });
+
+  it("reports no data as null, never as a quiet window", async () => {
+    const db = createFullTestDb();
+    const { monitor } = drivenMonitor();
+    monitor.start();
+    const { app } = createTestApp(db, { eventLoopMonitor: monitor });
+
+    const body = await read(app);
+    expect(body.eventLoop.recent).toEqual({
+      windowMs: 600_000, ageMs: 0, observedMs: 0, warmingUp: true, maxGapMs: null, utilization: null,
+    });
     monitor.stop();
     db.close();
   });

@@ -32,6 +32,9 @@ export type SameAccountOnNSeatsAnomaly = {
   evidence: string;
   asOf: string;
 };
+/** Historical: daemons before the seat account report emit it on every row with a null `accountId`. Kept so readers
+ *  still decode it; this daemon no longer emits it, because no applicable registry placement isn't evidence that a
+ *  seat has no usable account. */
 export type SeatWithNoAccountAnomaly = {
   kind: "seat_with_no_account";
   seat: string;
@@ -44,10 +47,16 @@ export type BindingAnomaly = SameAccountOnNSeatsAnomaly | SeatWithNoAccountAnoma
  * A `bindings[]` row — a discriminated bound/unbound union over the SAME locked §1 field names
  * (`accountId`, `seatSession`, `rigName`, `boundAt`, `bindingSource`, `anomalies`). A bound row
  * has a non-null `accountId` (+ `boundAt`/`bindingSource`); an unbound seat keeps the same field
- * names but `null` for the absent BINDING data and MUST carry a `seat_with_no_account` anomaly —
- * never a fabricated/sentinel account. Discriminant: `accountId` (string vs null).
+ * names but `null` for the absent BINDING data — never a fabricated/sentinel account.
+ * Discriminant: `accountId` (string vs null).
+ *
+ * The locked fields are the seat's Codex registry PLACEMENT (`rig auth seats set`): a null `accountId`
+ * means no registry row applies to this seat on this collection path, never that the seat has no usable
+ * account, so it carries no anomaly of its own. The additive fields say what the seat uses: what it's
+ * configured to use at its next launch, and what its launch and the provider observed, each unknown where
+ * nothing records it.
  */
-export type ProviderBinding =
+export type ProviderBinding = (
   | {
       accountId: string;
       seatSession: string;
@@ -62,11 +71,53 @@ export type ProviderBinding =
       rigName: string;
       boundAt: null;
       bindingSource: null;
-      // An unbound seat MUST carry a seat_with_no_account anomaly — enforced at the type
-      // level as a non-empty tuple whose first element is that anomaly, so the dishonest
-      // "unbound row with an empty/same-account-only anomaly list" cannot even compile.
-      anomalies: [SeatWithNoAccountAnomaly, ...BindingAnomaly[]];
-    };
+      // Empty from this daemon; an older one sends seat_with_no_account here.
+      anomalies: BindingAnomaly[];
+    }
+) & BindingSeatAccount;
+
+/** An observation nothing records yet, with the reason. Never filled from configuration or a label. */
+export interface UnknownSeatObservation {
+  state: "unknown";
+  reason: string;
+}
+
+/** Additive per-seat fields on a `bindings[]` row; optional so the sealed assembler's rows stay valid. */
+export interface BindingSeatAccount {
+  runtime?: string;
+  /** What the seat's next launch is configured to use: input, not proof of the running session's login. */
+  configured?: SeatAccountConfiguration;
+  /** The credential the seat's current process launched with. */
+  launched?: UnknownSeatObservation;
+  /** A provider-observed identity tied to this seat's launch. */
+  verified?: UnknownSeatObservation;
+  /** #3625: the rig's assignment for this seat's provider and this seat's last applied result. Claude and Codex seats. */
+  assignment?: SeatAssignment;
+}
+
+/** #3625: a seat against its rig's assignment (`rig provider assign`). Configuration and stored results only: an account
+ *  label here is the operator's name for a reference, never proof of the login a running session uses.
+ *  - follows: configured as the assigned account, or still as this assignment's apply left it;
+ *  - override: configured as its own choice of another account (kept by an apply, or changed since);
+ *  - not_applied: the rig has an assignment and the seat isn't on it yet (no result, or its last result didn't move it);
+ *  - no_assignment: the rig has no assignment for this provider. */
+export interface SeatAssignment {
+  provider: "claude" | "codex";
+  state: "follows" | "override" | "not_applied" | "no_assignment";
+  /** The rig's assignment: label, the reference it named, who asked and when. */
+  intended: { label: string; reference: string; requestedBy: string | null; at: string } | null;
+  /** The seat's last applied result, from any apply to its rig. */
+  /** `activity` is what the seat was doing when the apply reached it (as rig ps reads it), when recorded. */
+  applied: { kind: string; label: string; detail: string; at: string; recovery?: string; activity?: string } | null;
+  /** The seat's own choice, in words, when it's an override. */
+  override?: string;
+  /** Follows only as the apply of this label left its home: its configuration names no login, and the login active in
+   *  that home isn't read, so a later change there isn't seen. */
+  asApplied?: true;
+  /** The assigned label has been removed from this daemon's accounts. The seat is compared only with what an apply left
+   *  it (follows) or not (not_applied), since there's no reference to compare its configuration with. */
+  referenceMissing?: true;
+}
 
 export type SignalSourceClass =
   | "provider_structured_read"
@@ -129,6 +180,7 @@ export type PrecheckReason =
   | "signal_unknown_or_stale"
   | "rebind_unsupported_for_runtime"
   | "seat_restart_refused" // the seat's in-place restart plan refused, so nothing would change
+  | "seat_name_shared" // the seat's name now reaches another seat than the one an assignment selected, or no seat
   | "target_not_in_seat_home" // no login by that name is saved in the Codex home the seat runs on
   | "token_file_required" // a Claude seat moves to a token file (--token-file), or back to its stored login (--stored-login)
   | "invalid_token_reference" // the label or the token file's path can't be a seat's reference
@@ -190,9 +242,11 @@ export interface FourBlockReadModel {
 /** Slice 01 — where a seat's account configuration comes from. A registry row is metadata: it doesn't prove
  *  which login a running session uses. A default login is whatever the seat's home held at its launch: the seat's
  *  own home when its `env:` declares one (`homeFrom` names where; optional, so older readers keep accepting the
- *  record), else the daemon's. */
+ *  record), else the daemon's. A Claude seat's own token reference (`claude_token`, `rig provider switch --seat`) is the
+ *  operator's label for a credential file its next launch reads, not an account the provider observed. */
 export type SeatAccountConfiguration =
   | { source: "registry"; profileRef: string; recordedAt: string; profileSaved: boolean | null }
+  | { source: "claude_token"; label: string; kind?: "api-key"; note: string }
   | { source: "default_login"; home: string | null; homeNote: string; homeFrom?: "member" | "rig" | "account-switch" }
   | { source: "unknown"; reason: string };
 
@@ -213,6 +267,8 @@ export interface SeatConfiguredAccount {
    *  fresh readings disagree with it (possibly a different login, never a verdict). `withheld` when several
    *  seats share this session name, so samples keyed by it can't be attributed to one seat. */
   observed?: { windowsSampled?: boolean; lastSampledAt?: string; differsFrom?: string[]; withheld?: true; note?: string };
+  /** #3625: the seat against its rig's assignment, as on its `bindings[]` row. */
+  assignment?: SeatAssignment;
 }
 
 /** Slice 01 — allowance identity: the usage answer's accountId, else the workspace account/read

@@ -154,6 +154,12 @@ Human-row posts suppress link and media previews by default. Run `rig slack setu
 allow Slack previews, or `rig slack setup --unfurl off` to suppress them again. The selection reaches
 the running connector on its next rewire or daemon restart; it does not remove already posted previews.
 
+A local image, video or PDF named as an item's evidence is uploaded into the post's thread. When a connected
+assistant whose grant may read only some shared roots names the file (a non-owner `rig mcp token` or grant-service
+grant), it's uploaded only from inside those roots, checked when the file is read, including where a link in a root
+leads. Otherwise the post says the evidence file isn't attached, and the item keeps its evidence pointer. Files named by
+local seats and owner grants upload as before.
+
 To have reactions ignored instead, run `rig slack setup --reactions off`. The agent that asked
 never hears of a reaction, including one still waiting to be retried, and a person answers an ask by
 typing a reply in its thread. Slack still sends the event and the manifest keeps it, so switching
@@ -235,7 +241,9 @@ channels the bot token can see, with their ids ([Writing a daemon client](daemon
   is left to the retry of retained posts.
 - **Replies and new messages.** A reply in an item's thread reaches that item's seat, in any
   channel. To answer it in the same thread, the seat sends `rig queue create --human-intent update
-  --summary "<subject>" --reply-to <the inbound reply's row>`.
+  --summary "<subject>" --reply-to <the inbound reply's row>`. To ask the person to decide something
+  instead, it sends a new `--human-intent decision` item without `--reply-to`, naming the item it
+  follows: a decision keeps its own thread.
   - **A new message a person starts in a rig's channel** goes to that rig's representative, the
     seat the rest of its rig reports to (its one `delegates_to` root). To send it to another seat,
     name it: `rig slack channel-map set my-rig C0EXAMPLE1 --inbound lead@my-rig`. A rig entry on the
@@ -379,8 +387,8 @@ decisions, and posts its own replies.
   their original host and remain visible in `rig slack status`, even after the last entry is
   removed. An enabled connector retries them; disabling it pauses retry without deleting them.
   Let relays finish before removing a forward entry; `rig slack status` shows local in-flight attempts separately from retained records, but zero does not prove global quiescence.
-- **Who answered:** every post starts `From <seat> on <machine>`, using the machine's host id (set
-  it with `host.name`).
+- **Who answered:** every post starts `From <seat> on <machine>`. The machine is named by its
+  `host.name` when set, else its hostname, else the one rig it runs, and only then by its host id.
 - **The hub's own channels** are handled on the hub, as before. A channel can be relayed to one
   machine only, and never the hub's own default channel.
   Messages that match neither forwarding nor an existing thread or channel route fall back locally
@@ -422,7 +430,11 @@ Quiet hours hold a person's routine asks while they're on, and post them once th
 ## Reconnect recovery and status
 
 When a posted ask is answered, closed, canceled or replaced elsewhere, the connector edits its
-original primary message with the status, time, actor and closure note. Buttons become option
+original primary message with the status, time, actor and closure note. An answered ask's status
+names the chosen option (**Answered: Hold**); for a typed reply it says **Answered with a typed
+reply**, and the words stay in the thread's confirmation. When a decision is parked on the person
+again, each park's message names only what that park recorded, so an earlier park's message says
+**Answered**. Buttons become option
 text and the answer hint disappears; the remaining content and reconciliation marker stay as
 posted. Supplemental messages are unchanged. This adds no post or reaction and needs no agent
 turn. Separate resolution notices retain their existing behavior.
@@ -532,6 +544,15 @@ Human-readable coverage and pending bounds use ISO timestamps; JSON keeps Slack 
 The status read calls no Slack API and starts no scan. If the daemon cannot be
 observed, local configuration remains visible and live state is unknown. A
 connected socket or valid configuration alone does not prove end-to-end delivery.
+
+### Origin records for inbound files
+
+The connector saves admitted attachments under `$OPENRIG_HOME/state/slack-inbound-media/`.
+A sibling `<saved-basename>.provenance.json` marks a complete file. Read the record together
+with the matching media file. Version `1` records `channelId`, `messageTs` (Slack's exact
+string), `authorId` (the message author's Slack ID), `fileId` (`null` if absent), and the
+one-based attachment `ordinal`. The same record applies to live, relayed and recovered messages.
+Files saved before this feature and files without a committed record have no recorded origin.
 
 ### Slack rejects a message with `invalid_blocks`
 

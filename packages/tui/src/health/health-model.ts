@@ -1,5 +1,6 @@
 import { DEFAULT_TIME_ZONE, displayTime } from "../time.js";
-import { sectionRule, sliceWhole, wrapDetailLines, type ContentLine } from "../detail.js";
+import { sectionRule, wrapDetailLines, type ContentLine } from "../detail.js";
+import { columnIndex, columns } from "../visual-layout.js";
 import type { Action, FleetSnapshot, HealthCoverage, HealthEvidenceReference, HealthRecord } from "../types.js";
 import type { Token } from "../theme.js";
 
@@ -29,7 +30,8 @@ function compareHealthRecords(a: HealthRecord, b: HealthRecord): number {
   const severity = { critical: 0, warning: 1, info: 2 } as const;
   return status[a.status] - status[b.status]
     || severity[a.severity] - severity[b.severity]
-    || Date.parse(b.lastObservedAt ?? "") - Date.parse(a.lastObservedAt ?? "")
+    || (b.lastObservedAt === null ? -Infinity : Date.parse(b.lastObservedAt))
+      - (a.lastObservedAt === null ? -Infinity : Date.parse(a.lastObservedAt))
     || a.id.localeCompare(b.id, "en-US");
 }
 
@@ -60,12 +62,12 @@ function signalLabel(record: HealthRecord): string {
 
 function clip(text: string, width: number): string {
   if (width <= 0) return "";
-  return text.length <= width ? text : `${sliceWhole(text, Math.max(0, width - 1))}…`;
+  return columns(text) <= width ? text : `${text.slice(0, columnIndex(text, width - 1))}…`;
 }
 
 function cell(text: string, width: number): string {
   const clipped = clip(text, width);
-  return clipped + " ".repeat(Math.max(0, width - clipped.length));
+  return clipped + " ".repeat(Math.max(0, width - columns(clipped)));
 }
 
 function fitLine(parts: Array<{ text: string; token?: Token; bold?: boolean }>, width: number, action?: Action): ContentLine {
@@ -75,7 +77,7 @@ function fitLine(parts: Array<{ text: string; token?: Token; bold?: boolean }>, 
     if (room <= 0) break;
     const text = clip(part.text, room);
     out.push({ ...part, text });
-    room -= text.length;
+    room -= columns(text);
     if (text.length < part.text.length) break;
   }
   return { text: out.map((part) => part.text).join(""), segs: out, ...(action ? { action } : {}) };
@@ -129,6 +131,7 @@ function unavailableLine(width: number, reason = "canonical health records could
 function unavailableReason(snap: FleetSnapshot, scope: HealthDisplayScope): string | null {
   if (!scope.local) return "Unavailable · remote instance findings are not served";
   if (!snap.health) return "Not assessed · health has not been loaded in this view";
+  if (snap.health.availability === "pending") return "Pending · read after the rigs and seats";
   if (snap.health.availability !== "loaded") return "Unavailable · canonical health records could not be read";
   if (scope.kind === "seat" && scope.seatId === null) return "Unavailable · stable seat identity was not served; findings cannot be scoped";
   return null;

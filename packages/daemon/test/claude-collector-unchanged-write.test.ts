@@ -7,6 +7,7 @@ import * as nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { replaceFile } from "../src/adapters/replace-file.js";
+import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
@@ -21,20 +22,26 @@ function seat() {
   const asset = nodePath.join(root, "collector.cjs");
   fs.writeFileSync(asset, "// collector\n");
   const writes: string[] = [];
+  const copies: string[] = [];
+  const reads: string[] = [];
+  const readsWhenCopied: string[][] = [];
   const fsOps = {
-    readFile: (p: string) => fs.readFileSync(p, "utf-8"),
+    readFile: (p: string) => { reads.push(p); return fs.readFileSync(p, "utf-8"); },
     writeFile: (p: string, c: string) => { writes.push(p); fs.writeFileSync(p, c, "utf-8"); },
     exists: (p: string) => fs.existsSync(p),
     mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),
-    copyFile: replaceFile,
+    copyFile: (src: string, dest: string, options?: { atomicOnly?: boolean }) => { readsWhenCopied.push([...reads]); copies.push(dest); replaceFile(src, dest, options); },
+    // As the daemon wires it.
+    regularFileSize: (p: string) => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
     homedir: os.homedir(),
   };
   const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, fsOps, stateDir: state, collectorAssetPath: asset });
   const settings = nodePath.join(cwd, ".claude", "settings.local.json");
-  const command = `exec ${shellQuote(process.execPath)} ${shellQuote(nodePath.join(cwd, ".openrig", "context-collector.cjs"))} `
+  const command = `exec ${shellQuote(process.execPath)} ${shellQuote(contextCollectorPath(state))} `
     + `${shellQuote(nodePath.join(state, "state", "context-usage"))} ${shellQuote(nodePath.join(state, "state", "provider-usage"))}`;
   const poll = () => adapter.ensureContextCollector({ cwd, tmuxSession: "seat@rig" });
-  return { cwd, settings, command, writes, poll };
+  const collector = contextCollectorPath(state);
+  return { cwd, settings, command, writes, copies, reads, readsWhenCopied, poll, asset, collector };
 }
 
 const PAST = new Date("2026-01-01T00:00:00.000Z");
@@ -95,5 +102,68 @@ describe("the context collector writes the seat's settings only when its status 
     expect(s.writes).toEqual([s.settings]);
     const file = JSON.parse(fs.readFileSync(s.settings, "utf-8")) as Record<string, unknown>;
     check(file["statusLine"] as Record<string, unknown> | undefined, file, s.command);
+  });
+});
+
+// The instance collector is checked on the same polls. A copy that already holds the asset's bytes is left alone;
+// a changed asset is still copied.
+describe("the context collector copies its script only when the instance copy differs", () => {
+  it("leaves a copy with the asset's bytes alone: no copy, the same inode and mtime", () => {
+    const s = seat();
+    s.poll();
+    expect(s.copies).toEqual([s.collector]);
+    fs.utimesSync(s.collector, PAST, PAST);
+    const before = fs.statSync(s.collector);
+    s.poll();
+    s.poll();
+    const after = fs.statSync(s.collector);
+    expect(s.copies).toEqual([s.collector]);
+    expect([after.ino, after.mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector\n");
+  });
+
+  it("copies a changed asset, and an instance copy that was edited or removed", () => {
+    const s = seat();
+    s.poll();
+    fs.writeFileSync(s.asset, "// collector, upgraded\n");
+    s.poll();
+    expect(s.copies).toEqual([s.collector, s.collector]);
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector, upgraded\n");
+    fs.writeFileSync(s.collector, "// edited\n");
+    s.poll();
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector, upgraded\n");
+    fs.rmSync(s.collector);
+    s.poll();
+    expect(s.copies).toHaveLength(4);
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector, upgraded\n");
+  });
+
+  // A copy that can't be read can't be shown to match, so it's replaced through the same staged rename, as before the
+  // skip: the folder is writable, and only the file isn't readable. The asset keeps its size, so only a read could
+  // tell the two apart.
+  it("replaces a copy it can't read, in a folder it can write", () => {
+    const s = seat();
+    s.poll();
+    fs.writeFileSync(s.asset, "// COLLECTOR\n");
+    fs.chmodSync(s.collector, 0o000);
+    expect(() => s.poll()).not.toThrow();
+    expect(s.copies).toEqual([s.collector, s.collector]);
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// COLLECTOR\n");
+  });
+
+  // A link at the instance path is replaced unread with a regular file.
+  // It points at /dev/null so that reading through it is safe even without the fix; a FIFO would block the daemon.
+  it("replaces a link at the copy's path without reading through it", () => {
+    const s = seat();
+    s.poll();
+    fs.rmSync(s.collector);
+    fs.symlinkSync("/dev/null", s.collector);
+    s.reads.length = 0;
+    s.poll();
+    expect(s.readsWhenCopied.at(-1)).not.toContain(s.collector);
+    expect(s.reads).toContain(s.collector); // Read only after replacement, to verify the staged regular file.
+    expect(s.copies).toEqual([s.collector, s.collector]);
+    expect(fs.lstatSync(s.collector).isFile()).toBe(true);
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector\n");
   });
 });

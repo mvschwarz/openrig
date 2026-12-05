@@ -36,6 +36,12 @@ without an owner.
   `rig queue block <id> --on external:<what> --wake-after <duration>
   --continuation "<what resumes>"`. It stays yours and reads parked, not
   stalled, and the timer wakes you.
+- **Asking another seat a question, or answering one.** Ask with a queue item
+  addressed to them, and park the work that waits on it (`rig queue block <id>
+  --on <question id>`): their close of that item returns your work with a wake.
+  A note added to a row someone else owns goes into its history and doesn't
+  wake them, so send an answer they need now as a message or as a queue item
+  of its own, not only as a note.
 - **Escalating to the human.** Make the escalation a durable attention
   item, not just a chat message.
 
@@ -126,7 +132,7 @@ inverted the default-nudge polarity.
 ## Every queue row
 
 - **`--summary "<what it is and why this seat>"`** on every `create`, `handoff` and `handoff-and-complete`: one or two plain sentences. It is the row's subject in RECENT, the story and the needs-you view, and a handoff does not inherit it from the source row.
-- **Scope tags `project:<id>`, `mission:<id>`, `slice:<id>`** on project work, set when you create the row (`--tags`; `create` also takes `--mission` and `--slice`). Tags can't be edited afterwards. A handoff keeps the source row's tags unless you pass `--tags` or `--gate`, either of which replaces them; repeat the scope tags in `--tags` when you use `--gate`.
+- **Scope tags `project:<id>`, `mission:<id>`, `slice:<id>`** say which frame a row belongs to, so refocus and Studio can find it. Set them when you create the row if you know them (`--tags`; `create` also takes `--mission` and `--slice`). A handoff keeps the source row's tags unless you pass `--tags` or `--gate`, either of which replaces them; repeat the scope tags in `--tags` when you use `--gate`. **Tags can be added later but never removed:** `rig queue tag <id> --add <tag>` works in any state, closed rows included, and the row's history records who added it. **The receiver tags:** senders often don't know the receiving team's missions or services, so when a row reaches you for work you own and it lacks those tags, add them. A row can have two homes: the requester's mission, and the service that carries it out. Don't tag OpenRig's own system rows yourself (sweep findings, custody checks, wake escalations): they're about another row, and a sweep finding already carries that row's scope tags.
 - **Pass work on with `handoff-and-complete`.** It closes your row as done and records the next row as its successor in one step. A `create` followed by `update --state done --closure-reason handed_off_to` records no successor, and the stuck sweep raises a recovery item for it.
 - **Close what you hold.** A row you claimed ends in a handoff or an `update --state done --closure-reason …`; `rig queue overdue` lists claimed rows past their deadline.
 - **Use the write's response.** Read the row back only when the response doesn't show what you need (an indeterminate outcome, a field the compact output left out, downstream wake or pickup, a team custody rule): openrig-user, "After a queue write".

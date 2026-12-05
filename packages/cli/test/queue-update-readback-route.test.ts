@@ -10,6 +10,7 @@ import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
+import { CodexConfigChanges } from "../../daemon/src/domain/codex-config-changes.js";
 import { queueRoutes } from "../../daemon/src/routes/queue.js";
 import { DaemonClient } from "../src/client.js";
 import { queueCommand } from "../src/commands/queue.js";
@@ -20,6 +21,7 @@ let repo: QueueRepository;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let server: any;
 let port = 0;
+const changes = new CodexConfigChanges();
 
 beforeAll(async () => {
   db = createDb();
@@ -27,7 +29,9 @@ beforeAll(async () => {
   const bus = new EventBus(db);
   repo = new QueueRepository(db, bus, { validateRig: () => true });
   const app = new Hono();
-  app.use("*", async (c, next) => { c.set("eventBus" as never, bus); c.set("queueRepo" as never, repo); await next(); });
+  app.use("*", async (c, next) => {
+    c.set("eventBus" as never, bus); c.set("queueRepo" as never, repo); c.set("codexConfigChanges" as never, changes); await next();
+  });
   app.route("/api/queue", queueRoutes());
   await new Promise<void>((resolve) => {
     server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, (info: { port: number }) => { port = info.port; resolve(); });
@@ -47,12 +51,13 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
-async function runCli(args: string[]): Promise<{ out: string; err: string; exit: number | undefined }> {
+async function runCli(args: string[]): Promise<{ out: string; err: string; exit: number | undefined; order: string[] }> {
   const out: string[] = [];
   const err: string[] = [];
+  const order: string[] = [];
   const ol = console.log, oe = console.error;
-  console.log = (...a: unknown[]) => { out.push(a.join(" ")); };
-  console.error = (...a: unknown[]) => { err.push(a.join(" ")); };
+  console.log = (...a: unknown[]) => { out.push(a.join(" ")); order.push(`out ${a.join(" ")}`); };
+  console.error = (...a: unknown[]) => { err.push(a.join(" ")); order.push(`err ${a.join(" ")}`); };
   process.exitCode = undefined;
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -70,7 +75,7 @@ async function runCli(args: string[]): Promise<{ out: string; err: string; exit:
   }
   const exit = process.exitCode;
   process.exitCode = undefined;
-  return { out: out.join("\n"), err: err.join("\n"), exit };
+  return { out: out.join("\n"), err: err.join("\n"), exit, order };
 }
 
 async function claimedRow(): Promise<string> {
@@ -110,6 +115,176 @@ describe("a verified queue update keeps the write's park advisory", () => {
     vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
     const id = await claimedRow();
     const { out, err, exit } = await runCli([...park(id), "--wake-after", "10m", "--json"]);
+
+    expect(exit, err).toBeFalsy();
+    expect((JSON.parse(out) as { advisories?: unknown }).advisories).toBeUndefined();
+  });
+});
+
+describe("a conversation's close of a question prints the plugin offer's cue first, on stderr", () => {
+  // A front-door conversation: it handed its goal over naming itself as the return route.
+  const CONVERSATION = "conversation-5d1e8a2c9b30@team";
+  const CUE = "The rigs skill you're following for this person (in your skills list, or the file you read it from) makes its optional openrig plugin offer here (its step 2). If this app doesn't already have the plugin and you haven't offered it in this conversation, ask them once no other question to them is still open (relay any that is, and wait for the reply, first), in a message of its own, before relaying anything new; in Codex, ask in your reply and end your turn. After a yes, until it's installed or they say not now, end each message to them with its install command.";
+  async function question(): Promise<string> {
+    await repo.create({ sourceSession: CONVERSATION, destinationSession: "dev-y@rig", summary: "Goal", body: "Add word counts",
+      returnRoute: CONVERSATION, returnRouteBasis: "caller", nudge: false });
+    const asked = await repo.create({ sourceSession: "dev-y@rig", destinationSession: CONVERSATION, summary: "Launch?",
+      body: "Should I launch the team?", nudge: false });
+    vi.stubEnv("OPENRIG_SESSION_NAME", CONVERSATION);
+    expect((await runCli(["claim", asked.qitemId])).exit).toBeFalsy();
+    return asked.qitemId;
+  }
+  const close = (id: string) => ["update", id, "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "yes, launch it"];
+
+  it("in text: on stderr, and not in the receipt a filter reads", async () => {
+    for (const compact of ["true", "false"]) {
+      vi.stubEnv("OPENRIG_OUTPUT_COMPACT", compact);
+      const id = await question();
+      const { out, err, exit } = await runCli(close(id));
+      expect(exit, err).toBeFalsy();
+      expect(err.split("\n")).toContain(CUE);
+      expect(out).not.toContain("openrig plugin");
+    }
+  });
+
+  it("prints the cue last, after the receipt, so a tail of the merged output keeps it", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
+    const id = await question();
+    const { order, exit, err } = await runCli(close(id));
+    expect(exit, err).toBeFalsy();
+    expect(order.some((line) => line.startsWith("out "))).toBe(true);
+    expect(order.at(-1)).toBe(`err ${CUE}`);
+  });
+
+  it("waits until stdout has written the receipt, not only for room in its buffer, so a pending piped write isn't passed", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
+    const id = await question();
+    // stdout as a pipe whose write is still pending below the high-water mark: each write's callback waits for release.
+    const held: Array<() => void> = [];
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(((_chunk: unknown, encoding?: unknown, callback?: unknown) => {
+      const done = typeof encoding === "function" ? encoding : callback;
+      if (typeof done === "function") held.push(done as () => void);
+      return true;
+    }) as never);
+    try {
+      let settled = false;
+      const run = runCli(close(id)).finally(() => { settled = true; });
+      await vi.waitFor(() => expect(held.length).toBeGreaterThan(0));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(settled).toBe(false);
+      for (const done of held.splice(0)) done();
+      const { order, exit, err } = await run;
+      expect(exit, err).toBeFalsy();
+      expect(order.at(-1)).toBe(`err ${CUE}`);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("still prints the cue last and finishes when stdout's write never calls back", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
+    const id = await question();
+    const write = vi.spyOn(process.stdout, "write").mockImplementation((() => true) as never);
+    try {
+      const started = Date.now();
+      const { order, exit, err } = await runCli(close(id));
+      expect(exit, err).toBeFalsy();
+      expect(order.at(-1)).toBe(`err ${CUE}`);
+      expect(Date.now() - started).toBeLessThan(4000);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("keeps listening for stdout's error after a failed write calls back, so that error can't end the command before the cue", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
+    const id = await question();
+    const baseline = process.stdout.listenerCount("error");
+    const listening: number[] = [];
+    const epipe = () => Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(((_chunk: unknown, encoding?: unknown, callback?: unknown) => {
+      const done = typeof encoding === "function" ? encoding : callback;
+      // As Node does for a failed write: the callback first, then the stream's error on a later turn.
+      process.nextTick(() => {
+        if (typeof done === "function") (done as (error: Error) => void)(epipe());
+        process.nextTick(() => {
+          listening.push(process.stdout.listenerCount("error") - baseline);
+          if (process.stdout.listenerCount("error") > baseline) process.stdout.emit("error", epipe());
+        });
+      });
+      return false;
+    }) as never);
+    try {
+      const { order, exit, err } = await runCli(close(id));
+      expect(exit, err).toBeFalsy();
+      expect(listening).toHaveLength(1);
+      expect(listening[0]).toBeGreaterThan(0);
+      expect(order.at(-1)).toBe(`err ${CUE}`);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(process.stdout.listenerCount("error")).toBe(baseline);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("what OpenRig changed in a Codex config prints after the receipt too, ahead of the cue, and leaves the receipt", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
+    const id = await question();
+    changes.record("/home/sam/.codex/config.toml", "", "[features]\nhooks = true\n");
+    const { order, out, exit, err } = await runCli(close(id));
+    expect(exit, err).toBeFalsy();
+    const told = order.findIndex((line) => line.startsWith("err OpenRig changed Codex config while starting its Codex seats."));
+    expect(told).toBeGreaterThan(order.map((line) => line.startsWith("out ")).lastIndexOf(true));
+    expect(order[told]).toContain("turned Codex hooks on (features.hooks = true).");
+    expect(order.at(-1)).toBe(`err ${CUE}`);
+    expect(out).not.toContain("OpenRig changed");
+  });
+
+  it("with --json: on stderr, and kept in the receipt's advisories", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    const id = await question();
+    const { out, err, exit } = await runCli([...close(id), "--json"]);
+    expect(exit, err).toBeFalsy();
+    expect(err.split("\n")).toContain(CUE);
+    expect((JSON.parse(out) as { advisories?: unknown }).advisories).toContainEqual(expect.objectContaining({ code: "conversation_answer_recorded", message: CUE }));
+  });
+});
+
+describe("a verified note on another seat's open row keeps the write's note advisory", () => {
+  const OWNER = "dev-y@rig";
+  async function ownedRow(): Promise<string> {
+    // dev-y is a seat in an active rig: the note's owner is another agent seat, as the advisory requires.
+    db.prepare("INSERT OR IGNORE INTO rigs (id, name) VALUES ('rig-rig', 'rig')").run();
+    db.prepare("INSERT OR IGNORE INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-dev-y', 'rig-rig', 'dev.y', 'claude-code', '/tmp')").run();
+    return (await repo.create({ sourceSession: "orch@rig", destinationSession: OWNER, body: "work", nudge: false })).qitemId;
+  }
+  const answer = (id: string) => ["update", id, "--note", "Answer to your question: the fixture path is stale."];
+
+  it("in the compact JSON receipt", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    const id = await ownedRow();
+    const { out, err, exit } = await runCli([...answer(id), "--json"]);
+
+    expect(exit, err).toBeFalsy();
+    const printed = JSON.parse(out) as { advisories?: Array<{ code?: string; owner?: string }> };
+    expect(printed.advisories).toEqual([expect.objectContaining({ code: "note_without_wake", owner: OWNER })]);
+    expect(repo.listTransitions(id).at(-1)).toMatchObject({ actorSession: "dev-x@rig", transitionNote: "Answer to your question: the fixture path is stale." });
+  });
+
+  it("in the compact text receipt", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    const id = await ownedRow();
+    const { out, err, exit } = await runCli(answer(id));
+
+    expect(exit, err).toBeFalsy();
+    expect(out).toMatch(new RegExp(`advisory: Recorded on ${id}'s history\\. This note does not wake ${OWNER}\\.`));
+  });
+
+  it("and the owner's own note carries none", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    vi.stubEnv("OPENRIG_SESSION_NAME", OWNER);
+    const id = await ownedRow();
+    const { out, err, exit } = await runCli([...answer(id), "--json"]);
 
     expect(exit, err).toBeFalsy();
     expect((JSON.parse(out) as { advisories?: unknown }).advisories).toBeUndefined();

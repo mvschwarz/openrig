@@ -1,6 +1,6 @@
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { execFileSync, spawn, ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -120,8 +120,16 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 type Permissions = "uncorrelated" | "turn_withdrawn" | "runner_turn_unbound" | "absent" | "deny" | "stale" | "revoked" | "broken" | "permitted" | "answer" | "words" | "saidno" | "unknown" | "readfail" | "pending" | "lost" | "late" | "two" | "twoslow";
 interface Hook { auth: string | undefined; body: Record<string, unknown>; at: number }
 
-const cleanups: Array<() => void> = [];
-afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+const cleanups: Array<() => void | Promise<unknown>> = [];
+// Every cleanup runs, newest first, even after one fails; then the failures are reported.
+afterEach(async () => {
+  const failures: unknown[] = [];
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    try { await cleanup(); } catch (error) { failures.push(error); }
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, `${failures.length} fixture cleanups failed`);
+});
 
 async function fakeOpenRig(permissions: Permissions, turnReportingUnavailable = false) {
   const hooks: Hook[] = [];
@@ -195,6 +203,36 @@ async function fakeOpenRig(permissions: Permissions, turnReportingUnavailable = 
   return { url: `http://127.0.0.1:${address.port}`, hooks, submits, withdraws, channelRequests };
 }
 
+// Subscribe at launch time: a completed runner must not signal a stale process-group ID.
+function dshRunnerTeardown(child: ChildProcess, dir: string): () => Promise<void> {
+  let didClose = false;
+  // The stand-in inherits stderr; close proves the runner ended AND that shared pipe closed.
+  const closed = new Promise<void>((done) => child.once("close", () => { didClose = true; done(); }));
+  return async () => {
+    if (child.pid === undefined || didClose) return;
+    let permissionError: unknown;
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EPERM") permissionError = error; // Darwin can retain a zombie-only group until reaping.
+      else if (code !== "ESRCH") {
+        throw new Error(`couldn't stop the dsh runner's process group ${child.pid}; kept ${dir}`, { cause: error });
+      }
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const stuck = new Promise<"stuck">((done) => { timer = setTimeout(() => done("stuck"), 5_000); });
+    const outcome = await Promise.race([closed, stuck]);
+    clearTimeout(timer);
+    if (outcome === "stuck") {
+      if (permissionError) {
+        throw new Error(`couldn't stop the dsh runner's process group ${child.pid}; kept ${dir}`, { cause: permissionError });
+      }
+      throw new Error(`the dsh runner's stdio didn't close within 5 s of SIGKILL to its process group ${child.pid}; kept ${dir}`);
+    }
+  };
+}
+
 function start(openrig: { url: string }, env: Record<string, string> = {}, binVar = "OPENRIG_DSH") {
   const dir = mkdtempSync(join(tmpdir(), "dsh-example-"));
   const fake = join(dir, "fake-dsh.mjs");
@@ -203,7 +241,8 @@ function start(openrig: { url: string }, env: Record<string, string> = {}, binVa
   const logFile = join(dir, "dsh.log");
   const launchResult = join(dir, "launch", "result.json");
   mkdirSync(join(dir, "launch"));
-  const child: ChildProcess = spawn(process.execPath, [RUNNER], { cwd: dir, stdio: "pipe", env: {
+  // Its own process group, so teardown can stop the runner and the stand-in dsh it started together.
+  const child: ChildProcess = spawn(process.execPath, [RUNNER], { cwd: dir, stdio: "pipe", detached: true, env: {
     PATH: process.env["PATH"]!, [binVar]: fake, FAKE_LOG: logFile, OPENRIG_HOME: join(dir, "home"),
     OPENRIG_URL: openrig.url, OPENRIG_ACTIVITY_HOOK_TOKEN: "test-token",
     OPENRIG_SESSION_NAME: "dev-dsh@test-rig", OPENRIG_NODE_ID: "node-1", OPENRIG_OCCUPANT_GENERATION: "gen-1", OPENRIG_RUNTIME: "dsh",
@@ -213,7 +252,11 @@ function start(openrig: { url: string }, env: Record<string, string> = {}, binVa
   child.stdout!.on("data", (data: Buffer) => { out += data.toString(); });
   child.stderr!.on("data", (data: Buffer) => { out += data.toString(); });
   const exited = new Promise<number | null>((done) => child.on("exit", (code) => done(code)));
-  cleanups.push(() => { child.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); });
+  const stop = dshRunnerTeardown(child, dir);
+  cleanups.push(async () => {
+    await stop();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
   return {
     dir, exited,
     out: () => out,
@@ -542,7 +585,7 @@ process.stdout.write(JSON.stringify(chunks.map((chunk) => framer.push(chunk).fil
     expect(next).toContain("Only a.txt, please.");
     expect(next).toContain("Edit a.txt");
     expect(prompts()).toHaveLength(2);
-    expect(seat.out()).toContain("Only a.txt, please.");
+    await waitFor(() => seat.out().includes("Only a.txt, please."), "the person\'s words on the runner\'s stdout");
   });
 
   // Two asks open at once: the first answer reaches the agent at once, but the seat still waits on a person for the second,
@@ -841,8 +884,11 @@ describe("the actual dsh runner native channel", () => {
       expect(frame).not.toHaveProperty("memberIds");
       expect(JSON.stringify(frame).length).toBeGreaterThan(6 * 1024 * 1024 + 64 * 1024);
     }
-    await waitFor(() => channel.posts.some(post => post.type === "ack" && post.requestId === "GROUP"), "native input acknowledged", 5000);
-    await waitFor(() => channel.posts.some(post => post.type === "result" && post.requestId === "GROUP"), "native input completion", 5000);
+    // These waits measure acceptance, not runner speed: 1 s per escaped MiB, at least waitFor's 10 s. On slow CI runners
+    // the 9-source case (about 18 MiB escaped) has run up to about 6 s, so a flat 5 s ack wait failed unrelated PRs.
+    const budget = Math.max(10_000, Math.ceil(JSON.stringify(frame).length / (1024 * 1024)) * 1_000);
+    await waitFor(() => channel.posts.some(post => post.type === "ack" && post.requestId === "GROUP"), "native input acknowledged", budget);
+    await waitFor(() => channel.posts.some(post => post.type === "result" && post.requestId === "GROUP"), "native input completion", budget);
     channel.reconnect(); await new Promise(resolve => setTimeout(resolve, 350));
     const prompts = requests(runner.log(), "session/prompt");
     expect(prompts).toHaveLength(1);
@@ -851,7 +897,7 @@ describe("the actual dsh runner native channel", () => {
     await waitFor(() => channel.posts.some(post => post.type === "result" && post.requestId === "WAKE:AFTER-GROUP"), "unhinted successor");
     expect(requests(runner.log(), "session/prompt")).toHaveLength(2);
     expect(runner.log()[0]).toMatchObject({ start: { token: false } });
-  });
+  }, 60_000); // the 9-source frame's two 19 s waits, plus the hello and successor waits
 
   it.each([
     { status: 409, code: "runner_receipt_erased", later: true },
@@ -979,5 +1025,49 @@ describe("dsh outstanding prompt ownership", () => {
     expect(peer.prepareCancellation(scope.nativeTurnId)).toBe(false);
     child.stdout.write(JSON.stringify({ id: 2, result: { stopReason: "end_turn" } }) + "\n"); await next;
     child.stdout.end(); child.stdin.end();
+  });
+});
+
+
+describe("dsh fixture teardown close proof", () => {
+  it("does not signal an already-closed launch", async () => {
+    const child = Object.assign(new ChildProcess(), { pid: 123456789 });
+    const stop = dshRunnerTeardown(child, "fixture");
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+    try {
+      child.emit("close", 0, null);
+      await stop();
+      expect(kill).not.toHaveBeenCalled();
+    } finally { kill.mockRestore(); }
+  });
+
+  it("accepts EPERM only after the launch's close proof arrives", async () => {
+    const child = Object.assign(new ChildProcess(), { pid: 123456789 });
+    const stop = dshRunnerTeardown(child, "fixture");
+    const permission = Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      queueMicrotask(() => child.emit("close", 0, null));
+      throw permission;
+    });
+    try {
+      await stop();
+      expect(kill).toHaveBeenCalledWith(-child.pid!, "SIGKILL");
+    } finally { kill.mockRestore(); }
+  });
+
+  it("keeps the fixture and original EPERM if close never arrives", async () => {
+    const child = Object.assign(new ChildProcess(), { pid: 123456789 });
+    const stop = dshRunnerTeardown(child, "fixture");
+    const permission = Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => { throw permission; });
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const result = stop().then(() => { settled = true; return null; }, (error: Error) => { settled = true; return error; });
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await result).toMatchObject({ cause: permission, message: expect.stringContaining("kept fixture") });
+    } finally { vi.useRealTimers(); kill.mockRestore(); }
   });
 });

@@ -123,6 +123,18 @@ specific prompt or sandbox restriction. Work within the user's chosen permission
 to unrestricted access to clear one prompt.
 For a `403` naming `untrusted_host` or `browser_origin_refused`, see [Browser access and allowed addresses](browser-access.md).
 
+Inside Claude Code's Bash sandbox, CLI daemon requests use the supplied HTTP(S) proxy for the configured daemon
+endpoint, including when the sandbox's loopback `NO_PROXY` would select a direct connection. The proxy's host and
+port permissions still apply. OpenRig does not change `NO_PROXY`, the endpoint or sandbox settings, and a refused
+request is not retried directly. This works on Node 22 without enabling Node's global environment-proxy support.
+HTTPS daemon URLs use `HTTPS_PROXY` and HTTP daemon URLs use `HTTP_PROXY` (lowercase forms take precedence).
+If the matching variable is absent, or its URL is invalid, the request keeps the caller's existing transport; an
+invalid URL warns without printing its value. HTTP daemon request headers cross the supplied proxy inside its CONNECT
+tunnel; HTTPS daemon headers are protected by the daemon's TLS connection. A non-200 CONNECT response is a sandbox
+proxy connection error, not a daemon reply. A refused or unreachable proxy leaves daemon status unverified.
+The route covers `DaemonClient` (including identity and long requests), lifecycle health/kernel probes and
+`rig chatroom watch`. The separate SSE paths for `rig stream` and workflow following retain their existing routing.
+
 ### A seat shows attention, waiting or a failed restore
 
 Start with the [startup and restart symptom table](getting-started.md#incomplete-setup-and-restart). Read `rig status`
@@ -143,6 +155,23 @@ sign-in step instead of waiting for a generic readiness timeout. Finish that ste
 the continuation command above. A quoted or dismissed login screen is not a current login gate; other layouts
 keep their existing readiness handling. Claude's persistent "Not logged in" footer alone is not a login refusal, because a
 configured gateway may authenticate its requests.
+
+A managed Codex seat at its active "Hooks need review" menu reports `needs-input` with reason `hook_trust_gate`.
+`rig seat status <seat>` and `rig ps --nodes` show that reason, and the existing prompt escalation includes the command
+to attach to that seat's terminal. Review the hooks in Codex there; OpenRig does not choose or approve them for you.
+Old hook-review text above a later conversation prompt is not an active review menu.
+
+A managed Codex seat at Codex's own command approval ("Would you like to run the following command?") reports
+`needs-input` with reason `permission_prompt`, not as a choice such as Codex's usage-limit menu. When its work came with a
+return route, each new permission prompt OpenRig's hooks report for that seat reaches that conversation once, as its own
+task, even when the one before it was answered moments earlier; an earlier task nobody picked up closes. Approvals Codex
+queues from one parallel tool call share one prompt there, so the first of them reaches the conversation. Answer it in that
+seat's terminal, or through the conversation the task names. A Codex seat whose `codex_permissions` turn network off can't
+reach the local OpenRig daemon from its sandbox, so daemon-backed `rig` calls become these approvals.
+
+When a Claude seat's conversation is resumed and its latest reply is Claude's login refusal ("Not logged in · Please run
+/login"), the resume keeps the seat for its person and says so, not that the resume failed. Its conversation is kept, and
+nothing is typed into it. If the seat isn't signed in, sign in with `/login` in that seat's terminal.
 
 ### You can't tell which instance or configuration is involved
 

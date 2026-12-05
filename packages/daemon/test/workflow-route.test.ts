@@ -17,6 +17,7 @@ import { workflowSpecsSchema } from "../src/db/migrations/033_workflow_specs.js"
 import { workflowInstancesSchema } from "../src/db/migrations/034_workflow_instances.js";
 import { workflowStepTrailsSchema } from "../src/db/migrations/035_workflow_step_trails.js";
 import { queueItemSummarySchema } from "../src/db/migrations/044_queue_item_summary.js";
+import { queueItemEvidenceRefRootsSchema } from "../src/db/migrations/196_queue_item_evidence_ref_roots.js";
 import { queueItemEvidenceRefSchema } from "../src/db/migrations/048_queue_item_evidence_ref.js";
 import { workflowInstanceVersionSchema } from "../src/db/migrations/049_workflow_instance_version.js";
 import { workflowSpecJsonSchema } from "../src/db/migrations/050_workflow_spec_json.js";
@@ -136,7 +137,7 @@ describe("workflow route (WF3 FR-4 — close+recreate+rebind)", () => {
       outboxEntriesSchema,
       coreSchema, bindingsSessionsSchema, rigArchiveSchema, eventsSchema,
       queueItemsSchema, queueTransitionsSchema,
-      queueItemSummarySchema, queueItemEvidenceRefSchema,
+      queueItemSummarySchema, queueItemEvidenceRefSchema, queueItemEvidenceRefRootsSchema,
       workflowSpecsSchema, workflowInstancesSchema, workflowStepTrailsSchema,
       workflowInstanceVersionSchema, workflowSpecJsonSchema,
     ]);
@@ -242,6 +243,15 @@ describe("workflow route (WF3 FR-4 — close+recreate+rebind)", () => {
     expect(after.hopCount).toBe(before.hopCount);
     // chainOfRecord threads the lineage
     expect(String(newPacket?.chain_of_record ?? "")).toContain(entryPacket);
+  });
+
+  it.each([[[]], [["proof"]]])("route preserves the copied evidence authority %j", async (roots) => {
+    const { instanceId, entryPacket } = await instantiate();
+    db.prepare("UPDATE queue_items SET evidence_ref = ?, evidence_ref_roots = ? WHERE qitem_id = ?")
+      .run("/fixture/chart.png", JSON.stringify(roots), entryPacket);
+    const routed = await runtime.route({ instanceId, toSession: "producer2@rig", actorSession: "orch@rig" });
+    expect(db.prepare("SELECT evidence_ref, evidence_ref_roots FROM queue_items WHERE qitem_id = ?").get(routed.newPacketId))
+      .toEqual({ evidence_ref: "/fixture/chart.png", evidence_ref_roots: JSON.stringify(roots) });
   });
 
   it("(6) routing_table_changed emits with the ADDITIVE re-route detail", async () => {
@@ -641,6 +651,68 @@ describe("workflow route (WF3 FR-4 — close+recreate+rebind)", () => {
       expect(await res.json()).toMatchObject({ error: "packet_already_closed", state: "handed-off", closureTarget: "reviewer2@rig" });
       expect(runtime.instanceStore.getByIdOrThrow(instanceId)).toEqual(before);
       expect(queueSnapshot()).toEqual(queueBefore);
+    });
+
+    // `rig workflow abort` cancels the frontier packets; one an ordinary queue handoff already closed has nothing left to
+    // cancel, and canceling it would reopen a terminal row (terminal_reopen_requires_ack), leaving the instance waiting.
+    it("abort ends the instance without writing the handed-off packet's queue row again", async () => {
+      const { instanceId, reviewPacket, successor } = await handedOffReview();
+      const queueBefore = queueSnapshot();
+
+      const aborted = await runtime.abort({ instanceId, reason: "work moved elsewhere", actorSession: "orch@rig" });
+
+      expect(aborted).toMatchObject({ status: "aborted", closedPacketIds: [], alreadyClosedPacketIds: [reviewPacket] });
+      const after = runtime.instanceStore.getByIdOrThrow(instanceId);
+      expect(after.status).toBe("aborted");
+      expect(after.currentFrontier).toEqual([]);
+      expect(queueSnapshot()).toEqual(queueBefore);
+      expect(queueRepo.getByIdOrThrow(reviewPacket).state).toBe("handed-off");
+      expect(queueRepo.getByIdOrThrow(successor).state).toBe("done");
+      // A successor the queue already closed is named, with no command that would hit the same terminal refusal.
+      expect(aborted.advisories).toHaveLength(1);
+      expect(aborted.advisories![0]).toContain(successor);
+      expect(aborted.advisories![0]).not.toContain("rig queue update");
+    });
+
+    it("abort leaves a live handoff successor as the queue left it and names it with the way to stop it", async () => {
+      const { instanceId, reviewPacket, successor } = await handedOffReview(false);
+
+      const res = await app.request(`/api/workflow/${instanceId}/abort`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reason: "work moved elsewhere", actorSession: "orch@rig" }),
+      });
+
+      expect(res.status).toBe(200);
+      const body = await res.json() as { status: string; alreadyClosedPacketIds: string[]; advisories: string[] };
+      expect(body).toMatchObject({ status: "aborted", alreadyClosedPacketIds: [reviewPacket] });
+      expect(body.advisories).toHaveLength(1);
+      expect(body.advisories[0]).toContain(successor);
+      expect(body.advisories[0]).toContain(`rig queue update ${successor} --state canceled`);
+      expect(runtime.instanceStore.getByIdOrThrow(instanceId).status).toBe("aborted");
+      expect(queueRepo.getByIdOrThrow(successor).state).toBe("pending");
+    });
+
+    // `rig queue handoff-and-complete` closes the frontier packet `done` with a live successor, outside the frontier guard.
+    // Route refuses that packet, so before this the abort was the only verb left, and it refused too.
+    it("abort ends the instance when handoff-and-complete closed the frontier packet done, naming the live successor", async () => {
+      const { instanceId, entryPacket } = await instantiate();
+      const projected = await runtime.project({ instanceId, currentPacketId: entryPacket, exit: "handoff", actorSession: "producer@rig" });
+      const reviewPacket = projected.nextQitemId!;
+      const { created } = await queueRepo.handoffAndComplete({ qitemId: reviewPacket, fromSession: "reviewer@rig", toSession: "reviewer2@rig" });
+      expect(queueRepo.getByIdOrThrow(reviewPacket).state).toBe("done");
+      await expect(runtime.route({ instanceId, packetId: reviewPacket, toSession: "reviewer2@rig", actorSession: "orch@rig" }))
+        .rejects.toMatchObject({ code: "packet_already_closed" });
+
+      const aborted = await runtime.abort({ instanceId, reason: "work moved elsewhere", actorSession: "orch@rig" });
+
+      expect(aborted).toMatchObject({ status: "aborted", closedPacketIds: [], alreadyClosedPacketIds: [reviewPacket] });
+      expect(aborted.advisories).toHaveLength(1);
+      expect(aborted.advisories![0]).toContain(`rig queue update ${created.qitemId} --state canceled`);
+      expect(aborted.advisories![0]).toContain("reviewer2@rig");
+      expect(runtime.instanceStore.getByIdOrThrow(instanceId).status).toBe("aborted");
+      expect(queueRepo.getByIdOrThrow(reviewPacket).state).toBe("done");
+      expect(queueRepo.getByIdOrThrow(created.qitemId).state).toBe("pending");
     });
   });
 });

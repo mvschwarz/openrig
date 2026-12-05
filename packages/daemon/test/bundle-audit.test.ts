@@ -19,6 +19,7 @@ function mockFs(): BundleAuditFsOps & { _state: Map<string, string>; _mkdirpCall
     appendFile: (p: string, c: string) => {
       state.set(p, (state.get(p) ?? "") + c);
     },
+    endsWithNewline: (p: string) => !state.get(p)?.length || state.get(p)!.endsWith("\n"),
     readFile: (p: string) => state.get(p) ?? "",
     exists: (p: string) => state.has(p),
     mkdirp: (p: string) => {
@@ -94,6 +95,40 @@ describe("BundleAuditWriter + BundleAuditReader", () => {
     expect(lines[2]).toBe("");
     expect(JSON.parse(lines[0]!).targetRigName).toBe("rig-a");
     expect(JSON.parse(lines[1]!).targetRigName).toBe("rig-b");
+  });
+
+  it("preserves a new record after an unterminated audit tail", () => {
+    const fs = mockFs();
+    fs._state.set(FIXTURE_PATH, '{"incomplete":');
+    makeWriter(fs).append(record({ targetRigName: "next" }));
+    expect(makeReader(fs).list().map((r) => r.targetRigName)).toEqual(["next"]);
+    expect(fs._state.get(FIXTURE_PATH)).toContain('{"incomplete":\n');
+  });
+
+  it("separates a valid unterminated record and leaves an empty file unchanged", () => {
+    const fs = mockFs();
+    fs._state.set(FIXTURE_PATH, JSON.stringify(record({ targetRigName: "first" })));
+    makeWriter(fs).append(record({ targetRigName: "second" }));
+    expect(makeReader(fs).list().map((r) => r.targetRigName)).toEqual(["first", "second"]);
+    fs._state.set(FIXTURE_PATH, "");
+    makeWriter(fs).append(record());
+    expect(fs._state.get(FIXTURE_PATH)?.startsWith("{")).toBe(true);
+  });
+
+  it.each(["EACCES", "EPERM"])("still appends when the audit tail cannot be read (%s)", (code) => {
+    const fs = mockFs();
+    fs._state.set(FIXTURE_PATH, '{"incomplete":');
+    fs.endsWithNewline = () => { throw Object.assign(new Error("tail unreadable"), { code }); };
+    makeWriter(fs).append(record({ targetRigName: "next" }));
+    expect(makeReader(fs).list().map((r) => r.targetRigName)).toEqual(["next"]);
+  });
+
+  it("does not swallow other tail-read errors", () => {
+    const fs = mockFs();
+    fs._state.set(FIXTURE_PATH, "previous");
+    fs.endsWithNewline = () => { throw Object.assign(new Error("disk error"), { code: "EIO" }); };
+    expect(() => makeWriter(fs).append(record())).toThrow("disk error");
+    expect(fs._state.get(FIXTURE_PATH)).toBe("previous");
   });
 
   // A5: list returns records in append order

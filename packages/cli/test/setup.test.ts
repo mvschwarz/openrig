@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
 import { parse as parseYaml } from "yaml";
-import { setupCommand, runSetup, goldenPathNextSteps, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
+import { setupCommand, runSetup, goldenPathNextSteps, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
 import { ConfigStore } from "../src/config-store.js";
 import type { DoctorDeps } from "../src/commands/doctor.js";
 
@@ -33,6 +33,8 @@ function makeDeps(overrides?: Partial<SetupDeps>): SetupDeps {
     // Never the person's real config: a path that doesn't exist reads as unanswered.
     routerLineStore: new ConfigStore(join(tmpdir(), "setup-router-line-none", "config.json")),
     recordProviders: vi.fn(),
+    // Never this machine's own network: no Tailscale address unless a case gives one.
+    daemonBind: () => ({ explicit: false, tailscaleIp: null }),
     ...overrides,
   };
 }
@@ -52,13 +54,34 @@ function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCod
     .finally(() => { console.log = orig; });
 }
 
+// The daemon writes OpenRig's activity hooks to the Codex home's hooks.json when that file already exists, and inline in
+// config.toml otherwise; their trust and the hooks feature stay in config.toml. Setup's list says the same, per home.
+it.each([false, true])("names hooks.json for the activity hooks only when the Codex home already has one: %s", async (hasHooksJson) => {
+  const result = await runSetup(makeDeps({ env: { HOME: "/synthetic/home", CODEX_HOME: "/synthetic/codex" },
+    exists: (p: string) => hasHooksJson && p === "/synthetic/codex/hooks.json" }), { dryRun: true });
+  const config = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/config.toml"))!.purpose;
+  const hooksJson = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/hooks.json"));
+  expect(config).toContain("Codex hooks turned on");
+  if (hasHooksJson) {
+    expect(result.runtimeConfig).toHaveLength(9);
+    expect(hooksJson?.purpose).toContain("OpenRig's four activity hooks (SessionStart, UserPromptSubmit, Stop and PermissionRequest)");
+    expect(config).toContain("the trust for OpenRig's four activity hooks");
+    expect(config).not.toContain("OpenRig's four activity hooks and their trust");
+  } else {
+    expect(result.runtimeConfig).toHaveLength(8);
+    expect(hooksJson).toBeUndefined();
+    expect(config).toContain("OpenRig's four activity hooks and their trust");
+  }
+});
+
 function expectRuntimeConfigDisclosure(result: SetupResult): void {
   // Setup leaves cmux configuration alone; only managed runtime disclosures remain.
-  expect(result.runtimeConfig).toHaveLength(9);
+  expect(result.runtimeConfig).toHaveLength(8);
   expect(result.runtimeConfig.find((d) => d.path === "~/.claude/settings.json")).toBeUndefined();
-  // The other writes are disclosed beside the router-line choice: guidance blocks, the collector, plugins, ignore entries.
+  // The other writes are disclosed beside the router-line choice: guidance blocks, plugins, ignore entries.
+  // (The context collector no longer writes into the project: it lives in instance state, #3768.)
   expect(result.runtimeConfig.map((d) => `${d.runtime} ${d.path}`)).toEqual(expect.arrayContaining([
-    "claude-code CLAUDE.md (or CLAUDE.local.md when the rig chooses it)", "codex AGENTS.md", "claude-code .openrig/context-collector.cjs",
+    "claude-code CLAUDE.md (or CLAUDE.local.md when the rig chooses it)", "codex AGENTS.md",
     "codex .codex/plugins/<plugin>", "codex .git/info/exclude",
   ]));
   expect(result.runtimeConfig).toEqual(expect.arrayContaining([
@@ -87,6 +110,12 @@ function expectRuntimeConfigDisclosure(result: SetupResult): void {
       purpose: expect.stringContaining("the openrig marketplace and openrig-core plugin"),
     },
   ]));
+  // Each kind of Codex config change is named, the stock MCP servers with their endpoints.
+  const codex = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/config.toml"))!.purpose;
+  for (const named of ["each Codex seat's folder as a workspace", "OpenRig's four activity hooks and their trust", "Codex hooks turned on",
+    "exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp)", "configured, not a record of any call"]) {
+    expect(codex).toContain(named);
+  }
 }
 
 describe("rig setup", () => {
@@ -369,6 +398,52 @@ describe("rig setup", () => {
     expect(out).not.toContain("rig workflow list");
   });
 
+  it("puts the openrig plugin offer after the goal's handover and its wait, apart from the questions before it", () => {
+    // Before the daemon, the offer sat beside the start, register and goal questions and was asked together with them.
+    const out = goldenPathNextSteps().join("\n");
+    const daemonIdx = out.indexOf("rig daemon start");
+    const waitIdx = out.indexOf("Right after the handover, start the rigs skill's background wait");
+    const pluginIdx = out.indexOf("offer its openrig plugin as its own question");
+    expect.soft(waitIdx).toBeGreaterThan(daemonIdx);
+    expect.soft(pluginIdx).toBeGreaterThan(waitIdx);
+    expect.soft(out.indexOf("offer this app's openrig plugin")).toBe(-1);
+    expect.soft(out).not.toMatch(/plugin offer is the exception/);
+    // The closing reminder names the offer's own point, not the crowded moment right after the handover.
+    expect(installingAgentReminderLines().join(" ")).toContain("Then offer the plugin alone, unless this app has it: once the person's "
+      + "answers to the operator's first questions are relayed, other open questions first, or, if its first reply asks them nothing, "
+      + "once you've passed it on. Not right after the handover, and not as an item in a list.");
+    expect(installingAgentReminderLines().join(" ")).not.toMatch(/after step 5's handover and wait, offer the plugin/);
+    // An agent may read only setup's tail, so the reminder carries step 5's handover command, not only its number.
+    expect(installingAgentReminderLines().join(" ")).toContain("rig queue create --destination <it> --return-route auto");
+  });
+
+  it("ends on the installing agent's path, not the manual one, since an agent can read only setup's end (0.7.26 re-walk)", () => {
+    const lines = goldenPathNextSteps();
+    const out = lines.join("\n");
+    // A C4 leg's agent ran `rig setup | tail -40`, followed the manual path's rig send, and lost the return route.
+    expect(out).toMatch(/Manual path \(without the operator\)[^\n]*no return route/);
+    const reminder = lines.slice(-installingAgentReminderLines().length).join(" ");
+    expect(reminder).toContain("Installing agent: steps 1-5 above, with the rigs skill, are your path");
+    expect(reminder).toContain("read its SKILL.md with your file-read tool");
+    expect(out.indexOf("Installing agent: steps 1-5")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
+  });
+
+  it("prints the installing agent's reminder as setup's last lines, after the router line and the permission menu", async () => {
+    // CodeRabbit on #4123: the router line and the menu printed after the golden path, so `rig setup | tail` missed the reminder.
+    const program = new Command();
+    program.addCommand(setupCommand(makeDeps()));
+    const { logs } = await captureLogs(() => program.parseAsync(["node", "rig", "setup", "--dry-run"]));
+    const out = logs.join("\n").split("\n");
+    expect(out.filter((l) => l.trim()).slice(-installingAgentReminderLines().length)).toEqual(installingAgentReminderLines());
+    const at = (s: string) => out.findIndex((l) => l.includes(s));
+    const reminders = out.flatMap((l, i) => (l.includes("Installing agent: steps 1-5") ? [i] : []));
+    expect(reminders).toHaveLength(2);
+    // The route (the golden path, with its reminder) still comes before the router line and the menu; the repeat comes after.
+    expect(reminders[0]).toBeLessThan(at("The one line OpenRig can add"));
+    expect(at("The one line OpenRig can add")).toBeLessThan(at("Permission policy (optional"));
+    expect(reminders[1]).toBeGreaterThan(at("Permission policy (optional"));
+  });
+
   it("fails setup honestly when tmux is installed but the default control socket is unhealthy", async () => {
     const deps = makeDeps({
       exec: (cmd: string) => {
@@ -630,7 +705,7 @@ describe("rig setup", () => {
       exec: (cmd: string) => {
         if (cmd === "herdr --version") return "herdr 0.9.3\n";
         if (cmd === "brew --version") return "Homebrew 4.0\n";
-        if (cmd === "tmux -V") throw new Error("not found");
+        if (cmd === "tmux -V") throw Object.assign(new Error("Command failed: tmux -V\n/bin/sh: 1: tmux: not found"), { status: 127 });
         if (cmd === "brew install tmux") throw new Error("brew install failed");
         if (cmd === "cmux capabilities --json") return '{"capabilities":[]}\n';
         return "";
@@ -646,6 +721,49 @@ describe("rig setup", () => {
     const herdr = result.steps.find((s) => s.id === "herdr_install");
     expect(herdr).toBeDefined();
     expect(herdr?.status).toBe("pass");
+  });
+
+  it("doesn't install tmux when this shell was refused permission to run it (a sandbox), and says so", async () => {
+    const execs: string[] = [];
+    const deps = makeDeps({
+      exec: (cmd: string) => {
+        execs.push(cmd);
+        if (cmd === "herdr --version") return "herdr 0.9.3\n";
+        if (cmd === "brew --version") return "Homebrew 4.0\n";
+        if (cmd === "tmux -V") throw Object.assign(new Error("spawnSync /bin/sh EPERM"), { code: "EPERM" });
+        if (cmd === "cmux capabilities --json") return '{"capabilities":[]}\n';
+        return "";
+      },
+    });
+    const result = await runSetup(deps, {});
+
+    const tmux = result.steps.find((s) => s.id === "tmux_install");
+    expect(tmux?.status).toBe("fail");
+    expect(tmux?.message).toBe("tmux couldn't be run from this shell (spawnSync /bin/sh EPERM).");
+    expect(execs).not.toContain("brew install tmux");
+  });
+
+  // #4028 review X-F1: only evidence that tmux is missing reads as not installed. A version check that timed out (setup's
+  // runner allows 30 s) says nothing either way.
+  it("doesn't install tmux, or call it missing, when its version check timed out, and keeps the check's detail", async () => {
+    const execs: string[] = [];
+    const deps = makeDeps({
+      exec: (cmd: string) => {
+        execs.push(cmd);
+        if (cmd === "herdr --version") return "herdr 0.9.3\n";
+        if (cmd === "brew --version") return "Homebrew 4.0\n";
+        if (cmd === "tmux -V") throw Object.assign(new Error("spawnSync /bin/sh ETIMEDOUT"), { code: "ETIMEDOUT", signal: "SIGTERM" });
+        if (cmd === "cmux capabilities --json") return '{"capabilities":[]}\n';
+        return "";
+      },
+    });
+    const result = await runSetup(deps, {});
+
+    const tmux = result.steps.find((s) => s.id === "tmux_install");
+    expect(tmux?.status).toBe("fail");
+    expect(tmux?.message).toBe("tmux's version check couldn't be completed (spawnSync /bin/sh ETIMEDOUT).");
+    expect(tmux?.message).not.toMatch(/not found|isn't installed/);
+    expect(execs).not.toContain("brew install tmux");
   });
 
   it("uses the extended timeout budget for npm runtime installs", async () => {
@@ -1163,5 +1281,79 @@ describe("rig setup: the router-line question", () => {
     expect(errors.join("\n")).toContain('--router-line takes yes or no, got "maybe".');
     process.exitCode = undefined;
     vi.restoreAllMocks();
+  });
+});
+
+// Answering the router line is one answer, not another setup run. A first user on a machine without Codex answered
+// `rig setup --router-line no`: setup ran every step again, its Codex checks failed, and it exited 1; the --json retry
+// ran the whole setup again and printed nothing for over two minutes.
+describe("rig setup --router-line on its own saves only that answer", () => {
+  let dir: string;
+  let store: ConfigStore;
+  beforeEach(() => {
+    vi.stubEnv("OPENRIG_SKILLS_ROUTER_LINE_ENABLED", "");
+    delete process.env["OPENRIG_SKILLS_ROUTER_LINE_ENABLED"];
+    dir = mkdtempSync(join(tmpdir(), "setup-router-only-"));
+    store = new ConfigStore(join(dir, "config.json"));
+  });
+  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }); });
+
+  // No Codex on this machine, as in the person's run, so a whole setup would fail its Codex checks.
+  const noCodex = (overrides?: Partial<SetupDeps>) => {
+    const tools = makeDeps().exec;
+    return makeDeps({ routerLineStore: store, exec: vi.fn((cmd: string) => { if (cmd.startsWith("codex")) throw new Error("codex: command not found"); return tools(cmd); }), ...overrides });
+  };
+  const run = async (deps: SetupDeps, args: string[]) => {
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((...a) => { errors.push(a.map(String).join(" ")); });
+    const { logs, exitCode } = await captureLogs(async () => {
+      await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup", ...args]);
+    });
+    return { logs, output: logs.join("\n"), exitCode, errors };
+  };
+
+  it("`rig setup --router-line no` exits 0, says it saved no and ran nothing else, and no other step runs", async () => {
+    const deps = noCodex();
+    const r = await run(deps, ["--router-line", "no"]);
+    expect(r.exitCode).toBeUndefined();
+    expect(r.logs).toEqual([
+      "  [APPLIED] router_line: Saved: no. Seats don't add the line.",
+      "Only your router-line answer was saved; no other setup step ran. Run rig setup on its own for the rest.",
+    ]);
+    expect(deps.exec).not.toHaveBeenCalled();
+    expect(deps.writeFile).not.toHaveBeenCalled();
+    expect(store.resolveWithSource("skills.router_line.enabled")).toMatchObject({ value: false, source: "file" });
+  });
+
+  it("with --json it answers at once: one JSON result with the saved step, and nothing else runs", async () => {
+    const deps = noCodex();
+    const r = await run(deps, ["--router-line", "yes", "--json"]);
+    expect(r.exitCode).toBeUndefined();
+    expect(r.logs).toHaveLength(1);
+    const out = JSON.parse(r.logs[0]!);
+    expect(out).toMatchObject({ scope: "router-line", saved: true, steps: [{ id: "router_line", status: "applied" }], routerLine: { answer: "yes", by: "saved" } });
+    expect(out.note).toContain("no other setup step ran");
+    expect(r.errors).toEqual([]);
+    expect(deps.exec).not.toHaveBeenCalled();
+  });
+
+  it("a dry run saves nothing and says so", async () => {
+    const deps = noCodex();
+    const r = await run(deps, ["--router-line", "no", "--dry-run"]);
+    expect(r.exitCode).toBeUndefined();
+    expect(r.logs).toEqual(["  [SKIP] router_line: Dry run: would save your router-line answer: no.", "Dry run: nothing was saved, and no other setup step ran."]);
+    expect(store.resolveWithSource("skills.router_line.enabled").source).toBe("default");
+    expect(deps.exec).not.toHaveBeenCalled();
+  });
+
+  it("an answer it couldn't save exits 1, with the reason and the command that saves it", async () => {
+    const broken = { resolveWithSource: (key: string) => store.resolveWithSource(key), set: () => { throw new Error("EACCES: config.json"); } };
+    const deps = noCodex({ routerLineStore: broken });
+    const r = await run(deps, ["--router-line", "no"]);
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("  [WARN] router_line: Couldn't save the router-line answer: EACCES: config.json");
+    expect(r.output).toContain("       Fix: rig config set skills.router_line.enabled false");
+    expect(r.output).toContain("The answer wasn't saved, and no other setup step ran.");
+    expect(deps.exec).not.toHaveBeenCalled();
   });
 });

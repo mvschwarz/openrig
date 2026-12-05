@@ -45,6 +45,8 @@ import {
   buildMissionDependencyGraph,
   ensureMissionId,
   ensureMissionIdPersisted,
+  enclosingMissionsRoot,
+  projectIdPrefix,
   findMission,
   indexerReadsStatusIn,
   readIndexerSliceStatus,
@@ -65,6 +67,7 @@ import {
   splitFrontmatter,
   todayDateISO,
   updateFrontmatter,
+  editFrontmatter,
 } from "../lib/scope/scope-fs.js";
 import {
   renderCapabilityDeltaTemplate,
@@ -82,6 +85,7 @@ import {
   parseStatus,
   PROGRESS_STATUSES,
   setProgressRow,
+  setCurrentState,
 } from "../lib/scope/progress-edit.js";
 import { deriveScopeTrust } from "../lib/scope/trust.js";
 import { capabilityDeltaExpiryFindings } from "../lib/scope/capability-delta.js";
@@ -124,7 +128,10 @@ composition:
 # Optional team and SDLC sections are added here.
 `;
 
-const SLICE_MANIFEST = `schema: openrig.slice/v0alpha1
+/** Proof readiness reads build-order edges only from `execution.depends_on` (sdlc-conventions EC-1); `--execution-depends-on`
+ *  is the explicit way to write them. Without it no `execution` block is written, so the slice keeps no recorded edges
+ *  and no execution contract. Edges never make a slice runnable: lifecycle eligibility also needs that contract. */
+const sliceManifest = (executionDependsOn: string[] | undefined) => `schema: openrig.slice/v0alpha1
 kind: slice
 composition:
   mission: ../../mission.yaml
@@ -132,7 +139,7 @@ composition:
     spec: SPEC.md
     progress: PROGRESS.md
     proof: PROOF.md
-# Optional assignment, SDLC, and evidence sections are added here.
+${executionDependsOn ? `execution:\n  depends_on: ${JSON.stringify(executionDependsOn)}\n` : ""}# Optional assignment, SDLC, and evidence sections are added here.
 `;
 
 function emit(out: Stdout, payload: unknown, json: boolean, lines?: string[]): void {
@@ -171,6 +178,27 @@ function slugify(raw: string): string {
     .trim()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
+}
+
+/** Build-order edges name sibling slices by dot-ID under their mission, never the slice itself. One rule for
+ *  `slice create` and `slice set`, so both write the same edges. */
+function validateSliceDependencies(id: string, missionId: string, lists: Array<[flag: string, ids: string[]]>, consequence: string): void {
+  for (const [flag, ids] of lists) for (const dependency of ids) {
+    if (dependency === id) {
+      throw new ScopeCliError({
+        fact: `Slice ${id} cannot depend on itself.`,
+        consequence,
+        action: `Use a different sibling slice ID, or omit ${flag}.`,
+      });
+    }
+    if (!isSliceDotId(dependency) || !dependency.startsWith(`${missionId}.`)) {
+      throw new ScopeCliError({
+        fact: `Dependency "${dependency}" is not a sibling slice dot-ID under ${missionId}.`,
+        consequence,
+        action: `Use a sibling ID shaped like ${missionId}.<n>, or omit ${flag}.`,
+      });
+    }
+  }
 }
 
 function sliceManifestRef(missionPath: string, slicePath: string): string {
@@ -215,11 +243,79 @@ function formatTrustLine(trust: ReturnType<typeof deriveScopeTrust>): string {
 // rig scope slice ls
 // ---------------------------------------------------------------------
 
+/** Queue-derived states (#2729), the same set `GET /api/slices` reports in `derivedState`. */
+const QUEUE_DERIVED_STATES = ["blocked", "in-progress", "pending", "idle", "none", "unknown"] as const;
+type QueueDerivedState = (typeof QUEUE_DERIVED_STATES)[number];
+
+const QUEUE_DERIVED_HELP = "blocked (an open item is blocked) > in-progress > pending (open items, in that precedence) | idle (matched items, none open; not \"nobody is working on it\") | none (no matched items) | unknown (counts could not be read)";
+
+function physicalSlicePath(slicePath: string): string | null {
+  try {
+    return fs.realpathSync.native(slicePath);
+  } catch {
+    return null;
+  }
+}
+
+/** Why a listed slice shows `unknown`, when the daemon did answer for it. */
+type QueueStateCause = "missing" | "unrecognized" | "unreadable-counts" | "unresolved-path";
+type QueueStateEntry = { state: QueueDerivedState; cause: QueueStateCause | null };
+
+/** Queue-derived state of each slice, read from the daemon's one `GET /api/slices` list. The join is by physical
+ *  path, so it holds only when the daemon is this home's own daemon: an absolute path alone cannot tell two
+ *  workspaces on different hosts apart. `isLocalInstance()` compares the daemon's `/healthz` instance id with this
+ *  home's durable id, even on a loopback or forwarded endpoint. A slice the daemon does not list, a row without
+ *  `derivedState` (an older daemon), or a daemon that cannot answer all yield `unknown`: a state that could not be
+ *  read is never `idle` or `none`. A malformed list is discarded whole, never used in part. `listed` is true only
+ *  when a well-formed list was read. Per-slice causes are kept so the caller can warn only about the slices it shows. */
+async function readQueueDerivedStates(): Promise<{ states: Map<string, QueueStateEntry>; warnings: string[]; listed: boolean }> {
+  const unreadable = (why: string) => ({ states: new Map<string, QueueStateEntry>(), warnings: [`${why} Queue state is unknown for every slice.`], listed: false });
+  try {
+    const status = await getDaemonStatus(realDeps());
+    if (!daemonMayAnswer(status)) return unreadable(statusGuardMessage(status).fact);
+    const client = new DaemonClient();
+    if (!(await client.isLocalInstance())) {
+      return unreadable("Could not confirm that the daemon is this home's own daemon (this home's identity is missing, or the daemon's instance id did not match or could not be read), so its slice paths cannot be matched to local slices.");
+    }
+    const res = await client.get<{ slices?: unknown }>("/api/slices?filter=all");
+    if (res.status >= 400) return unreadable(`GET /api/slices answered ${res.status}.`);
+    const listed = res.data?.slices;
+    if (!Array.isArray(listed)) throw new Error("the slice list is missing or is not an array");
+    // Validate every entry before using any, so a bad entry leaves no partial result behind. A path must be
+    // absolute: a relative or empty one would be resolved against this shell's working directory and could
+    // name a different workspace's slice.
+    const states = new Map<string, QueueStateEntry>();
+    for (const entry of listed as unknown[]) {
+      const row = entry as { slicePath?: unknown; derivedState?: unknown } | null;
+      if (row === null || typeof row !== "object" || typeof row.slicePath !== "string" || !path.isAbsolute(row.slicePath)) {
+        throw new Error("a slice entry is malformed or has an empty or non-absolute path");
+      }
+      const derived = QUEUE_DERIVED_STATES.find((state) => state === row.derivedState);
+      const cause: QueueStateCause | null = row.derivedState === undefined ? "missing"
+        : !derived ? "unrecognized"
+        : derived === "unknown" ? "unreadable-counts"
+        : null;
+      const physicalPath = physicalSlicePath(row.slicePath);
+      // An entry whose path cannot resolve locally (for example, a cached row after a slice folder was moved or
+      // removed) cannot match any local slice; skip it so unaffected slices keep their states and a local slice at
+      // a moved path stays unknown under the existing "not in the daemon's list" warning.
+      if (physicalPath === null) continue;
+      states.set(physicalPath, { state: derived ?? "unknown", cause });
+    }
+    return { states, warnings: [], listed: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return unreadable(`Could not read queue state from the daemon: ${message}.`);
+  }
+}
+
 function buildSliceLsCommand(): Command {
   const cmd = new Command("ls")
     .description("List slices in a mission (or across all missions)")
     .option("--mission <name>", "Restrict to a single mission")
     .option("--state <state>", "Filter: active (in flight, blocked included) | shipped (delivered in place: shipped or done) | closed (in closed/, or superseded, retired or closed in place) | all", "active")
+    .option("--with-queue", `Add the queue-derived state beside the authored status, read from the daemon's queue rows. It needs this home's own daemon: one it cannot confirm as that (a daemon on another host, say) gives unknown. The authored status is unchanged. ${QUEUE_DERIVED_HELP}`)
+    .option("--derived <state>", `Keep only slices with this queue-derived state (reads the daemon like --with-queue): ${QUEUE_DERIVED_STATES.join(" | ")}`)
     .option("--json", "Machine-readable output")
     .action(async (opts, command) => {
       const out = makeStdout();
@@ -232,16 +328,45 @@ function buildSliceLsCommand(): Command {
           action: "Pick one of: active, closed, shipped, all.",
         }), json, out);
       }
+      const derivedFilter = typeof opts.derived === "string" ? opts.derived.toLowerCase() : null;
+      if (derivedFilter !== null && !(QUEUE_DERIVED_STATES as readonly string[]).includes(derivedFilter)) {
+        fail(new ScopeCliError({
+          fact: `Unknown --derived value "${opts.derived}".`,
+          consequence: "Command did not run.",
+          action: `Pick one of: ${QUEUE_DERIVED_STATES.join(", ")}.`,
+        }), json, out);
+      }
+      const withQueue = Boolean(opts.withQueue) || derivedFilter !== null;
       try {
         const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
         const missions = opts.mission
           ? [findMission(missionsRoot, opts.mission)]
           : listMissions(missionsRoot);
+        const queue = withQueue ? await readQueueDerivedStates() : null;
         const rows: unknown[] = [];
         const lines: string[] = [];
+        let considered = 0;
+        let unlisted = 0;
+        const causes: Record<QueueStateCause, number> = { missing: 0, unrecognized: 0, "unreadable-counts": 0, "unresolved-path": 0 };
         for (const mission of missions) {
           const slices = listSlices(mission, state);
           for (const slice of slices) {
+            // Resolve the physical path only when queue state was asked for: the default listing stays filesystem-light.
+            // Warnings count the slices of this listing (after mission and authored-state selection, before the
+            // derived filter), so one a filter hides is still explained and another mission's slices are not counted.
+            let derivedState: QueueDerivedState | null = null;
+            if (queue) {
+              const physicalPath = physicalSlicePath(slice.absPath);
+              const entry = physicalPath === null ? undefined : queue.states.get(physicalPath);
+              considered++;
+              if (physicalPath === null) causes["unresolved-path"]++;
+              else if (queue.listed) {
+                if (!entry) unlisted++;
+                else if (entry.cause) causes[entry.cause]++;
+              }
+              derivedState = entry?.state ?? "unknown";
+            }
+            if (derivedFilter !== null && derivedState !== derivedFilter) continue;
             rows.push({
               mission: mission.name,
               name: slice.name,
@@ -249,12 +374,23 @@ function buildSliceLsCommand(): Command {
               slug: slice.slug,
               id: slice.id,
               status: slice.status,
+              ...(derivedState === null ? {} : { derivedState }),
               path: slice.absPath,
             });
-            lines.push(`${mission.name}/${slice.name}    ${slice.id ?? "—"}    ${slice.status ?? "—"}`);
+            lines.push(`${mission.name}/${slice.name}    ${slice.id ?? "—"}    ${slice.status ?? "—"}${derivedState === null ? "" : `    ${derivedState}`}`);
           }
         }
-        emit(out, { ok: true, count: rows.length, slices: rows }, json, lines.length === 0 ? ["(no slices)"] : lines);
+        const of = `of ${considered} slices`;
+        const warnings = [
+          ...(queue?.warnings ?? []),
+          ...(causes.missing > 0 ? [`The daemon reported no queue state for ${causes.missing} ${of} (an older daemon does not report it). Those slices show unknown.`] : []),
+          ...(causes.unrecognized > 0 ? [`The daemon reported a queue state this CLI does not know for ${causes.unrecognized} ${of} (a newer daemon?). Those slices show unknown.`] : []),
+          ...(causes["unreadable-counts"] > 0 ? [`The daemon could not read the queue counts for ${causes["unreadable-counts"]} ${of}. Those slices show unknown.`] : []),
+          ...(causes["unresolved-path"] > 0 ? [`Could not establish the physical identity of ${causes["unresolved-path"]} ${of}. Those slices show unknown.`] : []),
+          ...(unlisted > 0 ? [`${unlisted} ${of} are not in the daemon's list (a same-name slice can hide one, or the daemon can serve another workspace). Those slices show unknown.`] : []),
+        ];
+        if (!json) for (const warning of warnings) process.stderr.write(`Warning: ${warning}\n`);
+        emit(out, { ok: true, count: rows.length, slices: rows, ...(warnings.length ? { warnings } : {}) }, json, lines.length === 0 ? ["(no slices)"] : lines);
       } catch (err) {
         fail(err, json, out);
       }
@@ -276,7 +412,7 @@ function buildSliceShowCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, targetPath: slicePath });
         const slice = findSlice(missionsRoot, slicePath, opts.mission ?? null);
         const readme = slice.readmePath ? fs.readFileSync(slice.readmePath, "utf8") : null;
         const children = fs.readdirSync(slice.absPath, { withFileTypes: true })
@@ -338,6 +474,7 @@ function buildSliceCreateCommand(): Command {
     .option("--title <text>", "Display title (defaults to titlecased slug)")
     .option("--intent <text>", "Authored intent stored in SPEC.md frontmatter (defaults to title)")
     .option("--depends-on <dot-id...>", "Advisory build-order dependencies on sibling slice dot-IDs")
+    .option("--execution-depends-on <dot-id...>", "Build-order edges on sibling slice dot-IDs written to slice.yaml execution.depends_on, which proof readiness reads (not copied to SPEC.md)")
     .option("--readme-only", "Write progress_rail: readme-only in README frontmatter instead of scaffolding PROGRESS.md")
     .option("--json", "Machine-readable output")
     .action(async (missionName: string, rawSlug: string, opts, command) => {
@@ -368,27 +505,19 @@ function buildSliceCreateCommand(): Command {
         const missionId = ensureMissionId(mission, missionsRoot);
         let id = sliceIdFromMission(missionId, nn);
         const dependsOn = Array.isArray(opts.dependsOn) ? [...new Set(opts.dependsOn as string[])] : [];
+        const executionDependsOn = Array.isArray(opts.executionDependsOn)
+          ? [...new Set(opts.executionDependsOn as string[])]
+          : undefined;
+        const dependencyLists: Array<[flag: string, ids: string[]]> = [
+          ["--depends-on", dependsOn],
+          ["--execution-depends-on", executionDependsOn ?? []],
+        ];
         // Validate before reserving any number; re-check self-dependency if a
         // competing creator claimed the initial candidate.
         let sliceFolder: string;
         let sliceAbs: string;
         for (;;) {
-          for (const dependency of dependsOn) {
-            if (dependency === id) {
-              throw new ScopeCliError({
-                fact: `Slice ${id} cannot depend on itself.`,
-                consequence: "Slice not created.",
-                action: "Use a different sibling slice ID, or omit --depends-on.",
-              });
-            }
-            if (!isSliceDotId(dependency) || !dependency.startsWith(`${missionId}.`)) {
-              throw new ScopeCliError({
-                fact: `Dependency "${dependency}" is not a sibling slice dot-ID under ${missionId}.`,
-                consequence: "Slice not created.",
-                action: `Use a sibling ID shaped like ${missionId}.<n>, or omit --depends-on.`,
-              });
-            }
-          }
+          validateSliceDependencies(id, missionId, dependencyLists, "Slice not created.");
           sliceFolder = `${pad2(nn)}-${slug}`;
           sliceAbs = path.join(mission.absPath, "slices", sliceFolder);
           if (fs.existsSync(sliceAbs)) {
@@ -432,8 +561,8 @@ function buildSliceCreateCommand(): Command {
           const readmeOnly = Boolean(opts.readmeOnly);
           if (readmeOnly) {
             const markerBody = body.replace(
-              /^(---\n)/,
-              `---\nprogress_rail: readme-only\n`,
+              /^(---)(\r?\n)/,
+              "$1$2progress_rail: readme-only$2",
             );
             fs.writeFileSync(readmePath, markerBody, "utf8");
           } else {
@@ -441,7 +570,7 @@ function buildSliceCreateCommand(): Command {
             const progressPath = path.join(sliceAbs, "PROGRESS.md");
             fs.writeFileSync(progressPath, renderSliceProgressTemplate(title), "utf8");
           }
-          fs.writeFileSync(path.join(sliceAbs, "slice.yaml"), SLICE_MANIFEST, "utf8");
+          fs.writeFileSync(path.join(sliceAbs, "slice.yaml"), sliceManifest(executionDependsOn), "utf8");
           // Publish the completion sentinel only after its entire contents exist.
           const proofTemporary = `${proofPath}.openrig-${process.pid}.tmp`;
           fs.writeFileSync(proofTemporary, proofBody, { encoding: "utf8", flag: "wx" });
@@ -482,6 +611,229 @@ function buildSliceCreateCommand(): Command {
 }
 
 // ---------------------------------------------------------------------
+// rig scope slice set / rig scope mission set (#3616)
+// ---------------------------------------------------------------------
+
+/** The manifest writer and the execution view's own reader, loaded only by the setters that need them. */
+const scopeManifest = () => import("@openrig/daemon/scope-manifest");
+
+type ScopeManifest = Awaited<ReturnType<typeof scopeManifest>>;
+
+/** Edits one manifest with the shared writer; a file it can't edit is named, and nothing was written. */
+function editScopeManifest(editor: ScopeManifest, file: string, edit: Parameters<ScopeManifest["editManifest"]>[1]): "written" | "unchanged" {
+  try {
+    return editor.editManifest(file, edit);
+  } catch (err) {
+    if (!(err instanceof editor.ManifestEditError)) throw err;
+    throw new ScopeCliError({ fact: `${err.message}.`, consequence: "Nothing was written.", action: "Fix the file, then run this again." });
+  }
+}
+
+function idListOption(raw: unknown): string[] {
+  return [...new Set(String(raw).split(",").map((id) => id.trim()).filter(Boolean))];
+}
+
+function buildSliceSetCommand(): Command {
+  return new Command("set")
+    .description("Set a slice's planned owners or build-order edges in its slice.yaml, keeping everything else in the file, then show what the execution view reads")
+    .argument("<slice>", "Slice path (absolute, relative-to-substrate, or NN-slug)")
+    .option("--mission <name>", "Hint mission when the slice is just NN-slug")
+    .option("--owner <component=member@rig...>", "A component's planned owner in sdlc.components[] (planned metadata the execution view shows, not a queue assignment)")
+    .option("--clear-owner <component...>", "Remove a component's planned owner")
+    .option("--execution-depends-on <dot-id...>", "Replace execution.depends_on, the build-order edges proof readiness reads, with these sibling slice dot-IDs")
+    .option("--clear-execution-depends-on", "Remove execution.depends_on")
+    .option("--json", "Machine-readable output")
+    .action(async (target: string, opts, command) => {
+      const out = makeStdout();
+      const json = Boolean(opts.json);
+      try {
+        const owners = ((opts.owner ?? []) as string[]).map((raw) => {
+          const at = raw.indexOf("=");
+          const [component, owner] = [raw.slice(0, Math.max(at, 0)).trim(), raw.slice(at + 1).trim()];
+          if (at < 0 || !component || !owner) {
+            throw new ScopeCliError({ fact: `--owner "${raw}" is not <component>=<member>@<rig>.`, consequence: "Nothing was written.", action: "Pass --owner <component>=<member>@<rig>, for example --owner build=dev-impl@my-rig." });
+          }
+          return { component, owner };
+        });
+        const clearOwners = (opts.clearOwner ?? []) as string[];
+        const dependsOn = Array.isArray(opts.executionDependsOn) ? [...new Set(opts.executionDependsOn as string[])] : undefined;
+        const clearDependsOn = Boolean(opts.clearExecutionDependsOn);
+        if (dependsOn && clearDependsOn) {
+          throw new ScopeCliError({ fact: "--execution-depends-on and --clear-execution-depends-on were both passed.", consequence: "Nothing was written.", action: "Pass one of them." });
+        }
+        if (!owners.length && !clearOwners.length && !dependsOn && !clearDependsOn) {
+          throw new ScopeCliError({ fact: "Nothing to set.", consequence: "Nothing was written.", action: "Pass --owner, --clear-owner, --execution-depends-on or --clear-execution-depends-on." });
+        }
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, strictOverride: true, targetPath: target });
+        const slice = findSlice(missionsRoot, target, opts.mission ?? null);
+        const manifestPath = path.join(slice.absPath, "slice.yaml");
+        if (!fs.existsSync(manifestPath)) {
+          throw new ScopeCliError({ fact: `Slice ${slice.missionName}/${slice.name} has no slice.yaml, where these fields are read from.`, consequence: "Nothing was written.", action: "Add its slice.yaml (rig scope slice create writes one for a new slice), then run this again." });
+        }
+        if (dependsOn) {
+          if (!slice.id) {
+            throw new ScopeCliError({ fact: `Slice ${slice.missionName}/${slice.name} declares no dot-ID, so its sibling edges can't be checked.`, consequence: "Nothing was written.", action: "Add its id to the slice's SPEC.md frontmatter, then run this again." });
+          }
+          validateSliceDependencies(slice.id, ensureMissionId(findMission(missionsRoot, slice.missionName), missionsRoot),
+            [["--execution-depends-on", dependsOn]], "Nothing was written.");
+        }
+        const editor = await scopeManifest();
+        const ownerless: string[] = [];
+        const outcome = editScopeManifest(editor, manifestPath, (doc) => {
+          for (const { component, owner } of owners) editor.setPlannedOwner(doc, component, owner);
+          for (const component of clearOwners) if (!editor.clearPlannedOwner(doc, component)) ownerless.push(component);
+          if (dependsOn) editor.setExecutionDependsOn(doc, dependsOn);
+          if (clearDependsOn) editor.setExecutionDependsOn(doc, null);
+        });
+        // What the execution view now reads for this slice, from its own reader.
+        const arrangement = editor.readPlannedArrangement(missionsRoot, slice.missionName);
+        const served = arrangement.state === "valid" ? arrangement.slices.find((entry) => entry.dir === slice.name) ?? null : null;
+        const lines = [`slice.yaml ${outcome}: ${manifestPath}`];
+        for (const component of ownerless) lines.push(`No planned owner to clear for component ${component}.`);
+        if (arrangement.state === "missing") lines.push(`The execution view reads no arrangement for mission ${slice.missionName}: it has no mission.yaml.`);
+        else if (arrangement.state === "malformed") lines.push(`The execution view can't read mission ${slice.missionName}'s arrangement (${arrangement.warning}), so it shows none of these fields.`);
+        else if (!served) lines.push(`The execution view doesn't read this slice.yaml: the slice isn't an active member of mission ${slice.missionName}'s composition.`);
+        else {
+          lines.push(`Planned owners, as the execution view reads them: ${served.plannedOwners.map((p) => `${p.component} → ${p.owner}`).join(", ") || "none"}`);
+          lines.push(`Build-order edges (execution.depends_on): ${served.dependsOn ? served.dependsOn.join(", ") || "none (recorded as [])" : "not recorded"}`);
+        }
+        // Edges are proof readiness's to read: say what it now makes of them, a cycle or an unknown sibling included.
+        const readinessIssues = dependsOn || clearDependsOn ? editor.readMissionReadiness(findMission(missionsRoot, slice.missionName).absPath).issues : [];
+        for (const issue of readinessIssues) lines.push(`Proof readiness can't read this mission's edges now: ${issue}`);
+        if (owners.length) lines.push("A planned owner is metadata for the execution view: no queue row is assigned.");
+        emit(out, {
+          ok: true,
+          slice: { mission: slice.missionName, name: slice.name, id: slice.id, path: slice.absPath },
+          manifest: manifestPath,
+          outcome,
+          ownerless,
+          readinessIssues,
+          served: arrangement.state === "valid" ? served : { state: arrangement.state, ...(arrangement.state === "malformed" ? { warning: arrangement.warning } : {}) },
+        }, json, lines);
+      } catch (err) {
+        fail(err, json, out);
+      }
+    });
+}
+
+function buildMissionSetCommand(): Command {
+  return new Command("set")
+    .description("Set a mission's waves in its mission.yaml or its status, keeping everything else in the file, then show what the readers now serve")
+    .argument("<mission>", "Mission name")
+    .option("--wave <id>", "The wave to set in arrangement.waves (added when absent; its other keys and the other waves are kept)")
+    .option("--slices <dot-ids>", "Comma-separated slice dot-IDs for --wave")
+    .option("--lane <name>", "Set this lane of a lane-shaped --wave instead of its own slices list")
+    .option("--status <word>", "metadata.status; active and release-candidate count toward project readiness. A label, not proof of completion")
+    .option("--json", "Machine-readable output")
+    .action(async (missionName: string, opts, command) => {
+      const out = makeStdout();
+      const json = Boolean(opts.json);
+      try {
+        const wave = typeof opts.wave === "string" ? opts.wave.trim() : undefined;
+        const status = typeof opts.status === "string" ? opts.status.trim() : undefined;
+        if (wave === undefined && status === undefined) {
+          throw new ScopeCliError({ fact: "Nothing to set.", consequence: "Nothing was written.", action: "Pass --wave <id> --slices <ids>, or --status <word>." });
+        }
+        if ((wave === undefined) !== (opts.slices === undefined) || (opts.lane !== undefined && wave === undefined) || wave === "") {
+          throw new ScopeCliError({ fact: "--wave and --slices go together (with --lane for a lane-shaped wave).", consequence: "Nothing was written.", action: "Pass --wave <id> --slices <ids>, adding --lane <name> for one lane." });
+        }
+        if (status === "" || (status && /[\r\n]/.test(status))) {
+          throw new ScopeCliError({ fact: "--status must be one non-empty word or line.", consequence: "Nothing was written.", action: "Pass --status <word>, for example --status active." });
+        }
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, strictOverride: true });
+        const mission = findMission(missionsRoot, missionName);
+        const manifestPath = path.join(mission.absPath, "mission.yaml");
+        const editor = await scopeManifest();
+        const lines: string[] = [];
+        const payload: Record<string, unknown> = { ok: true, mission: mission.name, path: mission.absPath };
+        if (wave !== undefined) {
+          if (!fs.existsSync(manifestPath)) {
+            throw new ScopeCliError({ fact: `Mission ${mission.name} has no mission.yaml, where waves are read from (arrangement.waves).`, consequence: "Nothing was written.", action: "Add its mission.yaml (rig scope mission create writes one for a new mission), then run this again." });
+          }
+          const slices = idListOption(opts.slices);
+          const lane = typeof opts.lane === "string" ? opts.lane.trim() : undefined;
+          let shapeConflict: string | undefined;
+          const outcome = editScopeManifest(editor, manifestPath, (doc) => { shapeConflict = editor.setWave(doc, wave, slices, lane).shapeConflict; });
+          if (shapeConflict) {
+            throw new ScopeCliError({ fact: shapeConflict, consequence: "mission.yaml was not changed.", action: lane ? "Drop --lane to set the wave's own slices list." : "Name the lane with --lane <name>." });
+          }
+          lines.push(`mission.yaml ${outcome}: ${manifestPath}`);
+          // Where the execution view now places each slice, from its own reader.
+          const arrangement = editor.readPlannedArrangement(missionsRoot, mission.name);
+          const notes: string[] = [];
+          if (arrangement.state === "valid") {
+            const placed = arrangement.slices.filter((entry) => entry.wave === wave).map((entry) => entry.id ?? entry.dir);
+            lines.push(`Wave ${wave}, as the execution view reads it: ${placed.join(", ") || "no slices"}`);
+            for (const id of slices) {
+              const entry = arrangement.slices.find((candidate) => candidate.id === id);
+              if (!entry) notes.push(`${id} matches no active slice's dot-ID in this mission, so the view places nothing for it.`);
+              else if (entry.wave !== wave) notes.push(`${id} names wave ${entry.wave} in its own slice.yaml execution.wave, which the view reads first.`);
+            }
+            payload.wave = { id: wave, outcome, slices: placed };
+          } else {
+            notes.push(`The execution view can't read this mission's arrangement${arrangement.state === "malformed" ? ` (${arrangement.warning})` : ""}, so it shows no waves.`);
+            payload.wave = { id: wave, outcome, served: arrangement };
+          }
+          lines.push(...notes, "A wave is composition for the execution view, not dispatch: no queue row is created.");
+          (payload.wave as Record<string, unknown>).notes = notes;
+        }
+        if (status !== undefined) {
+          let written: Awaited<ReturnType<typeof writeStatusThroughDaemon>>;
+          try {
+            written = await writeStatusThroughDaemon(editor, mission, status);
+          } catch (err) {
+            // A wave written above stays written, so "Nothing was written" would be false.
+            const wave = payload.wave as { id: string; outcome: string } | undefined;
+            if (err instanceof ScopeCliError && wave?.outcome === "written") {
+              const statusOutcome = err.consequence === "Nothing was written." ? "The status was not written." : err.consequence;
+              throw new ScopeCliError({ fact: err.fact, consequence: `${statusOutcome} Wave ${wave.id} was: ${manifestPath}.`, action: err.action });
+            }
+            throw err;
+          }
+          const served = written.served;
+          lines.push(`Status ${written.outcome}${written.via === "here" ? ` (written here: ${written.reason}; a running daemon's slice list can show the earlier word for up to a minute)` : ""}.`);
+          lines.push(`Status, as the readers now serve it: ${served.status ?? "none"}. ${served.countsTowardReadiness ? "It counts toward project readiness." : "It doesn't count toward project readiness (only active and release-candidate do)."} A status is a label: readiness is judged separately.`);
+          payload.status = { requested: status, ...written };
+        }
+        emit(out, payload, json, lines);
+      } catch (err) {
+        fail(err, json, out);
+      }
+    });
+}
+
+/** A status goes through the daemon, which writes it with the same writer and refreshes the slice list's cached word.
+ *  A daemon that doesn't answer, or predates the route, leaves it to be written here. */
+async function writeStatusThroughDaemon(editor: ScopeManifest, mission: MissionInfo, status: string): Promise<{
+  outcome: "written" | "unchanged"; via: "daemon" | "here"; reason?: string; served: { status: string | null; countsTowardReadiness: boolean };
+}> {
+  const here = (reason: string) => {
+    let outcome: "written" | "unchanged";
+    try {
+      outcome = editor.writeMissionStatus(mission.absPath, status);
+    } catch (err) {
+      if (!(err instanceof editor.ManifestEditError)) throw err;
+      throw new ScopeCliError({ fact: `${err.message}.`, consequence: "Nothing was written.", action: "Fix the file, then run this again." });
+    }
+    return { outcome, via: "here" as const, reason, served: editor.servedMissionStatus(mission.absPath) };
+  };
+  const daemon = await getDaemonStatus(realDeps());
+  if (!daemonMayAnswer(daemon)) return here("no daemon answered");
+  const res = await new DaemonClient(getDaemonUrl(daemon)).post<Record<string, unknown>>(
+    `/api/missions/${encodeURIComponent(mission.name)}/status`, { status, missionPath: mission.absPath });
+  const data = (res.data ?? {}) as { error?: string; message?: string; outcome?: "written" | "unchanged"; served?: { status: string | null; countsTowardReadiness: boolean } };
+  if (res.status < 400 && data.outcome && data.served) return { outcome: data.outcome, via: "daemon", served: data.served };
+  // A daemon answers an /api path it has no route for with 404 { error: "not_found", path }, so this is a daemon that
+  // predates the route. The route's own 404 is mission_not_found, and that one is reported below.
+  if (res.status === 404 && data.error === "not_found") return here("the running daemon has no status route; it predates this command");
+  if (typeof data.error === "string") {
+    throw new ScopeCliError({ fact: `The daemon didn't write the status (${data.error}): ${data.message ?? "no detail"}.`, consequence: "Nothing was written.", action: "Fix the named issue and run this again." });
+  }
+  throw new ScopeCliError({ fact: `The running daemon answered ${res.status} without a status result.`,
+    consequence: "No local fallback was written; the daemon's write outcome is unknown.", action: "Run it again; a status that was already written is reported as unchanged." });
+}
+
+// ---------------------------------------------------------------------
 // rig scope slice ship
 // ---------------------------------------------------------------------
 
@@ -496,7 +848,7 @@ function buildSliceShipCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, targetPath: slicePath });
         const slice = findSlice(missionsRoot, slicePath, opts.mission ?? null);
         const target = findMission(missionsRoot, releaseMission);
         if (target.name === slice.missionName) {
@@ -602,7 +954,7 @@ function buildSliceCloseCommand(): Command {
             action: `Pass --in-place with --reason delivered, or use rig scope slice ship, or pick a non-delivery reason (${NON_DELIVERY_CLOSE_REASONS.join(", ")}).`,
           });
         }
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, targetPath: slicePath });
         const slice = findSlice(missionsRoot, slicePath, opts.mission ?? null);
         const mission = findMission(missionsRoot, slice.missionName);
         const closedDir = path.join(mission.absPath, "closed");
@@ -844,7 +1196,7 @@ function buildSliceMoveCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, targetPath: slicePath });
         const slice = findSlice(missionsRoot, slicePath, opts.mission ?? null);
         const target = findMission(missionsRoot, destMission);
         if (target.name === slice.missionName) {
@@ -1032,7 +1384,7 @@ function buildMissionShowCommand(): Command {
 
 function resolveMissionCreateRoot(override: string | null | undefined, advisories: string[]): string {
   const selected = override ?? process.env.OPENRIG_WORK_ROOT;
-  if (!selected) return resolveMissionsRoot();
+  if (!selected) return resolveMissionsRoot({ allowMissingProjectMissions: true });
 
   const candidate = path.isAbsolute(selected) ? selected : path.resolve(process.cwd(), selected);
   const childMissionsRoot = path.join(candidate, "missions");
@@ -1132,12 +1484,28 @@ function buildMissionCreateCommand(): Command {
             });
           }
           id = opts.id;
-        } else if (isReleaseName) {
-          id = inferMissionDotId(name, null);
         } else {
-          const peers = listMissions(missionsRoot);
-          const ordinal = nextEscapeBandOrdinal(peers.map((p) => p.id));
-          id = inferMissionDotId(name, ordinal);
+          // The project's own prefix (project.yaml scope.idPrefix; OPR unless declared).
+          const idPrefix = projectIdPrefix(missionsRoot, rootAdvisories);
+          if (isReleaseName) {
+            id = inferMissionDotId(name, null, idPrefix);
+          } else {
+            const peers = listMissions(missionsRoot);
+            const ordinal = nextEscapeBandOrdinal(peers.map((p) => p.id), idPrefix);
+            id = inferMissionDotId(name, ordinal, idPrefix);
+          }
+        }
+        // A project nested in another: an id the enclosing project's missions already use is named, not refused. It's
+        // advisory, so a check that can't read the enclosing project says so, and the create goes on as before.
+        try {
+          const enclosing = enclosingMissionsRoot(missionsRoot);
+          if (enclosing) {
+            for (const node of readParentScope(enclosing).filter((node) => node.id === id)) {
+              rootAdvisories.push(`Mission ID ${id} is already used by ${node.path} in the enclosing project's missions (${enclosing}). Edit this mission's id: before creating its slices, since their ids inherit it. For later missions, set scope.idPrefix (2-3 uppercase letters, such as OPS) in this project's project.yaml, or pass --id.`);
+            }
+          }
+        } catch (error) {
+          rootAdvisories.push(`The enclosing project's mission IDs couldn't be checked for ${id}: ${(error as Error).message}`);
         }
         // Resolve titles + render templates before any filesystem side
         // effects. A stale current or legacy notes-template override must
@@ -1713,19 +2081,18 @@ function runProgressUpdate(
   scopeDir: string,
   level: "mission" | "slice",
   scopeName: string,
-  opts: { add?: string; set?: string; section?: string; status?: string },
+  opts: { add?: string; set?: string; currentState?: string; section?: string; status?: string },
   out: Stdout,
   json: boolean,
 ): void {
   const hasAdd = typeof opts.add === "string";
   const hasSet = typeof opts.set === "string";
-  if (hasAdd === hasSet) {
+  const hasCurrentState = typeof opts.currentState === "string";
+  if (Number(hasAdd) + Number(hasSet) + Number(hasCurrentState) !== 1) {
     throw new ScopeCliError({
-      fact: hasAdd
-        ? "Both --add and --set were given."
-        : "Neither --add nor --set was given.",
+      fact: "Choose exactly one progress operation.",
       consequence: "No progress update was made.",
-      action: 'Pass exactly one of --add "<row text>" or --set "<row text>".',
+      action: 'Pass exactly one of --add, --set, or --current-state.',
     });
   }
   const status = parseStatus(opts.status ?? "active");
@@ -1733,8 +2100,21 @@ function runProgressUpdate(
   const before = fs.readFileSync(targetPath, "utf8");
 
   let result: { content: string; changed: boolean };
-  let operation: "add" | "set";
-  if (hasAdd) {
+  let operation: "add" | "set" | "current-state";
+  if (hasCurrentState) {
+    operation = "current-state";
+    result = setCurrentState(before, opts.currentState!);
+    if (result.changed) {
+      const hasOpening = /^---[ \t]*\r?\n/.test(before);
+      const emptyHeader = /^---[ \t]*(\r?\n)---[ \t]*(?=\r?\n|$)/.test(before);
+      const hasClosing = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?=\r?\n|$)/.test(before);
+      if (hasOpening && !hasClosing && !emptyHeader) console.warn(`[warn] ${targetPath}: frontmatter is unterminated; Current state was updated without a timestamp.`);
+      else {
+        if (emptyHeader) result.content = result.content.replace(/^(---[ \t]*)(\r?\n)(---[ \t]*)(?=\r?\n|$)/, "$1$2$2$3");
+        result.content = editFrontmatter(result.content, { current_state_updated: new Date().toISOString() }, targetPath);
+      }
+    }
+  } else if (hasAdd) {
     operation = "add";
     result = addProgressRow(before, {
       section: opts.section ?? DEFAULT_PROGRESS_SECTION,
@@ -1773,6 +2153,7 @@ function buildSliceProgressCommand(): Command {
     .option("--mission <name>", "Hint mission when slice-path is just NN-slug")
     .option("--add <text>", "Append a checkbox row with this text")
     .option("--set <text>", "Set the status of the row whose trimmed text exactly matches")
+    .option("--current-state <text>", "Replace the Current state section and timestamp it")
     .option("--section <heading>", `Section heading for --add (default: ${DEFAULT_PROGRESS_SECTION})`)
     .option("--status <status>", `Row status: ${PROGRESS_STATUSES.join(" | ")}`, "active")
     .option("--json", "Machine-readable output")
@@ -1780,7 +2161,7 @@ function buildSliceProgressCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, targetPath: slicePath });
         const slice = findSlice(missionsRoot, slicePath, opts.mission ?? null);
         runProgressUpdate(slice.absPath, "slice", slice.name, opts, out, json);
       } catch (err) {
@@ -1795,6 +2176,7 @@ function buildMissionProgressCommand(): Command {
     .argument("<mission>", "Mission name")
     .option("--add <text>", "Append a checkbox row with this text")
     .option("--set <text>", "Set the status of the row whose trimmed text exactly matches")
+    .option("--current-state <text>", "Replace the Current state section and timestamp it")
     .option("--section <heading>", `Section heading for --add (default: ${DEFAULT_PROGRESS_SECTION})`)
     .option("--status <status>", `Row status: ${PROGRESS_STATUSES.join(" | ")}`, "active")
     .option("--json", "Machine-readable output")
@@ -1926,7 +2308,7 @@ function buildSliceStageCommand(): Command {
       const json = Boolean(opts.json);
       try {
         const stage = validateStage(newStage);
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, targetPath: slicePath });
         const slice = findSlice(missionsRoot, slicePath, opts.mission ?? null);
         if (!slice.readmePath) {
           throw new ScopeCliError({
@@ -1994,7 +2376,7 @@ function buildSliceVerifiedCommand(): Command {
       const json = Boolean(opts.json);
       try {
         const source = validateAgainst(opts.against);
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, targetPath: slicePath });
         const slice = findSlice(missionsRoot, slicePath, opts.mission ?? null);
         if (!slice.readmePath) {
           throw new ScopeCliError({
@@ -2161,7 +2543,7 @@ function buildSliceRepairCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, targetPath: slicePath });
         const legacySlice = findSlice(missionsRoot, slicePath, opts.mission ?? null);
         const specPath = ensureCurrentSpec(legacySlice.absPath, legacySlice.readmePath, legacySlice.name);
         const slice = findSlice(missionsRoot, legacySlice.absPath, opts.mission ?? null);
@@ -2392,6 +2774,7 @@ function buildApproveCommand(tier: "slice" | "mission"): Command {
         const missionsRoot = resolveMissionsRoot({
           override: getOpts(command).workspace,
           strictOverride: true,
+          ...(tier === "slice" ? { targetPath: target } : {}),
         });
         let scopeAbsPath: string;
         if (tier === "slice") {
@@ -2520,6 +2903,7 @@ export function scopeCommand(): Command {
   slice.addCommand(buildSliceLsCommand());
   slice.addCommand(buildSliceShowCommand());
   slice.addCommand(buildSliceCreateCommand());
+  slice.addCommand(buildSliceSetCommand());
   slice.addCommand(buildSliceShipCommand());
   slice.addCommand(buildSliceCloseCommand());
   slice.addCommand(buildSliceMoveCommand());
@@ -2535,6 +2919,7 @@ export function scopeCommand(): Command {
   mission.addCommand(buildMissionShowCommand());
   mission.addCommand(buildMissionCreateCommand());
   mission.addCommand(buildMissionParentCommand());
+  mission.addCommand(buildMissionSetCommand());
   mission.addCommand(buildMissionGraphCommand());
   mission.addCommand(buildMissionProgressCommand());
   mission.addCommand(buildMissionRepairCommand());

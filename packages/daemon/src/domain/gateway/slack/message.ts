@@ -31,6 +31,12 @@ export interface QitemLike {
   evidenceRef?: string | null;
   /** The code fence an earlier part of a split brief left open; this body starts inside it. */
   bodyOpenFence?: string | null;
+  /** #4401: a row its sender closed before it was posted, delivered as a closed notice: its questions inert, no reply
+   *  hint, and who closed it with the recorded resolution. A sender's close is never the person's answer. */
+  closedNotice?: { by: string; at: string; resolution: string | null } | null;
+  /** #4400: the same unanswered question asked again of the same person on the same row: a short reminder that keeps
+   *  the question's answer path (its buttons and the reply hint) instead of the whole brief again. */
+  reminder?: { askedAt: string } | null;
 }
 
 /** #1013 — a workflow gate row parked on a human seat (the projector parks it
@@ -62,10 +68,7 @@ export interface OutboundMessageOpts {
   extraBlocks?: unknown[];
   /** M1 A5b: outbound image attachments, rendered as Block Kit `image` blocks (the wired seam). */
   mediaRefs?: SlackMediaRef[];
-  /** #47 — an https evidenceRef that is NOT an image (GitLab issue link, PROOF.md URL, …),
-   *  rendered as a plain link in the message text + a context block. NEVER a Block Kit
-   *  `image` block: Slack rejects the ENTIRE message with `invalid_blocks` when an image
-   *  block's URL is not a real image, silently and permanently breaking delivery. */
+  /** An HTTPS evidence reference rendered as a link in the message text and context block. */
   evidenceLink?: string | null;
   /** S10 / A1.2 — the structured seat-attribution header (rig/host/seat/session), rendered as
    *  one sender context line in ONE honest bot identity. Authorship lives in OUR record;
@@ -88,11 +91,15 @@ export interface OutboundMessageOpts {
   stateUnconfirmed?: boolean;
   /** A post made although the person's quiet hours couldn't be read says so in the same line, left out the same way. */
   quietUnreadable?: boolean;
+  /** A post whose evidence file won't be attached because it's outside the shared roots its writer may read says so in
+   *  the same line, left out the same way. */
+  evidenceNotAttached?: boolean;
 }
 
 const POSSIBLE_REPEAT_NOTE = "Delivery may repeat after an earlier unconfirmed attempt.";
 const STATE_UNCONFIRMED_NOTE = "OpenRig couldn't check that this ask is still open.";
 const QUIET_UNREADABLE_NOTE = "OpenRig couldn't read your quiet hours.";
+const EVIDENCE_NOT_ATTACHED_NOTE = "The evidence file isn't attached: it's outside the files its sender may share.";
 
 /** A1.2 — the four attribution fields. */
 export interface SeatAttribution {
@@ -436,19 +443,26 @@ function isSafeHttpsUrl(url: string): boolean {
   }
 }
 
-/** #47 — render a non-image https evidenceRef as a plain link instead of a Block Kit
- *  `image` block. The URL arrives pre-validated as `^https://\S+$` from the delivery
+/** Render an HTTPS evidence reference as a link. The URL arrives
+ *  pre-filtered as `^https://\S+$` from the delivery
  *  layer; item-7 hygiene still applies (a secret-bearing URL is refused, never
  *  forwarded), and a URL carrying mrkdwn-breaking `<`, `>`, `|` degrades to escaped
  *  plain text rather than a link. Returns null when there is nothing safe to render. */
-function buildEvidenceLink(url: string | null | undefined): { text: string; block: unknown } | null {
+function buildEvidenceLink(url: string | null | undefined): { text: string; compactText: string; block: unknown } | null {
   const ref = typeof url === "string" ? url.trim() : "";
   if (!ref || !isSafeHttpsUrl(ref)) return null;
   const escapedRef = inert(ref);
   const text = `Evidence: ${escapedRef}`;
-  const context = bounded(/[<>|]/.test(ref) ? text : `Evidence: <${escapedRef}|evidence>`, SLACK_SECTION_CAP, "evidence context");
+  const labels = /[<>|]/.test(ref) ? [text] : [
+    `Evidence: <${escapedRef}|evidence>`,
+    `<${escapedRef}|evidence>`,
+    `<${escapedRef}>`,
+  ];
+  // Slack auto-links bare URLs in mrkdwn. Keep the complete escaped URL even when its label can't fit.
+  const context = labels.find(label => label.length <= SLACK_SECTION_CAP)
+    ?? bounded(escapedRef, SLACK_SECTION_CAP, "evidence context");
   const block = { type: "context", elements: [{ type: "mrkdwn", text: context }] };
-  return { text, block };
+  return { text, compactText: escapedRef, block };
 }
 
 /** S10 fix-r3 (R2 exactly-once) — the STRUCTURAL reconciliation identity: a bounded,
@@ -591,7 +605,26 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   // without it the human cannot find the referenced document.
   const gateEvidenceCarried = Boolean(opts.evidenceLink)
     || (opts.mediaRefs ?? []).some((m) => m.imageUrl === gateEvidence);
-  const body = humanGate
+  const closed = q.closedNotice ?? null;
+  const reminder = closed ? null : q.reminder ?? null;
+  // A closed notice names who closed it and the recorded resolution; a reminder says it's the same question again. The
+  // sender's resolution isn't written for Slack, so it's shown within what the status line has left once escaped (at most
+  // 1,000 units), cut at a word where it can and never inside an entity or a surrogate pair: a long or `&`-heavy one is
+  // shortened, never a reason the notice can't post.
+  const closedStatus = (c: NonNullable<QitemLike["closedNotice"]>) => {
+    const head = `Closed by ${inert(c.by)} at ${inert(c.at)}`, tail = " · No answer is needed.";
+    const said = c.resolution?.replace(/\s+/g, " ").trim();
+    if (!said) return bounded(head + tail, SLACK_SECTION_CAP, "status");
+    const room = Math.min(1000, SLACK_SECTION_CAP - head.length - tail.length - " · Resolution: …".length);
+    const [shown, ...cut] = splitForSlack(said, () => room);
+    return bounded(`${head} · Resolution: ${escapeSlackText(shown!)}${cut.length ? "…" : ""}${tail}`, SLACK_SECTION_CAP, "status");
+  };
+  const statusNote = closed
+    ? closedStatus(closed)
+    : reminder
+      ? bounded(`Reminder: still waiting on this question, asked again at ${inert(reminder.askedAt)}. Answer below or reply in this thread.`, SLACK_SECTION_CAP, "status")
+      : null;
+  const body = reminder ? "" : humanGate
     ? (!gateEvidence || gateEvidenceCarried
       ? ""
       : bounded(`Evidence: ${inert(gateEvidence)}`, SLACK_SECTION_CAP, "body"))
@@ -605,11 +638,11 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   const attachmentText = imageBlocks.map((b) => `Image: ${(b as { alt_text: string }).alt_text}`).join("\n");
   const evidence = buildEvidenceLink(opts.evidenceLink);
   const resolvedDecision = q.ownerNotificationKind === "human-decision-resolved";
-  const questionParts = q.humanQuestions?.length ? buildQuestionBlocks(q.humanQuestions, !q.sharedChannel, resolvedDecision) : null;
+  const questionParts = q.humanQuestions?.length ? buildQuestionBlocks(q.humanQuestions, !q.sharedChannel, resolvedDecision || !!closed) : null;
   if (opts.extraBlocks?.length) {
     throw new HumanMessageShapeError("Extra blocks have no complete accessible fallback. Use mediaRefs for images or author supplemental human detail.");
   }
-  const replyHint = q.ownerNotificationKind === "human-required"
+  const replyHint = q.ownerNotificationKind === "human-required" && !closed
     ? HUMAN_REQUIRED_REPLY_HINT : null;
   // The tail is computed per machine label: the sender line, the supplementary
   // context/repeat decisions that depend on it, and the complete fallback. A
@@ -621,7 +654,13 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
     let machine = machineSeg(machineValue);
     if (sender.length + machine.length > 2000 && machine && opts.machineFallback) machine = machineSeg(opts.machineFallback);
     const attrFor = bounded(`${sender}${machine}`, 2000, "sender");
-    const fallback = (context: string | null, repeat: string | null = null) => [attrFor, headline, repeat, context, body, questionParts?.text, replyHint, evidence ? evidence.text : null, attachmentText, opts.reconcileMarker].filter(Boolean).join("\n");
+    const fallback = (context: string | null, repeat: string | null = null) => {
+      const render = (evidenceText?: string) =>
+        [attrFor, headline, statusNote, repeat, context, body, questionParts?.text, replyHint, evidenceText, attachmentText, opts.reconcileMarker]
+          .filter(Boolean).join("\n");
+      const text = render(evidence?.text);
+      return evidence && text.length > SLACK_TEXT_CAP ? render(evidence.compactText) : text;
+    };
     // The gate context line is supplementary: when it alone would push the complete fallback over
     // budget, the instance part alone is tried, and the line is left out only when even that
     // doesn't fit, rather than refusing the gate.
@@ -630,10 +669,10 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
       const instanceLine = buildGateContextLine(q.tags ?? [], true);
       shownContext = fallback(instanceLine).length <= SLACK_TEXT_CAP ? instanceLine : null;
     }
-    // The repeat, state and quiet-hours notes are supplementary too: left out rather than refusing a message they would push
+    // The repeat, state, quiet-hours and evidence notes are supplementary too: left out rather than refusing a message they would push
     // over a limit.
     const notes = [opts.possibleRepeat ? POSSIBLE_REPEAT_NOTE : null, opts.stateUnconfirmed ? STATE_UNCONFIRMED_NOTE : null,
-      opts.quietUnreadable ? QUIET_UNREADABLE_NOTE : null].filter(Boolean).join(" ");
+      opts.quietUnreadable ? QUIET_UNREADABLE_NOTE : null, opts.evidenceNotAttached ? EVIDENCE_NOT_ATTACHED_NOTE : null].filter(Boolean).join(" ");
     const shownRepeat = notes && fallback(shownContext, notes).length <= SLACK_TEXT_CAP ? notes : null;
     return { attr: attrFor, shownContext, shownRepeat, text: fallback(shownContext, shownRepeat) };
   };
@@ -645,6 +684,7 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   const { attr, shownContext, shownRepeat } = tail;
   const text = bounded(tail.text, SLACK_TEXT_CAP, "complete fallback");
   const blocks: unknown[] = [{ type: "context", elements: [{ type: "mrkdwn", text: attr }] }, { type: "section", text: { type: "mrkdwn", text: headline } }];
+  if (statusNote) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: statusNote }] });
   const repeatBlock = shownRepeat ? { type: "context", elements: [{ type: "mrkdwn", text: shownRepeat }] } : null;
   if (repeatBlock) blocks.push(repeatBlock);
   if (shownContext) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: shownContext }] });

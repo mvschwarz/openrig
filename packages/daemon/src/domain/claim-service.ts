@@ -102,7 +102,7 @@ interface ClaimServiceDeps {
   tmuxAdapter?: TmuxAdapter;
   transcriptStore?: TranscriptStore;
   claudeContextProvisioner?: {
-    ensureContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void;
+    ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void;
   };
   // OPR.0.4.3.20 FR-3 — adoption-boundary resume-token capture. Both optional
   // and structurally typed (avoid a domain import cycle; older wirings / tests
@@ -121,6 +121,7 @@ interface ClaimServiceDeps {
     readSessionFile(sessionName: string): { ok: true; sessionFile: string } | { ok: false; reason: string };
   };
   ompRunnerStateStore?: ResumeTokenCaptureDeps["ompRunnerStateStore"];
+  ompTuiStateStore?: ResumeTokenCaptureDeps["ompTuiStateStore"];
 }
 
 interface BindOptions {
@@ -157,6 +158,7 @@ export class ClaimService {
   private resumeTokenCapturer: ClaimServiceDeps["resumeTokenCapturer"] | null;
   private piRunnerStateStore: ClaimServiceDeps["piRunnerStateStore"] | null;
   private ompRunnerStateStore: ClaimServiceDeps["ompRunnerStateStore"] | null;
+  private ompTuiStateStore: ClaimServiceDeps["ompTuiStateStore"] | null;
   /** Delivers the claim hint the way the startup retry is delivered (startup-orchestrator.ts builds the same transport). */
   private sessionTransport: SessionTransport | null;
 
@@ -179,6 +181,7 @@ export class ClaimService {
     this.resumeTokenCapturer = deps.resumeTokenCapturer ?? null;
     this.piRunnerStateStore = deps.piRunnerStateStore ?? null;
     this.ompRunnerStateStore = deps.ompRunnerStateStore ?? null;
+    this.ompTuiStateStore = deps.ompTuiStateStore ?? null;
     this.sessionTransport = this.tmuxAdapter ? new SessionTransport({
       db: deps.db, rigRepo: deps.rigRepo, sessionRegistry: deps.sessionRegistry, tmuxAdapter: this.tmuxAdapter, eventBus: deps.eventBus,
     }) : null;
@@ -260,10 +263,11 @@ export class ClaimService {
     if (!result.ok) console.warn(`[claim] ${describeHintFailure(tmuxSession, result)}`);
   }
 
-  private maybeProvisionContextCollector(runtime: string | null | undefined, cwd: string | null | undefined, tmuxSession: string): void {
+  private maybeProvisionContextCollector(nodeId: string, runtime: string | null | undefined, cwd: string | null | undefined, tmuxSession: string): void {
     if (runtime !== "claude-code") return;
     try {
       this.claudeContextProvisioner?.ensureContextCollector({
+        nodeId,
         cwd: cwd ?? undefined,
         tmuxSession,
       });
@@ -299,7 +303,7 @@ export class ClaimService {
         ? (this.db.prepare("SELECT cwd FROM nodes WHERE id=?").get(input.nodeId) as { cwd: string | null } | undefined)?.cwd ?? undefined : undefined;
       const derived = await deriveResumeToken(
         { runtime: input.runtime, sessionName: input.sessionName, nodeId: input.nodeId, cwd },
-        { contextUsageStore: this.contextUsageStore, claudeProcessStartedAt: this.claudeProcessStartedAt, resumeTokenCapturer: this.resumeTokenCapturer, piRunnerStateStore: this.piRunnerStateStore, ompRunnerStateStore: this.ompRunnerStateStore },
+        { contextUsageStore: this.contextUsageStore, claudeProcessStartedAt: this.claudeProcessStartedAt, resumeTokenCapturer: this.resumeTokenCapturer, piRunnerStateStore: this.piRunnerStateStore, ompRunnerStateStore: this.ompRunnerStateStore, ompTuiStateStore: this.ompTuiStateStore },
       );
       if (derived.outcome === "exempt" || derived.outcome === "noop") return { outcome: derived.outcome };
       const runtime = input.runtime as string; // non-null past exempt
@@ -435,7 +439,7 @@ export class ClaimService {
           rigId: opts.rigId, rigName: rig!.rig.name, logicalId: opts.logicalId,
         });
       } catch { /* best-effort */ }
-      this.maybeProvisionContextCollector(node.runtime ?? discoveredRuntime, node.cwd ?? discovered.cwd, discovered.tmuxSession);
+      this.maybeProvisionContextCollector(nodeId, node.runtime ?? discoveredRuntime, node.cwd ?? discovered.cwd, discovered.tmuxSession);
       try {
         await startTmuxTranscriptCapture(this.tmuxAdapter, this.transcriptStore, rig!.rig.name, discovered.tmuxSession);
       } catch { /* best-effort */ }
@@ -882,7 +886,7 @@ export class ClaimService {
           rigId: opts.rigId, rigName: rig!.rig.name, logicalId,
         });
       } catch { /* best-effort */ }
-      this.maybeProvisionContextCollector(discoveredRuntime, discovered.cwd, discovered.tmuxSession);
+      this.maybeProvisionContextCollector(nodeId, discoveredRuntime, discovered.cwd, discovered.tmuxSession);
       try {
         await startTmuxTranscriptCapture(this.tmuxAdapter, this.transcriptStore, rig!.rig.name, discovered.tmuxSession);
       } catch { /* best-effort */ }

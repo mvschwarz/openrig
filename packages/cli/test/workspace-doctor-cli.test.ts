@@ -16,7 +16,7 @@ import {
   renderHumanDoctorReport,
   type WorkspaceDeps,
 } from "../src/commands/workspace.js";
-import type { LifecycleDeps } from "../src/daemon-lifecycle.js";
+import { getDaemonStatus, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
   const actual = await vi.importActual<Record<string, unknown>>(
@@ -101,6 +101,22 @@ beforeEach(() => {
 
 afterEach(() => {
   process.exitCode = originalExitCode;
+});
+
+it.each(["doctor", "validate"])("%s --json reports a stopped daemon on stdout", async (verb) => {
+  vi.mocked(getDaemonStatus).mockResolvedValueOnce({ state: "stopped" });
+  const { deps, post } = makeDeps({ status: 200, data: {} });
+  const out = captureStdout();
+  try {
+    await workspaceCommand(deps).parseAsync([verb, "--json"], { from: "user" });
+  } finally {
+    out.restore();
+  }
+  expect(JSON.parse(out.logs.join("\n"))).toMatchObject({
+    ok: false, error: { code: "daemon_not_running", outcome: "not_delivered" },
+  });
+  expect(post).not.toHaveBeenCalled();
+  expect(process.exitCode).toBe(1);
 });
 
 describe("rig workspace doctor — request shape", () => {

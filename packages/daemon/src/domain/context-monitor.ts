@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { ClaudeCompactionEnforcer } from "./claude-compaction-enforcer.js";
-import type { ContextUsageStore } from "./context-usage-store.js";
+import { compactionBasisPercentage, type ContextUsageStore } from "./context-usage-store.js";
 import {
   isAttentionRequiredReadinessCode,
   type NodeBinding,
@@ -20,6 +20,8 @@ interface EligibleSession {
   node_id: string;
   session_id: string;
   session_name: string;
+  origin: string | null;
+  created_at: string;
   runtime: string | null;
   resume_token: string | null;
   resume_provenance: string | null;
@@ -40,7 +42,7 @@ interface EligibleSession {
 }
 
 interface ClaudeContextProvisioner {
-  ensureContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void;
+  ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void;
   checkReady?(binding: NodeBinding, options?: ReadinessOptions): Promise<ReadinessResult>;
 }
 
@@ -146,7 +148,8 @@ export class ContextMonitor {
         }
       }
 
-      await this.normalizeStartupStatus(session, pass);
+      // Usage observation cannot establish that native OMP resumed the requested conversation.
+      if (session.runtime !== "pi" && session.runtime !== "omp-tui") await this.normalizeStartupStatus(session, pass);
       await this.maybeAutoCompact(session, observed);
     }
     this.drainProviderWindowSamples();
@@ -181,13 +184,15 @@ export class ContextMonitor {
   ): Promise<void> {
     if (!this.compactionEnforcer) return;
     try {
-      if (usage && usage.availability === "known" && usage.fresh && usage.usedPercentage != null) {
+      // The enforcer compares Claude's compaction figure where there is one: it says how close Claude is to compacting.
+      const percentage = usage?.availability === "known" ? compactionBasisPercentage(usage) : null;
+      if (usage && usage.fresh && percentage != null) {
         await this.compactionEnforcer.maybeAutoCompact({
           nodeId: session.node_id,
           sessionName: session.session_name,
           cwd: session.cwd,
           runtime: session.runtime,
-          usedPercentage: usage.usedPercentage,
+          usedPercentage: percentage,
           sampledAt: usage.sampledAt,
           transcriptPath: usage.transcriptPath,
           sessionId: usage.sessionId,
@@ -199,7 +204,7 @@ export class ContextMonitor {
       // compacts (#2682).
       const prepared = await this.compactionEnforcer.drainPendingPreparedCompact?.({
         nodeId: session.node_id, sessionName: session.session_name, cwd: session.cwd, runtime: session.runtime,
-        lastUsedPercentage: usage?.availability === "known" ? usage.usedPercentage : null, sessionId: usage?.sessionId ?? null,
+        lastUsedPercentage: percentage, sessionId: usage?.sessionId ?? null,
         isObservationCurrent: () => this.isCurrentSession(session),
       });
       if (prepared && (prepared.triggered || prepared.reason !== "no_pending_stage")) return;
@@ -255,6 +260,8 @@ export class ContextMonitor {
         n.id as node_id,
         s.id as session_id,
         s.session_name,
+        s.origin,
+        s.created_at,
         n.runtime,
         s.resume_token,
         s.resume_provenance,
@@ -281,7 +288,7 @@ export class ContextMonitor {
       LEFT JOIN bindings b ON b.node_id = n.id
       WHERE (
           (n.runtime = 'claude-code' AND s.status = 'running')
-          OR (n.runtime = 'stub' AND s.status = 'running')
+          OR (n.runtime IN ('pi', 'stub', 'omp-tui') AND s.status = 'running')
           OR (
             n.runtime = 'codex'
             AND (
@@ -298,6 +305,12 @@ export class ContextMonitor {
   }
 
   private readContextUsage(session: EligibleSession) {
+    // A Pi seat's usage arrives as persisted entries its runner posts (no sidecar to poll), so the same tick
+    // reads the store the runner already wrote — one sampler, not a second one.
+    if (session.runtime === "pi") {
+      return this.store.readPiUsageAndNormalize({ nodeId: session.node_id, seatSession: session.session_name, sessionStartedAt: session.created_at });
+    }
+
     if (session.runtime === "codex") {
       return this.store.readCodexAndNormalize({
         threadId: session.resume_token,
@@ -305,12 +318,10 @@ export class ContextMonitor {
       });
     }
 
-    // Only claude-code seats get the Claude context collector provisioned into
-    // their cwd. A runtime:stub seat self-provides its context sidecar, so the
-    // monitor consumes it via readAndNormalize below WITHOUT writing any
-    // Claude-specific collector config into the stub's cwd.
-    if (session.runtime === "claude-code") {
+    // Launched Claude seats receive the collector in launch settings. Only an adopted session needs its cwd updated.
+    if (session.runtime === "claude-code" && session.origin === "claimed") {
       this.claudeContextProvisioner?.ensureContextCollector({
+        nodeId: session.node_id,
         cwd: session.cwd ?? undefined,
         tmuxSession: session.session_name,
       });

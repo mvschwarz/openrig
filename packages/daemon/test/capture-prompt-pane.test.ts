@@ -267,7 +267,9 @@ describe("rig capture --readable reads a small seat, then gives its window back"
 
   it.each([
     ["already big enough", { panes: [{ width: 130, height: 45 }] }, "the pane is already 130x45"],
-    ["pinned, as while the web terminal shows it", { own: "manual" }, "the window's size is pinned (its window-size is manual)"],
+    // No OpenRig reader holds it (a deliberate fixed size, or one something else left): the reason names the command that
+    // drops it, for the window by its id on the daemon's server, and the window itself is left as it is.
+    ["pinned with no OpenRig holder", { own: "manual" }, "the window's size is pinned (its own window-size is manual); to drop that setting so the window follows its inherited window-size again, run tmux set-window-option -t @2 -u window-size on the daemon's host"],
     ["pinned by a live holder in another daemon", { own: "manual", recorded: `inherit ${process.ppid}.1` }, "the window's size is pinned (its window-size is manual)"],
     ["sizing unreadable", { own: undefined }, "the window's sizing couldn't be read, so it couldn't be given back"],
     ["several panes", { panes: [{ width: 9, height: 12 }, { width: 9, height: 12 }] }, "the window has several panes"],
@@ -324,7 +326,10 @@ describe("rig capture --readable reads a small seat, then gives its window back"
     const sizes = async () => (await tmux(["list-windows", "-a", "-F", "#{session_name} #{window_width}x#{window_height}"])).split("\n").sort();
     const own = (target: string) => tmux(["show-options", "-w", "-v", "-t", target, "window-size"]);
     try {
-      await tmux(["-f", "/dev/null", "new-session", "-d", "-s", "review@rig", "-x", "18", "-y", "12", "sh -c 'while :; do clear; stty size; sleep 0.1; done'"]);
+      // Clear (scrollback too) and size go out in one write, so no read sees a blank screen between them. With a
+      // separate `clear`, a read in that gap whose history held no earlier frame captured nothing at all.
+      await tmux(["-f", "/dev/null", "new-session", "-d", "-s", "review@rig", "-x", "18", "-y", "12",
+        "sh -c 'while :; do s=$(stty size); printf \"\\033[H\\033[2J\\033[3J%s\\n\" \"$s\"; sleep 0.1; done'"]);
       await tmux(["new-session", "-d", "-s", "other", "-n", "review@rig", "-x", "90", "-y", "30", "sleep 60"]);
       const transport = await transportOver(adapter, (ms) => new Promise((r) => setTimeout(r, ms)));
 

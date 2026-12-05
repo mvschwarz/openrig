@@ -1,11 +1,12 @@
 import { modelObservation, formatModelObservation, type ModelObservation } from "../lib/model-observation.js";
 import { formatCheckIn } from "../lib/check-in.js";
+import { fitCell } from "../lib/terminal-cell.js";
 import { Command } from "commander";
 import stringWidth from "string-width";
 import { resolveEffectiveHost } from "../host-selection.js";
 import { sessionRigOf } from "../session-name.js";
-import { DaemonClient, remoteDaemonClient } from "../client.js";
-import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleDeps , daemonStatusGuard} from "../daemon-lifecycle.js";
+import { DaemonClient, remoteDaemonClient, type DaemonResponse } from "../client.js";
+import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleDeps, type DaemonStatus, daemonStatusGuard, terminalsDegradedLine } from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, hostDisplayTarget, resolveRemoteBearer, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
@@ -45,6 +46,7 @@ interface PsEntry {
 }
 
 export interface NodeEntry {
+  nodeId?: string;
   /** Served daemon attention, never re-derived here. Missing on an older daemon. */
   needsAttention?: boolean;
   arbitratedNeedsInput?: boolean | null;
@@ -64,8 +66,12 @@ export interface NodeEntry {
   configuredAccount?: string | null;
   model: string | null;
   modelObservation?: ModelObservation;
+  /** #3513: the Remote Control session the seat's own hooks last reported (null sessionId: seen absent); null or absent
+   *  when no observation applies. A last-seen observation, not proof of a live connection. */
+  remoteControl?: { sessionId: string | null; observedAt: string } | null;
   sessionStatus: string | null;
   intentionallyStopped?: boolean;
+  standbyStopped?: true;
   startupStatus: "pending" | "ready" | "attention_required" | "failed" | null;
   restoreOutcome: string;
   /** The conversation outcome restore or handover recorded for the current occupant: `resumed` when a restore's resume
@@ -75,7 +81,7 @@ export interface NodeEntry {
   latestErrorStage?: string | null;
   // OPR.0.4.3.06 — challenge-verified orientation, distinct from startupStatus.
   oriented?: string;
-  lifecycleState?: "running" | "detached" | "recoverable" | "attention_required";
+  lifecycleState?: "running" | "detached" | "recoverable" | "attention_required" | "unknown";
   tmuxAttachCommand: string | null;
   resumeCommand: string | null;
   resumeCommandLabel?: string | null;
@@ -92,10 +98,16 @@ export interface NodeEntry {
     decidedBy: string | null;
   } | null;
   identityVerdict?: { verdict?: string; reason?: string | null; observedAt?: string | null; evidence?: { observedCommand?: string | null } | null } | null;
+  /** The daemon's reading beside the lifecycle: the current identity check saw a shell in the foreground and didn't verify
+   *  the seat's agent. Absent otherwise. */
+  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
+  conversationUnverified?: { since: string; detail: string };
   /** The registry's recorded session status, kept when the served sessionStatus is corrected. */
   storedSessionStatus?: string | null;
   /** A community harness's seat: its label, maintainer and declared limits. */
-  communityHarness?: { harness: string; maintainer: string | null; limits: string[]; identity: string; needsInput: string; presetError?: string };
+  communityHarness?: { harness: string; maintainer: string | null; limits: string[]; identity: string; needsInput: string; presetError?: string;
+    activityHooks?: string[] };
   /** Configured literal argv prefix wrapping local built-in Pi/Codex launches; omitted when absent. */
   launchWrapper?: string[];
   /** Slice 15 — `has-work-to-do` primitive. Derived from queue_items;
@@ -118,6 +130,7 @@ export interface NodeEntry {
     sampledAt: string;
     evidence: string | null;
     rawEvent?: string | null;
+    rawSubtype?: string | null;
     stale?: boolean;
     fallback?: boolean;
   };
@@ -128,6 +141,9 @@ export interface NodeEntry {
     source?: string | null;
     availability: "known" | "unknown";
     usedPercentage: number | null;
+    configuredBudget?: { tokens: number; usedPercentage: number | null; source: string } | null;
+    /** Claude Code 2.1.336+: Claude's percentage of its auto-compact window; `usedPercentage` is of the full window. */
+    compactionUsedPercentage?: number | null;
     fresh: boolean;
     state?: "critical" | "warning" | "low" | "unknown";
     sampledAt: string | null;
@@ -232,8 +248,10 @@ const ALLOWED_NODE_FIELDS = new Set([
   "launchWrapper",
   "model",
   "modelObservation",
+  "remoteControl",
   "sessionStatus",
   "intentionallyStopped",
+  "standbyStopped",
   "startupStatus",
   "restoreOutcome",
   "oriented",
@@ -385,8 +403,9 @@ function parseFilter(filter: string): ParsedFilter | { error: string } {
   return { key, value, op };
 }
 
-// PL-012: derive a context-usage tier from a numeric percent. Lockstep
-// with daemon-side computeContextHealthSummary thresholds.
+// PL-012: derive a context-usage tier from a numeric percent: Claude's
+// compaction figure where a sample has one, else the full-window percent.
+// Lockstep with daemon-side computeContextHealthSummary thresholds.
 function deriveContextUsageState(percent: number | null | undefined): "critical" | "warning" | "low" | "unknown" {
   if (typeof percent !== "number") return "unknown";
   if (percent >= 80) return "critical";
@@ -536,7 +555,8 @@ function applyNodeFilter(entries: NodeEntry[], filter: ParsedFilter): NodeEntry[
       }
     }
     if (filter.key === "contextUsage.state") {
-      const derived = n.contextUsage?.state ?? deriveContextUsageState(n.contextUsage?.usedPercentage ?? null);
+      const derived = n.contextUsage?.state
+        ?? deriveContextUsageState(n.contextUsage?.compactionUsedPercentage ?? n.contextUsage?.usedPercentage ?? null);
       return derived === filter.value;
     }
     return true;
@@ -654,9 +674,9 @@ export function formatCommunityHarnessLine(seat: string, app: NonNullable<NodeEn
 }
 
 function missingSessionGuidance(node: NodeEntry): string | null {
-  return node.identityVerdict?.reason === "session_missing"
-    ? "tmux session missing; restore or relaunch the seat"
-    : null;
+  return node.identityVerdict?.reason === "session_missing_tmux_unavailable"
+    ? "tmux session last observed missing; latest tmux reading unavailable; restore or relaunch the seat"
+    : node.identityVerdict?.reason === "session_missing" ? "tmux session missing; restore or relaunch the seat" : null;
 }
 
 /** A recorded-running seat whose applicable identity check could not reach tmux: its liveness is
@@ -668,6 +688,26 @@ function livenessUnconfirmed(node: NodeEntry): boolean {
 
 function livenessLine(seat: string, node: NodeEntry): string {
   return `Liveness (${seat}): recorded running, not confirmed: tmux was unavailable at the last observation (${node.identityVerdict?.observedAt ?? "time unknown"}).`;
+}
+
+/** A recorded-running seat whose current identity check saw a shell in the pane's foreground and didn't verify its agent
+ *  (the daemon's agentLiveness), a stored shell observation; delivery checks the target again and applies its runtime's own
+ *  policy. Not known stopped: the agent can run behind a wrapper. */
+function agentNotVerified(node: NodeEntry): boolean {
+  return node.agentLiveness?.state === "not_verified";
+}
+
+function agentLivenessLine(seat: string, node: NodeEntry): string {
+  const { command, observedAt } = node.agentLiveness!;
+  return `Liveness (${seat}): recorded running, agent not verified: the pane's foreground is ${command}, not a verified `
+    + `${node.runtime ?? "agent"} agent (identity check at ${observedAt}). It may have exited to its shell, or run behind a `
+    + `wrapper; rig capture ${seat} shows the pane.`;
+}
+
+/** #4443: startup reads ready from the pane, while the conversation the seat was asked to resume isn't proven. */
+function conversationUnverifiedPsLine(seat: string, unverified: { since: string; detail: string }): string {
+  return `Conversation (${seat}): unverified since ${unverified.since}: the runtime is ready, but the conversation it was `
+    + `asked to resume isn't proven. A later match in Codex's own records marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
 }
 
 // OPR.0.4.0.34 — the compact orch field set (PRD FR-4). Carries the
@@ -728,12 +768,23 @@ function startedWithoutLine(files: string[]): string {
   return `missing required ${files.map((file) => file.split("/").pop()).join(", ")}`;
 }
 
+/** #3571: a current Claude authentication or billing failure the daemon serves as the seat's activity, with Claude's
+ *  own error value when it is a plain identifier. Null for anything else, a generic provider error included. */
+export function providerFailureReason(n: NodeEntry): string | null {
+  const activity = n.agentActivity;
+  if (activity?.rawEvent !== "StopFailure" || activity.stale === true
+    || (activity.reason !== "provider_auth_error" && activity.reason !== "provider_billing_error")) return null;
+  const raw = activity.rawSubtype;
+  return raw && /^[a-z0-9_]{1,64}$/.test(raw) ? `${activity.reason} (${raw})` : activity.reason;
+}
+
 /** Why a seat that needs attention does, from what the daemon recorded: a missing session, a startup error, a held
- *  message, a missing required file, or the served needs-input reason. Otherwise "reason unavailable". */
+ *  message, a missing required file, the served needs-input reason, or a provider authentication or billing failure.
+ *  Otherwise "reason unavailable". */
 export function attentionReason(n: NodeEntry): string {
   return missingSessionGuidance(n) ?? n.latestError ?? (n.heldReason ? `held: ${n.heldReason}` : null)
     ?? (n.startedWithoutRequired?.length ? startedWithoutLine(n.startedWithoutRequired) : null)
-    ?? questionReason(n) ?? "reason unavailable";
+    ?? questionReason(n) ?? providerFailureReason(n) ?? "reason unavailable";
 }
 
 /** Whether the daemon serves a live question for the seat, with its own precedence: the arbitrated needs-input answer,
@@ -784,6 +835,9 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       oriented: n.oriented ?? "n-a",
       lifecycleState: n.lifecycleState,
       // Keep the current usage limit visible without classifying it as human attention.
+      // The decided activity word, as the table shows it (the oracle's, with the screen fallback where it applies);
+      // agentActivity below is the older hook-and-screen reading.
+      activity: formatActivity(n),
       agentActivity: keepDiagnostics || hasCurrentUsageLimit(n)
         ? { state: n.agentActivity?.state ?? "unknown", reason: n.agentActivity?.reason }
         : { state: n.agentActivity?.state ?? "unknown" },
@@ -802,6 +856,9 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       lastActivity: n.agentActivity?.sampledAt ?? n.startupCompletedAt ?? null,
     };
     if (n.intentionallyStopped !== undefined) compact.intentionallyStopped = n.intentionallyStopped;
+    if (n.standbyStopped) compact.standbyStopped = true;
+    // #3513: only a served observation; its time says when it was last seen.
+    if (n.remoteControl) compact.remoteControl = { sessionId: n.remoteControl.sessionId, observedAt: n.remoteControl.observedAt };
     // The served identity evidence (verdict, reason, observation time) and the registry's recorded
     // status, without the raw evidence; recorded running is not a check that the process is alive.
     if (n.storedSessionStatus !== undefined) compact.storedSessionStatus = n.storedSessionStatus;
@@ -810,6 +867,9 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       // Only what was served: an absent time stays absent, never filled in.
       compact.identityVerdict = { ...(verdict ? { verdict } : {}), ...(reason ? { reason } : {}), ...(observedAt ? { observedAt } : {}) };
     }
+    if (n.agentLiveness) compact.agentLiveness = n.agentLiveness;
+    // #4443: the unproven conversation and its receipt, beside a ready startup.
+    if (n.conversationUnverified) compact.conversationUnverified = n.conversationUnverified;
     // held/attention reason (short) when present.
     if (n.heldReason) compact.heldReason = n.heldReason;
     if (n.startedWithoutRequired?.length) compact.startedWithoutRequired = n.startedWithoutRequired;
@@ -934,6 +994,8 @@ function abbrevNodeLifecycle(state: NodeEntry["lifecycleState"] | undefined): st
   if (state === "recoverable") return "rec";
   if (state === "detached") return "det";
   if (state === "attention_required") return "att";
+  // A seat attached from an outside program (rig attach): OpenRig can't see whether it runs.
+  if (state === "unknown") return "unk";
   return "—";
 }
 
@@ -1029,7 +1091,7 @@ activeCount, hasWorkCount, attentionCount, status, lifecycleState, uptime,
 latestSnapshot.
 --fields accepts (node-level, with --nodes): rigId, rigName, logicalId, podId,
 podNamespace, hostSelfId, canonicalSessionName, nodeKind, runtime, configuredAccount, communityHarness, launchWrapper, model, sessionStatus,
-intentionallyStopped, startupStatus, restoreOutcome, lifecycleState, tmuxAttachCommand,
+intentionallyStopped, standbyStopped, startupStatus, restoreOutcome, lifecycleState, tmuxAttachCommand,
 resumeCommand, resumeCommandLabel, latestError, terminalActive, hasAssignedWork,
 assignedWorkCount, pendingWorkCount, inProgressWorkCount, blockedWorkCount,
 agentActivity, activityState, needsAttention, arbitratedNeedsInput, needsInputEvidence,
@@ -1040,15 +1102,25 @@ default applied; the remote host's rigs are shown).
 
 Exit codes:
   0  Success
-  1  Daemon not running, --rig names no rig (human output; --json keeps its empty result),
-     or invalid --filter / --limit / --fields
-  2  Failed to fetch data from daemon`);
+  1  Local daemon not running (with --json, one coded error on stdout:
+     {"ok":false,"error":{...}}), --rig names no rig (human output; --json keeps
+     its empty result), invalid --filter / --limit / --fields, or a --host
+     request that failed (with --json, its error on stdout), apart from the
+     case under 2
+  2  Failed to fetch the rig list from the daemon (the local one, or --nodes
+     through an HTTP --host), or the --resources measurements
+  3  A partial result; the rest still prints.
+     --nodes: a rig's seats couldn't be read, here or through --host. A warning
+     on stderr names it, and with --json the output is the envelope, whose
+     skippedRigs lists it.
+     --all-hosts / --hosts: a host failed. With --json, its entry in the hosts
+     list says why; otherwise it prints [host=<id>] FAILED (<step>): <error>`);
   const getDepsF = (): PsDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
 
   cmd
     .option("--json", "JSON output for agents")
     .option("--no-cleanup", "Preserve stale daemon state files during observation")
-    .option("--resources", "Show this host’s load and transcript capture cost (also supports --host)")
+    .option("--resources", "Show this host’s CPU, memory and storage, its load, and transcript capture cost (also supports --host)")
     .option("--nodes", "Show per-node detail (current rig; -A for all rigs)")
     .option("--full", "Show all rig rows without cell truncation, or all node-list fields with --nodes (recoveryGuidance/currentUsage live on node detail)")
     .option("--verbose", "Alias for --full")
@@ -1144,7 +1216,11 @@ Exit codes:
       }
 
       const status = await getDaemonStatus(deps.lifecycleDeps, { cleanupStaleState: opts.cleanup });
-      if (!daemonStatusGuard(status)) return;
+      if (!daemonStatusGuard(status, { json: opts.json })) return;
+      // #3315: a seat listed as running sits on a tmux server the daemon cannot reach. Said once, on stderr, so the
+      // listing (and its JSON on stdout) is unchanged and the reader still learns the seats can't be reached.
+      const terminalsLine = terminalsDegradedLine(status.terminals);
+      if (terminalsLine) console.error(terminalsLine);
 
       const client = deps.clientFactory(getDaemonUrl(status));
 
@@ -1153,14 +1229,18 @@ Exit codes:
         return;
       }
       if (opts.nodes) {
-        await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, undefined, scopedToSessionRig);
+        await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, undefined, scopedToSessionRig, status.backgroundWork);
         return;
       }
 
-      // OPR.0.4.4.21 FR-1: ONE O(rigs) fetch including archived so the
-      // count line can be computed; visibility is split client-side below
+      // OPR.0.4.4.21 FR-1: the count line needs the archived count. #3636: the daemon sends it beside the default
+      // (active-only) list as a header, so the archived rigs aren't folded just to be counted. A daemon without the
+      // header gets the earlier single fetch, archived included; visibility is split client-side below either way
       // (JSON keeps today's default of excluding archived — parity).
-      const res = await client.get<PsEntry[]>("/api/ps?includeArchived=true");
+      let res = await client.get<PsEntry[]>(opts.includeArchived ? "/api/ps?includeArchived=true" : "/api/ps");
+      const countHeader = opts.includeArchived ? null : res.headers?.get("x-openrig-archived-count") ?? null;
+      const headerCount = countHeader !== null && /^\d+$/.test(countHeader) ? Number(countHeader) : null;
+      if (!opts.includeArchived && res.status < 400 && headerCount === null) res = await client.get<PsEntry[]>("/api/ps?includeArchived=true");
 
       if (res.status >= 400) {
         const reason = (res.data as unknown as { error?: unknown } | null)?.error;
@@ -1177,7 +1257,7 @@ Exit codes:
       // --include-archived they are dropped from BOTH renders here, exactly
       // as the daemon default used to do. archivedCount feeds the FR-1
       // count line only.
-      const archivedCount = all.filter((e) => e.isArchived === true).length;
+      const archivedCount = headerCount ?? all.filter((e) => e.isArchived === true).length;
       const visible = opts.includeArchived ? all : all.filter((e) => e.isArchived !== true);
 
       const rigScoped = opts.rig
@@ -1187,7 +1267,20 @@ Exit codes:
       // A --rig that names no rig is a lookup that missed, not an empty fleet: say so (as rig chatroom,
       // env and parked do) instead of "No rigs" or a zero summary. --json keeps its empty result.
       if (!opts.json && opts.rig && rigScoped.length === 0) {
-        if (all.some((e) => (e.rigName ?? e.name) === opts.rig)) {
+        const named = (entries: unknown) => Array.isArray(entries) && entries.some((e: PsEntry) => (e.rigName ?? e.name) === opts.rig);
+        // From the header path the list holds no archived rig: look at the archived ones on this miss only.
+        let archivedRig = named(all);
+        if (!archivedRig && headerCount !== null && headerCount > 0) {
+          const archived = await client.get<PsEntry[]>("/api/ps?archived=only");
+          // A failed lookup hasn't shown the rig is missing: report it as the first rig-list read does.
+          if (archived.status >= 400) {
+            console.error(`Failed to fetch rig list from daemon (HTTP ${archived.status}). Check daemon status with: rig status`);
+            process.exitCode = 2;
+            return;
+          }
+          archivedRig = named(archived.data);
+        }
+        if (archivedRig) {
           console.error(`Rig '${opts.rig}' is archived. Show it with: rig ps --rig ${opts.rig} --include-archived`);
         } else {
           console.error(`Rig '${opts.rig}' not found. List rigs with: rig ps`);
@@ -1273,6 +1366,15 @@ Exit codes:
       // Human output: apply default truncation budget unless --full.
       const humanList = (opts.full || limit !== null) ? tableRows : tableRows.slice(0, HUMAN_RIG_BUDGET);
       const humanTruncated = !opts.full && limit === null && tableRows.length > HUMAN_RIG_BUDGET;
+
+      const shownRigs = new Set(humanList.map(rig => rig.rigId));
+      for (const item of status.backgroundWork ?? []) {
+        if (!shownRigs.has(item.rigId)) continue;
+        console.log(`Background work (${item.sessionName}, node ${item.nodeId}): unknown; a missing pane or session does not prove its processes have exited.`);
+        for (const process of item.processes) {
+          console.log(`  Observed descendant: pid ${process.pid}, command ${process.command}, started ${process.startedAt} (sampled ${item.observedAt}).`);
+        }
+      }
 
       const headers = ["RIG", "NODES", "RUNNING", "ACTIVE", "WORK", "ATTN", "STATUS", "LIFECYCLE", "UPTIME", "SNAPSHOT"];
       const rows = (humanList as PsEntry[]).map((e) => [
@@ -1370,6 +1472,7 @@ async function handleNodes(
   useEnvelope: boolean,
   requestHeaders?: Record<string, string>,
   scopedToSessionRig?: boolean,
+  backgroundWork?: DaemonStatus["backgroundWork"],
 ): Promise<void> {
   const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestHeaders ? { headers: requestHeaders } : undefined);
   if (rigRes.status >= 400) {
@@ -1390,10 +1493,24 @@ async function handleNodes(
   // per-node pane-heuristic (freshest needs_input) at the fan-out's cost.
   const nodesQuery = opts.full ? "?full=true" : "";
   const allNodes: NodeEntry[] = [];
+  // A rig whose seats couldn't be read is a partial result, not an empty rig: it exits 3 (as a failed host does
+  // for --all-hosts) and --json names it, so a script doesn't read the rest as the whole fleet.
+  const skippedRigs: Array<{ rigId: string; rigName: string; error: string }> = [];
   for (const rig of effectiveRigs) {
-    const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, requestHeaders ? { headers: requestHeaders } : undefined);
+    let nodesRes: DaemonResponse<NodeEntry[]>;
+    try {
+      nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, requestHeaders ? { headers: requestHeaders } : undefined);
+    } catch (err) {
+      // A read that throws (a timeout, a lost connection, an unreadable body) is skipped the same way, so the seats
+      // already read are kept and the later rigs are still asked.
+      const reason = (err instanceof Error ? err.message : String(err)).replace(/\.$/, "");
+      console.error(`Warning: failed to fetch nodes for rig "${rig.rigName ?? rig.name}" (${reason}). List rigs with: rig ps`);
+      skippedRigs.push({ rigId: rig.rigId, rigName: rig.rigName ?? rig.name, error: reason });
+      continue;
+    }
     if (nodesRes.status >= 400) {
       console.error(`Warning: failed to fetch nodes for rig "${rig.rigName ?? rig.name}" (HTTP ${nodesRes.status}). List rigs with: rig ps`);
+      skippedRigs.push({ rigId: rig.rigId, rigName: rig.rigName ?? rig.name, error: `HTTP ${nodesRes.status}` });
       continue;
     }
     const parentRigName = rig.rigName ?? rig.name;
@@ -1403,6 +1520,7 @@ async function handleNodes(
       rigName: n.rigName ?? parentRigName,
     })));
   }
+  if (skippedRigs.length > 0) process.exitCode = 3;
 
   let narrowed = allNodes;
   if (opts.rig) narrowed = narrowed.filter((n) => n.rigName === opts.rig);
@@ -1436,7 +1554,7 @@ async function handleNodes(
   if (opts.summary) {
     const summary = summarizeNodes(filtered);
     if (opts.json) {
-      console.log(JSON.stringify(summary));
+      console.log(JSON.stringify(skippedRigs.length > 0 ? { ...summary, skippedRigs } : summary));
     } else {
       console.log(`totalNodes: ${summary.totalNodes}`);
       console.log(`bySessionStatus: ${JSON.stringify(summary.bySessionStatus)}`);
@@ -1473,7 +1591,7 @@ async function handleNodes(
     : null;
 
   if (opts.json) {
-    if (useEnvelope || scope) {
+    if (useEnvelope || scope || skippedRigs.length > 0) {
       const envelope: Record<string, unknown> = {
         entries: projected,
         totalNodes: filtered.length,
@@ -1481,6 +1599,7 @@ async function handleNodes(
       };
       if (limitTruncated) envelope.hint = "rig ps --nodes --full --json";
       if (scope) envelope.scope = scope;
+      if (skippedRigs.length > 0) envelope.skippedRigs = skippedRigs;
       console.log(JSON.stringify(envelope));
     } else {
       console.log(JSON.stringify(projected));
@@ -1517,7 +1636,7 @@ async function handleNodes(
         ? (n.needsAttention === true && servesQuestion(n) ? questionReason(n) ?? "reason unavailable"
           : n.latestError ? truncate(n.latestError, 40) : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 40)
           : n.agentActivity?.reason ?? "—")
-        : livenessUnconfirmed(n) ? "liveness unconfirmed" : "—");
+        : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—");
       console.log(padCompactNodeRow(
         n.rigName,
         n.canonicalSessionName ?? "—",
@@ -1554,7 +1673,7 @@ async function handleNodes(
         n.restoreOutcome,
         missingSessionGuidance(n) ?? (n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
-          : livenessUnconfirmed(n) ? "liveness unconfirmed" : "—"),
+          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));
     }
@@ -1564,6 +1683,18 @@ async function handleNodes(
   }
   for (const line of modelLines(humanList as NodeEntry[])) console.log(line);
   for (const n of humanList as NodeEntry[]) {
+    if (n.contextUsage?.source === "claude_statusline_json") {
+      const budget = n.contextUsage.configuredBudget;
+      const compaction = n.contextUsage.compactionUsedPercentage;
+      // Claude's own figure replaces the budget estimate; a figure equal to full-window usage adds nothing.
+      const beside = typeof compaction === "number" && compaction !== n.contextUsage.usedPercentage
+        ? `${compaction}% compaction (Claude)`
+        : budget ? `${budget.usedPercentage == null ? "?" : `${budget.usedPercentage}%`} budget` : null;
+      if (beside) {
+        const detail = budget ? `configured ${budget.tokens} tokens from ${budget.source}; ` : "";
+        console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} / ${beside}; ${detail}sample ${n.contextUsage.sampledAt ?? "unknown"}`);
+      }
+    }
     if (n.contextUsage?.source === "runner_reported") {
       console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} (runner-reported); sample ${n.contextUsage.sampledAt ?? "unknown"}`);
     }
@@ -1580,6 +1711,18 @@ async function handleNodes(
   await printConnectedAssistants(client, opts.rig, requestHeaders);
   for (const n of humanList as NodeEntry[]) {
     if (livenessUnconfirmed(n)) console.log(livenessLine(n.canonicalSessionName ?? n.logicalId, n));
+    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n));
+    if (n.conversationUnverified) console.log(conversationUnverifiedPsLine(n.canonicalSessionName ?? n.logicalId, n.conversationUnverified));
+    if (!n.intentionallyStopped && n.identityVerdict?.verdict === "pane_missing"
+      && ["session_missing", "pane_pid_gone", "pane_exited"].includes(n.identityVerdict.reason ?? "")) {
+      const missing = n.identityVerdict.reason === "session_missing" ? "session" : "pane";
+      const seat = n.canonicalSessionName ?? n.logicalId;
+      console.log(`Background work (${seat}): unknown; a missing tmux ${missing} does not prove its processes have exited.`);
+      const observation = n.nodeId ? backgroundWork?.find(item => item.nodeId === n.nodeId && item.rigId === n.rigId && item.sessionName === seat) : undefined;
+      for (const process of observation?.processes ?? []) {
+        console.log(`  Observed descendant: pid ${process.pid}, command ${process.command}, started ${process.startedAt} (sampled ${observation!.observedAt}).`);
+      }
+    }
   }
   if (humanTruncated) {
     const remaining = filtered.length - HUMAN_NODE_BUDGET;
@@ -1595,31 +1738,10 @@ function truncate(s: string, max: number): string {
   return s.length > max ? s.slice(0, max - 1) + "…" : s;
 }
 
-function fitCell(value: string, width: number): string {
-  return truncate(value, width).padEnd(width);
-}
-
 const RIG_COLUMN_SEPARATOR = "  ";
-const rigCellSegmenter = new Intl.Segmenter();
-
-function fitRigCell(value: string, width: number): string {
-  if (stringWidth(value) > width) {
-    const limit = width - 1;
-    let prefix = "";
-    let used = 0;
-    for (const { segment } of rigCellSegmenter.segment(value)) {
-      const segmentWidth = stringWidth(segment);
-      if (used + segmentWidth > limit) break;
-      prefix += segment;
-      used += segmentWidth;
-    }
-    value = prefix + "…";
-  }
-  return value + " ".repeat(width - stringWidth(value));
-}
 
 function padRigRow(cells: string[], widths: number[]): string {
-  return cells.map((cell, i) => i < widths.length ? fitRigCell(cell, widths[i]!) : cell).join(RIG_COLUMN_SEPARATOR);
+  return cells.map((cell, i) => i < widths.length ? fitCell(cell, widths[i]!) : cell).join(RIG_COLUMN_SEPARATOR);
 }
 
 // A cell filled to its width, or cut to it, still ends before the next column begins.
@@ -1747,11 +1869,18 @@ async function runCrossHostPs(
   if (opts.json) argv.push("--json");
 
   const result = await runner(host, argv);
+  // A remote `rig ps --nodes` that exits 3 read only some rigs and printed them (with --json, skippedRigs names the
+  // rest): forward that partial result and keep exit 3, as a local partial read does. Keyed on the exit code, since its
+  // stderr warnings can look like an unreachable daemon. Every other failure keeps the cross-host error.
+  const forward = result.ok ? result
+    : opts.nodes && "remoteExitCode" in result && result.remoteExitCode === 3 ? result
+    : null;
 
   if (opts.json) {
-    if (result.ok) {
-      if (result.stdout) process.stdout.write(result.stdout);
-      if (result.stderr) process.stderr.write(result.stderr);
+    if (forward) {
+      if (forward.stdout) process.stdout.write(forward.stdout);
+      if (forward.stderr) process.stderr.write(forward.stderr);
+      if (!forward.ok) process.exitCode = 3;
       return;
     }
     emitCrossHostFailure(host.id, hostDisplayTarget(host), result, true);
@@ -1759,9 +1888,10 @@ async function runCrossHostPs(
   }
 
   console.log(`[via host=${host.id} (${hostDisplayTarget(host)})]`);
-  if (result.ok) {
-    if (result.stdout) process.stdout.write(result.stdout);
-    if (result.stderr) process.stderr.write(result.stderr);
+  if (forward) {
+    if (forward.stdout) process.stdout.write(forward.stdout);
+    if (forward.stderr) process.stderr.write(forward.stderr);
+    if (!forward.ok) process.exitCode = 3;
     return;
   }
   emitCrossHostFailure(host.id, hostDisplayTarget(host), result, false);
@@ -2059,6 +2189,33 @@ interface HostResources {
     activeIntervalMs: number | null; lines: number | null; maxIdleIntervalMs: number | null;
     settingsReloadError?: string | null;
   };
+  // Absent from daemons that predate them. A null value comes with its reason in `unavailable`.
+  cpu?: { busyPercent: number | null; from: string | null; to: string | null; unavailable: string | null };
+  memory?: { totalBytes: number | null; freeBytes: number | null; note: string; unavailable: string | null };
+  storage?: { holds: string[]; paths: (string | null)[]; totalBytes: number | null; availableBytes: number | null;
+    unavailable: string | null; detail?: string }[];
+}
+
+const gib = (bytes: number | null) => bytes === null ? "unknown" : `${(bytes / 2 ** 30).toFixed(1)} GiB`;
+
+function hostFigureLines(data: HostResources): string[] {
+  if (!data.cpu && !data.memory && !data.storage) return ["CPU, memory and storage: not reported by this host's daemon (it predates them)"];
+  const lines: string[] = [];
+  const cpu = data.cpu;
+  if (cpu) {
+    const span = cpu.from && cpu.to ? `${cpu.from} to ${cpu.to}` : "";
+    lines.push(cpu.busyPercent !== null
+      ? `CPU utilization: ${cpu.busyPercent.toFixed(1)}% of all CPUs' time, ${span}`
+      : `CPU utilization: unavailable (${cpu.unavailable}${cpu.unavailable === "first-sample-pending" ? "; ask again in a few seconds" : span ? `; last measured ${span}` : ""})`);
+  }
+  if (data.memory) lines.push(`Memory: ${gib(data.memory.freeBytes)} free of ${gib(data.memory.totalBytes)} (${data.memory.unavailable ? `${data.memory.unavailable}; ` : ""}${data.memory.note})`);
+  for (const s of data.storage ?? []) {
+    const what = s.holds.map((h) => h === "openrig-home" ? "OpenRig home" : h).join(" and ");
+    lines.push(s.unavailable === null
+      ? `Storage for ${what}: ${gib(s.availableBytes)} available of ${gib(s.totalBytes)} (${s.paths.filter(Boolean).join(", ")})`
+      : `Storage for ${what}: unavailable (${s.unavailable}${s.detail ? `: ${s.detail}` : ""})`);
+  }
+  return lines;
 }
 
 async function handleResources(client: DaemonClient, json?: boolean, headers?: Record<string, string>, hostId?: string): Promise<void> {
@@ -2078,6 +2235,7 @@ async function handleResources(client: DaemonClient, json?: boolean, headers?: R
   console.log(data.loadAverage && data.loadPerCpu
     ? `Load (1/5/15m): ${data.loadAverage.map((n) => n.toFixed(2)).join(" / ")} · per CPU: ${data.loadPerCpu.map((n) => n.toFixed(2)).join(" / ")} (not CPU utilization)`
     : "Load average: unavailable on this platform");
+  for (const line of hostFigureLines(data)) console.log(line);
   const capture = data.capture;
   console.log(`Transcript capture: ${capture.rotatingSeats} rotating · ${capture.idleSeats} backed off · ${capture.captures} attempts · ${capture.failures} failures`);
   console.log(`Capture cost for currently rotating seats: ${capture.capturedBytes} bytes · ${capture.captureDurationMs.toFixed(1)} ms elapsed across captures (not daemon CPU time)`);

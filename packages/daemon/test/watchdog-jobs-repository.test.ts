@@ -112,6 +112,13 @@ describe("WatchdogJobsRepository (PL-004 Phase C)", () => {
     expect(job.state).toBe("active");
   });
 
+  it("register accepts seat-pool, the job the daemon ensures for each pool model member", () => {
+    const job = repo.register(validInput({ policy: "seat-pool", targetSession: "dev-impl@pool-rig", registeredBySession: "daemon@kernel" }));
+    expect(job.policy).toBe("seat-pool");
+    expect(job.state).toBe("active");
+    expect(repo.getById(job.jobId)?.policy).toBe("seat-pool");
+  });
+
   it("register rejects unknown policy with policy_unknown", () => {
     try {
       repo.register(validInput({ policy: "totally-bogus" }));
@@ -667,6 +674,36 @@ describe("WatchdogJobsRepository — duplicate auto-registration rows (#3437)", 
     const first = repo.register(idle);
     expect(repo.registerReplacing(idle).replaced).toEqual([]);
     expect(repo.getById(first.jobId)?.state).toBe("active");
+  });
+
+  it("startup given a target's other names counts the rows under every name as one tuple: of two rows under two names of the same member, the stopped row is kept at the target's name and the other retired; without the names, each name is its own tuple", () => {
+    const pool = {
+      policy: "seat-pool",
+      targetSession: "dev-impl@demo",
+      registeredBySession: "daemon@kernel",
+      intervalSeconds: 60,
+      activeWakeIntervalSeconds: null,
+      scanIntervalSeconds: null,
+      specYaml: "policy: seat-pool\ntarget:\n  session: dev-impl@demo\n",
+    };
+    const names = ["dev-impl@demo", "old-impl@demo"];
+    const elsewhere = repo.register({ ...pool, targetSession: "old-impl@demo", registeredBySession: "operator@demo" });
+    repo.stop(elsewhere.jobId);
+    const own = repo.register(pool);
+    const warnings: string[] = [];
+
+    // the default: only the target's own name, as before
+    expect(repo.ensureAutoRegistrationResolvingDuplicates(pool, (m) => warnings.push(m)).jobId).toBe(own.jobId);
+    expect(warnings).toEqual([]);
+    expect(nonterminal()).toHaveLength(2);
+
+    const kept = repo.ensureAutoRegistrationAtStartup(pool, (m) => warnings.push(m), names);
+    expect(kept).toMatchObject({ jobId: elsewhere.jobId, state: "stopped", targetSession: "dev-impl@demo" });
+    expect(repo.getById(own.jobId)).toMatchObject({ state: "terminal", terminalReason: expect.stringContaining(`duplicate of ${elsewhere.jobId}`) });
+    expect(nonterminal().map((row) => row.jobId)).toEqual([elsewhere.jobId]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(`kept ${elsewhere.jobId} (stopped)`);
+    expect(warnings[0]).toContain(`retired ${own.jobId} (active)`);
   });
 
   it("startup with one row does not warn", () => {

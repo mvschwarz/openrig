@@ -10,8 +10,10 @@ afterEach(() => {
 });
 
 function fixture(options: {
+  selected?: string;
   missingLogin?: string[];
   missingCli?: string[];
+  brokenCli?: string[];
   config?: string;
   env?: NodeJS.ProcessEnv;
 } = {}): { setup: SetupDeps; doctor: DoctorDeps; commands: string[] } {
@@ -20,8 +22,9 @@ function fixture(options: {
   const exec = (command: string) => {
     commands.push(command);
     if (options.missingCli?.some((name) => command === `${name} --version` || command.startsWith("npm install"))) {
-      throw new Error("CLI unavailable");
+      throw Object.assign(new Error("CLI unavailable"), { status: 127 });
     }
+    if (options.brokenCli?.some(name => command === `${name} --version`)) throw Object.assign(new Error("version probe failed"), { status: 1 });
     if (options.missingLogin?.includes(command)) throw new Error("Not logged in");
     if (command === "tmux -V") return "tmux 3.4";
     if (command === "cmux capabilities --json") return '{"capabilities":[]}';
@@ -33,7 +36,7 @@ function fixture(options: {
     setup: { ...common, writeFile: vi.fn(), mkdirp: vi.fn() },
     doctor: {
       ...common, baseDir: "/fixture/cli/dist", checkPort: async () => true,
-      configStore: { resolve: () => ({ daemon: { host: "127.0.0.1", port: 7433 }, db: { path: "/fixture/openrig.sqlite" }, transcripts: { enabled: true, path: "/fixture/transcripts" } }) },
+      configStore: { resolve: () => ({ provider: { selected: options.selected ?? "" }, daemon: { host: "127.0.0.1", port: 7433 }, db: { path: "/fixture/openrig.sqlite" }, transcripts: { enabled: true, path: "/fixture/transcripts" } }) },
       mkdirp: vi.fn(), checkWritable: vi.fn(), fetch: async () => ({ ok: false }),
     },
   };
@@ -92,6 +95,60 @@ describe("setup and doctor provider facts", () => {
       expect(checks.find((check) => check.name === `${name}_auth`)?.status).toBe("skipped");
     }
     expect(commands.filter((command) => /claude|codex|npm/.test(command))).toEqual(["claude --version", "codex --version"]);
+  });
+
+  it.each([
+    ["Codex only", "codex", ["claude"], ["codex"]],
+    ["Claude only", "claude", ["codex"], ["claude"]],
+    ["both", "claude,codex", [], ["claude", "codex"]],
+  ] as const)("doctor follows setup's recorded choice: %s", async (_label, selected, missing, checked) => {
+    for (const json of [false, true]) {
+      const { doctor, commands } = fixture({ selected, missingCli: [...missing] });
+      const logs: string[] = [];
+      const log = vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.join(" ")); });
+      process.exitCode = undefined;
+      await new Command().addCommand(doctorCommand(doctor)).parseAsync(["node", "rig", "doctor", ...(json ? ["--json"] : [])]);
+      const output = logs.join("\n");
+      expect(process.exitCode).not.toBe(1);
+      for (const name of missing) {
+        if (json) {
+          const value = JSON.parse(output);
+          expect(value.healthy).toBe(true);
+          for (const suffix of ["install", "auth"]) expect(value.checks.find((c: { name: string }) => c.name === `${name}_${suffix}`)).toMatchObject({ status: "skipped", message: expect.stringContaining("Not selected") });
+        } else {
+          expect(output).toContain(`[SKIP] ${name}_install: Not selected`);
+          expect(output).toContain(`[SKIP] ${name}_auth: Not selected`);
+          expect(output).not.toContain(`[FAIL] ${name}_`);
+        }
+      }
+      expect(commands.filter((command) => /claude|codex|npm/.test(command))).toEqual(checked.flatMap(name => [`${name} --version`, name === "claude" ? "claude auth status" : "codex login status"]));
+      log.mockRestore();
+    }
+  });
+
+  it.each(["claude", "codex"])("doctor skips an uninstalled runtime without a recorded choice: %s", missing => {
+    const { doctor, commands } = fixture({ missingCli: [missing] });
+    const checks = runDoctorChecks(doctor).checks;
+    expect(checks.find(check => check.name === `${missing}_install`)).toMatchObject({ status: "skipped", message: expect.stringContaining("Skipped") });
+    expect(checks.find(check => check.name === `${missing}_auth`)?.status).toBe("skipped");
+    expect(checks.find(check => check.name === `${missing}_install`)?.fix).toBeUndefined();
+    const available = missing === "claude" ? "codex" : "claude";
+    expect(checks.find(check => check.name === `${available}_auth`)?.status).toBe("pass");
+    expect(commands.filter(command => command === `${missing} --version`)).toHaveLength(1);
+    expect(commands).not.toContain(missing === "claude" ? "claude auth status" : "codex login status");
+  });
+
+  it.each(["claude", "codex"])("does not skip a broken %s install when another runtime works", broken => {
+    const { doctor } = fixture({ brokenCli: [broken] });
+    const check = runDoctorChecks(doctor).checks.find(check => check.name === `${broken}_install`);
+    expect(check?.status).toBe("fail");
+    expect(check?.message).toContain("version");
+    expect(check?.fix).toContain("rig setup");
+  });
+
+  it.each(["claude", "codex"])("still fails when the selected %s CLI is missing", selected => {
+    const { doctor } = fixture({ selected, missingCli: [selected] });
+    expect(runDoctorChecks(doctor).checks.find(check => check.name === `${selected}_install`)?.status).toBe("fail");
   });
 
   it.each([false, true])("doctor login failure is visible and exits 1 (json=%s)", async (json) => {

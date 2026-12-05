@@ -1,18 +1,39 @@
 import type { InputReadDiagnostic } from "../domain/input-read-diagnostic.js";
 import { DeliveryGuardError, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
-import { writeFile as fsWriteFile, unlink as fsUnlink, readFile as fsReadFile } from "node:fs/promises";
+import { writeFile as fsWriteFile, unlink as fsUnlink, readFile as fsReadFile, mkdir as fsMkdir } from "node:fs/promises";
 import { accessSync, statSync, constants as fsConstants } from "node:fs";
-import { tmpdir } from "node:os";
-import { join as pathJoin, isAbsolute as pathIsAbsolute } from "node:path";
+import { join as pathJoin, isAbsolute as pathIsAbsolute, dirname as pathDirname, resolve as pathResolve } from "node:path";
+import { getDefaultOpenRigPath } from "../openrig-compat.js";
 import { randomUUID } from "node:crypto";
 import type { ComposerSnapshot } from "../domain/composer-prompts.js";
+import type { TerminalServerObservation } from "../domain/terminal-server-reachability.js";
 import { inspectComposerInput } from "../domain/session-transport.js";
 import { parentSessionEnvKeys, removeParentSessionEnv } from "../domain/parent-session-env.js";
-import { isTmuxCredentialEnvKey } from "./tmux-credential-env.js";
+import { SEAT_ENV_KEYS_VAR, parseSeatEnvKeys } from "../domain/seat-env.js";
+import { isTmuxCredentialEnvKey, withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import { addSeatRuntimeDir, seatRuntimeDir } from "../domain/seat-runtime-dir.js";
 import type { TmuxControlExec } from "./tmux-control.js";
 import { tmuxOnDaemonServer } from "./tmux-server.js";
-import { TMUX_SERVER_LIMIT_PREFIX } from "../tmux-server-start.js";
+import { TMUX_SERVER_LIMIT_PREFIX, TMUX_SERVER_NO_SESSION_BUS, TMUX_SERVER_SESSION_BUS } from "../tmux-server-start.js";
+import { SEAT_SCOPE_SLICE, rigSeatSlice } from "./seat-slice.js";
+import { readProcessChildrenNow, readProcessTableCensusNow } from "../domain/process-table.js";
+
+export interface StandbyProcesses {
+  readonly pid: number;
+  readonly startedAt: string;
+  readonly group: number;
+  readonly rootGroup: number;
+  readonly members: ReadonlyMap<number, string>;
+}
+
+export interface StandbySignalWitness {
+  readonly target: { session: string; pane: string; nodeId: string };
+  readonly identity: string;
+  readonly processes: StandbyProcesses;
+  /** Every pre-signal observation this stop accepted, earliest first; the exit check reads all of them so a runner
+   *  first seen in a later look is still required to be gone. */
+  readonly observations?: StandbyProcesses[];
+}
 
 export type ExecFn = (cmd: string) => Promise<string>;
 
@@ -34,6 +55,8 @@ interface TmuxShellCommandOptions {
   /** The staged script is POSIX shell only (a Claude seat's token step): with sourceInPane, a POSIX pane still sources it,
    *  but a fish pane runs it with /bin/sh instead of sourcing it. */
   posix?: boolean;
+  /** Reports the exact line about to be sent to the pane, including any staging. */
+  onInvocation?: (invocation: string) => void;
 }
 
 /**
@@ -48,7 +71,7 @@ export type ArgvExecFn = (argv: string[]) => Promise<string>;
 /**
  * Injectable file/buffer operations for terminal payloads and launch environments.
  * Split out so tests can observe temp-file writes and unique-name generation
- * without touching the real filesystem; production wires node fs + os.tmpdir.
+ * without touching the real filesystem; production wires node fs + tmuxStagingDir().
  */
 export interface TmuxFileOps {
   writeFile(path: string, content: string, options?: { mode: number; flag: "wx" }): Promise<void>;
@@ -73,11 +96,22 @@ export function isStagedSendScriptPath(path: string): boolean {
   return path.startsWith("/") && SEND_SCRIPT_NAME.test(path.split("/").pop() ?? "");
 }
 
+/** Where the files tmux and a pane's shell later read or run (launch scripts, environment files, buffers) are staged:
+ *  `run/tmux-staging` in the OpenRig home, created with mode 0700 when a file is written. A relative home is resolved
+ *  against the daemon's cwd, as `run/seat-bin` is, because tmux and the pane's shell read the path from their own cwd. */
+export function tmuxStagingDir(): string {
+  return pathResolve(getDefaultOpenRigPath(pathJoin("run", "tmux-staging")));
+}
+
 export function defaultTmuxFileOps(): TmuxFileOps {
   return {
-    writeFile: (p, content, options) => fsWriteFile(p, content, { encoding: "utf8", ...options }),
+    // The folder is made where the file is written, inside each caller's error handling.
+    writeFile: async (p, content, options) => {
+      await fsMkdir(pathDirname(p), { recursive: true, mode: 0o700 });
+      await fsWriteFile(p, content, { encoding: "utf8", ...options });
+    },
     unlink: (p) => fsUnlink(p),
-    tmpName: () => pathJoin(tmpdir(), `${SEND_SCRIPT_PREFIX}${process.pid}-${randomUUID()}${SEND_SCRIPT_SUFFIX}`),
+    tmpName: () => pathJoin(tmuxStagingDir(), `${SEND_SCRIPT_PREFIX}${process.pid}-${randomUUID()}${SEND_SCRIPT_SUFFIX}`),
     bufferName: () => `openrig_${process.pid}_${randomUUID().replace(/-/g, "")}`,
   };
 }
@@ -94,11 +128,23 @@ export type TmuxResult =
  *  provider switch, a restart in place) goes ahead without it, with a structured warning. */
 export type ProcessLimitsMode = "fresh" | "recovery";
 
+export interface SeatEnvironmentReconciliation {
+  pendingKeys?: string;
+  set: Readonly<Record<string, string>>;
+  remove: readonly string[];
+}
+
 /** What one launch learned about the seat's scope: the warning of a recovery without it, whether the command was
  *  capped (with its requested limit and the marker its command writes once it runs inside the scope), and (for the
  *  uncapped retry of a recovery) why the capped start failed. */
 interface ScopeNotices { processLimits?: SeatProcessLimitsNotice; capped?: boolean; requested?: SeatProcessLimits;
-  marker?: string; failedStart?: SeatProcessLimitsProblem }
+  marker?: string; failedStart?: SeatProcessLimitsProblem;
+  /** The command a failed scope's kept pane must start on retry. An empty command selects a login shell. */
+  replacement?: { command: string; shell: string };
+  /** #80: the rig slice this launch's scope goes beneath (a seat with or without a limit). */
+  groupedSlice?: string;
+  /** #80: why the grouped start failed, for the retry on the ungrouped path. */
+  groupingFailed?: string }
 
 /** How a capped launch sees its seat's scope start: the pane's process is in the seat scope and its command started
  *  there (started), or the pane died first, before the command started (systemd-run could not make the scope, also
@@ -172,6 +218,21 @@ export type SessionProbe =
 /** Positive server absence in this adapter's namespace; match the diagnostic line, never a path or command fragment. */
 export function probeShowsNoServer(probe: { state: string; cause?: string }): boolean {
   return probe.state === "transport_unavailable" && /^no server running on /.test(tmuxDiagnosticStart(probe.cause ?? ""));
+}
+
+/** Only a reported missing server permits starting an empty one (a reboot's /tmp cleanup removes the socket); other
+ *  unreadable/permission results do not. Shared by `rig down` and the keep_alive reconcile (#2940). */
+export function isMissingTmuxServer(probe: SessionProbe): boolean {
+  if (probe.state !== "transport_unavailable" || /permission denied|operation not permitted|EACCES|EPERM/i.test(probe.cause)) return false;
+  return /no server running/i.test(probe.cause)
+    || /(?:error connecting to|tmux-\d+)[^\n]*(?:No such file or directory|Connection refused)/i.test(probe.cause);
+}
+
+/** The first line of tmux's own diagnostic for a lost server, for a log line or a status field. */
+function serverDiagnostic(error: unknown): string {
+  const reported = tmuxReportedError(error);
+  const message = reported instanceof Error ? reported.message : String(reported);
+  return tmuxDiagnosticStart(message).split(/\r?\n/, 1)[0]!.trim();
 }
 
 /** Injected executors may retain exec's one-line command wrapper instead of stderr. */
@@ -298,6 +359,27 @@ function isSubmitKey(key: string): boolean {
   return key === "Enter" || key === "C-m";
 }
 
+/**
+ * A key argument escaped so tmux treats it as one argument, not as a command boundary.
+ *
+ * tmux ends its command at an argument ending in `;` unless the character immediately before that `;`
+ * is a backslash, in which case it drops the `;` and turns that one backslash into a `;`
+ * (`cmd_parse_from_arguments` in tmux's `cmd-parse.y`; see `commandsOf` in tmux-control.ts, pinned
+ * against real tmux in test/tmux-control-native.test.ts). It checks one character, not a run of them:
+ * there is no parity rule and no notion of an already escaped argument.
+ *
+ * So every trailing `;` gets exactly one backslash in front of it, unconditionally, and each key then
+ * arrives byte for byte: `x;` is sent as `x\;` and arrives as `x;`, and `x\;` is sent as `x\\;` and
+ * arrives as `x\;`. Quoting protects the SHELL, not tmux: `send-keys -t X 'x;'` still reaches tmux as
+ * two commands.
+ *
+ * This narrows nothing: a caller may still send any key argument it sent before, and the argument
+ * arrives at the pane as the same bytes. Both transports receive the escaped form, so the spawned
+ * client and the control client read the same argv.
+ */
+export function escapeTmuxCommandSeparator(key: string): string {
+  return key.endsWith(";") ? `${key.slice(0, -1)}\\;` : key;
+}
 /** The launch warning when the parent-session identity cleanup could not finish (#771). */
 function parentSessionEnvWarning(target: string, err: unknown): string {
   const reason = err instanceof Error ? err.message : String(err);
@@ -565,13 +647,19 @@ export function noticeLine(notice: SeatProcessLimitsNotice): string {
     "request stays stored (a fresh launch applies it)";
 }
 
-/** The slice a seat scope goes in: seats with process limits leave the terminal server's scope (and any limit an
- *  operator put on it) for this slice. No dash: systemd reads a dash in a slice name as nesting, which would put the
- *  seats under `openrig.slice` and any limit on it. */
-export const SEAT_SCOPE_SLICE = "openrigseats.slice";
+export { SEAT_SCOPE_SLICE };
+
+/** #80: the warning of a launch whose rig groups its seats but whose scope could not go beneath the rig's slice. The
+ *  launch took today's path instead (with any limit it has), so nothing was refused or dropped. */
+export function groupingNotAppliedLine(reason: string): string {
+  return `seat_slice requested, grouping not applied: ${reason}; the seat started on its ungrouped launch path ` +
+    "(its next launch tries the rig's slice again)";
+}
 /** Why a seat with a limit can't start with the inherited tmux environment, with the way out. */
 const INHERIT_TMUX_ENVIRONMENT_REASON = "terminal.inherit_tmux_environment is on: a seat with a limit needs the scoped " +
   "launch environment (set terminal.inherit_tmux_environment to false)";
+/** #80: why a grouped launch started again on its ungrouped path. */
+const GROUPED_START_FAILED = "the seat's scope beneath the rig's slice did not start: its pane's command exited before entering it";
 /** How long a launch skips asking again after a failed check (it reads as `unverified`, with the observation's age). */
 const SEAT_SCOPE_RETRY_MS = 60_000;
 
@@ -592,8 +680,8 @@ export function restoreEnvArgv(values: Record<string, string | undefined>): stri
 /** The systemd-run options of a seat scope, up to (not including) the `--` before the command. `systemdRun` is the
  *  absolute path the check resolved, so the check and the launch run the same binary whatever PATH the seat has. */
 function seatScopeArgv(opts: { literal: boolean; oomPolicy: boolean }, unit: string, description: string,
-  limits: SeatProcessLimits, systemdRun: string): string[] {
-  return [systemdRun, "--user", "--scope", "--quiet", "--collect", "--slice", SEAT_SCOPE_SLICE, "--unit", unit,
+  limits: SeatProcessLimits, systemdRun: string, slice: string = SEAT_SCOPE_SLICE): string[] {
+  return [systemdRun, "--user", "--scope", "--quiet", "--collect", "--slice", slice, "--unit", unit,
     "--description", description,
     // As for the server's scope: the command's arguments must reach /bin/sh exactly as written (254+).
     ...(opts.literal ? ["--expand-environment=no"] : []),
@@ -643,6 +731,9 @@ function processLimitsNotAppliedResult(error: SeatProcessLimitsNotApplied, left?
 /** What a capped launch's new-session prints: its pane, its session's immutable id and its server (pid, start time). */
 const CREATED_IDENTITY_FORMAT = "#{pane_id} #{session_id} #{pid} #{start_time}";
 type CreatedIdentity = { pane: string; session: string; server: { pid: string; start: string } };
+/** #3901: the terminal a pane is in: its session (name and immutable id) and the tmux server holding it (pid and start
+ *  time). Names and ids repeat on a replaced server; the server's pid and start time don't. */
+export type PaneTerminal = { sessionName: string; sessionId: string; server: { pid: string; start: string } };
 /** The identity a capped new-session printed, or null when it printed something else (or nothing). */
 function createdIdentity(printed: string): CreatedIdentity | null {
   const m = /^(%\d+) (\$\d+) (\d+) (\d+)$/.exec(printed);
@@ -744,6 +835,10 @@ export class TmuxAdapter {
    *  for a node: that seat launches exactly as before. It may throw for a malformed stored value: that seat's launch
    *  reads it as `invalid`, and no other seat is affected. */
   seatProcessLimits?: (nodeId: string) => SeatProcessLimits | undefined;
+
+  /** #80: the name of the rig whose slice a seat's new scopes go beneath (rig spec `seat_slice: rig`), read at each
+   *  launch; undefined for a seat whose rig doesn't group its seats, which then launches exactly as before. */
+  seatSliceRig?: (nodeId: string) => string | undefined;
 
   /** Whether a seat runs in an environment guest (its harness is a local viewer of a guest's agent): a scope on this
    *  host would hold only the viewer, so a limit can't be applied (#3253). `session` is the seat's session name, for a
@@ -895,6 +990,52 @@ export class TmuxAdapter {
     return null;
   }
 
+  /** #80: the rig slice a seat's new scope goes beneath, or why its rig's grouping can't be used; undefined when the
+   *  seat's rig doesn't group its seats (it then launches exactly as before). */
+  private seatGrouping(nodeId: string | undefined): { slice: string } | { notApplied: string } | undefined {
+    if (!nodeId || !this.seatSliceRig) return undefined;
+    let rig: string | undefined;
+    try { rig = this.seatSliceRig(nodeId); }
+    catch (error) { return { notApplied: `the rig's seat_slice could not be read (${(error as Error).message})` }; }
+    if (rig === undefined) return undefined;
+    const slice = rigSeatSlice(rig);
+    return slice.kind === "slice" ? { slice: slice.name } : { notApplied: slice.reason };
+  }
+
+  /** #80: one launch's grouping: the rig slice its scope tries first (undefined when the seat's rig doesn't group, or once
+   *  grouping is not applied), and how that launch reports grouping not applied (a warning, and the slice is dropped). A
+   *  retry after a grouped start failed (`notices.groupingFailed`) reports it and takes the ungrouped path. */
+  private launchGrouping(nodeId: string | undefined, notices: ScopeNotices | undefined, warnings: string[]):
+    { slice: string | undefined; notApplied: (reason: string) => void } {
+    const grouping: { slice: string | undefined; notApplied: (reason: string) => void } = {
+      slice: undefined,
+      notApplied: (reason) => {
+        const line = groupingNotAppliedLine(reason);
+        warnings.push(line);
+        console.warn(`[seat launch] ${line}`);
+        grouping.slice = undefined;
+      },
+    };
+    const found = notices?.groupingFailed ? { notApplied: notices.groupingFailed } : this.seatGrouping(nodeId);
+    if (found && "slice" in found) grouping.slice = found.slice;
+    else if (found) grouping.notApplied(found.notApplied);
+    return grouping;
+  }
+
+  /** A limited seat's scope: beneath the rig's slice when its rig groups its seats and that scope can be made, else the
+   *  ungrouped scope, checked exactly as without grouping (#80: grouping adds no refusal and keeps every limit). */
+  private async seatScopeGrouped(limits: SeatProcessLimits, seatEnv: Record<string, string>, policy: SeatLaunchPolicy | Error | undefined,
+    grouping: { slice: string | undefined; notApplied: (reason: string) => void }):
+    Promise<{ ok: true; prefix: string[]; grouped: boolean } | { ok: false; problem: SeatProcessLimitsProblem }> {
+    if (grouping.slice) {
+      const outcome = await this.seatScope(limits, seatEnv, policy, grouping.slice);
+      if (outcome.ok) return { ...outcome, grouped: true };
+      grouping.notApplied(outcome.problem.reason);
+    }
+    const outcome = await this.seatScope(limits, seatEnv, policy);
+    return outcome.ok ? { ...outcome, grouped: false } : outcome;
+  }
+
   /** systemd-run, systemctl and timeout, resolved once from the daemon's PATH, or why they can't be. */
   private seatScopeTools(): SeatScopeTools | { problem: SeatProcessLimitsProblem } {
     const systemdRun = this.resolveExecutable("systemd-run");
@@ -915,12 +1056,15 @@ export class TmuxAdapter {
    *  the tmux server stays where it is, and only this seat's processes are under the limits (#3253). systemd-run
    *  registers itself in the new scope and then execs the command, so the pane's process is the seat's. Or why it
    *  can't, classified: never a silent start without the limit. */
-  private async seatScope(limits: SeatProcessLimits, seatEnv: Record<string, string>, policy: SeatLaunchPolicy | Error | undefined):
+  private async seatScope(limits: SeatProcessLimits, seatEnv: Record<string, string>, policy: SeatLaunchPolicy | Error | undefined,
+    slice: string = SEAT_SCOPE_SLICE):
     Promise<{ ok: true; prefix: string[] } | { ok: false; problem: SeatProcessLimitsProblem }> {
     const requested = { ...limits };
     const fail = (problem: SeatProcessLimitsProblem) => ({ ok: false as const, problem: { ...problem, requested } });
+    // The status of a seat's limit (readSeatProcessLimits) reads only what the ungrouped scope showed: a rig slice that
+    // can't be used (#80) falls back to that scope and says nothing of the limit.
     const positive = (problem: SeatProcessLimitsProblem) => {
-      if (problem.kind === "unsupported") this.seatScopeLastPositive = { at: Date.now(), problem, probed: limits };
+      if (problem.kind === "unsupported" && slice === SEAT_SCOPE_SLICE) this.seatScopeLastPositive = { at: Date.now(), problem, probed: limits };
       return fail(problem);
     };
     const fixed = this.seatScopeStaticProblem(policy, seatEnv.OPENRIG_NODE_ID, seatEnv.OPENRIG_SESSION_NAME);
@@ -930,7 +1074,7 @@ export class TmuxAdapter {
     const runtimeDir = this.scopeRuntimeDir()!;
     // A systemd-run that changed since (another PATH, an upgrade) is proven again, and so is each pair of limits: a
     // memory limit is never taken as proven by a scope that had only the task limit.
-    const provenKey = `${tools.systemdRun}\0${limits.tasksMax ?? "-"}\0${limits.memoryMax ?? "-"}`;
+    const provenKey = `${tools.systemdRun}\0${limits.tasksMax ?? "-"}\0${limits.memoryMax ?? "-"}\0${slice}`;
     const probeKey = `probe:${provenKey}`;
     for (const key of ["bus", probeKey]) {
       const failed = this.seatScopeFailedAt.get(key);
@@ -954,7 +1098,7 @@ export class TmuxAdapter {
     this.seatScopeFailedAt.delete("bus");
     let opts = this.seatScopeProven.get(provenKey);
     if (!opts) {
-      const proven = await this.proveSeatScope(runtimeDir, limits, tools);
+      const proven = await this.proveSeatScope(runtimeDir, limits, tools, slice);
       if (!proven.ok) return remember(probeKey, proven.problem);
       opts = proven.opts;
       this.seatScopeProven.set(provenKey, opts);
@@ -965,7 +1109,7 @@ export class TmuxAdapter {
     // Unit names take ASCII letters, digits and ":-_.\\"; an "@" would read as a template instance.
     const unit = `openrig-seat-${name.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 120)}-${randomUUID().slice(0, 8)}`;
     return { ok: true, prefix: [...seatScopeBusEnv(runtimeDir),
-      ...seatScopeArgv(opts, unit, `OpenRig seat ${name}`, limits, tools.systemdRun), "--"] };
+      ...seatScopeArgv(opts, unit, `OpenRig seat ${name}`, limits, tools.systemdRun, slice), "--"] };
   }
 
   /** One throwaway scope with the seat's own options, whose command prints the pids.max of its own cgroup (and, with
@@ -973,10 +1117,15 @@ export class TmuxAdapter {
    *  requested value. Options this systemd lacks are dropped from its stderr, as for the server's scope. A pids.max or
    *  memory.max that is another value (e.g. "max": TasksMax or MemoryMax= accepted but the controller not delegated) is a
    *  positive inability; an empty result or an error not recognized is unverified. */
-  private async proveSeatScope(runtimeDir: string, limits: SeatProcessLimits, tools: SeatScopeTools):
+  private async proveSeatScope(runtimeDir: string, limits: SeatProcessLimits, tools: SeatScopeTools,
+    slice: string = SEAT_SCOPE_SLICE):
     Promise<{ ok: true; opts: { literal: boolean; oomPolicy: boolean } } | { ok: false; problem: SeatProcessLimitsProblem }> {
     const opts = { literal: true, oomPolicy: true };
     const tasksMax = limits.tasksMax;
+    // #80: a scope with no limit (a grouped seat without process_limits) proves only its placement: its own cgroup path.
+    const unlimited = tasksMax === undefined && limits.memoryMax === undefined;
+    const readOwnCgroup = 'p=; while IFS= read -r l; do case $l in 0::*) p=${l#0::};; esac; done < /proc/self/cgroup; ' +
+      'if [ -z "$p" ]; then printf "nocgroup2\\n"; else printf "%s\\n" "$p"; fi';
     // Shell builtins only: no fork inside the scope, so even TasksMax=1 can be proven (the probe is the scope's one task).
     const readOwnPidsMax = 'p=; while IFS= read -r l; do case $l in 0::*) p=${l#0::};; esac; done < /proc/self/cgroup; ' +
       'if [ -z "$p" ]; then printf "nocgroup2\\n"; elif [ ! -e "/sys/fs/cgroup$p/pids.max" ]; then printf "nopids\\n"; ' +
@@ -993,10 +1142,11 @@ export class TmuxAdapter {
       'fi';
     for (;;) {
       let out: string;
+      const probeUnit = `openrig-seat-probe-${randomUUID().slice(0, 8)}`;
       try {
         out = await this.exec(posixJoinArgv([...seatScopeBusEnv(runtimeDir), tools.timeout, "10",
-          ...seatScopeArgv(opts, `openrig-seat-probe-${randomUUID().slice(0, 8)}`, "OpenRig seat scope probe", limits, tools.systemdRun),
-          "--", "/bin/sh", "-c", limits.memoryMax === undefined ? readOwnPidsMax : readOwnLimits]));
+          ...seatScopeArgv(opts, probeUnit, "OpenRig seat scope probe", limits, tools.systemdRun, slice),
+          "--", "/bin/sh", "-c", unlimited ? readOwnCgroup : limits.memoryMax === undefined ? readOwnPidsMax : readOwnLimits]));
       } catch (error) {
         const stderr = execStderrText(error);
         if (opts.literal && NO_EXPAND_ENVIRONMENT.test(stderr)) { opts.literal = false; continue; }
@@ -1014,6 +1164,15 @@ export class TmuxAdapter {
         return { ok: false, problem: classifyScopeFailure(error, "a throwaway seat scope") };
       }
       const got = out.trim();
+      if (unlimited) {
+        if (got === "nocgroup2") return { ok: false, problem: { kind: "unsupported", reason: NO_CGROUP2 } };
+        // systemd nests a dashed slice under its parent: the scope is <...>/openrigseats.slice/<slice>/<unit>.scope.
+        const placed = `/${SEAT_SCOPE_SLICE}/${slice}/${probeUnit}.scope`;
+        if (got.endsWith(placed)) return { ok: true, opts };
+        return { ok: false, problem: { kind: got ? "unsupported" : "unverified",
+          reason: got ? `a throwaway seat scope ran in "${got.slice(0, 160)}", not beneath ${slice}`
+            : "a throwaway seat scope read no cgroup path" } };
+      }
       if (limits.memoryMax !== undefined) {
         const problem = scopeProbeProblem(got, limits);
         return problem ? { ok: false, problem } : { ok: true, opts };
@@ -1198,18 +1357,35 @@ export class TmuxAdapter {
       warnings.push(noticeLine(notice));
       limited = false;
     };
+    // #80: a seat whose rig groups its seats tries a scope beneath the rig's slice first. Where that can't be made, it
+    // takes today's path (the ungrouped scope of a seat with a limit, the plain launch of one without), with a warning:
+    // grouping never refuses a launch, skips a limit check or drops a limit.
+    const grouping = this.launchGrouping(seatEnv.OPENRIG_NODE_ID, notices, warnings);
+    const groupingNotApplied = grouping.notApplied;
+    const recoverWithoutScope = (problem: SeatProcessLimitsProblem) => {
+      notApplied(problem);
+      if (grouping.slice) groupingNotApplied("the seat's limit could not be applied, so the recovery goes on without a scope");
+    };
+    let grouped = false;
     if (lookup) {
-      if ("invalid" in lookup) notApplied({ kind: "invalid", reason: lookup.invalid });
-      else if (notices?.failedStart) notApplied({ ...notices.failedStart, requested: { ...lookup.limits } });
+      if ("invalid" in lookup) recoverWithoutScope({ kind: "invalid", reason: lookup.invalid });
+      else if (notices?.failedStart) recoverWithoutScope({ ...notices.failedStart, requested: { ...lookup.limits } });
       else {
-        const outcome = await this.seatScope(lookup.limits, seatEnv, policy);
-        if (outcome.ok) { seatScope = outcome.prefix; limited = true; }
+        const outcome = await this.seatScopeGrouped(lookup.limits, seatEnv, policy, grouping);
+        if (outcome.ok) { seatScope = outcome.prefix; limited = true; grouped = outcome.grouped; }
         else notApplied(outcome.problem);
       }
+    } else if (grouping.slice) {
+      // A seat without a limit gets a scope with none, beneath the rig's slice.
+      const outcome = await this.seatScope({}, seatEnv, policy, grouping.slice);
+      if (outcome.ok) { seatScope = outcome.prefix; grouped = true; }
+      else groupingNotApplied(outcome.problem.reason);
     }
+    const groupedSlice = grouped ? grouping.slice : undefined;
     if (!policy || !seatEnv.OPENRIG_NODE_ID) return null;
     if (!(policy instanceof Error) && policy.inheritTmuxEnvironment) {
       if (limited) notApplied({ kind: "setup", reason: INHERIT_TMUX_ENVIRONMENT_REASON, requested: { ...(lookup as { limits: SeatProcessLimits }).limits } });
+      else if (grouped) groupingNotApplied(INHERIT_TMUX_ENVIRONMENT_REASON);
       return null;
     }
     try {
@@ -1230,10 +1406,12 @@ export class TmuxAdapter {
         } catch { /* unknown version: keep the original readback */ }
       }
       // tmux normally copies these client values from the daemon on new-session.
-      // Read its configured names, but never reuse values stored on the server.
+      // Read its configured names, but never reuse values stored on the server, and, as the tmux client never has
+      // them, never copy the daemon's own credentials.
       const updated = (await this.run(["tmux", "show-options", "-gv", "update-environment"]))
         .trim().split(/\s+/).filter(key => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key));
-      const baseline = { ...Object.fromEntries(updated.map(key => [key, process.env[key]])), ...policy.env };
+      const fromDaemon = withoutTmuxCredentialEnv(Object.fromEntries(updated.map(key => [key, process.env[key]])));
+      const baseline = { ...fromDaemon, ...policy.env };
       removeParentSessionEnv(baseline);
       // A seat's own value (its env:, a one-off name, or a name in update-environment) wins over the runtime directory.
       const selected: Record<string, string | undefined> = { ...baseline, ...seatEnv };
@@ -1256,15 +1434,22 @@ export class TmuxAdapter {
       const restore = seatScope.length ? [...scopeMarkArgv(marker!), ...restoreEnvArgv({
         DBUS_SESSION_BUS_ADDRESS: selected.DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR: selected.XDG_RUNTIME_DIR })] : [];
       if (notices) {
-        notices.capped = seatScope.length > 0;
-        if (marker) { notices.marker = marker; notices.requested = { ...(lookup as { limits: SeatProcessLimits }).limits }; }
+        notices.capped = limited && seatScope.length > 0;
+        if (marker) {
+          notices.marker = marker;
+          notices.replacement = { command, shell };
+        }
+        if (limited && marker) notices.requested = { ...(lookup as { limits: SeatProcessLimits }).limits };
+        if (groupedSlice) notices.groupedSlice = groupedSlice;
       }
       return ["/bin/sh", "-c", reset, "sh", file, ...seatScope, ...restore, shell, ...(command ? ["-c", command] : ["-l"])];
     } catch (error) {
+      const reason = `the scoped launch environment failed: ${(error as Error).message}`;
       if (limited) {
-        notApplied({ kind: "unverified", reason: `the scoped launch environment failed: ${(error as Error).message}`,
+        notApplied({ kind: "unverified", reason,
           requested: { ...(lookup as { limits: SeatProcessLimits }).limits } });
       }
+      if (grouped) groupingNotApplied(reason);
       // Keep the working launch, with a diagnostic; this option is not a new admission gate.
       const warning = "Scoped tmux environment unavailable; retaining the previous environment for this launch.";
       warnings.push(warning);
@@ -1273,25 +1458,41 @@ export class TmuxAdapter {
     }
   }
 
-  /** A bare-pane respawn that keeps the seat's limit (a restart in place whose process reads back under it, #3253): the
-   *  command runs as the pane's default shell would run it, inside a new seat scope, with the bus and runtime directory
-   *  the pane would get from tmux. Recovery only: where the scope can't be made, the respawn goes on without it. */
+  /** A bare-pane respawn that keeps the seat's limit (a restart in place whose process reads back under it, #3253), and
+   *  (#80) puts the seat beneath its rig's slice when the rig groups its seats, with or without a limit: the command runs
+   *  as the pane's default shell would run it, inside a new seat scope, with the bus and runtime directory the pane would
+   *  get from tmux. Recovery only: where the scope can't be made, the respawn goes on without it (or ungrouped), with a
+   *  warning. `keepLimit` false: only the grouping (the seat's limit is not kept by this respawn). */
   private async keptScopeCommand(nodeId: string, pane: string, command: string | undefined, warnings: string[],
-    notices: ScopeNotices): Promise<string[] | null> {
-    const lookup = this.seatLimitsLookup(nodeId);
-    if (!lookup) return null;
+    notices: ScopeNotices, keepLimit = true): Promise<string[] | null> {
+    const lookup = keepLimit ? this.seatLimitsLookup(nodeId) : undefined;
+    const grouping = this.launchGrouping(nodeId, notices, warnings);
+    if (!lookup && !grouping.slice) return null;
     const notApplied = (problem: SeatProcessLimitsProblem): null => {
       const notice = notAppliedNotice(problem);
       notices.processLimits = notice;
       notices.capped = false;
       warnings.push(noticeLine(notice));
+      if (grouping.slice) grouping.notApplied("the seat's limit was not kept, so the respawn goes on without a scope");
       return null;
     };
-    if ("invalid" in lookup) return notApplied({ kind: "invalid", reason: lookup.invalid });
-    const requested = { ...lookup.limits };
-    if (notices.failedStart) return notApplied({ ...notices.failedStart, requested });
-    const outcome = await this.seatScope(lookup.limits, { OPENRIG_NODE_ID: nodeId }, this.readLaunchPolicy());
-    if (!outcome.ok) return notApplied(outcome.problem);
+    if (lookup && "invalid" in lookup) return notApplied({ kind: "invalid", reason: lookup.invalid });
+    const requested = lookup ? { ...lookup.limits } : undefined;
+    if (requested && notices.failedStart) return notApplied({ ...notices.failedStart, requested });
+    const policy = this.readLaunchPolicy();
+    let prefix: string[];
+    let grouped: boolean;
+    if (lookup) {
+      const outcome = await this.seatScopeGrouped(lookup.limits, { OPENRIG_NODE_ID: nodeId }, policy, grouping);
+      if (!outcome.ok) return notApplied(outcome.problem);
+      prefix = outcome.prefix;
+      grouped = outcome.grouped;
+    } else {
+      const outcome = await this.seatScope({}, { OPENRIG_NODE_ID: nodeId }, policy, grouping.slice);
+      if (!outcome.ok) { grouping.notApplied(outcome.problem.reason); return null; }
+      prefix = outcome.prefix;
+      grouped = true;
+    }
     try {
       if (!command) throw new Error("a kept scope needs the respawn's command");
       const shell = await this.getDefaultShell();
@@ -1301,12 +1502,16 @@ export class TmuxAdapter {
         XDG_RUNTIME_DIR: await this.paneStartEnv(pane, "XDG_RUNTIME_DIR"),
       });
       const marker = await this.scopeMarker();
-      notices.capped = true;
+      notices.capped = requested !== undefined;
       notices.marker = marker;
-      notices.requested = requested;
-      return [...outcome.prefix, ...scopeMarkArgv(marker), ...restore, shell, "-c", command];
+      if (requested) notices.requested = requested;
+      if (grouped && grouping.slice) notices.groupedSlice = grouping.slice;
+      return [...prefix, ...scopeMarkArgv(marker), ...restore, shell, "-c", command];
     } catch (error) {
-      return notApplied({ kind: "unverified", reason: `the kept scope's launch could not be prepared: ${(error as Error).message}`, requested });
+      const reason = `the kept scope's launch could not be prepared: ${(error as Error).message}`;
+      if (requested) return notApplied({ kind: "unverified", reason, requested });
+      grouping.notApplied(reason);
+      return null;
     }
   }
 
@@ -1333,11 +1538,15 @@ export class TmuxAdapter {
    *  limit. A recovery runs the command again without the limit only when it failed before the command started; when
    *  the start can't be told, it goes on with an `unknown` notice and runs nothing again. Null: the launch stands. */
   private async scopeStartOutcome(pane: string | null, mode: ProcessLimitsMode | undefined, notices: ScopeNotices,
-    warnings: string[]): Promise<{ refuse: SeatProcessLimitsProblem } | { retryUncapped: SeatProcessLimitsProblem } | null> {
+    warnings: string[]): Promise<{ refuse: SeatProcessLimitsProblem } | { retryUncapped: SeatProcessLimitsProblem }
+      | { retryUngrouped: string } | null> {
     // No pane to watch: whether its command started can't be told.
     const start = pane ? await this.seatScopeStart(pane, notices.marker) : "unknown";
     if (!pane && notices.marker) await this.fileOps.unlink(notices.marker).catch(() => {});
     if (start === "started") return null;
+    // #80: a scope beneath the rig's slice that systemd-run could not make after the check passed: the launch starts
+    // again in the ungrouped scope, with its limit, checked as without grouping; never refused for the grouping.
+    if (start === "failed_before_command" && notices.groupedSlice) return { retryUngrouped: GROUPED_START_FAILED };
     const requested = notices.requested ? { requested: { ...notices.requested } } : {};
     const failedBefore = "the seat's scope did not start: its pane's command exited before entering it";
     if (mode !== "recovery") {
@@ -1366,6 +1575,36 @@ export class TmuxAdapter {
     return null;
   }
 
+  /** #80: after a launch of a seat without a limit made its pane in a scope beneath the rig's slice: the reason to start
+   *  it again on the plain path when systemd-run failed before the seat's command started; else null (the launch
+   *  stands, with a warning when where it runs can't be told; nothing is run again). Never a refusal. */
+  private async groupedStartOutcome(pane: string | null, notices: ScopeNotices, warnings: string[]): Promise<string | null> {
+    const start = pane ? await this.seatScopeStart(pane, notices.marker) : "unknown";
+    if (!pane && notices.marker) await this.fileOps.unlink(notices.marker).catch(() => {});
+    if (start === "started" || start === "ran_and_ended") return null;
+    if (start === "failed_before_command") return GROUPED_START_FAILED;
+    const line = "seat_slice requested; whether the seat runs beneath the rig's slice is unknown (" +
+      (start === "ran_unconfirmed" ? "its command started, but its process was not seen in the scope in time"
+        : "the scope's start was not confirmed in time") + "); the seat was not started again";
+    warnings.push(line);
+    console.warn(`[seat launch] ${line}`);
+    return null;
+  }
+
+  /** #3315: told what each classified probe of this adapter's server showed (reachable, or the no-server/socket
+   *  diagnostic). The daemon records only changes (terminal-server-reachability.ts); an observer error never changes
+   *  the probe's own result. */
+  serverObserver?: (observation: TerminalServerObservation, startedIn?: number) => void;
+  /** #3315: the epoch of this adapter's server record, read when a classified probe starts and handed back with its
+   *  observation, so a probe that finishes after a newer loss or return can't overwrite it. */
+  serverEpoch?: () => number;
+  private readServerEpoch(): number | undefined {
+    try { return this.serverEpoch?.(); } catch { return undefined; }
+  }
+  private noteServer(observation: TerminalServerObservation, startedIn?: number): void {
+    try { this.serverObserver?.(observation, startedIn); } catch { /* reporting only */ }
+  }
+
   private inputGuard?: SeatDeliveryGuard;
   get deliveryGuard(): SeatDeliveryGuard | undefined { return this.inputGuard; }
   set deliveryGuard(guard: SeatDeliveryGuard | undefined) {
@@ -1377,7 +1616,7 @@ export class TmuxAdapter {
       if (probe.state !== "present") return false;
       const panes = await this.listPanes(target.session);
       return panes.length === 1 && panes[0]!.id === target.pane && await this.isPaneDead(target.pane);
-    }, target => this.lastClientActivity(target.session));
+    }, target => this.lastClientActivity(target.session), target => this.cancelPaneMode(target.session));
   }
 
   /** When a writable tmux client attached to this session last had activity (epoch ms, whole seconds), or null when no
@@ -1532,6 +1771,12 @@ export class TmuxAdapter {
   private readonly serverArgs: readonly string[];
   /** #2710: the "no scope tried" reason is logged once per adapter, not at every server start. */
   private scopeSkipLogged = false;
+  /** #3253: a server start in progress, so concurrent callers wait for it, the global environment's bus included. */
+  private serverStarting?: Promise<TmuxResult>;
+  /** #3253: the server may still hold the unusable bus in its global environment (this adapter's start ran past its
+   *  wait or failed to give the bus back, or an earlier daemon process stopped before giving it back): the next
+   *  startServer that finds it up gives it back first. True at first on Linux, so a restarted daemon checks once. */
+  private sessionBusRestorePending = process.platform === "linux";
 
   /** Prefix one adapter-owned tmux invocation, including its chained commands.
    * The daemon's explicit server wins over an inherited TMUX or wrapper socket. */
@@ -1560,9 +1805,14 @@ export class TmuxAdapter {
    */
   private async runEnvironmentCommand(argv: string[], legacy?: string, startServer = false): Promise<string> {
     const body = (legacy ?? posixJoinArgv(argv)).slice("tmux ".length) + "\n";
+    // #3253: on Linux, a launch that may start the server waits for a start under way, which gives the panes the session
+    // bus back before it settles: a pane made before that would keep the unusable address for its whole life. Checked
+    // once the private config is written, right before the client runs, so a start another caller began meanwhile counts.
+    const waitForStart = startServer && process.platform === "linux";
     const source = async (startFirst: boolean): Promise<string> => {
       const file = this.fileOps.tmpName();
       await this.fileOps.writeFile(file, body, { mode: 0o600, flag: "wx" });
+      if (waitForStart && this.serverStarting) await this.serverStarting;
       try {
         const output = await this.run(["tmux", ...(startFirst ? ["start-server", ";"] : []), "source-file", file]);
         await this.fileOps.unlink(file).catch(() => {});
@@ -1573,9 +1823,13 @@ export class TmuxAdapter {
         throw error;
       }
     };
-    if (!startServer || !this.userScopePossible()) return source(startServer);
-    // #2710: `start-server` would start a missing server in the daemon's cgroup. Try on the running server first;
-    // only when there is none, start it as startServer does (in the user scope) and run the command as before.
+    if (!startServer || process.platform !== "linux") return source(startServer);
+    // #2710, #3253: on Linux, `start-server` would start a missing server outside a user scope and with the daemon's
+    // session bus in its own process. Try on the running server first; only when there is none, start it as startServer
+    // does (in the user scope where one can be made, without a session bus) and run the command as before. While the bus
+    // may still be owed (this daemon's first launch, as after a restart, or a give-back that failed), startServer runs
+    // first, once, so the server's global environment is checked before this pane takes it.
+    if (this.sessionBusRestorePending) await this.startServer();
     try {
       return await source(false);
     } catch (error) {
@@ -1592,6 +1846,11 @@ export class TmuxAdapter {
 
   /** Start an empty native terminal server, without inventing a seat/session. */
   async startServer(): Promise<TmuxResult> {
+    this.serverStarting ??= this.startServerOnce().finally(() => { this.serverStarting = undefined; });
+    return this.serverStarting;
+  }
+
+  private async startServerOnce(): Promise<TmuxResult> {
     const probeName = `openrig-startup-${randomUUID()}`;
     const serverUp = async () => (await this.probeSession(probeName)).state !== "transport_unavailable";
     const awaitServer = async () => {
@@ -1602,11 +1861,12 @@ export class TmuxAdapter {
       return false;
     };
     try {
-      if (await serverUp()) return { ok: true };
+      if (await serverUp()) return this.sessionBusRestorePending ? await this.restoreSessionBusForPanes() : { ok: true };
       // #2710: on Linux, the server (and with it every seat) goes into a transient systemd --user scope of its own,
       // so stopping or restarting the daemon's unit no longer takes the seats with it. Any failure keeps the start below.
+      this.sessionBusRestorePending = process.platform === "linux";
       if (await this.startServerInUserScope()) {
-        if (await awaitServer()) return { ok: true };
+        if (await awaitServer()) return await this.restoreSessionBusForPanes();
         console.warn("[tmux] The systemd user scope was made but the seat terminal server did not answer in time; starting it in the daemon's cgroup as before.");
       }
       // tmux -D keeps an empty server alive. Stays on the shell-string path
@@ -1615,11 +1875,37 @@ export class TmuxAdapter {
       // Native socket ownership arbitrates
       // concurrent starts; the readback below, not shell exit, proves availability.
       await this.exec(this.onServer("tmux -D </dev/null >/dev/null 2>&1 &"));
-      if (await awaitServer()) return { ok: true };
+      if (await awaitServer()) return await this.restoreSessionBusForPanes();
       return { ok: false, code: "tmux_unavailable", message: "The terminal server did not become available. Check tmux and its socket permissions." };
     } catch (error) {
       return { ok: false, code: "tmux_unavailable", message: `Terminal server unavailable: ${(error as Error).message}` };
     }
+  }
+
+  /** #3253: the server this start made has no session bus in its own process (TMUX_SERVER_NO_SESSION_BUS), and tmux
+   *  copied that value into its global environment, which panes inherit. This gives the global environment the daemon's
+   *  value back (or unsets it, as before the start), so a pane keeps the real session bus. Only while the global still
+   *  holds OpenRig's own unusable address (TMUX_SERVER_SESSION_BUS), which only OpenRig's own starts set: a server
+   *  another program started, or a value set since, is left as it is. The read and the write are two commands: a
+   *  server-side check (`if-shell -F '#{==:#{DBUS_SESSION_BUS_ADDRESS},…}'`) reads the target
+   *  session's environment before the global one, so on a server that already has a session with its own address (a
+   *  retry) it would compare that one and leave the global as it is. The value goes in argv,
+   *  unlike the seat environment (runEnvironmentCommand): a bus address is not a credential, and it was in the global
+   *  environment before #3253 too. A failure is a warning, never a failed start, and the next startServer tries again.
+   *  Panes and jobs the person's tmux configuration makes while the server starts (before this runs) keep no bus. */
+  private async restoreSessionBusForPanes(): Promise<TmuxResult> {
+    if (process.platform !== "linux") return { ok: true };
+    const key = "DBUS_SESSION_BUS_ADDRESS";
+    const real = process.env[key];
+    try {
+      if ((await this.globalEnvironment())[key] === TMUX_SERVER_SESSION_BUS) {
+        await this.run(real === undefined ? ["tmux", "set-environment", "-gu", key] : ["tmux", "set-environment", "-g", key, real]);
+      }
+      this.sessionBusRestorePending = false;
+    } catch (error) {
+      console.warn(`[tmux] Could not give the new terminal server's panes the session bus back: ${(error as Error).message}`);
+    }
+    return { ok: true };
   }
 
   /** Linux only: run `tmux -D` as the command of a transient `systemd-run --user --scope`. systemd-run exits once the
@@ -1638,7 +1924,9 @@ export class TmuxAdapter {
       this.scopeSkipLogged = true;
       return fallback(unavailable);
     }
-    const server = TMUX_SERVER_LIMIT_PREFIX + posixJoinArgv(["tmux", ...this.serverArgs, "-D"]);
+    // #3253: systemd-run itself needs the session bus (it reaches the manager through it or the runtime directory);
+    // only the server inside the scope goes without.
+    const server = TMUX_SERVER_LIMIT_PREFIX + TMUX_SERVER_NO_SESSION_BUS + posixJoinArgv(["tmux", ...this.serverArgs, "-D"]);
     // systemd-run 254+ expands ${VAR} in the command's arguments (by default from 258, also for --scope): the
     // socket path must reach /bin/sh exactly as given, so expansion is turned off where the option exists.
     const scoped = (oomPolicy: boolean, literal: boolean) => posixJoinArgv(["systemd-run", "--user", "--scope",
@@ -1671,15 +1959,11 @@ export class TmuxAdapter {
     }
   }
 
-  /** Before a command that would start a missing server itself (new-session), start it the way startServer does (#2710),
-   *  so that first start also lands in the systemd user scope. Only where such a scope can exist; the caller's start stays. */
+  /** Before a command that would start a missing server itself (new-session), start it the way startServer does, so that
+   *  first start also lands in the systemd user scope where one can be made (#2710) and its server process gets no
+   *  session bus (#3253). Linux only, with or without a user scope; elsewhere the caller's start stays. */
   private async startServerBeforeImplicitStart(): Promise<void> {
-    if (this.userScopePossible()) await this.startServer();
-  }
-
-  /** Where startServer may put the server in a systemd user scope (#2710). */
-  private userScopePossible(): boolean {
-    return this.userScopeUnavailable() === null;
+    if (process.platform === "linux") await this.startServer();
   }
 
   /** Why no systemd user scope is tried, or null. Only the environment is read. The scope is for a daemon that is itself
@@ -1696,12 +1980,20 @@ export class TmuxAdapter {
   }
 
   async listSessions(): Promise<TmuxSession[]> {
+    const startedIn = this.readServerEpoch();
     try {
       const output = await this.run(["tmux", "list-sessions", "-F", SESSION_FORMAT],
         `tmux list-sessions -F "${SESSION_FORMAT}"`);
+      this.noteServer({ reachable: true }, startedIn);
       return parseLines(output, parseSessionLine);
     } catch (err) {
-      if (isNoServerError(err) || isTmuxTransportAbsentError(err)) return [];
+      // Classified from what tmux reported (its stderr when the exec kept it), as probeSession does: the wrapper's
+      // "Command failed:" line and stdout never decide it. Unknown and permission errors still throw the original.
+      const error = tmuxReportedError(err);
+      if (isNoServerError(error) || isTmuxTransportAbsentError(error)) {
+        this.noteServer({ reachable: false, cause: serverDiagnostic(error) }, startedIn);
+        return [];
+      }
       throw err;
     }
   }
@@ -1759,6 +2051,7 @@ export class TmuxAdapter {
    *   fail closed rather than treating a probe failure as an answer.
    */
   async probeSession(name: string): Promise<SessionProbe> {
+    const startedIn = this.readServerEpoch();
     try {
       // Use `tmux has-session` directly for reliable existence check — avoids
       // parsing format-string output from `list-sessions` which can fail when
@@ -1766,13 +2059,16 @@ export class TmuxAdapter {
       const target = `=${name}`; // canonical session name, never a prefix lookup
       await this.run(["tmux", "has-session", "-t", target],
         `tmux has-session -t ${shellQuote(target)}`);
+      this.noteServer({ reachable: true }, startedIn);
       return { state: "present" }; // exit 0 = session exists
     } catch (err) {
       const error = tmuxReportedError(err);
       if (isSessionAbsenceError(error)) {
+        this.noteServer({ reachable: true }, startedIn); // the server answered: the session is what is missing
         return { state: "absent" };
       }
       if (isNoServerError(error) || isTmuxTransportAbsentError(error)) {
+        this.noteServer({ reachable: false, cause: serverDiagnostic(error) }, startedIn);
         return { state: "transport_unavailable", cause: (error as Error).message };
       }
       throw err;
@@ -1887,7 +2183,7 @@ export class TmuxAdapter {
   }
 
   private async createSessionUnchecked(name: string, cwd?: string, env?: Record<string, string>,
-    launchOpts?: { processLimitsMode?: ProcessLimitsMode; failedStart?: SeatProcessLimitsProblem }): Promise<TmuxResult> {
+    launchOpts?: { processLimitsMode?: ProcessLimitsMode; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string }): Promise<TmuxResult> {
     // These are the daemon's resolved capture settings, not seat overrides.
     // An empty per-session value prevents the tmux server's inherited values
     // from pinning an old policy over config.json inside a newly launched seat.
@@ -1905,7 +2201,8 @@ export class TmuxAdapter {
     for (const [k, v] of Object.entries(seatEnv)) legacyParts.push("-e", tmuxConfigQuote(`${k}=${v}`));
     const warnings: string[] = [];
     let scopedCommand: string[] | null;
-    const notices: ScopeNotices = launchOpts?.failedStart ? { failedStart: launchOpts.failedStart } : {};
+    const notices: ScopeNotices = { ...(launchOpts?.failedStart ? { failedStart: launchOpts.failedStart } : {}),
+      ...(launchOpts?.groupingFailed ? { groupingFailed: launchOpts.groupingFailed } : {}) };
     try { scopedCommand = await this.scopedLaunchCommand(seatEnv, undefined, warnings, launchOpts?.processLimitsMode, notices); }
     catch (error) { if (error instanceof SeatProcessLimitsNotApplied) return processLimitsNotAppliedResult(error); throw error; }
     // The pane new-session itself made: an after-new-session hook may select another window. A capped launch also
@@ -1952,18 +2249,34 @@ export class TmuxAdapter {
     // never stops for the limit: when systemd-run fails after the check passed, the pane's command exits before
     // entering the scope, and the seat starts again without the limit, with the warning (in the same pane when tmux
     // kept it, else in a new session of the same name); when the start can't be told, nothing is run again.
+    const startAgain = async (more: { processLimitsMode?: ProcessLimitsMode; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string }) => {
+      const kept = await this.probeSession(name).catch(() => ({ state: "unknown" as const }));
+      if (kept.state !== "present") return this.createSessionUnchecked(name, cwd, env, more);
+      const replacement = notices.replacement;
+      const retried = await this.respawnPaneUnchecked(created, replacement?.command, {
+        ...(cwd != null ? { cwd } : {}), env: seatEnv, ...more,
+        ...(replacement ? { retryLoginShell: replacement.shell } : {}),
+      });
+      if (!retried.ok && retried.processLimits) {
+        return processLimitsNotAppliedResult(new SeatProcessLimitsNotApplied(retried.processLimits), await this.removeRefusedSession(name, made));
+      }
+      return retried;
+    };
+    const pane = /^%\d+$/.test(created) ? created : null;
     if (notices.capped) {
-      const outcome = await this.scopeStartOutcome(/^%\d+$/.test(created) ? created : null, launchOpts?.processLimitsMode, notices, warnings);
+      const outcome = await this.scopeStartOutcome(pane, launchOpts?.processLimitsMode, notices, warnings);
       if (outcome && "refuse" in outcome) {
         return processLimitsNotAppliedResult(new SeatProcessLimitsNotApplied(outcome.refuse), await this.removeRefusedSession(name, made));
       }
-      if (outcome) {
-        const failedStart = outcome.retryUncapped;
-        const kept = await this.probeSession(name).catch(() => ({ state: "unknown" as const }));
-        return kept.state === "present"
-          ? this.respawnPaneUnchecked(created, undefined, { ...(cwd != null ? { cwd } : {}), env: seatEnv,
-            processLimitsMode: "recovery", failedStart })
-          : this.createSessionUnchecked(name, cwd, env, { processLimitsMode: "recovery", failedStart });
+      // #80: the same launch mode, so the ungrouped scope is checked exactly as without grouping.
+      if (outcome && "retryUngrouped" in outcome) {
+        return startAgain({ ...(launchOpts?.processLimitsMode ? { processLimitsMode: launchOpts.processLimitsMode } : {}), groupingFailed: outcome.retryUngrouped });
+      }
+      if (outcome) return startAgain({ processLimitsMode: "recovery", failedStart: outcome.retryUncapped });
+    } else if (notices.groupedSlice) {
+      const groupingFailed = await this.groupedStartOutcome(pane, notices, warnings);
+      if (groupingFailed) {
+        return startAgain({ ...(launchOpts?.processLimitsMode ? { processLimitsMode: launchOpts.processLimitsMode } : {}), groupingFailed });
       }
     }
     // A tmux server started from a Claude Code session or Herdr pane hands
@@ -2036,7 +2349,7 @@ export class TmuxAdapter {
    * buffer leaks. Unique temp + buffer names per call keep parallel `rig up`
    * seats from colliding.
    */
-  async sendText(target: string, text: string, beforeInput?: () => void, options?: { bracketed?: boolean; beforePaste?: () => Promise<void> }): Promise<TmuxResult> {
+  async sendText(target: string, text: string, beforeInput?: () => void, options?: { bracketed?: boolean; beforePaste?: (pane: string) => Promise<void> }): Promise<TmuxResult> {
     return this.guardedInput(target, (pane, beforeWrite) => {
       const guard = this.deliveryGuard;
       const identity = this.freshManaged.get(target)?.nodeId ?? target;
@@ -2046,8 +2359,9 @@ export class TmuxAdapter {
         // checks pass; they then aren't run a second time.
         beforePaste: async () => {
           // This send's own checks can wait (a conversation lookup, an input capture), so they run first, and the
-          // guard's checks run last (#3076). A check that refuses leaves a leftover's record for the next delivery.
-          await options?.beforePaste?.();
+          // guard's checks run last (#3076). A check that refuses leaves a leftover's record for the next delivery. It is
+          // told the pane the text goes to (#3901).
+          await options?.beforePaste?.(pane);
           const checks = async () => { beforeWrite(); beforeInput?.(); };
           // The synchronous checks run again just before the key: the guard's re-read awaits after `checks`.
           const enter = async () => { beforeWrite(); beforeInput?.(); return (await this.sendKeysUnchecked(pane, ["Enter"])).ok; };
@@ -2115,6 +2429,30 @@ export class TmuxAdapter {
     return this.guardedInput(target, () => this.sendShellCommandUnchecked(target, command, beforeInput, options));
   }
 
+  /** The script sendShellCommand last staged a launch in, per target, with the line it typed to run it, kept after its
+   *  shell reads it until the next launch sent to that target replaces it (or goes inline and removes it). */
+  private readonly stagedLaunches = new Map<string, { path: string; typed: string; read: boolean }>();
+
+  /** Whether the shell in `target` has yet to read the launch sendShellCommand last staged there. The script removes
+   *  itself as its first step, so while it is still there the shell hasn't started the launch: a new pane's shell can
+   *  still be running its startup files, and its pane reads as an idle shell meanwhile. False when nothing was staged
+   *  for the target, or the script is gone or can't be read. */
+  stagedLaunchUnread(target: string): boolean {
+    const staged = this.stagedLaunches.get(target);
+    if (!staged || staged.read) return false;
+    try { if (statSync(staged.path).isFile()) return true; } catch { /* gone (the shell read it), or unreadable: no evidence */ }
+    staged.read = true;
+    return false;
+  }
+
+  /** The exact line sendShellCommand typed into `target` to run the launch it last staged there: `( . '<script>' )`,
+   *  `/bin/sh '<script>'` or the fish form. It names the script, unique to that launch, so it marks the line the pane's
+   *  shell read: output below the last place it shows came after the launch. Undefined when the last launch sent there
+   *  went inline (nothing staged), or none was sent. */
+  stagedLaunchTypedLine(target: string): string | undefined {
+    return this.stagedLaunches.get(target)?.typed;
+  }
+
   /** Stage or send a launch while leaving a consumed script's cleanup to the receiving shell. */
   private async sendShellCommandUnchecked(target: string, command: string, beforeInput: (() => void) | undefined, options: TmuxShellCommandOptions): Promise<TmuxResult> {
     const commandBytes = Buffer.byteLength(command, "utf8");
@@ -2151,6 +2489,7 @@ export class TmuxAdapter {
         await this.fileOps.writeFile(path, `/bin/rm -f -- ${shellQuote(path)} 2>/dev/null || command rm -f -- ${shellQuote(path)} || true\n${options.execInScript ? "exec " : ""}${command}\n`, { mode: 0o600, flag: "wx" });
         created = true;
       }
+      options.onInvocation?.(invocation);
       const text = await this.sendText(target, invocation, beforeInput);
       if (!text.ok) return text;
       const enter = await this.sendKeys(target, ["Enter"], beforeInput);
@@ -2164,6 +2503,7 @@ export class TmuxAdapter {
       }
       // The receiver now owns removal. Unlinking here races shell startup.
       created = false;
+      if (path) this.stagedLaunches.set(target, { path, typed: invocation, read: false }); else this.stagedLaunches.delete(target);
       return { ok: true };
     } catch (err) {
       return classifyWriteError(err);
@@ -2174,14 +2514,15 @@ export class TmuxAdapter {
     }
   }
 
-  async sendKeys(target: string, keys: string[], beforeInput?: () => void, options?: { beforeKeys?: () => Promise<void> }): Promise<TmuxResult> {
+  async sendKeys(target: string, keys: string[], beforeInput?: () => void, options?: { beforeKeys?: (pane: string) => Promise<void> }): Promise<TmuxResult> {
     return this.guardedInput(target, async (pane, beforeWrite) => {
       const identity = this.freshManaged.get(target)?.nodeId ?? target;
       const submit = keys.some(isSubmitKey);
       const check = async () => {
         // The caller's checks can wait (a conversation lookup), so they run first and the guard's input read runs
-        // last, as in sendText (#3076): input typed while they wait is seen, and a key is not sent onto it.
-        if (options?.beforeKeys) await options.beforeKeys();
+        // last, as in sendText (#3076): input typed while they wait is seen, and a key is not sent onto it. They are told
+        // the pane the keys go to (#3901).
+        if (options?.beforeKeys) await options.beforeKeys(pane);
         if (this.deliveryGuard?.needsInputCheck(identity)) await this.deliveryGuard.beforeInput(identity, submit);
       };
       await check();
@@ -2200,9 +2541,12 @@ export class TmuxAdapter {
   }
 
   private async sendKeysUnchecked(target: string, keys: string[]): Promise<TmuxResult> {
+    // Escaped here, at the one place a key argument becomes a tmux argument, so both transports read
+    // the same argv and neither can be the one that splits a key into two commands.
+    const sent = keys.map(escapeTmuxCommandSeparator);
     try {
-      await this.run(["tmux", "send-keys", "-t", target, ...keys],
-        `tmux send-keys -t ${shellQuote(target)} ${keys.map(shellQuote).join(" ")}`);
+      await this.run(["tmux", "send-keys", "-t", target, ...sent],
+        `tmux send-keys -t ${shellQuote(target)} ${sent.map(shellQuote).join(" ")}`);
       return { ok: true };
     } catch (err) {
       return classifyWriteError(err);
@@ -2310,12 +2654,11 @@ export class TmuxAdapter {
     if (this.deliveryGuard) {
       const result = await this.guardedInput(name, async (pane, beforeWrite, nodeId) => {
         // The session id and its server (pid and start time) in one read, so the effects below can be held to both.
-        const stdout = await this.run(["tmux", "display-message", "-p", "-t", pane, "#{session_id}|#{pid}|#{start_time}"],
-          `tmux display-message -p -t ${shellQuote(pane)} '#{session_id}|#{pid}|#{start_time}'`);
-        const [sessionId = "", pid = "", start = ""] = stdout.trim().split("|");
-        if (!/^\$\d+$/.test(sessionId) || !/^\d+$/.test(pid) || !/^\d+$/.test(start)) {
+        const terminal = await this.readPaneTerminal(pane);
+        if (!terminal) {
           return { ok: false, code: "guard_target_unknown", message: "Cannot establish immutable session identity; no session killed." };
         }
+        const { sessionId, server: { pid, start } } = terminal;
         if (nodeId) {
           const unproven = await this.unprovenSeatSession(name, sessionId, nodeId);
           if (unproven) return unproven;
@@ -2328,10 +2671,30 @@ export class TmuxAdapter {
         if (this.freshProbes.get(name) === pane && !this.deliveryGuard!.maybeTarget(name) && !this.deliveryGuard!.maybeTarget(pane)) return kill();
         return this.deliveryGuard!.input(this.freshManaged.get(name)?.nodeId ?? name, kill);
       }, true);
-      return beforeEffect ? { ...result, stopPhase } : result;
+      // #2940: a failure always says how far the stop got, so "no effect" can be proven without a checked stop.
+      return beforeEffect || !result.ok ? { ...result, stopPhase } : result;
     }
     if (beforeEffect) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard.", stopPhase };
-    return this.killSessionUnchecked(name);
+    const result = await this.killSessionUnchecked(name, undefined, phase => { stopPhase = phase; });
+    return result.ok ? result : { ...result, stopPhase };
+  }
+
+  /** The terminal a pane is in, in one read: its session's name and immutable id, and the tmux server holding it (pid and
+   *  start time). A failed read throws; an unparseable one is null. */
+  private async readPaneTerminal(pane: string): Promise<PaneTerminal | null> {
+    const format = "#{session_id}|#{pid}|#{start_time}|#{session_name}";
+    const stdout = await this.run(["tmux", "display-message", "-p", "-t", pane, format],
+      `tmux display-message -p -t ${shellQuote(pane)} '${format}'`);
+    const [sessionId = "", pid = "", start = "", ...name] = stdout.replace(/\r?\n$/, "").split("|");
+    if (!/^\$\d+$/.test(sessionId) || !/^\d+$/.test(pid) || !/^\d+$/.test(start)) return null;
+    return { sessionId, sessionName: name.join("|"), server: { pid, start } };
+  }
+
+  /** #3901: the terminal `pane` is in now (killSession's own identity read), or null when it can't be read. A caller holds
+   *  later effects on that pane to it: a replaced tmux server reuses session names and pane ids for other terminals, but
+   *  not its pid and start time. */
+  async paneTerminal(pane: string): Promise<PaneTerminal | null> {
+    try { return await this.readPaneTerminal(exactTarget(pane, "pane")); } catch { return null; }
   }
 
   /** The session a seat's stop would end is the seat's own: every session OpenRig creates for a seat carries its node's
@@ -2355,6 +2718,23 @@ export class TmuxAdapter {
       // On the daemon's own tmux server: a person's plain `tmux` can reach another server, and a namesake there.
       + `If it is this seat's, look first with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(`=${name}`)}\`, then stop it with `
       + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}`)}\` and run the command again.` };
+  }
+
+  /** A standby witness names the same pane on the same server, not merely a reusable pane id. */
+  async standbyPaneIdentity(target: { session: string; pane: string; nodeId: string }, dead: boolean): Promise<string | null> {
+    const { session, pane, nodeId } = target;
+    try {
+      const out = (await this.run(["tmux", "display-message", "-p", "-t", exactTarget(pane, "pane"),
+        "#{session_id}|#{pid}|#{start_time}|#{pane_id}|#{pane_dead}|#{session_name}|#{session_windows}|#{window_panes}"])).trim();
+      const [id, pid, start, foundPane, ended, name, windows, panes] = out.split("|");
+      if (!id || !/^\$\d+$/.test(id) || !pid || !/^\d+$/.test(pid) || !start || !/^\d+$/.test(start)
+        || foundPane !== pane || ended !== (dead ? "1" : "0") || name !== session || windows !== "1" || panes !== "1"
+        || await this.unprovenSeatSession(session, id, nodeId)) return null;
+      return `${id}|${pid}|${start}|${pane}`;
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      return null;
+    }
   }
 
   /** Keep effect checks outside command catches so a selection refusal retains its code and phase. */
@@ -2419,52 +2799,94 @@ export class TmuxAdapter {
     command?: string,
     opts?: { cwd?: string; env?: Record<string, string>; processLimitsMode?: ProcessLimitsMode;
       /** #3253: a bare respawn (no `env`) of this seat that keeps its limit in a new scope (seatProcessLimitsKeepPlan). */
-      keepLimitOf?: string },
+      keepLimitOf?: string;
+      /** #80: a bare respawn (no `env`) of this seat, which goes beneath its rig's slice when the rig groups its seats. */
+      groupSeatOf?: string;
+      /** #3328: launch metadata (`launchDirEnv`) for the replacement process, set with `-e` like `env`. Unlike `env`, it
+       *  doesn't make the respawn a seat launch: a bare respawn stays bare, and `keepLimitOf`/`groupSeatOf` keep their branch. */
+      launchEnv?: Record<string, string>;
+      /** Synchronize only OpenRig-owned names in a retained session before spawning its successor. */
+      seatEnvironment?: SeatEnvironmentReconciliation },
   ): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
+      const warnings: string[] = [];
+      if (opts?.seatEnvironment) {
+        const { pendingKeys, remove, set } = opts.seatEnvironment;
+        const { [SEAT_ENV_KEYS_VAR]: declaredMarker, ...values } = set;
+        const retryKeys = new Set(parseSeatEnvKeys(declaredMarker));
+        const write = async (key: string, effect: () => Promise<void>) => {
+          beforeWrite();
+          try { await effect(); }
+          catch (error) {
+            if (error instanceof DeliveryGuardError) throw error;
+            if (key !== SEAT_ENV_KEYS_VAR) retryKeys.add(key);
+            warnings.push(`Could not reconcile ${key} for ${paneTarget} before respawn.`);
+          }
+        };
+        if (pendingKeys !== undefined) {
+          // A failed final marker write still leaves the names changed below available for a later retry.
+          await write(SEAT_ENV_KEYS_VAR, () => this.setSessionEnv(pane, SEAT_ENV_KEYS_VAR, pendingKeys));
+        }
+        for (const key of remove) {
+          await write(key, () => this.unsetSessionEnv(pane, key, { beforeWrite }));
+        }
+        for (const [key, value] of Object.entries(values)) {
+          await write(key, () => this.setSessionEnv(pane, key, value));
+        }
+        if (declaredMarker !== undefined) {
+          await write(SEAT_ENV_KEYS_VAR, () => this.setSessionEnv(pane, SEAT_ENV_KEYS_VAR, [...retryKeys].join(",")));
+        }
+      }
       beforeWrite();
       const result = await this.respawnPaneUnchecked(pane, command, opts);
       const guard = this.deliveryGuard;
       const target = guard?.maybeTarget(paneTarget);
       if (result.ok && target && guard!.ownsLifecycle(target.nodeId)) guard!.noteFreshLifecyclePane(target.nodeId, pane);
-      return result;
+      return result.ok && warnings.length ? { ...result, warnings: [...warnings, ...(result.warnings ?? [])] } : result;
     }, false, "respawn");
   }
 
   private async respawnPaneUnchecked(paneTarget: string, command?: string,
     opts?: { cwd?: string; env?: Record<string, string>; processLimitsMode?: ProcessLimitsMode; keepLimitOf?: string;
-      failedStart?: SeatProcessLimitsProblem }): Promise<TmuxResult> {
+      groupSeatOf?: string; launchEnv?: Record<string, string>; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string;
+      retryLoginShell?: string }): Promise<TmuxResult> {
     const exact = exactTarget(paneTarget, "pane");
     const argv = ["tmux", "respawn-pane", "-t", exact];
     if (opts?.cwd != null) argv.push("-c", opts.cwd);
-    if (opts?.env) for (const [k, v] of Object.entries(opts.env)) argv.push("-e", `${k}=${v}`);
+    // Everything the replacement gets with -e. Only `env` chooses the scope branch below; a seat launch it selects exports
+    // all of it, because its `env -i` would otherwise drop the launchEnv values.
+    const paneEnv = opts?.env || opts?.launchEnv ? { ...opts.launchEnv, ...opts.env } : undefined;
+    if (paneEnv) for (const [k, v] of Object.entries(paneEnv)) argv.push("-e", `${k}=${v}`);
     const warnings: string[] = [];
     let scopedCommand: string[] | null;
-    const notices: ScopeNotices = opts?.failedStart ? { failedStart: opts.failedStart } : {};
+    const notices: ScopeNotices = { ...(opts?.failedStart ? { failedStart: opts.failedStart } : {}),
+      ...(opts?.groupingFailed ? { groupingFailed: opts.groupingFailed } : {}) };
+    // A bare respawn (no seat environment) keeps a limit with `keepLimitOf`, and joins the rig's slice with either.
+    const bareSeat = opts?.env ? undefined : opts?.keepLimitOf ?? opts?.groupSeatOf;
     try {
-      scopedCommand = opts?.keepLimitOf && !opts.env
-        ? await this.keptScopeCommand(opts.keepLimitOf, exact, command, warnings, notices)
-        : await this.scopedLaunchCommand(opts?.env ?? {}, command, warnings, opts?.processLimitsMode, notices);
+      scopedCommand = bareSeat
+        ? await this.keptScopeCommand(bareSeat, exact, command, warnings, notices, Boolean(opts?.keepLimitOf))
+        : await this.scopedLaunchCommand(opts?.env ? paneEnv! : {}, command, warnings, opts?.processLimitsMode, notices);
     } catch (error) { if (error instanceof SeatProcessLimitsNotApplied) return processLimitsNotAppliedResult(error); throw error; }
-    // Legacy commands remain one argument; the scoped wrapper executes directly before the user shell.
-    if (scopedCommand) argv.push(...scopedCommand);
-    else if (command != null && command.length > 0) argv.push(command);
-    const quote = opts?.env && Object.keys(opts.env).length ? tmuxConfigQuote : shellQuote;
+    // A configured command remains one argument for tmux's shell. An explicit login shell on retry
+    // replaces the failed wrapper even when the scoped launch environment could not be prepared.
+    const launchArgv = scopedCommand ?? (command ? [command] : opts?.retryLoginShell ? [opts.retryLoginShell, "-l"] : []);
+    argv.push(...launchArgv);
+    const quote = paneEnv && Object.keys(paneEnv).length ? tmuxConfigQuote : shellQuote;
     const legacyRespawn = ["tmux", "respawn-pane", "-t", quote(exact)];
     if (opts?.cwd != null) legacyRespawn.push("-c", quote(opts.cwd));
-    if (opts?.env) for (const [k, v] of Object.entries(opts.env)) legacyRespawn.push("-e", quote(`${k}=${v}`));
-    if (scopedCommand) legacyRespawn.push(...scopedCommand.map(quote));
-    else if (command != null && command.length > 0) legacyRespawn.push(quote(command));
+    if (paneEnv) for (const [k, v] of Object.entries(paneEnv)) legacyRespawn.push("-e", quote(`${k}=${v}`));
+    legacyRespawn.push(...launchArgv.map(quote));
     // The successor starts from the session environment: exclude inherited
     // parent-session identity there first (sessions made before this existed).
     // A failure here is a warning; the respawn goes ahead as it did before.
     try {
-      await this.excludeParentSessionEnv(exact, Object.keys(opts?.env ?? {}));
+      await this.excludeParentSessionEnv(exact, Object.keys(paneEnv ?? {}));
     } catch (err) {
       warnings.push(parentSessionEnvWarning(exact, err));
     }
     try {
-      if (opts?.env && Object.keys(opts.env).length) await this.runEnvironmentCommand(argv, legacyRespawn.join(" "));
+      if (paneEnv && Object.keys(paneEnv).length) await this.runEnvironmentCommand(argv, legacyRespawn.join(" "));
       else await this.run(argv, legacyRespawn.join(" "));
       // #3253: a capped respawn counts only once its scope is seen to start. A fresh one that isn't is refused (the pane
       // is not this launch's to remove). A recovery never stops for the limit, also when systemd-run fails at this
@@ -2474,7 +2896,11 @@ export class TmuxAdapter {
       if (notices.capped) {
         const outcome = await this.scopeStartOutcome(exact, opts?.keepLimitOf ? "recovery" : opts?.processLimitsMode, notices, warnings);
         if (outcome && "refuse" in outcome) return processLimitsNotAppliedResult(new SeatProcessLimitsNotApplied(outcome.refuse));
+        if (outcome && "retryUngrouped" in outcome) return this.respawnPaneUnchecked(paneTarget, command, { ...opts, groupingFailed: outcome.retryUngrouped });
         if (outcome) return this.respawnPaneUnchecked(paneTarget, command, { ...opts, failedStart: outcome.retryUncapped });
+      } else if (notices.groupedSlice) {
+        const groupingFailed = await this.groupedStartOutcome(exact, notices, warnings);
+        if (groupingFailed) return this.respawnPaneUnchecked(paneTarget, command, { ...opts, groupingFailed });
       }
       return this.launched(warnings, notices);
     } catch (err) {
@@ -2573,8 +2999,8 @@ export class TmuxAdapter {
   }
 
   /** Signal one process by pid. signalPaneProcess signals the pane's root, which in a shell-backed pane is
-   *  the shell, not the runtime running under it. Unix `kill`, like signalPaneProcess. */
-  async signalPid(pid: number, signal: "TERM" | "KILL"): Promise<TmuxResult> {
+   *  the shell, not the runtime running under it; signalPaneRuntime reaches the runtime. Unix `kill`, like signalPaneProcess. */
+  async signalPid(pid: number, signal: "TERM" | "HUP" | "KILL"): Promise<TmuxResult> {
     if (!Number.isInteger(pid) || pid <= 1) return { ok: false, code: "invalid_pid", message: `Refusing to signal pid ${pid}.` };
     try {
       await this.exec(`kill -${signal} ${pid}`);
@@ -2597,26 +3023,118 @@ export class TmuxAdapter {
     }
   }
 
-  /** Seat-handover cutover: signal the pane's foreground process (the retiree) — `TERM` for the graceful
-   *  exit-in-place, `KILL` for the bounded-timeout force fallback. Resolves the pane pid then `kill`s it;
-   *  an unresolvable pid is a structured, non-throwing failure.
+  /** Seat-handover cutover: signal the pane's ROOT process (`#{pane_pid}`): the retiree only when it is the pane's own
+   *  process; in a shell-backed pane it is the shell (#3901: signalPaneRuntime reaches the agent under it). `TERM` and
+   *  `KILL` for the pane-level stop, `HUP` to end a shell left at its prompt once its agent has exited. Resolves the pane
+   *  pid then `kill`s it; an unresolvable pid is a structured, non-throwing failure. `paneChanged` (#3901), when given,
+   *  is awaited after the pid read and before the `kill`: true refuses the signal (guard_target_changed), for a pane the
+   *  caller positively saw in another session or on another server than it first read it in. A caller that can't tell
+   *  answers false, and the signal goes with this method's own checks.
    *  Stays on the shell-string path deliberately: this is a Unix `kill`,
    *  not a multiplexer command (Windows needs taskkill — named follow-up). */
-  async signalPaneProcess(paneId: string, signal: "TERM" | "KILL"): Promise<TmuxResult> {
-    return this.guardedInput(paneId, (pane, beforeWrite) => this.signalPaneProcessUnchecked(pane, signal, beforeWrite));
+  async signalPaneProcess(paneId: string, signal: "TERM" | "HUP" | "KILL",
+    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness): Promise<TmuxResult> {
+    return this.guardedInput(paneId, (pane, beforeWrite) => this.signalPaneProcessUnchecked(pane, signal, beforeWrite, check));
   }
 
-  private async signalPaneProcessUnchecked(paneId: string, signal: "TERM" | "KILL", beforeWrite: () => void): Promise<TmuxResult> {
+  /** #3901: signal one process in a seat's pane (its agent, which in a shell-backed pane runs under the shell), through
+   *  the same guard as signalPaneProcess. The target resolves to the seat's own pane; `stillThatProcess` then re-reads,
+   *  for that pane, that the pid is still the process the caller observed (a reused pid, or another occupant, is refused);
+   *  the guard's synchronous check runs last, right before the `kill`. */
+  async signalPaneRuntime(paneTarget: string, pid: number, signal: "TERM" | "KILL",
+    stillThatProcess: (pane: string) => Promise<boolean>, onAttempt?: () => void): Promise<TmuxResult> {
+    return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
+      if (!await stillThatProcess(pane)) {
+        return { ok: false, code: "process_changed", message: `pid ${pid} is no longer the agent observed in pane ${pane}; nothing was signalled.` };
+      }
+      beforeWrite();
+      // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
+      onAttempt?.();
+      return this.signalPid(pid, signal);
+    });
+  }
+
+  private async signalPaneProcessUnchecked(paneId: string, signal: "TERM" | "HUP" | "KILL", beforeWrite: () => void,
+    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness): Promise<TmuxResult> {
     const pid = await this.getPanePid(paneId);
     if (pid == null) {
       return { ok: false, code: "pane_pid_unavailable", message: `Could not resolve the pane pid for "${paneId}".` };
     }
+    const standby = typeof check === "object" ? check : undefined;
+    const current = standby ? await this.observeStandbyProcesses(paneId) : null;
+    if (standby && (!current || current.pid !== pid || pid !== standby.processes.pid || current.startedAt !== standby.processes.startedAt
+      || current.rootGroup !== standby.processes.rootGroup
+      || (current.group !== standby.processes.group && current.group !== current.rootGroup))) {
+      return { ok: false, code: "standby_process_unconfirmed", message: "The selected standby runner could not be re-verified." };
+    }
+    const paneChanged = standby ? paneId !== standby.target.pane || await this.standbyPaneIdentity(standby.target, false) !== standby.identity
+      : typeof check === "function" && await check(paneId);
+    if (paneChanged) {
+      return { ok: false, code: "guard_target_changed", message: `Pane "${paneId}" is no longer in the tmux session and server it was first read in; nothing was signalled.` };
+    }
+    // This observation was accepted by the checks above and is what the signal uses: keep it for the exit check too.
+    if (current && standby?.observations && !standby.observations.includes(current)) standby.observations.push(current);
     try {
       beforeWrite();
-      await this.exec(`kill -${signal} ${pid}`);
+      if (current && signal !== "HUP") await this.signalForegroundGroup(current.group, signal);
+      if (!current || current.group !== current.rootGroup || signal === "HUP") await this.exec(`kill -${signal} ${pid}`);
       return { ok: true };
     } catch (err) {
       return classifyWriteError(err);
+    }
+  }
+
+  async standbyProcessCensus(panePid?: number): ReturnType<typeof readProcessTableCensusNow> {
+    const census = await readProcessTableCensusNow();
+    if (panePid !== undefined) {
+      const children = await readProcessChildrenNow(panePid);
+      if (children?.some(pid => !census.rows.some(row => row.pid === pid && row.ppid === panePid))) {
+        throw new Error("The pane's child processes could not all be observed.");
+      }
+    }
+    return census;
+  }
+
+  async observeStandbyProcesses(paneId: string): Promise<StandbyProcesses | null> {
+    const pid = await this.getPanePid(paneId);
+    if (pid === null || pid <= 1) return null;
+    const census = await this.standbyProcessCensus(pid).catch(() => null);
+    const root = census?.rows.find(row => row.pid === pid);
+    if (!census || census.permissionHiddenPids.length > 0 || !root || root.state === "Z"
+      || !Number.isSafeInteger(root.tpgid) || root.tpgid <= 1) return null;
+    const foreground = census.rows.filter(row => row.pgid === root.tpgid && row.state !== "Z");
+    if (!foreground.some(row => row.tpgid === root.tpgid)) return null;
+    const children = new Map<number, typeof census.rows>();
+    for (const row of census.rows) {
+      const siblings = children.get(row.ppid);
+      if (siblings) siblings.push(row);
+      else children.set(row.ppid, [row]);
+    }
+    // Follow PPIDs before signalling; after the shell exits only PID + start time still identifies an orphaned runner.
+    const members = new Map<number, string>();
+    const pending = [root, ...foreground];
+    for (const row of pending) {
+      if (members.has(row.pid)) continue;
+      members.set(row.pid, row.startedAt);
+      for (const child of children.get(row.pid) ?? []) pending.push(child);
+    }
+    return { pid, startedAt: root.startedAt, group: root.tpgid, rootGroup: root.pgid, members };
+  }
+
+  async standbyProcessesGone(processes: StandbyProcesses): Promise<boolean> {
+    const census = await this.standbyProcessCensus().catch(() => null);
+    return census !== null && census.permissionHiddenPids.length === 0 && !census.rows.some(row => row.state !== "Z"
+      && (row.pgid === processes.group || processes.members.get(row.pid) === row.startedAt
+        || (row.pid === processes.pid && row.startedAt === processes.startedAt)));
+  }
+
+  private async signalForegroundGroup(group: number, signal: "TERM" | "KILL"): Promise<void> {
+    try {
+      await this.exec(`kill -${signal} -${group}`);
+    } catch (err) {
+      // A group already gone (the graceful TERM took the runner with it) is not a failure; any other refusal is,
+      // since a runner may still be in it.
+      if (!/no such process/i.test(err instanceof Error ? err.message : String(err))) throw err;
     }
   }
 
@@ -2723,11 +3241,12 @@ export class TmuxAdapter {
   /** Remove one variable from a session's environment. Ordinary names inherit the server's value
    *  afterwards, if any. Credentials and the launching session's own identity are marked removed
    *  instead, so they cannot come back from the server's global environment. */
-  async unsetSessionEnv(session: string, key: string): Promise<void> {
+  async unsetSessionEnv(session: string, key: string, opts?: { beforeWrite?: () => void }): Promise<void> {
     if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) throw new Error("Invalid session environment key.");
     const target = exactTarget(session, "session");
     const mustNotInherit = isTmuxCredentialEnvKey(key) || parentSessionEnvKeys(await this.globalEnvironment()).includes(key);
     const flag = mustNotInherit ? "-r" : "-u";
+    opts?.beforeWrite?.();
     await this.run(["tmux", "set-environment", "-t", target, flag, key],
       `tmux set-environment -t ${shellQuote(target)} ${flag} ${shellQuote(key)}`);
   }
@@ -2938,11 +3457,15 @@ export class TmuxAdapter {
    * screen, NOT `-S -<lines>` scrollback: scrollback reintroduces the row drift
    * the absolute-paint seed exists to eliminate.
    */
-  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean }): Promise<string | null> {
+  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }): Promise<string | null> {
     const target = exactTarget(paneId, "pane");
+    const flags = [
+      ...(opts?.escapeSequences ? ["-e"] : []),
+      ...(opts?.joinWrappedLines ? ["-J"] : []),
+    ];
     try {
-      const output = await this.run(["tmux", "capture-pane", "-p", ...(opts?.escapeSequences ? ["-e"] : []), "-t", target],
-        `tmux capture-pane -p${opts?.escapeSequences ? " -e" : ""} -t ${shellQuote(target)}`);
+      const output = await this.run(["tmux", "capture-pane", "-p", ...flags, "-t", target],
+        ["tmux", "capture-pane", "-p", ...flags, "-t", shellQuote(target)].join(" "));
       return output || null;
     } catch {
       return null;

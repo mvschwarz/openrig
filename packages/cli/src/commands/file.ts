@@ -31,10 +31,19 @@ export function fileCommand(deps: FileCommandDeps = {}): Command {
   file
     .command("copy <src> <dst>")
     .description(
-      "Copy one file. <hostId>:<absolute-path> = remote (ssh registry entry); bare path = local; local files with a colon need the ./ prefix. Valid shapes: local→remote, remote→local, local→local. An existing destination is OVERWRITTEN — preview with --dry-run.",
+      "Copy a file or a folder. A folder source copies the folder itself; dir/, dir/. or . copies its contents. <hostId>:<absolute-path> = remote (ssh registry entry); bare path = local; local files with a colon need the ./ prefix. Valid shapes: local→remote, remote→local, local→local. An existing destination is OVERWRITTEN — preview with --dry-run.",
     )
     .option("--dry-run", "Print the exact planned transfer (src, dst, host, files/bytes) and move nothing")
     .option("--json", "JSON output for agents")
+    .addHelpText("after", `
+IPv6 targets:
+  Literal IPv6 addresses need GNU rsync. macOS's bundled openrsync does
+  not support IPv6 literals, even when bracketed.
+  With openrsync, configure an SSH Host alias in ~/.ssh/config:
+    Host ipv6-box
+      HostName 2001:db8::1
+  Register that alias as the SSH host's target (target: ipv6-box).
+`)
     .action(async (src: string, dst: string, opts: { dryRun?: boolean; json?: boolean }) => {
       const planned = planFileCopy(src, dst, { dryRun: opts.dryRun, registryLoader: deps.registryLoader });
       if (!planned.ok) {

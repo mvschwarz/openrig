@@ -59,12 +59,12 @@ echo "TRACE OK: work and topology"
 interface Run { killed: boolean; ms: number; stdout: string; stderr: string }
 
 // Run the hook as the harness does, killed at `outerMs` (both registrations' bound for refocus: 60 s).
-function hook(f: Fixture, event: string, session: string, extra: Record<string, string> = {}, outerMs = 60_000, promptId?: string): Promise<Run> {
+function hook(f: Fixture, event: string, session: string, extra: Record<string, string> = {}, outerMs = 60_000, promptId?: string, harness: "claude" | "codex" = "claude"): Promise<Run> {
   const transcript = join(f.root, `${session}.jsonl`);
   if (!existsSync(transcript)) writeFileSync(transcript, "");
   const started = Date.now();
   return new Promise((done) => {
-    const child = spawn("node", [HOOK, "--runtime", "claude"], {
+    const child = spawn("node", [HOOK, "--runtime", harness], {
       env: {
         PATH: `${f.bin}:${process.env.PATH}`, HOME: f.root, OPENRIG_HOME: f.home, OPENRIG_SESSION_NAME: SEAT,
         PYTHON: join(f.bin, "trace"), OPENRIG_REFOCUS_WORK_NODE: f.home, OPENRIG_WORKSPACE_ROOT: f.home,
@@ -78,7 +78,7 @@ function hook(f: Fixture, event: string, session: string, extra: Record<string, 
     child.stderr.on("data", (chunk) => { stderr += chunk; });
     const timer = setTimeout(() => { killed = true; child.kill("SIGKILL"); }, outerMs);
     child.on("close", () => { clearTimeout(timer); done({ killed, ms: Date.now() - started, stdout, stderr }); });
-    child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: session, transcript_path: transcript, prompt: "next", prompt_id: promptId }));
+    child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: session, transcript_path: transcript, prompt: "next", prompt_id: promptId, ...(harness === "codex" ? { turn_id: "continuing-turn" } : {}) }));
   });
 }
 
@@ -96,7 +96,10 @@ describe("refocus: the registrations' outer bound", () => {
       const refocus = entries.filter((h) => h.command.includes("refocus.cjs"));
       expect(refocus.length).toBeGreaterThan(0);
       for (const h of refocus) expect(h.timeout).toBe(60);
-      for (const h of entries.filter((e) => !e.command.includes("refocus.cjs") && !e.command.includes("precompact-hook"))) expect(h.timeout).toBe(5);
+      // Claude's permission-answer hook waits as long as its prompt is open, which costs the terminal nothing (its dialog
+      // stays answerable): its own bound is checked in permission-answer-hook.test.ts.
+      for (const h of entries.filter((e) => !e.command.includes("refocus.cjs") && !e.command.includes("precompact-hook")
+        && !e.command.includes("permission-answer.cjs"))) expect(h.timeout).toBe(5);
     }
   });
 });
@@ -204,6 +207,63 @@ describe.concurrent("refocus: the time budget", () => {
 });
 
 describe("refocus: overlapping events for one occupant", () => {
+  it.for(["claude", "codex"] as const)("honors a live delivery claim when the start guard is busy (%s)", async (harness, { expect, onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    await hook(f, "PostCompact", "s1", {}, 60_000, undefined, harness);
+    const ready = join(f.root, "trace-ready");
+    const release = join(f.root, "trace-release");
+    const guard = join(f.home, "refocus", `${SEAT}__s1.json.guard`);
+    const first = hook(f, "UserPromptSubmit", "s1", {
+      OPENRIG_REFOCUS_BUDGET_MS: "10000", STUB_TRACE_READY: ready, STUB_TRACE_RELEASE: release,
+    }, 60_000, undefined, harness);
+    try {
+      await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 10000 });
+      symlinkSync(`${process.pid}-00000000-0000-4000-8000-000000000001`, guard);
+      const second = await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness);
+      expect(context(second)).toBe("");
+      expect(second.stderr).toContain("another hook is delivering");
+    } finally {
+      rmSync(guard, { force: true });
+      writeFileSync(release, "");
+      expect(context(await first)).toContain("REFOCUS (just compacted");
+    }
+    expect(context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness))).toBe("");
+  }, 30_000);
+
+  it.for(["claude", "codex"] as const)("delivers once after completion contention before two submissions (%s)", async (harness, { expect, onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    await hook(f, "PostCompact", "s1", {}, 60_000, undefined, harness);
+    const guard = join(f.home, "refocus", `${SEAT}__s1.json.guard`);
+    const ready = join(f.root, "trace-ready");
+    const release = join(f.root, "trace-release");
+    const first = hook(f, "UserPromptSubmit", "s1", {
+      OPENRIG_REFOCUS_BUDGET_MS: "10000", STUB_TRACE_READY: ready, STUB_TRACE_RELEASE: release,
+    }, 60_000, undefined, harness);
+    let firstContext = "";
+    try {
+      await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 10000 });
+      // A real, live state guard is held exactly at writer completion. The two
+      // prompt hooks themselves are serial, as in Codex's native input path.
+      symlinkSync(`${process.pid}-00000000-0000-4000-8000-000000000001`, guard);
+      writeFileSync(release, "");
+      firstContext = context(await first);
+      expect(stateOf(f, "s1").pendingOn).toBe("PostCompact");
+    } finally {
+      writeFileSync(release, "");
+      await first;
+      rmSync(guard, { force: true });
+    }
+    const secondContext = context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness));
+    expect([firstContext, secondContext].filter(Boolean)).toHaveLength(1);
+    expect(secondContext).toContain("REFOCUS (just compacted");
+    expect(stateOf(f, "s1").pendingOn).toBeUndefined();
+    expect(context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness))).toBe("");
+    // A second compaction in the SAME continuing Codex turn has its own refocus.
+    await hook(f, "PostCompact", "s1", {}, 60_000, undefined, harness);
+    expect(context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness))).toContain("REFOCUS (just compacted");
+    expect(context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness))).toBe("");
+  }, 30_000);
+
   it("preserves a PostCompact that lands while an earlier refocus is being delivered", async ({ expect, onTestFinished }) => {
     const f = fixture(onTestFinished);
     await hook(f, "UserPromptSubmit", "s1", { OPENRIG_REFOCUS_NOW: "1" });
@@ -281,14 +341,14 @@ describe("refocus: overlapping events for one occupant", () => {
     expect(context(await hook(f, "UserPromptSubmit", "s1", env, 60_000, "prompt-2"))).toContain("REFOCUS");
   });
 
-  it("recovers pending work after the rendering hook is killed", async ({ expect, onTestFinished }) => {
+  it.for(["claude", "codex"] as const)("recovers pending work after the rendering hook is killed (%s)", async (harness, { expect, onTestFinished }) => {
     const f = fixture(onTestFinished);
-    await hook(f, "PostCompact", "s1");
+    await hook(f, "PostCompact", "s1", {}, 60_000, undefined, harness);
     const ready = join(f.root, "trace-ready");
     const release = join(f.root, "trace-release");
     const interrupted = hook(f, "UserPromptSubmit", "s1", {
       OPENRIG_REFOCUS_BUDGET_MS: "10000", STUB_TRACE_READY: ready, STUB_TRACE_RELEASE: release,
-    }, 1000);
+    }, 1000, undefined, harness);
     try {
       await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 5000 });
       expect(await interrupted).toMatchObject({ killed: true, stdout: "" });
@@ -296,10 +356,10 @@ describe("refocus: overlapping events for one occupant", () => {
       writeFileSync(release, "");
     }
     expect(stateOf(f, "s1")).toMatchObject({ pendingOn: "PostCompact", deliveryClaim: { pid: expect.any(Number) } });
-    const resumed = await hook(f, "UserPromptSubmit", "s1");
+    const resumed = await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness);
     expect(resumed.stderr).toContain("prior delivery owner could not be confirmed");
     expect(context(resumed)).toContain("REFOCUS (just compacted");
-    expect(context(await hook(f, "UserPromptSubmit", "s1"))).toBe("");
+    expect(context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness))).toBe("");
   });
 
   it("uses a shared successor guard after its former owner exits", async ({ expect, onTestFinished }) => {

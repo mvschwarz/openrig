@@ -272,7 +272,7 @@ describe("SelfAttachService", () => {
 
   it("attachToNode provisions Claude context collection when self-attaching from tmux", async () => {
     const rig = rigRepo.createRig("rigged-buildout");
-    rigRepo.addNode(rig.id, "dev1.impl2", {
+    const node = rigRepo.addNode(rig.id, "dev1.impl2", {
       runtime: "claude-code",
       cwd: "/Users/example/code/openrig",
     });
@@ -288,6 +288,7 @@ describe("SelfAttachService", () => {
 
     expect(result.ok).toBe(true);
     expect(ensureContextCollectorSpy).toHaveBeenCalledWith({
+      nodeId: node.id,
       cwd: "/Users/example/code/openrig",
       tmuxSession: "dev1-impl2@rigged-buildout",
     });

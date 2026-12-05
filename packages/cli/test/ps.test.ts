@@ -92,7 +92,7 @@ describe("Ps CLI", () => {
         res.end(JSON.stringify({ error: "not found" }));
       }
     });
-    await new Promise<void>((resolve) => { server.listen(0, resolve); });
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
     port = (server.address() as { port: number }).port;
   });
 
@@ -502,6 +502,23 @@ describe("Ps CLI", () => {
     expect(output).toContain("test-rig");
   });
 
+  it.each(["compact", "full"])("aligns the %s ps --nodes session column after a wide rig name", async (mode) => {
+    const name = "演示".repeat(9);
+    psData = [{ rigId: "rig-1", name, nodeCount: 1, runningCount: 1, status: "running" }];
+    nodesData["rig-1"] = [{
+      rigId: "rig-1", rigName: name, logicalId: "dev.impl", podNamespace: "dev",
+      canonicalSessionName: "dev-impl@test-rig", nodeKind: "agent", runtime: "claude-code",
+      sessionStatus: "running", startupStatus: "ready", restoreOutcome: "n-a",
+    }];
+    const { logs } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", ...(mode === "full" ? ["--full"] : [])]);
+    });
+    const header = logs.find((line) => line.startsWith("RIG"))!;
+    const row = logs.find((line) => line.startsWith("演示"))!;
+    expect(row).toContain("dev-impl@test-rig");
+    expect(stringWidth(row.slice(0, row.indexOf("dev-impl@test-rig")))).toBe(header.indexOf("SESSION"));
+  });
+
   it("ps --nodes truncates long rig and session names so the table stays aligned", async () => {
     psData = [
       {
@@ -650,6 +667,13 @@ describe("Ps CLI", () => {
         sessionStatus: "detached", startupStatus: "ready", restoreOutcome: "n-a", lifecycleState: "detached",
         tmuxAttachCommand: null, resumeCommand: null, latestError: null,
       },
+      // A seat attached from an outside program (rig attach): OpenRig can't see whether it runs.
+      {
+        rigId: "rig-1", rigName: "mixed-rig", logicalId: "dev.desk", podId: "pod-1", podNamespace: "dev",
+        canonicalSessionName: "dev-desk@mixed-rig", nodeKind: "agent", runtime: "claude-code",
+        sessionStatus: "attached", startupStatus: "ready", restoreOutcome: "n-a", lifecycleState: "unknown",
+        tmuxAttachCommand: null, resumeCommand: null, latestError: null,
+      },
     ];
     const { logs } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]);
@@ -659,6 +683,7 @@ describe("Ps CLI", () => {
     expect(output).toContain("run");
     expect(output).toContain("rec");
     expect(output).toContain("det");
+    expect(logs.find((l) => l.includes("dev-desk@mixed-rig"))).toMatch(/\bunk\b/);
   });
 
   it("ps --nodes --json includes lifecycleState per node", async () => {

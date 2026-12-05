@@ -27,6 +27,32 @@ STATUS, both node views show a LIFECYCLE of `running`, `detached`, `recoverable`
 recorded session status, with two observed corrections: a running session whose pane is verified
 to have exited (identity reason `pane_exited`) reads `exited`, with `startupStatus:
 "attention_required"`, and a running session confirmed missing reads `detached`.
+`rig seat status` serves the same LIFECYCLE as `lifecycle_state` beside `session_status`. When the session
+record is running but the LIFECYCLE is `attention_required` (for example, the seat's startup or restore needs
+attention, or OpenRig can't confirm the pane's process as the seat's runtime, such as a bare shell), its human
+output reads `Session: needs attention`, as `rig ps` reads `att`.
+Beside the LIFECYCLE, a recorded-running agent seat whose current identity check saw a shell as the pane's foreground
+command, without verifying the seat's agent there, serves `agentLiveness` (`agent_liveness` in `rig seat status`):
+`{ state: "not_verified", reason: "shell_foreground", command, observedAt }`, once its startup is no longer pending. It
+shows a stored shell observation; delivery checks the target again and applies its runtime's own policy. A community
+harness's seat can read it with its LIFECYCLE still `running`, because OpenRig can't prove that harness's process. `rig ps --nodes` shows `agent not verified` as the REASON and a `Liveness` line, and
+`rig seat status` shows an `Agent:` line. It isn't proof the agent stopped, since an agent can run behind a wrapper.
+Otherwise the field is absent, which claims nothing. It's read from the identity check's stored verdict, so showing it
+reads nothing new.
+
+Beside a `ready` startup, a running Codex seat whose current session asked to resume a conversation that wasn't proven
+serves `conversationUnverified` (`conversation_unverified` in `rig seat status`): `{ since, detail }`. A managed Codex
+resume that can't be proven within its window records startup attention with that text and keeps the session running.
+Once the pane looks ready, the startup reads `ready`, which describes the runtime and its pane, not the conversation. The
+field keeps the startup's text (`detail`) and its UTC time (`since`) until proof recorded after that failure arrives
+through the existing paths: the periodic snapshot refresh finding the requested conversation in Codex's own records for
+the session's current process, or a strict reconcile of the seat's restore. An operator's `rig seat set-resume-token`
+records a token without observing the process, so it doesn't count as that proof, and neither does a continuity outcome
+recorded before the failure. `rig ps --nodes` shows `conversation unverified` as the
+REASON and a `Conversation` line, `rig seat status` shows a `Conversation:` line, and the TUI's agent page shows a
+`conversation` row beside the runtime. It isn't attention: nothing asks a person to act, and the session keeps taking
+work. Otherwise the field is absent, which claims nothing. It's read from the session's own startup record and the
+existing proof stamp, so showing it reads nothing new.
 
 The axes never blend. Reachability is strict; revival optimism is a different field
 (omnigent's strict-liveness split). `unknown` is a first-class honest value — the oracle
@@ -51,6 +77,10 @@ hook. A permission prompt can independently supply human-input evidence. See
 [Claude usage-limit detection](claude-status-line.md#claude-usage-limit-detection)
 for the separate provider signal and queue timer.
 
+The arbitrated state holds Claude's typed limit too. After `StopFailure/rate_limit`, `activity` reads `unknown`, never
+working or idle, and `usageLimit` carries when the limit was seen and the reset it stated. Both hold until a strictly
+newer turn starts, from a hook or Claude's own status. An idle prompt, a redraw or the limit's menu doesn't clear them.
+
 ### Per-seat attention in the node inventory
 
 `rig ps --nodes` carries the daemon's `needsAttention` result, using the same predicate
@@ -61,6 +91,26 @@ A zero prompt count alone is not an observed clear. Absent arbitration evidence 
 the existing live-hook fallback in effect; lifecycle, startup, held and error signals
 can independently raise attention. A false attention flag means no known trigger, not
 proof that an unobserved input box is clear.
+
+Claude's other `StopFailure` errors keep a typed reason in the legacy `agentActivity`
+field, with `state: unknown` and the raw `error` value in `rawSubtype`.
+`authentication_failed`, `oauth_org_not_allowed` and `cloud_credential_error` read
+`provider_auth_error`; `billing_error` and `account_on_hold` read
+`provider_billing_error`. The current occupant's last such failure raises attention
+until a hook shows a newer turn (a prompt, a question to a person, a `Stop` or
+`PostToolBatch`, or another `StopFailure`) or another occupant takes the seat; as for any
+hook, an occupant that can't be told shows nothing.
+Retention is bounded to the node's newest 200 activity records: a failure followed by 200 records that
+show no newer turn stops showing, even without a newer turn or occupant; this does not mean the account recovered.
+Claude's idle notification and the
+five-minute hook freshness window alone don't end it, and hook freshness is unchanged
+for everything else. The row serves that failure, with its original event time, over the cached pane
+reading, and the reason column names it. It says the last reported failure hasn't been
+superseded, not that OpenRig checked the account; a newer turn doesn't certify a repair.
+A newer picker or permission prompt in the pane outranks it, and a draft in the input box
+doesn't. These failures aren't a question, so they hold no send or wake. Any other value,
+documented or not, reads `provider_error`, stays with the pane reading and raises no
+attention.
 
 A handover whose successor started without a required file also raises attention. That's
 a projected guidance file or a guidance startup file marked `required` still missing from
@@ -96,7 +146,11 @@ attention stays unknown while its existing prompt, startup and error hints remai
   armed wake (`rig view show held`). Stopping on purpose is HELD; stopping by accident is
   PARKED. A HELD row is healthy only while its wake is live, and not fired-but-unconsumed
   unless the stuck sweep owns its recovery; an unhealthy HELD row on a stopped seat makes
-  the seat parked.
+  the seat parked. One exception: a row held on a named `external:` gate (`external:<name>`,
+  with a non-blank name) and no recorded wake is an event-only HELD. Its owner chose to wait on something outside, so it is healthy:
+  it stays on the held view and in `rig parked` with its blocker and last update, and no
+  reminder fires for it. `rig queue resolve <id> --decision "<what happened>"` ends it.
+  Other typed gates, custom blockers and plain holds read as before.
 - **DONE-UNSEEN** — finished work whose completion nobody consumed (herdr derives it as
   idle ∧ unseen). Declared as a concept only; no surface computes it yet.
 
@@ -124,7 +178,10 @@ time-bounded evidence. Rungs, top down, with each rung's retirement condition:
   Codex SessionStart/UserPromptSubmit/Stop/PermissionRequest): standing for Claude; Codex's
   hook rung starts at trial and is promoted after 50 agreeing observations over at least an
   hour. Exactly-once turn boundaries; SubagentStop filtered (it
-  can fire post-turn and must never revive an idle seat). Hook-rung authority is
+  can fire post-turn and must never revive an idle seat). Working and idle posts are taken
+  in the emitter's own order (event time, then its sequence), so a turn's Stop arriving after
+  the next turn's UserPromptSubmit doesn't win. Attention posts (a permission request,
+  needs-input, a usage limit) are applied as they arrive. Hook-rung authority is
   TIME-BOUNDED: the hook rung is the only rung that does not self-date its evidence, so
   persistent cross-rung contradiction degrades it to identity-only, visibly, with a
   rung-health event.
@@ -141,7 +198,7 @@ time-bounded evidence. Rungs, top down, with each rung's retirement condition:
   a degraded rung goes, with one declared exception: for a pi or omp seat or a community
   harness, sampling is positive-only: a changing pane reads working, and a quiet one never reads idle on its
   own, since the pane can be quiet mid-turn.
-- **pi and omp runner hooks**: OpenRig's runner reads the child's RPC event stream and posts
+- **Pi and OMP RPC runner hooks**: OpenRig's runner reads the child's RPC event stream and posts
   each turn boundary (`agent_start`, `turn_start`, tool calls, `agent_end`; attention). These
   decide working, idle and needs-input. Unlike Claude and Codex hooks, an idle or attention
   boundary holds until the next one instead of expiring after 15 s; a working boundary still
@@ -159,6 +216,16 @@ time-bounded evidence. Rungs, top down, with each rung's retirement condition:
   carries an interval holds for two of them, then lapses to unknown, so a runner killed without saying so stops reading
   idle. Silence never clears a pending attention prompt, and a runner that states no interval (omp, an older pi
   runner) keeps the hold-until-the-next-boundary behaviour.
+- **A plain community preset's declared hooks** (`activity_hooks`, recorded at launch): the hook events the
+  harness's own script posts decide working, idle and needs-input, taken in their own order (time, then sequence)
+  as a runner's are, so a delayed older `Stop` that carries its `occurredAt` doesn't read a working seat idle. A post
+  without `occurredAt` is stamped at arrival and ordered by it. Only a declared turn start (`UserPromptSubmit` or `active`) makes an idle
+  boundary hold until the next post; without one it lasts the 15 s hook window, then positive-only sampling decides
+  (working or unknown). A dialog the structural recognizer reads on screen (the `needs-input-chrome` rung, source
+  `community:structural-prompt`) raises needs-input while its frame is fresh (5 s), captured after the inventory
+  began, from the seat's pane where that's known, and started after the seat's latest hook; the next hook, a frame
+  with no dialog or a failed read ends it. The trust rests on the installed preset's declaration, and nothing
+  demotes it automatically. A runner preset ignores the declaration.
 
 Claude permission notifications raise needs-input immediately. A visible permission can clear
 after it has been observed and then disappears. A notification whose dialog was never observed
@@ -214,6 +281,16 @@ LIFECYCLE); see the
   live seat passes its check, and `rig seat clear-attention <seat>` runs that check on
   demand; `rig seat continue` doesn't change it
   ([startup guide](agent-startup-guide.md#after-a-restored-seats-prompt)).
+- **Stop request:** `stopRequested: true` in node inventory is a `rig seat stop` or `rig down`
+  that was recorded and isn't confirmed yet, for example after a timeout or a partial kill. The
+  seat isn't reported as exited until it's confirmed, and observing the session doesn't clear
+  the request ([checked seat stop](checked-seat-stop.md#the-stop-request)).
+- **Keep-alive:** `keepAlive: true` marks a seat that declares `keep_alive`, and
+  `keepAliveIncident` (`attempts`, `exhausted`, `lastError`, `lastAttemptAt`) its current
+  recovery after a fall. An exhausted incident makes the seat's lifecycle `attention_required`
+  while it isn't running, so it raises `needsAttention` until someone starts or stops it (a stop
+  request, pending or confirmed, ends that at once, and the daemon's next check ends the incident)
+  ([keep a seat running](rig-spec.md#keep-a-seat-running-keep_alive)).
 
 ## Rejected oracles — dated receipts (2026-08-26), so nobody re-derives them expensively
 
@@ -226,3 +303,5 @@ LIFECYCLE); see the
   the state of that art — subordinates them to hooks wherever hooks cover the lifecycle,
   and marks viewer screens `skip_state_update` because scrollback lies. Pane reading
   stays fallback-tier only.
+
+The optional OMP terminal UI (`omp-tui`) reports lifecycle events through its seat extension. It sends idle and working heartbeats and reports approval prompts while the agent waits for input.
