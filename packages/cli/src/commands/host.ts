@@ -29,7 +29,7 @@ import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, rem
 import { headersFileOpenToOthers, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
-import { DaemonClient, operatorAuthHeaders } from "../client.js";
+import { DaemonClient, RemoteOutcomeUnconfirmedError, operatorAuthHeaders, unconfirmedAnswer } from "../client.js";
 import { readOwnHostName, readSelectedHost } from "../host-selection.js";
 import { parseFeedHostSubscriptionKey } from "../config-store.js";
 
@@ -181,7 +181,13 @@ function defaultDoctorDeps(): DoctorDeps {
     run: (host, argv) => runCrossHostCommand(host, argv),
     httpGet: async (url, headers, redirect) => {
       const res = await fetch(url, { headers, ...(redirect ? { redirect } : {}), signal: AbortSignal.timeout(10_000) });
-      return { status: res.status, body: await res.text() };
+      const body = await res.text();
+      // A 202 unconfirmed (a relay whose channel dropped in flight) is no answer: thrown like the remote client's, never a pass.
+      if (res.status === 202) {
+        let parsed: unknown = null; try { parsed = JSON.parse(body); } catch { /* not JSON */ }
+        if (unconfirmedAnswer(res.status, parsed)) throw new RemoteOutcomeUnconfirmedError(parsed);
+      }
+      return { status: res.status, body };
     },
     httpPost: async (url, body) => {
       const res = await fetch(url, {
