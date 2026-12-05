@@ -576,6 +576,30 @@ function authPointer(h: HostEntry): string {
 }
 
 /** The entry's kind as list and the write verbs print it: its transport, or `pull` for a pull receiver (#3269). */
+/**
+ * What approving a pairing request gives away, said before a person approves at a terminal: the same disclosure Studio's confirm shows on
+ * the machine being linked. A personal computer (macOS or Windows) takes a typed "I understand"; anything else a plain y.
+ */
+export function approveDisclosure(o: { requester: string; code: string; described?: string | null; personal: boolean }): { lines: string[]; ask: string; accepts: (answer: string) => boolean } {
+  const primary = o.requester;
+  const lines = [
+    `Link this machine to a Studio that calls itself "${primary}"?`,
+    ...(o.described ? [o.described] : []),
+    `Approve only if your other Studio shows code ${o.code}. If you didn't just ask from your other Studio, decline.`,
+    "",
+    `Linking gives the machine running ${primary} this machine's OpenRig operator key. With it, that machine's OpenRig, its agents and anyone using it can:`,
+    "  - see, start, stop and configure this machine's rigs and agents, including the command an agent runs;",
+    "  - read their conversations and work;",
+    "  - talk to them, act on their work and change OpenRig's settings here.",
+    `Everyone who can open ${primary}, and anything running on its machine, gets this access.`,
+    "Its agents work with this machine's sign-ins, such as Claude or Codex, so anyone with that access uses those accounts through them.",
+    ...(o.personal ? ["", `This looks like a personal computer. Linking gives everyone who can open ${primary} full control of OpenRig on it, including choosing what its agents run.`] : []),
+  ];
+  return o.personal
+    ? { lines, ask: `Type "I understand" to approve, or press Enter to stop: `, accepts: (a) => a.trim().toLowerCase() === "i understand" }
+    : { lines, ask: "Approve? [y/N] ", accepts: (a) => /^y(es)?$/i.test(a.trim()) };
+}
+
 function entryKind(e: RegistryEntry): string {
   return isPullReceiverEntry(e) ? "pull" : e.transport;
 }
@@ -1120,9 +1144,33 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         : "Deny a pairing request made to this host: nothing is handed over")
       .argument("<request>", "The pairing code, or the request's approval row id")
       .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN); pairing targets always have one")
+      .option("--yes", "Approve without showing what linking gives away (for scripts; a person at a terminal is asked)")
       .option("--json", "JSON output")
-      .action(async (request: string, opts: { bearer?: string; json?: boolean }) => {
+      .action(async (request: string, opts: { bearer?: string; yes?: boolean; json?: boolean }) => {
         type Decided = { ok?: boolean; error?: string; message?: string; code?: string; requester?: string; by?: string };
+        // A person approving at a terminal sees what they give away first, as Studio's confirm shows it. Without a terminal (an agent acting
+        // on the person's own Approve in Studio or Needs you, where they saw it), or with --yes, nothing more is asked.
+        if (decision === "approve" && !opts.yes && !opts.json && process.stdin.isTTY && process.stderr.isTTY) {
+          type Pending = { code?: string; requester?: string; approvalQitemId?: string; requesterMachine?: string; requesterPlatform?: string; requesterAddress?: string; requesterAudience?: string };
+          let found: Pending | undefined;
+          try {
+            const list = await new DaemonClient().get<{ requests?: Pending[] }>("/api/hosts/pair-requests", { headers: operatorAuthHeaders(opts.bearer) });
+            found = list.data?.requests?.find((x) => x.code === request.trim() || x.approvalQitemId === request.trim());
+          } catch { /* asked below without the requester's name */ }
+          const parts = [found?.requesterMachine ? `machine "${found.requesterMachine}"${found.requesterPlatform ? ` ("${found.requesterPlatform}")` : ""}` : null,
+            found?.requesterAddress ? `reached at "${found.requesterAddress}"` : null, found?.requesterAudience ? `used by "${found.requesterAudience}"` : null].filter(Boolean);
+          const d = approveDisclosure({ requester: found?.requester ?? "another Studio", code: found?.code ?? request.trim(),
+            described: parts.length ? `It also says: ${parts.join("; ")}. These are its own words; nothing here checks them.` : null,
+            personal: process.platform === "darwin" || process.platform === "win32" });
+          console.error(d.lines.join("\n"));
+          const { createInterface } = await import("node:readline");
+          const rl = createInterface({ input: process.stdin, output: process.stderr });
+          const accepted = await new Promise<boolean>((resolve) => {
+            rl.once("close", () => resolve(false));
+            rl.question(`\n${d.ask}`, (answer) => { resolve(d.accepts(answer)); rl.close(); });
+          });
+          if (!accepted) { console.error("Nothing was approved. The request stays open until it expires."); process.exitCode = 1; return; }
+        }
         // The decision is gated by the operator bearer (OPENRIG_AUTH_BEARER_TOKEN), as rig queue resolve and rig mode are.
         let res: { status: number; data: Decided };
         try {

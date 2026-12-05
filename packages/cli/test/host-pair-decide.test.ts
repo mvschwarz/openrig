@@ -217,3 +217,21 @@ describe("operatorAuthHeaders: the credential for operator-gated writes", () => 
     expect(terminalAuthHeaders()).toEqual({ Authorization: "Bearer synthetic-terminal-token" });
   });
 });
+
+describe("rig host approve's disclosure (a person approving at a terminal)", () => {
+  it("says what linking gives away, as Studio's confirm does; a personal computer takes a typed 'I understand'", async () => {
+    const { approveDisclosure } = await import("../src/commands/host.js");
+    const server = approveDisclosure({ requester: "Maya's Studio (maya.example)", code: "123456", personal: false });
+    expect(server.lines[0]).toBe(`Link this machine to a Studio that calls itself "Maya's Studio (maya.example)"?`);
+    expect(server.lines).toContain("Approve only if your other Studio shows code 123456. If you didn't just ask from your other Studio, decline.");
+    expect(server.lines.join("\n")).toContain("see, start, stop and configure this machine's rigs and agents");
+    expect(server.lines.join("\n")).toContain("Its agents work with this machine's sign-ins");
+    expect(server.accepts("y")).toBe(true);
+    expect(server.accepts("")).toBe(false);
+    const laptop = approveDisclosure({ requester: "Maya's Studio", code: "123456", personal: true, described: "It also says: machine \"mini\"." });
+    expect(laptop.lines).toContain("It also says: machine \"mini\".");
+    expect(laptop.lines.join("\n")).toContain("This looks like a personal computer.");
+    expect(laptop.accepts("y")).toBe(false);
+    expect(laptop.accepts("I understand")).toBe(true);
+  });
+});
