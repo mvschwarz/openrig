@@ -1554,4 +1554,16 @@ describe("rig seat restart --keep-conversation, Claude: a fleet run's inputs (#3
     expect(await single.service.verifyRestartInPlace({ seatRef: SEAT, fleetRun: "fleet-20261205070000-abcdef" })).toMatchObject({ ok: false, code: "restart_superseded" });
     expect(await single.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true });
   });
+
+  // PR #4488 review (4811130830): a fleet run verifies the node it restarted. A name that now reaches another seat is
+  // refused as the restart refuses it; a verify that names no node reads the name, as before.
+  it("--verify for a node checks that node: a name that now reaches another seat is seat_name_shared, nothing read", async () => {
+    const w = world();
+    expect(await fleetRestart(w, async () => ({ idle: true, state: "idle", detail: "idle" }))).toMatchObject({ outcome: "restarted" });
+    expect(await w.service.verifyRestartInPlace({ seatRef: SEAT, nodeId: w.node.id, fleetRun: "fleet-20261205070000-abcdef" })).toMatchObject({ ok: true });
+    const moved = await w.service.verifyRestartInPlace({ seatRef: SEAT, nodeId: "node-restarted-elsewhere", fleetRun: "fleet-20261205070000-abcdef" });
+    expect(moved).toMatchObject({ ok: false, code: "seat_name_shared" });
+    expect((moved as { message: string }).message).toMatch(new RegExp(`^"${SEAT}" now names the seat in rig .+ \\(${w.node.rigId}\\), not the one this restart was for; nothing was verified\\.$`));
+    expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true });
+  });
 });

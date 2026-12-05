@@ -28,6 +28,8 @@ interface Seat {
   paneMs?: number;
   /** Another restart of the seat finished after the run's (a single-seat one, say): its verify is that one's. */
   since?: string;
+  /** Between the restart and its verify the seat's name went to another Claude seat, which this run also restarted. */
+  nameMoved?: boolean;
   /** The restart (not the plan) throws this. */
   throws?: string;
 }
@@ -89,6 +91,14 @@ describe("fleet restart (#3766)", () => {
       verifyRestartInPlace: async (input) => {
         // The seat's latest finished restart: another one's, when `since` says so.
         const since = seats.get(input.seatRef)?.since;
+        // The name reaches the other seat now: a verify pinned to the restarted node is refused as the restart would be;
+        // one by name alone reads the other seat's evidence, this run's handle and all.
+        if (seats.get(input.seatRef)?.nameMoved) {
+          if (input.nodeId !== undefined) return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names another seat; nothing was verified.` } as never;
+          return { ok: true, runtime: "claude-code", message: "verified (the other seat)", cutover: { state: "verified", detail: "" },
+            conversation: { requested: "y", stored: "y", state: "same", detail: "" }, settings: [],
+            versions: { target: null, observedAfter: { value: "2.1.9" } } } as never;
+        }
         if (since && input.fleetRun !== undefined) return { ok: false, code: "restart_superseded", message: `another restart (${since}) since run ${input.fleetRun}'s` } as never;
         return { ok: true, runtime: "claude-code", message: "verified", cutover: { state: "verified", detail: "" },
           conversation: { requested: "x", stored: "x", state: "same", detail: "" }, settings: [],
@@ -365,6 +375,23 @@ describe("fleet restart (#3766)", () => {
     expect(a.verify).toBeNull();
     expect(a.versions!.observedAfter).toBeNull();
     expect(a.detail).toContain("isn't available");
+  });
+
+  // PR #4488 review (4811130830): the run verifies the node it restarted, not whichever seat holds the name by then.
+  it("a seat name that reaches another seat by the run's verify lends the run neither that seat's verdict nor its version", async () => {
+    db = createFullTestDb();
+    rig("alpha", [["a.claude", "claude-code"]]);
+    seats.set("a-claude@alpha", { fingerprint: "fa", applies: true, nameMoved: true });
+    const planned = await planFleet(deps(), { rigs: ["alpha"] });
+    if (!planned.ok) throw new Error(planned.message);
+    const accepted = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: planned.plan.digest, reason: "update" });
+    if (!accepted.ok) throw new Error(accepted.message);
+    const run = await fleetRuns.settled(accepted.run.handle);
+    const a = run!.results[0]!;
+    expect(a.kind).toBe("restarted");
+    expect(a.verify).toBeNull();
+    expect(a.versions!.observedAfter).toBeNull();
+    expect(a.detail).toBe("restarted Its live verification isn't available: the seat's name now reaches another seat.");
   });
 
   it("without --wait-for-idle a busy seat is restarted as the single-seat restart does, its activity shown", async () => {

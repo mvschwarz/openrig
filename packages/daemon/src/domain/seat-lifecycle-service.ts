@@ -2474,8 +2474,21 @@ export class SeatLifecycleService {
   }
 
   /** `--verify`: report `moved` only with a completed tool turn since the restart and account-specific evidence. */
-  async verifyRestartInPlace(input: { seatRef: string; expectAccount?: string | null; /** #3766 fleet: verify this run's restart only. */ fleetRun?: string }): Promise<VerifyRestartInPlaceResult> {
+  async verifyRestartInPlace(input: { seatRef: string; expectAccount?: string | null; /** #3766 fleet: verify this run's restart only. */ fleetRun?: string;
+    /** #3766 fleet: the node it restarted. A name that now reaches another seat, several or none is refused as the restart
+     *  refuses it (#3625); without one the name is read, as before. */ nodeId?: string }): Promise<VerifyRestartInPlaceResult> {
     const resolved = this.resolveSeat(input.seatRef);
+    if (input.nodeId !== undefined) {
+      if ("code" in resolved && resolved.code === "seat_ambiguous") {
+        return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names more than one seat, not only the one this restart was for; nothing was verified.` };
+      }
+      if ("code" in resolved && resolved.code === "seat_not_found") {
+        return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" no longer names the seat this restart was for, or any seat; nothing was verified.` };
+      }
+      if (!("code" in resolved) && resolved.nodeId !== input.nodeId) {
+        return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names the seat in rig ${resolved.entry.rigName} (${resolved.entry.rigId}), not the one this restart was for; nothing was verified.` };
+      }
+    }
     if ("code" in resolved) return resolved;
     if (this.seatRuntime(resolved) === "claude-code") {
       const claude = this.claudeRestarter();

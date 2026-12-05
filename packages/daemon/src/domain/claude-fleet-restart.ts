@@ -134,7 +134,7 @@ export interface FleetDeps {
   hostId: string;
   restartInPlace(input: { seatRef: string; nodeId: string; plan?: boolean; reason?: string; operator?: string | null;
     fingerprint?: string | null } & FleetRestartOptions): Promise<RestartInPlaceResult>;
-  verifyRestartInPlace(input: { seatRef: string; fleetRun?: string }): Promise<VerifyRestartInPlaceResult>;
+  verifyRestartInPlace(input: { seatRef: string; nodeId: string; fleetRun?: string }): Promise<VerifyRestartInPlaceResult>;
   /** One send-readiness observation (no draft allowed); `paneOnly` reads the pane, not a fresh idle hook. */
   readiness?(sessionName: string, opts: { paneOnly: boolean; signal?: AbortSignal }): Promise<{ state: string; detail: string }>;
   now?(): Date;
@@ -598,10 +598,14 @@ class FleetRuns {
     let verify: FleetSeatResult["verify"] = null;
     let detail = result.message;
     if (outcome === "restarted") {
-      // This run's restart only: another that landed since lends the run neither its verdict nor its version.
-      const read = await deps.verifyRestartInPlace({ seatRef: row.seat, fleetRun: view.handle }).catch(() => null);
+      // This run's restart of this node only: another restart that landed since, or another seat that holds the name by
+      // now, lends the run neither its verdict nor its version.
+      const read = await deps.verifyRestartInPlace({ seatRef: row.seat, nodeId: row.nodeId, fleetRun: view.handle }).catch(() => null);
       if (read && read.ok === false && read.code === "restart_superseded") {
         detail = `${result.message} Its live verification isn't available: another restart of this seat started or finished since.`;
+      }
+      if (read && read.ok === false && read.code === "seat_name_shared") {
+        detail = `${result.message} Its live verification isn't available: the seat's name now reaches another seat.`;
       }
       verify = read && "cutover" in read
         ? { cutover: read.cutover.state, conversation: read.conversation.state, detail: read.message }
