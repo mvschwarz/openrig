@@ -318,6 +318,57 @@ function claudeChannelsValueEnd(args: string[], index: number): number | null | 
   return end > index ? end : null;
 }
 
+// A launcher's restrictions, read the same way by both selectors: neither names a conversation. `--setting-sources`
+// takes one comma-separated list of Claude's three sources. `--disallowedTools` is variadic and takes every following
+// value up to the next option. Only bare tool names are read: `ps` drops argument boundaries, so text inside a rule such
+// as `Bash(...)` could pass for an identity option, and a rule stays no proof. Returns the index of the last value;
+// null when a value is missing or isn't one of these; undefined when the argument is neither option.
+const CLAUDE_SETTING_SOURCES = /^(?:user|project|local)(?:,(?:user|project|local))*$/;
+const CLAUDE_TOOL_NAMES = /^(?:[A-Za-z][A-Za-z0-9_-]*\*?(?:,|$))+$/;
+
+function claudeRestrictionValueEnd(args: string[], index: number): number | null | undefined {
+  const match = args[index]!.match(/^(--setting-sources|--disallowedTools|--disallowed-tools)(?:=(.*))?$/);
+  if (!match) return undefined;
+  const [, flag, inline] = match;
+  const valid = flag === "--setting-sources" ? CLAUDE_SETTING_SOURCES : CLAUDE_TOOL_NAMES;
+  if (inline !== undefined) return valid.test(inline) ? index : null;
+  if (flag === "--setting-sources") return valid.test(args[index + 1] ?? "") ? index + 1 : null;
+  let end = index;
+  while (end + 1 < args.length && !args[end + 1]!.startsWith("-")) {
+    if (!valid.test(args[end + 1]!)) return null;
+    end += 1;
+  }
+  return end > index ? end : null;
+}
+
+// #4109: OpenRig's own restore Read grants, which a continuation adds as `--allowedTools` values just before `--resume`
+// (resumedClaudeArguments, from managedRestoreReadRules). Read the same way by both selectors; none names a conversation.
+// Only OpenRig's exact form is read: `Read(/` and an absolute path in OpenRig's escaping, where every `\ * ? [ ] ( ) ! { }`
+// of the path is backslash-escaped and only OpenRig's own `*` wildcards stay bare, closed by the first unescaped `)`.
+// `ps` drops argument boundaries, so a path with a space spans tokens; a token inside a grant that opens with `-` leaves
+// it unread, so no text there can pass for an identity option. Any other rule (Bash, relative, another tool, unescaped)
+// and a bare tool name stay no proof. Returns the index of the last value; null when a value is missing or isn't
+// OpenRig's form; undefined when the argument isn't `--allowedTools`.
+const OPENRIG_READ_GRANT = /^Read\(\/\/(?:\\[\\*?[\]()!{}]|[^\\?[\]()!{}])*\)$/;
+const closesGrant = (token: string): boolean => token.endsWith(")") && (token.slice(0, -1).match(/\\*$/)![0].length % 2 === 0);
+
+function claudeOwnReadGrantsEnd(args: string[], index: number): number | null | undefined {
+  const match = args[index]!.match(/^(?:--allowedTools|--allowed-tools)(?:=([\s\S]*))?$/);
+  if (!match) return undefined;
+  if (match[1] !== undefined) return OPENRIG_READ_GRANT.test(match[1]) ? index : null;
+  let end = index;
+  while (end + 1 < args.length && !args[end + 1]!.startsWith("-")) {
+    let last = end + 1;
+    while (!closesGrant(args[last]!)) {
+      last += 1;
+      if (last >= args.length || args[last]!.startsWith("-")) return null;
+    }
+    if (!OPENRIG_READ_GRANT.test(args.slice(end + 1, last + 1).join(" "))) return null;
+    end = last;
+  }
+  return end > index ? end : null;
+}
+
 /** The conversation a parsed Claude argv names. A fork's --resume names its parent, so with
  *  --fork-session only the fork's own --session-id names it, and both must be present. Without
  *  --fork-session one identity names it and two prove nothing. undefined: no positive proof. */
@@ -378,6 +429,12 @@ function claudeArgvIds(args: string[]): { ids: ClaudeArgvIds; fork: boolean } | 
     const channelsEnd = claudeChannelsValueEnd(args, index);
     if (channelsEnd === null) return null;
     if (channelsEnd !== undefined) { index = channelsEnd; continue; }
+    const restrictionEnd = claudeRestrictionValueEnd(args, index);
+    if (restrictionEnd === null) return null;
+    if (restrictionEnd !== undefined) { index = restrictionEnd; continue; }
+    const grantsEnd = claudeOwnReadGrantsEnd(args, index);
+    if (grantsEnd === null) return null;
+    if (grantsEnd !== undefined) { index = grantsEnd; continue; }
     if (arg === "--fork-session") { fork = true; continue; }
     const identity = arg.match(/^--(session-id|resume)(?:=(.*))?$/);
     if (!identity) return null; // Unknown argv is not positive identity proof.
@@ -425,6 +482,12 @@ function claudeSessionIdentity(args: string[]): string | null | { unparsed: true
     const channelsEnd = claudeChannelsValueEnd(args, index);
     if (channelsEnd === null) return unparsed;
     if (channelsEnd !== undefined) { index = channelsEnd; continue; }
+    const restrictionEnd = claudeRestrictionValueEnd(args, index);
+    if (restrictionEnd === null) return unparsed;
+    if (restrictionEnd !== undefined) { index = restrictionEnd; continue; }
+    const grantsEnd = claudeOwnReadGrantsEnd(args, index);
+    if (grantsEnd === null) return unparsed;
+    if (grantsEnd !== undefined) { index = grantsEnd; continue; }
     if (arg === "--fork-session") { fork = true; continue; }
     const identity = arg.match(/^--(session-id|resume)(?:=(.*))?$/);
     if (!identity) return unparsed; // Unknown argv is not positive identity proof.
@@ -644,7 +707,7 @@ function rotationProcess(row: NativeProcessRow, rotation: ClaudeResumeRotation |
 }
 
 /** `afterScript`: found by the script-launch or symlink rule, not the exact-path match; its first proof must be pinned. */
-export type NativeProcessObservation = { panePid: number; process: NativeProcessRow; fingerprint: string; afterScript?: true };
+export type NativeProcessObservation = { panePid: number; paneStartedAt?: string; process: NativeProcessRow; fingerprint: string; afterScript?: true };
 export type CodexProcessObservation = NativeProcessObservation;
 
 /** The process still running the frozen `#!` script: the kernel starts it as `<interpreter> [one shebang option] <script>
@@ -710,7 +773,7 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
     }
     if (runtime === "codex" && !belongsToPane) return [];
   }
-  return matches.map(({ process, chain }) => ({ panePid, process,
+  return matches.map(({ process, chain }) => ({ panePid, paneStartedAt: chain.at(-1)?.startedAt, process,
     fingerprint: JSON.stringify(chain.map(row => runtime === "codex"
       ? [row.pid, row.ppid, row.startedAt, row.pgid, row.tpgid, row.executableName, row.command, row.executablePath, row.argv]
       : [row.pid, row.ppid, row.startedAt, row.pgid, row.tpgid, row.executableName, row.command, row.executablePath])) }));
@@ -914,6 +977,27 @@ export async function claudeHookFromLaunchedProcess(input: {
     }
     return null;
   } catch { return null; }
+}
+
+/** #3766 — the nearest Claude above `pid` (a hook's or a bridge waiter's own process) in `rows`, by pid and start time:
+ *  the first ancestor the #1077 rule above reads as Claude. The daemon reads the table itself; the hook only names its
+ *  own pid. Null only when the read shows the whole chain, up to init, with no Claude in it: the hook's Claude has exited
+ *  (whatever reaped the orphan, init or a subreaper). Undefined when the read can't say: the hook, or a parent its chain
+ *  names, isn't in it, the chain is longer than the walk goes, or the Claude's start time wasn't read. */
+export function nearestClaudeIn(rows: NativeProcessRow[], pid: number): ClaudeLaunchedProcess | null | undefined {
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  let current = byPid.get(pid);
+  if (!current) return undefined;
+  for (let hop = 0; hop < 16; hop++) {
+    if (current.ppid <= 1) return null;
+    const parent = byPid.get(current.ppid);
+    if (!parent) return undefined;
+    current = parent;
+    if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) {
+      return current.startedAt ? { pid: current.pid, startedAt: current.startedAt } : undefined;
+    }
+  }
+  return undefined;
 }
 
 /** #1077 — the launch path's own record of the process it started to resume `token`: the pane's one

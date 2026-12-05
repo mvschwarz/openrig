@@ -16,7 +16,7 @@ import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js
 import type { ResumeResult } from "./claude-resume.js";
 import { piTrust, yoloEnabled } from "./yolo-mode.js";
 import {
-  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildPendingRunnerState, type RunnerRuntime,
+  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildPendingRunnerState, type RunnerRuntime, type PiRunnerLaunchOpts,
 } from "./pi-runner-protocol.js";
 import { observePiResourceTrust, observeOmpApprovalMode } from "../domain/permission-drift.js";
 
@@ -46,6 +46,8 @@ interface PiResumeOptions {
   usageFactsEnabled?: () => boolean;
   /** OPR.0.7.0.2 K4: whether usage.pi_openrouter_charge is on, read at each resume (absent = off). */
   openRouterChargeEnabled?: () => boolean;
+  /** The daemon's PATH, which its runtime probe used. The runner looks the runtime up there before the pane's PATH. */
+  launchPath?: string;
 }
 
 export class PiResumeAdapter {
@@ -71,7 +73,7 @@ export class PiResumeAdapter {
     model?: string | null,
     // OPR.0.4.8.3 Seam B: persisted resolved posture (resource-trust wording for Pi).
     resolvedPosture?: "floor" | "full_bypass" | "auto",
-    // The seat's resolved effort, sent as Pi's --thinking (OMP unchanged).
+    // The seat's resolved effort, forwarded to the child on resume.
     effort?: string | null,
     launchWrapper?: readonly string[],
   ): Promise<ResumeResult> {
@@ -138,7 +140,7 @@ export class PiResumeAdapter {
         return { ok: false, code: "resume_failed", message: "Pi resume needs seat identity to preserve its selected account; restore identity and retry resume." };
       }
       if (!nodeId && this.runtime === "pi" && this.options.seatLaunchEnvironment) console.warn("[pi-resume] Seat identity unavailable; account-free resume continues with best-effort routing.");
-      const cmd = buildPiRunnerCommand({
+      const runnerOpts: PiRunnerLaunchOpts = {
         accountHome,
         runtime: this.runtime,
         runnerEntryPath: this.paths.runnerEntryPath,
@@ -148,7 +150,7 @@ export class PiResumeAdapter {
         // The model declaration must survive resume: the runner's provider-key
         // allowlist keys off the declared provider (VM leg finding).
         model: model ?? undefined,
-        thinking: this.runtime === "pi" ? effort ?? undefined : undefined,
+        thinking: this.runtime === "pi" || this.runtime === "omp" ? effort ?? undefined : undefined,
         // OPR.0.4.8.2: Pi RESOURCE TRUST (not a permission policy). Same decision as the launch path:
         // YOLO forces `approve` on every restored seat; otherwise the configured posture.
         trust,
@@ -157,12 +159,14 @@ export class PiResumeAdapter {
         usageFacts: this.runtime === "pi" && (this.options.usageFactsEnabled?.() ?? false),
         openRouterCharge: this.runtime === "pi" && (this.options.openRouterChargeEnabled?.() ?? false),
         ...(resolvedWrapper ? { launchWrapper: resolvedWrapper } : {}),
-      });
-
-      const fallback = cmd;
+      };
+      const cmd = buildPiRunnerCommand({ ...runnerOpts, launchPath: this.options.launchPath });
+      // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
+      // keeps the pane's own lookup, as before.
+      const fallback = buildPiRunnerCommand(runnerOpts);
       let command = this.runtime === "pi" && this.options.seatLaunchEnvironment
         ? await this.options.seatLaunchEnvironment.command(tmuxSessionName, cmd, { runtime: this.runtime, nodeId, accountHome, ...(authority ? { generation: authority.generation } : {}) })
-        : fallback;
+        : cmd;
       const originalCommand = command;
       if (authority) command = authority.wrap(command);
       // Short commands retain the direct path; long commands exec from a private script.

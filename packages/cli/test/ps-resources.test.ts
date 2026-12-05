@@ -64,7 +64,7 @@ it("renders both native HTTP JSON and explicit human resource semantics", async 
   expect(log.mock.calls.flat().join("\n")).not.toContain("0 ms idle ceiling");
 });
 
-async function remoteFixture(status: 200 | 401 | 403 | 404 | 429 | 500) {
+async function remoteFixture(status: 200 | 401 | 403 | 404 | 429 | 500, extra: Record<string, unknown> = {}) {
   vi.stubEnv("OPENRIG_RESOURCE_TEST_BEARER", "public-fixture-token");
   let authorization: string | undefined;
   const app = new Hono();
@@ -72,7 +72,7 @@ async function remoteFixture(status: 200 | 401 | 403 | 404 | 429 | 500) {
     authorization = c.req.header("authorization");
     if (status === 200) return c.json({ cpuCount: 4, runningSeats: 2, loadAverage: null, loadPerCpu: null,
       capture: { rotatingSeats: 2, idleSeats: 1, captures: 4, failures: 0, capturedBytes: 100,
-        captureDurationMs: 10, activeIntervalMs: 2000, maxIdleIntervalMs: 6000, lines: 1000 } });
+        captureDurationMs: 10, activeIntervalMs: 2000, maxIdleIntervalMs: 6000, lines: 1000 }, ...extra });
     return c.json({ error: "fixture failure" }, status);
   });
   const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
@@ -93,6 +93,42 @@ it("names the registered remote host in successful human resource output", async
   await command.parseAsync(["node", "rig", "ps", "--host", "fixture-host", "--resources"]);
   expect(log.mock.calls[0]![0]).toBe("Host: fixture-host · 4 available CPUs · 2 running seats");
   expect(log.mock.calls.flat().join("\n")).toContain("6000 ms idle ceiling");
+  // This fixture's daemon predates the host figures: their absence is named, not printed as zeros.
+  expect(log.mock.calls.flat().join("\n")).toContain("CPU, memory and storage: not reported by this host's daemon (it predates them)");
+});
+
+it("prints a paired host's CPU, memory and storage, naming each unavailable figure's reason", async () => {
+  const { command } = await remoteFixture(200, {
+    cpu: { busyPercent: 12.5, from: "2026-12-04T09:00:00.000Z", to: "2026-12-04T09:00:05.000Z", unavailable: null },
+    memory: { totalBytes: 16 * 2 ** 30, freeBytes: 6 * 2 ** 30, note: "free is MemAvailable", unavailable: null },
+    storage: [
+      { holds: ["openrig-home"], paths: ["/home/x/.openrig"], totalBytes: 100 * 2 ** 30, availableBytes: 40 * 2 ** 30, unavailable: null },
+      { holds: ["database"], paths: ["/data/openrig.sqlite"], totalBytes: null, availableBytes: null, unavailable: "statfs-failed", detail: "EACCES" },
+    ],
+  });
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  await command.parseAsync(["node", "rig", "ps", "--host", "fixture-host", "--resources"]);
+  const out = log.mock.calls.flat().join("\n");
+  expect(out).toContain("CPU utilization: 12.5% of all CPUs' time, 2026-12-04T09:00:00.000Z to 2026-12-04T09:00:05.000Z");
+  expect(out).toContain("Memory: 6.0 GiB free of 16.0 GiB (free is MemAvailable)");
+  expect(out).toContain("Storage for OpenRig home: 40.0 GiB available of 100.0 GiB (/home/x/.openrig)");
+  expect(out).toContain("Storage for database: unavailable (statfs-failed: EACCES)");
+});
+
+it("names memory's unavailable reason, as CPU and storage do", async () => {
+  const { command } = await remoteFixture(200, {
+    memory: { totalBytes: 16 * 2 ** 30, freeBytes: null, note: "free is MemAvailable", unavailable: "not-reported" },
+  });
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  await command.parseAsync(["node", "rig", "ps", "--host", "fixture-host", "--resources"]);
+  expect(log.mock.calls.flat().join("\n")).toContain("Memory: unknown free of 16.0 GiB (not-reported; free is MemAvailable)");
+});
+
+it("says a first CPU measurement is still pending rather than printing 0%", async () => {
+  const { command } = await remoteFixture(200, { cpu: { busyPercent: null, from: null, to: null, unavailable: "first-sample-pending" } });
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  await command.parseAsync(["node", "rig", "ps", "--host", "fixture-host", "--resources"]);
+  expect(log.mock.calls.flat().join("\n")).toContain("CPU utilization: unavailable (first-sample-pending; ask again in a few seconds)");
 });
 
 it.each([401, 403, 429, 500] as const)("preserves remote resource HTTP %s JSON classification and exit status through actual bearer transport", async (status) => {

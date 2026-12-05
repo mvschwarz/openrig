@@ -44,6 +44,9 @@ export const CANONICAL_ROWS = 27;
 export interface TerminalSubscriber {
   send(data: string): void;
   close(code: number, reason: string): void;
+  /** Present only for a viewer that asked for the pane's size: told the columns and rows when it joins and whenever
+   *  they change. It is told, never asked (FR-7). */
+  geometry?(cols: number, rows: number): void;
 }
 
 /**
@@ -163,12 +166,18 @@ export class TerminalSessionBroker {
   private readonly onEmpty?: (sessionName: string) => void;
 
   private readonly subscribers = new Set<TerminalSubscriber>();
+  // Attaches that have started and not finished (awaiting the open or the seed). Each counts as a viewer for the
+  // last-viewer teardown, so a viewer leaving while another is still attaching doesn't tear the broker down under it.
+  private attaching = 0;
   // OPR.0.4.0.39: per-subscriber scroll-back offset (lines above the live bottom).
   // 0/absent = live. A scrolled subscriber is PAINTED a tmux history window and is
   // SKIPPED by the live fanout (so live output doesn't yank it back); read-only on
   // the pane (capture-pane), so every viewer scrolls independently and nobody else's
   // live view is disturbed (multi-subscriber-safe scrollback - vs pane-global copy-mode).
   private readonly scrollOffsets = new Map<TerminalSubscriber, number>();
+  // The pane size each opted-in subscriber was last told ("<cols>x<rows>"), so a size is sent only when it changes.
+  private readonly sentGeometry = new Map<TerminalSubscriber, string>();
+  private geometryReadInFlight = false;
   // Broker-owned recent-output ring (AC-5): raw fanned-out bytes, bounded,
   // replayed to late subscribers so their scrollback matches the earlier ones.
   private history: string[] = [];
@@ -237,12 +246,24 @@ export class TerminalSessionBroker {
    * (fixed geometry, one outputPath, tail + liveness). Every subscriber - first
    * or later - is seeded with the current screen BEFORE it joins the fanout, so
    * it sees coherent state immediately and does not depend on a resize message.
+   * While it's in flight it counts as a viewer: the last other viewer leaving
+   * then leaves the broker up for it, and the last of the two to finish tears down.
    */
   async attach(sub: TerminalSubscriber): Promise<void> {
     if (this.torndown) {
       this.closeTorndown(sub);
       return;
     }
+    this.attaching += 1;
+    try {
+      await this.attachInFlight(sub);
+    } finally {
+      this.attaching -= 1;
+      if (this.subscribers.size === 0 && this.attaching === 0) void this.teardown();
+    }
+  }
+
+  private async attachInFlight(sub: TerminalSubscriber): Promise<void> {
     // Start the single pipe-open exactly once; every concurrent attach awaits
     // the SAME result before it seeds/adds.
     if (!this.openPromise) {
@@ -294,6 +315,7 @@ export class TerminalSessionBroker {
 
   /** Close a subscriber that resumed after teardown, with the remembered reason. */
   private closeTorndown(sub: TerminalSubscriber): void {
+    this.sentGeometry.delete(sub);
     const c = this.lastClose ?? { code: 1011, reason: "terminal broker unavailable" };
     try {
       sub.close(c.code, c.reason);
@@ -311,8 +333,10 @@ export class TerminalSessionBroker {
       // otherwise stale terminal input would reach the seat after teardown.
       if (this.torndown) return;
       const write = async () => {
-        if (msg.type === "keys") await this.tmux.sendKeys(this.sessionName, msg.keys);
-        else if (msg.type === "text") await this.tmux.sendText(this.sessionName, msg.text);
+        const result = msg.type === "keys"
+          ? await this.tmux.sendKeys(this.sessionName, msg.keys)
+          : await this.tmux.sendText(this.sessionName, msg.text);
+        if (!result.ok) throw Object.assign(new Error(result.message ?? "Terminal input was not sent."), { code: result.code });
       };
       if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
       else await write();
@@ -372,6 +396,9 @@ export class TerminalSessionBroker {
     let cursor: TmuxCursorPosition | null = null;
     try { snapshot = await this.tmux.capturePaneScreen(this.sessionName, { escapeSequences: true }); } catch { snapshot = null; }
     try { cursor = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { cursor = null; }
+    // A viewer that left during these reads gets nothing: telling it the size would record it again after detach.
+    if (!this.subscribers.has(sub)) return;
+    this.sendGeometry(sub, cursor);
     if (snapshot !== null) {
       try { sub.send(screenSnapshotEscape(snapshot, cursor)); } catch { /* dead */ }
     }
@@ -379,12 +406,14 @@ export class TerminalSessionBroker {
 
   /**
    * Detach a subscriber. The broker SURVIVES while other subscribers remain
-   * (FR-6); the LAST detach tears the pipe down and deletes the temp file.
+   * (FR-6); the LAST detach tears the pipe down and deletes the temp file,
+   * unless an attach is still in flight, which then tears down if it ends empty.
    */
   detach(sub: TerminalSubscriber): void {
     if (!this.subscribers.delete(sub)) return;
     this.scrollOffsets.delete(sub);
-    if (this.subscribers.size === 0) {
+    this.sentGeometry.delete(sub);
+    if (this.subscribers.size === 0 && this.attaching === 0) {
       void this.teardown();
     }
   }
@@ -466,6 +495,12 @@ export class TerminalSessionBroker {
   }
 
   private async seed(sub: TerminalSubscriber): Promise<void> {
+    // A viewer that asked for the pane's size is told it before any output, so it sizes its grid before it paints.
+    if (sub.geometry) {
+      let size: TmuxCursorPosition | null = null;
+      try { size = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { size = null; }
+      this.sendGeometry(sub, size);
+    }
     // AC-5: replay the broker-owned recent-output ring FIRST so the late
     // subscriber's xterm builds the same scrollback the earlier subscribers
     // have for plain terminal streams. Cursor-addressed TUI repaint history is
@@ -491,6 +526,7 @@ export class TerminalSessionBroker {
     } catch {
       cursor = null;
     }
+    this.sendGeometry(sub, cursor);
     if (snapshot != null) {
       try {
         sub.send(screenSnapshotEscape(snapshot, cursor));
@@ -568,11 +604,32 @@ export class TerminalSessionBroker {
         .hasSession(this.sessionName)
         .then((alive) => {
           if (!alive) void this.handleSessionDeath();
+          else void this.refreshGeometry();
         })
         .catch(() => {
           void this.handleSessionDeath();
         });
     }, this.livenessMs);
+  }
+
+  /** On the liveness tick: read the pane's size once and tell each opted-in subscriber whose size changed. */
+  private async refreshGeometry(): Promise<void> {
+    if (this.geometryReadInFlight || ![...this.subscribers].some((sub) => sub.geometry)) return;
+    this.geometryReadInFlight = true;
+    let size: TmuxCursorPosition | null = null;
+    try { size = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { size = null; } finally { this.geometryReadInFlight = false; }
+    if (this.torndown) return;
+    for (const sub of this.subscribers) this.sendGeometry(sub, size);
+  }
+
+  /** Tell one opted-in subscriber the pane's size when it differs from what it was last told. An unreadable size sends
+   *  nothing, and the viewer keeps working without it. */
+  private sendGeometry(sub: TerminalSubscriber, size: TmuxCursorPosition | null): void {
+    if (!sub.geometry || !size) return;
+    const key = `${size.width}x${size.height}`;
+    if (this.sentGeometry.get(sub) === key) return;
+    this.sentGeometry.set(sub, key);
+    try { sub.geometry(size.width, size.height); } catch { /* dead subscriber */ }
   }
 
   /** FR-5: a dead session closes ALL subscribers honestly - never silent stale-live. */
@@ -647,6 +704,7 @@ export class TerminalSessionBroker {
     }
     this.lastSize = 0;
     this.outputDecoder = new StringDecoder("utf8");
+    this.sentGeometry.clear();
     // Clear the history ring so a torn-down broker leaks no retained output.
     this.history = [];
     this.historyBytes = 0;

@@ -20,21 +20,46 @@
  *  INHERITED Object.prototype member instead of undefined — the detector then threw mid-pass and
  *  the advisory fabricated a canonical id. With no prototype, every non-measured key reads
  *  undefined and both consumers' `?? `/null fallbacks behave. Keep this representation when
- *  extending the map; the suites pin the prototype and the behavior. */
+ *  extending the map; the suites pin the prototype and the behavior.
+ *
+ *  opus, sonnet and haiku are measured against Claude Code 2.1.322's `/model` picker on the Anthropic
+ *  API (test/fixtures/claude-model-2.1.322.txt): Opus 5.5, Sonnet 5.5, Haiku 5.5. Update them when
+ *  Claude Code moves an alias. fable stays at claude-fable-5-1: Claude Code resolves it to Fable 5.1
+ *  or Fable 5.2 depending on its version, and one entry can't follow both, so moving it would make a
+ *  seat observed on claude-fable-5-1 compare as divergent. Other providers resolve some aliases to
+ *  older models, which this map doesn't follow either. best isn't in the picker: Claude Code's
+ *  model-config page ("Model aliases") says it uses the same model as opus, so move the two together. */
 export const CANONICAL_MODEL_PINS: Record<string, string> = Object.assign(
   Object.create(null) as Record<string, string>,
-  { fable: "claude-fable-5-1" },
+  {
+    opus: "claude-opus-5-5",
+    best: "claude-opus-5-5",
+    fable: "claude-fable-5-1",
+    sonnet: "claude-sonnet-5-5",
+    haiku: "claude-haiku-5-5",
+  },
 );
 
+/** Claude Code selectors the map above leaves out because no one model id stands for them, with or
+ *  without the `[1m]` context-window suffix. */
+export function isUnmappedClaudeSelector(pin: string): boolean {
+  return /^(?:default|opusplan)(?:\[1m\])?$/i.test(pin.trim());
+}
+
 /**
- * If `pin` is a known alias form, return a named advisory stating the canonical id; else null.
+ * If `pin` is a known alias form, return a named advisory stating the canonical id; if it is a
+ * selector with no fixed model id, say so; else null.
  * `where` locates the pin in the spec (e.g. "pods.dev.members.driver").
  */
 export function aliasModelPinAdvisory(pin: unknown, where: string): string | null {
   if (typeof pin !== "string" || pin.trim() === "") return null;
+  if (isUnmappedClaudeSelector(pin)) {
+    return `${where}: model pin "${pin}" is a Claude Code selector with no fixed model id. ` +
+      `On a Claude Code seat the divergence check reads unknown; pin a full model id to have it checked there.`;
+  }
   const canonical = CANONICAL_MODEL_PINS[pin.trim().toLowerCase()];
   if (!canonical) return null;
   return `${where}: model pin "${pin}" is an alias form — pin the canonical id "${canonical}" ` +
     `(5.3 prefers canonical pins at the source; the runtime detector canonicalizes known aliases ` +
-    `through this same map, but an unmeasured alias still proclaims divergence).`;
+    `through this same map, but an unrecognised alias still proclaims divergence).`;
 }

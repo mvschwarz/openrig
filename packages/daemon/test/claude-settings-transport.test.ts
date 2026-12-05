@@ -1,0 +1,231 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { composeClaudeLaunchSettings, transportClaudeSettings, ownClaudeSettings } from "../src/adapters/claude-settings-transport.js";
+import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
+import { resumedClaudeArguments, sentClaudeAutoMode } from "../src/domain/claude-continuation-launch.js";
+
+const roots: string[] = [];
+const seat = () => {
+  const openrigHome = fs.mkdtempSync(path.join(os.tmpdir(), "claude-settings-"));
+  roots.push(openrigHome);
+  return { openrigHome, session: "builder@fixture" };
+};
+afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
+
+describe("Claude settings file transport", () => {
+  it.each([false, true])("keeps file-backed settings private while adding launch settings (equals form %s)", inline => {
+    const context = seat(), warnings: string[] = [];
+    const source = path.join(context.openrigHome, "operator.json");
+    const original = '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo user"}]}]},"other":"operator fixture"}\n';
+    fs.writeFileSync(source, original);
+    const argv = inline ? ["--settings=operator.json", "--model", "test"] : ["--settings", "operator.json", "--model", "test"];
+    const args = composeClaudeLaunchSettings(argv, context, context.openrigHome, warnings, settings => ({
+      ...settings, statusLine: { type: "command", command: "echo launcher" },
+    }));
+    const file = inline ? args[0]!.slice(11) : args[1]!;
+    expect(args).toEqual(inline ? [`--settings=${file}`, "--model", "test"] : ["--settings", file, "--model", "test"]);
+    expect(file).not.toBe(source);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ ...JSON.parse(original), statusLine: { type: "command", command: "echo launcher" } });
+    expect(args.join(" ")).not.toContain("operator fixture");
+    expect(fs.readFileSync(source, "utf8")).toBe(original);
+    expect(warnings).toEqual([]);
+    const continued = resumedClaudeArguments({ args, warnings }, [], "same", undefined, undefined, { environment: ["new"] }, context);
+    expect(continued).toContain(inline ? `--settings=${file}` : file);
+    expect(continued.join(" ")).not.toContain("operator fixture");
+  });
+
+  it("composes a user settings symlink into a private file and leaves the source intact", () => {
+    const context = seat(), warnings: string[] = [];
+    const source = path.join(context.openrigHome, "dotfiles.json");
+    const link = path.join(context.openrigHome, "operator.json");
+    const original = '{"env":{"EDITOR":"fixture"}}\n';
+    fs.writeFileSync(source, original);
+    fs.symlinkSync(source, link);
+    const statusLine = { type: "command", command: "echo launcher" };
+
+    const [, composed] = composeClaudeLaunchSettings(["--settings", "operator.json"], context, context.openrigHome,
+      warnings, settings => ({ ...settings, statusLine }));
+
+    expect(warnings).toEqual([]);
+    expect(fs.statSync(composed!).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(fs.readFileSync(composed!, "utf8"))).toEqual({ env: { EDITOR: "fixture" }, statusLine });
+    expect(fs.readlinkSync(link)).toBe(source);
+    expect(fs.readFileSync(source, "utf8")).toBe(original);
+  });
+
+  it("rereads each original settings path when resuming identical file-backed launches", () => {
+    const context = seat(), warnings: string[] = [];
+    const compose = (args: string[]) => composeClaudeLaunchSettings(args, context, context.openrigHome, warnings,
+      settings => ({ ...settings, statusLine: settings.statusLine ?? { type: "command", command: "echo launcher" } }));
+    const source = path.join(context.openrigHome, "dotfiles.json");
+    const link = path.join(context.openrigHome, "operator.json");
+    fs.writeFileSync(source, '{}');
+    fs.symlinkSync(source, link);
+    const sameBytes = compose(["--settings", "dotfiles.json"]);
+    const captured = compose(["--settings=operator.json"]);
+    const replacement = path.join(context.openrigHome, "edited.json");
+    const edited = '{"env":{"EDITOR":"private-marker"},"statusLine":{"type":"command","command":"echo custom"}}';
+    fs.writeFileSync(replacement, edited);
+    fs.unlinkSync(link);
+    fs.symlinkSync(replacement, link);
+
+    const replay = (args: string[]) => compose(resumedClaudeArguments({ args, warnings }, [], "same",
+      undefined, undefined, null, context));
+    const other = replay(sameBytes);
+    const resumed = replay(captured);
+    const file = resumed[0]!.slice("--settings=".length);
+    expect(JSON.parse(fs.readFileSync(other[1]!, "utf8"))).toMatchObject({ statusLine: { command: "echo launcher" } });
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(JSON.parse(edited));
+    expect(resumed.join(" ")).not.toContain("private-marker");
+    expect(fs.readFileSync(replacement, "utf8")).toBe(edited);
+    expect(fs.readlinkSync(link)).toBe(replacement);
+    expect(warnings).toEqual([]);
+  });
+
+  it("does not follow a link in the seat's staged settings directory", () => {
+    const context = seat(), warnings: string[] = [];
+    const source = path.join(context.openrigHome, "operator.json");
+    fs.writeFileSync(source, "{}");
+    const [, staged] = composeClaudeLaunchSettings(["--settings", source], context, context.openrigHome,
+      warnings, settings => ({ ...settings, statusLine: { type: "command", command: "echo launcher" } }));
+    fs.unlinkSync(staged!);
+    fs.symlinkSync(source, staged!);
+    const args = ["--settings", staged!];
+
+    expect(composeClaudeLaunchSettings(args, context, context.openrigHome, warnings,
+      settings => ({ ...settings, idleCompaction: false }))).toEqual(args);
+    expect(warnings).toEqual([expect.stringContaining("kept the original --settings file")]);
+  });
+
+  it("preserves the original file argument when a private composed value cannot be staged", () => {
+    const context = seat(), warnings: string[] = [];
+    const source = path.join(context.openrigHome, "operator.json");
+    fs.writeFileSync(source, '{"opaque":"fixture-only"}');
+    fs.writeFileSync(path.join(context.openrigHome, "state"), "not a directory");
+    const argv = ["--settings", source];
+    const args = composeClaudeLaunchSettings(argv, context, context.openrigHome, warnings, settings => ({ ...settings, idleCompaction: false }));
+    expect(args).toEqual(argv);
+    expect(warnings).toEqual([expect.stringContaining("kept the original --settings file")]);
+    expect(warnings.join(" ")).not.toContain("fixture-only");
+  });
+
+  it("keeps malformed settings for Claude to handle", () => {
+    const context = seat(), warnings: string[] = [];
+    const source = path.join(context.openrigHome, "operator.json");
+    fs.writeFileSync(source, "[broken fixture");
+    const argv = ["--settings", source];
+    expect(composeClaudeLaunchSettings(argv, context, context.openrigHome, warnings, () => ({ idleCompaction: false }))).toEqual(argv);
+    expect(warnings).toEqual([expect.stringContaining("kept the original --settings file")]);
+  });
+
+  it("keeps the exact 64 KiB margin inline and stages the next byte", () => {
+    const context = seat(), value = JSON.stringify({ x: "x".repeat(65528) });
+    expect(Buffer.byteLength(value)).toBe(65536);
+    expect(transportClaudeSettings(["--settings", value], context, [])).toEqual(["--settings", value]);
+    const larger = JSON.stringify({ x: "x".repeat(65529) });
+    expect(fs.readFileSync(transportClaudeSettings(["--settings", larger], context, [])[1]!, "utf8")).toBe(larger);
+  });
+
+  it("keeps small composed permissions, hooks, status line and auto mode byte-identical", () => {
+    const context = seat();
+    const args = operationalLaunchArgs("claude-code", { teamPermissionDefault: true, managedCompaction: true,
+      hookBridge: true, claudePermissions: { deny: ["Read(/example/private/**)"] },
+      statusLine: { type: "command", command: "echo fixture" }, claudeAutoMode: { environment: ["$defaults", "fixture"] } });
+    expect(transportClaudeSettings(args, context, [])).toEqual(args);
+    expect(fs.readdirSync(context.openrigHome)).toEqual([]);
+  });
+
+  it("stages exact UTF-8 bytes above the margin in a reusable 0600 content-addressed file", () => {
+    const context = seat(), warnings: string[] = [];
+    const value = JSON.stringify({ text: "🙂".repeat(20000) });
+    expect(value.length).toBeLessThan(65536);
+    const args = ["--settings", value];
+    const staged = transportClaudeSettings(args, context, warnings);
+    const file = staged[1]!;
+    expect(path.basename(file)).toBe(`${createHash("sha256").update(value).digest("hex")}.json`);
+    expect(fs.readFileSync(file, "utf8")).toBe(value);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(transportClaudeSettings(args, context, warnings)).toEqual(staged);
+    expect(warnings).toEqual([]);
+    expect(ownClaudeSettings(file, { ...context, session: "someone-else@fixture" })).toBeUndefined();
+  });
+
+  it("keeps the current and captured live file, pruning only older generated files for this seat", () => {
+    const context = seat();
+    const args = (n: number) => ["--settings", JSON.stringify({ text: String(n).repeat(70000) })];
+    const live = transportClaudeSettings(args(1), context, []);
+    const edited = transportClaudeSettings(args(2), context, [], live)[1]!;
+    fs.writeFileSync(edited, '{"changed":true}');
+    const stale = transportClaudeSettings(args(3), context, [], live);
+    const foreign = path.join(path.dirname(live[1]!), "operator.json");
+    fs.writeFileSync(foreign, "untouched");
+    const current = transportClaudeSettings(args(4), context, [], live);
+    expect(fs.existsSync(live[1]!)).toBe(true);
+    expect(fs.existsSync(current[1]!)).toBe(true);
+    expect(fs.existsSync(stale[1]!)).toBe(false);
+    expect(fs.readFileSync(edited, "utf8")).toBe('{"changed":true}');
+    expect(fs.readFileSync(foreign, "utf8")).toBe("untouched");
+  });
+
+  it("publishes a complete file on retry after a partial write fails", () => {
+    const context = seat(), warnings: string[] = [];
+    const value = JSON.stringify({ text: "x".repeat(70000) });
+    const args = ["--settings", value];
+    const write = fs.writeFileSync;
+    const failure = vi.spyOn(fs, "writeFileSync").mockImplementationOnce((file, _data, options) => {
+      write(file, value.slice(0, 100), options);
+      throw new Error("injected storage failure after a partial write");
+    });
+    try {
+      expect(transportClaudeSettings(args, context, warnings)).toEqual(args);
+      expect(warnings).toEqual([expect.stringContaining("injected storage failure")]);
+    } finally {
+      failure.mockRestore();
+    }
+
+    const retryWarnings: string[] = [];
+    const [, published] = transportClaudeSettings(args, context, retryWarnings);
+    expect(published).not.toBe(value);
+    expect(ownClaudeSettings(published!, context)).toBe(value);
+    expect(fs.readdirSync(path.dirname(published!))).toEqual([path.basename(published!)]);
+    expect(retryWarnings).toEqual([]);
+  });
+
+  it("falls back inline with size and failed-write warnings, without including settings content", () => {
+    const context = seat(), warnings: string[] = [];
+    fs.writeFileSync(path.join(context.openrigHome, "state"), "not a directory");
+    const args = ["--settings", JSON.stringify({ privateMarker: "sensitive-fixture-marker" + "x".repeat(70000) })];
+    expect(transportClaudeSettings(args, context, warnings)).toEqual(args);
+    expect(warnings.join(" ")).toMatch(/\d+ UTF-8 bytes.*file write failed.*inline/);
+    expect(warnings.join(" ")).not.toContain("sensitive-fixture-marker");
+  });
+
+  it.each([false, true])("rewrites own captured settings for auto mode and stages the result (equals form %s)", inline => {
+    const context = seat();
+    const value = JSON.stringify({ custom: "x".repeat(70000), autoMode: { environment: ["old"] } });
+    const live = transportClaudeSettings(inline ? [`--settings=${value}`] : ["--settings", value], context, []);
+    const block = { environment: ["new"] };
+    const composed = resumedClaudeArguments({ args: live, warnings: [] }, [], "same", undefined, undefined, block, context);
+    const current = transportClaudeSettings(composed, context, [], live);
+    expect(sentClaudeAutoMode(current, context)).toEqual(block);
+    const file = inline ? current[0]!.slice(11) : current[1]!;
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ custom: "x".repeat(70000), autoMode: block });
+    expect(ownClaudeSettings(inline ? live[0]!.slice(11) : live[1]!, context)).toBe(value);
+  });
+
+  it("keeps foreign and modified files opaque rather than changing their auto mode", () => {
+    const context = seat();
+    const foreign = path.join(context.openrigHome, "operator.json");
+    fs.writeFileSync(foreign, JSON.stringify({ autoMode: { environment: ["foreign"] } }));
+    const args = ["--settings", foreign];
+    expect(transportClaudeSettings(args, context, [])).toEqual(args);
+    expect(sentClaudeAutoMode(args, context)).toBeUndefined();
+    const owned = transportClaudeSettings(["--settings", JSON.stringify({ x: "x".repeat(70000) })], context, [])[1]!;
+    fs.writeFileSync(owned, "{}");
+    expect(ownClaudeSettings(owned, context)).toBeUndefined();
+  });
+});

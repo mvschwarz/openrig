@@ -34,7 +34,8 @@ function mockTmux(): TmuxAdapter {
     hasSession: vi.fn(async () => true),
     listSessions: vi.fn(async () => []),
     listWindows: vi.fn(async () => []),
-    listPanes: vi.fn(async () => []),
+    listPanes: vi.fn(async () => [{ id: "%1", index: 0, cwd: "/project", width: 80, height: 24, active: true }]),
+    getPanePid: vi.fn(async () => 4242),
     sendKeys: vi.fn(async () => ({ ok: true as const })),
     getPaneCommand: vi.fn(async () => "claude"),
     capturePaneContent: vi.fn(async () => ""),
@@ -93,10 +94,11 @@ describe("Agent Starter v1 vertical — real Claude adapter delivery (M2 R2)", (
     fs.mkdirSync(registryRoot, { recursive: true });
     const registryEntryPath = path.join(registryRoot, "claude-fixture-starter.yaml");
     fs.writeFileSync(registryEntryPath, CLAUDE_STARTER);
-    process.env.OPENRIG_AGENT_STARTER_ROOT = registryRoot;
+    vi.stubEnv("OPENRIG_AGENT_STARTER_ROOT", registryRoot);
 
+    let db: ReturnType<typeof createFullTestDb> | undefined;
     try {
-      const db = createFullTestDb();
+      db = createFullTestDb();
       const rigRepo = new RigRepository(db);
       const podRepo = new PodRepository(db);
       const sessionRegistry = new SessionRegistry(db);
@@ -188,10 +190,9 @@ describe("Agent Starter v1 vertical — real Claude adapter delivery (M2 R2)", (
       expect(claudeMd).toContain("Ship good, working product");
       expect(claudeMd).toContain("How big is the dog?");
       expect(claudeMd).toContain("When a turn ends, you sleep.");
-
-      db.close();
     } finally {
-      delete process.env.OPENRIG_AGENT_STARTER_ROOT;
+      vi.unstubAllEnvs();
+      db?.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

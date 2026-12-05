@@ -270,8 +270,9 @@ initial record is explicitly reported as unverified delivery.`)
                   if ((rec.data.totalBytes ?? -1) < preLen) return "generation-rolled";
                   if (analyzeWalkSuffix(rec.data.suffix ?? "", piece.content).consumed) return "consumed";
                 }
-                if (Date.now() >= deadline) return "timeout";
-                await sleep(consumePollMs);
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) return "timeout";
+                await sleep(Math.min(consumePollMs, remaining));
               }
             };
 
@@ -348,11 +349,12 @@ initial record is explicitly reported as unverified delivery.`)
                 }
                 if (analyzeWalkSuffix(rec.data.suffix ?? "", piece.content).turnClosed) break;
               }
-              if (Date.now() >= turnDeadline) {
+              const remaining = turnDeadline - Date.now();
+              if (remaining <= 0) {
                 failPiece(i, piece.label, `consumed, but the seat's turn did not CLOSE within ${turnTimeoutMs}ms — refusing to send the next piece into an open turn (it would be queued, never a distinct user turn).`);
                 return;
               }
-              await sleep(consumePollMs);
+              await sleep(Math.min(consumePollMs, remaining));
             }
           }
 

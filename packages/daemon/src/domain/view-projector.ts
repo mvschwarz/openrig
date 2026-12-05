@@ -1,10 +1,12 @@
 import { projectIds, type ProjectRead } from "./workspace/project-read.js";
 import type Database from "better-sqlite3";
-import { lastMeaningfulTransition } from "./queue-waiting.js";
-import { derivePickup } from "./queue-pickup.js";
+import { lastInboxCheckInAt, lastMeaningfulTransition } from "./queue-waiting.js";
+import { derivePickup, readPickupCompaction } from "./queue-pickup.js";
+import { ACTIVE_QUEUE_STATES } from "./queue-repository.js";
 import { ulid } from "ulid";
+import { replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 import type { EventBus } from "./event-bus.js";
-import { buildExecutionView, compactionOwedSinceOf, type ExecutionViewDeps } from "./execution-view.js";
+import { buildExecutionView, type ExecutionViewDeps } from "./execution-view.js";
 
 /**
  * View projector (PL-004 Phase B; L5 View — read-only projections).
@@ -221,7 +223,8 @@ export class ViewProjector {
           lastMeaningfulAt: lastMeaningfulTransition(this.db, String(r.qitem_id))?.at,
           activity: activity?.activity, needsInput: activity?.needsInput.count, needsInputReason: activity?.needsInput.reason,
           backgroundWork: activity?.backgroundWork ?? null,
-          compactionOwedSince: this.executionDeps ? compactionOwedSinceOf(this.executionDeps, String(r.destination_session)) : null,
+          compaction: readPickupCompaction(this.executionDeps?.pickupCompaction, String(r.destination_session)),
+          inboxCheckInAt: () => lastInboxCheckInAt(this.db, String(r.destination_session)),
           state: String(r.state),
           claimedAt: (r.claimed_at as string | null) ?? null,
           lastHeartbeat: (r.last_heartbeat as string | null) ?? null,
@@ -306,17 +309,19 @@ export class ViewProjector {
         params = [...rigParams, limit];
         break;
       case "held":
-        // state = 'blocked' OR blocked_on is non-null.
+        // state = 'blocked' OR blocked_on is non-null, limited to active rows: closing a row keeps
+        // its blocked_on, so without the filter finished rows stay held forever (#4006).
         sql = `
           SELECT qitem_id, source_session, destination_session, state, blocked_on, ts_updated, body
           FROM queue_items
           WHERE (state = 'blocked' OR blocked_on IS NOT NULL)
+            AND state IN (${ACTIVE_QUEUE_STATES.map(() => "?").join(", ")})
             AND ${fixtureClause}
             ${rigClause}
           ORDER BY ts_updated DESC
           LIMIT ?
         `;
-        params = [...rigParams, limit];
+        params = [...ACTIVE_QUEUE_STATES, ...rigParams, limit];
         break;
       case "activity": {
         // Recent transitions joined with qitem state. Fixture-clause must
@@ -339,6 +344,7 @@ export class ViewProjector {
           JOIN queue_items q ON t.qitem_id = q.qitem_id
           WHERE ${fixtureClauseQI}
             ${rigClauseQI}
+            AND NOT ${replyLinkedNoteSqlFor(this.db, "queue_transitions", "t")}
           ORDER BY t.ts DESC
           LIMIT ?
         `;

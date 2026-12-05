@@ -22,18 +22,28 @@ describe("queue create --return-route", () => {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   });
-  const deps = (route: string | null): QueueDeps => ({
+  const deps = (route: string | null, advisories?: unknown[]): QueueDeps => ({
     lifecycleDeps: { readFile: () => null, exists: () => false, fetch: async () => ({ ok: true }) } as QueueDeps["lifecycleDeps"],
     clientFactory: () => ({
       post: async (_url: string, body: Record<string, unknown>) => {
         posted.push(body);
         return { status: 201, data: { qitemId: body.qitemId, sourceSession: route ?? body.sourceSession, destinationSession: body.destinationSession,
-          state: "pending", body: body.body, ...(route ? { returnRoute: route, returnRouteBasis: "issued-actor" } : {}) } };
+          state: "pending", body: body.body, ...(route ? { returnRoute: route, returnRouteBasis: "issued-actor" } : {}),
+          ...(advisories ? { advisories } : {}) } };
       },
     }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
   });
   const create = (d: QueueDeps, extra: string[]) => queueCommand(d).parseAsync(["create", "--destination", "operator-agent@kernel",
     "--body", "Goal: add word counts", "--summary", "the goal", "--no-nudge", ...extra], { from: "user" });
+  // The receipt's answer advice is conditional: only a person's conversation gets the answer's return when it closes a question.
+  const answerLine = "If this address is the person's conversation, record their answer to a question that arrives there by closing it, with the "
+    + "same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): rig queue update <id> "
+    + "--state done --closure-reason no-follow-on --resolution '<their words>'";
+  const routeLines = () => stderr.filter(l => l.startsWith("Return route: ") || l.startsWith("If this address is the person's conversation"));
+  // A conversation nothing wakes between turns hears that limit once, plainly, with no promise of delivery in the background.
+  const noWakeLine = "If this is the person's conversation, your app doesn't wake you when a background command ends (Codex doesn't) and no "
+    + "openrig plugin is working here, tell them once, now: you can collect the team's questions while you're working in a turn, but nothing "
+    + "wakes this conversation between turns, so a question that comes later waits until they next write. Don't promise delivery in the background.";
 
   it("auto needs no address of its own: it sends the request without a source and prints the issued address", async () => {
     await create(deps("conversation-3f2a9c1b7e44@kernel"), ["--return-route", "auto"]);
@@ -44,6 +54,77 @@ describe("queue create --return-route", () => {
     const line = stderr.find(l => l.startsWith("Return route: conversation-3f2a9c1b7e44@kernel."));
     expect(line).toContain("OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending,in-progress");
     expect(line).toContain("in front of your other queue commands for this work");
+  });
+
+  // Slice 15: the handover line, as proven in place: check the address at each wake, first, and start the wait where the app
+  // wakes on a background command's end, unless the openrig plugin's hooks already bring the tasks (#3964 O1).
+  it("auto's route line says to check that address first at each wake, and gives the background wait", async () => {
+    await create(deps("conversation-3f2a9c1b7e44@kernel"), ["--return-route", "auto"]);
+    expect(stderr.filter(l => l.startsWith("Return route: "))).toEqual(["Return route: conversation-3f2a9c1b7e44@kernel. This work's questions "
+      + "and its seats' prompts (not choice dialogs) come there as tasks. At each wake, before anything else, check that address first: "
+      + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending,in-progress, and put "
+      + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' in front of your other queue commands for this work. Where your app wakes you "
+      + "when a background command ends, start this wait in the background now, and again after you handle each task (it ends on any pending "
+      + "task there, so claim each one it brings first; claiming isn't answering), with the openrig plugin "
+      + "too (its hooks check only for two hours after each Claude Code turn): until "
+      + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
+    expect(routeLines().at(-1)).toBe(answerLine);
+  });
+
+  // Slice 15: the record the openrig plugin's hooks read. Only an issued address on this host's daemon is recorded with the
+  // conversation's key; no key, no tag.
+  it("auto records this conversation's key beside the issued address, after the tags it was given", async () => {
+    const key = vi.fn(() => "claude:1a2b3c4d.5000:4242");
+    await create({ ...deps("conversation-3f2a9c1b7e44@kernel"), conversationKey: key }, ["--return-route", "auto", "--tags", "mission:m"]);
+    expect(JSON.parse(JSON.stringify(posted[0])).tags).toEqual(["mission:m", "conversation-key:claude:1a2b3c4d.5000:4242"]);
+    expect(key).toHaveBeenCalledTimes(1);
+  });
+
+  // #3964 review F1: only OpenRig sets the key. One given with --tags (another conversation's, copied off a row) is dropped,
+  // never refused; with auto, the derived one is the only key the create carries.
+  it("drops a conversation key given with --tags and records only the one it derived", async () => {
+    const given = "conversation-key:claude:1a2b3c4d.6000:5151";
+    await create({ ...deps("conversation-3f2a9c1b7e44@kernel"), conversationKey: () => "claude:1a2b3c4d.5000:4242" },
+      ["--return-route", "auto", "--tags", `mission:m,${given}`]);
+    expect(JSON.parse(JSON.stringify(posted[0])).tags).toEqual(["mission:m", "conversation-key:claude:1a2b3c4d.5000:4242"]);
+    // No key derived, or no auto: the given one is still dropped, and the create goes on with its other tags.
+    await create({ ...deps("conversation-3f2a9c1b7e44@kernel"), conversationKey: () => null }, ["--return-route", "auto", "--tags", `mission:m,${given}`]);
+    process.env.OPENRIG_SESSION_NAME = "front@kernel";
+    await create(deps(null), ["--tags", given]);
+    expect(posted).toHaveLength(3);
+    expect(JSON.parse(JSON.stringify(posted[1])).tags).toEqual(["mission:m"]);
+    expect(JSON.parse(JSON.stringify(posted[2]))).not.toHaveProperty("tags");
+  });
+
+  it("handoff and handoff-and-complete drop a conversation key given with --tags, since the next item keeps the work's issued address", async () => {
+    process.env.OPENRIG_SESSION_NAME = "lead@starter";
+    for (const verb of ["handoff", "handoff-and-complete"]) {
+      posted = [];
+      await queueCommand(deps(null)).parseAsync([verb, "qitem-goal", "--to", "dev-build@starter", "--summary", "the fix",
+        "--tags", "mission:m,conversation-key:claude:1a2b3c4d.6000:5151", "--no-nudge"], { from: "user" });
+      expect(JSON.parse(JSON.stringify(posted[0])).tags, verb).toEqual(["mission:m"]);
+      posted = [];
+      // Only a key given: the next item keeps the work's own tags, as with no --tags.
+      await queueCommand(deps(null)).parseAsync([verb, "qitem-goal", "--to", "dev-build@starter", "--summary", "the fix",
+        "--tags", "conversation-key:claude:1a2b3c4d.6000:5151", "--no-nudge"], { from: "user" });
+      expect(JSON.parse(JSON.stringify(posted[0])), verb).not.toHaveProperty("tags");
+    }
+  });
+
+  it("records no key when none can be derived, without auto, or on another host's daemon", async () => {
+    // The control: a derivable key on a local auto create is recorded, so the absences below aren't vacuous.
+    await create({ ...deps("conversation-3f2a9c1b7e44@kernel"), conversationKey: () => "claude:1a2b3c4d.5000:4242" }, ["--return-route", "auto"]);
+    expect(JSON.parse(JSON.stringify(posted[0])).tags).toEqual(["conversation-key:claude:1a2b3c4d.5000:4242"]);
+    await create({ ...deps("conversation-3f2a9c1b7e44@kernel"), conversationKey: () => null }, ["--return-route", "auto"]);
+    expect(JSON.parse(JSON.stringify(posted[1]))).not.toHaveProperty("tags");
+    const key = vi.fn(() => "claude:1a2b3c4d.5000:4242");
+    process.env.OPENRIG_SESSION_NAME = "front@kernel";
+    await create({ ...deps("front@kernel"), conversationKey: key }, ["--return-route", "self"]);
+    await create({ ...deps(null), conversationKey: key }, []);
+    await create({ ...deps("conversation-3f2a9c1b7e44@kernel@host-a"), conversationKey: key }, ["--return-route", "auto", "--host", "host-b"]);
+    expect(posted).toHaveLength(5);
+    for (const sent of posted.slice(2)) expect(JSON.parse(JSON.stringify(sent))).not.toHaveProperty("tags");
+    expect(key).not.toHaveBeenCalled();
   });
 
   it("without the flag, or with self, a session with no address still needs one, as before", async () => {
@@ -95,11 +176,43 @@ describe("queue create --return-route", () => {
     expect(stderr.filter(l => l.startsWith("Return route: "))).toEqual(["Return route: front@kernel@host-a is recorded with this work. It names a "
       + "conversation on another host, and the work's host sends prompts only to a route on its own host: this work's questions and its seats' "
       + "prompts follow their usual path."]);
+    expect(routeLines()).toHaveLength(1); // a route on another host gets no answer advice
     // Created here, with this host's route: the receipt is as before.
     stderr = [];
     await run(respond("front@kernel"), []);
     expect(stderr.filter(l => l.startsWith("Return route: "))).toEqual(["Return route: front@kernel. This work's questions and its seats' prompts "
-      + "(not choice dialogs) come there as tasks; read them with OPENRIG_SESSION_NAME='front@kernel' rig queue list --owned --state pending,in-progress."]);
+      + "(not choice dialogs) come there as tasks. At each wake, before anything else, check that address first: "
+      + "OPENRIG_SESSION_NAME='front@kernel' rig queue list --owned --state pending,in-progress. Where your app wakes you when a background "
+      + "command ends, start this wait in the background now, and again after you handle each task (it ends on any pending task there, so "
+      + "claim each one it brings first; claiming isn't answering), with the openrig plugin too (its hooks "
+      + "check only for two hours after each Claude Code turn): until OPENRIG_SESSION_NAME='front@kernel' "
+      + "rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
+    // An ordinary seat naming itself gets the answer advice only under its condition: it isn't the person's conversation.
+    expect(routeLines().slice(1)).toEqual([answerLine]);
+  });
+
+  it("prints a host-qualified return route for a parked create", async () => {
+    const d: QueueDeps = {
+      lifecycleDeps: { readFile: () => null, exists: () => false, fetch: async () => ({ ok: true }) } as QueueDeps["lifecycleDeps"],
+      clientFactory: () => ({
+        post: async (_url: string, body: Record<string, unknown>) => {
+          posted.push(body);
+          return { status: 201, data: {
+            qitemId: String(body.qitemId), sourceSession: "front@kernel@host-a", destinationSession: body.destinationSession,
+            state: "blocked", blockedOn: "external:deploy", body: body.body, parkWarning: null,
+            returnRoute: "front@kernel@host-a", returnRouteBasis: "caller",
+          } };
+        },
+      }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
+    };
+    process.env.OPENRIG_SESSION_NAME = "front@kernel";
+    await create(d, ["--return-route", "front@kernel@host-a", "--blocked-on", "external:deploy", "--host", "host-b"]);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({ returnRoute: "front@kernel@host-a", blockedOn: "external:deploy", nudge: false });
+    expect(stderr.filter(line => line.startsWith("Return route: "))).toEqual(["Return route: front@kernel@host-a is recorded with this work. It names a "
+      + "conversation on another host, and the work's host sends prompts only to a route on its own host: this work's questions and its seats' "
+      + "prompts follow their usual path."]);
+    expect(routeLines()).toHaveLength(1);
   });
 
   it("a local create whose named route is a registered person's prints the daemon's reason and no route line", async () => {
@@ -125,5 +238,79 @@ describe("queue create --return-route", () => {
     await create(deps(null), ["--source", "front@kernel"]);
     expect(JSON.parse(JSON.stringify(posted[0]))).not.toHaveProperty("returnRoute");
     expect(stderr.some(l => l.startsWith("Return route:"))).toBe(false);
+  });
+
+  it("prints the route's lines after the receipt, so a tail of the merged output keeps them", async () => {
+    const order: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { order.push(`out ${a.join(" ")}`); });
+    vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { order.push(`err ${a.join(" ")}`); });
+    await create(deps("conversation-3f2a9c1b7e44@team"), ["--return-route", "auto"]);
+    const lastOut = order.map((line) => line.startsWith("out ")).lastIndexOf(true);
+    expect(lastOut).toBeGreaterThanOrEqual(0);
+    expect(order.findIndex((line) => line.startsWith("err Return route: conversation-3f2a9c1b7e44@team."))).toBeGreaterThan(lastOut);
+    expect(order.at(-1)).toBe(`err ${answerLine}`);
+  });
+
+  it("what OpenRig changed in a Codex config prints after the receipt, ahead of the route's lines, and leaves the receipt", async () => {
+    const told = "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them: OpenRig changed "
+      + "/home/sam/.codex/config.toml, which every Codex session using that Codex home reads: added [mcp_servers.exa].";
+    const order: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { order.push(`out ${a.join(" ")}`); });
+    vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { order.push(`err ${a.join(" ")}`); });
+    await create(deps("conversation-3f2a9c1b7e44@team", [{ code: "codex_config_changed", message: told }]), ["--return-route", "auto"]);
+    const lastOut = order.map((line) => line.startsWith("out ")).lastIndexOf(true);
+    expect(lastOut).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf(`err ${told}`)).toBeGreaterThan(lastOut);
+    expect(order.findIndex((line) => line.startsWith("err Return route: "))).toBeGreaterThan(order.indexOf(`err ${told}`));
+    expect(order.at(-1)).toBe(`err ${answerLine}`);
+    expect(order.filter((line) => line.startsWith("out ")).join("\n")).not.toContain("OpenRig changed");
+  });
+
+  it("asks for the no-wake statement once, between the route line and the answer line", async () => {
+    await create(deps("conversation-3f2a9c1b7e44@team"), ["--return-route", "auto"]);
+    const at = stderr.indexOf(noWakeLine);
+    expect(at).toBeGreaterThan(stderr.findIndex((line) => line.startsWith("Return route: ")));
+    expect(stderr.indexOf(answerLine)).toBeGreaterThan(at);
+    expect(stderr.filter((line) => line === noWakeLine)).toHaveLength(1);
+  });
+
+  // The daemon says whether the creator is the person's conversation. A seat that names a route reads the route's lines without
+  // the no-wake advice; the person's conversation keeps it, and so does a reply that doesn't say (an older daemon).
+  const namedRoute = (sourceIsConversation: boolean): QueueDeps => ({ ...deps(null), clientFactory: () => ({
+    post: async (_url: string, body: Record<string, unknown>) => {
+      posted.push(body);
+      return { status: 201, data: { qitemId: "qitem-x", sourceSession: body.sourceSession, destinationSession: body.destinationSession,
+        state: "pending", body: body.body, returnRoute: "conversation-5d1e8a2c9b30@team", returnRouteBasis: "named", sourceIsConversation } };
+    },
+  }) as unknown as ReturnType<QueueDeps["clientFactory"]> });
+
+  it("a seat that names a route gets its lines without the no-wake statement", async () => {
+    await create(namedRoute(false), ["--source", "dev-build@starter", "--return-route", "conversation-5d1e8a2c9b30@team"]);
+    expect(stderr.some((line) => line.startsWith("Return route: conversation-5d1e8a2c9b30@team. "))).toBe(true);
+    expect(stderr).toContain(answerLine);
+    expect(stderr).not.toContain(noWakeLine);
+  });
+
+  it("the person's conversation naming its own address keeps the no-wake statement, once", async () => {
+    await create(namedRoute(true), ["--source", "conversation-5d1e8a2c9b30@team", "--return-route", "conversation-5d1e8a2c9b30@team"]);
+    expect(stderr.filter((line) => line === noWakeLine)).toHaveLength(1);
+  });
+
+  it("a route carried from the routed work you hold prints its own line and no answer advice", async () => {
+    const d: QueueDeps = { ...deps(null), clientFactory: () => ({
+      post: async (_url: string, body: Record<string, unknown>) => {
+        posted.push(body);
+        return { status: 201, data: { qitemId: "qitem-x", sourceSession: "dev-build@starter", destinationSession: body.destinationSession,
+          state: "pending", body: body.body, returnRoute: "conversation-5d1e8a2c9b30@team", returnRouteBasis: "inherited" } };
+      },
+    }) as unknown as ReturnType<QueueDeps["clientFactory"]> };
+    await create(d, ["--source", "dev-build@starter"]);
+    expect(routeLines()).toEqual(["Return route: conversation-5d1e8a2c9b30@team, carried from the routed work you hold. This work's questions "
+      + "and its seats' prompts (not choice dialogs) go to that conversation as tasks."]);
+  });
+
+  it("relay-answer's help sends an ordinary question at the person's own conversation to its close, and a permission ask to its decision", () => {
+    const relay = queueCommand(deps(null)).commands.find((c) => c.name() === "relay-answer")!;
+    expect(relay.description()).toContain("(an ordinary question addressed to the person's own conversation is closed there with rig queue update --resolution instead; a seat's permission ask there is decided with rig seat decide-permission)");
   });
 });

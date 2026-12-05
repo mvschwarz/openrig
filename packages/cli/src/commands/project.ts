@@ -86,7 +86,7 @@ export function projectCommand(depsOverride?: ProjectDeps): Command {
         const deps = getDeps(), status = experimentStatus(opts.config, deps.workerRead);
         if (!status.enabled) { printResult(true, status, 200); return; }
         run = new JevRun(opts.config, deps.workerRead, deps.experimentEnv, deps.experimentFetch);
-        const rows = readBounded(opts.input, 8 * 1024 * 1024).split("\n").filter(Boolean);
+        const rows = readBounded(opts.input, 8 * 1024 * 1024).split(/\r?\n/).filter(Boolean);
         fd = fs.openSync(opts.output, "wx", 0o600);
         process.once("SIGINT", run.stop); process.once("SIGTERM", run.stop);
         let inspected = 0, unavailable = 0;

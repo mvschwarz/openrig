@@ -103,16 +103,21 @@ export function attentionLines(state: ViewState, snap: FleetSnapshot, width: num
               { type: "act", act: "answer", qitemId, verb, actorSession, questionId: q.id, optionId: o.id }));
         }
         if (verb !== "resolve" && (verb === "approve" || open.length)) {
-          lines.push({ text: `Or answer in your own words: reply <text>, ${as}${verb === "answer" ? " (it fills the first unanswered question and closes the request)" : ""}.` });
+          lines.push({ text: `Or answer in your own words: reply <text>, ${as}${verb === "answer" ? " (it answers the first unanswered question; the request closes once every question has an answer)" : ""}.` });
         }
+      }
+      // An open update addressed to a person can be dismissed here, as the terminal's act on their behalf. Opening it stays
+      // passive; a closed update offers nothing and shows its state.
+      if (d.item.dismiss && d.item.id.startsWith("queue-update:")) {
+        const recipient = d.item.recipient ? ` on ${d.item.recipient}'s behalf` : "";
+        lines.push(listItem(`Dismiss update as ${actingAs(read, d.item.dismiss.actorSession)}${recipient} (closes it; not approval, proof of delivery or a reply)`,
+          { type: "act", act: "answer", qitemId: d.item.id.slice("queue-update:".length), verb: "dismiss", actorSession: d.item.dismiss.actorSession }));
       }
       // The settings page that decides this request directly (a pairing request's Approve and Deny), opened on it.
       if (d.item.settingsLink) lines.push(listItem(d.item.settingsLink.label, { type: "config-category", category: d.item.settingsLink.category, focus: d.item.settingsLink.focus }));
-      // Chat, as on the Feed card: open the asker's own terminal to answer in your own words.
       if (d.item.asker) {
-        const view = seatViewOf(snap, d.item.asker);
-        lines.push(view ? listItem(`Chat with ${d.item.asker} (opens its terminal)`, { type: "act", act: "open-terminal", view })
-          : { text: `Chat: ${d.item.asker} isn't in this instance's loaded topology.` });
+        lines.push(askerTerminalLink(snap, d.item.asker)
+          ?? { text: `Chat: ${d.item.asker} isn't in this instance's loaded topology.` });
       }
       lines.push({ text: `Source: ${d.item.source}` });
     }
@@ -126,6 +131,7 @@ export function attentionLines(state: ViewState, snap: FleetSnapshot, width: num
       if (!items.length) lines.push({ text: state.filter ? "  No matches in the served items." : bad.some(s => kind === "action" ? s.source === "queue" : s.source !== "queue") ? "  Unknown: a required source is unavailable or partial." : "  No current items in the available source window." });
       for (const i of items) {
         lines.push(listItem(`[${i.urgency}] ${i.summary}`, { type: "attention-open", id: i.id }));
+        if (i.asker) lines.push(askerTerminalLink(snap, i.asker, 4) ?? { text: `    From: ${i.asker}` });
         if (i.recipient) lines.push({ text: `    To: ${i.recipient}` });
         if (i.humanQuestions?.length) lines.push({ text: `    Questions: ${i.humanQuestions.length}, ${unansweredCount(i)} unanswered` });
         if (i.id.startsWith("human-update:") || i.id.startsWith("queue-update:")) lines.push({ text: "    No action needed" });
@@ -175,8 +181,13 @@ export function replyAct(read: AttentionRead | null | undefined, openId: string 
   if (!item?.answer || item.id !== openId || !item.id.startsWith("queue:") || !text.trim()) {
     return { type: "notice", message: "reply answers the open request addressed to a person: open it in the Feed, then reply <your words>." };
   }
-  return { type: "act", act: "answer", qitemId: item.id.slice("queue:".length), verb: item.answer.verb === "resolve" ? "resolve" : "answer",
-    actorSession: item.answer.actorSession, decision: text.trim() };
+  const verb = item.answer.verb === "resolve" ? "resolve" : "answer";
+  // On an ask with several questions the words answer the question the hint names (the first open one in this read), by
+  // id, so an answer that lands elsewhere meanwhile can't move them onto the next question (#3556).
+  const named = verb === "answer" && (item.humanQuestions?.length ?? 0) > 1
+    ? (item.humanQuestions ?? []).find(q => answerOf(item, q.id) == null) : undefined;
+  return { type: "act", act: "answer", qitemId: item.id.slice("queue:".length), verb,
+    actorSession: item.answer.actorSession, decision: text.trim(), ...(named ? { questionId: named.id } : {}) };
 }
 
 /** A question's recorded answer, by own key only (a question id like "constructor" isn't an answer). */
@@ -198,6 +209,11 @@ function questionLines(item: AttentionItem): string[] {
       ? `answered: ${q.options.find(o => o.id === answer)?.label ?? answer}` : `answered in their words: ${answer.text}`;
     return [`${n + 1}. ${q.question} (${state})`, `   Options: ${q.options.map(o => o.recommended ? `${o.label} (recommended)` : o.label).join(" · ")}`];
   })];
+}
+
+function askerTerminalLink(snap: FleetSnapshot, asker: string, indent = 2): ContentLine | null {
+  const view = seatViewOf(snap, asker);
+  return view ? listItem(`Chat with ${asker} (opens its terminal)`, { type: "act", act: "open-terminal", view }, indent) : null;
 }
 
 /** The terminal view of one local seat, the same view as the agents table's own `term ▸`. */

@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +20,18 @@ it.skipIf(process.platform === "win32")("rejects an owned FIFO without waiting f
   clearTimeout(timer);
   expect({ code, timedOut, out }).toEqual({ code: 0, timedOut: false, out: "input must be a bounded regular file\n" });
 });
+it("finishes reading the input when the first read returns only part of a character", () => {
+  const file = path.join(fixture(), "input.json");
+  const content = "開発\n";
+  fs.writeFileSync(file, content);
+  const read = fs.readSync;
+  const first = vi.spyOn(fs, "readSync").mockImplementationOnce((fd, bytes) =>
+    read(fd, bytes, 0, 1, 0));
+  try {
+    expect(readBounded(file, Buffer.byteLength(content))).toBe(content);
+  } finally { first.mockRestore(); }
+});
+
 it("retains normal bounded-file reads and refuses an oversized regular file", () => {
   const file = path.join(fixture(), "input.json"); fs.writeFileSync(file, "source bytes");
   expect(readBounded(file, 12)).toBe("source bytes");

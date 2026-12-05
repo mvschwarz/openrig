@@ -7,6 +7,7 @@ import http from "node:http";
 import { Command } from "commander";
 import { psCommand } from "../src/commands/ps.js";
 import { DaemonClient } from "../src/client.js";
+import { allowFetchTarget, resetFetchAllowlist } from "./fetch-guard.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
 
@@ -83,6 +84,7 @@ function makeFatNode(rigId: string, rigName: string, logicalId: string, opts?: {
   return {
     rigId,
     rigName,
+    nodeId: `node-${logicalId}`,
     needsAttention: opts?.needsAttention ?? false,
     arbitratedNeedsInput: null,
     needsInputEvidence: null,
@@ -107,7 +109,7 @@ function makeFatNode(rigId: string, rigName: string, logicalId: string, opts?: {
     startupStatus: opts?.startupStatus ?? "ready",
     restoreOutcome: "n-a",
     lifecycleState: opts?.lifecycleState ?? "running",
-    identityVerdict: opts?.identityReason ? { reason: opts.identityReason } : null,
+    identityVerdict: opts?.identityReason ? { verdict: "pane_missing", reason: opts.identityReason } : null,
     tmuxAttachCommand: `tmux attach -t ${logicalId.replace(".", "-")}@${rigName}`,
     resumeCommand: `claude --resume /path/to/session/${logicalId}`,
     latestError: opts?.latestError ?? null,
@@ -216,7 +218,7 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
         const rigId = decodeURIComponent(m[1]!);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(NODES_BY_RIG[rigId] ?? []));
-      } else if (req.url === "/api/ps" && req.method === "GET") {
+      } else if (req.url?.split("?")[0] === "/api/ps" && req.method === "GET") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(PS_DATA));
       } else {
@@ -224,12 +226,14 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
         res.end(JSON.stringify({ error: "not found" }));
       }
     });
-    await new Promise<void>((resolve) => server.listen(0, resolve));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     port = (server.address() as { port: number }).port;
+    allowFetchTarget(`http://127.0.0.1:${port}`);
   });
 
   afterAll(() => {
     server.close();
+    resetFetchAllowlist();
     if (savedSessionName !== undefined) process.env.OPENRIG_SESSION_NAME = savedSessionName;
   });
 
@@ -241,7 +245,7 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
   }
 
   // -- AC-1: token-safe default (the regression) --
-  it.each(["observed", "unknown"])("r2: AC-1 compact stays below full /2.8 with real %s observations on every row", async status => {
+  it.each(["observed", "unknown"])("r2: AC-1 compact stays below full /2.7 with real %s observations on every row", async status => {
     const originals = ALL_NODES.map(n => n.modelObservation);
     if (status === "unknown") for (const n of ALL_NODES) n.modelObservation = {
       status: "unknown", model: null, source: null, observedAt: null,
@@ -262,9 +266,11 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     // slice 13 fix 2: hostSelfId is one ruled scalar added to BOTH projections
     // (host attribution must ride the token-safe default — a merged roster
     // without it reads as authoritative), which moves the ratio without any
-    // heavy field returning. The real regression guard — heavy fields stay
+    // heavy field returning. Re-based /2.8 → /2.7 when compact gained the one
+    // decided `activity` word per row (the word rig ps and MCP show), again no
+    // heavy field. The real regression guard — heavy fields stay
     // omitted from compact — is asserted directly in AC-7.
-    expect(defaultOutput.length).toBeLessThan(fullOutput.length / 2.8);
+    expect(defaultOutput.length).toBeLessThan(fullOutput.length / 2.7);
     // Sanity: full output exists and is nontrivial
     expect(fullOutput.length).toBeGreaterThan(1000);
     } finally { ALL_NODES.forEach((n, i) => n.modelObservation = originals[i]!); }
@@ -519,8 +525,8 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     expect(Array.isArray(full)).toBe(true);
     expect(compact.length).toBe(full.length);
 
-    // Compact is much smaller (re-based /3 → /2.8 with AC-1 — see its comment)
-    expect(compactLogs.join("").length).toBeLessThan(fullLogs.join("").length / 2.8);
+    // Compact is much smaller (re-based /3 → /2.8 → /2.7 with AC-1 — see its comment)
+    expect(compactLogs.join("").length).toBeLessThan(fullLogs.join("").length / 2.7);
 
     // Full preserves all fields; compact omits heavy ones
     expect(full[0].contextUsage).toBeDefined();
@@ -692,7 +698,71 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
         await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--session", "ops-missing@openrig-build", ...extra]);
       });
       expect(logs.join("\n")).toContain("tmux session missing; restore or relaunch the seat");
+      expect(logs.join("\n")).toContain("Background work (ops-missing@openrig-build): unknown; a missing tmux session does not prove its processes have exited.");
     }
+  });
+
+  it("shows sampled descendant identities from the existing health response", async () => {
+    const options = runningDeps(port);
+    options.lifecycleDeps.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ backgroundWork: [{
+        nodeId: "node-ops.missing", rigId: "rig-a", sessionName: "ops-missing@openrig-build", state: "unknown", reason: "session_missing",
+        observedAt: "2026-07-02T12:00:00Z", processes: [{ pid: 42, command: "node", startedAt: "2026-07-02T11:00:00Z" }],
+      }] }),
+    })) as never;
+    const prog = new Command();
+    prog.exitOverride();
+    prog.addCommand(psCommand(options));
+    const { logs } = await captureLogs(async () => {
+      await prog.parseAsync(["node", "rig", "ps", "--nodes", "-A", "--session", "ops-missing@openrig-build"]);
+    });
+    expect(logs.join("\n")).toContain("Observed descendant: pid 42, command node, started 2026-07-02T11:00:00Z");
+    const summary = new Command();
+    summary.exitOverride();
+    summary.addCommand(psCommand(options));
+    const summaryOutput = await captureLogs(async () => { await summary.parseAsync(["node", "rig", "ps"]); });
+    expect(summaryOutput.logs.join("\n")).toContain("Background work (ops-missing@openrig-build, node node-ops.missing): unknown");
+    expect(summaryOutput.logs.join("\n")).toContain("Observed descendant: pid 42, command node");
+    for (const args of [["--summary"], ["--limit", "0"]]) {
+      const bounded = new Command();
+      bounded.exitOverride();
+      bounded.addCommand(psCommand(options));
+      const output = await captureLogs(async () => { await bounded.parseAsync(["node", "rig", "ps", ...args]); });
+      expect(output.logs.join("\n")).not.toContain("Background work (");
+      expect(output.logs.join("\n")).not.toContain("Observed descendant:");
+    }
+  });
+
+  it("reports unknown background work for a confirmed lost pane, but not an intentional stop", async () => {
+    const lost = { ...makeFatNode("rig-a", "openrig-build", "ops.lost"), identityVerdict: { verdict: "pane_missing", reason: "pane_pid_gone" } };
+    const stopped = { ...makeFatNode("rig-a", "openrig-build", "ops.stopped"), identityVerdict: { verdict: "pane_missing", reason: "pane_exited" }, intentionallyStopped: true };
+    RIG_A_NODES.push(...([lost, stopped] as unknown as typeof RIG_A_NODES));
+    try {
+      const { logs } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]);
+      });
+      expect(logs.join("\n")).toContain("Background work (ops-lost@openrig-build): unknown; a missing tmux pane does not prove its processes have exited.");
+      expect(logs.join("\n")).not.toContain("Background work (ops-stopped@openrig-build)");
+    } finally {
+      RIG_A_NODES.splice(RIG_A_NODES.length - 2);
+    }
+  });
+
+  it("shows retained stopped evidence with the later unavailable reading beside it", async () => {
+    const node = { ...makeFatNode("rig-a", "openrig-build", "ops.retained", { sessionStatus: "detached", lifecycleState: "detached" }),
+      storedSessionStatus: "running", identityVerdict: { verdict: "pane_missing", reason: "session_missing_tmux_unavailable" } };
+    RIG_A_NODES.push(node as unknown as typeof RIG_A_NODES[number]);
+    try {
+      for (const extra of [[], ["--full"]]) {
+        const { logs } = await captureLogs(async () => {
+          await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...extra]);
+        });
+        const out = logs.join("\n");
+        expect(out).toContain("tmux session last observed missing; latest tmux reading unavailable; restore or relaunch the seat");
+        expect(out).not.toContain("Liveness (ops-retained@");
+      }
+    } finally { RIG_A_NODES.pop(); }
   });
 
   it("discloses recorded running with tmux unavailable as liveness unconfirmed, and leaves other states alone", async () => {
@@ -736,6 +806,77 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
       }
     } finally {
       RIG_A_NODES.splice(RIG_A_NODES.length - extra.length);
+    }
+  });
+
+  // Slice 60: Hermes was killed and its pane's shell lived on; the seat read "run" before and after. The daemon's
+  // agentLiveness shows it beside the unchanged lifecycle, and an ordinary seat's row stays as it was.
+  it("shows a running seat's agent as not verified beside its lifecycle, and leaves an ordinary seat alone", async () => {
+    const at = "2026-11-27T12:15:30.000Z";
+    const hermes = { ...makeFatNode("rig-a", "openrig-build", "ops.hermes"), runtime: "hermes", storedSessionStatus: "running",
+      identityVerdict: { verdict: "unconfirmed", reason: "process_identity_unconfirmed", observedAt: at, evidence: { observedCommand: "zsh" } },
+      agentLiveness: { state: "not_verified", reason: "shell_foreground", command: "zsh", observedAt: at } };
+    const ordinary = { ...makeFatNode("rig-a", "openrig-build", "ops.idle"), storedSessionStatus: "running",
+      identityVerdict: { verdict: "verified", reason: null, observedAt: at } };
+    RIG_A_NODES.push(...([hermes, ordinary] as unknown as typeof RIG_A_NODES));
+    try {
+      const run = async (...args: string[]) => (await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...args]);
+      })).logs.join("\n");
+      const row = (rows: Array<Record<string, any>>, id: string) => rows.find((r) => r.logicalId === id)!;
+      const compact = JSON.parse(await run("--json"));
+      expect(row(compact, "ops.hermes")).toMatchObject({ lifecycleState: "running",
+        agentLiveness: { state: "not_verified", reason: "shell_foreground", command: "zsh", observedAt: at } });
+      expect(row(compact, "ops.idle")).not.toHaveProperty("agentLiveness");
+      for (const view of [[], ["--full"]]) {
+        const out = await run(...view);
+        const lines = out.split("\n");
+        const hermesRow = lines.find((line) => line.includes("ops-hermes@openrig-build") && !line.startsWith("Liveness ("))!;
+        expect(hermesRow).toContain("run");
+        expect(hermesRow).toContain("agent not verified");
+        expect(out).toContain(`Liveness (ops-hermes@openrig-build): recorded running, agent not verified: the pane's foreground is zsh, `
+          + `not a verified hermes agent (identity check at ${at}). It may have exited to its shell, or run behind a wrapper; `
+          + "rig capture ops-hermes@openrig-build shows the pane.");
+        const idleRow = lines.find((line) => line.includes("ops-idle@openrig-build"))!;
+        expect(idleRow).not.toContain("agent not verified");
+        expect(out).not.toContain("Liveness (ops-idle@");
+      }
+    } finally {
+      RIG_A_NODES.splice(RIG_A_NODES.length - 2);
+    }
+  });
+
+  // #4443: a ready Codex pane is the runtime, not the conversation it was asked to resume. The daemon's
+  // conversationUnverified shows beside the ready startup, and a proven seat's row stays as it was.
+  it("shows a ready Codex seat's unproven conversation beside its startup, and leaves a proven seat alone", async () => {
+    const since = "2026-12-04T15:00:20Z";
+    const detail = "Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.";
+    const codex = { ...makeFatNode("rig-a", "openrig-build", "ops.cdx"), runtime: "codex", storedSessionStatus: "running",
+      startupStatus: "ready", conversationUnverified: { since, detail } };
+    const proven = { ...makeFatNode("rig-a", "openrig-build", "ops.cdxok"), runtime: "codex", storedSessionStatus: "running", startupStatus: "ready" };
+    RIG_A_NODES.push(...([codex, proven] as unknown as typeof RIG_A_NODES));
+    try {
+      const run = async (...args: string[]) => (await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...args]);
+      })).logs.join("\n");
+      const row = (rows: Array<Record<string, any>>, id: string) => rows.find((r) => r.logicalId === id)!;
+      const compact = JSON.parse(await run("--json"));
+      expect(row(compact, "ops.cdx")).toMatchObject({ startupStatus: "ready", conversationUnverified: { since, detail } });
+      expect(row(compact, "ops.cdxok")).not.toHaveProperty("conversationUnverified");
+      for (const view of [[], ["--full"]]) {
+        const out = await run(...view);
+        const lines = out.split("\n");
+        const codexRow = lines.find((line) => line.includes("ops-cdx@openrig-build") && !line.startsWith("Conversation ("))!;
+        expect(codexRow).toContain("conversation unverified");
+        expect(out).toContain(`Conversation (ops-cdx@openrig-build): unverified since ${since}: the runtime is ready, but the `
+          + "conversation it was asked to resume isn't proven. A later match in Codex's own records marks it verified. "
+          + `Startup said: ${detail}`);
+        const provenRow = lines.find((line) => line.includes("ops-cdxok@openrig-build"))!;
+        expect(provenRow).not.toContain("conversation unverified");
+        expect(out).not.toContain("Conversation (ops-cdxok@");
+      }
+    } finally {
+      RIG_A_NODES.splice(RIG_A_NODES.length - 2);
     }
   });
 
