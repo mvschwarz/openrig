@@ -15,7 +15,8 @@ import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const STATUS_KEYS = ["passed", "failed", "skipped", "todo", "other"];
+const STATUS_KEYS = ["passed", "failed", "skipped", "todo"];
+const SUPPORTED_ASSERTION_STATUSES = new Set(STATUS_KEYS);
 
 export function normalizeTestPath(filePath, packageDir) {
   const normFile = String(filePath).replace(/\\/g, "/");
@@ -84,6 +85,11 @@ export function validateVitestReport(parsed, label) {
       if (!assertion || typeof assertion !== "object" || typeof assertion.status !== "string") {
         throw new Error(`Invalid Vitest JSON report (${label}): testResults[${i}].assertionResults[${j}] missing status`);
       }
+      if (!SUPPORTED_ASSERTION_STATUSES.has(assertion.status)) {
+        throw new Error(
+          `Invalid Vitest JSON report (${label}): unsupported assertion status '${assertion.status}' in ${file.name} (assertionResults[${j}])`,
+        );
+      }
     }
   }
   if (parsed.numTotalTests !== undefined) {
@@ -111,22 +117,20 @@ function readJsonReport(filePath, label) {
 }
 
 function emptyCounts() {
-  return { passed: 0, failed: 0, skipped: 0, todo: 0, other: 0 };
+  return { passed: 0, failed: 0, skipped: 0, todo: 0 };
 }
 
 function tallyFileAssertions(file, counts) {
   const fileCounts = emptyCounts();
   let total = 0;
   for (const assertion of file.assertionResults) {
-    total++;
     const st = assertion.status;
-    if (st === "passed" || st === "failed" || st === "skipped" || st === "todo") {
-      counts[st]++;
-      fileCounts[st]++;
-    } else {
-      counts.other++;
-      fileCounts.other++;
+    if (!SUPPORTED_ASSERTION_STATUSES.has(st)) {
+      throw new Error(`Unsupported assertion status '${st}' in ${file.name}`);
     }
+    total++;
+    counts[st]++;
+    fileCounts[st]++;
   }
   return { total, fileCounts };
 }
@@ -420,7 +424,7 @@ export function formatCompletenessMarkdown(verdict) {
     "",
     `- Shards: ${verdict.observedShardCount}/${verdict.expectedShardCount}`,
     `- Files executed: ${verdict.mergedFileCount}/${verdict.expectedFileCount} expected (${verdict.missing.length} missing, ${verdict.extra.length} unexpected, ${verdict.duplicates.length} duplicate across shards)`,
-    `- Assertions: ${verdict.mergedTestSum} merged (${verdict.mergedCounts.passed} passed, ${verdict.mergedCounts.failed} failed, ${verdict.mergedCounts.skipped} skipped, ${verdict.mergedCounts.todo} todo${verdict.mergedCounts.other ? `, ${verdict.mergedCounts.other} other` : ""}) — shard sum ${verdict.shardTestSum}`,
+    `- Assertions: ${verdict.mergedTestSum} merged (${verdict.mergedCounts.passed} passed, ${verdict.mergedCounts.failed} failed, ${verdict.mergedCounts.skipped} skipped, ${verdict.mergedCounts.todo} todo) — shard sum ${verdict.shardTestSum}`,
   ];
   if (verdict.isolation.length > 0) {
     lines.push("", "Timing-isolated files (recorded test intervals `[startTime, endTime]` within each shard; excludes file collection and suite hooks):");

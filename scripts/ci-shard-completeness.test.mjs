@@ -44,15 +44,15 @@ test("passes when every expected file ran once, all passed, merged cleanly, and 
   const shard1 = makeReport([
     { rel: "test/a.test.ts", startTime: 1000, endTime: 1200, assertions: ["passed", "skipped"] },
     { rel: "test/timing.test.ts", startTime: 1250, endTime: 1500, assertions: ["passed"] },
-  ]);
+  ], { extra: { numTotalTests: 3, numPendingTests: 1 } });
   const shard2 = makeReport([
     { rel: "test/b.test.ts", startTime: 1010, endTime: 1300, assertions: ["passed", "todo"] },
-  ]);
+  ], { extra: { numTotalTests: 2, numTodoTests: 1 } });
   const merged = makeReport([
     { rel: "test/a.test.ts", startTime: 1000, endTime: 1200, assertions: ["passed", "skipped"] },
     { rel: "test/b.test.ts", startTime: 1010, endTime: 1300, assertions: ["passed", "todo"] },
     { rel: "test/timing.test.ts", startTime: 1250, endTime: 1500, assertions: ["passed"] },
-  ]);
+  ], { extra: { numTotalTests: 5, numPendingTests: 1, numTodoTests: 1 } });
 
   const verdict = verifyShardCompleteness({
     expectedFiles: expected,
@@ -72,7 +72,7 @@ test("passes when every expected file ran once, all passed, merged cleanly, and 
   assert.deepEqual(verdict.duplicates, []);
   assert.equal(verdict.mergedFileCount, 3);
   assert.equal(verdict.mergedTestSum, 5);
-  assert.deepEqual(verdict.mergedCounts, { passed: 3, failed: 0, skipped: 1, todo: 1, other: 0 });
+  assert.deepEqual(verdict.mergedCounts, { passed: 3, failed: 0, skipped: 1, todo: 1 });
   assert.equal(verdict.isolation.length, 1);
   assert.equal(verdict.isolation[0].ok, true);
   assert.equal(verdict.isolation[0].shard, "shard-1");
@@ -197,6 +197,39 @@ test("rejects reports declaring more numTotalTests than recorded assertion resul
 
   assert.equal(verdict.ok, false);
   assert.ok(verdict.errors.some((e) => /declared numTotalTests=2 does not match recorded assertion count=1/.test(e)));
+});
+
+test("rejects incomplete ('pending') and unknown assertion statuses even when shard and merged totals match", () => {
+  for (const badStatus of ["pending", "disabled", "bogus_status"]) {
+    const expected = ["test/a.test.ts", "test/b.test.ts"];
+    const shard1 = makeReport([{ rel: "test/a.test.ts", assertions: ["passed", badStatus] }], { extra: { numTotalTests: 2 } });
+    const shard2 = makeReport([{ rel: "test/b.test.ts", assertions: ["passed"] }], { extra: { numTotalTests: 1 } });
+    const merged = makeReport([
+      { rel: "test/a.test.ts", assertions: ["passed", badStatus] },
+      { rel: "test/b.test.ts", assertions: ["passed"] },
+    ], { extra: { numTotalTests: 3 } });
+
+    const verdict = verifyShardCompleteness({
+      expectedFiles: expected,
+      mergedReport: merged,
+      shardReports: [
+        { label: "shard-1", report: shard1 },
+        { label: "shard-2", report: shard2 },
+      ],
+      expectedShardCount: 2,
+      packageDir: pkgDir,
+    });
+
+    assert.equal(verdict.ok, false, `must reject status '${badStatus}'`);
+    assert.ok(
+      verdict.errors.some((e) => e.includes("(shard-1)") && e.includes("test/a.test.ts") && e.includes(`'${badStatus}'`)),
+      `shard error must name report, file, and status '${badStatus}': ${verdict.errors.join("; ")}`,
+    );
+    assert.ok(
+      verdict.errors.some((e) => e.includes("(merged)") && e.includes("test/a.test.ts") && e.includes(`'${badStatus}'`)),
+      `merged error must name report, file, and status '${badStatus}': ${verdict.errors.join("; ")}`,
+    );
+  }
 });
 
 test("fails loudly when an expected file is missing, duplicated, or a shard/report is missing or malformed", () => {
