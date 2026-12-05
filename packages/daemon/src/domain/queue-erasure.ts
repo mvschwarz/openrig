@@ -7,6 +7,7 @@ import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
 import { awaitingStagedPulls, awaitingStagedPullsOf, removeAwaitingStagedPulls, selfHostIdOf } from "./queue-pull.js";
+import { REPLY_LINKED_NOTE_PREFIX, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 
 /**
  * Queue erasure: the maintained way to remove queue content, for closed-work retention and account deletion on a
@@ -287,6 +288,10 @@ class Statements {
   hasColumn(table: string, column: string): boolean {
     return (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === column);
   }
+  /** The reply-link note condition for a transition table of this database (#4345). */
+  replyLinkedNote(table: string): string {
+    return replyLinkedNoteSqlFor(this.db, table, table);
+  }
   private tables: Set<string> | undefined;
   hasTable(name: string): boolean {
     this.tables ??= tableNames(this.db);
@@ -372,6 +377,8 @@ function eraseCopies(st: Statements, copies: Copy[], action: EraseAction, outbox
 
 function scrubRows(st: Statements, ids: string[], nowIso: string): void {
   const params = { ids: JSON.stringify(ids) };
+  // A scrubbed reply's wait for the item it answers (#4345) goes with its content.
+  if (st.hasTable("queue_pull_unresolved_replies")) st.get(`DELETE FROM queue_pull_unresolved_replies WHERE local_qitem_id IN ${IDS}`).run(params);
   // Closure targets that don't name a successor, found here: SQLite has no pattern match for the id shapes.
   for (const [table, key] of [["queue_items", "qitem_id"], ["queue_transitions", "transition_id"], ["queue_transitions_archive", "transition_id"]]) {
     const notes = (st.get(`SELECT ${key} AS k, closure_reason AS reason, closure_target AS target FROM ${table}
@@ -393,7 +400,10 @@ function scrubRows(st: Statements, ids: string[], nowIso: string): void {
       .all({ ...params, prefix: `${KEPT_HANDOFF_NOTE_PREFIX}%` }) as Array<{ k: number; note: string; actor: string; reason: string | null; provenance: string | null }>)
       .map((row) => ({ k: row.k, note: scrubbedTransitionNote({ actorSession: row.actor, identityProvenance: row.provenance, closureReason: row.reason, transitionNote: row.note }) }))
       .filter((row): row is { k: number; note: string } => row.note !== null);
-    st.get(`UPDATE ${table} SET transition_note = NULL WHERE qitem_id IN ${IDS} AND transition_id NOT IN (SELECT value FROM json_each(@keep))`)
+    // A reply-link note (#4345) keeps only its fixed prefix, without the ids, so the readers that list state changes still
+    // tell it from a close.
+    st.get(`UPDATE ${table} SET transition_note = CASE WHEN ${st.replyLinkedNote(table)} THEN '${REPLY_LINKED_NOTE_PREFIX}' END
+      WHERE qitem_id IN ${IDS} AND transition_id NOT IN (SELECT value FROM json_each(@keep))`)
       .run({ ...params, keep: JSON.stringify(records.map((row) => row.k)) });
     for (const row of records) st.get(`UPDATE ${table} SET transition_note = @note WHERE transition_id = @k`).run({ k: row.k, note: row.note });
     st.get(`UPDATE ${table} SET identity_principal = NULL WHERE qitem_id IN ${IDS}`).run(params);
@@ -451,6 +461,8 @@ function deleteRows(st: Statements, ids: string[], nowIso: string, reason: strin
   st.get(`DELETE FROM queue_items WHERE qitem_id IN ${IDS}`).run(params);
   // The daemon recorded as a deleted row's sender (#3269) goes with the row; only the id is kept.
   if (st.hasTable("queue_item_origins")) st.get(`DELETE FROM queue_item_origins WHERE qitem_id IN ${IDS}`).run(params);
+  // A pulled reply's wait for the item it answers (#4345) goes with the row.
+  if (st.hasTable("queue_pull_unresolved_replies")) st.get(`DELETE FROM queue_pull_unresolved_replies WHERE local_qitem_id IN ${IDS}`).run(params);
   markErased(st, marks.filter((mark) => present.has(mark.qitemId) || evidenced(mark.qitemId)), nowIso, reason, "merge");
   markErased(st, marks.filter((mark) => !present.has(mark.qitemId) && !evidenced(mark.qitemId)), nowIso, reason, "keep");
 }

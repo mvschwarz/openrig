@@ -10,6 +10,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
 import { daemonFetch } from "../daemon-transport.js";
 import { personRegistrationOffer } from "../person-registration-offer.js";
+import { daemonListenerBearerWarning, daemonListenerLines } from "../daemon-listener-diagnostics.js";
 import { ensureDefaultWorkspace } from "@openrig/daemon/instance-initialization";
 import {
   startDaemon,
@@ -410,7 +411,6 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
                 ? "event-loop starved"
                 : "healthz failed";
             console.log(`Daemon running on port ${status.port}${pidSuffix} — process present but UNHEALTHY: ${cause}`);
-            console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
             if (status.eventLoop) {
               const el = status.eventLoop;
               console.log(
@@ -421,8 +421,11 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             console.log("  Recovery: restart the daemon only (`rig daemon stop && rig daemon start`) — this preserves the tmux seats.");
           } else {
             console.log(`Daemon running on port ${status.port}${pidSuffix}`);
-            console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
           }
+          for (const line of daemonListenerLines(status.listeners)) console.log(`  ${line}`);
+          console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
+          const warning = daemonListenerBearerWarning(status.listeners, status.bearerChecks);
+          if (warning) console.log(`  ${warning}`);
           break;
         case "stopped":
           console.log("Daemon stopped");

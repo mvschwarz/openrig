@@ -172,6 +172,8 @@ export interface AppDeps {
   proofSourceWatch?: import("./domain/proof/source-watch.js").ProofSourceWatch;
   /** S20 — effective bind plan for the health surface (absent = legacy body). */
   bindPlan?: { mode: "explicit" | "default"; hosts: string[]; tailscaleDetected: boolean; ignoredRoutingHost?: string };
+  /** Main daemon HTTP sockets actually bound, independent of the startup bind plan. */
+  boundListeners?: () => Array<{ address: string; port: number }>;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
   /** P7 — daemon lifecycle record store + this boot's epoch (heartbeat + clean-shutdown). */
@@ -256,6 +258,8 @@ export interface AppDeps {
   shadowCaptureError?: string;
   projectClassifier?: ProjectClassifier;
   classifierLeaseManager?: ClassifierLeaseManager;
+  /** What OpenRig wrote to a Codex config, for the person's conversation's next handover or close (routes/queue.ts). */
+  codexConfigChanges?: import("./domain/codex-config-changes.js").CodexConfigChanges;
   /** 0.6.0 S02 P1: durable classification attempt ledger. */
   classificationAttemptLedger?: ClassificationAttemptLedger;
   viewProjector?: ViewProjector;
@@ -270,6 +274,7 @@ export interface AppDeps {
   networkConnector?: import("./domain/network/network-connector.js").NetworkConnectorService;
   /** B8 / slice-07 A3 — the model-divergence monitor (effective-vs-pinned, four-channel proclaim). */
   modelDivergenceMonitor?: import("./domain/model-divergence/model-divergence-monitor.js").ModelDivergenceMonitor;
+  savedSettingsHealth?: import("./domain/saved-settings-health.js").SavedSettingsHealthSource;
   /** S10 — the in-daemon gateway subsystem (amended M1 §3: in-process, no second deployable).
    *  Optional so test harnesses constructing AppDeps directly need not provide one; the health
    *  route reports honestly when absent. */
@@ -422,6 +427,9 @@ export interface AppDeps {
    * evidence (loop lag / last-tick age / utilization / healthy verdict).
    */
   eventLoopMonitor?: import("./domain/event-loop-monitor.js").EventLoopMonitor;
+  /** The host's CPU sampler and the home and database paths `GET /api/ps/resources` measures. Constructed in startup.ts;
+   *  absent in direct-construction test harnesses, where the route leaves its host figures out. */
+  hostResources?: import("./domain/host-resources.js").HostResources;
   /**
    * OPR.0.4.3.21 — request-duration recorder for the expensive topology
    * routes. Optional (same rationale). When present, one timing middleware is
@@ -641,6 +649,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("rigExpansionService" as never, deps.rigExpansionService);
     c.set("rigLifecycleService" as never, deps.rigLifecycleService);
     c.set("psProjectionService" as never, deps.psProjectionService);
+    c.set("hostResources" as never, deps.hostResources);
     c.set("upRouter" as never, deps.upRouter);
     c.set("teardownOrchestrator" as never, deps.teardownOrchestrator);
     c.set("podInstantiator" as never, deps.podInstantiator);
@@ -660,6 +669,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("shadowCaptureError" as never, deps.shadowCaptureError);
     c.set("projectClassifier" as never, deps.projectClassifier);
     c.set("classifierLeaseManager" as never, deps.classifierLeaseManager);
+    c.set("codexConfigChanges" as never, deps.codexConfigChanges);
     c.set("classificationAttemptLedger" as never, deps.classificationAttemptLedger);
     c.set("viewProjector" as never, deps.viewProjector);
     c.set("watchdogJobsRepo" as never, deps.watchdogJobsRepo);
@@ -802,9 +812,12 @@ export function createApp(deps: AppDeps): Hono {
       ? { slowOperations: deps.slowOpRecorder.snapshot() }
       : {};
     // S20 — bind provenance on the health surface (ADDITIVE; absent = legacy body):
-    // adoption gates derive the REQUIRED listener set from this and then prove each
-    // host by probing it — binding evidence, never config echo.
-    const bind = deps.bindPlan ? { bind: deps.bindPlan } : {};
+    // adoption gates derive the REQUIRED listener set from the plan. Bound sockets
+    // are separate evidence, and do not imply reachability from another machine.
+    const bind = {
+      ...(deps.bindPlan ? { bind: deps.bindPlan } : {}),
+      ...(deps.boundListeners ? { listeners: deps.boundListeners() } : {}),
+    };
     // S02 — quiet is cheap but observable: the standing stuck sweep's heartbeat rides
     // healthz (ADDITIVE; absent = legacy body), so a clean sweep needs no row and a
     // failing sweep is loud without one.

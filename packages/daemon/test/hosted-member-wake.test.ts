@@ -49,10 +49,13 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
   let received: Received[];
   let reply: Reply;
   let dir: string;
+  /** Called once the receiver has read a whole request. */
+  let onReceived: (() => void) | undefined;
 
   beforeEach(async () => {
     received = [];
     reply = { status: 202 };
+    onReceived = undefined;
     dir = mkdtempSync(join(tmpdir(), "hosted-wake-"));
     server = createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -61,6 +64,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
         const raw = Buffer.concat(chunks);
         const data = raw.toString("utf8");
         received.push({ path: req.url ?? "", headers: req.headers, raw, body: data ? JSON.parse(data) as Record<string, unknown> : {}, status: reply === "hang" ? 0 : reply.status });
+        onReceived?.();
         if (reply === "hang") return;
         res.writeHead(reply.status, reply.headers);
         res.end();
@@ -175,7 +179,23 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
   // send, never failed.
   it("a trigger that doesn't answer in time reads unconfirmed, not failed", async () => {
     reply = "hang";
-    expect(await ringHostedWake(ring, wake, { env: env(), timeoutMs: 100 })).toEqual({ classified: "indeterminate",
+    // The case is a ring the trigger has, then no answer. The ring's 100 ms timer and this receiver share one event loop,
+    // so on a busy runner the timer could fire before the receiver had read the request: a ring that never arrived, a
+    // different case. So the request is sent for real, and the ring's own timeout ends it only once the receiver has it.
+    const reached = new Promise<void>((resolve) => { onReceived = resolve; });
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const own = new AbortController();
+      void fetch(input, { ...init, signal: own.signal }).catch(() => {});
+      await reached;
+      const timeout = init!.signal!;
+      if (!timeout.aborted) await new Promise((resolve) => timeout.addEventListener("abort", resolve, { once: true }));
+      own.abort();
+      throw timeout.reason;
+    };
+    const ringing = ringHostedWake(ring, wake, { env: env(), timeoutMs: 100, fetchImpl });
+    // The slow runner, every time: the loop is held past the ring's timeout before the receiver can read anything.
+    for (const until = Date.now() + 250; Date.now() < until;) { /* held */ }
+    expect(await ringing).toEqual({ classified: "indeterminate",
       nudgeResult: "indeterminate:webhook (GROK_WAKE_URL) didn't answer within 100 ms, so it may have the ring; it isn't rung again, and pickup is the member's claim on this row" });
     expect(received).toHaveLength(1);
   });

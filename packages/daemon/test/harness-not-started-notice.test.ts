@@ -188,9 +188,9 @@ describe("the grouped notice for seats left as bare shells", () => {
     expect(report.notices).toEqual([expect.objectContaining({ owner: "lead@crew", seats: ["a@crew"] })]);
     const notice = notices()[0]!;
     expect(notice.body).toContain(`- a@crew: ${cause}`);
-    expect(notice.body).toContain("couldn't resume these seats' conversations");
+    expect(notice.body).toContain("couldn't start these seats' harnesses");
     expect(notice.body).not.toContain("left these seats as a bare shell");
-    expect(summaryOf(notice.qitem_id)).toBe("1 seat with no agent running: resume rolled back (restore attempt 11)");
+    expect(summaryOf(notice.qitem_id)).toBe("1 seat with no agent running: launch rolled back (restore attempt 11)");
     expect(report.warnings).toEqual([]);
   });
 
@@ -208,9 +208,9 @@ describe("the grouped notice for seats left as bare shells", () => {
     expect(notices()).toHaveLength(1);
     const { body, qitem_id } = notices()[0]!;
     // The bare shell under the shell lines, then the rolled-back seat under its own.
-    expect(body.indexOf("- a@crew")).toBeLessThan(body.indexOf("couldn't resume these seats' conversations"));
-    expect(body.indexOf("couldn't resume these seats' conversations")).toBeLessThan(body.indexOf("- b@crew"));
-    expect(summaryOf(qitem_id)).toBe("2 seats with no agent running: 1 bare shell, 1 resume rolled back (restore attempt 12)");
+    expect(body.indexOf("- a@crew")).toBeLessThan(body.indexOf("couldn't start these seats' harnesses"));
+    expect(body.indexOf("couldn't start these seats' harnesses")).toBeLessThan(body.indexOf("- b@crew"));
+    expect(summaryOf(qitem_id)).toBe("2 seats with no agent running: 1 bare shell, 1 launch rolled back (restore attempt 12)");
   });
 
   it("promises a rolled-back seat only the steps its cause offers: no fresh start for a seat with no saved startup context", async () => {

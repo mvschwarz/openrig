@@ -1,4 +1,4 @@
-// PluginVendorService — vendoring + auto-fetch for plugin trees.
+// PluginVendorService — local vendoring and global skill projection for plugin trees.
 //
 // Per plugin-primitive Phase 3a slice 3.2 (IMPL-PRD §2.5 + DESIGN.md §5.5).
 //
@@ -6,20 +6,12 @@
 //   1. ensureVendored(name): seed packages/daemon/assets/plugins/<name>/ into
 //      ~/.openrig/plugins/<name>/ when absent, or advance an older manifest
 //      version. Equal/newer installed bytes retain authority.
-//   2. attemptAutoFetch(name): try to fetch latest from
-//      github.com/mvschwarz/openrig-plugins. Tolerates 404, network errors,
-//      and timeouts silently per orch direction 2026-05-10 (vendored is
-//      always the fallback). Logs outcome for operator observability.
-//   3. ensureLatest(name): resolves local vendored/installed authority first,
-//      then attempts auto-fetch. A local copy remains if fetch fails.
+//   2. ensureSkillGlobally / ensureSkillDirGlobally: project a plugin skill, or a
+//      packaged skill folder, into the harness-global skill roots under a version marker.
 //
-// Design notes:
-//   - All fs ops + httpClient are injectable (testable without real
-//     filesystem or network).
-//   - 5s network timeout per IMPL-PRD §2.5.
-//   - The repo at github.com/mvschwarz/openrig-plugins is currently empty
-//     per founder authorization 2026-05-10 (LICENSE only); 404 is the
-//     expected normal-state response until a separate publish authorization.
+// All fs ops are injectable (testable without the real filesystem). The service makes
+// no network requests: an earlier release-download request at daemon start, whose
+// status was only logged and whose content installed nothing, was removed.
 
 import fs from "node:fs";
 import nodePath from "node:path";
@@ -44,26 +36,13 @@ export interface PluginVendorFs {
   chmod?(path: string, mode: number): void;
 }
 
-export interface HttpClientResponse {
-  ok: boolean;
-  status: number;
-  /** Body parsed by caller — not exercised in v0 since fetch failures are
-   *  the expected normal-state. Future tarball-extraction would consume this. */
-  body?: unknown;
-}
-
-export type HttpClient = (url: string, opts?: { timeoutMs?: number }) => Promise<HttpClientResponse>;
-
 export interface PluginVendorServiceDeps {
   vendoredAssetsDir: string;
   userPluginsDir: string;
   fs: PluginVendorFs;
-  httpClient: HttpClient;
   logger?: (...args: unknown[]) => void;
 }
 
-const DEFAULT_TIMEOUT_MS = 5000;
-const REPO_BASE = "https://github.com/mvschwarz/openrig-plugins";
 const PLUGIN_MANIFESTS = [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] as const;
 const GLOBAL_VENDOR_VERSION = ".openrig-vendor-version";
 
@@ -88,14 +67,12 @@ export class PluginVendorService {
   private vendoredAssetsDir: string;
   private userPluginsDir: string;
   private fs: PluginVendorFs;
-  private httpClient: HttpClient;
   private logger: (...args: unknown[]) => void;
 
   constructor(deps: PluginVendorServiceDeps) {
     this.vendoredAssetsDir = deps.vendoredAssetsDir;
     this.userPluginsDir = deps.userPluginsDir;
     this.fs = deps.fs;
-    this.httpClient = deps.httpClient;
     this.logger = deps.logger ?? (() => {});
   }
 
@@ -311,47 +288,6 @@ export class PluginVendorService {
       }
       this.fs.writeFile(versionMarker, `${sourceVersion}\n`);
     }
-  }
-
-  /**
-   * Attempt to fetch the latest plugin tree from
-   * github.com/mvschwarz/openrig-plugins. Tolerates 404, network errors,
-   * and timeouts silently — vendored copy is ALWAYS the fallback.
-   * Logs outcome for operator observability.
-   */
-  async attemptAutoFetch(pluginName: string): Promise<void> {
-    const url = `${REPO_BASE}/releases/latest/download/${pluginName}.tar.gz`;
-    try {
-      const response = await this.httpClient(url, { timeoutMs: DEFAULT_TIMEOUT_MS });
-      if (!response.ok) {
-        if (response.status === 404) {
-          this.logger(`[plugin-vendor] fetch ${pluginName} returned 404 (repo empty or release not published yet); falling back to vendored`);
-        } else {
-          this.logger(`[plugin-vendor] fetch ${pluginName} returned status ${response.status}; falling back to vendored`);
-        }
-        return;
-      }
-      // v0: tarball extraction NOT implemented — when slice 3.6 lands marketplace-
-      // consumption, this is where fetch-then-extract logic lives. For now,
-      // success path just logs. EXPLICIT MODE DECISION: v0 writes no files here, so there is
-      // no mode to preserve; the future extract path MUST route its writes through
-      // preserveMode() (or a tar extractor that preserves mode) so fetched executable helpers
-      // keep 0755 — same invariant as ensureVendored/ensureSkillGlobally.
-      this.logger(`[plugin-vendor] fetch ${pluginName} succeeded (${response.status}); v0 vendored copy still authoritative`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.logger(`[plugin-vendor] fetch ${pluginName} failed: ${msg}; falling back to vendored`);
-    }
-  }
-
-  /**
-   * Orchestrate vendored-first then fetch-attempt.
-   * Local vendored/installed authority resolves first so a usable local copy
-   * remains even if the fetch path fails for any reason.
-   */
-  async ensureLatest(pluginName: string): Promise<void> {
-    await this.ensureVendored(pluginName);
-    await this.attemptAutoFetch(pluginName);
   }
 }
 

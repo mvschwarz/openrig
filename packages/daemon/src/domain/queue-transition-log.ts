@@ -27,6 +27,28 @@ export function keptHandoffRecordSqlFor(db: Database.Database, table: string, al
   return keptHandoffRecordSql(alias, hasProvenance);
 }
 
+/** The note a pulled reply's history gets when it is linked to a parent that arrived after it, and its actor (#4345). */
+export const REPLY_LINKED_NOTE_PREFIX = "reply linked to its parent";
+export const REPLY_LINKED_NOTE_ACTOR = "daemon@system";
+
+/** An SQL condition that is true for a reply-link note's row, for a reader that lists state changes (#4345). The note is written in
+ *  the reply's current state, so a reader that shows every transition in a closed state as a close would show it as a second one.
+ *  It is a note only: the daemon's actor, no identity provenance (when the table has the column), no closure reason, and the note's
+ *  prefix, or the bare prefix that a scrub leaves of it. Never null, so `NOT` of it keeps every other row. `alias` is the table's
+ *  alias in the query. */
+export const replyLinkedNoteSql = (alias: string, hasProvenance = true): string =>
+  `COALESCE(${alias}.actor_session = '${REPLY_LINKED_NOTE_ACTOR}' AND ${alias}.closure_reason IS NULL`
+  + `${hasProvenance ? ` AND ${alias}.identity_provenance IS NULL` : ""}`
+  // The bare prefix, or the prefix and a space: a byte-order range (a space sorts just before "!"), which calls no SQL function.
+  + ` AND (${alias}.transition_note = '${REPLY_LINKED_NOTE_PREFIX}'`
+  + ` OR (${alias}.transition_note >= '${REPLY_LINKED_NOTE_PREFIX} ' AND ${alias}.transition_note < '${REPLY_LINKED_NOTE_PREFIX}!')), 0)`;
+
+/** `replyLinkedNoteSql` for a table of this database: with the provenance condition when the table has the column. */
+export function replyLinkedNoteSqlFor(db: Database.Database, table: string, alias: string): string {
+  const hasProvenance = (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === "identity_provenance");
+  return replyLinkedNoteSql(alias, hasProvenance);
+}
+
 export const OWNER_NOTIFICATION_LEVELS = ["RECORD", "NOTICE", "ALERT"] as const;
 export type OwnerNotificationLevel = (typeof OWNER_NOTIFICATION_LEVELS)[number];
 
@@ -401,6 +423,7 @@ function qualifiesAsRecent(row: Pick<RecentQueueTransitionRow, "state" | "closur
 /** The prefix `rig queue block --continuation` writes on the park transition, matched exactly. */
 export const CONTINUATION_MARKER = "continuation: ";
 
+
 export class QueueTransitionLog {
   readonly db: Database.Database;
   /** P21 §4: detected once — a curated-migration test DB (or a pre-067 daemon) may lack the
@@ -683,7 +706,8 @@ export class QueueTransitionLog {
       ${this.historyTables.map(({ table, hasWriterRuntime, hasProvenance }) => `
       SELECT t.transition_id, t.qitem_id, t.ts, t.state, t.actor_session, t.closure_reason, t.closure_target,
         ${hasWriterRuntime ? "t.writer_runtime" : "NULL AS writer_runtime"},
-        ${keptHandoffRecordSql("t", hasProvenance)} AS kept_record
+        ${keptHandoffRecordSql("t", hasProvenance)} AS kept_record,
+        ${replyLinkedNoteSql("t", hasProvenance)} AS link_note
       FROM ${table} t
       WHERE +t.qitem_id IN (SELECT qitem_id FROM scope_items) AND ${this.localTransition("t.transition_id")}`).join(" UNION ALL ")}
       ORDER BY ts DESC, transition_id DESC`);
@@ -694,7 +718,7 @@ export class QueueTransitionLog {
     const metadata = this.db.prepare(
       "SELECT tags, summary, destination_session, source_session, CASE WHEN summary IS NULL OR ltrim(summary, ?) = '' THEN substr(body, 1, ?) END AS body_head FROM queue_items WHERE qitem_id = ?",
     );
-    type WalkedRow = Pick<RecentQueueTransitionRow, "transition_id" | "qitem_id" | "ts" | "state" | "actor_session" | "closure_reason" | "closure_target" | "writer_runtime"> & { kept_record: number };
+    type WalkedRow = Pick<RecentQueueTransitionRow, "transition_id" | "qitem_id" | "ts" | "state" | "actor_session" | "closure_reason" | "closure_target" | "writer_runtime"> & { kept_record: number; link_note: number };
     const previousState = (row: WalkedRow): string | null => {
       let found: { transition_id: number | null; state: string | null } = { transition_id: null, state: null };
       for (const predecessor of predecessors) {
@@ -709,10 +733,12 @@ export class QueueTransitionLog {
     for (const row of walk.iterate(...sessionPatterns, ...sessionPatterns) as Iterable<WalkedRow>) {
       // A delivery record is a note: it neither changes the state nor closes the item, so it is no entry of its own.
       if (row.kept_record) continue;
+      // A reply-link note keeps the reply's state: it is no state change, so it is no entry of its own.
+      if (row.link_note) continue;
       const previous = row.state === "in-progress" || row.state === "blocked" ? previousState(row) : null;
       if (!qualifiesAsRecent(row, previous)) continue;
       const item = metadata.get(TRIM_CHARS, BODY_HEAD_CODE_POINTS, row.qitem_id) as Pick<RecentQueueTransitionRow, "tags" | "summary" | "destination_session" | "source_session" | "body_head">;
-      const { kept_record: _record, ...walked } = row;
+      const { kept_record: _record, link_note: _note, ...walked } = row;
       rows.push({ ...walked, ...item, previous_state: previous });
       if (rows.length >= limit) break;
     }
@@ -835,6 +861,50 @@ export class QueueTransitionLog {
       transition: this.rowToTransition(row),
       posted: row.posted === 1,
     }));
+  }
+
+  /** Exact indexed candidate query. Use the same schema-compatible, local live/archive history as the later
+   *  episode read: a row can be reopened and freshly closed after its earlier notification was archived. */
+  senderClosedCandidatesSql(): string {
+    return `SELECT qitem_id, source_session FROM queue_items
+      WHERE +state = 'done' AND ts_updated >= ? AND (closure_reason IS NULL OR closure_reason = 'no-follow-on')
+        AND EXISTS (SELECT 1 FROM ${this.localHistorySource} t
+          WHERE t.qitem_id = queue_items.qitem_id AND t.owner_notification_level IS NOT NULL)
+      ORDER BY ts_updated`;
+  }
+
+  /**
+   * #4401 — rows a sender closed `done` (no-follow-on, or no reason) since `sinceIso` whose create-time notice to a person
+   * (still their latest owner notification, an ALERT or NOTICE ask or update) never reached a connector: no post, mark,
+   * acceptance or transport failure is recorded for that notice (per notice: an earlier episode's delivery doesn't cover this
+   * notice's content), and no person resolved it. Their content is still owed to that
+   * person, as a closed notice. The read ranges over recently updated rows only (`+state` keeps the planner on the
+   * ts_updated index), so retained closed rows aren't scanned and nothing older than the window is offered.
+   */
+  senderClosedUnpostedEpisodes(sinceIso: string): Array<{ qitemId: string; transition: QueueTransition; closing: QueueTransition }> {
+    if (!this.hasOwnerNotificationColumns) return [];
+    const rows = this.db.prepare(this.senderClosedCandidatesSql()).all(sinceIso) as Array<{ qitem_id: string; source_session: string }>;
+    const receipt = /^(slack-owner-notification-(posted|marked|transport-failed)|relay-owner-notification-(accepted|transport-failed)) /;
+    const out: Array<{ qitemId: string; transition: QueueTransition; closing: QueueTransition }> = [];
+    for (const row of rows) {
+      const transitions = this.listForQitem(row.qitem_id);
+      let notice: QueueTransition | undefined;
+      let lastOpen = -1;
+      for (let i = 0; i < transitions.length; i++) {
+        if (transitions[i]!.ownerNotificationKind) notice = transitions[i];
+        if (transitions[i]!.state !== "done") lastOpen = i;
+      }
+      // The transition that closed it: the first `done` after the row was last open. A note on a closed row isn't it.
+      const closing = transitions[lastOpen + 1];
+      if (!notice || notice.state !== "pending" || !closing || closing.actorSession !== row.source_session || closing.ts < sinceIso) continue;
+      if (notice.ownerNotificationKind !== "human-required" && notice.ownerNotificationKind !== "human-update") continue;
+      if (notice.ownerNotificationLevel !== "ALERT" && notice.ownerNotificationLevel !== "NOTICE") continue;
+      if (transitions.some((t) => t.ownerNotificationKind === "human-decision-resolved")) continue;
+      const key = `notification_key=${row.qitem_id}:${notice.transitionId}`;
+      if (transitions.some((t) => receipt.test(t.transitionNote ?? "") && (t.transitionNote ?? "").split(/\s+/).includes(key))) continue;
+      out.push({ qitemId: row.qitem_id, transition: notice, closing });
+    }
+    return out;
   }
 
   getOwnerNotificationReceipt(qitemId: string, notificationKey: string): { messageTs: string | null; threadTs: string | null; digest: string | null } | null {

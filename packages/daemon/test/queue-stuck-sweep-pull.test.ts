@@ -40,11 +40,11 @@ function stage(qitemId: string, ageMinutes: number, receiver = "laptop") {
   }).item;
 }
 
-function sweep(isPullReceiver: (receiver: string) => boolean | null) {
+function sweep(isPullReceiver: (receiver: string) => boolean | null, hasHostEntry?: (receiver: string) => boolean | null) {
   return runStuckSweep({
     db, queueRepo: repo, status: createStuckSweepStatus(), now: NOW, unclaimedAgeMinutes: 60, log: () => {},
     isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
-    isPullReceiver,
+    isPullReceiver, ...(hasHostEntry ? { hasHostEntry } : {}),
   });
 }
 
@@ -153,6 +153,30 @@ describe("stuck sweep: rows staged for a pull receiver (#3269)", () => {
     const [missing] = notices(MISSING_TAG);
     expect(missing).toMatchObject({ destinationSession: "orch@rig-a", state: "pending" });
     expect(missing!.body).toContain("STUCK SWEEP FINDING (pull-receiver-missing)");
+  });
+
+  // #4345: `host add` refuses an id that exists, so the notice names the command that works for the entry's state.
+  it.each([
+    ["an entry that still exists (no longer pull) is set again with host edit", true, ["rig host edit laptop --queue-delivery pull"], ["rig host add"]],
+    ["an entry that was removed is added back with host add", false, ["rig host add --id laptop --queue-delivery pull"], ["rig host edit"]],
+    ["an entry whose existence can't be read names both commands", null, ["rig host edit laptop --queue-delivery pull", "rig host add --id laptop --queue-delivery pull"], []],
+  ])("the pull-receiver-missing notice for %s", async (_case, exists, present, absent) => {
+    stage("qitem-s1", 90);
+    await sweep(() => false, () => exists);
+    const [missing] = notices(MISSING_TAG);
+    for (const text of present) expect(missing!.body).toContain(text);
+    for (const text of absent) expect(missing!.body).not.toContain(text);
+  });
+
+  it("an open pull-receiver-missing notice follows the entry when it is removed after the edit", async () => {
+    stage("qitem-s1", 90);
+    await sweep(() => false, () => true);
+    const [open] = notices(MISSING_TAG);
+    expect(open!.body).toContain("rig host edit laptop --queue-delivery pull");
+    const result = await sweep(() => false, () => false);
+    expect(result.findings).toEqual([{ kind: "pull-receiver-missing", qitemId: KEY, findingQitemId: open!.qitemId, action: "refreshed" }]);
+    expect(repo.getById(open!.qitemId)!.body).toContain("rig host add --id laptop --queue-delivery pull");
+    expect(repo.getById(open!.qitemId)!.body).not.toContain("rig host edit");
   });
 
   it("a missing receiver is reported for young rows too, since nothing will collect them", async () => {

@@ -4,7 +4,7 @@ import { lastInboxCheckInAt, lastMeaningfulTransition } from "./queue-waiting.js
 import { derivePickup, readPickupCompaction } from "./queue-pickup.js";
 import { ACTIVE_QUEUE_STATES } from "./queue-repository.js";
 import { ulid } from "ulid";
-import { keptHandoffRecordSqlFor } from "./queue-transition-log.js";
+import { keptHandoffRecordSqlFor, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 import type { EventBus } from "./event-bus.js";
 import { buildExecutionView, type ExecutionViewDeps } from "./execution-view.js";
 
@@ -345,6 +345,7 @@ export class ViewProjector {
           WHERE ${fixtureClauseQI}
             ${rigClauseQI}
             AND NOT ${keptHandoffRecordSqlFor(this.db, "queue_transitions", "t")}
+            AND NOT ${replyLinkedNoteSqlFor(this.db, "queue_transitions", "t")}
           ORDER BY t.ts DESC
           LIMIT ?
         `;

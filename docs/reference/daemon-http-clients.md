@@ -42,8 +42,8 @@ in the case named:
 | `databaseWarnings` | When the daemon opened its database with warnings. |
 | `semver`, `commit`, `dirty`, `builtAt` | On a stamped (released) build; a development run has none. |
 | `selfHostId`, `selfHostIdSource` | After the boot reconcile has set this host's id. |
-| `eventLoop` | When the event-loop monitor runs: `lagMeanMs`, `lagP99Ms`, `utilization` (0 to 1), `lastTickAgeMs` and `healthy`. |
-| `routeTimings` | With `eventLoop`. |
+| `eventLoop` | When the event-loop monitor runs: `lagMeanMs`, `lagP99Ms`, `utilization` (0 to 1), `lastTickAgeMs`, `healthy` and `recent`. `lagMeanMs`, `lagP99Ms` (event-loop delay, in ms) and `utilization` accumulate over the monitor's run, from when the daemon started it; `recent` is the last few minutes (below). `utilization` is event-loop utilization, the share of time the loop was busy, not CPU use. If the monitor is stopped and started again, the utilization baseline resets at the start but the delay histogram isn't reset. `lastTickAgeMs` is the time since the monitor's last tick (it ticks every 250 ms) at the moment of the read, so it grows while the loop is blocked. `healthy` means `lagMeanMs` is under 250 and `lastTickAgeMs` is under 1,000; it doesn't read `recent`. `recent` describes the last 600 seconds from the monitor's own 250 ms ticks, and reading it resets nothing and doesn't change what another poller sees. `windowMs` is 600000; `ageMs` is how long the monitor has run, up to `windowMs`; `warmingUp` is `true` until it has run that long; `observedMs` is how much of the window was seen, from the tick intervals that lie wholly inside it, so it is below `windowMs` after a start or restart. `maxGapMs` is the longest finished interval between ticks that ended inside the window, at its full length (it can exceed `windowMs`), and `recent.utilization` is the busy share over the observed part. Both are `null`, not 0, when there is nothing to report. A block that hasn't ended yet is in neither (`lastTickAgeMs` shows it); it becomes a gap when the loop ticks again. While the loop is blocked `/healthz` can't answer, so `recent` helps only the next poll that gets through. |
+| `routeTimings` | With `eventLoop`, for the routes the recorder names only: `GET /api/ps`, `GET /api/rigs`, `GET /api/rigs/summary`, `GET /api/rigs/:id/graph` and `GET /api/rigs/:id/nodes`. For each, `lastMs` is the duration of the last observed request, and `maxMs` and `count` accumulate since the daemon started. A route with no request yet has no entry. |
 | `slowOperations` | When the slow-operation recorder runs. |
 | `bind` | The bind plan: `mode` (`explicit` or `default`), `hosts` (the addresses bound), `tailscaleDetected`, and `ignoredRoutingHost` when a routing value was ignored. |
 | `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one. |
@@ -536,6 +536,22 @@ Detail reads remain separate; clients need not fetch every body just to label co
   or health, and the loud outcomes stay in `recentHistory`.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.
+- **A seat on another registered machine:** `POST /api/transport/send` and `POST /api/transport/capture` take
+  `host`, an http-registered host id from `hosts.yaml`. The daemon makes the same call `rig send --host` and
+  `rig capture --host` make, to that machine's own route, which decides delivery as it does for its own seats.
+  - **The send** is wrapped with the sender's origin (`member@rig@<this machine>`, from the sender identity, never the
+    body).
+  - **The answer** carries `host`, `session`, `stamp`, `sentLine` (the message's `Sent:` line, for finding it in the
+    seat's transcript) and `outcome`:
+    - the remote's own result under `remote` (`delivered`, or its outcome such as `retained`);
+    - `unconfirmed` (202): no answer after the request may have arrived. It may have been delivered, so read the seat
+      before sending again;
+    - `unavailable` (the machine wasn't reached), `auth-failed`, or `refused` (the machine's own error).
+  - **Refused before any connection:** an unknown host (404) or an ssh-registered one (409), and on a send to another
+    machine `expectedIdentity`, `submitOnly` and `deliveryId` (400).
+  - **The seat's reply:** read `GET /api/transcripts/<session>/tail?host=<id>`, which the read-through passes to that
+    machine.
+  - Without `host`, or with one naming this machine, both routes work as before.
 - **`POST /api/scope/approve`** is what `rig scope slice approve` and `rig scope mission approve` call. The body
   takes `scopeTier` (`slice` or `mission`), `scopePath`, and optionally `approvalScope` (`spec` or `delivery`, the
   default), `missionsRoot`, `onBehalfOf`, `reApprove`, `reason` and `lockedArtifacts`. The approver is the

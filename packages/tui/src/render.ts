@@ -298,6 +298,7 @@ function operationalState(status: string, motion: MotionCtx): { mark: string; wo
   if (key === "failed" || key === "down") return { mark: "✕", word: "failed" };
   if (key === "idle") return { mark: "·", word: "idle" };
   if (key === "detached" || key === "stopped") return { mark: "○", word: "detached" };
+  if (key === "kept-down") return { mark: "○", word: "kept down" };
   return { mark: "?", word: "unknown" };
 }
 
@@ -451,6 +452,8 @@ function agentDetailLines(
           fieldLine({ label: "meter", value: context == null ? "— (not yet known)" : `${context}% used  ${barCells(context / 100, meterWidth)}` }),
           fieldLine({ label: "tokens", value: `${number(agent.totalInputTokens)} input · ${number(agent.totalOutputTokens)} output · ${number(agent.contextWindowSize)} window` }),
           runtimeLine,
+          // #4443: a ready pane is the runtime; the conversation it was asked to resume is a separate fact, shown beside it.
+          ...(agent.conversationUnverified ? wrapDetailValue("conversation", `unverified since ${displayTime(agent.conversationUnverified.since, timeZone)}: the runtime is ready, but the conversation it was asked to resume isn't proven${agent.conversationUnverified.detail ? `. Startup said: ${agent.conversationUnverified.detail}` : ""}`, contentWidth) : []),
           // #1347 — four values stay distinguishable on one wrapped row. "applied"
           // appears only for outcome `accepted`; unknowns stay unknown. The
           // effort report is this host's read — a remote seat has none here.
@@ -1245,6 +1248,8 @@ function contentLines(state: ViewState, snap: FleetSnapshot, contentWidth: numbe
     const working = rows.filter((agent) => ["active", "working", "running"].includes(agent.status)).length;
     const attention = rows.filter((agent) => /attention|needs|blocked|unknown|failed/.test(agent.status)).length;
     lines.push({ text: `${rows.length} seats · ${working} working · ${attention} need attention · ${rows.reduce((n, agent) => n + queueFacts(snap, agent.session).count, 0)}${queueIncomplete(snap) ? "+ sampled" : ""} open rows` });
+    // #3395: what restore keeps down, and why, in the words restore and its plan use.
+    lines.push(...wrapDetailLines(rows.filter((agent) => agent.keptDown).map((agent) => ({ text: `  ${seatName(agent.pod, agent.name)} kept down: ${agent.keptDown}` })), contentWidth));
     if (!podFilter) lines.push(...recentLines(snap, { kind: "rig", rig: rig.name }, contentWidth, false, state.timeZone));
     return lines;
   }

@@ -97,12 +97,15 @@ describe.each(["file", "memory"] as const)("the stuck sweep's undelivered candid
 
   it("judges a row that is closed while the read yields as it is now, and finds the rest", async () => {
     const add = insertFailed(db);
-    db.transaction(() => { for (let i = 0; i < 600; i++) add(`qitem-row-${String(i).padStart(4, "0")}`); })();
-    const target = "qitem-row-0599";
+    // 300 rows: more than one window, so the file read yields between windows. The sweep writes a finding row for each
+    // candidate, and that cost grows faster than the row count (about 15 s for 600 on a 2-CPU Linux runner, 6 s for 300).
+    db.transaction(() => { for (let i = 0; i < 300; i++) add(`qitem-row-${String(i).padStart(4, "0")}`); })();
+    const target = "qitem-row-0299";
     const close = () => db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'no-follow-on' WHERE qitem_id = ?").run(target);
     // The row's owner closes it once, at a point the test controls: on a file database at the candidate read's first
-    // yield between windows (600 rows are three windows of 256); in memory, where the read doesn't yield, right after it.
-    // Either way the read's snapshot still lists the row as pending, and the sweep hasn't derived any row yet.
+    // yield between windows (a window never exceeds 256 rows, so 300 rows are at least two); in memory, where the read
+    // doesn't yield, right after it. Either way the read's snapshot still lists the row as pending, and the sweep hasn't
+    // derived any row yet.
     const read = repo.undeliveredCandidateIds.bind(repo);
     let closedAt: "read-yield" | "after-read" | undefined;
     let listed: boolean | undefined;
@@ -118,6 +121,6 @@ describe.each(["file", "memory"] as const)("the stuck sweep's undelivered candid
     expect(listed).toBe(true);
     const found = new Set(result.findings.filter((f) => f.kind === "undelivered-wake").map((f) => f.qitemId));
     expect(found.has(target)).toBe(false);
-    expect(found.size).toBe(599);
+    expect(found.size).toBe(299);
   });
 });

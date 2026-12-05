@@ -40,6 +40,21 @@ interface RigStatusRead {
   seatsTotal?: number;
   seatsRunning?: number;
   seatsAttached?: number;
+  /** The restore plan's forecast per seat, as rig-status composes it. */
+  perSeat?: Array<{ logicalId?: string; intendedAction?: string; reason?: string }>;
+}
+
+/** #3395: a seat restore keeps down (a drained pool agent, or a seat stopped before its first start) reads as kept down
+ *  with the plan's reason, instead of an unknown or needs-you state. A seat that runs keeps its own state. */
+function markKeptDown(pods: PodNode[], perSeat: RigStatusRead["perSeat"]): void {
+  const kept = new Map<string, string>();
+  for (const seat of Array.isArray(perSeat) ? perSeat : []) {
+    if (seat?.intendedAction === "kept-down" && typeof seat.logicalId === "string" && typeof seat.reason === "string") kept.set(seat.logicalId, seat.reason);
+  }
+  for (const agent of pods.flatMap((pod) => pod.agents)) {
+    const reason = kept.get(agent.name);
+    if (reason && !agent.live) Object.assign(agent, { status: "kept-down", keptDown: reason });
+  }
 }
 interface InstanceHealthRead extends ControlPlaneRead {
   selfHostId?: string | null;
@@ -73,6 +88,7 @@ interface NodeInventoryRead {
   /** The seat's binding: `external_cli` is a seat joined with `rig attach`, run by an outside program. */
   attachmentType?: string | null;
   startupStatus?: string | null;
+  conversationUnverified?: { since: string; detail: string } | null;
   terminalActive?: boolean | null;
   /** arch 3a947fb1: raw window_activity ISO (owner idle-age is derived at the
    * renderer). Absent/null when the seat has no observation. */
@@ -244,6 +260,7 @@ function toAgentRow(node: NodeInventoryRead): AgentRow {
     needsAttention: node.needsAttention ?? null,
     arbitratedNeedsInput: node.arbitratedNeedsInput ?? null,
     needsInputEvidence: node.needsInputEvidence ?? null,
+    conversationUnverified: node.conversationUnverified ?? null,
     nodeId: node.nodeId,
     name: node.logicalId,
     runtime: node.runtime ?? "unknown",
@@ -697,10 +714,22 @@ export async function hydrateSnapshot(
       authoredSpecName: undefined as string | undefined,
     };
     rigs.push(rigRow);
-    if (rig.lifecycleState && rig.lifecycleState !== "running" && readNow(broadReads)) {
+    const rigDown = !!rig.lifecycleState && rig.lifecycleState !== "running";
+    // A rig that reads running can still have a seat restore keeps down: its summary leaves stopped seats out.
+    const seatDown = !!nodes?.some((node) => node.nodeKind === "agent" && node.lifecycleState !== "running");
+    // A focused view skips broad reads, but some show seat state too, so they read the rig's status for what restore keeps
+    // down: a drilled rig's (or pod's) seat table, its default tab, its Overview's pod states and its seats' pages; and this
+    // host's seat table, which lists every rig whose inventory it reads (above), never a remote host's.
+    const statusInView = focusedTopology && (
+      (drillRig === rig.name && (viewContext?.viewTab === "table" || viewContext?.viewTab === "overview" || topologyLeaf?.kind === "agent"))
+      || (!remoteDrill && topologyLeaf?.kind === "host" && viewContext?.viewTab === "table"));
+    const st = (rigDown || seatDown) && readNow(broadReads || statusInView)
+      ? await safe<RigStatusRead>(`rig-status(${rig.name})`, () => client.rigStatus(rig.id))
+      : null;
+    markKeptDown(rigRow.pods, st?.perSeat);
+    if (rig.lifecycleState && rigDown && readNow(broadReads)) {
       // rig-down leg (§4.A): summary lifecycleState verbatim, enriched by the
       // rig-status projection where it answers — composed BESIDE the items.
-      const st = await safe<RigStatusRead>(`rig-status(${rig.name})`, () => client.rigStatus(rig.id));
       const seatDetail = st && st.seatsTotal != null
         ? `${st.seatsRunning ?? 0}/${st.seatsTotal} seats running${st.seatsAttached ? ` · ${st.seatsAttached} attached` : ""}` : undefined;
       const statusWarnings = st?.warnings;

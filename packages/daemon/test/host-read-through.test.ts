@@ -93,6 +93,7 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/rigs/factory-fleet/nodes",
       "/api/rigs/factory-fleet/nodes/orch-lead", // rev1-r2 B2 + arch Option A: the seat-detail leaf
       "/api/ps",
+      "/api/ps/resources", // a paired machine's CPU, memory and storage
       "/api/slices",
       "/api/slices/mh2-view-remote-workspace",
       "/api/slices/mh2-view-remote-workspace/doc/PLAN.md",
@@ -153,6 +154,7 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/rigs/:rigId/nodes",
       "/api/rigs/:rigId/nodes/:logicalId", // rev1-r2 B2, arch-ruled Option A
       "/api/ps",
+      "/api/ps/resources", // a paired machine's CPU, memory and storage
       "/api/slices",
       "/api/slices/:name",
       "/api/slices/:name/doc/*",
@@ -163,6 +165,7 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/queue/open-human-updates",
       "/api/queue/list", // a paired machine's queue
       "/api/queue/:qitemId",
+      "/api/transcripts/:session/tail", // Talk: a paired seat's answer is its terminal transcript
     ]);
   });
 });
@@ -258,6 +261,17 @@ describe("hostReadThrough — forward mechanics (arch P2 strip-is-total + P3 ver
       expect(call.url).not.toContain("host");
       expect(call.method).toBe("GET");
       expect(call.authorization).toBe("Bearer test-token");
+    }));
+
+  it("forwards a paired machine's host measurements and returns its figures verbatim", () =>
+    withBearerEnv(async () => {
+      const origin = { cpuCount: 8, cpu: { busyPercent: 12.5, from: "2026-12-04T09:00:00.000Z", to: "2026-12-04T09:00:05.000Z", unavailable: null } };
+      const { app, fetchCalls, localHits } = makeApp({ fetchResponse: () => new Response(JSON.stringify(origin), { status: 200, headers: { "Content-Type": "application/json" } }) });
+      const res = await app.request("/api/ps/resources?host=vps-a");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual(origin);
+      expect(localHits).toEqual([]);
+      expect(fetchCalls.map((call) => [call.method, call.url])).toEqual([["GET", "http://vps-a:7433/api/ps/resources"]]);
     }));
 
   it("origin 404 passes through VERBATIM — status, content-type, body; never re-wrapped", () =>

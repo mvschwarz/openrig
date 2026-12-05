@@ -8,6 +8,7 @@ import { classifyColdStartStop } from "../src/domain/seat-cold-start.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { stopBeforeStart } from "../src/domain/seat-stop-before-start.js";
 import { buildRestorePlanPreview } from "../src/domain/restore-plan-preview.js";
+import { composeRigStatus } from "../src/domain/rig-status-compose.js";
 import { assessCurrentStateRehydrateEligibility } from "../src/domain/rehydrate-eligibility.js";
 
 // A person stops a seat before its first launch. Restore, rig up, queued work and keep_alive leave it down
@@ -364,14 +365,19 @@ describe("a stop recorded before a seat's first start", () => {
     expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start").get()).toEqual({ n: 0 });
   });
 
-  it("the restore preview says restore leaves the seat down, unless --fresh names it", () => {
+  it("the restore preview keeps the seat down as restore does, not a decision, unless --fresh names it (#3395)", () => {
     const b = recorded("dev.b");
     const rig = setup.rigRepo.getRig(rigId())!;
     const held = new Set([b.id]);
-    const kept = buildRestorePlanPreview(rig, null, [], undefined, Date.now(), {}, undefined, undefined, undefined, held)
-      .nodes.find((node) => node.logicalId === "dev.b")!;
-    expect(kept).toMatchObject({ intendedAction: "awaiting-decision", freshRequired: false,
-      reason: "dev.b was stopped before its first start, so restore leaves it down. Start it with: rig launch team dev.b" });
+    const plan = buildRestorePlanPreview(rig, null, [], undefined, Date.now(), {}, undefined, undefined, undefined, held);
+    const kept = plan.nodes.find((node) => node.logicalId === "dev.b")!;
+    expect(kept).toMatchObject({ intendedAction: "kept-down", freshRequired: false,
+      reason: "stopped before its first start, not started. Start it with: rig launch team dev.b" });
+    expect(kept.permission).toBeUndefined();
+    // The rig views read the same plan: the seat doesn't block a restore-original or count as a decision.
+    const status = composeRigStatus({ rigId: rigId(), rigName: "team", plan,
+      nodes: rig.nodes.map((node) => ({ logicalId: node.logicalId, runtime: node.runtime, lifecycleState: "recoverable" as const })) });
+    expect(status.perSeat.find((seat) => seat.logicalId === "dev.b")).toMatchObject({ intendedAction: "kept-down", blocked: false });
     const fresh = buildRestorePlanPreview(rig, null, [], ["dev.b"], Date.now(), {}, undefined, undefined, undefined, held)
       .nodes.find((node) => node.logicalId === "dev.b")!;
     expect(fresh.intendedAction).toBe("fresh-primed");
