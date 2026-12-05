@@ -177,6 +177,98 @@ describe("Claude Status Line Collector Script", () => {
     expect(content.context_window.used_percentage).toBe(67);
   });
 
+  it("keeps two managed seats with a shared conversation title in one project from overwriting each other", () => {
+    const projectDir = join(tmpDir, "shared-project");
+    const contextDir = join(tmpDir, "context");
+    const usageDir = join(tmpDir, "provider-usage");
+    mkdirSync(projectDir, { recursive: true });
+    const seats = [
+      { seatSession: "dev-impl@test", sessionId: "conversation-impl", usedPercentage: 42 },
+      { seatSession: "dev-review@test", sessionId: "conversation-review", usedPercentage: 47 },
+    ];
+
+    for (const seat of seats) {
+      const statusLine = JSON.parse(VALID_STATUS_LINE);
+      statusLine.session_name = "shared-project";
+      statusLine.session_id = seat.sessionId;
+      statusLine.context_window.used_percentage = seat.usedPercentage;
+      statusLine.rate_limits.five_hour.used_percentage = seat.usedPercentage;
+      const result = spawnSync(process.execPath, [collectorPath, contextDir, usageDir], {
+        cwd: projectDir,
+        encoding: "utf-8",
+        input: JSON.stringify(statusLine),
+        env: { ...process.env, OPENRIG_SESSION_NAME: seat.seatSession },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).toBe("");
+    }
+
+    const filenames = seats.map((seat) => `${seat.seatSession}.json`).sort();
+    expect(readdirSync(contextDir).sort()).toEqual(filenames);
+    expect(readdirSync(usageDir).sort()).toEqual(filenames);
+    for (const seat of seats) {
+      const sample = JSON.parse(readFileSync(join(contextDir, `${seat.seatSession}.json`), "utf-8"));
+      expect(sample).toMatchObject({
+        session_name: seat.seatSession,
+        session_id: seat.sessionId,
+        context_window: { used_percentage: seat.usedPercentage },
+      });
+      const usage = JSON.parse(readFileSync(join(usageDir, `${seat.seatSession}.json`), "utf-8"));
+      expect(usage).toMatchObject({
+        seatSession: seat.seatSession,
+        rateLimits: { five_hour: { usedPercent: seat.usedPercentage } },
+      });
+    }
+  });
+
+  it.each([
+    { sessionName: "standalone-title", sessionKey: "standalone-title" },
+    { sessionName: undefined, sessionKey: "sess-123" },
+  ])("keeps standalone session_name=$sessionName fallback for both sidecars", ({ sessionName, sessionKey }) => {
+    const contextDir = join(tmpDir, "context");
+    const usageDir = join(tmpDir, "provider-usage");
+    const statusLine = JSON.parse(VALID_STATUS_LINE);
+    statusLine.session_name = sessionName;
+    const env = { ...process.env };
+    delete env.OPENRIG_SESSION_NAME;
+    const result = spawnSync(process.execPath, [collectorPath, contextDir, usageDir], {
+      encoding: "utf-8",
+      input: JSON.stringify(statusLine),
+      env,
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(readdirSync(contextDir)).toEqual([`${sessionKey}.json`]);
+    expect(readdirSync(usageDir)).toEqual([`${sessionKey}.json`]);
+    const sample = JSON.parse(readFileSync(join(contextDir, `${sessionKey}.json`), "utf-8"));
+    expect(sample.session_name).toBe(sessionName ?? null);
+    expect(sample.session_id).toBe("sess-123");
+    const usage = JSON.parse(readFileSync(join(usageDir, `${sessionKey}.json`), "utf-8"));
+    expect(usage.seatSession).toBe(sessionKey);
+  });
+
+  it("preserves explicit JSON output targets for a managed seat", () => {
+    const outputPath = join(tmpDir, "context", "explicit.json");
+    const usagePath = join(tmpDir, "provider-usage", "explicit-usage.json");
+    const seatSession = "managed-seat@test";
+    const result = spawnSync(process.execPath, [collectorPath, outputPath, usagePath], {
+      encoding: "utf-8",
+      input: VALID_STATUS_LINE,
+      env: { ...process.env, OPENRIG_SESSION_NAME: seatSession },
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(readdirSync(dirname(outputPath))).toEqual(["explicit.json"]);
+    expect(readdirSync(dirname(usagePath))).toEqual(["explicit-usage.json"]);
+    const sample = JSON.parse(readFileSync(outputPath, "utf-8"));
+    expect(sample.session_name).toBe(seatSession);
+    expect(sample.session_id).toBe("sess-123");
+    const usage = JSON.parse(readFileSync(usagePath, "utf-8"));
+    expect(usage.seatSession).toBe(seatSession);
+  });
+
   it("writes a seat-keyed subscription provider_usage cache atomically from rate_limits", () => {
     const contextDir = join(tmpDir, "context");
     const usageDir = join(tmpDir, "provider-usage");
