@@ -1731,6 +1731,8 @@ export class SeatLifecycleService {
       startupActions: startup.context.startupActions, isRestore: pending.mode === "fork" && pending.isRestore,
       sessionName: session.session_name, skipHarnessLaunch: true, continueFreshStartup: pending.mode === "fresh", includeDurableObligations: true, allowFreshFallback: false,
       ...(pending.mode === "fork" ? { forkSource: { kind: "native_id" as const, value: pending.parentToken } } : {}),
+      // The earlier session's recap the first attempt held without typing: this continuation types it once.
+      ...(pending.mode === "fresh" && pending.predecessorRecap ? { predecessorRecap: pending.predecessorRecap } : {}),
     });
     return { ...result, message: result.ok ? "Configured context delivered to the existing conversation." : result.errors.join("; ") };
   }

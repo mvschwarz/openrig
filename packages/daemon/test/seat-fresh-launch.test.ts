@@ -1843,6 +1843,65 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     });
   });
 
+  // ARCH-C-F1 R1: a recap held (never typed) when the turn before it was refused is kept for `rig seat continue`.
+  describe("an earlier session's recap held by a refused start, through rig seat continue", () => {
+    let claudeHome: string;
+    let savedClaudeHome: string | undefined;
+    beforeEach(() => {
+      savedClaudeHome = process.env.CLAUDE_CONFIG_DIR;
+      claudeHome = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-recap-claude-"));
+      process.env.CLAUDE_CONFIG_DIR = claudeHome;
+    });
+    afterEach(() => {
+      if (savedClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedClaudeHome;
+      fs.rmSync(claudeHome, { recursive: true, force: true });
+    });
+
+    it("types the held recap exactly once across both attempts, in the continuation, and records it there", async () => {
+      const seat = seedSeat({ clean: true });
+      const actions = normalizeStartupBlock({ actions: [{ type: "send_text", value: "Configured startup instructions", idempotent: true }] }).actions;
+      db.prepare("UPDATE node_startup_context SET startup_actions_json=? WHERE node_id=?").run(JSON.stringify(actions), seat.node.id);
+      const earlier = sessionRegistry.registerSession(seat.node.id, seat.sessionName);
+      db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'claude-before', status = 'exited' WHERE id = ?").run(earlier.id);
+      const dir = path.join(claudeHome, "projects", "-project");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "claude-before.jsonl"), [
+        { type: "user", sessionId: "claude-before", message: { role: "user", content: "what broke the build?" } },
+        { type: "assistant", sessionId: "claude-before", message: { role: "assistant", content: [{ type: "text", text: "a missing import in the router" }] } },
+      ].map((line) => JSON.stringify(line)).join("\n") + "\n");
+      harnessResult = { ok: true, resumeToken: "claude-fresh-uuid", resumeType: "claude_id" };
+      paneCommand = "claude";
+      // The login expires once the configured instructions are submitted, and the person signs in before continuing.
+      let refused = false, signedIn = false;
+      vi.mocked(tmux.sendText).mockImplementation(async (_session: string, text: string) => {
+        if (!signedIn && text.includes("Configured startup instructions")) refused = true;
+        return { ok: true as const };
+      });
+      adapter.checkReady = async () => refused && !signedIn
+        ? { ready: false, code: "login_required", reason: "Claude refused the request: Login expired · Please run /login" } : { ready: true };
+      const recapSends = () => vi.mocked(tmux.sendText).mock.calls.filter(([, text]) => text.includes("recap of the earlier one"));
+
+      const first = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, recap: true, reason: "start over with a recap" });
+      expect(first).toMatchObject({ ok: false, status: "attention_required" });
+      expect("message" in first ? first.message : "").toContain("rig seat continue");
+      expect(recapSends()).toHaveLength(0);
+
+      signedIn = true;
+      const continued = await service.continueStartup(seat.sessionName);
+      expect(continued).toMatchObject({ ok: true });
+      expect(recapSends()).toHaveLength(1);
+      expect(recapSends()[0]![1]).toContain("This is a new session, started fresh on request.");
+      expect(recapSends()[0]![1]).toContain("assistant: a missing import in the router");
+      const current = db.prepare("SELECT continuity, recap FROM sessions WHERE node_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+        .get(seat.node.id) as { continuity: string | null; recap: string | null };
+      expect(current.continuity).toBe("fresh");
+      expect(["consumed", "unconfirmed"]).toContain(current.recap);
+      // Nothing is left to continue, so it can't be typed again.
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: false, code: "continuation_unavailable" });
+      expect(recapSends()).toHaveLength(1);
+    });
+  });
+
   it("supersedes historically ambiguous dead rows without selecting a continuity source", async () => {
     const seat = seedSeat();
     alive.delete(seat.sessionName);

@@ -2656,7 +2656,7 @@ describe("StartupOrchestrator", () => {
        *  on (1 = the first one). `refuseOnRecapPaste`: it arrives as the recap is pasted, before its Enter. */
       function claudeSeat(refuse: { refuseFromCheck?: number; refuseOnRecapPaste?: boolean } = {}) {
         const typed: string[] = [], submitted: string[] = [];
-        let refusal = false, composer = "", checksAfterSubmit = 0;
+        let refusal = false, composer = "", checksAfterSubmit = 0, resolved = false;
         const frame = () => `${submitted.length ? "❯ First startup turn\n" : ""}${refusal
           ? "● Login expired · Please run /login\n\n✻ Worked for 0s · done 7:22 PM\n" : ""}────────────────────\n❯ ${composer}\n────────────────────\n⏵⏵ accept edits on (shift+tab to cycle)\n`;
         const t = mockTmux({
@@ -2673,10 +2673,12 @@ describe("StartupOrchestrator", () => {
           readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {}, listFiles: () => [],
         } });
         const adapter = mockAdapter({ runtime: "claude-code", checkReady: vi.fn(async (binding) => {
-          if (refuse.refuseFromCheck !== undefined && submitted.length > 0 && ++checksAfterSubmit >= refuse.refuseFromCheck) refusal = true;
+          if (!resolved && refuse.refuseFromCheck !== undefined && submitted.length > 0 && ++checksAfterSubmit >= refuse.refuseFromCheck) refusal = true;
           return real.checkReady(binding);
         }) });
-        return { typed, submitted, adapter, orchestrator: createOrchestrator({ tmux: t }), composer: () => composer };
+        /** The person signs in again: the refusal is gone and doesn't come back. */
+        const resolve = () => { resolved = true; refusal = false; };
+        return { typed, submitted, adapter, orchestrator: createOrchestrator({ tmux: t }), composer: () => composer, resolve };
       }
       const start = (seat: ReturnType<typeof claudeSeat>, seed: ReturnType<typeof seedSession>, recap = true) =>
         seat.orchestrator.startNode(makeInput(seed, { adapter: seat.adapter, startupActions: [makeIdentityAction()],
@@ -2719,6 +2721,42 @@ describe("StartupOrchestrator", () => {
         expect((result.ok ? [] : result.errors).join(" ")).toContain("OpenRig pasted the next startup input");
         expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
         expect(row(seed.sessionId).recap).not.toBe("consumed");
+        // A staged recap may still be in the input box: no continuation is offered, so nothing can replay it blindly.
+        expect(seat.orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toBeNull();
+      });
+
+      it("keeps a recap held at its own check for the offered continuation, which types it once and records what it saw", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 1 });
+        const first = await start(seat, seed);
+        expect(first).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toEqual([]);
+        // The failed attempt's row records nothing: its continuity and recap are stamped only by a start that reaches ready.
+        expect(row(seed.sessionId)).toEqual({ continuity: null, recap: null });
+        const pending = seat.orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId);
+        expect(pending).toMatchObject({ mode: "fresh", predecessorRecap: { nativeId: "claude-before", runtime: "claude-code", why: "requested" } });
+        seat.resolve();
+        // As rig seat continue starts it (SeatLifecycleService.continueStartupUnchecked): the same occupant, no launch.
+        const continued = await seat.orchestrator.startNode(makeInput(seed, { adapter: seat.adapter, startupActions: [makeIdentityAction()],
+          skipHarnessLaunch: true, continueFreshStartup: true, ...(pending?.mode === "fresh" && pending.predecessorRecap ? { predecessorRecap: pending.predecessorRecap } : {}) }));
+        expect(continued).toMatchObject({ ok: true, startupStatus: "ready" });
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toHaveLength(1);
+        expect(seat.submitted.filter((t) => t.includes(RECAP))).toHaveLength(1);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "consumed" });
+      });
+
+      it("continues a fresh start that held no recap without typing one", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 1 });
+        const first = await start(seat, seed, false);
+        expect(first).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        const pending = seat.orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId);
+        expect(pending).toMatchObject({ mode: "fresh" });
+        expect(pending).not.toHaveProperty("predecessorRecap");
+        seat.resolve();
+        const continued = await seat.orchestrator.startNode(makeInput(seed, { adapter: seat.adapter, startupActions: [makeIdentityAction()],
+          skipHarnessLaunch: true, continueFreshStartup: true }));
+        expect(continued).toMatchObject({ ok: true, startupStatus: "ready" });
+        expect(seat.typed.join("\n")).not.toContain(RECAP);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "none" });
       });
 
       it("sends no recap to an explicit fresh start that didn't ask for one, and records none", async () => {
