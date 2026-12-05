@@ -141,7 +141,9 @@ function listSkills(paths: SeatSkillPaths): SeatSkill[] {
 
 /** What a seat has on disk, and what its current occupant was last sent. Reads only. */
 export function inspectSeatSkills(seat: SeatRef, occupant: string | null, db?: Database.Database,
-  bootstrapLine: SeatSkillInspection["bootstrapLine"] = null): SeatSkillInspection {
+  bootstrapLine: SeatSkillInspection["bootstrapLine"] = null,
+  /** #3245: launch.claude_sideload as the caller read it (an apply); an inspection on its own reads it. */
+  sideload: boolean = claudeSideloadEnabled()): SeatSkillInspection {
   const paths = pathsOf(seat);
   const exists = fs.existsSync(paths.root);
   const digest = (() => { try { return createHash("sha256").update(fs.readFileSync(paths.catalogPath)).digest("hex"); } catch { return null; } })();
@@ -150,9 +152,9 @@ export function inspectSeatSkills(seat: SeatRef, occupant: string | null, db?: D
     storage: exists ? paths.root : null,
     skills: exists ? listSkills(paths) : [],
     router: exists ? { ...resolveSeatSkillRouter(paths),
-      ...(seat.runtime === "claude-code" && !claudeSideloadEnabled() ? { readAsFile: true as const } : {}) } : null,
+      ...(seat.runtime === "claude-code" && !sideload ? { readAsFile: true as const } : {}) } : null,
     bootstrapLine,
-    launchAdditions: seat.runtime === "claude-code" ? seatLaunchAdditionsReport(paths) : null,
+    launchAdditions: seat.runtime === "claude-code" ? seatLaunchAdditionsReport(paths, sideload) : null,
     catalogDigest: digest,
     occupant,
     ...(() => {
@@ -206,13 +208,14 @@ export async function applySeatSkills(input: {
   // is reported (kept or refused) in the inspection; it never stops the apply.
   // #3245: a Claude seat launched with launch.claude_sideload off loads no plugin, so it reads its router and list as files,
   // both listing openrig-core's skills where the vendored plugin keeps them, and it's sent its list as a Codex seat is.
-  const claudeWithoutPlugin = seat.runtime === "claude-code" && !claudeSideloadEnabled();
-  const extraSkillsRoots = claudeWithoutPlugin ? sideloadOffExtraSkillsRoots({ id: seat.nodeId, runtime: seat.runtime }, db) : [];
+  const sideload = claudeSideloadEnabled();
+  const claudeWithoutPlugin = seat.runtime === "claude-code" && !sideload;
+  const extraSkillsRoots = claudeWithoutPlugin ? sideloadOffExtraSkillsRoots({ id: seat.nodeId, runtime: seat.runtime }, db, sideload) : [];
   const sideloadOff = claudeWithoutPlugin ? { claudeWithoutPlugin: true, extraSkillsRoots, coreNotLoaded: extraSkillsRoots.length > 0 } : undefined;
   if (disk.ok && fs.existsSync(paths.root)) {
     try { writeSeatSkillRouter(paths, sideloadOff); } catch { /* reported by the inspection: the router isn't there as written */ }
   }
-  const result = (delivery: SeatSkillApplyResult["delivery"]): SeatSkillApplyResult => ({ inspection: inspectSeatSkills(seat, input.occupant, db, input.bootstrapLine ?? null), disk, delivery });
+  const result = (delivery: SeatSkillApplyResult["delivery"]): SeatSkillApplyResult => ({ inspection: inspectSeatSkills(seat, input.occupant, db, input.bootstrapLine ?? null, sideload), disk, delivery });
   if (seat.runtime !== "codex" && !claudeWithoutPlugin) return result({ state: "not-sent", reason: seat.runtime === "omp-tui" ? "native skills are read at launch; reload or relaunch OMP to discover newly installed skills" : "a Claude seat reads its skills from its own plugin; nothing is sent to the running session" });
   // An unreadable selection never reaches the catalog or the seat.
   if (!disk.ok) return result({ state: "not-sent", reason: disk.selection === "unreadable"

@@ -230,7 +230,7 @@ function world(options: WorldOptions = {}) {
   let paneChecked = false;
   let remainOnExit: string | null = options.remainOnExit ?? null;
   const calls: string[] = [];
-  const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string; unsetEnv?: readonly string[] }> = [];
+  const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string; claudeSideload?: false }> = [];
   const respawns: Array<Record<string, unknown>> = [];
   /** The occupant generation each launch step was given (the replacement's OPENRIG_OCCUPANT_GENERATION). */
   const launchGenerations: Array<[string, string | undefined]> = [];
@@ -361,7 +361,7 @@ function world(options: WorldOptions = {}) {
         rows = rows.map((row) => row.pid === verifiedPid ? { ...row, startedAt: LATER } : row);
       }
       if (options.changesBeforeStop === "terminal") terminal = { ...terminal, sessionId: "$7" };
-      builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}) });
+      builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}), ...(binding.claudeSideload === false ? { claudeSideload: false as const } : {}) });
       launchGenerations.push(["build", binding.launchGeneration]);
       return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [] };
     },
@@ -938,7 +938,7 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
       expect(plan.warnings).toContain("claude_sideload_off: not carried from the running Claude, because launch.claude_sideload is off and each loads through a plugin: --agent openrig:reviewer");
       expect(await planThenRun(w)).toMatchObject({ ok: true, outcome: "restarted" });
       expect(w.builds).toEqual([{ resumeToken: TOKEN, executable: CLAUDE, args: ["--model", "opus", "--permission-mode", "auto"],
-        liveArgs: running, configDir: "/home/u/.claude-seat", unsetEnv: ["CLAUDE_CODE_PLUGIN_DIRS"] }]);
+        liveArgs: running, configDir: "/home/u/.claude-seat", claudeSideload: false }]);
       if (shape === "direct_native") expect(w.respawns).toEqual([expect.objectContaining({ removeEnv: ["CLAUDE_CODE_PLUGIN_DIRS"] })]);
     } finally { vi.unstubAllEnvs(); }
   });

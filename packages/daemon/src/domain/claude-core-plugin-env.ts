@@ -32,8 +32,9 @@ export const SEAT_PROJECT_DIR_ENV = "OPENRIG_SEAT_PROJECT_DIR";
  * #3245: whether Claude seats load OpenRig's plugin folders through CLAUDE_CODE_PLUGIN_DIRS (`launch.claude_sideload`,
  * default on). A person turns it off for a Claude login whose managed settings set `disableSideloadFlags`, which makes
  * Claude Code refuse that variable at startup. Off, no launch path adds the variable: fresh launch, restore and relaunch
- * (node launcher), handover successor, provider switch, and the managed `env -i` launch that forwards it by name. Read at
- * each call, so a change applies to the next launch; a setting that can't be read leaves the usual launch.
+ * (node launcher), handover successor, provider switch, and the managed `env -i` launch that forwards it by name. Each
+ * operation reads it once where it starts and passes the value down, so one launch never mixes the two modes and a change
+ * applies to the next one; a setting that can't be read leaves the usual launch.
  */
 export function claudeSideloadEnabled(read: () => unknown = () => new SettingsStore().resolveOne("launch.claude_sideload").value): boolean {
   try { return read() !== false; } catch { return true; }
@@ -134,10 +135,12 @@ export function claudeSideloadPolicyFile(readFile: (path: string) => string, pla
 export function seatCorePluginDir(
   node: { id: string; runtime: string | null },
   db: Database.Database,
+  /** `launch.claude_sideload`, as the operation read it (`claudeSideloadEnabled`). */
+  sideload: boolean,
   selectedPaths?: readonly string[],
   pluginsDir?: string,
 ): string | undefined {
-  return claudeSideloadEnabled() ? seatCorePluginSelection(node, db, selectedPaths, pluginsDir) : undefined;
+  return sideload ? seatCorePluginSelection(node, db, selectedPaths, pluginsDir) : undefined;
 }
 
 /** The vendored plugin this Claude seat selected, whether or not its launch may load it: what it asked for. */
@@ -179,8 +182,8 @@ export function seatCodexCorePluginDir(
  * seat with `launch.claude_sideload` off gets none of them, and a CLAUDE_CODE_PLUGIN_DIRS its own env declares is left
  * out too, since Claude Code would refuse it; `claudeSideloadOffNotes` names both.
  */
-export function seatPluginEnv(seatEnv: SeatEnv, dirs: ReadonlyArray<string | undefined>, runtime: string | null): SeatEnv {
-  if (runtime !== "claude-code" || claudeSideloadEnabled()) return withPluginDirs(seatEnv, dirs);
+export function seatPluginEnv(seatEnv: SeatEnv, dirs: ReadonlyArray<string | undefined>, runtime: string | null, sideload: boolean): SeatEnv {
+  if (runtime !== "claude-code" || sideload) return withPluginDirs(seatEnv, dirs);
   if (!(CLAUDE_PLUGIN_DIRS_ENV in seatEnv)) return seatEnv;
   const { [CLAUDE_PLUGIN_DIRS_ENV]: _leftOut, ...rest } = seatEnv;
   return rest;
@@ -192,8 +195,8 @@ export function seatPluginEnv(seatEnv: SeatEnv, dirs: ReadonlyArray<string | und
  * tmux's environment (`terminal.inherit_tmux_environment`, or no scoped launch) could get it; the scoped launch starts
  * from `env -i`.
  */
-export function claudeSideloadRemovedEnv(runtime: string | null): string[] {
-  return runtime === "claude-code" && !claudeSideloadEnabled() ? [CLAUDE_PLUGIN_DIRS_ENV] : [];
+export function claudeSideloadRemovedEnv(runtime: string | null, sideload: boolean): string[] {
+  return runtime === "claude-code" && !sideload ? [CLAUDE_PLUGIN_DIRS_ENV] : [];
 }
 
 /**
@@ -203,6 +206,7 @@ export function claudeSideloadRemovedEnv(runtime: string | null): string[] {
  */
 export function claudeSideloadOffNotes(input: {
   runtime: string | null;
+  sideload: boolean;
   /** The seat selected the vendored openrig-core (`seatCorePluginSelection`). */
   coreSelected: boolean;
   /** The seat's declared env, before `seatPluginEnv`. */
@@ -211,7 +215,7 @@ export function claudeSideloadOffNotes(input: {
    *  undefined when the launch can't tell. */
   activityHooksSelected?: boolean;
 }): string[] {
-  if (input.runtime !== "claude-code" || claudeSideloadEnabled()) return [];
+  if (input.runtime !== "claude-code" || input.sideload) return [];
   const notes: string[] = [];
   if (input.coreSelected) {
     notes.push("claude_sideload_off: openrig-core isn't loaded (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run; its skills are in this seat's skill list instead");
@@ -233,10 +237,11 @@ export function claudeSideloadOffNotes(input: {
 export function sideloadOffSkillReads(
   node: { id: string; runtime: string | null },
   db: Database.Database,
+  sideload: boolean,
   seat: { root: string; skillsRoot: string; catalogPath: string } | undefined,
   pluginsDir?: string,
 ): { files: string[]; trees: string[] } {
-  if (node.runtime !== "claude-code" || claudeSideloadEnabled() || !seat) return { files: [], trees: [] };
+  if (node.runtime !== "claude-code" || sideload || !seat) return { files: [], trees: [] };
   const core = seatCorePluginSelection(node, db, undefined, pluginsDir);
   return { files: [seat.catalogPath], trees: [seat.skillsRoot, ...(core ? [join(core, "skills")] : [])] };
 }
@@ -248,10 +253,11 @@ export function sideloadOffSkillReads(
 export function sideloadOffExtraSkillsRoots(
   node: { id: string; runtime: string | null },
   db: Database.Database,
+  sideload: boolean,
   selectedPaths?: readonly string[],
   pluginsDir?: string,
 ): string[] {
-  if (node.runtime !== "claude-code" || claudeSideloadEnabled()) return [];
+  if (node.runtime !== "claude-code" || sideload) return [];
   const core = seatCorePluginSelection(node, db, selectedPaths, pluginsDir);
   return core ? [join(core, "skills")] : [];
 }

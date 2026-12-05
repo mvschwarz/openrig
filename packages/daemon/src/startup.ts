@@ -1037,7 +1037,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   };
   // #3245: a Claude seat with launch.claude_sideload off reads its skills by path, so each launch allows those reads.
   const sideloadOffReads = (nodeId: string) => sideloadOffSkillReads(
-    { id: nodeId, runtime: "claude-code" }, db, seatSkillPathsForNode(db, nodeId));
+    { id: nodeId, runtime: "claude-code" }, db, false, seatSkillPathsForNode(db, nodeId));
   const claudeResume = new ClaudeResumeAdapter(tmuxAdapter, { claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,
     hookBridgeLaunch: (nodeId, executable) => hookBridge.launchWanted(nodeId, executable),
     launchTelemetry: claudeLaunchTelemetry, sideloadOffReads });

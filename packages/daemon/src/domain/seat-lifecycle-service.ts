@@ -70,6 +70,7 @@ import {
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
 import { seatLaunchAdditionsReport } from "./seat-launch-additions.js";
+import { claudeSideloadEnabled } from "./claude-core-plugin-env.js";
 import { seatSkillPaths } from "./seat-skill-storage.js";
 import { neverStarted, recordStopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
@@ -1718,6 +1719,8 @@ export class SeatLifecycleService {
       || !this.stillPending(node.id, session.id, pending)) return { ok: false as const, code: "continuation_unavailable", message: "Startup changed during the readiness check. Refresh." };
     const result = await this.startupOrchestrator.startNode({
       rigId: seat.rigId, nodeId: node.id, sessionId: session.id,
+      // #3245: continuing a running occupant's startup is its own operation; its launch's value wasn't kept, so it's read here.
+      claudeSideload: claudeSideloadEnabled(),
       binding: { ...binding, cwd: node.cwd ?? ".", model: node.model ?? undefined, effort: resolveSeatEffort(node).effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codexConfigProfile ?? undefined,
         // #875: the launch already carried this seat's guidance as developer instructions; keep that, and write no AGENTS.md.
         ...(pending.mode === "fresh" && pending.guidanceLaunchInstructions ? { guidanceFile: null, guidanceLaunchInstructions: true } : {}) },
@@ -2245,6 +2248,7 @@ export class SeatLifecycleService {
       rigId: seat.rigId,
       nodeId: node.id,
       sessionId: launch.session.id,
+      claudeSideload: launch.claudeSideload,
       binding: {
         ...launch.binding,
         cwd: node.cwd ?? ".",

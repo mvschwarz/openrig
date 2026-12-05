@@ -658,12 +658,14 @@ export class SeatHandoverService {
       } else permissionContinuity = { state: "unverified", detail: `${observed.reason} Existing launch behaviour was used; permissions were not verified or carried.` };
     }
     const occupantGeneration = this.sessionRegistry.reserveOccupantGeneration();
-    const corePluginDir = seatCorePluginDir(node, this.db, undefined, this.pluginsDir);
+    // #3245: launch.claude_sideload, read once for this handover's successor.
+    const sideload = claudeSideloadEnabled();
+    const corePluginDir = seatCorePluginDir(node, this.db, sideload, undefined, this.pluginsDir);
     // OPR.0.7.0.13 — the successor is the same seat, so it gets the same skill storage.
     const seatSkillDir = seatSkillPluginDirForNode(this.db, node.id);
     // OPR.0.7.0.9: the seat's own launch additions reach the successor as they do any launch; a missing or refused
     // copy is named on the result.
-    const seatAdditions = node.runtime === "claude-code" ? seatLaunchAdditionsForLaunch(this.db, node.id) : { missing: [] as string[], refused: [] as string[] };
+    const seatAdditions = node.runtime === "claude-code" ? seatLaunchAdditionsForLaunch(this.db, node.id, sideload) : { missing: [] as string[], refused: [] as string[] };
     const additionPluginDirs = seatAdditions.additions?.pluginDirs ?? [];
     // #875, #2456: a successor's launch carries no guidance of its own, whatever the runtime, so the seat's missing blocks
     // go back first, as an exact resume puts them back: a Codex seat whose launch sent them as developer instructions,
@@ -674,7 +676,7 @@ export class SeatHandoverService {
     // #2456: a fresh or rebuild successor is a new conversation no start delivered to, so its first turn points to the seat's
     // send_text startup files, role first. A fork carries its parent's conversation; a discovered successor was prepared.
     const startupFiles = parsed.source.mode === "fresh" || parsed.source.mode === "rebuild"
-      ? [...this.startupTextFiles(node.id), ...this.claudeSkillCatalogFile(node)] : [];
+      ? [...this.startupTextFiles(node.id), ...this.claudeSkillCatalogFile(node, sideload)] : [];
     const startedWithoutRequired = [...guidancePutBack.startedWithoutRequired,
       ...startupFiles.filter((file) => file.required && !file.present).map((file) => file.absolutePath)];
     const launchAdditionNotes = [
@@ -682,7 +684,7 @@ export class SeatHandoverService {
       ...seatAdditions.refused.map((reason) => `seat_launch_addition_refused: ${reason}; the successor launched without it`),
       ...guidancePutBack.notes.map((note) => `guidance_put_back: ${note}`),
       // #3245: what a Claude seat asked for that its successor doesn't get with launch.claude_sideload off.
-      ...claudeSideloadOffNotes({ runtime: node.runtime,
+      ...claudeSideloadOffNotes({ runtime: node.runtime, sideload,
         coreSelected: seatCorePluginSelection(node, this.db, undefined, this.pluginsDir) !== undefined,
         seatEnv: this.rigRepo.getEffectiveSeatEnv(node.id),
         // A successor projects nothing: it keeps the settings.local.json the seat was last launched with.
@@ -732,7 +734,7 @@ export class SeatHandoverService {
       // spec (else the running topology drifts from the founder-designed one at every handover).
       // A4-profile: likewise carry the codex config profile (adapter emits -p) — the restore path
       // already threads it; handover must too, or a profile-pinned codex seat reverts at handover.
-      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, seatEnv: seatPluginEnv(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs], node.runtime), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
+      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, claudeSideload: sideload, ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, seatEnv: seatPluginEnv(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs], node.runtime, sideload), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
       departingSessionName: latestSession.session_name,
       occupantGeneration,
       // OPR.0.5.5.5: a fork-sourced successor launches as a NATIVE FORK of the
@@ -1384,8 +1386,8 @@ export class SeatHandoverService {
 
   /** #3245: a Claude seat with launch.claude_sideload off loads no seat plugin, so a fresh or rebuild successor's first turn
    *  also points to the seat's skill catalog, as a start sends it; none when the seat keeps no skills. */
-  private claudeSkillCatalogFile(node: { id: string; runtime: string | null }): SeatStartupTextFile[] {
-    if (node.runtime !== "claude-code" || claudeSideloadEnabled()) return [];
+  private claudeSkillCatalogFile(node: { id: string; runtime: string | null }, sideload: boolean): SeatStartupTextFile[] {
+    if (node.runtime !== "claude-code" || sideload) return [];
     const paths = seatSkillPathsForNode(this.db, node.id);
     if (!paths) return [];
     try {

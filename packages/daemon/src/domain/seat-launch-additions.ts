@@ -258,7 +258,7 @@ export function seatLaunchAdditionsForLaunch(
   nodeId: string,
   /** #3245: whether this launch may pass what loads through a plugin folder (`launch.claude_sideload`); an export,
    *  which carries what the seat asked for, passes true. */
-  sideload: boolean = claudeSideloadEnabled(),
+  sideload: boolean,
 ): { additions?: SeatLaunchAdditions; missing: string[]; refused: string[] } {
   const paths = seatLaunchAdditionPathsForNode(db, nodeId);
   const found = paths ? seatLaunchAdditionsAt(paths) : { missing: [], refused: [] };
@@ -294,11 +294,13 @@ export interface SeatLaunchAdditionsReport extends SeatLaunchAdditions {
    *  main agent (Claude's documented behaviour), so the person gets that agent's prompt instead. */
   agentPromptReplacesDefault?: boolean;
 }
-export function seatLaunchAdditionsReport(paths: SeatSkillPaths): SeatLaunchAdditionsReport | null {
+export function seatLaunchAdditionsReport(paths: SeatSkillPaths,
+  /** #3245: launch.claude_sideload as the caller read it; a report made on its own reads it. */
+  sideload: boolean = claudeSideloadEnabled()): SeatLaunchAdditionsReport | null {
   if (!readManifest(paths) && !manifestLinked(paths) && !manifestUnreadable(paths)) return null;
   // #3245: what the launch passes under this machine's launch.claude_sideload, so a seat's view names what it leaves off.
   const found = seatLaunchAdditionsAt(paths);
-  const { additions, missing, refused } = claudeSideloadEnabled() ? found : withoutSideloadedAdditions(found);
+  const { additions, missing, refused } = sideload ? found : withoutSideloadedAdditions(found);
   const report: SeatLaunchAdditionsReport = { ...(additions ?? { pluginDirs: [] }), missing, refused };
   if (additions?.agent) {
     const copy = nodePath.join(paths.pluginDir, "agents", `${additions.agent.slice(additions.agent.indexOf(":") + 1)}.md`);

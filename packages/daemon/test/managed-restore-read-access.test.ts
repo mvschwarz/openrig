@@ -332,27 +332,33 @@ it.each([false, true])("legacy resume composes member deny rules with managed re
 
 // #3245: a seat launched with launch.claude_sideload off reads its skill list and skills by path, so the launch's one
 // --settings value allows those reads beside the restore reads, on a fresh launch and a resume. Native deny/ask still win.
-it.each(["fresh", "resume"])("%s: adds the sideload-off skill reads the launch is given, and nothing without them", async (kind) => {
+it.each(["fresh", "resume"])("%s: adds the sideload-off skill reads the launch is given when its launch.claude_sideload is off, and nothing otherwise", async (kind) => {
   const f = fixture();
   const seatRoot = path.join(f.home, "state", "seats", "rig", "dev.impl", "claude-code");
   const reads = { files: [path.join(seatRoot, "catalog.md")], trees: [path.join(seatRoot, "plugin", "skills"), path.join(f.home, "plugins", "openrig-core", "skills")] };
   const tmux = f.tmux;
-  const launch = async (sideloadOffReads?: (nodeId: string) => { files: string[]; trees: string[] }) => {
+  const launch = async (sideloadOffReads: ((nodeId: string) => { files: string[]; trees: string[] }) | undefined, claudeSideload: boolean) => {
     f.commands.length = 0;
     if (kind === "resume") {
       const adapter = new ClaudeResumeAdapter(tmux, { openrigHome: f.home, ...(sideloadOffReads ? { sideloadOffReads } : {}) });
       vi.spyOn(adapter as any, "verifyResume").mockResolvedValue({ ok: true });
-      await adapter.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, undefined, "node", undefined, undefined, false, true);
+      await adapter.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, undefined, "node", undefined, undefined, false, true,
+        ...Array(10).fill(undefined), claudeSideload);
     } else {
       const adapter = new ClaudeCodeAdapter({ tmux, stateDir: f.home, sessionIdFactory: () => CHILD, ...(sideloadOffReads ? { sideloadOffReads } : {}),
         fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
       vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
-      expect((await adapter.launchHarness(f.binding, { name: "owner@rig" })).ok).toBe(true);
+      expect((await adapter.launchHarness({ ...f.binding, claudeSideload }, { name: "owner@rig" })).ok).toBe(true);
     }
     return settings(f.commands[0]!).permissions.allow as string[];
   };
   const asked: string[] = [];
-  const allow = await launch((nodeId) => { asked.push(nodeId); return reads; });
+  const reader = (nodeId: string) => { asked.push(nodeId); return reads; };
+  // The launch's own value decides, whatever the setting now says.
+  const on = await launch(reader, true);
+  expect(asked).toEqual([]);
+  expect(on.some((rule) => rule.includes("/state/seats/") || rule.endsWith("/skills/**)"))).toBe(false);
+  const allow = await launch(reader, false);
   expect(asked).toEqual(["node"]);
   for (const home of spellings(f.home)) {
     const seat = path.join(home, "state", "seats", "rig", "dev.impl", "claude-code");
@@ -362,7 +368,7 @@ it.each(["fresh", "resume"])("%s: adds the sideload-off skill reads the launch i
   }
   // Another seat's storage isn't named.
   expect(allow.some((rule) => rule.includes("/state/seats/") && !rule.includes("/rig/dev.impl/"))).toBe(false);
-  const without = await launch();
+  const without = await launch(undefined, false);
   expect(without.some((rule) => rule.includes("/state/seats/") || rule.endsWith("/skills/**)"))).toBe(false);
 });
 
@@ -510,12 +516,12 @@ it.each([
   const adapter = new ClaudeCodeAdapter({ tmux: f.tmux, stateDir: f.home, sessionIdFactory: () => CHILD, claudeManagedLaunch: f.claudeManagedLaunch,
     sideloadOffReads: () => reads, fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
   vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
-  expect((await adapter.launchHarness({ ...f.binding, claudeExecutable: "/native/claude", claudeLaunch: continuation },
+  expect((await adapter.launchHarness({ ...f.binding, claudeExecutable: "/native/claude", claudeLaunch: continuation, claudeSideload: false },
     { name: "owner@rig", resumeToken: CHILD })).ok).toBe(true);
   granted(argvOf(f.commands.at(-1)!));
   const resume = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, claudeManagedLaunch: f.claudeManagedLaunch, sideloadOffReads: () => reads });
   vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
   await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "acceptEdits", "node", undefined, undefined, false, true,
-    undefined, undefined, undefined, undefined, "/native/claude", undefined, undefined, continuation);
+    undefined, undefined, undefined, undefined, "/native/claude", undefined, undefined, continuation, undefined, undefined, false);
   granted(argvOf(f.commands.at(-1)!));
 });

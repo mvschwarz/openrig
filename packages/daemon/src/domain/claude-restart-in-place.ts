@@ -48,7 +48,7 @@ import {
 export interface InPlaceClaudeLauncher {
   restartSelections(nodeId: string, executable: string, opts?: { preview?: boolean }): Promise<OwnedSettingSelection>;
   buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string; unsetEnv?: readonly string[] }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }>;
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }>;
   sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
   verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
 }
@@ -360,14 +360,13 @@ export class ClaudeInPlaceRestart {
     // no generation, and the pane's session environment can name an earlier tenure (an account switch's relaunch starts
     // a new one), whose hooks the bridge refuses as a prior occupant's.
     const generation = this.deps.sessionRegistry.currentOccupantTenure(target.seat.nodeId)?.generationUuid ?? null;
-    const binding: NodeBinding = generation ? { ...target.binding, launchGeneration: generation } : target.binding;
+    const binding: NodeBinding = { ...target.binding, ...(generation ? { launchGeneration: generation } : {}), claudeSideload: observed.sideload };
 
     progress.stage = "build";
     // The relaunch runs in the folder the running Claude runs in (Claude keeps conversations per folder): a managed
     // launch's recorded folder only when it is that folder (checked in observe).
     const built = await this.deps.claude.buildRestartCommand({ ...binding, cwd: observed.relaunchCwd }, { resumeToken: launch.resumeToken, executable: launch.executable,
-      args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}),
-      ...(observed.sideload ? {} : { unsetEnv: [CLAUDE_PLUGIN_DIRS_ENV] }) });
+      args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}) });
     if (!built.ok) {
       return { ...report, outcome: "not_started", message: `Nothing was stopped: the restart command couldn't be built: ${built.error}` };
     }

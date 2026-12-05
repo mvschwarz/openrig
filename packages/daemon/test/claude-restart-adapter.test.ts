@@ -84,20 +84,19 @@ describe("buildRestartCommand, classic launch", () => {
 
   // #3245: with launch.claude_sideload off, the relaunch typed into the pane's shell doesn't inherit the plugin folders a
   // launch with the setting on exported there; Claude Code refuses them under managed disableSideloadFlags.
-  it("removes the names it is given from the environment the classic relaunch inherits from the pane's shell", async () => {
+  it("leaves CLAUDE_CODE_PLUGIN_DIRS out of the environment the classic relaunch inherits from the pane's shell, with the setting off", async () => {
     const root = tmpdir(), claude = nodePath.join(root, "claude");
     fs.writeFileSync(claude, '#!/bin/sh\nprintf "%s|%s" "${CLAUDE_CODE_PLUGIN_DIRS-unset}" "$1"\n', { mode: 0o755 });
     const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {} });
-    const run = async (unsetEnv?: string[]) => {
-      const built = await adapter.buildRestartCommand(binding(), { resumeToken: TOKEN, executable: claude, args: ["--model", "opus"], configDir: null,
-        ...(unsetEnv ? { unsetEnv } : {}) });
+    const run = async (claudeSideload: boolean) => {
+      const built = await adapter.buildRestartCommand(binding({ claudeSideload }), { resumeToken: TOKEN, executable: claude, args: ["--model", "opus"], configDir: null });
       if (!built.ok) throw new Error(built.error);
       return { core: built.core, out: execFileSync("/bin/sh", ["-c", built.core], { env: { PATH: process.env.PATH!, CLAUDE_CODE_PLUGIN_DIRS: "/seat/plugin" }, encoding: "utf8" }) };
     };
-    const off = await run(["CLAUDE_CODE_PLUGIN_DIRS"]);
+    const off = await run(false);
     expect(off.core).toContain(`exec /usr/bin/env -u CLAUDE_CODE_PLUGIN_DIRS '${claude}' '--model' 'opus'`);
     expect(off.out).toBe("unset|--model");
-    expect((await run()).out).toBe("/seat/plugin|--model");
+    expect((await run(true)).out).toBe("/seat/plugin|--model");
   });
 
   it("runs through the seat's launch wrapper, resolved on the seat's PATH", async () => {

@@ -42,21 +42,19 @@ describe("launch.claude_sideload", () => {
 describe("a seat's plugin env", () => {
   const dirs = ["/v/openrig-core", "/s/plugin"];
   it("on: the plugin folders follow the seat's own list, as before", () => {
-    expect(seatPluginEnv({ [CLAUDE_PLUGIN_DIRS_ENV]: "/own", KEEP: "1" }, dirs, "claude-code"))
+    expect(seatPluginEnv({ [CLAUDE_PLUGIN_DIRS_ENV]: "/own", KEEP: "1" }, dirs, "claude-code", true))
       .toEqual({ [CLAUDE_PLUGIN_DIRS_ENV]: "/own:/v/openrig-core:/s/plugin", KEEP: "1" });
   });
   it("off: a Claude seat gets none, and its own list is left out; another runtime's env is unchanged", () => {
-    off();
-    expect(seatPluginEnv({ [CLAUDE_PLUGIN_DIRS_ENV]: "/own", KEEP: "1" }, dirs, "claude-code")).toEqual({ KEEP: "1" });
-    expect(seatPluginEnv({ KEEP: "1" }, dirs, "claude-code")).toEqual({ KEEP: "1" });
-    expect(seatPluginEnv({ [CLAUDE_PLUGIN_DIRS_ENV]: "/own" }, [], "codex")).toEqual({ [CLAUDE_PLUGIN_DIRS_ENV]: "/own" });
+    expect(seatPluginEnv({ [CLAUDE_PLUGIN_DIRS_ENV]: "/own", KEEP: "1" }, dirs, "claude-code", false)).toEqual({ KEEP: "1" });
+    expect(seatPluginEnv({ KEEP: "1" }, dirs, "claude-code", false)).toEqual({ KEEP: "1" });
+    expect(seatPluginEnv({ [CLAUDE_PLUGIN_DIRS_ENV]: "/own" }, [], "codex", false)).toEqual({ [CLAUDE_PLUGIN_DIRS_ENV]: "/own" });
   });
 });
 
 describe("what a launch names when the setting is off", () => {
-  const ask = { runtime: "claude-code", coreSelected: true, seatEnv: { [CLAUDE_PLUGIN_DIRS_ENV]: "/own" }, activityHooksSelected: false };
+  const ask = { runtime: "claude-code", sideload: false, coreSelected: true, seatEnv: { [CLAUDE_PLUGIN_DIRS_ENV]: "/own" }, activityHooksSelected: false };
   it("names openrig-core's hooks, a seat left without any activity relay, and the seat's own list", () => {
-    off();
     expect(claudeSideloadOffNotes(ask)).toEqual([
       "claude_sideload_off: openrig-core isn't loaded (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run; its skills are in this seat's skill list instead",
       "claude_sideload_off: this seat's profile doesn't select claude_activity_hooks, and openrig-core's activity relay isn't loaded, so the seat reports no activity",
@@ -66,10 +64,9 @@ describe("what a launch names when the setting is off", () => {
     expect(claudeSideloadOffNotes({ ...ask, seatEnv: {}, activityHooksSelected: true })).toHaveLength(1);
   });
   it("names nothing with the setting on, for another runtime, or for a seat that asked for nothing", () => {
-    expect(claudeSideloadOffNotes(ask)).toEqual([]);
-    off();
+    expect(claudeSideloadOffNotes({ ...ask, sideload: true })).toEqual([]);
     expect(claudeSideloadOffNotes({ ...ask, runtime: "codex" })).toEqual([]);
-    expect(claudeSideloadOffNotes({ runtime: "claude-code", coreSelected: false, seatEnv: {} })).toEqual([]);
+    expect(claudeSideloadOffNotes({ runtime: "claude-code", sideload: false, coreSelected: false, seatEnv: {} })).toEqual([]);
   });
 });
 
@@ -101,11 +98,10 @@ describe("what a seat reads by path when the setting is off", () => {
       db.prepare("INSERT INTO node_startup_context VALUES ('node', ?)").run(JSON.stringify([{ category: "plugin", absolutePath: core }]));
       const seat = seatSkillPaths({ rigId: "rig", logicalId: "dev.impl", runtime: "claude-code" });
       const node = { id: "node", runtime: "claude-code" };
-      expect(sideloadOffSkillReads(node, db, seat, plugins)).toEqual({ files: [], trees: [] });
-      off();
-      expect(sideloadOffSkillReads(node, db, seat, plugins)).toEqual({ files: [seat.catalogPath], trees: [seat.skillsRoot, join(core, "skills")] });
-      expect(sideloadOffSkillReads({ id: "other", runtime: "claude-code" }, db, seat, plugins)).toEqual({ files: [seat.catalogPath], trees: [seat.skillsRoot] });
-      expect(sideloadOffSkillReads({ ...node, runtime: "codex" }, db, seat, plugins)).toEqual({ files: [], trees: [] });
+      expect(sideloadOffSkillReads(node, db, true, seat, plugins)).toEqual({ files: [], trees: [] });
+      expect(sideloadOffSkillReads(node, db, false, seat, plugins)).toEqual({ files: [seat.catalogPath], trees: [seat.skillsRoot, join(core, "skills")] });
+      expect(sideloadOffSkillReads({ id: "other", runtime: "claude-code" }, db, false, seat, plugins)).toEqual({ files: [seat.catalogPath], trees: [seat.skillsRoot] });
+      expect(sideloadOffSkillReads({ ...node, runtime: "codex" }, db, false, seat, plugins)).toEqual({ files: [], trees: [] });
     } finally { db.close(); }
   });
 });
@@ -131,23 +127,21 @@ describe("a seat's launch additions when the setting is off", () => {
   it("passes the prompt file and plugin channels, and names the agent and plugin folder it leaves off", () => {
     const db = seat();
     try {
-      const on = seatLaunchAdditionsForLaunch(db, "node");
+      const on = seatLaunchAdditionsForLaunch(db, "node", true);
       expect(on.additions).toMatchObject({ agent: "openrig:helper", pluginChannels: ["plugin:chat@approved"] });
       expect(on.additions!.pluginDirs).toHaveLength(1);
       expect(on.refused).toEqual([]);
-      off();
-      const launch = seatLaunchAdditionsForLaunch(db, "node");
+      const launch = seatLaunchAdditionsForLaunch(db, "node", false);
       expect(launch.additions).toEqual({ pluginDirs: [], appendSystemPromptFile: on.additions!.appendSystemPromptFile, pluginChannels: ["plugin:chat@approved"] });
       expect(launch.refused).toEqual([
         "the agent openrig:helper: launch.claude_sideload is off, and it loads through a plugin folder (CLAUDE_CODE_PLUGIN_DIRS)",
         `the plugin folder ${on.additions!.pluginDirs[0]}: launch.claude_sideload is off, and it loads through a plugin folder (CLAUDE_CODE_PLUGIN_DIRS)`,
       ]);
-      // The seat's view says the same as its launch.
+      // The seat's view says the same as its launch; on its own it reads the setting.
+      off();
       expect(seatLaunchAdditionsReport(seatSkillPaths({ rigId: "rig", logicalId: "dev.impl", runtime: "claude-code" })))
         .toMatchObject({ pluginDirs: [], pluginChannels: ["plugin:chat@approved"], refused: launch.refused });
       expect(seatLaunchAdditionsReport(seatSkillPaths({ rigId: "rig", logicalId: "dev.impl", runtime: "claude-code" }))).not.toHaveProperty("agent");
-      // An export carries what the seat asked for, whatever this machine's setting.
-      expect(seatLaunchAdditionsForLaunch(db, "node", true).additions).toEqual(on.additions);
     } finally { db.close(); }
   });
 });
@@ -228,11 +222,10 @@ describe("a Claude seat's skill list when the setting is off", () => {
       writeFileSync(join(core, ".claude-plugin", "plugin.json"), "{}");
       db.prepare("INSERT INTO node_startup_context VALUES ('node', ?)").run(JSON.stringify([{ category: "plugin", absolutePath: core }]));
       const node = { id: "node", runtime: "claude-code" };
-      expect(sideloadOffExtraSkillsRoots(node, db, undefined, plugins)).toEqual([]);
-      off();
-      expect(sideloadOffExtraSkillsRoots(node, db, undefined, plugins)).toEqual([join(core, "skills")]);
-      expect(sideloadOffExtraSkillsRoots({ id: "other", runtime: "claude-code" }, db, undefined, plugins)).toEqual([]);
-      expect(sideloadOffExtraSkillsRoots({ ...node, runtime: "codex" }, db, undefined, plugins)).toEqual([]);
+      expect(sideloadOffExtraSkillsRoots(node, db, true, undefined, plugins)).toEqual([]);
+      expect(sideloadOffExtraSkillsRoots(node, db, false, undefined, plugins)).toEqual([join(core, "skills")]);
+      expect(sideloadOffExtraSkillsRoots({ id: "other", runtime: "claude-code" }, db, false, undefined, plugins)).toEqual([]);
+      expect(sideloadOffExtraSkillsRoots({ ...node, runtime: "codex" }, db, false, undefined, plugins)).toEqual([]);
     } finally { db.close(); }
   });
 });

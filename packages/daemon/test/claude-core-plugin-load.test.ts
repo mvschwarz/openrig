@@ -131,11 +131,9 @@ describe("which Claude seats load the vendored plugin", () => {
     const db = new Database(":memory:");
     try {
       const node = { id: "n", runtime: "claude-code" };
-      await sideloadOff(() => {
-        expect(seatCorePluginDir(node, db, [vendored], pluginsDir)).toBeUndefined();
-        expect(seatCorePluginSelection(node, db, [vendored], pluginsDir)).toBe(vendored);
-      });
-      expect(seatCorePluginDir(node, db, [vendored], pluginsDir)).toBe(vendored);
+      expect(seatCorePluginDir(node, db, false, [vendored], pluginsDir)).toBeUndefined();
+      expect(seatCorePluginSelection(node, db, [vendored], pluginsDir)).toBe(vendored);
+      expect(seatCorePluginDir(node, db, true, [vendored], pluginsDir)).toBe(vendored);
     } finally { db.close(); }
   });
 
@@ -179,17 +177,17 @@ describe("which Claude seats load the vendored plugin", () => {
     const db = createFullTestDb();
     try {
       const claude = { id: "n", runtime: "claude-code" };
-      expect(seatCorePluginDir(claude, db, [vendored], pluginsDir)).toBe(vendored);
+      expect(seatCorePluginDir(claude, db, true, [vendored], pluginsDir)).toBe(vendored);
       // A path that spells the same folder differently, and a symlink to it, are the same plugin.
-      expect(seatCorePluginDir(claude, db, [`${pluginsDir}/./openrig-core/`], pluginsDir)).toBe(vendored);
+      expect(seatCorePluginDir(claude, db, true, [`${pluginsDir}/./openrig-core/`], pluginsDir)).toBe(vendored);
       symlinkSync(vendored, join(root, "alias"));
-      expect(seatCorePluginDir(claude, db, [join(root, "alias")], pluginsDir)).toBe(vendored);
+      expect(seatCorePluginDir(claude, db, true, [join(root, "alias")], pluginsDir)).toBe(vendored);
       // Another plugin, even one called openrig-core somewhere else, is not the shipped one.
-      expect(seatCorePluginDir(claude, db, [join(root, "other", "openrig-core")], pluginsDir)).toBeUndefined();
-      expect(seatCorePluginDir(claude, db, [], pluginsDir)).toBeUndefined();
-      expect(seatCorePluginDir({ id: "n", runtime: "codex" }, db, [vendored], pluginsDir)).toBeUndefined();
-      expect(seatCorePluginDir({ id: "n", runtime: null }, db, [vendored], pluginsDir)).toBeUndefined();
-      expect(seatCorePluginDir(claude, db, [vendored], join(root, "nowhere"))).toBeUndefined();
+      expect(seatCorePluginDir(claude, db, true, [join(root, "other", "openrig-core")], pluginsDir)).toBeUndefined();
+      expect(seatCorePluginDir(claude, db, true, [], pluginsDir)).toBeUndefined();
+      expect(seatCorePluginDir({ id: "n", runtime: "codex" }, db, true, [vendored], pluginsDir)).toBeUndefined();
+      expect(seatCorePluginDir({ id: "n", runtime: null }, db, true, [vendored], pluginsDir)).toBeUndefined();
+      expect(seatCorePluginDir(claude, db, true, [vendored], join(root, "nowhere"))).toBeUndefined();
     } finally {
       db.close();
     }
@@ -208,7 +206,7 @@ describe("which Claude seats load the vendored plugin", () => {
       save(ids[1]!, JSON.stringify([{ category: "plugin", absolutePath: "/elsewhere" }, { category: "runtime_resource", absolutePath: vendored }]));
       save(ids[2]!, "[]");
       save(ids[4]!, "{ not json");
-      const pick = (id: string) => seatCorePluginDir({ id, runtime: "claude-code" }, db, undefined, pluginsDir);
+      const pick = (id: string) => seatCorePluginDir({ id, runtime: "claude-code" }, db, true, undefined, pluginsDir);
       expect(pick(ids[0]!)).toBe(vendored);
       expect(pick(ids[1]!)).toBeUndefined();
       expect(pick(ids[2]!)).toBeUndefined();
@@ -235,9 +233,9 @@ describe("which Claude seats load the vendored plugin", () => {
         db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'claude-code')").run(nodeId, JSON.stringify([entry]));
       save(underHome!, { category: "plugin", resourcePath: "openrig-home:plugins/openrig-core", absolutePath: "/old-home/.openrig/plugins/openrig-core" });
       save(ownPath!, { category: "plugin", resourcePath: "/old-home/.openrig/plugins/openrig-core", absolutePath: "/old-home/.openrig/plugins/openrig-core" });
-      expect(seatCorePluginDir({ id: underHome!, runtime: "claude-code" }, db, undefined, pluginsDir)).toBe(vendored);
+      expect(seatCorePluginDir({ id: underHome!, runtime: "claude-code" }, db, true, undefined, pluginsDir)).toBe(vendored);
       expect(persistedPluginPaths(db, underHome!, root)).toEqual([vendored]);
-      expect(seatCorePluginDir({ id: ownPath!, runtime: "claude-code" }, db, undefined, pluginsDir)).toBeUndefined();
+      expect(seatCorePluginDir({ id: ownPath!, runtime: "claude-code" }, db, true, undefined, pluginsDir)).toBeUndefined();
       expect(pluginPathsOf([{ category: "plugin", resourcePath: "openrig-home:plugins/openrig-core", absolutePath: "/old-home/.openrig/plugins/openrig-core" }], "/new-home/.openrig"))
         .toEqual(["/new-home/.openrig/plugins/openrig-core"]);
     } finally {
@@ -355,7 +353,8 @@ describe("#3245 rig up with launch.claude_sideload off", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("starts a seat that selected openrig-core without plugin folders, sends it a list naming the plugin's skills, and names its hooks", async () => {
+  // The launch reads the setting once, when its terminal is created: one turned back on during the launch changes nothing in it.
+  it.each([["off for the whole launch", false], ["turned back on once the terminal exists", true]] as const)("starts a seat that selected openrig-core without plugin folders, sends it a list naming the plugin's skills, and names its hooks: %s", async (_label, turnedOn) => {
     const RIG_ROOT = "/project/rigs/my-rig";
     const { pluginsDir, vendored } = vendoredPlugins(root);
     mkdirSync(join(vendored, "skills", "refocusing"), { recursive: true });
@@ -370,6 +369,12 @@ describe("#3245 rig up with launch.claude_sideload off", () => {
       const rigRepo = new RigRepository(db);
       const created: Array<{ name: string; env: Record<string, string> | undefined }> = [];
       const tmux = fakeTmux(created);
+      if (turnedOn) {
+        const create = tmux.createSession.bind(tmux);
+        tmux.createSession = (async (...args: Parameters<typeof create>) => {
+          try { return await create(...args); } finally { delete process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"]; }
+        }) as typeof tmux.createSession;
+      }
       const sessionRegistry = new SessionRegistry(db);
       const eventBus = new EventBus(db);
       const adapter: RuntimeAdapter = {
@@ -387,6 +392,7 @@ describe("#3245 rig up with launch.claude_sideload off", () => {
       const result = await sideloadOff(() => inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT));
       expect(result.ok, JSON.stringify(result)).toBe(true);
       expect(created[0]!.env).not.toHaveProperty(PLUGIN_ENV);
+      expect(vi.mocked(adapter.launchHarness).mock.calls[0]![0]).toMatchObject({ claudeSideload: false });
       expect(JSON.stringify(result)).toContain("claude_sideload_off: openrig-core isn't loaded (launch.claude_sideload is off)");
       const sentFiles = vi.mocked(adapter.deliverStartup).mock.calls.flatMap(([f]) => f);
       const list = sentFiles.find((f) => f.path === "openrig-seat-skills.md");
@@ -1082,7 +1088,8 @@ printf '{"PLUGIN_DIRS":"%s","LEAKED":"%s","PROJECT":"%s","NODE":"%s"}' "\${CLAUD
     return { managed, run, vendored, seatSkillDir };
   }
   const target = { nodeId: "node", session: "seat@rig", pane: "%1" };
-  const launch = async (f: ReturnType<typeof fixture>) => (await f.managed.prepare(target, "auto")).command(["--permission-mode", "auto"]);
+  const launch = async (f: ReturnType<typeof fixture>, claudeSideload?: boolean) =>
+    (await f.managed.prepare({ ...target, ...(claudeSideload !== undefined ? { claudeSideload } : {}) }, "auto")).command(["--permission-mode", "auto"]);
 
   it("gives a seat that selected the plugin the vendored plugin from its pane, and nothing else the pane holds", async () => {
     const vendored = "/v/plugins/openrig-core";
@@ -1093,10 +1100,13 @@ printf '{"PLUGIN_DIRS":"%s","LEAKED":"%s","PROJECT":"%s","NODE":"%s"}' "\${CLAUD
     expect(seen).toEqual({ PLUGIN_DIRS: vendored, LEAKED: "absent", PROJECT: "absent", NODE: "absent" });
   });
 
-  it("#3245: forwards no plugin folder with launch.claude_sideload off, whatever the pane holds", async () => {
+  it("#3245: forwards no plugin folder for a launch with launch.claude_sideload off, whatever the pane holds", async () => {
     const f = fixture({ memberEnv: { [PLUGIN_ENV]: OWN_LIST }, sessionKeys: PLUGIN_ENV, saved: ["vendored"], seatSkills: true });
-    const seen = await sideloadOff(async () => f.run(await launch(f), { [PLUGIN_ENV]: `${OWN_LIST}:${f.vendored}` }));
+    const seen = await f.run(await launch(f, false), { [PLUGIN_ENV]: `${OWN_LIST}:${f.vendored}` });
     expect(seen).toEqual({ PLUGIN_DIRS: "absent", LEAKED: "absent", PROJECT: "absent", NODE: "absent" });
+    // The launch's own value decides, whatever the setting says by the time it runs.
+    const on = await sideloadOff(async () => f.run(await launch(f, true), { [PLUGIN_ENV]: `${OWN_LIST}:${f.vendored}` }));
+    expect(on.PLUGIN_DIRS).toBe(`${OWN_LIST}:${f.vendored}`);
   });
 
   it("gives a seat that declared its own list the composed list, once", async () => {

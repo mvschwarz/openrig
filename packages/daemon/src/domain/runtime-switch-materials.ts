@@ -15,7 +15,7 @@ import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry } from "./builtin-startup-files.js";
 import { ensureSeatSkillPlugin, seatCatalogKeptNote, seatRouterKeptNote, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, writeSeatSkillRouter, type SeatSkillPaths } from "./seat-skill-storage.js";
 import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
-import { claudeSideloadEnabled, selectedCorePluginDir, vendoredCorePluginDir } from "./claude-core-plugin-env.js";
+import { selectedCorePluginDir, vendoredCorePluginDir } from "./claude-core-plugin-env.js";
 import { readSeatEffort } from "./seat-effort.js";
 import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
 
@@ -44,6 +44,8 @@ export interface RuntimeSwitchMaterials {
   seatSkills: SeatSkillPaths;
   /** Plugin paths the target's resolved spec selects (what decides its openrig-core plugin, as at launch). */
   pluginPaths: string[];
+  /** #3245: `launch.claude_sideload` as the switch read it (its input). */
+  claudeSideload: boolean;
   /** Startup text the successor reads as part of its first turn (its identity first, then send_text files and actions). */
   firstTurn: string;
   /** Startup slash commands a switch does not run, named in the preview. */
@@ -60,6 +62,8 @@ export interface RuntimeSwitchMaterialsInput {
   rigName: string;
   canonicalSession: string;
   runtime: SwitchRuntime;
+  /** #3245: `launch.claude_sideload` as the switch read it, for its plan and its successor's launch. */
+  claudeSideload: boolean;
   explicit: { model?: string; effort?: string; codexConfigProfile?: string };
   saved: ParsedStartupContext | null;
   claudeManagedBlockFile?: ClaudeManagedBlockFile;
@@ -152,7 +156,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
     && file.absolutePath !== sourceSeat?.catalogPath && !(file.deliveryHint === "guidance_merge" && projectedGuidance.has(file.absolutePath)));
   const delivered = filterProtectedProjections(neutral, plan).delivered;
   // #3245: a Claude target launched with launch.claude_sideload off reads its skills from the same catalog.
-  const sendsCatalog = runtime === "codex" || (runtime === "claude-code" && !claudeSideloadEnabled());
+  const sendsCatalog = runtime === "codex" || (runtime === "claude-code" && !input.claudeSideload);
   const files: ResolvedStartupFile[] = [...delivered, pointer, ...(sendsCatalog ? [{
     path: "openrig-seat-skills.md", absolutePath: seatSkills.catalogPath, ownerRoot: seatSkills.root,
     deliveryHint: "send_text" as const, required: false, appliesOn: ["fresh_start", "restore"] as ("fresh_start" | "restore")[],
@@ -191,7 +195,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   }
 
   return {
-    settings, dropped, resolvedSpec, plan, files, actions, seatSkills, pluginPaths, notRun, warnings,
+    settings, dropped, resolvedSpec, plan, files, actions, seatSkills, pluginPaths, claudeSideload: input.claudeSideload, notRun, warnings,
     get firstTurn() {
       const texts = postLaunch.flatMap((file) => {
         try { return [`--- Seat material: ${file.path} ---\n${fsOps.readFile(file.absolutePath)}`]; }
