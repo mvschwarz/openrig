@@ -4,6 +4,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { fleetRuns } from "../src/domain/claude-fleet-restart.js";
+import { fleetDeps } from "../src/routes/seat.js";
 
 describe("fleet restart routes (#3766)", () => {
   let db: Database.Database;
@@ -56,6 +57,22 @@ describe("fleet restart routes (#3766)", () => {
     }
     const unknown = await request("GET", "restart-fleet/fleet-20261205000000-abcdef");
     expect([unknown.status, unknown.body.code]).toEqual([404, "unknown_run"]);
-    expect(unknown.body.message).toContain("didn't survive it");
+    expect(unknown.body.message).toContain("restarted since, or the run is older than the last ones it keeps");
+  });
+
+  it("the readiness adapter: one observation, no draft allowed; the pane alone only under the lease", async () => {
+    const asks: Array<{ session: string; opts: Record<string, unknown> }> = [];
+    const answers = [{ ok: true }, { ok: false, activity: { state: "needs_input" }, error: "a draft in the pane" }];
+    const transport = { waitUntilIdle: async (session: string, _ms: number, _signal: unknown, opts: Record<string, unknown>) => {
+      asks.push({ session, opts }); return answers.shift(); } };
+    const setup = createTestApp(db);
+    const values: Record<string, unknown> = { rigRepo: setup.rigRepo, eventBus: setup.eventBus, sessionRegistry: setup.sessionRegistry, sessionTransport: transport };
+    const deps = fleetDeps({ get: (key: never) => values[key as string] });
+    expect(await deps.readiness!("dev-claude@alpha", { paneOnly: false })).toEqual({ state: "idle", detail: "idle" });
+    expect(await deps.readiness!("dev-claude@alpha", { paneOnly: true })).toEqual({ state: "needs_input", detail: "a draft in the pane" });
+    expect(asks).toEqual([
+      { session: "dev-claude@alpha", opts: { singleObservation: true } },
+      { session: "dev-claude@alpha", opts: { singleObservation: true, readinessFromPaneOnly: true } },
+    ]);
   });
 });

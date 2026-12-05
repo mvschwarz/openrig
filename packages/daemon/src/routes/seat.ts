@@ -844,7 +844,7 @@ seatRoutes.get("/restart-fleet/:handle", (c) => {
   const handle = c.req.param("handle")!;
   const run = fleetRuns.view(handle) ?? reconstructFleetRun((c.get("rigRepo" as never) as RigRepository).db, handle);
   return run ? c.json({ ok: true, run })
-    : c.json({ ok: false, code: "unknown_run", message: `This daemon holds no run ${handle}, and no seat's restart journal names it. If the daemon restarted, the results of seats that weren't restarted didn't survive it.` }, 404);
+    : c.json({ ok: false, code: "unknown_run", message: `This daemon holds no run ${handle}, and no seat's restart journal names it. If the daemon restarted since, or the run is older than the last ones it keeps, the results of seats that weren't restarted aren't known.` }, 404);
 });
 
 seatRoutes.post("/restart-fleet-cancel", async (c) => {

@@ -1249,20 +1249,32 @@ The plan ends with a digest. Apply exactly that plan with it:
 ```sh
 rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800
 rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800 --apply <digest> --reason "pick up Claude 2.1.301"
-rig seat restart --follow <handle> --keep-conversation
-rig seat restart --cancel <handle> --keep-conversation
+rig seat restart --follow <handle>
+rig seat restart --cancel <handle>
 ```
+
+Following and cancelling restart nothing, so they don't take `--keep-conversation`; every other form does.
 
 - **The run.** The daemon accepts the run at once and returns a handle. The command then follows the run, printing
   each seat's result as it lands. Ctrl-C ends the following, not the run; `--detach` returns the handle without
   following.
 - **One seat at a time.** Each seat is restarted as `rig seat restart <seat> --keep-conversation` restarts it: pinned
   to its node, checked against its own plan's fingerprint under its lifecycle lease, and verified afterwards. Its
-  restart journal (`lastRestart`) carries the run's handle and the reason.
+  restart events carry the run's handle and the reason, and the seat's plan shows the result as `lastRestart`, naming
+  the run.
 - **Changed plans and outcomes.** A plan that changed since it was shown restarts nothing and is shown again. An
   `incomplete` or `native_unknown` result is reported with its recovery, and the run carries on with the other seats.
-  Nothing is retried.
+  An error in one seat's restart is reported as that seat's `native_unknown`, with its own `--plan` to read before
+  acting. Nothing is retried.
+- **Passing refusals.** A seat refused for a passing reason (`restart_in_progress`, `tmux_probe_failed`) when planned
+  or when applied changes the digest, so the run restarts nothing and shows the plan again. The run holds only the
+  digest, not the fingerprint each seat was shown, so it never restarts a seat it can't match to the plan you saw.
+- **A name that reaches another seat too** (`seat_name_shared`): the row says no single-seat command reaches that seat
+  now, rather than printing one that would reach another.
 - **Two runs.** A second run waits for the first. Applying the same digest again follows the run already accepted.
+- **A lost reply.** If the apply's answer is lost, the command asks the daemon once, read-only, for the runs it holds,
+  and follows the one with this digest. It never applies again. With no such run, the run wasn't accepted or has
+  already ended: the plan's `lastRestart` rows name the run that restarted each seat.
 - **`--wait-for-idle <seconds>`** (give it to the plan and the apply alike; it is part of the digest) restarts only
   seats confirmed idle. It passes over busy seats and returns to them until one deadline for the whole run. Each
   seat's pane is read once more under its lease before anything stops. Text typed after that reading isn't seen.
@@ -1271,9 +1283,10 @@ rig seat restart --cancel <handle> --keep-conversation
 - **`--plan`** may be given to the plan form. Beside `--apply` or `--cancel` it is refused, so a command that reads
   as a preview never acts.
 
-The run lives in the daemon's memory. After a daemon restart, `--follow <handle>` rebuilds what the seats' journals
-show: the seats it restarted. The results of seats it didn't restart, and the live progress, don't survive the
-daemon restart, and nothing resumes by itself.
+The run lives in the daemon's memory, which keeps the last 20 ended runs. For a run it no longer holds (the daemon
+restarted, or the run is older than those 20), `--follow <handle>` rebuilds what the seats' journals show: the seats
+it restarted. The results of seats it didn't restart, and the live progress, aren't known then, and nothing resumes by
+itself.
 
 Exit codes:
 - 0: every seat ended restarted, nothing to change, not running or not included;

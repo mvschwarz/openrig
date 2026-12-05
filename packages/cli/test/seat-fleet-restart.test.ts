@@ -66,7 +66,8 @@ const plan = {
   digest: "abc123def456", selection: "Claude Code only, in alpha", waitForIdle: null,
   rows: [
     { seat: "a@alpha", rigName: "alpha", verdict: "would_restart", reasons: ["version 2.1.1 → 2.1.5"], unknown: [], refusal: null,
-      versions: { runningBefore: "2.1.1", target: "2.1.5" }, activity: { state: "working" }, readiness: null, childProcesses: [], singleSeatCommand: "x" },
+      versions: { runningBefore: "2.1.1", target: "2.1.5" }, activity: { state: "working" }, readiness: null, childProcesses: [], singleSeatCommand: "x",
+      lastRestart: { outcome: "restarted", finishedAt: "t", fleetRun: "fleet-0" } },
     { seat: "me@alpha", rigName: "alpha", verdict: "not_included", reasons: [], unknown: [], refusal: null, versions: null, activity: null,
       readiness: null, childProcesses: [], singleSeatCommand: "rig seat restart me@alpha --keep-conversation --reason <text>" },
   ],
@@ -87,7 +88,7 @@ describe("rig seat restart, fleet form (#3766)", () => {
     const { out, exitCode } = await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "--rig", "alpha", "--keep-conversation"]));
     expect(d.calls).toEqual([{ method: "post", path: "/api/seat/restart-fleet-plan", body: { rigs: ["alpha"], allRigs: false, caller: "me@alpha" } }]);
     expect(out).toContain("digest abc123def456: Claude Code only, in alpha");
-    expect(out).toContain("a@alpha  would restart: version 2.1.1 → 2.1.5  [activity working]");
+    expect(out).toContain("a@alpha  would restart: version 2.1.1 → 2.1.5  [activity working, last restart restarted in run fleet-0]");
     expect(out).toContain("not included: runs this command; on its own: rig seat restart me@alpha --keep-conversation");
     expect(out).toContain("--wait-for-idle 1800");
     expect(exitCode).toBeUndefined();
@@ -116,7 +117,7 @@ describe("rig seat restart, fleet form (#3766)", () => {
     const { out, exitCode } = await capture(() => runFleetRestart({ rig: ["alpha"], apply: "abc123def456", reason: "update" }, { client: d.client, caller: null, pollMs: 1 }));
     expect(d.calls[0]).toEqual({ method: "post", path: "/api/seat/restart-fleet", body: { rigs: ["alpha"], allRigs: false, digest: "abc123def456", reason: "update" } });
     expect(out).toContain("Accepted as run fleet-1.");
-    expect(out).toContain("Ctrl-C ends the following, not the run");
+    expect(out).toContain("Ctrl-C ends the following, not the run. Follow again: rig seat restart --follow fleet-1. Cancel: rig seat restart --cancel fleet-1.");
     expect(out).toContain("a@alpha: restarted (2.1.1 → 2.1.5); cutover verified, conversation same.");
     expect(out).toContain("Run fleet-1 completed");
     expect(exitCode).toBe(0);
@@ -143,7 +144,7 @@ describe("rig seat restart, fleet form (#3766)", () => {
     expect(exitCode).toBeUndefined();
   });
 
-  it("a lost reply to the apply says not to apply again, and doesn't resend it", async () => {
+  it("a lost reply to the apply, with the daemon not answering after: says not to apply again, and doesn't resend it", async () => {
     const d = daemon({ "/api/seat/restart-fleet": [new DaemonTimeoutError("timeout")] });
     const { err, exitCode } = await capture(() => runFleetRestart({ rig: ["alpha"], apply: "abc123def456", reason: "update" }, { client: d.client, caller: null }));
     expect(err).toContain("may have been accepted");
@@ -152,10 +153,57 @@ describe("rig seat restart, fleet form (#3766)", () => {
     expect(exitCode).toBe(1);
   });
 
-  it("cancel posts the run it names", async () => {
-    const d = daemon({ "/api/seat/restart-fleet-cancel": [{ status: 200, data: { ok: true, run: { handle: "fleet-1", message: "Cancel requested." } } }] });
-    await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "--cancel", "fleet-1", "--keep-conversation"]));
+  it("a lost reply to the apply follows the run the daemon holds for this digest; it never applies again", async () => {
+    const d = daemon({
+      "/api/seat/restart-fleet": [new DaemonTimeoutError("timeout")],
+      "/api/seat/restart-fleet-plan": [{ status: 200, data: { ok: true, plan: { ...plan, runs: [
+        { handle: "fleet-other", digest: "000000000000", state: "running" }, { handle: "fleet-1", digest: "abc123def456", state: "waiting" }] } } }],
+      "/api/seat/restart-fleet/fleet-1": [run("ended", [{ seat: "a@alpha", kind: "restarted", detail: "Restarted." }])],
+    });
+    const { out, exitCode } = await capture(() => runFleetRestart({ rig: ["alpha"], apply: "abc123def456", reason: "update" }, { client: d.client, caller: null, pollMs: 1 }));
+    expect(d.calls.map((c) => [c.method, c.path])).toEqual([
+      ["post", "/api/seat/restart-fleet"], ["post", "/api/seat/restart-fleet-plan"], ["get", "/api/seat/restart-fleet/fleet-1"]]);
+    expect(d.calls[1]!.body).toEqual({ rigs: ["alpha"], allRigs: false });
+    expect(out).toContain("holds run fleet-1 for this plan (waiting); following it, not applying again");
+    expect(out).toContain("Run fleet-1 completed");
+    expect(exitCode).toBe(0);
+  });
+
+  it("a lost reply to the apply, and no run for this digest: it may have ended, and how to check", async () => {
+    const d = daemon({
+      "/api/seat/restart-fleet": [new DaemonTimeoutError("timeout")],
+      "/api/seat/restart-fleet-plan": [{ status: 200, data: { ok: true, plan: { ...plan, runs: [{ handle: "fleet-other", digest: "000000000000", state: "running" }] } } }],
+    });
+    const { err, exitCode } = await capture(() => runFleetRestart({ rig: ["alpha"], apply: "abc123def456", reason: "update" }, { client: d.client, caller: null, pollMs: 1 }));
+    expect(err).toContain("Don't apply again");
+    expect(err).toContain("it wasn't accepted, or it has already ended");
+    expect(err).toContain("rig seat restart --follow <handle>");
+    expect(d.calls.filter((c) => c.path === "/api/seat/restart-fleet")).toHaveLength(1);
+    expect(d.calls.some((c) => c.method === "get")).toBe(false);
+    expect(exitCode).toBe(1);
+  });
+
+  it("following with the daemon down says the following was lost and how to follow again", async () => {
+    const d = daemon({ "/api/seat/restart-fleet/fleet-1": [new Error("connect ECONNREFUSED 127.0.0.1:7433")] });
+    const { err, exitCode } = await capture(() => runFleetRestart({ follow: "fleet-1" }, { client: d.client, caller: null, pollMs: 1 }));
+    expect(err).toContain("Lost the daemon while following run fleet-1");
+    expect(err).toContain("Follow again: rig seat restart --follow fleet-1");
+    expect(exitCode).toBe(1);
+  });
+
+  it("cancel posts the run it names; follow and cancel need no --keep-conversation, every other form does", async () => {
+    const d = daemon({ "/api/seat/restart-fleet-cancel": [{ status: 200, data: { ok: true, run: { handle: "fleet-1", message: "Cancel requested." } } }],
+      "/api/seat/restart-fleet/fleet-1": [run("ended", [])] });
+    await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "--cancel", "fleet-1"]));
     expect(d.calls.map((c) => c.body)).toEqual([{ handle: "fleet-1" }]);
+    const followed = await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "--follow", "fleet-1"]));
+    expect(followed.out).toContain("Run fleet-1 completed");
+    for (const args of [["dev@r", "--plan"], ["dev@r", "--reason", "r"], ["--rig", "alpha"], ["--rig", "alpha", "--apply", "abc123def456", "--reason", "r"]]) {
+      const refused = await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", ...args]));
+      expect(refused, args.join(" ")).toMatchObject({ exitCode: 1 });
+      expect(refused.err).toContain("rig seat restart takes --keep-conversation");
+    }
+    expect(d.calls.map((c) => c.path)).toEqual(["/api/seat/restart-fleet-cancel", "/api/seat/restart-fleet/fleet-1"]);
   });
 
   // The team permission hook allows a lifecycle command carrying its read flag, giving each option it doesn't list a

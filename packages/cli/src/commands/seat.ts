@@ -1963,7 +1963,7 @@ Examples:
   cmd
     .command("restart")
     .argument("[seat]", "Canonical session name or logical seat ref (omit with --rig or --all-rigs for the fleet form)")
-    .requiredOption("--keep-conversation", "Resume the seat's own conversation in its own pane; never a fresh launch or fork")
+    .option("--keep-conversation", "Resume the seat's own conversation in its own pane; never a fresh launch or fork (required, except with --follow or --cancel)")
     .option("--reason <text>", "Audit reason (required when executing)")
     .option("--plan", "Run every check and show what a restart would keep; nothing is stopped or restarted")
     .option("--verify", "With --keep-conversation: re-read the last restart's evidence, restarting nothing (Codex: after a real tool-using turn, check whether the restarted seat can be reported as moved)")
@@ -2072,10 +2072,11 @@ with its own single-seat command). Nothing is stopped; the plan ends with a dige
              shown and not refused, as for one seat.
   --follow <handle>, --cancel <handle>
              follow a run again, or start no further seat (a restart under way
-             finishes). Ctrl-C ends only the following.
+             finishes). Ctrl-C ends only the following. These two restart
+             nothing, so they don't need --keep-conversation.
 The run lives in the daemon's memory: results of seats that weren't restarted and
 the live progress don't survive a daemon restart; a restarted seat's result stays
-in its own journal (lastRestart), marked with the run's handle. Nothing resumes or
+in its own journal: its plan shows it as lastRestart, naming the run. Nothing resumes or
 retries by itself. Exit 0 when every seat ends restarted, nothing_to_change, not
 running or not included; 1 otherwise; 2 when tmux or the daemon fails.
 Examples:
@@ -2086,8 +2087,17 @@ Examples:
   rig seat restart dev.impl --keep-conversation --verify --expect-account me@example.com
   rig seat restart dev-claude@my-rig --keep-conversation --reason "pick up the new Claude"
   rig seat restart dev-claude@my-rig --keep-conversation --verify`)
-    .action(async (seat: string | undefined, opts: { keepConversation: boolean; reason?: string; plan?: boolean; verify?: boolean; restartAnyway?: boolean; expectAccount?: string; operator?: string; host?: string; json?: boolean }
+    .action(async (seat: string | undefined, opts: { keepConversation?: boolean; reason?: string; plan?: boolean; verify?: boolean; restartAnyway?: boolean; expectAccount?: string; operator?: string; host?: string; json?: boolean }
       & FleetCliOptions) => {
+      // Every restart says it keeps the conversation; following or cancelling a fleet run restarts nothing.
+      if (!opts.keepConversation && opts.follow === undefined && opts.cancel === undefined) {
+        const error = { ok: false, code: "invalid_options",
+          message: "rig seat restart takes --keep-conversation: it resumes the seat's own conversation in its own pane. Only --follow and --cancel go without it." };
+        if (opts.json) console.log(JSON.stringify(error, null, 2));
+        else console.error(error.message);
+        process.exitCode = 1;
+        return;
+      }
       const fleet = opts.rig !== undefined || opts.allRigs || opts.runtime !== undefined || opts.waitForIdle !== undefined || opts.apply !== undefined
         || opts.follow !== undefined || opts.cancel !== undefined || opts.detach;
       if (fleet || seat === undefined) {
@@ -2573,8 +2583,8 @@ function printRestartReport(data: Record<string, unknown>): void {
   if (account.startupGate) console.log(`Codex startup gate${account.startupGateKind ? ` (${account.startupGateKind})` : ""}: ${account.startupGate}`);
   const stale = data["staleRestart"] as { startedAt: string; detail: string } | undefined;
   if (stale) console.log(`Stale restart from ${stale.startedAt}: ${stale.detail}`);
-  const last = data["lastRestart"] as { outcome: string; finishedAt: string } | undefined;
-  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}.`);
+  const last = data["lastRestart"] as { outcome: string; finishedAt: string; fleetRun?: string } | undefined;
+  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}${last.fleetRun ? `, in fleet run ${last.fleetRun}` : ""}.`);
   const held = data["paneHeld"] as { detail: string } | undefined;
   if (held) console.log(`Pane held (remain-on-exit on): ${held.detail}`);
   const seen = data["observedAfterStop"] as { detail: string } | undefined;
@@ -2623,8 +2633,8 @@ function printClaudeRestartReport(data: Record<string, unknown>): void {
   if (children.length > 0) console.log(`Child processes (stopped with Claude): ${children.map((child) => `${child.name} ${child.pid}`).join(", ")}.`);
   const stale = data["staleRestart"] as { startedAt: string; detail: string } | undefined;
   if (stale) console.log(`Stale restart from ${stale.startedAt}: ${stale.detail}`);
-  const last = data["lastRestart"] as { outcome: string; finishedAt: string } | undefined;
-  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}.`);
+  const last = data["lastRestart"] as { outcome: string; finishedAt: string; fleetRun?: string } | undefined;
+  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}${last.fleetRun ? `, in fleet run ${last.fleetRun}` : ""}.`);
   const held = data["paneHeld"] as { detail: string } | undefined;
   if (held) console.log(`Pane held (remain-on-exit on): ${held.detail}`);
   const stop = data["stop"] as { path: string; detail: string } | undefined;

@@ -18,6 +18,8 @@ interface Seat {
   activity?: string;
   /** Held until released: a restart under way. */
   hold?: Promise<void>;
+  /** The restart (not the plan) throws this. */
+  throws?: string;
 }
 
 describe("fleet restart (#3766)", () => {
@@ -62,6 +64,7 @@ describe("fleet restart (#3766)", () => {
         if (input.plan) return report as never;
         calls.push({ seat: input.seatRef, ...(input.fleetRun ? { fleetRun: input.fleetRun } : {}), idleCheck: !!input.idleCheck, fingerprint: input.fingerprint ?? null });
         if (input.fingerprint !== seat.fingerprint) return { ok: false, code: "plan_changed", message: "changed" } as never;
+        if (seat.throws) throw new Error(seat.throws);
         if (input.idleCheck) {
           const check = await input.idleCheck();
           if (!check.idle) return { ok: false, code: "not_idle", message: "not idle" } as never;
@@ -286,8 +289,76 @@ describe("fleet restart (#3766)", () => {
     const view = reconstructFleetRun(db, "fleet-1");
     expect(view).toMatchObject({ reconstructed: true, state: "ended" });
     expect(Object.fromEntries(view!.results.map((x) => [x.seat, x.kind]))).toEqual({ "a-claude@alpha": "restarted", "b-claude@alpha": "native_unknown" });
-    expect(view!.notKnown).toMatch(/don't survive a daemon restart/);
+    // Either cause is named: a daemon that kept running forgets runs older than the last ones it keeps.
+    expect(view!.message).toMatch(/restarted since, or the run is older than the last 20 it keeps/);
+    expect(view!.notKnown).toMatch(/restarted since, or the run is older than the last 20 it keeps/);
     expect(reconstructFleetRun(db, "fleet-unknown")).toBeNull();
     expect(calls).toEqual([]);
+  });
+
+  it("a throw in one seat's restart is that seat's unknown, with its recovery; the run carries on with the others", async () => {
+    db = createFullTestDb();
+    rig("alpha", [["a.claude", "claude-code"], ["b.claude", "claude-code"]]);
+    seats.set("a-claude@alpha", { fingerprint: "fa", applies: true, throws: "the lease's database write failed" });
+    seats.set("b-claude@alpha", { fingerprint: "fb", applies: true });
+    const planned = await planFleet(deps(), { rigs: ["alpha"] });
+    if (!planned.ok) throw new Error(planned.message);
+    const accepted = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: planned.plan.digest, reason: "update" });
+    if (!accepted.ok) throw new Error(accepted.message);
+    const run = await fleetRuns.settled(accepted.run.handle);
+    expect(run!.outcome).toBe("completed");
+    expect(calls.map((c) => c.seat)).toEqual(["a-claude@alpha", "b-claude@alpha"]);
+    const a = run!.results.find((r) => r.seat === "a-claude@alpha")!;
+    expect(a).toMatchObject({ kind: "native_unknown", recovery: { command: "rig seat restart a-claude@alpha --keep-conversation --plan" } });
+    expect(a.detail).toContain("the lease's database write failed");
+    expect(a.recovery!.step).toMatch(/lastRestart, with this run's handle/);
+    expect(run!.results.find((r) => r.seat === "b-claude@alpha")!.kind).toBe("restarted");
+  });
+
+  it("a cancelled run's digest applied again: the plan changed, so nothing restarts twice", async () => {
+    db = createFullTestDb();
+    rig("alpha", [["a.claude", "claude-code"], ["b.claude", "claude-code"]]);
+    let release!: () => void;
+    seats.set("a-claude@alpha", { fingerprint: "fa", applies: true, hold: new Promise<void>((r) => { release = r; }) });
+    seats.set("b-claude@alpha", { fingerprint: "fb", applies: true });
+    const planned = await planFleet(deps(), { rigs: ["alpha"] });
+    if (!planned.ok) throw new Error(planned.message);
+    const first = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: planned.plan.digest, reason: "update" });
+    if (!first.ok) throw new Error(first.message);
+    await new Promise((r) => setTimeout(r, 10));
+    fleetRuns.cancel(first.run.handle);
+    release();
+    expect((await fleetRuns.settled(first.run.handle))!.outcome).toBe("cancelled");
+    const again = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: planned.plan.digest, reason: "update" });
+    if (!again.ok) throw new Error(again.message);
+    expect(again.following).toBe(false);
+    expect((await fleetRuns.settled(again.run.handle))!.outcome).toBe("plan_changed");
+    expect(calls.map((c) => c.seat)).toEqual(["a-claude@alpha"]);
+  });
+
+  it("a seat whose name now names another seat too gets no command that wouldn't reach it, in the plan and the run", async () => {
+    db = createFullTestDb();
+    rig("alpha", [["a.claude", "claude-code"], ["b.claude", "claude-code"]]);
+    seats.set("a-claude@alpha", { fingerprint: "fa", applies: true, refuse: "seat_name_shared" });
+    seats.set("b-claude@alpha", { fingerprint: "fb", applies: true });
+    const planned = await planFleet(deps(), { rigs: ["alpha"] });
+    if (!planned.ok) throw new Error(planned.message);
+    const row = planned.plan.rows.find((r) => r.seat === "a-claude@alpha")!;
+    expect(row).toMatchObject({ verdict: "refused", singleSeatCommand: null, refusal: { code: "seat_name_shared", guidance: expect.stringMatching(/No single-seat command reaches this seat/) } });
+    const accepted = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: planned.plan.digest, reason: "update" });
+    const run = await fleetRuns.settled(accepted.ok ? accepted.run.handle : "");
+    const a = run!.results.find((r) => r.seat === "a-claude@alpha")!;
+    expect(a.kind).toBe("refused");
+    expect(a.recovery).toEqual({ step: expect.stringMatching(/No single-seat command reaches this seat/) });
+  });
+
+  it("an archived rig isn't selected by its id any more than by its name", async () => {
+    db = createFullTestDb();
+    const archived = rig("alpha", [["a.claude", "claude-code"]]);
+    seats.set("a-claude@alpha", { fingerprint: "fa", applies: true });
+    expect(await planFleet(deps(), { rigs: [archived.id] })).toMatchObject({ ok: true });
+    db.prepare("UPDATE rigs SET archived_at = datetime('now') WHERE id = ?").run(archived.id);
+    expect(await planFleet(deps(), { rigs: [archived.id] })).toMatchObject({ ok: false, code: "unknown_rig" });
+    expect(await planFleet(deps(), { rigs: ["alpha"] })).toMatchObject({ ok: false, code: "unknown_rig" });
   });
 });

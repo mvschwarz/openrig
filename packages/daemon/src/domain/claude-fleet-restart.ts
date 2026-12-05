@@ -47,9 +47,11 @@ export interface FleetPlanRow {
   /** Idle-only mode: the send-readiness reading the wait itself uses (no draft allowed). */
   readiness: { state: string; detail: string } | null;
   childProcesses: Array<{ pid: number; name: string }>;
-  lastRestart: { outcome: string; finishedAt: string } | null;
-  /** This seat's own single-seat command, for a seat the run leaves out or doesn't restart. */
-  singleSeatCommand: string;
+  /** The seat's last recorded restart; `fleetRun` names the run it was part of, when it was. */
+  lastRestart: { outcome: string; finishedAt: string; fleetRun?: string } | null;
+  /** This seat's own single-seat command, for a seat the run leaves out or doesn't restart. Null when no single-seat
+   *  command reaches it: its name now names another seat too (`seat_name_shared`), and a seat is named only by name. */
+  singleSeatCommand: string | null;
 }
 
 export interface FleetPlanRequest {
@@ -145,12 +147,24 @@ export function fleetResultsOk(results: FleetSeatResult[]): boolean {
   return results.every((r) => OK_KINDS.has(r.kind));
 }
 
+/** Why a run isn't held: either cause, since a daemon that keeps running forgets runs older than the last ENDED_KEPT. */
+const NOT_HELD = `This daemon doesn't hold this run: it restarted since, or the run is older than the last ${ENDED_KEPT} it keeps.`;
+
 const NOT_SURVIVING = "Results for seats that weren't restarted (plan refusals, idle-wait skips, cancellations, seats not reached) "
   + "and the CLI's live progress live in this daemon's memory only: they don't survive a daemon restart. A restarted seat's "
   + "result is in its own restart journal, marked with this run's handle. No run resumes or retries by itself.";
 
 function singleSeatCommand(seat: string): string {
   return `rig seat restart ${seat} --keep-conversation --reason <text>`;
+}
+
+/** A seat whose name now names another seat too, or none: the CLI names a seat only by name, so no command reaches it. */
+const NAME_SHARED_STEP = "No single-seat command reaches this seat now: its name names another seat too (or none). rig ps --nodes shows "
+  + "the seats; once its name names it alone, restart it with rig seat restart <seat> --keep-conversation.";
+
+/** What to do about a seat the run didn't restart: its own single-seat command, or why there is none. */
+function recoveryFor(row: FleetPlanRow, code?: string): { step?: string; command?: string } {
+  return code === "seat_name_shared" || row.singleSeatCommand === null ? { step: NAME_SHARED_STEP } : { command: row.singleSeatCommand };
 }
 
 function isRefusal(value: unknown): value is { ok: false; code: string; message: string; guidance?: string } {
@@ -160,7 +174,7 @@ function isRefusal(value: unknown): value is { ok: false; code: string; message:
 type Rig = { id: string; name: string };
 
 function resolveRig(db: Database.Database, handle: string): { ok: true; rig: Rig } | FleetRefusal {
-  const byId = db.prepare("SELECT id, name FROM rigs WHERE id = ?").get(handle) as Rig | undefined;
+  const byId = db.prepare("SELECT id, name FROM rigs WHERE id = ? AND archived_at IS NULL").get(handle) as Rig | undefined;
   if (byId) return { ok: true, rig: byId };
   const named = db.prepare("SELECT id, name FROM rigs WHERE name = ? AND archived_at IS NULL ORDER BY created_at").all(handle) as Rig[];
   if (named.length === 1) return { ok: true, rig: named[0]! };
@@ -255,6 +269,7 @@ export async function planFleet(deps: FleetDeps, request: FleetPlanRequest): Pro
       : "Without --wait-for-idle, seats are restarted as the single-seat restart does: activity, prompts and unknown readings are shown here, not refused; typing protection still applies.",
     "An incomplete or unknown result on one seat is recorded with its recovery guidance and the run carries on with the others; nothing is retried.",
     "--cancel stops further seats from starting; a restart already under way finishes.",
+    "A seat refused for a passing reason (restart_in_progress, tmux_probe_failed) when planned or when applied changes the digest, so the run restarts nothing and shows the plan again: the run holds only the digest, not the fingerprint each seat was shown, so it restarts no seat it can't match to the plan you saw.",
     NOT_SURVIVING,
   ];
   if (otherRuntimeSeats > 0) notes.push(`${otherRuntimeSeats} seat(s) of other runtimes in these rigs: not supported, not restarted or checked.`);
@@ -289,8 +304,9 @@ async function planRow(deps: FleetDeps, base: Omit<FleetPlanRow, "verdict">, wai
   const readiness = waitForIdle && deps.readiness ? await observe(deps, base.seat, false) : null;
   if (isRefusal(result)) {
     const notRunning = result.code === "no_session" || result.code === "session_not_live";
-    return { ...base, readiness, verdict: notRunning ? "not_running" : "refused",
-      refusal: { code: result.code, message: result.message, ...(result.guidance ? { guidance: result.guidance } : {}) } };
+    const shared = result.code === "seat_name_shared";
+    return { ...base, readiness, verdict: notRunning ? "not_running" : "refused", ...(shared ? { singleSeatCommand: null } : {}),
+      refusal: { code: result.code, message: result.message, ...(shared ? { guidance: NAME_SHARED_STEP } : result.guidance ? { guidance: result.guidance } : {}) } };
   }
   if (!("runtime" in result) || result.runtime !== FLEET_RUNTIME) {
     return { ...base, verdict: "refused", refusal: { code: "not_claude", message: `${base.seat} isn't a Claude Code seat.` } };
@@ -463,12 +479,12 @@ class FleetRuns {
       record({ seat: row.seat, rigName: row.rigName, nodeId: row.nodeId, kind: row.verdict === "not_included" ? "not_included" : row.verdict,
         detail: row.verdict === "not_included" ? (planned.plan.caller?.note ?? "Left out.")
           : row.refusal ? `${row.refusal.code}: ${row.refusal.message}` : "Nothing to change; not restarted.",
-        ...(row.verdict === "refused" || row.verdict === "not_included" ? { recovery: { command: row.singleSeatCommand } } : {}) });
+        ...(row.verdict === "refused" || row.verdict === "not_included" ? { recovery: recoveryFor(row, row.refusal?.code) } : {}) });
     }
     const pending = planned.plan.rows.filter((r) => r.verdict === "would_restart");
     const notReached = (rows: FleetPlanRow[], why: string) => {
       for (const row of rows) record({ seat: row.seat, rigName: row.rigName, nodeId: row.nodeId, kind: "not_reached", detail: why,
-        recovery: { command: row.singleSeatCommand } });
+        recovery: recoveryFor(row) });
     };
     if (!view.waitForIdle) {
       for (let i = 0; i < pending.length; i += 1) {
@@ -515,7 +531,7 @@ class FleetRuns {
         for (const row of waiting) {
           record({ seat: row.seat, rigName: row.rigName, nodeId: row.nodeId, kind: "not_restarted_waiting",
             detail: `not restarted: ${last.get(row.nodeId) ?? "unknown"} when the wait ended (unknown means not seen idle)`,
-            recovery: { command: row.singleSeatCommand } });
+            recovery: recoveryFor(row) });
         }
         return;
       }
@@ -529,13 +545,24 @@ class FleetRuns {
     record: (r: Omit<FleetSeatResult, "at">) => void): Promise<"done" | "not_idle"> {
     const { deps, view } = run;
     view.current = { seat: row.seat, doing: "restarting" };
-    const result = await deps.restartInPlace({ seatRef: row.seat, nodeId: row.nodeId, reason: view.reason, operator: run.operator,
-      fingerprint: row.fingerprint, fleetRun: view.handle, ...(idleCheck ? { idleCheck } : {}) });
     const base = { seat: row.seat, rigName: row.rigName, nodeId: row.nodeId };
+    let result: RestartInPlaceResult;
+    try {
+      result = await deps.restartInPlace({ seatRef: row.seat, nodeId: row.nodeId, reason: view.reason, operator: run.operator,
+        fingerprint: row.fingerprint, fleetRun: view.handle, ...(idleCheck ? { idleCheck } : {}) });
+    } catch (error) {
+      // Answer 1: one seat's unknown doesn't stop the others. A throw (observing, the lease, a write) may come before its
+      // restart started or during it; its own plan says which, and nothing is retried.
+      record({ ...base, kind: "native_unknown",
+        detail: `Its restart stopped with an error: ${error instanceof Error ? error.message : String(error)}. Whether anything was stopped isn't known here; nothing was retried.`,
+        recovery: { step: "Read the seat's own plan before acting: it shows a restart still under way (restart_in_progress), one that never recorded a result (staleRestart), or its result (lastRestart, with this run's handle).",
+          command: `rig seat restart ${row.seat} --keep-conversation --plan` } });
+      return "done";
+    }
     if (isRefusal(result)) {
       if (result.code === "not_idle") return "not_idle";
       record({ ...base, kind: result.code === "plan_changed" ? "plan_changed" : result.code === "no_session" || result.code === "session_not_live" ? "not_running" : "refused",
-        detail: `${result.code}: ${result.message}`, recovery: { command: row.singleSeatCommand } });
+        detail: `${result.code}: ${result.message}`, recovery: recoveryFor(row, result.code) });
       return "done";
     }
     if (!("runtime" in result) || result.runtime !== FLEET_RUNTIME) {
@@ -574,7 +601,7 @@ function snapshot(view: FleetRunView): FleetRunView {
 
 export const fleetRuns = new FleetRuns();
 
-/** Answer 6: a run this daemon doesn't hold (it restarted since) is rebuilt from the per-seat restart journal, marked
+/** Answer 6: a run this daemon doesn't hold (it restarted since, or the run aged out of the kept runs) is rebuilt from the per-seat restart journal, marked
  *  with the run's handle; what can't be rebuilt is said, and nothing resumes. */
 export function reconstructFleetRun(db: Database.Database, handle: string): FleetRunView | null {
   const rows = db.prepare(`SELECT type, payload, created_at FROM events
@@ -598,7 +625,7 @@ export function reconstructFleetRun(db: Database.Database, handle: string): Flee
   return {
     handle, digest: "", state: "ended", acceptedAt: rows[0]!.created_at, current: null, cancelRequested: false, waitingBehind: null,
     reason, waitForIdle: null, outcome: null, results: [...bySeat.values()], reconstructed: true,
-    message: "This daemon doesn't hold this run (it restarted since): shown from the seats' restart journals only. The run didn't resume and nothing was retried.",
-    notKnown: NOT_SURVIVING,
+    message: `${NOT_HELD} Shown from the seats' restart journals only. The run didn't resume and nothing was retried.`,
+    notKnown: `${NOT_HELD} Results for seats that weren't restarted (plan refusals, idle-wait skips, cancellations, seats not reached) and the run's progress were held in its memory only, so they aren't known here. A restarted seat's result is in its own restart journal, marked with this run's handle.`,
   };
 }

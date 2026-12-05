@@ -25,7 +25,7 @@ import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, samePath, versionOfRunningFile, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { composeClaudeRestartArguments, type OwnedSettingOutcome, type OwnedSettingSelection } from "./claude-restart-compose.js";
 import {
-  defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, latestRestartStartedSeq, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory,
+  defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, latestRestartStartedSeq, type LastRestart, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory,
   type InPlaceRestartTmux, type ProcessFacts,
 } from "./seat-restart-in-place.js";
 
@@ -173,7 +173,7 @@ export interface ClaudeRestartReport {
   paneHeld?: { option: "remain-on-exit"; value: "on"; previous: string | null; detail: string };
   observedAfterStop?: { pane: "present" | "gone" | "unknown"; process: "running" | "partial" | "exited" | "unknown"; detail: string };
   staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string };
-  lastRestart?: { outcome: string; finishedAt: string };
+  lastRestart?: LastRestart;
   remainingStep?: string;
   recoveryCommand?: string;
   /** How the original Claude was stopped: `forced` when it took KILL (or a process of its chain did). */

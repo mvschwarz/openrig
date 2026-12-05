@@ -1492,3 +1492,51 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
     expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true, cutover: { state: "unknown", detail: expect.stringContaining("couldn't be read") } });
   });
 });
+
+describe("rig seat restart --keep-conversation, Claude: a fleet run's inputs (#3766 fleet)", () => {
+  /** A fleet run's restart of this seat: its plan's fingerprint, the run's handle and the idle check under the lease. */
+  async function fleetRestart(w: ReturnType<typeof world>, idleCheck: () => Promise<{ idle: boolean; state: string; detail: string }>) {
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    return w.service.restartInPlace({ seatRef: SEAT, nodeId: w.node.id, reason: "fleet", fingerprint: plan.fingerprint,
+      fleetRun: "fleet-20261205070000-abcdef", idleCheck }) as Promise<Record<string, any>>;
+  }
+
+  it("a pane that reads not idle under the lease is refused not_idle: nothing stopped, nothing journalled", async () => {
+    const w = world();
+    let asked = 0;
+    const result = await fleetRestart(w, async () => { asked += 1; return { idle: false, state: "needs_input", detail: "a draft in the pane" }; });
+    expect(asked).toBe(1);
+    expect(result).toMatchObject({ ok: false, code: "not_idle", detail: { state: "needs_input" } });
+    expect(result.message).toContain("nothing was stopped");
+    expect(effects(w.calls)).toEqual([]);
+    expect(w.builds).toEqual([]);
+    expect(w.events()).toEqual([]);
+  });
+
+  it("an idle check that throws counts as not idle: refused not_idle, nothing stopped, nothing journalled", async () => {
+    const w = world();
+    const result = await fleetRestart(w, async () => { throw new Error("tmux went away"); });
+    expect(result).toMatchObject({ ok: false, code: "not_idle", detail: { idle: false, state: "unknown", detail: "tmux went away" } });
+    expect(effects(w.calls)).toEqual([]);
+    expect(w.builds).toEqual([]);
+    expect(w.events()).toEqual([]);
+  });
+
+  it("an idle pane restarts the seat; both events carry the run's handle, and the next plan's lastRestart names it", async () => {
+    const w = world();
+    const result = await fleetRestart(w, async () => ({ idle: true, state: "idle", detail: "idle" }));
+    expect(result).toMatchObject({ ok: true, outcome: "restarted" });
+    expect(effects(w.calls)[0]).toBe("signal 200 TERM");
+    expect(w.events().map((e) => [e.type, e.fleetRun])).toEqual([
+      ["seat.restart_in_place_started", "fleet-20261205070000-abcdef"], ["seat.restart_in_place_finished", "fleet-20261205070000-abcdef"]]);
+    const next = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(next.lastRestart).toMatchObject({ outcome: "restarted", fleetRun: "fleet-20261205070000-abcdef" });
+  });
+
+  it("a single-seat restart's lastRestart names no run", async () => {
+    const w = world();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    const next = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(next.lastRestart).toEqual({ outcome: "restarted", finishedAt: expect.any(String) });
+  });
+});
