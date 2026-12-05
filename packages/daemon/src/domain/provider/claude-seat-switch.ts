@@ -136,10 +136,13 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
     relaunch.setTokenRef(nodeId, checked.ref);
     const report = reportFor(next.conversation);
     report.loginChanged = true;
-    // A resume through restore's automatic periodic carry needs the plain launch: naming the snapshot turns the carry off.
-    const launch = `rig launch ${rigName} ${logicalId}${next.automatic ? "" : ` --snapshot-id ${next.snapshotId}`}`;
-    report.next = `${launch} resumes conversation ${next.conversation ?? "(not recorded in the snapshot)"} with ${uses}`
-      + `${next.automatic ? ` (it selects the latest usable snapshot, ${next.snapshotId} now, and resumes through its periodic carry)` : ""}. `
+    // Only a resume of the snapshot's own conversation names it. The periodic carry and following the seat's current
+    // conversation both need the plain launch: naming the snapshot turns them off.
+    const launch = `rig launch ${rigName} ${logicalId}${next.via === "snapshot" ? ` --snapshot-id ${next.snapshotId}` : ""}`;
+    const how = next.via === "periodic-carry" ? ` (it selects the latest usable snapshot, ${next.snapshotId} now, and resumes through its periodic carry)`
+      : next.via === "current-conversation" ? ` (it selects the latest usable snapshot, ${next.snapshotId} now, which predates this seat's current conversation, and follows that conversation)`
+      : "";
+    report.next = `${launch} resumes conversation ${next.conversation ?? "(not recorded in the snapshot)"} with ${uses}${how}. `
       + (checked.instead ? "After a turn with a tool call, its /status shows the token it uses (CLAUDE_CODE_OAUTH_TOKEN), not the stored login."
         : "Check its /status after a turn with a tool call.");
     return { outcome: "succeeded", seat: report,
