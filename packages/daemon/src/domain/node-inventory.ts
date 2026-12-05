@@ -1322,8 +1322,8 @@ function psCurrentSeatSession(db: Database.Database, rigId: string, nodeId: stri
     const carried = captured.kind === "none" && carriesDownSeatResumeSources(snapshot.kind) ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
     const sessions = db.prepare("SELECT id, node_id AS nodeId, status, resume_type AS resumeType, resume_token AS resumeToken FROM sessions WHERE node_id = ?")
       .all(nodeId) as Session[];
-    return followCurrentSeatSession(db, sessions, rigId, nodeId,
-      captured.kind === "resolved" ? captured.session.id : carried?.nodeId === nodeId ? carried.id : null, runtime);
+    const source = captured.kind === "resolved" ? captured.session : carried?.nodeId === nodeId ? carried : null;
+    return followCurrentSeatSession(db, sessions, rigId, nodeId, source?.id ?? null, runtime, source?.resumeToken);
   } catch {
     return undefined; // a projection read never fails on this forecast
   }

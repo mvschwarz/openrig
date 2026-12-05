@@ -1594,17 +1594,17 @@ export class RestoreOrchestrator {
     let currentSession: Session | undefined;
     if (opts?.followCurrentSession && !selectedHistory && !freshRequested && liveNode?.id === nodeId
       && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible") {
-      const snapshotSourceId = occupantResolution.kind === "resolved" ? occupantResolution.session.id
-        : snapshotCarry?.nodeId === nodeId ? snapshotCarry.id : null;
+      const snapshotSource = occupantResolution.kind === "resolved" ? occupantResolution.session
+        : snapshotCarry?.nodeId === nodeId ? snapshotCarry : null;
       const follow = followCurrentSeatSession(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
-        snapshotSourceId, liveNode.runtime ?? node.runtime);
+        snapshotSource?.id ?? null, liveNode.runtime ?? node.runtime, snapshotSource?.resumeToken);
       if (follow.kind === "decide") {
         return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
           error: follow.error(node.logicalId, this.freshSeatCommand(rigId, data, node.logicalId)), ...notStarted };
       }
       if (follow.kind === "resume") {
         currentSession = follow.session;
-        warnings?.push(`${node.logicalId}: the selected snapshot predates this seat's current session (${follow.session.id}), so this launch resumes that session's conversation, not the snapshot's.`);
+        warnings?.push(`${node.logicalId}: the selected snapshot predates this seat's current conversation (session ${follow.session.id}), so this launch resumes that conversation, not the snapshot's.`);
       }
     }
     const carried = currentSession ?? snapshotCarry;

@@ -142,8 +142,9 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
         const captured = resolveActiveSnapshotSession(snapshot.data, nodeId);
         const carriedSource = carry && captured.kind === "none" ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
         if (captured.kind !== "ambiguous") {
+          const source = captured.kind === "resolved" ? captured.session : carriedSource?.nodeId === nodeId ? carriedSource : null;
           const follow = followCurrentSeatSession(rigRepo.db, sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
-            captured.kind === "resolved" ? captured.session.id : carriedSource?.nodeId === nodeId ? carriedSource.id : null, "claude-code");
+            source?.id ?? null, "claude-code", source?.resumeToken);
           if (follow.kind === "resume") return { snapshotId: snapshot.id, resumes: true, automatic: false, conversation: follow.session.resumeToken ?? null };
           if (follow.kind === "decide") return { snapshotId: snapshot.id, resumes: false, why: `stops for a decision: ${follow.error(node?.logicalId ?? nodeId, "rig seat launch --fresh")}` };
         }

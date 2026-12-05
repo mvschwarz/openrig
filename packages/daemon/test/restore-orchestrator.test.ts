@@ -1068,7 +1068,7 @@ describe("RestoreOrchestrator", () => {
       expect(result.launched?.[0]?.status).toBe("resumed");
       expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
       expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("before-fresh");
-      expect(result.warnings?.join(" ")).toMatch(/predates this seat's current session/);
+      expect(result.warnings?.join(" ")).toMatch(/predates this seat's current conversation/);
     });
 
     it("resumes it after a periodic snapshot taken while it was stopped", async () => {
@@ -1140,6 +1140,38 @@ describe("RestoreOrchestrator", () => {
       const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
         .launchSingleNode(original.rigId, "worker");
       expect(result.launched?.[0]?.status).toBe(resumes ? "resumed" : "awaiting-decision");
+    });
+
+    it.each([
+      { rotatedFrom: "before-rotation", resumes: "after-rotation" },
+      { rotatedFrom: null, resumes: "before-rotation" },
+    ])("follows the same session's recorded Claude resume rotation, and only that (rotated from $rotatedFrom)", async ({ rotatedFrom, resumes }) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: "before-rotation" });
+      snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const row = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(original.data.nodes[0]!.id) as { id: string };
+      sessionRegistry.updateResumeToken(row.id, "claude_id", "after-rotation");
+      db.prepare("UPDATE sessions SET resume_rotated_from = ? WHERE id = ?").run(rotatedFrom, row.id);
+      sessionRegistry.markIntentionallyStopped(row.id);
+      const claude = mockClaudeResume();
+      await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", resumes) })
+        .launchSingleNode(original.rigId, "worker");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining([resumes]));
+    });
+
+    it.each(["fresh", "handover"] as const)("follows a %s successor whose own snapshot wasn't taken", async (kind) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: "predecessor" });
+      snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const node = original.data.nodes[0]!;
+      db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(node.id);
+      const successor = sessionRegistry.registerSession(node.id, "r98-successor", kind);
+      sessionRegistry.updateResumeToken(successor.id, "claude_id", "successor");
+      sessionRegistry.updateStatus(successor.id, "detached"); // lost, not stopped
+      const claude = mockClaudeResume();
+      await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "successor") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["successor"]));
     });
 
     it("keeps a seat's relaunch_fresh policy", async () => {

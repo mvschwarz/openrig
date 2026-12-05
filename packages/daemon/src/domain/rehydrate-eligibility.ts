@@ -118,7 +118,8 @@ export type CurrentSeatSessionFollow =
  * The snapshot's choice stands when it is that session, names a later one, or the seat has no current session. When the
  * snapshot predates the current session (its fresh-launch or handover snapshot wasn't taken, or a periodic one copied an
  * older source), or the snapshot recorded no occupant and the current session is a supported stop, the current session is
- * resumed from its own record when that holds an id of the seat's runtime. Without one the seat stops for a decision:
+ * resumed from its own record when that holds an id of the seat's runtime; so is the same session whose Claude resume
+ * rotated away from the id the snapshot saved. Without an id the seat stops for a decision:
  * the older conversation is never resumed as if it were the current one.
  */
 export function followCurrentSeatSession(
@@ -128,6 +129,7 @@ export function followCurrentSeatSession(
   nodeId: string,
   snapshotSourceId: string | null,
   runtime: string | null | undefined,
+  snapshotSourceToken?: string | null,
 ): CurrentSeatSessionFollow {
   const rows = rigSessions.filter(row => row.nodeId === nodeId && row.status !== "superseded");
   const recorded = readFreshOccupantRelations(db, rigId);
@@ -143,7 +145,18 @@ export function followCurrentSeatSession(
   } else {
     current = rows.reduce<Session | null>((latest, row) => !latest || row.id > latest.id ? row : latest, null);
   }
-  if (!current || current.id === snapshotSourceId) return { kind: "snapshot" };
+  if (!current) return { kind: "snapshot" };
+  if (current.id === snapshotSourceId) {
+    // The same session, whose Claude resume rotated to a new id after the snapshot saved the old one: the rotation the hook
+    // recorded from exactly the saved id (resume_rotated_from) names the session's current conversation.
+    const saved = snapshotSourceToken?.trim();
+    const live = current.resumeToken?.trim();
+    if (!saved || !live || live === saved) return { kind: "snapshot" };
+    let rotatedFrom: string | null = null;
+    try { rotatedFrom = (db.prepare("SELECT resume_rotated_from FROM sessions WHERE id = ?").get(current.id) as { resume_rotated_from: string | null } | undefined)?.resume_rotated_from?.trim() || null; }
+    catch { return { kind: "snapshot" }; } // a database without the rotation record
+    return rotatedFrom === saved ? { kind: "resume", session: current } : { kind: "snapshot" };
+  }
   if (snapshotSourceId !== null && current.id < snapshotSourceId) return { kind: "snapshot" };
   if (snapshotSourceId === null) {
     const stop = db.prepare("SELECT status, intentionally_stopped FROM sessions WHERE id = ?").get(current.id) as { status: string; intentionally_stopped: number | null } | undefined;
