@@ -391,13 +391,15 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
   });
 
   it.each(["current-conversation", "periodic-carry"] as const)("a stopped seat with no pod whose next launch would resume through %s is told its plain launch starts only the terminal, never that it resumes", async (via) => {
-    // A pod-less seat's plain launch is a node launch (no restore), and a named snapshot neither follows nor carries.
+    // A pod-less seat's plain launch is a node launch (no restore), and a named snapshot neither follows nor carries. What the
+    // snapshot saved can be this same conversation (a newer session row with the same native id), so it isn't denied.
     const h = harness({ running: false, nextLaunch: { snapshotId: "snap-n", resumes: true, via, conversation: "conv-np", noPod: true } });
     const r = await h.svc.switchAccount(to("work", tokenFile()), h.seatRestart, h.claudeSeat);
     expect(r).toMatchObject({ outcome: "succeeded", seat: { conversation: "conv-np", loginChanged: true,
       next: `This seat has no pod, so \`rig launch rig dev.a\` starts only its terminal: it doesn't start Claude or resume conversation conv-np. `
-        + `\`rig launch rig dev.a --snapshot-id snap-n\` restores that snapshot, which doesn't resume this conversation either. `
-        + `The seat's next Claude start uses its token reference "work". Check its /status after a turn with a tool call.` } });
+        + `\`rig launch rig dev.a --snapshot-id snap-n\` restores that snapshot as it was saved, without following the seat's current `
+        + `conversation or the periodic carry. The seat's next Claude start uses its token reference "work". Check its /status after a turn with a tool call.` } });
+    expect(JSON.stringify(r)).not.toContain("either");
     expect(r.message).toBe(`dev-a@rig isn't running, so nothing was relaunched. Its next Claude start uses its token reference "work", but it has no pod, so rig launch rig dev.a starts only its terminal and won't resume conversation conv-np.`);
     expect(JSON.stringify(r)).not.toContain("resumes conversation");
   });

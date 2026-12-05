@@ -141,12 +141,13 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
       : "Check its /status after a turn with a tool call.";
     if (next.noPod && next.via !== "snapshot") {
       // A seat with no pod: its plain launch is a node launch, which starts only the terminal, and only a named snapshot goes
-      // through restore, which then neither follows the seat's current conversation nor carries the periodic one. No launch
-      // resumes this conversation, so none is offered as if it did; the reference is saved for the seat's next Claude start.
+      // through restore. That resumes what the snapshot saved for the seat, without following its current conversation or
+      // the periodic carry, and what it saved can be this conversation or another one. So neither launch is printed as
+      // resuming this conversation: each is described by what it does, and the reference is saved for the next Claude start.
       const plain = `rig launch ${rigName} ${logicalId}`;
       report.next = `This seat has no pod, so \`${plain}\` starts only its terminal: it doesn't start Claude or resume conversation `
-        + `${conversation}. \`${plain} --snapshot-id ${next.snapshotId}\` restores that snapshot, which doesn't resume this conversation either. `
-        + `The seat's next Claude start uses ${uses}. ${checkStatus}`;
+        + `${conversation}. \`${plain} --snapshot-id ${next.snapshotId}\` restores that snapshot as it was saved, without following the `
+        + `seat's current conversation or the periodic carry. The seat's next Claude start uses ${uses}. ${checkStatus}`;
       return { outcome: "succeeded", seat: report,
         message: `${input.seat} isn't running, so nothing was relaunched. Its next Claude start uses ${uses}, but it has no pod, so ${plain} `
           + `starts only its terminal and won't resume conversation ${conversation}.` };
