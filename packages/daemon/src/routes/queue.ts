@@ -64,6 +64,7 @@ import { sharedChannelFor } from "../domain/gateway/participants.js";
 import { queryLimit, SQL_LIMIT_BOUND } from "./query-limit.js";
 import { feedPerspective } from "../domain/feed-perspective.js";
 import { waitForQueueItem } from "../domain/queue-read-wait.js";
+import { destinationReachability, waitForInboxWork } from "../domain/queue-inbox-wait.js";
 import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
 import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
 
@@ -319,6 +320,15 @@ export function queueRoutes(): Hono {
     // must neither fail that write nor misreport membership as unmatched.
     try { return getRepo(c).destinationAdvisory(sessionRef); }
     catch { return null; }
+  }
+  /** A new pending row's receipt says when a listener is waiting for it, or when nothing can hear it now. Read after the
+   *  write commits: a failed read leaves the receipt as it was. A wake that may land says so in its own receipt. */
+  function reachabilityAdvisory(c: { get: (key: string) => unknown }, row: { state: string; destinationSession: string }) {
+    if (row.state !== "pending") return null;
+    try {
+      const fact = destinationReachability(getRepo(c), row.destinationSession);
+      return fact.listening === true || fact.wakeReceiver === "none" ? fact : null;
+    } catch { return null; }
   }
   function createScopeAdvisory(c: { get: (key: string) => unknown }, tags: string[] | null, context?: CreateScopeAdvisoryContext) {
     try {
@@ -1481,7 +1491,8 @@ export function queueRoutes(): Hono {
       }
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
       const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
-      const advisories = [destinationAdvisory(c, responseItem.destinationSession), sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
+      const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
+        sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
         routeNotKept && !responseItem.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
@@ -2361,6 +2372,33 @@ export function queueRoutes(): Hono {
 
   // GET /whoami — caller's queue position from the daemon's perspective.
   // MUST precede /:qitemId so the literal path wins.
+  // New work addressed to a seat (rig queue wait, the MCP wait tool): its pending rows that changed after `since`, all of
+  // them with no `since`, waiting up to waitSeconds for some to arrive. The answer's cursor is the next call's `since`. An
+  // open wait is listening, never a pickup: the caller claims what it takes.
+  app.get("/wait", async (c) => {
+    const seat = c.req.query("seat")?.trim();
+    if (!seat) return c.json({ error: "seat_required", message: "seat is required: the session whose new work to wait for" }, 400);
+    const seconds = Number(c.req.query("waitSeconds") ?? "0");
+    if (!Number.isInteger(seconds) || seconds < 0 || seconds > 50) {
+      return c.json({ error: "invalid_wait_seconds", message: "waitSeconds must be an integer from 0 to 50" }, 400);
+    }
+    const sinceRaw = c.req.query("since");
+    const since = sinceRaw === undefined || sinceRaw === "" ? null : Number(sinceRaw);
+    if (since !== null && (!Number.isSafeInteger(since) || since < 0)) {
+      return c.json({ error: "invalid_since", message: "since must be a cursor from an earlier wait: a whole number, 0 or more" }, 400);
+    }
+    if (seconds > 0) exemptSlowOpRequest(c);
+    // A seat waiting on its own queue is reading it, so it checks in as a list of its inbox does, when the wait starts and
+    // when it answers: the listening the create receipt and the stuck sweep report. Another actor's wait isn't the seat's.
+    const repo = getRepo(c);
+    const sender = transportSenderSession(c);
+    const ownWait = !!sender && repo.isSameSession(sender, seat);
+    if (ownWait) repo.recordInboxCheckIn(sender);
+    const result = await waitForInboxWork(repo, getEventBus(c), seat, since, seconds, c.req.raw.signal);
+    if (ownWait) repo.recordInboxCheckIn(sender);
+    return c.json(result);
+  });
+
   app.get("/whoami", (c) => {
     const session = c.req.query("session");
     if (!session) return c.json({ error: "session is required" }, 400);
@@ -2916,6 +2954,11 @@ export function queueRoutes(): Hono {
       // #1933: a held row's current park wake (null when it has none), as the parked diagnosis reads it; what
       // `rig queue clear-timer` expects to clear.
       ...(item.state === "blocked" ? { parkWake: repo.getParkWakeStatus(qitemId) } : {}),
+      // Unclaimed work: whether its seat is listening, and whether anything can hear it now. A failed read omits it.
+      ...(item.state === "pending" ? (() => {
+        try { const { code: _code, ...reachability } = destinationReachability(repo, item.destinationSession); return { reachability }; }
+        catch { return {}; }
+      })() : {}),
       // #2446: what a settling Mission Control act can be guarded with (expectedRevision).
       decisionRevision: repo.decisionRevision(item),
       // The answer rows returned to this row, read by their link rather than their text; empty when none came back here.

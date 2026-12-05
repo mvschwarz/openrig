@@ -2453,17 +2453,29 @@ export class QueueRepository {
    * the name the transport sends to has stopped (exited, or detached because its tmux session is gone). A canonical
    * address resolves to its current physical session first. Anything unknown may have a receiver. */
   private wakeHasNoReceiver(destinationSession: string, drainPass?: object): boolean {
+    const missing = this.wakeReceiverMissing(destinationSession);
+    if (missing === null) return false;
+    return missing === "terminal-seat" ? true : this.noteWakeWithoutReceiver(destinationSession, drainPass);
+  }
+
+  /** The same positive evidence as `wakeHasNoReceiver`, without its cold-start notice: for reporting whether anything can
+   *  hear a row now (a create's receipt, a pending row's show). Anything unknown may have a receiver. */
+  noWakeReceiverNow(destinationSession: string): boolean {
+    return this.wakeReceiverMissing(destinationSession) !== null;
+  }
+
+  private wakeReceiverMissing(destinationSession: string): "unroutable" | "terminal-seat" | "stopped" | null {
     try {
       const destClass = this.classifyDestinationOf(destinationSession).class;
-      if (destClass === "unroutable") return this.noteWakeWithoutReceiver(destinationSession, drainPass);
-      if (destClass !== "pane-bound") return false;
+      if (destClass === "unroutable") return "unroutable";
+      if (destClass !== "pane-bound") return null;
       const physical = physicalSessionName(this.db, destinationSession);
-      if (isBoundTerminalSeat(this.db, destinationSession) || isBoundTerminalSeat(this.db, physical)) return true;
+      if (isBoundTerminalSeat(this.db, destinationSession) || isBoundTerminalSeat(this.db, physical)) return "terminal-seat";
       const newest = this.db.prepare("SELECT status FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
         .get(physical) as { status: string } | undefined;
-      return (newest?.status === "exited" || newest?.status === "detached") && this.noteWakeWithoutReceiver(destinationSession, drainPass);
+      return newest?.status === "exited" || newest?.status === "detached" ? "stopped" : null;
     } catch {
-      return false;
+      return null;
     }
   }
 

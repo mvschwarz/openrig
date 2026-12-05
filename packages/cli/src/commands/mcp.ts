@@ -49,6 +49,7 @@ export function mcpCommand(depsOverride?: StatusDeps): Command {
     .option("--oauth-resource <url>", "With --grant-service and --oauth-issuer: the public https URL clients reach this server as (its path ends in /mcp), for OAuth discovery")
     .option("--oauth-issuer <url>", "With --oauth-resource: the OAuth authorization server that issues the keys --grant-service checks")
     .option("--front-door", "Serve a person's agent in their own app: it hands the team work and brings the team's questions to the person, instead of working its inbox as a member")
+    .option("--wait-ceiling <seconds>", "The longest one rig_queue_wait call may wait (default 45). Raise it only for clients that allow longer tool calls: a raised tool timeout, or progress notifications they honour")
     .addHelpText("after", `
 Both MCP protocol revisions are served, over stdio and --http alike: clients on 2026-07-28 (which may start with
 server/discover) and clients that open with 2025's initialize handshake.
@@ -60,6 +61,15 @@ no seat, and how the MCP client describes itself). Over stdio, a task created wi
 this conversation's own: the team's questions about it come there, and the server claims and answers them as that
 address. Any other task is followed by its qitemId, since there's no return address. Claiming, updating, handing off or
 deciding any other item needs a seat.
+
+OPENRIG_SEATS, a comma-separated list, names further seats beside OPENRIG_SESSION_NAME (a grant does the same with rig mcp
+token add --seats). Then each conversation behind this one connection can act as its own seat, with its own requests,
+claims and answers: it calls rig_join for its seat's handle and passes the handle as as on its calls. A call without as
+acts as OPENRIG_SESSION_NAME, and its result says so and how to choose another. A connection with one seat is unchanged.
+
+rig_queue_wait waits for new work addressed to the seat, then returns it: an agent that calls it again after each answer
+picks up its own work without a person checking in. It waits 45 seconds a call by default; --wait-ceiling raises the most
+one call may wait, for clients that allow longer tool calls.
 
 With --http and no token file, the server stays on loopback and acts as OPENRIG_SESSION_NAME, declared and not
 authenticated, like stdio. Once a grant exists (rig mcp token add), every request needs its bearer credential, loopback
@@ -86,7 +96,7 @@ server that issues the keys --grant-service checks. GET /.well-known/oauth-prote
 with both, exactly as given, without a credential or a call to the grant service, and every 401 points there. Both must
 be https with no userinfo, query or fragment, written as a URL writes them (a lowercase host, no default port). /mcp
 stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
-    .action(async (opts: { port?: string; http?: boolean; bind?: string; grantService?: string; grantServiceHeaderFile?: string; taskDestination?: string; oauthResource?: string; oauthIssuer?: string; frontDoor?: boolean }) => {
+    .action(async (opts: { port?: string; http?: boolean; bind?: string; grantService?: string; grantServiceHeaderFile?: string; taskDestination?: string; oauthResource?: string; oauthIssuer?: string; frontDoor?: boolean; waitCeiling?: string }) => {
       const deps = getDepsF();
       const unfilledSeat = dropUnfilledSeat();
       if (unfilledSeat) console.error(`rig mcp serve: ${unfilledSeatText(unfilledSeat)}; serving with no seat until it names this app's address on the team.`);
@@ -116,6 +126,16 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
         console.error("--oauth-resource and --oauth-issuer need --http --grant-service");
         process.exitCode = 1;
         return;
+      }
+
+      let queueWaitCeilingSeconds: number | undefined;
+      if (opts.waitCeiling !== undefined) {
+        queueWaitCeilingSeconds = Number(opts.waitCeiling);
+        if (!Number.isInteger(queueWaitCeilingSeconds) || queueWaitCeilingSeconds < 1 || queueWaitCeilingSeconds > 3600) {
+          console.error("--wait-ceiling takes a whole number of seconds from 1 to 3600");
+          process.exitCode = 1;
+          return;
+        }
       }
 
       let daemonUrl: string;
@@ -148,7 +168,7 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
       }
 
       if (opts.http) {
-        await serveHttp(daemonUrl, opts.bind ?? "127.0.0.1:7437", opts.grantService, opts.grantServiceHeaderFile, oauth, opts.taskDestination, opts.frontDoor === true, unfilledSeat);
+        await serveHttp(daemonUrl, opts.bind ?? "127.0.0.1:7437", opts.grantService, opts.grantServiceHeaderFile, oauth, opts.taskDestination, opts.frontDoor === true, unfilledSeat, queueWaitCeilingSeconds);
         return;
       }
       const client = deps.clientFactory(daemonUrl);
@@ -159,7 +179,8 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
       process.once("SIGTERM", finish);
       // Serves the protocol revision the client opens with: 2026-07-28 per request, or 2025's initialize handshake.
       // The stdio server runs as a child of the app's conversation, so it can derive that conversation's key (slice 15).
-      const served = serveStdio(() => createMcpServer(client, { frontDoor: opts.frontDoor === true, ...(unfilledSeat ? { unfilledSeat } : {}), conversationKey }), { onerror: (err) => console.error(`rig mcp serve: ${err.message}`) });
+      const served = serveStdio(() => createMcpServer(client, { frontDoor: opts.frontDoor === true, ...(unfilledSeat ? { unfilledSeat } : {}), conversationKey,
+        ...(queueWaitCeilingSeconds !== undefined ? { queueWaitCeilingSeconds } : {}) }), { onerror: (err) => console.error(`rig mcp serve: ${err.message}`) });
       try {
         // EOF is a normal stdio disconnect, not an unresolved top-level await.
         if (process.stdin.readableEnded) finish();
@@ -184,12 +205,14 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
     .option("--allow <object:actions>", "Offer only these object actions, for example queue:list,show (repeatable)",
       (value: string, previous: string[] = []) => [...previous, value])
     .option("--person <entity_id>", "The registered person (rig gateway human list) this connection may answer for with rig_question_list and rig_question_answer, and request late answers for. Use only what the person explicitly says or requests. Never inferred from the seat or --owner")
-    .action(async (name: string, opts: { seat: string; rig?: string[]; root?: string[]; workspace?: boolean; owner?: boolean; person?: string; allow?: string[] }) => {
+    .option("--seats <sessions...>", "Further seats this connection may act as, one conversation at a time: each conversation chooses its seat with rig_join. Without it, every call acts as --seat")
+    .action(async (name: string, opts: { seat: string; rig?: string[]; root?: string[]; workspace?: boolean; owner?: boolean; person?: string; allow?: string[]; seats?: string[] }) => {
       const file = mcpTokenFilePath();
       try {
         const objects = opts.allow ? parseGrantAllow(opts.allow) : undefined;
         const issued = await addGrant(file, { name, seat: opts.seat, rigs: opts.rig ?? [], roots: opts.root ?? [], workspace: opts.workspace === true, owner: opts.owner === true,
           ...(objects !== undefined ? { objects } : {}),
+          ...(opts.seats !== undefined ? { seats: opts.seats.flatMap((s) => s.split(",")) } : {}),
           ...(opts.person !== undefined ? { person: opts.person } : {}) });
         console.log(`Token for ${name}, shown once (only its hash is kept in ${file}):`);
         console.log(issued);
@@ -250,7 +273,8 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
 }
 
 async function serveHttp(daemonUrl: string, bind: string, grantService?: string, grantServiceHeaderFile?: string,
-  oauth?: { resource: string; issuer: string }, taskDestination?: string, frontDoor = false, unfilledSeat?: UnfilledSeat): Promise<void> {
+  oauth?: { resource: string; issuer: string }, taskDestination?: string, frontDoor = false, unfilledSeat?: UnfilledSeat,
+  queueWaitCeilingSeconds?: number): Promise<void> {
   const match = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(bind);
   if (!match) {
     console.error(`--bind takes host:port (for example 127.0.0.1:7437 or [::1]:7437), not ${bind}`);
@@ -263,7 +287,7 @@ async function serveHttp(daemonUrl: string, bind: string, grantService?: string,
   try {
     const header = grantServiceHeaderFile ? readGrantServiceHeader(grantServiceHeaderFile) : undefined;
     served = await startMcpHttpServer({ daemonUrl, host, port: Number(match[2]), tokenFile, taskDestination, frontDoor,
-      ...(unfilledSeat ? { unfilledSeat } : {}),
+      ...(unfilledSeat ? { unfilledSeat } : {}), ...(queueWaitCeilingSeconds !== undefined ? { queueWaitCeilingSeconds } : {}),
       ...(grantService ? { grantService: { url: grantService, ...(header ? { header } : {}) } } : {}), ...(oauth ? { oauth } : {}) });
   } catch (err) {
     console.error(err instanceof McpHttpConfigError ? err.message : `Can't serve on ${bind}: ${(err as Error).message}`);

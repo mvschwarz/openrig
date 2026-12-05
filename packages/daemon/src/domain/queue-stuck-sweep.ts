@@ -34,7 +34,7 @@ import { nodeExecutorStoppedReason } from "./node-inventory.js";
 import { isBoundTerminalSeat } from "./terminal-seat.js";
 import { unclaimedReminderRecipient } from "./parked-owner-escalation.js";
 import type Database from "better-sqlite3";
-import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, matchesRecordedHandoffTarget, QueueRepositoryError, type QueueItem, type QueueRepository } from "./queue-repository.js";
+import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { recordsNoWakeRoute } from "./gateway/destination-resolver.js";
 import { stalledPickupFinding } from "./queue-pickup.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
@@ -1081,9 +1081,17 @@ function polledBacklogText(member: string, rows: BacklogRow[], thresholdMinutes:
  *  conversation's reads, so it says only what OpenRig knows: nobody has claimed these rows. Built from the rows' fixed facts. */
 /** `attached`: a seat joined with `rig attach` as an external CLI, which reads its queue from the outside program it runs in.
  *  `named`: a conversation under the name its person gave it, which named itself as its work's return route. */
-function conversationBacklogText(address: string, rows: BacklogRow[], thresholdMinutes: number, kind: "conversation" | "attached" | "named" = "conversation"): { summary: string; body: string } {
+function conversationBacklogText(address: string, rows: BacklogRow[], thresholdMinutes: number, kind: "conversation" | "attached" | "named",
+  checkIn: InboxCheckIn, now: Date): { summary: string; body: string } {
   const { sorted, listed, count } = backlogListing(rows);
   const attached = kind === "attached";
+  // Whether it's listening: its reads of its own queue (a wait, or a list of its inbox). As the polled notice does, it says
+  // whether one fell within the threshold rather than its time, so a read rewrites the notice only when it changes that.
+  // Reading its queue is not reading these rows: only a claim shows it picked one up.
+  const listening = checkIn.state === "unknown" ? "unknown (the record of its queue reads is unavailable)"
+    : checkIn.state === "never" ? "no read of its own queue is recorded here"
+      : now.getTime() - Date.parse(checkIn.at) <= thresholdMinutes * 60_000
+        ? `it read its own queue within the last ${thresholdMinutes} min` : `no read of its own queue since ${checkIn.at}`;
   return {
     summary: backlogTitle(`${address}'s work`, rows.length),
     body:
@@ -1096,6 +1104,7 @@ function conversationBacklogText(address: string, rows: BacklogRow[], thresholdM
           `to it, and it picks up work when it reads its own queue)\n`
         : `conversation: ${address} (an address OpenRig issued to a person's own conversation, not a seat: no wake is sent to it, ` +
           `and it picks up work when it reads its own queue)\n`) +
+      `listening: ${listening}\n` +
       `unclaimed: ${count} (the threshold is ${thresholdMinutes} min)\n` +
       `${listed.join("\n")}\n` +
       `why: nobody has claimed these rows, and OpenRig can't tell whether ${attached ? "that program" : "the conversation"} has read them: only a claim shows ` +
@@ -2413,11 +2422,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const backlogText = (standsFor: BacklogRow[]) => parent
         ? parentBacklogText(seat, parent, standsFor, ageMinutes, parentNow(seat) === parent)
         : polled && deps.queueRepo.isIssuedConversation(seat)
-          ? conversationBacklogText(seat, standsFor, ageMinutes)
+          ? conversationBacklogText(seat, standsFor, ageMinutes, "conversation", deps.queueRepo.lastInboxCheckIn(seat), now)
           : polled && deps.queueRepo.isSelfRoutedConversation(seat)
-            ? conversationBacklogText(seat, standsFor, ageMinutes, "named")
+            ? conversationBacklogText(seat, standsFor, ageMinutes, "named", deps.queueRepo.lastInboxCheckIn(seat), now)
           : polled && deps.queueRepo.isExternalCliSeat(seat)
-            ? conversationBacklogText(seat, standsFor, ageMinutes, "attached")
+            ? conversationBacklogText(seat, standsFor, ageMinutes, "attached", deps.queueRepo.lastInboxCheckIn(seat), now)
           : polled
             ? polledBacklogText(seat, standsFor, ageMinutes, deps.queueRepo.hostedMemberCheckIn(seat, now), now)
             : unclaimedBacklogText(seat, standsFor, ageMinutes, node);
