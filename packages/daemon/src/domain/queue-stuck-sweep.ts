@@ -50,7 +50,12 @@ export const STUCK_SWEEP_INTERVAL_KEY = "queue.stuck_sweep_interval_seconds";
 export const DEFAULT_STUCK_SWEEP_INTERVAL_SECONDS = 300;
 export const STUCK_SWEEP_UNCLAIMED_AGE_KEY = "queue.stuck_sweep_unclaimed_age_minutes";
 export const DEFAULT_STUCK_SWEEP_UNCLAIMED_AGE_MINUTES = 60;
+export const STUCK_SWEEP_MAX_ROWS_PER_PASS_KEY = "queue.stuck_sweep_max_rows_per_pass";
+export const DEFAULT_STUCK_SWEEP_MAX_ROWS_PER_PASS = 200;
 export const STUCK_SWEEP_CUSTODY_WINDOW_HOURS = 24;
+
+/** Keep the prior pass's deferred order and retain custody rows beyond the collection window. */
+const deferredCandidatesByDb = new WeakMap<Database.Database, Map<string, Candidate["kind"]>>();
 
 /** Stamp tag on every routed finding row: the sweep's self-exclusion mark. */
 export const STUCK_SWEEP_FINDING_TAG = "stuck-sweep-finding";
@@ -347,6 +352,8 @@ export interface StuckSweepStatusSnapshot {
   findingsOpen: number;
   /** Findings left without a route in the last completed pass, not a cumulative error count. */
   findingsUndelivered: number;
+  /** Candidates deferred beyond the pass row cap in the last completed pass (`0` when uncapped). */
+  candidatesDeferred: number;
   /** Start of the pass in flight, or null between passes: a pass that never ends shows here, not only as a stale
    *  lastSweepAt. */
   runningSince: string | null;
@@ -355,7 +362,7 @@ export interface StuckSweepStatusSnapshot {
 }
 
 export interface StuckSweepStatus {
-  record(outcome: StuckSweepOutcome, detail?: { error?: string; created?: number; open?: number; undelivered?: number }): void;
+  record(outcome: StuckSweepOutcome, detail?: { error?: string; created?: number; open?: number; undelivered?: number; deferred?: number }): void;
   /** The scheduler's one-pass-at-a-time state, mirrored for /healthz. */
   pass(state: { runningSince: string | null; skippedTicks: number }): void;
   snapshot(): StuckSweepStatusSnapshot;
@@ -372,6 +379,7 @@ export function createStuckSweepStatus(): StuckSweepStatus {
     findingsRouted: 0,
     findingsOpen: 0,
     findingsUndelivered: 0,
+    candidatesDeferred: 0,
     runningSince: null,
     skippedTicks: 0,
   };
@@ -384,6 +392,7 @@ export function createStuckSweepStatus(): StuckSweepStatus {
       if (detail?.created) state.findingsRouted += detail.created;
       if (detail?.open !== undefined) state.findingsOpen = detail.open;
       if (detail?.undelivered !== undefined) state.findingsUndelivered = detail.undelivered;
+      if (detail?.deferred !== undefined) state.candidatesDeferred = detail.deferred;
     },
     pass(pass) {
       state.runningSince = pass.runningSince;
@@ -417,6 +426,16 @@ export function resolveStuckSweepUnclaimedAgeMinutes(): number {
   }
 }
 
+export function resolveStuckSweepMaxRowsPerPass(): number {
+  try {
+    const v = new SettingsStore().resolveOne(STUCK_SWEEP_MAX_ROWS_PER_PASS_KEY as never).value;
+    const n = typeof v === "number" ? v : Number(v);
+    return Number.isInteger(n) && n >= 0 ? n : DEFAULT_STUCK_SWEEP_MAX_ROWS_PER_PASS;
+  } catch {
+    return DEFAULT_STUCK_SWEEP_MAX_ROWS_PER_PASS;
+  }
+}
+
 export interface StuckSweepDeps {
   db: Database.Database;
   queueRepo: QueueRepository;
@@ -439,6 +458,8 @@ export interface StuckSweepDeps {
   resolveOperatorSeat?: () => string | null;
   unclaimedAgeMinutes?: number;
   custodyWindowHours?: number;
+  /** #3635: maximum deduplicated candidates handled in one pass (oldest evidence first); 0 disables the cap. */
+  maxRowsPerPass?: number;
   now?: Date;
   log?: (line: string) => void;
   /** Is this host id (or observed self-id) present in the operator's hosts registry?
@@ -482,6 +503,8 @@ export interface StuckSweepFindingAction {
 export interface StuckSweepResult {
   outcome: StuckSweepOutcome;
   findings: StuckSweepFindingAction[];
+  /** Number of deduplicated candidates deferred beyond `queue.stuck_sweep_max_rows_per_pass` in this pass. */
+  deferredCount?: number;
   error?: string;
 }
 
@@ -1160,6 +1183,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
   const run = async (): Promise<StuckSweepResult> => {
   const log = deps.log ?? ((line: string) => console.error(line));
   const status = deps.status;
+  const rawMaxRowsPerPass = deps.maxRowsPerPass ?? resolveStuckSweepMaxRowsPerPass();
+  const maxRowsPerPass = Number.isInteger(rawMaxRowsPerPass) && rawMaxRowsPerPass >= 0
+    ? rawMaxRowsPerPass
+    : DEFAULT_STUCK_SWEEP_MAX_ROWS_PER_PASS;
   try {
     const now = deps.now ?? new Date();
     // One recovery index and one linked-successor read per stretch of the pass, instead of one json_each scan per
@@ -1711,7 +1738,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
 
     const custodyHours = deps.custodyWindowHours ?? STUCK_SWEEP_CUSTODY_WINDOW_HOURS;
     const custodyCutoff = new Date(now.getTime() - custodyHours * 3_600_000).toISOString();
-    const openDanglingIds: string[] = [];
+    const previouslyDeferred = deferredCandidatesByDb.get(deps.db);
+    const custodyRecheckIds: string[] = [];
+    for (const [id, kind] of previouslyDeferred ?? []) {
+      if (kind === "dangling-closure") custodyRecheckIds.push(id);
+    }
     const danglingPrefix = "stuck-sweep:dangling-closure:";
     for (const { tags } of deps.db
       .prepare(`SELECT tags FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked') AND tags LIKE ?`)
@@ -1719,7 +1750,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       try {
         for (const tag of JSON.parse(tags) as string[]) {
           if (tag.startsWith(danglingPrefix)) {
-            openDanglingIds.push(tag.slice(danglingPrefix.length));
+            custodyRecheckIds.push(tag.slice(danglingPrefix.length));
           }
         }
       } catch {
@@ -1742,7 +1773,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             AND (q.handed_off_to IS NULL OR q.closure_target IS NOT q.handed_off_to)))
             AND (q.closure_target LIKE 'qitem-%' OR q.closure_reason = 'handed_off_to')`,
       )
-      .all(custodyCutoff, JSON.stringify(openDanglingIds)) as Array<{ qitem_id: string }>;
+      .all(custodyCutoff, JSON.stringify(custodyRecheckIds)) as Array<{ qitem_id: string }>;
     successors = createLinkedSuccessorLookup(deps.db, custodyRows.map((r) => r.qitem_id));
     const lookup = successors;
     for (const { qitem_id } of custodyRows) {
@@ -1752,6 +1783,52 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         : (source, target) => lookup.has(source, target));
       if (c && !deliveryHeld(c.row)) candidates.push(c);
     }
+
+    // #3635: order newly eligible work by evidence age and preserve the prior deferral order.
+    const candidateTimeMs = (c: Candidate): number => {
+      const parsed = Date.parse(c.evidenceAt || c.row.tsCreated);
+      return Number.isFinite(parsed) ? parsed : Number.MAX_SAFE_INTEGER;
+    };
+    const consolidated = new Map<string, Candidate>();
+    for (const c of candidates) {
+      if (dueToYield()) await yieldLoop();
+      const previous = consolidated.get(c.row.qitemId);
+      if (previous?.kind === "undelivered-wake" && c.kind === "unclaimed-obligation"
+        && recordsNoWakeRoute(previous.row.lastNudgeResult)) {
+        const destination = deps.queueRepo.classifyDestinationOf(c.row.destinationSession);
+        // Keep the stop diagnosis when the same row also passes the age threshold.
+        if (destination.class === "unroutable" && destination.stopped) continue;
+      }
+      consolidated.set(c.row.qitemId, c);
+    }
+    const dedupedCandidates = [...consolidated.values()];
+    dedupedCandidates.sort((a, b) => {
+      const na = candidateTimeMs(a);
+      const nb = candidateTimeMs(b);
+      if (na !== nb) return na - nb;
+      return a.row.qitemId.localeCompare(b.row.qitemId);
+    });
+    const deferredCandidates = new Map<string, Candidate["kind"]>();
+    let activeCandidates = dedupedCandidates;
+    if (maxRowsPerPass > 0 && dedupedCandidates.length > maxRowsPerPass) {
+      const waiting: Candidate[] = [];
+      for (const id of previouslyDeferred?.keys() ?? []) {
+        const candidate = consolidated.get(id);
+        if (candidate) waiting.push(candidate);
+      }
+      for (const candidate of dedupedCandidates) {
+        if (!previouslyDeferred?.has(candidate.row.qitemId)) waiting.push(candidate);
+      }
+      activeCandidates = waiting.slice(0, maxRowsPerPass);
+      for (const candidate of waiting.slice(maxRowsPerPass)) {
+        deferredCandidates.set(candidate.row.qitemId, candidate.kind);
+      }
+      deferredCandidatesByDb.set(deps.db, deferredCandidates);
+      log(`[stuck-sweep] pass row cap (${maxRowsPerPass}) deferred ${deferredCandidates.size} candidate(s)`);
+    } else {
+      deferredCandidatesByDb.delete(deps.db);
+    }
+    const deferredCount = deferredCandidates.size;
 
     // A finding for a confirmed-missing session goes to a live recovery seat when one is available,
     // since nothing would ever wake the missing one (the ladder covers handed-off batons only): the
@@ -1851,11 +1928,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       c.why += `. This finding goes to ${recipient.seat}, ${NO_WAKE_ROUTE_RULES[recipient.chosen]}`;
       c.route = recipient.seat;
     };
-    for (const c of candidates) {
+    for (const c of activeCandidates) {
       if (dueToYield()) await yieldLoop();
       routeAroundMissing(c);
     }
-    for (const c of candidates) {
+    for (const c of activeCandidates) {
       if (dueToYield()) await yieldLoop();
       routeAroundNoWake(c);
     }
@@ -1864,7 +1941,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // new one is created durable + waking (the create path's default nudge).
     const findings: StuckSweepFindingAction[] = [];
     const liveDedupTags = new Set<string>();
-    const candidateIds = new Set(candidates.map((c) => c.row.qitemId));
+    const candidateIds = new Set(activeCandidates.map((c) => c.row.qitemId));
     const drainDeferredIds = new Set<string>();
     const failedCreates: string[] = [];
     const unknownRig = (err: unknown): boolean => err instanceof QueueRepositoryError && err.code === "unknown_destination_rig";
@@ -2098,19 +2175,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       })();
     };
     const unclaimedBacklog = new Map<string, Candidate[]>();
-    const consolidated = new Map<string, Candidate>();
-    for (const c of candidates) {
-      if (dueToYield()) await yieldLoop();
-      const previous = consolidated.get(c.row.qitemId);
-      if (previous?.kind === "undelivered-wake" && c.kind === "unclaimed-obligation"
-        && recordsNoWakeRoute(previous.row.lastNudgeResult)) {
-        const destination = deps.queueRepo.classifyDestinationOf(c.row.destinationSession);
-        // Keep the stop diagnosis when the same row also passes the age threshold.
-        if (destination.class === "unroutable" && destination.stopped) continue;
-      }
-      consolidated.set(c.row.qitemId, c);
-    }
-    for (const c of consolidated.values()) {
+    for (const c of activeCandidates) {
       if (dueToYield()) await yieldLoop();
       // #3315: a terminal server can be lost during the pass too, with no maintenance drain active.
       if (deps.queueRepo.deliveryDrains.anyHeld()
@@ -3200,6 +3265,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // unconfirmed send, a fresh post window, or a larger unclaimed age) do not
       // prove resolution either: delivery/pickup findings need source evidence.
       if (suppressedTags.has(dedupTag)) continue;
+      // #3635: candidates deferred beyond this pass's row cap stay eligible on the next pass; do not close their open findings.
+      if (stuckId && deferredCandidates.has(stuckId)) continue;
       // #2661: a claim working only on a grace (a background shell, a pending managed restore) is not resolved: the
       // grace stops new detection, and an open stall recovery stays open, so the ceiling's expiry stays actionable.
       if (kind === "stalled-after-claim" && stuckId && deps.queueRepo.getById(stuckId, { waiting: false })?.pickup?.grace) continue;
@@ -3239,16 +3306,18 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     }
 
     const undelivered = findings.filter((finding) => finding.action === "unreported").length;
-    const counts = { ...findingCounts(deps.db, findings), undelivered };
+    const counts = { ...findingCounts(deps.db, findings), undelivered, deferred: deferredCount };
     if (failedCreates.length > 0) {
       // Not a clean or complete pass: say so, while keeping the findings that were made.
       const error = failedCreates.join("; ");
       status?.record("failed", { error, ...counts });
-      return { outcome: "failed", findings, error };
+      return { outcome: "failed", findings, ...(deferredCount > 0 ? { deferredCount } : {}), error };
     }
-    const outcome = undelivered > 0 ? "partial" : findings.length > 0 ? "findings" : "clean";
+    const outcome: StuckSweepOutcome = undelivered > 0 || deferredCount > 0
+      ? "partial"
+      : findings.length > 0 ? "findings" : "clean";
     status?.record(outcome, counts);
-    return { outcome, findings };
+    return { outcome, findings, ...(deferredCount > 0 ? { deferredCount } : {}) };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     // Loud, never silent: the failure lands on the log AND the status surface (healthz).
