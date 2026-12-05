@@ -1602,7 +1602,10 @@ export class RestoreOrchestrator {
         return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
           error: follow.error(node.logicalId, this.freshSeatCommand(rigId, data, node.logicalId)), ...notStarted };
       }
-      if (follow.kind === "resume") currentSession = follow.session;
+      if (follow.kind === "resume") {
+        currentSession = follow.session;
+        warnings?.push(`${node.logicalId}: the selected snapshot predates this seat's current session (${follow.session.id}), so this launch resumes that session's conversation, not the snapshot's.`);
+      }
     }
     const carried = currentSession ?? snapshotCarry;
     if (!currentSession && carried && carried.nodeId !== nodeId) {

@@ -1068,6 +1068,7 @@ describe("RestoreOrchestrator", () => {
       expect(result.launched?.[0]?.status).toBe("resumed");
       expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
       expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("before-fresh");
+      expect(result.warnings?.join(" ")).toMatch(/predates this seat's current session/);
     });
 
     it("resumes it after a periodic snapshot taken while it was stopped", async () => {
