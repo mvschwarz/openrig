@@ -25,7 +25,8 @@ import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, bearerAuthHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry } from "../host-registry.js";
+import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry } from "../host-registry.js";
+import { headersFileOpenToOthers, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
 import { DaemonClient, operatorAuthHeaders } from "../client.js";
@@ -56,7 +57,8 @@ export function resolvePairTimeoutMs(raw: string | undefined): number {
 // rig host doctor — stepwise, honest, three-valued (FR-1 + FR-2).
 // ---------------------------------------------------------------------------
 
-export type CheckStatus = "pass" | "fail" | "unknown";
+/** "warn": said, never a failure (it doesn't set the exit code). */
+export type CheckStatus = "pass" | "fail" | "unknown" | "warn";
 
 export interface CheckRow {
   step: string;
@@ -68,7 +70,8 @@ export interface CheckRow {
 
 export interface DoctorDeps {
   run: (host: HostEntry, argv: readonly string[]) => Promise<CrossHostResult>;
-  httpGet: (url: string, headers?: Record<string, string>) => Promise<{ status: number; body: string }>;
+  /** `redirect: "manual"` returns a 3xx as its status, not followed (a host with extra headers). */
+  httpGet: (url: string, headers?: Record<string, string>, redirect?: "manual") => Promise<{ status: number; body: string }>;
   /** OPR.0.4.6.MH1 FR-6: bounded JSON POST for the pair handshake.
    *  Optional so existing DoctorDeps fixtures keep compiling; the pair
    *  verb falls back to plain fetch when absent. */
@@ -176,8 +179,8 @@ function tailscaleRunSshFromPrefs(text: string): boolean | undefined {
 function defaultDoctorDeps(): DoctorDeps {
   return {
     run: (host, argv) => runCrossHostCommand(host, argv),
-    httpGet: async (url, headers) => {
-      const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+    httpGet: async (url, headers, redirect) => {
+      const res = await fetch(url, { headers, ...(redirect ? { redirect } : {}), signal: AbortSignal.timeout(10_000) });
       return { status: res.status, body: await res.text() };
     },
     httpPost: async (url, body) => {
@@ -316,8 +319,23 @@ export async function doctorLegs(host: HostEntry, deps: DoctorDeps): Promise<Che
     rows.push({ step: "transport-reachability", status: "fail", detail: bearer.error, fix: "set the bearer env var / file the registry entry points at (pointer names: rig host list)" });
     return rows;
   }
+  const sent = hostRequestHeaders(host as HttpHostEntry);
+  const headersFile = (host as HttpHostEntry).headers_file;
+  if (!sent.ok) {
+    rows.push({ step: "headers-file", status: "fail", detail: sent.error, fix: `make ${headersFile} hold one Name: value line per header, readable by this user` });
+    return rows;
+  }
+  // The file holds credentials; a mode other users can read is said, never refused.
+  if (headersFile && headersFileOpenToOthers(headersFile)) {
+    rows.push({ step: "headers-file", status: "warn", detail: `${headersFile} can be read by other users of this machine`, fix: `chmod 600 ${headersFile}` });
+  }
+  const redirect = sent.extra ? "manual" as const : undefined;
   try {
-    const health = await deps.httpGet(`${(host as HttpHostEntry).url}/healthz`, bearerAuthHeaders(bearer.token));
+    const health = await deps.httpGet(`${(host as HttpHostEntry).url}/healthz`, sent.headers, redirect);
+    if (redirect && health.status >= 300 && health.status < 400) {
+      rows.push({ step: "transport-reachability", status: "fail", detail: `healthz ${redirectNotFollowed(health.status)}`, fix: "the host's extra headers weren't accepted where they were sent (an access gateway redirects to its login page) — check the headers file's values" });
+      return rows;
+    }
     if (health.status === 401 || health.status === 403) {
       rows.push(bearer.token
         ? { step: "transport-reachability", status: "fail", detail: `daemon reachable but rejected the bearer (HTTP ${health.status})`, fix: "registry is reachable but the token is wrong — rotate/set the bearer the entry points at" }
@@ -379,7 +397,7 @@ export async function doctorLegs(host: HostEntry, deps: DoctorDeps): Promise<Che
     fix: "verify via an ssh-transport entry for this host, or on the host directly: rig --version",
   });
   try {
-    const ps = await deps.httpGet(`${(host as HttpHostEntry).url}/api/ps`, bearerAuthHeaders(bearer.token));
+    const ps = await deps.httpGet(`${(host as HttpHostEntry).url}/api/ps`, sent.headers, redirect);
     rows.push(ps.status >= 200 && ps.status < 300
       ? { step: "remote-identity", status: "pass", detail: bearer.token ? "authenticated daemon API answers (/api/ps)" : "daemon API answers (/api/ps; anonymous — no bearer configured)" }
       : { step: "remote-identity", status: "fail", detail: `/api/ps returned HTTP ${ps.status}`, fix: "daemon healthz is up but the API is unhealthy — check remote daemon logs" });
@@ -564,7 +582,7 @@ function renderRows(rows: CheckRow[], json: boolean | undefined): void {
     console.log(JSON.stringify(rows));
     return;
   }
-  const glyph = { pass: "✓", fail: "✗", unknown: "?" } as const;
+  const glyph = { pass: "✓", fail: "✗", unknown: "?", warn: "!" } as const;
   for (const r of rows) {
     console.log(`${glyph[r.status]} ${r.step}: ${r.detail}${r.fix ? `\n    fix: ${r.fix}` : ""}`);
   }
@@ -618,13 +636,14 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--url <url>", "Remote daemon base URL — http transport")
     .option("--bearer-env <name>", "Env var NAME holding the bearer token — http transport (optional pointer, never a value; omit both bearer flags for a tokenless daemon). The default scoped launch filters bearer variables named by a readable, parseable hosts.yaml; for a seat that runs cross-host commands, use --bearer-file with a file the sending process can read.")
     .option("--bearer-file <path>", "File PATH holding the bearer token — http transport (optional pointer, never a value; at most one bearer flag)")
+    .option("--headers-file <path>", "File PATH of extra request headers for this host only, one Name: value per line (an access gateway's service token, for example) — http transport. Keep it 0600; its values are sent to this host's URL only, and a redirect isn't followed")
     .option("--queue-delivery <mode>", "pull: this host's queue rows are staged here for it to pull, never pushed. With no --transport, adds a pull receiver (no address)")
     .option("--queue-pull", "ssh transport: rig queue pull on this machine pulls the queue rows that host staged for it")
     .option("--queue-pull-as <name>", "ssh transport, with --queue-pull: the receiver name to pull as on that host (default: this host's self id)")
     .option("--notes <text>", "Free-form operator note")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action((opts: { id: string; transport?: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
+    .action((opts: { id: string; transport?: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
       // A pull receiver (#3269) has no transport: it is never called. Every other entry still needs one.
       if (opts.transport === undefined && opts.queueDelivery !== "pull") {
         console.error("--transport <ssh|http> is required, or pass --queue-delivery pull with no --transport to add a pull receiver");
@@ -638,6 +657,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       if (opts.url !== undefined) rawEntry["url"] = opts.url;
       if (opts.bearerEnv !== undefined) rawEntry["bearer_env"] = opts.bearerEnv;
       if (opts.bearerFile !== undefined) rawEntry["bearer_file"] = opts.bearerFile;
+      if (opts.headersFile !== undefined) rawEntry["headers_file"] = opts.headersFile;
       if (opts.queueDelivery !== undefined) rawEntry["queue_delivery"] = opts.queueDelivery;
       if (opts.queuePull) rawEntry["queue_pull"] = true;
       if (opts.queuePullAs !== undefined) rawEntry["queue_pull_as"] = opts.queuePullAs;
@@ -767,6 +787,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--target <target>", "SSH target — ssh transport")
     .option("--user <user>", "SSH user — ssh transport (empty string clears the value)")
     .option("--url <url>", "Remote daemon base URL — http transport")
+    .option("--headers-file <path>", "File PATH of extra request headers for this host only, one Name: value per line — http transport (empty string clears the value)")
     .option("--queue-delivery <mode>", "pull: stage this host's queue rows here for it to pull (ssh or http transport; empty string clears the value)")
     .option("--queue-pull", "Pull the queue rows that host stages for this one (ssh transport)")
     .option("--no-queue-pull", "Stop pulling from that host (clears queue_pull; clear --queue-pull-as with it)")
@@ -774,11 +795,12 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action(async (id: string, opts: { target?: string; user?: string; url?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
+    .action(async (id: string, opts: { target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
       const changes: Record<string, unknown> = {};
       if (opts.target !== undefined) changes["target"] = opts.target;
       if (opts.user !== undefined) changes["user"] = opts.user;
       if (opts.url !== undefined) changes["url"] = opts.url;
+      if (opts.headersFile !== undefined) changes["headers_file"] = opts.headersFile;
       if (opts.queueDelivery !== undefined) changes["queue_delivery"] = opts.queueDelivery;
       // --no-queue-pull clears the key, the way an empty string clears a text field.
       if (opts.queuePull !== undefined) changes["queue_pull"] = opts.queuePull ? true : "";

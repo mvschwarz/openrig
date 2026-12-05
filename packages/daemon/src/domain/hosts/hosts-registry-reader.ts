@@ -49,6 +49,9 @@ export interface HttpHostEntry {
   url: string;
   bearer_env?: string;
   bearer_file?: string;
+  /** A private file of extra request headers for this host only (`Name: value` lines, such as an access gateway's
+   *  service token), read at call time and sent on every request to `url`, never to another origin. */
+  headers_file?: string;
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
   notes?: string;
@@ -242,7 +245,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
 
     if (isReverse) {
       // Never called, so no address; exactly one bearer, the pairing token it presents when it dials in.
-      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
+      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"] as const) {
         if (entry[key] !== undefined) {
           return { ok: false, error: `${prefix}.${key}: a reverse host dials this daemon and is never called, so it takes no ${key}` };
         }
@@ -354,6 +357,10 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (hasFile && (typeof bearerFile !== "string" || bearerFile.trim() === "")) {
         return { ok: false, error: `${prefix}.bearer_file: must be a non-empty file path` };
       }
+      const headersFile = entry["headers_file"];
+      if (headersFile !== undefined && (typeof headersFile !== "string" || headersFile.trim() === "")) {
+        return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
+      }
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -361,6 +368,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         url: url as string,
         ...(hasEnv ? { bearer_env: bearerEnv as string } : {}),
         ...(hasFile ? { bearer_file: bearerFile as string } : {}),
+        ...(headersFile !== undefined ? { headers_file: headersFile as string } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
