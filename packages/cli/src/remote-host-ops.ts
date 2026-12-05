@@ -81,14 +81,16 @@ export async function runRemoteHttpOp(
     if (sent.extra && res.status >= 300 && res.status < 400) {
       return { ok: false, failedStep, error: redirectNotFollowed(res.status) };
     }
+    // 202 unconfirmed (ok false, outcome "unconfirmed"): the daemon's convention for a request that may have arrived with no usable
+    // answer (remote talk; this machine's relay for a machine that dials in, when its channel dropped in flight). It's unconfirmed, as a
+    // thrown error after sending is on the direct path: never success, and read the seat before sending again.
+    const answered = res.data as { ok?: unknown; outcome?: unknown; error?: unknown } | null;
+    if (res.status === 202 && answered?.ok === false && answered.outcome === "unconfirmed") {
+      const sender = await carriedSender(client);
+      return { ok: false, failedStep: "remote-outcome-unknown", error: typeof answered.error === "string" ? answered.error : "the outcome is unconfirmed", data: res.data,
+        outcomeUnknown: true, ...(sender ? { sender } : {}) };
+    }
     if (failedStep !== "none") {
-      // A machine that dials in is reached through this machine's own daemon relay, which answers 504 outcome_unknown when the
-      // channel dropped with the request in flight: the request may have arrived, so it's unconfirmed, exactly as a thrown error
-      // after sending is on the direct path (read the seat before sending again).
-      if (res.status === 504 && (res.data as { error?: unknown } | null)?.error === "outcome_unknown") {
-        const sender = await carriedSender(client);
-        return { ok: false, failedStep, error: `HTTP ${res.status}`, data: res.data, outcomeUnknown: true, ...(sender ? { sender } : {}) };
-      }
       // Carry the origin response body on failures too (additive): the
       // remote route's own error text is the honest detail a caller
       // surfaces beside the step class.

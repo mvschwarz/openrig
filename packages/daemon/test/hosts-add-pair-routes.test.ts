@@ -1083,6 +1083,26 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
     expect(existsSync(join(home, "hosts.yaml"))).toBe(false);
   });
 
+  it("a pairing whose ownership marker can't be written isn't finished: its own token goes, nothing is added, and it says so", async () => {
+    const started = await app.request("/api/hosts/pair", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-nomark" }),
+    });
+    expect(started.status).toBe(200);
+    const { pairId } = await started.json() as { pairId: string };
+    const tokenPath = join(home, "secrets", "host-vps-nomark.token");
+    mkdirSync(`${tokenPath}.paired`, { recursive: true });   // a directory where the marker goes: its write fails
+    targetState = { status: "approved", token: "issued-bearer" };
+    const done = await app.request(`/api/hosts/pair/${pairId}`, { headers: auth });
+    expect(done.status).toBe(500);
+    expect(((await done.json()) as { error: string }).error).toBe("pair_token_write_failed");
+    expect(existsSync(tokenPath)).toBe(false);
+    const yaml = existsSync(join(home, "hosts.yaml")) ? readFileSync(join(home, "hosts.yaml"), "utf8") : "";
+    expect(yaml).not.toContain("vps-nomark");
+    rmSync(`${tokenPath}.paired`, { recursive: true, force: true });
+  });
+
   it("B1: add failure AFTER approval (preflight/add race) removes only the token THIS pairing created; the racing entry survives", async () => {
     const started = await app.request("/api/hosts/pair", {
       method: "POST",

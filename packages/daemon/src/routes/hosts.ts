@@ -819,10 +819,12 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       return new Response(r.body, { status: r.status, headers: answer });
     } catch (err) {
       const code = (err as { cause?: { code?: string } }).cause?.code;
-      // The same honesty as the channel's: never sent reads as unreachable; dropped in flight reads as unknown.
+      // The same honesty and the same convention as remote talk's (remote-talk.ts): never sent reads as unreachable (502); dropped in
+      // flight, or no usable answer after it may have arrived, is 202 unconfirmed, and the caller reads the seat before sending again.
       return code === "ECONNREFUSED"
         ? c.json({ error: "unreachable", message: `${hostId} has no channel connected to this daemon` }, 502)
-        : c.json({ error: "outcome_unknown", message: (err as Error).message }, 504);
+        : c.json({ ok: false, outcome: "unconfirmed", error: (err as Error).message,
+          guidance: "The request may have reached that machine; its outcome is unconfirmed. Read the result there before sending it again." }, 202);
     }
   });
 
@@ -968,8 +970,6 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     try {
       mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
       writeFileSync(tokenPath, `${remote.token}\n`, { mode: 0o600, flag: "wx" });
-      // Ownership, recorded: Forget removes this token file only while its marker says pairing created it.
-      try { writeFileSync(pairedMarkerOf(tokenPath), "", { mode: 0o600 }); } catch { /* without it, Forget leaves the file: the safe side */ }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") {
         clientPairs.delete(c.req.param("pairId"));
@@ -979,6 +979,13 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
         }, 409);
       }
       return c.json({ error: "pair_token_write_failed", message: (err as Error).message }, 500);
+    }
+    // Ownership, recorded as part of pairing: Forget removes this token file only while its marker says pairing created it. Without the
+    // marker the pairing isn't finished: the token this attempt created (exclusively, above) goes, and nothing is added.
+    try { writeFileSync(pairedMarkerOf(tokenPath), "", { mode: 0o600 }); } catch (err) {
+      rmSync(tokenPath, { force: true });
+      clientPairs.delete(c.req.param("pairId"));
+      return c.json({ error: "pair_token_write_failed", message: `the pairing's ownership marker couldn't be written: ${(err as Error).message}` }, 500);
     }
     const added = addHostEntry({
       id: rec.hostId,

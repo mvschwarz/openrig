@@ -109,10 +109,10 @@ describe("a machine that dials in, on /api/hosts", () => {
     const post = await a.request("/api/hosts/mini/via/api/transport/send", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
     expect(post.status).toBe(200);
     expect(seen.at(-1)).toMatchObject({ method: "POST", path: "/api/transport/send" });
-    // Dropped with the request in flight: the outcome is unknown (the CLI reads this as unconfirmed), never "unreachable".
+    // Dropped with the request in flight: 202 unconfirmed, remote talk's convention (the CLI reads it so), never "unreachable".
     const dropped = await a.request("/api/hosts/mini/via/api/transport/send?drop=1", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-    expect(dropped.status).toBe(504);
-    expect(await dropped.json()).toMatchObject({ error: "outcome_unknown" });
+    expect(dropped.status).toBe(202);
+    expect(await dropped.json()).toMatchObject({ ok: false, outcome: "unconfirmed" });
     machine(hub, "mini");
     expect((await a.request("/api/hosts/other/via/api/ps")).status).toBe(404);
     expect((await app(null).request("/api/hosts/mini/via/api/ps")).status).toBe(503);
