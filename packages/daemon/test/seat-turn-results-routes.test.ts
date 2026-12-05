@@ -209,18 +209,39 @@ it("counts one turn once when both sources report the same success with differen
   } }] } });
 });
 
-it("keeps two separate turns with the same outcome apart when their clocks coincide", async () => {
+it("counts consecutive failed turns separately but sends them as one failure episode", async () => {
   const { usage, post, health, notices } = fixture();
   // Both turns carry the same outcome and the very same clock reading; only the entry id says they are two
-  // turns, so nothing may be merged by the close times.
+  //  turns, so nothing may be merged by the close times — the turn COUNT stays two. The NOTICE is one:
+  //  the episode ends at a successful turn, not at each failed turn.
   const stamp = "2099-12-03T08:00:00.000Z";
   expect((await post(1, "error", "first-run", stamp, "turn-a")).status).toBe(200);
   expect((await usage("turn-a", stamp, "error")).status).toBe(200);
   expect((await post(2, "error", "first-run", stamp, "turn-b")).status).toBe(200);
   expect((await usage("turn-b", stamp, "error")).status).toBe(200);
-  expect(notices()).toHaveLength(2);
+  expect(notices()).toHaveLength(1);
   expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
     state: "failed", counts: { failed: 2 }, history: { sampled: 2 },
+  } }] } });
+});
+
+it("ends a failure episode at a success: error, error, stop, error gives 3 counts and 2 notices", async () => {
+  const { usage, post, health, notices } = fixture();
+  // A different entry id per turn, the same id in both reports of one turn (the real event shape).
+  //  Before the success: two failures counted, one notice. After the last error: three failures
+  //  counted and two notices overall.
+  const report = (sequence: number, entryId: string, marker: string, at: string) =>
+    Promise.all([post(sequence, marker, "first-run", at, entryId), usage(entryId, at, marker)]);
+  const t0 = "2099-12-03T08:00:00.000Z";
+  await report(1, "err-1", "error", t0);
+  await report(2, "err-2", "error", "2099-12-03T08:00:10.000Z");
+  expect(notices()).toHaveLength(1);
+  await report(3, "stop-3", "stop", "2099-12-03T08:00:20.000Z");
+  expect(notices()).toHaveLength(1);
+  await report(4, "err-4", "error", "2099-12-03T08:00:30.000Z");
+  expect(notices()).toHaveLength(2);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "failed", counts: { failed: 3, succeeded: 1 }, history: { sampled: 4 },
   } }] } });
 });
 

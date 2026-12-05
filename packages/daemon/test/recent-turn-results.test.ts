@@ -144,4 +144,29 @@ describe("recent turn results", () => {
     recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 2, source: "pi-rpc", at, marker: "error", entryId: "entry-b" });
     expect(readTurnResults(db, "node", "first")).toMatchObject({ state: "failed", counts: { failed: 2 }, history: { sampled: 2 } });
   });
+
+  it("shares one episode key across consecutive failures and both sources, ended by a success", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    db.exec("CREATE TABLE sessions (id TEXT, node_id TEXT, session_name TEXT)");
+    // The run's first failure is seen only by usage, the second only live: consecutive failed turns
+    //  count separately but key ONE episode — whichever source observed each.
+    usageEntry(db, "usage-first", at, "error");
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 1, source: "pi-rpc",
+      at: "2026-12-03T08:00:05.000Z", marker: "error", entryId: "live-second" });
+    const run = readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z");
+    expect(run).toMatchObject({ state: "failed", counts: { failed: 2 }, history: { sampled: 2 } });
+    expect(run.episode).not.toBeNull();
+    // A later failure continues the SAME episode; a success ends it and the next failure opens a new one.
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 2, source: "pi-rpc",
+      at: "2026-12-03T08:00:10.000Z", marker: "error", entryId: "live-third" });
+    expect(readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z").episode).toBe(run.episode);
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 3, source: "pi-rpc",
+      at: "2026-12-03T08:00:15.000Z", marker: "stop", entryId: "stop-4" });
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 4, source: "pi-rpc",
+      at: "2026-12-03T08:00:20.000Z", marker: "error", entryId: "err-5" });
+    const reopened = readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z");
+    expect(reopened).toMatchObject({ state: "failed", counts: { failed: 4, succeeded: 1 }, history: { sampled: 5 } });
+    expect(reopened.episode).not.toBe(run.episode);
+  });
 });

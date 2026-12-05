@@ -31,11 +31,10 @@ type Report = Omit<Row, "episode" | "source" | "entryId"> & {
 };
 
 /**
- * A failure episode's identity. Pi's usage entry for a turn keeps the id of the assistant message entry the live
- * report saw end, and the two sources' timestamps never agree in production (the live report is stamped at turn
- * end, the usage entry with Pi's own entry time). The entry id is therefore the only stable join: hashing it into
- * the integer episode key lets the live notice and a later usage reconcile converge on the SAME episode, and lets
- * two separate turns stay separate. A turn with no entry id keeps the sequence-based key it always had.
+ * A failure episode's identity. Pi's usage entry for a turn keeps the id of the assistant message entry the
+ * live report names (the two sources' observation times differ), so the entry id is the only stable join:
+ * hashing it into the integer episode key lets the live notice and a later usage reconcile converge on the
+ * SAME episode. A turn with no entry id keeps the sequence-based key it always had.
  */
 function episodeKey(nodeId: string, generation: string, entryId: string): number {
   return createHash("sha256").update(`${nodeId}\u0000${generation}\u0000${entryId}`).digest().readUIntBE(0, 6);
@@ -59,9 +58,12 @@ export function recordTurnResult(db: Database.Database, report: Report): void {
       WHERE node_id = ? AND generation = ? AND reporter_id = ?`).get(nodeId, generation, reporterId))) return;
     // Keep episode keys monotonic across reporters, including ones from before the migration.
     const sequence = Math.max((previous?.sequence ?? 0) + 1, reporterSequence);
+    // One episode ends only at a successful turn: a failure continues the open episode — consecutive failed
+    //  turns are one notice, whichever source observed them — and an entry id keys it by the turn's real
+    //  identity. A row with no id keeps the sequence-based continuation it always had.
     const episode = outcome === "succeeded" ? null
       : outcome === "failed"
-        ? (entryId ? episodeKey(nodeId, generation, entryId) : previous?.episode ?? sequence)
+        ? previous?.episode ?? (entryId ? episodeKey(nodeId, generation, entryId) : sequence)
         : previous?.episode ?? null;
     db.prepare(`INSERT INTO seat_turn_results (node_id, generation, sequence, source, observed_at, marker, episode,
       reporter_id, reporter_sequence, entry_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -121,9 +123,11 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
   for (const row of [...rows].reverse()) {
     const outcome = classifyStopReason(row.marker);
     if (outcome === "succeeded") episode = null;
-    // Each identity-bearing failed turn is its own episode, so a later failure (a new turn) supersedes rather
-    // than reusing the older key. Legacy rows without an id keep the stored episode a retry chain shares.
-    else if (outcome === "failed") episode = rowEpisodeKey(row, nodeId, generation);
+    // One failure EPISODE ends at a successful turn: every failed turn in the run — each counted
+    //  separately, whichever source observed it — shares the FIRST failure's key, so consecutive failures
+    //  send one notice and the live report and a usage reconcile converge on the same key. A turn with no
+    //  id keeps the stored episode a retry chain shares (the sequence-based key it always had).
+    else if (outcome === "failed") episode ??= rowEpisodeKey(row, nodeId, generation);
     else if (row.episode !== null && row === rows.at(-1)) episode = row.episode;
   }
   rows = rows.slice(0, LIMIT);
