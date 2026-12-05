@@ -115,10 +115,12 @@ function pairQuestion(requester: string, code: string): HumanQuestion[] {
 /** A close that refuses the request: a denied, canceled or failed state; a done close with any reason but no-follow-on
  *  (Steering's Deny and Drop, an agent seat's `--closure-reason denied`); or a done close that carries no answer and
  *  doesn't name Approve (an agent seat's bare close, a bare Approve verb). A close that carries the person's answer, a
- *  click, their words, or a reply with no words (`answered`), refuses nothing by itself. */
+ *  click, their words, or a reply with no words (`answered`), refuses nothing by itself; nor does a relayed answer's close
+ *  (`relayed-answer`: an agent passed on what the person said elsewhere), whose words go back to the receiving agent. */
 function pairClosedRefusing(item: QueueItem | null, answered = item?.humanAnswers?.[PAIR_QUESTION_ID] != null): boolean {
   if (!item) return false;
   if (item.state === "denied" || item.state === "canceled" || item.state === "failed") return true;
+  if (item.state === "done" && item.closureReason === "relayed-answer") return false;
   return item.state === "done" && (item.closureReason !== "no-follow-on" || (!answered && item.resolution?.trim() !== PAIR_APPROVE));
 }
 

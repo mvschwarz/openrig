@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import type { TmuxResult, TmuxCursorPosition } from "../adapters/tmux.js";
+import type { TmuxResult, TmuxCursorPosition, SessionProbe } from "../adapters/tmux.js";
 import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_OPTION, withWindowPin } from "./window-pin.js";
 
 // OPR.0.4.0.38 - real-terminal session broker.
@@ -56,6 +56,15 @@ export interface TerminalSubscriber {
 export interface BrokerTmux {
   humanInput?<T>(name: string, fn: () => Promise<T>): Promise<T>;
   hasSession(name: string): Promise<boolean>;
+  /** Whether a pane (`%N`) or window (`@N`) still exists, classified as probeSession classifies a session. With `server`,
+   *  only that server can answer `absent`. */
+  probeTarget?(target: string, server?: { pid: string; start: string }): Promise<SessionProbe>;
+  /** The panes of the session's current window, so the broker can name the pane its pipe runs on. When it's offered and
+   *  names no active pane, a later stop can't be verified. Without it (other embedders), the pipe is targeted by session. */
+  listPanes?(target: string): Promise<Array<{ id: string; active: boolean }>>;
+  /** The tmux server a pane is on (pid and start time). A replaced server reuses pane ids for other sessions' panes, so
+   *  the pipe's stop is held to this server. Missing or null: the pane counts as unnamed. */
+  paneTerminal?(pane: string): Promise<{ server: { pid: string; start: string } } | null>;
   setWindowOption(name: string, option: string, value: string): Promise<TmuxResult>;
   /** The window's own value (null: none set, so it inherits; undefined: unreadable). */
   getWindowLocalOption?(name: string, option: string): Promise<string | null | undefined>;
@@ -65,7 +74,8 @@ export interface BrokerTmux {
   restoreWindowOption?(name: string, option: string, value: string | null): Promise<TmuxResult>;
   resizeWindow(name: string, cols: number, rows: number): Promise<TmuxResult>;
   startPipePane(name: string, outputPath: string): Promise<TmuxResult>;
-  stopPipePane(name: string): Promise<TmuxResult>;
+  /** With `server`, tmux stops the pipe only while that server holds the pane, in one command. */
+  stopPipePane(name: string, server?: { pid: string; start: string }): Promise<TmuxResult>;
   sendKeys(name: string, keys: string[]): Promise<TmuxResult>;
   sendText(name: string, text: string): Promise<TmuxResult>;
   capturePaneScreen(name: string, opts?: { escapeSequences?: boolean }): Promise<string | null>;
@@ -90,6 +100,8 @@ export interface BrokerOptions {
   maxHistoryBytes?: number;
   /** Called when the broker has no remaining subscribers (or open failed). */
   onEmpty?: (sessionName: string) => void;
+  /** Report an owned resource cleanup failure (or its later verified success) to the daemon registry. */
+  onCleanup?: (resource: string, error: Error | null) => void;
 }
 
 /** Client-driven input. There is deliberately NO resize message (FR-7). */
@@ -184,6 +196,14 @@ export class TerminalSessionBroker {
   private historyBytes = 0;
   private outputPath: string | null = null;
   private pipeActive = false;
+  // The pane the pipe runs on (`%N`), read when it starts. The pipe is stopped there, and proved gone there: the pane can
+  // outlive this session when its window is linked into another one. Null when it couldn't be read.
+  private pipePane: string | null = null;
+  // The tmux server the pane was named on, set exactly when pipePane is.
+  private pipeServer: { pid: string; start: string } | null = null;
+  // True when the pane read was available and failed to name one. The pipe then starts on the session's active pane,
+  // which can change before it's stopped, so a stop by session can't show the pipe's own pane stopped.
+  private pipePaneUnknown = false;
   private tailInterval: ReturnType<typeof setInterval> | null = null;
   private livenessInterval: ReturnType<typeof setInterval> | null = null;
   private lastSize = 0;
@@ -197,6 +217,7 @@ export class TerminalSessionBroker {
   private tailStarted = false;
   private torndown = false;
   private teardownPromise: Promise<void> | null = null;
+  private readonly onCleanup?: BrokerOptions["onCleanup"];
   // The honest close reason a subscriber should get if it resumes (after an
   // async open/seed) to find the broker already torn down. Set on every
   // teardown path so a late/racing attach never goes silently live.
@@ -217,6 +238,7 @@ export class TerminalSessionBroker {
     this.fixedGeometry = typeof opts.fixedGeometry === "function" ? opts.fixedGeometry() : opts.fixedGeometry === true;
     this.maxHistoryBytes = opts.maxHistoryBytes ?? MAX_HISTORY_BYTES;
     this.onEmpty = opts.onEmpty;
+    this.onCleanup = opts.onCleanup;
   }
 
   get subscriberCount(): number {
@@ -429,7 +451,7 @@ export class TerminalSessionBroker {
     this.teardownPromise = (async () => {
       if (this.pipeActive) {
         this.pipeActive = false;
-        await this.tmux.stopPipePane(this.sessionName).catch(() => {});
+        await this.stopPipe("shutdown dispose");
       }
       // An open still in flight finishes its pin first, so the release below sees it. Then, before onEmpty as in
       // teardown, the release: a broker created next reads the given-back value, not this one's pin.
@@ -455,6 +477,18 @@ export class TerminalSessionBroker {
       const pinned = await (window ? withWindowPin(window, () => this.pinWindow(window)) : this.pinWindow(null));
       if (!pinned || this.torndown) return { ok: false, code: 1011, reason: "terminal broker unavailable" };
     }
+    // The pane `pipe-pane -t <session>` reaches is the session's current window's active pane: name it, so the pipe is
+    // started, stopped and proved gone on that pane. Unreadable leaves the session as the target, as before.
+    const active = (await this.tmux.listPanes?.(this.sessionName).catch(() => []))?.find((p) => p.active)?.id ?? null;
+    // A replaced tmux server reuses pane ids, where one can name another session's pane. So the pane is kept with the
+    // server it was named on, and the stop acts on it only while that server holds it. A pane whose server can't be read
+    // counts as unnamed.
+    const server = active ? (await this.tmux.paneTerminal?.(active).catch(() => null))?.server ?? null : null;
+    const pane = server ? active : null;
+    // Disposed (a daemon shutdown) while the session check or the pane read above was in flight: its teardown ran before
+    // any output file existed, so create none now. From here on the file is recorded before the pipe starts, and teardown
+    // removes it.
+    if (this.torndown) return { ok: false, code: 1011, reason: "terminal broker unavailable" };
 
     const outputPath = path.join(
       os.tmpdir(),
@@ -466,10 +500,20 @@ export class TerminalSessionBroker {
       return { ok: false, code: 1011, reason: `pipe output file failed: ${String(err)}` };
     }
     this.outputPath = outputPath;
+    this.pipePane = pane;
+    this.pipeServer = server;
+    this.pipePaneUnknown = pane === null && this.tmux.listPanes !== undefined;
 
-    const pipe = await this.tmux.startPipePane(this.sessionName, outputPath);
+    const pipe = await this.tmux.startPipePane(pane ?? this.sessionName, outputPath);
     if (!pipe.ok) {
       return { ok: false, code: 1011, reason: `pipe-pane failed: ${pipe.message}` };
+    }
+    if (this.torndown) {
+      // Disposed (a daemon shutdown) while the pipe was starting: teardown already ran without it, so stop it and remove
+      // the file it recreated here. dispose() waits for this open, so no pipe outlives the broker.
+      await this.stopPipe("in-flight open");
+      this.removeOutput(outputPath);
+      return { ok: false, code: 1011, reason: "terminal broker unavailable" };
     }
     this.pipeActive = true;
 
@@ -650,7 +694,7 @@ export class TerminalSessionBroker {
     this.teardownPromise = (async () => {
       if (this.pipeActive) {
         this.pipeActive = false;
-        await this.tmux.stopPipePane(this.sessionName).catch(() => {});
+        await this.stopPipe("session death");
       }
       // A probe that couldn't reach tmux isn't proof the window is gone, so give the sizing back anyway. It acts only on a
       // window that still lists this broker, so a gone window or one on a restarted tmux server is left alone.
@@ -668,7 +712,7 @@ export class TerminalSessionBroker {
     this.teardownPromise = (async () => {
       if (this.pipeActive) {
         this.pipeActive = false;
-        await this.tmux.stopPipePane(this.sessionName).catch(() => {});
+        await this.stopPipe("viewer detach");
       }
       // Before onEmpty: a later broker for this window then reads the restored value, not this one's pin.
       await this.restoreWindowSize();
@@ -682,7 +726,56 @@ export class TerminalSessionBroker {
   private async restoreWindowSize(): Promise<void> {
     const window = this.pinnedWindow;
     this.pinnedWindow = null;
-    if (window) await releasePin(this.tmux, window, this.holder);
+    if (window) {
+      try {
+        const result = await releasePin(this.tmux, window, this.holder);
+        if (result === "failed") throw new Error("window sizing could not be restored");
+        // releasePin also answers "not-listed" when the pin record couldn't be read, since a window read can't tell a
+        // gone window from an unreadable one. Only the window itself, classified absent, proves this terminal's sizing
+        // went with it: the window can outlive this session when it's linked into another one.
+        if (result === "not-listed" && (await this.tmux.probeTarget?.(window))?.state !== "absent") {
+          throw new Error("its pin record couldn't be read or no longer lists this terminal, so whether its sizing was given back is unknown");
+        }
+        // Given back, or the window proved absent: either clears an earlier failure recorded for it, by any terminal.
+        if (result === "given-back" || result === "not-listed") this.onCleanup?.(`window:${window}`, null);
+      } catch (error) {
+        this.onCleanup?.(`window:${window}`, new Error(`terminal ${this.sessionName}: window ${window} cleanup failed: ${String(error)}`));
+      }
+    }
+  }
+
+  private async stopPipe(context: string): Promise<void> {
+    const pane = this.pipePane;
+    const resource = `pipe:${pane ?? this.sessionName}`;
+    try {
+      // Stop it on the pane it runs on, held to the server that pane was named on: a replaced server's pane with the same
+      // id is left alone, and the stop fails. A failed stop is done only when that pane is classified absent; with no pane
+      // named, nothing can prove the pipe gone, so the failure stays.
+      const target = pane ?? this.sessionName;
+      const result = await (this.pipeServer ? this.tmux.stopPipePane(target, this.pipeServer) : this.tmux.stopPipePane(target));
+      // Another server answered: nothing it says, its pane's absence included, can show this pipe gone.
+      if (!result.ok && result.code === "guard_target_changed") throw new Error(`${result.code}: ${result.message}`);
+      // The pane's absence counts only from the server it was named on.
+      if (!result.ok && !(pane && this.pipeServer && (await this.tmux.probeTarget?.(pane, this.pipeServer))?.state === "absent")) {
+        throw new Error(`${result.code}: ${result.message}`);
+      }
+      // Stopped by session after the pane read failed: the session's active pane may not be the one the pipe started on.
+      if (this.pipePaneUnknown) throw new Error("its pane couldn't be named when the pipe started, so a stop by session can't show the pipe's own pane stopped");
+      this.onCleanup?.(resource, null);
+    } catch (error) {
+      // Ordinary detach remains best-effort; shutdown must remember its unverified cleanup even after eviction.
+      this.onCleanup?.(resource, new Error(`terminal ${this.sessionName}: ${context} pipe stop failed: ${String(error)}`));
+    }
+  }
+
+  private removeOutput(outputPath: string): void {
+    try {
+      fs.unlinkSync(outputPath);
+      this.onCleanup?.(`file:${outputPath}`, null);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") this.onCleanup?.(`file:${outputPath}`, null);
+      else this.onCleanup?.(`file:${outputPath}`, new Error(`terminal ${this.sessionName}: output cleanup failed: ${String(error)}`));
+    }
   }
 
   private teardownResources(): void {
@@ -695,11 +788,7 @@ export class TerminalSessionBroker {
       this.livenessInterval = null;
     }
     if (this.outputPath) {
-      try {
-        fs.unlinkSync(this.outputPath);
-      } catch {
-        // temp file may already be gone
-      }
+      this.removeOutput(this.outputPath);
       this.outputPath = null;
     }
     this.lastSize = 0;
@@ -725,6 +814,7 @@ export class TerminalSessionBroker {
 export class TerminalBrokerRegistry {
   private readonly brokers = new Map<string, TerminalSessionBroker>();
   private readonly pendingTeardown = new Map<string, Promise<void>>();
+  private readonly cleanupErrors = new Map<string, Error>();
 
   constructor(private readonly tmux: BrokerTmux, private readonly opts: BrokerOptions = {}) {}
 
@@ -737,13 +827,37 @@ export class TerminalBrokerRegistry {
     return broker && !broker.isTorndown ? broker : undefined;
   }
 
+  private closing: Promise<void> | null = null;
+
+  /** Shutdown: tear down every broker this registry holds, including one still opening its pipe, one already tearing
+   *  down after its last viewer left, and any teardown a replaced broker left pending. No attach starts afterwards; one
+   *  already waiting finds its broker torn down and closes its viewer. Rejects if any cleanup failed. */
+  dispose(): Promise<void> {
+    this.closing ??= Promise.allSettled([
+      ...[...this.brokers.values()].map((broker) => broker.dispose()),
+      ...this.pendingTeardown.values(),
+    ]).then((results) => {
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+      }
+      if (this.cleanupErrors.size) throw this.cleanupErrors.values().next().value;
+    });
+    return this.closing;
+  }
+
   /** Get-or-create the broker for a session, attach the subscriber, return the broker. */
   async attach(sessionName: string, sub: TerminalSubscriber): Promise<TerminalSessionBroker> {
+    if (this.closing) throw new Error("the terminal broker registry is shutting down");
     let broker = this.brokers.get(sessionName);
     if (!broker || broker.isTorndown) {
       const priorTeardown = broker?.teardownComplete;
       broker = new TerminalSessionBroker(sessionName, this.tmux, {
         ...this.opts,
+        onCleanup: (resource, error) => {
+          if (error) this.cleanupErrors.set(resource, error);
+          else this.cleanupErrors.delete(resource);
+          this.opts.onCleanup?.(resource, error);
+        },
         onEmpty: (name) => {
           if (this.brokers.get(name) === broker) {
             this.brokers.delete(name);

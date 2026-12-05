@@ -8,12 +8,13 @@ import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
 import type { ClaudeSeatRelaunch, ProviderService, SeatRestart } from "../domain/provider/provider-service.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SnapshotCapture } from "../domain/snapshot-capture.js";
-import type { SnapshotRepository } from "../domain/snapshot-repository.js";
+import { carriesDownSeatResumeSources, type SnapshotRepository } from "../domain/snapshot-repository.js";
 import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { periodicCarryIsCurrent, snapshotLaunchOutcome } from "../domain/restore-orchestrator.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { resolveActiveSnapshotSession } from "../domain/active-occupant.js";
+import { followCurrentSeatSession } from "../domain/rehydrate-eligibility.js";
 import { readClaudeSeatTokenRef } from "../domain/claude-seat-token.js";
 import type { EventBus } from "../domain/event-bus.js";
 import { processArgv, verifyClaudePaneRuntime, type NativeProcessLister } from "../domain/native-process-lineage.js";
@@ -133,8 +134,21 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
       const selected = snapshots.selectRestoreUsable(rigId);
       if (!selected.ok) return { snapshotId: null, resumes: false, why: `has no usable snapshot (${selected.message})` };
       const { snapshot, selection } = selected;
-      const carry = snapshot.kind === "auto-periodic" && selection.mode === "automatic";
+      const carry = carriesDownSeatResumeSources(snapshot.kind) && selection.mode === "automatic";
       const node = rigRepo.getRig(rigId)?.nodes.find(current => current.id === nodeId);
+      const sessionRegistry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+      // The seat's current session, when the snapshot's choice predates it, as the launch follows it.
+      if (sessionRegistry && selection.mode === "automatic" && (node?.restorePolicy ?? "resume_if_possible") === "resume_if_possible") {
+        const captured = resolveActiveSnapshotSession(snapshot.data, nodeId);
+        const carriedSource = carry && captured.kind === "none" ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
+        if (captured.kind !== "ambiguous" && !(carriedSource && carriedSource.nodeId !== nodeId)) {
+          const source = captured.kind === "resolved" ? captured.session : carriedSource?.nodeId === nodeId ? carriedSource : null;
+          const follow = followCurrentSeatSession(rigRepo.db, sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
+            source?.id ?? null, "claude-code", source?.resumeToken);
+          if (follow.kind === "resume") return { snapshotId: snapshot.id, resumes: true, automatic: false, conversation: follow.session.resumeToken ?? null };
+          if (follow.kind === "decide") return { snapshotId: snapshot.id, resumes: false, why: `stops for a decision: ${follow.error(node?.logicalId ?? nodeId, "rig seat launch --fresh")}` };
+        }
+      }
       const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", carry, node?.restorePolicy);
       if (outcome.kind !== "resume") return { snapshotId: snapshot.id, resumes: false, why: outcome.why };
       const occupant = resolveActiveSnapshotSession(snapshot.data, nodeId);
