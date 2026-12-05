@@ -245,6 +245,8 @@ export function snapshotLaunchOutcome(data: SnapshotData, nodeId: string, runtim
  *  started was stopped (tmux confirmed it) and the seat's prior state was put back. `unconfirmed`: the name of a shell
  *  whose stop tmux didn't confirm, left in place with its session record and binding. */
 type ShutdownRollback = { compensated: boolean; unconfirmed?: string };
+/** A seat's session as it was before a launch changed it, so a launch that doesn't go ahead can put it back exactly. */
+type PriorSession = { id: string; status: string; endedAt: string | null };
 
 export interface NarrowLaunchResult {
   ok: boolean;
@@ -1197,11 +1199,12 @@ export class RestoreOrchestrator {
     return null;
   }
 
-  private captureNodeState(nodeId: string, rigId: string): { binding: import("./types.js").Binding | null; sessions: { id: string; status: string }[] } {
+  private captureNodeState(nodeId: string, rigId: string): { binding: import("./types.js").Binding | null; sessions: PriorSession[] } {
     const binding = this.sessionRegistry.getBindingForNode(nodeId);
+    const endedAt = this.db.prepare("SELECT ended_at FROM sessions WHERE id = ?");
     const sessions = this.sessionRegistry.getSessionsForRig(rigId)
       .filter((s) => s.nodeId === nodeId && s.status !== "superseded" && s.status !== "exited")
-      .map((s) => ({ id: s.id, status: s.status }));
+      .map((s) => ({ id: s.id, status: s.status, endedAt: (endedAt.get(s.id) as { ended_at: string | null } | undefined)?.ended_at ?? null }));
     return { binding, sessions };
   }
 
@@ -1294,7 +1297,7 @@ export class RestoreOrchestrator {
     }
   }
 
-  private restoreNodeState(nodeId: string, priorState: { binding: import("./types.js").Binding | null; sessions: { id: string; status: string }[] }): void {
+  private restoreNodeState(nodeId: string, priorState: { binding: import("./types.js").Binding | null; sessions: PriorSession[] }): void {
     // Restore prior binding EXACTLY, not as a partial merge. The launch path
     // may have created a binding for this node (NodeLauncher), and
     // updateBinding alone is an upsert MERGE: a null prior binding would
@@ -1315,9 +1318,12 @@ export class RestoreOrchestrator {
         cmuxSurface: priorState.binding.cmuxSurface ?? undefined,
       });
     }
-    // Restore prior session statuses
+    // Restore prior session statuses, and the end each row had: clearing stale state marked these rows ended, which stamped
+    // ended_at (migration 210), and a row put back as not ended must not keep that stamp or its real end would go unrecorded.
+    const putBackEnd = this.db.prepare("UPDATE sessions SET ended_at = ? WHERE id = ?");
     for (const sess of priorState.sessions) {
       this.sessionRegistry.updateStatus(sess.id, sess.status);
+      putBackEnd.run(sess.endedAt, sess.id);
     }
   }
 
@@ -2234,7 +2240,7 @@ export class RestoreOrchestrator {
     nodeId: string,
     sessionName: string,
     launchedSessionId: string | undefined,
-    priorState: { binding: import("./types.js").Binding | null; sessions: { id: string; status: string }[] } | undefined,
+    priorState: { binding: import("./types.js").Binding | null; sessions: PriorSession[] } | undefined,
     assertCurrent?: () => boolean,
     keepPane = false,
   ): Promise<{ rolledBack: boolean; terminalStopped: boolean; stopUnconfirmed?: true }> {
@@ -2359,7 +2365,7 @@ export class RestoreOrchestrator {
        *  retired and its replacement's), so the caller doesn't stop the retired shell again. */
       shutdownRollback?: { outcome?: ShutdownRollback } },
     warnings?: string[],
-    priorState?: { binding: import("./types.js").Binding | null; sessions: { id: string; status: string }[] },
+    priorState?: { binding: import("./types.js").Binding | null; sessions: PriorSession[] },
     seatRehydration?: SeatSkillRehydration,
     resumeSource?: import("./types.js").Session | null,
     /** Collected out-of-band (this method has many return points): activity-hook
