@@ -120,8 +120,8 @@ changing the setup choice does not replace them. An `OPENRIG_PROVIDER_SELECTED` 
 takes precedence over the saved choice.
 
 **What starting OpenRig changes, for the coding agents you use** (paths are the usual defaults):
-- **For Codex:** hooks and trust in `~/.codex/config.toml`, or in `~/.codex/hooks.json` when that file exists and your own
-  hooks aren't only in `config.toml`, when OpenRig or a Codex agent starts.
+- **For Codex:** trust in `~/.codex/config.toml`, and hooks there too, or in `~/.codex/hooks.json` when that file exists
+  and your own hooks aren't only in `config.toml`, when OpenRig or a Codex agent starts.
 - **For Claude Code:** workspace trust in `~/.claude.json`, plus activity hooks and context collection in each managed
   launch's own settings, not your project's files; your own status line takes precedence. A Claude session that's
   already running and joins a team inside tmux (with `rig attach --self`, for example) gets OpenRig's status line in

@@ -108,7 +108,8 @@ one command away. Your memory of the fleet is a claim about the past.
   list/explain never mutate, and diagnostic presentation remains explicit opt-in policy.
   INFO is a severity; Unknown and stale describe assessment or freshness, not a healthy result.
   Since 0.7.30 it warns `seat.saved-setting-mismatch` when a running Claude Code or Codex seat is on a
-  model or effort other than the one saved for it, naming what it runs, what is saved and what to inspect.
+  model or effort other than the one saved for it before it started, naming what it runs, what is saved
+  and what to inspect; a setting saved later waits for the next launch.
 - **`rig health diagnosis show <qitem-id>`** — inspect a retained diagnosis alongside current
   selected guidance before carrying an old restriction forward; `--full --json` expands the
   evidence. `docs/reference/health-diagnosis.md#current-selected-context-and-correction` explains
@@ -350,7 +351,8 @@ unseen — which makes messages the one delivery channel that never gets skipped
   `rig terminal open --all` opens one viewer per local rig, and `rig terminal close --all` closes
   the rig viewers OpenRig opened (`--provider herdr` or `tmux` limits it); the seats keep running.
   Since 0.7.30, with Herdr, `rig terminal open --all` waits up to 240 seconds; with no answer by then
-  it says the result is unconfirmed (`bulk_open_outcome_unknown` in `--json`), so look at the
+  it says the result is unconfirmed (in `--json`, `bulk_open_outcome_unknown` with `--provider herdr`,
+  else `terminal_window_failed` with the same message), so look at the
   existing views before retrying, since a retry can open another workspace.
   A browser client of the terminal WebSocket (`/api/terminal/:sessionName`) can request
   `?geometry=1` to receive the pane size as a binary UTF-8 JSON frame
@@ -2394,8 +2396,9 @@ your circumstances is configuration, and the ones that are not, another agent ca
   can't be reached this way. Only a transcript's tail is read from the other machine. Since 0.7.30 a
   client of this daemon's terminal socket can also open, watch and type into a seat's terminal on such
   a machine by naming it (`?host=<id>`): this daemon presents that host's registry credential, and the
-  client never connects to the machine itself. `GET /api/hosts` says for each machine whether its
-  terminals open from here (`terminal`, with `terminalReason` when not). There's still no CLI verb
+  client never connects to the machine itself. `GET /api/hosts` says for each machine whether to offer
+  its terminals from here (`terminal`, false only for a confirmed refusal), with `terminalReason`
+  whenever the check didn't confirm, which can be beside `true`. There's still no CLI verb
   (`rig terminal` has no `--host`), TUI screen or web UI page for these: the web UI's terminal never
   names another machine, and it hides its terminal buttons when another machine is selected. People
   keep using `rig send --host` and `rig capture --host` where those already work.

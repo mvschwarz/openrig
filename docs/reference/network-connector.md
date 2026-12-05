@@ -26,7 +26,8 @@ rig network connect <seat> --as <name>
   never on another command line. A file or input that can't be read, or is empty, stops the enroll; nothing else is
   tried. Standard input is read only with `--code-stdin`.
 - `enroll` trades the code, with this daemon's host id and, when it has one, this machine's name, for an installation
-  key. The name is `host.name` if set, else the hostname, else the one rig the machine runs; set `host.name` first if
+  key. The name is `host.name` if set, else the hostname unless it's `localhost`, else the one rig the machine runs
+  other than `kernel`, and with none of those no name is sent; set `host.name` first if
   you'd rather not share the hostname. The key is stored like a participant's
   token, under `<OpenRig home>/network-secrets/<installation>/key.json`, and is never returned or shown. A refused
   code says why; get a new one from the account page. If the account doesn't answer,

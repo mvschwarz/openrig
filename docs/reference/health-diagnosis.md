@@ -424,7 +424,8 @@ Live sources supply context pressure, a saved-setting mismatch, passive ceremony
 candidates and attributed assessments, plus optional ceremony checkpoints. The
 saved-setting mismatch (`seat.saved-setting-mismatch`, a behavioral warning) is
 raised when a running Claude Code or Codex seat's model or effort differs from the
-one saved for it; the daemon compares about once a minute.
+one saved for it before its process started; the daemon compares about once a minute.
+A setting saved after the seat started waits for its next launch and isn't compared.
 Other behavioral categories, and the epistemic ones, intentionally have no detector. Review
 carousel, redundant wakes, stale directives and scope admission have typed
 evaluators and replay controls, but the live source does not infer their missing

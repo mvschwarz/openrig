@@ -578,8 +578,11 @@ Detail reads remain separate; clients need not fetch every body just to label co
   - Without `host`, or with one naming this machine, both routes work as before.
   - **Its terminal:** the terminal websocket takes `?host=<id>` too (`/api/terminal/<session>?host=<id>`) for a machine
     registered over http. This daemon presents its registry credential for that machine; the client never connects to
-    the machine or sees the credential. `GET /api/hosts` says for each machine whether its terminals open from here
-    (`terminal`, with `terminalReason` when not). A refused open closes with its reason: `4404` unknown host, `4409`
+    the machine or sees the credential. `GET /api/hosts` says for each machine whether a client should offer its
+    terminals from here (`terminal`): it's false only when that machine refused the credential or this daemon's entry or
+    credential for it can't be used. `terminalReason` says why whenever the check couldn't confirm an open, so it can
+    appear beside `true` when the machine didn't answer in time, since an open still tries. A refused open closes with
+    its reason: `4404` unknown host, `4409`
     registered over ssh only, `4400` an unusable registry entry, `4401` no usable credential here, `4403` the machine
     refused the credential, `4503` no usable answer (a retry may help). `rig terminal` and the TUI don't open these.
   - **A reply line it can't route:** a message from another machine ends with a reply command written there. When

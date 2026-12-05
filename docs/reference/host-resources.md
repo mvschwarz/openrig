@@ -11,8 +11,11 @@ many of them are backed off, and transcript capture attempts, failures, UTF8
 bytes and elapsed capture time for currently rotating seats.
 It also reports the host's CPU busy percent with the window it was measured over,
 its total and free memory, and the size and free space of the filesystems holding
-the OpenRig home and the database, with the paths it measured. A value it couldn't
-measure is `null` with the reason, never 0. The daemon samples CPU every 5 seconds
+the OpenRig home and the database, with the paths it measured. A CPU, memory or
+storage figure it couldn't measure is `null` with the reason, never 0. `loadAverage`
+and `loadPerCpu` are `null` on Windows, and the capture interval fields
+(`activeIntervalMs`, `lines`, `maxIdleIntervalMs`) are `null` while no seat's
+capture is rotating; those come with no reason. The daemon samples CPU every 5 seconds
 while it runs. A paired machine's figures come through this daemon with
 `GET /api/ps/resources?host=<id>`.
 Load is not CPU utilization; capture elapsed time includes waiting for tmux,
