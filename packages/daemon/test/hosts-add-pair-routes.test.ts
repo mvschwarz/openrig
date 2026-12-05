@@ -869,6 +869,7 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
   let targetPort: number;
   let targetState: { status: string; token?: string };
   let targetRequests: number;
+  let pairBodies: Array<Record<string, unknown>>;
 
   beforeEach(async () => {
     home = mkdtempSync(join(tmpdir(), "mh1-pair-client-"));
@@ -880,11 +881,17 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
 
     targetState = { status: "pending" };
     targetRequests = 0;
+    pairBodies = [];
     target = http.createServer((req, res) => {
       targetRequests += 1;
       if (req.method === "POST" && req.url === "/api/hosts/pair-request") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ pairId: "remote-pair-1", code: "123456", approvalQitemId: "qitem-x" }));
+        let raw = "";
+        req.on("data", (chunk) => { raw += chunk; });
+        req.on("end", () => {
+          try { pairBodies.push(JSON.parse(raw) as Record<string, unknown>); } catch { pairBodies.push({}); }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ pairId: "remote-pair-1", code: "123456", approvalQitemId: "qitem-x" }));
+        });
       } else if (req.method === "GET" && req.url === "/api/hosts/pair-request/remote-pair-1") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(targetState));
@@ -952,6 +959,18 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
       expect(targetRequests).toBe(calls);
       expect(existsSync(join(home, "secrets"))).toBe(false);
     } finally { clock.mockRestore(); }
+  });
+
+  it("tells the target this machine's platform, and passes the address and audience its client gives, for the target's person to read", async () => {
+    const started = await app.request("/api/hosts/pair", { method: "POST", headers: auth,
+      body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-paired", address: " https://home.example ", audience: "everyone who can open home's console" }) });
+    expect(started.status).toBe(200);
+    expect(pairBodies[0]).toMatchObject({ platform: process.platform, address: "https://home.example", audience: "everyone who can open home's console" });
+    const plain = await app.request("/api/hosts/pair", { method: "POST", headers: auth, body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-two" }) });
+    expect(plain.status).toBe(200);
+    expect(pairBodies[1]).toMatchObject({ platform: process.platform });
+    expect(pairBodies[1]).not.toHaveProperty("address");
+    expect(pairBodies[1]).not.toHaveProperty("audience");
   });
 
   it("approved walk: token file lands 0600 + registry entry via the writer twin", async () => {

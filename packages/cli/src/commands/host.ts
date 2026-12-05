@@ -929,6 +929,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       try {
         const res = await httpPost(`${targetBase}/api/hosts/pair-request`, {
           requester: `${userInfo().username}@${osHostname()}`,
+          // Shown to the target's person as this side's own description.
+          machine: osHostname(),
+          platform: process.platform,
           ...(opts.human ? { human: opts.human } : {}),
           timeoutMs,
         });
