@@ -1142,15 +1142,16 @@ not have to tear one down to change it, and you rarely have to start from nothin
   (`rig seat launch --fresh`) and a handover each take a restore snapshot, so a seat stopped and
   launched again before the next periodic snapshot comes back in its latest conversation, not the one
   it replaced (on Codex, even when that snapshot was taken before Codex reported the new
-  conversation's id). And `rig launch <rig> <seat>` without `--snapshot-id` resumes the seat's
+  conversation's id). And for a seat in a pod, `rig launch <rig> <seat>` without `--snapshot-id` resumes the seat's
   current conversation even when the snapshot it uses names an older one: its result names the one
   it followed (`followedCurrentSession`, beside `sourceSessionId` and `resultSessionId`) and warns
   that "the selected snapshot predates this seat's current conversation". When the current
   conversation's id isn't recorded, the launch stops for a decision (`awaiting-decision`) instead of
   resuming the older one; a seat that never had a conversation starts as before. `--plan` doesn't
   name the conversation and `rig ps` can forecast a different one, so read the launch's result and
-  warning afterwards. The exception for a whole-rig restore or `--snapshot-id` is under `rig restore`
-  below.
+  warning afterwards. A seat with no pod (a flat node) is different: its plain launch doesn't go through restore, so it
+  selects no snapshot, follows no conversation and returns no `followedCurrentSession`; `--snapshot-id` is what restores
+  it. The exception for a whole-rig restore or `--snapshot-id` is under `rig restore` below.
 - **`keep_alive: true`** (rig spec member, or an AgentSpec's `lifecycle.keep_alive`; off by default)
   — the daemon relaunches that seat through the same one-seat launch when it falls while the daemon
   runs, and leaves it down after `rig seat stop` or `rig down`, which record the stop before stopping
@@ -1469,8 +1470,8 @@ version, from checking the environment to a useful report to the OpenRig team.
   (a desktop app, for one) and gives the exact line to add to the shell profile; `rig setup` lists
   that warning at its end. Run it before hand-fixing a desktop app's PATH.
   Since 0.7.30 its `daemon_exposure` check warns when the daemon listens on a public address, says what
-  the bearer token doesn't cover, and names the fix (`rig config reset daemon.host`, or unset
-  `OPENRIG_BIND_HOST` where the daemon starts, then restart).
+  the bearer token doesn't cover, and names the fix (`rig config reset daemon.host` and unset
+  `OPENRIG_BIND_HOST` where the daemon starts, then restart: either one left set keeps the public bind).
   **`rig preflight`** asks whether this machine can run OpenRig at all.
 - **Bare `rig`** — the same TUI for first setup, daemon-down startup and ordinary work.
   After a successful daemon read it opens the ordinary work views, even when no rig is running;

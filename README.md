@@ -253,10 +253,10 @@ user's home; changing `OPENRIG_HOME` alone does not isolate provider configurati
 - **Codex:** writes the daemon's `CODEX_HOME/config.toml` (normally
   `~/.codex/config.toml`). With hooks enabled, daemon startup ensures the OpenRig
   activity relay commands and their trust hashes when a Codex seat is already
-  recorded; otherwise the first Codex launch does so. They go in `hooks.json`
+  recorded; otherwise the first Codex launch does so. The commands go in `hooks.json`
   beside it instead when that file exists, unless your own hooks are only in
   `config.toml`, and move between the two, keeping your disables and trust, when
-  that changes. With hooks disabled, startup
+  that changes. Their trust hashes stay in `config.toml` either way, so back up both files. With hooks disabled, startup
   can remove a stale OpenRig-managed hook block even without a Codex seat. If you
   turned off one of OpenRig's activity hooks there (`enabled = false`), removing
   them saves that choice in `.openrig-activity-hook-disables.json` in the same
