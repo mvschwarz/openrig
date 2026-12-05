@@ -376,7 +376,7 @@ describe("reverse channel: registry", () => {
   });
 });
 
-// rev 2, the home's half of liveness (found on the two-daemon run, 13:02Z: a frozen path left the home waiting out each read's 5 s
+// The home's half of liveness (found on a two-daemon run: a frozen path left the home waiting out each read's 5 s
 // deadline). The home pings; a machine that answers nothing for 2.5 pings is closed from the home, so reads fail at once.
 describe("the home notices a half-open channel", () => {
   const wire = (answer: boolean) => {
