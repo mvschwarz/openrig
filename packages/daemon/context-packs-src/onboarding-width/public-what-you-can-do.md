@@ -351,7 +351,7 @@ unseen — which makes messages the one delivery channel that never gets skipped
   `rig terminal open --all` opens one viewer per local rig, and `rig terminal close --all` closes
   the rig viewers OpenRig opened (`--provider herdr` or `tmux` limits it); the seats keep running.
   Since 0.7.30, with Herdr, `rig terminal open --all` waits up to 240 seconds; with no answer by then
-  it says the result is unconfirmed (in `--json`, `bulk_open_outcome_unknown` with `--provider herdr`,
+  it says the result is unconfirmed (in `--json`, `bulk_open_outcome_unknown` with `--provider herdr` and no `--window`,
   else `terminal_window_failed` with the same message), so look at the
   existing views before retrying, since a retry can open another workspace.
   A browser client of the terminal WebSocket (`/api/terminal/:sessionName`) can request
@@ -2398,8 +2398,9 @@ your circumstances is configuration, and the ones that are not, another agent ca
   client of this daemon's terminal socket can also open, watch and type into a seat's terminal on such
   a machine by naming it (`?host=<id>`): this daemon presents that host's registry credential, and the
   client never connects to the machine itself. `GET /api/hosts` says for each machine whether to offer
-  its terminals from here (`terminal`, false only for a confirmed refusal), with `terminalReason`
-  whenever the check didn't confirm, which can be beside `true`. There's still no CLI verb
+  its terminals from here (`terminal`, false when that machine refused the credential or this daemon's entry or
+  credential for it can't be used, an ssh-only entry included), with `terminalReason` whenever the check didn't
+  confirm, which can be beside `true`: read it rather than assume the machine refused. There's still no CLI verb
   (`rig terminal` has no `--host`), TUI screen or web UI page for these: the web UI's terminal never
   names another machine, and it hides its terminal buttons when another machine is selected. People
   keep using `rig send --host` and `rig capture --host` where those already work.
