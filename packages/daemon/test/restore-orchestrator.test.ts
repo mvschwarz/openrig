@@ -1121,6 +1121,7 @@ describe("RestoreOrchestrator", () => {
       expect(periodic.data.sessions.some(row => row.nodeId === node.id)).toBe(false);
       const fresh = sessionRegistry.registerSession(node.id, "r99-f2-fresh", "fresh");
       sessionRegistry.updateStatus(fresh.id, "running"); // real session, whose native id has not landed
+      sessionRegistry.updateStartupStatus(fresh.id, "ready"); // it ran: its start reached ready, so it had a conversation
       if (mode === "exited-intentional") sessionRegistry.markIntentionallyStopped(fresh.id);
       else sessionRegistry.updateStatus(fresh.id, mode === "detached" ? "detached" : "exited");
       expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
@@ -1132,6 +1133,31 @@ describe("RestoreOrchestrator", () => {
       expect(claude.resume).not.toHaveBeenCalled();
       expect(codex.resume).not.toHaveBeenCalled();
       expect(db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all()).toEqual(before);
+    });
+
+    // A first start that failed before the harness was ready (no ready start, no id on any session) left no conversation:
+    // an explicit launch starts the seat as it did before, and doesn't stop for a decision about a conversation that never was.
+    it("starts a seat whose first start never reached ready, and which recorded no id, as before", async () => {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "worker", role: "worker", runtime: "claude-code" },
+        { logicalId: "lead", role: "lead", runtime: "claude-code" },
+      ], edges: [] });
+      const node = original.data.nodes.find(n => n.logicalId === "worker")!;
+      const lead = original.data.nodes.find(n => n.logicalId === "lead")!;
+      const sibling = sessionRegistry.registerSession(lead.id, "r99-f3-lead");
+      sessionRegistry.updateResumeToken(sibling.id, "claude_id", "sibling-conversation");
+      sessionRegistry.updateStatus(sibling.id, "running");
+      snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const failed = sessionRegistry.registerSession(node.id, "r99-f3-first", "fresh");
+      sessionRegistry.updateStartupStatus(failed.id, "failed");
+      sessionRegistry.updateStatus(failed.id, "exited");
+      expect(db.prepare("SELECT 1 FROM seats_started WHERE node_id = ?").get(node.id)).toBeUndefined();
+      const freshAdapters = mockFreshAdapters();
+      const tmux = mockTmux(), claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux, claude }).launchSingleNode(original.rigId, "worker", { adapters: freshAdapters });
+      expect(result.launched?.[0]?.status).not.toBe("awaiting-decision");
+      expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalled();
+      expect(claude.resume).not.toHaveBeenCalled();
     });
 
     it("resumes the stopped fresh conversation, not the one the snapshot names", async () => {
@@ -1356,6 +1382,8 @@ describe("RestoreOrchestrator", () => {
     const freshAdapters = mockFreshAdapters();
     const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
       edges: [], resumeType: "claude_id" });
+    // The session ran (its start reached ready) and exited before its native id was recorded.
+    db.prepare("UPDATE sessions SET startup_status = 'ready'").run();
     snapshotCapture.captureSnapshot(original.rigId, "auto-pre-down");
     db.prepare("UPDATE sessions SET status = 'exited'").run();
     const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");

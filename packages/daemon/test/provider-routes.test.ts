@@ -341,6 +341,7 @@ describe("provider routes", () => {
       expect(snapshot.data.activeOccupantsByNode?.[node.id]).toEqual({ kind: "absent" });
       const current = registry.registerSession(node.id, "worker@forecast-current-fixture", "fresh");
       registry.updateStatus(current.id, "running");
+      registry.updateStartupStatus(current.id, "ready"); // it ran: its start reached ready
       if (mode === "current-recorded-id") registry.updateResumeToken(current.id, "claude_id", "current-conversation");
       registry.updateStatus(current.id, "detached");
       let lent!: ClaudeSeatRelaunch;

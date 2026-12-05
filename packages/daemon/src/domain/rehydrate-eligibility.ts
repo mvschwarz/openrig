@@ -3,7 +3,7 @@ import { activeOccupantAmbiguityError, deriveRehydrateOccupantsByNode, freshSeat
 import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
 import { resumeTypeForRuntime } from "./resume-token-validation.js";
 import { effectiveRestorePolicy } from "./restore-policy.js";
-import { stopBeforeStart } from "./seat-stop-before-start.js";
+import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
 import type { RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
 
 export interface CurrentStateRehydrateEligibility {
@@ -120,7 +120,10 @@ export type CurrentSeatSessionFollow =
  * an older source), the current session is resumed from its own record when that holds an id of the seat's runtime;
  * without one the seat stops for a decision, and the older conversation is never resumed as if it were the current one.
  * When the snapshot names no occupant, the same holds: the current session is resumed when it holds such an id, stopped,
- * lost or exited, and without one the seat stops for a decision. A runtime that resumes nothing keeps the existing path.
+ * lost or exited, and without one the seat stops for a decision. A runtime that resumes nothing keeps the existing path,
+ * and so does a seat that never reached a ready start and has no recorded conversation id on any session: it has had no
+ * conversation to return to, so an explicit launch starts it as before (after a stop before its first start, or a first
+ * start that failed).
  * The same session whose Claude resume rotated away from the id the snapshot saved is resumed at its recorded rotation.
  */
 export function followCurrentSeatSession(
@@ -166,6 +169,9 @@ export function followCurrentSeatSession(
   // whether the snapshot names an earlier occupant or none. Without that id the seat stops for a decision:
   // its current conversation is known but can't be resumed, so neither an older one nor a fresh start replaces it.
   if (current.resumeType === kind && current.resumeToken?.trim()) return { kind: "resume", session: current };
+  // A seat that never reached a ready start, and none of whose sessions recorded a conversation id, has had no
+  // conversation, so there is none to keep it on: the existing path.
+  if (!seatEverStarted(db, nodeId) && !rigSessions.some(row => row.nodeId === nodeId && row.resumeToken?.trim())) return { kind: "snapshot" };
   const id = current.id;
   const notInstead = snapshotSourceId === null ? "nor is a fresh conversation started in its place" : "the snapshot's older conversation is not resumed in its place";
   return { kind: "decide", error: (logicalId, freshCommand) => `${logicalId}'s current session (${id}) isn't the one this snapshot would resume, and its conversation id isn't recorded. No session was started: ${notInstead}. Launch it again once the id is recorded, or deliberately start only this seat fresh: ${freshCommand}.` };
