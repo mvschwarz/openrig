@@ -9,7 +9,7 @@ import { DaemonClient, remoteDaemonClient, type DaemonResponse } from "../client
 import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleDeps, type DaemonStatus, daemonStatusGuard, terminalsDegradedLine } from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
-import { loadHostRegistry, resolveHost, hostDisplayTarget, resolveRemoteBearer, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
+import { loadHostRegistry, resolveHost, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
@@ -1897,16 +1897,12 @@ async function runCrossHostPs(
   emitCrossHostFailure(host.id, hostDisplayTarget(host), result, false);
 }
 
-function buildRemoteHeaders(token: string | undefined): Record<string, string> {
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
-
 async function runHttpPs(
   host: HttpHostEntry,
   opts: PsCliOptions,
   deps: PsDeps,
 ): Promise<void> {
-  const bearerResult = resolveRemoteBearer(host);
+  const bearerResult = hostRequestHeaders(host);
   if (!bearerResult.ok) {
     emitCrossHostError(host.id, bearerResult.failedStep, bearerResult.error, opts.json);
     process.exitCode = 1;
@@ -1925,11 +1921,12 @@ async function runHttpPs(
   // A4: stamp the origin triple on this remote read (fail-open to 2-part when unavailable).
   const originSelfHostId = await resolveOriginSelfHostId(deps.lifecycleDeps);
   const client = remoteDaemonClient(deps.clientFactory, host.url, originSelfHostId);
-  const headers = buildRemoteHeaders(bearerResult.token);
+  const headers = bearerResult.headers;
+  const redirect = bearerResult.extra ? "manual" as const : undefined; // extra headers: never carried to another address
 
   try {
     if (opts.resources) {
-      await handleResources(client, opts.json, headers, host.id);
+      await handleResources(client, opts.json, headers, host.id, redirect);
       return;
     }
     if (opts.nodes) {
@@ -1937,7 +1934,7 @@ async function runHttpPs(
       return;
     }
 
-    const res = await client.get<PsEntry[]>(psApiPath(opts), { headers });
+    const res = await client.get<PsEntry[]>(psApiPath(opts), { headers, redirect });
     const failedStep = classifyHttpFailedStep(res.status);
     if (failedStep !== "none") {
       emitCrossHostError(host.id, failedStep, `HTTP ${res.status}`, opts.json);
@@ -1954,7 +1951,7 @@ async function runHttpPs(
     if (!opts.json && opts.rig && rigScoped.length === 0) {
       let archived = false;
       if (!opts.includeArchived) {
-        const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", { headers });
+        const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", { headers, redirect });
         // A failed lookup hasn't shown the rig is missing: report it as the first remote read does.
         const lookupStep = classifyHttpFailedStep(withArchived.status);
         if (lookupStep !== "none") {
@@ -2077,15 +2074,16 @@ async function runFanOutPs(
         return { host: id, ok: false, failedStep: "unsupported-transport", error: `host ${id} uses transport ${host.transport}; HTTP fan-out requires transport: http` };
       }
       const httpHost = host as HttpHostEntry;
-      const bearerResult = resolveRemoteBearer(httpHost);
+      const bearerResult = hostRequestHeaders(httpHost);
       if (!bearerResult.ok) {
         return { host: id, ok: false, failedStep: bearerResult.failedStep, error: bearerResult.error };
       }
       const client = remoteDaemonClient(deps.clientFactory, httpHost.url, originSelfHostId);
-      const headers = buildRemoteHeaders(bearerResult.token);
+      const headers = bearerResult.headers;
+      const redirect = bearerResult.extra ? "manual" as const : undefined; // extra headers: never carried to another address
       try {
         const psQuery = opts.includeArchived ? "?includeArchived=true" : "";
-        const res = await client.get<unknown>(`/api/ps${psQuery}`, { headers });
+        const res = await client.get<unknown>(`/api/ps${psQuery}`, { headers, redirect });
         const failedStep = classifyHttpFailedStep(res.status);
         if (failedStep !== "none") {
           return { host: id, ok: false, failedStep, error: `HTTP ${res.status}` };
@@ -2099,7 +2097,7 @@ async function runFanOutPs(
         const rigs = Array.isArray(res.data) ? (res.data as PsEntry[]) : [];
         const nodes: NodeEntry[] = [];
         for (const rig of rigs) {
-          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes`, { headers });
+          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes`, { headers, redirect });
           if (nodesRes.status >= 400) {
             return { host: id, ok: false, failedStep: classifyHttpFailedStep(nodesRes.status), error: `HTTP ${nodesRes.status} fetching nodes for rig ${rig.rigName ?? rig.name}` };
           }
@@ -2218,8 +2216,8 @@ function hostFigureLines(data: HostResources): string[] {
   return lines;
 }
 
-async function handleResources(client: DaemonClient, json?: boolean, headers?: Record<string, string>, hostId?: string): Promise<void> {
-  const response = await client.get<HostResources>("/api/ps/resources", headers ? { headers } : undefined);
+async function handleResources(client: DaemonClient, json?: boolean, headers?: Record<string, string>, hostId?: string, redirect?: "manual"): Promise<void> {
+  const response = await client.get<HostResources>("/api/ps/resources", headers ? { headers, ...(redirect ? { redirect } : {}) } : undefined);
   if (response.status >= 400) {
     if (hostId && response.status !== 404) {
       emitCrossHostError(hostId, classifyHttpFailedStep(response.status), `HTTP ${response.status}`, json);
