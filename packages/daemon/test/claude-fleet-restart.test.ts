@@ -22,6 +22,8 @@ interface Seat {
   readingMs?: number;
   /** Send-readiness readings taken so far. */
   reads?: number;
+  /** Another restart of the seat finished after the run's (a single-seat one, say): its verify is that one's. */
+  since?: string;
   /** The restart (not the plan) throws this. */
   throws?: string;
 }
@@ -79,8 +81,14 @@ describe("fleet restart (#3766)", () => {
         return { ...report, planOnly: false, outcome, message: outcome,
           ...(outcome === "native_unknown" ? { remainingStep: "check the pane", recoveryCommand: "claude --resume x" } : {}) } as never;
       },
-      verifyRestartInPlace: async () => ({ ok: true, runtime: "claude-code", message: "verified", cutover: { state: "verified", detail: "" },
-        conversation: { requested: "x", stored: "x", state: "same", detail: "" }, settings: [], versions: { target: null, observedAfter: { value: "2.1.5" } } }) as never,
+      verifyRestartInPlace: async (input) => {
+        // The seat's latest finished restart: another one's, when `since` says so.
+        const since = seats.get(input.seatRef)?.since;
+        if (since && input.fleetRun !== undefined) return { ok: false, code: "restart_superseded", message: `another restart (${since}) since run ${input.fleetRun}'s` } as never;
+        return { ok: true, runtime: "claude-code", message: "verified", cutover: { state: "verified", detail: "" },
+          conversation: { requested: "x", stored: "x", state: "same", detail: "" }, settings: [],
+          versions: { target: null, observedAfter: { value: since ? "2.1.6" : "2.1.5" } } } as never;
+      },
       readiness: async (seat, opts) => {
         const s = seats.get(seat)!;
         if (!opts.paneOnly) { clock += s.readingMs ?? 0; s.reads = (s.reads ?? 0) + 1; }
@@ -301,6 +309,23 @@ describe("fleet restart (#3766)", () => {
     const runB = await fleetRuns.settled(acceptedB.run.handle);
     expect(calls).toEqual([]);
     expect(runB!.results.map((r) => [r.seat, r.kind])).toEqual([["b-claude@beta", "not_restarted_waiting"]]);
+  });
+
+  // PR #4488 review: the run verifies its own restart. Another restart that lands meanwhile lends it nothing.
+  it("a restart of the seat that lands during the run's verify lends the run neither its verdict nor its version", async () => {
+    db = createFullTestDb();
+    rig("alpha", [["a.claude", "claude-code"]]);
+    seats.set("a-claude@alpha", { fingerprint: "fa", applies: true, since: "a single-seat restart" });
+    const planned = await planFleet(deps(), { rigs: ["alpha"] });
+    if (!planned.ok) throw new Error(planned.message);
+    const accepted = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: planned.plan.digest, reason: "update" });
+    if (!accepted.ok) throw new Error(accepted.message);
+    const run = await fleetRuns.settled(accepted.run.handle);
+    const a = run!.results[0]!;
+    expect(a.kind).toBe("restarted");
+    expect(a.verify).toBeNull();
+    expect(a.versions!.observedAfter).toBeNull();
+    expect(a.detail).toContain("isn't available");
   });
 
   it("without --wait-for-idle a busy seat is restarted as the single-seat restart does, its activity shown", async () => {

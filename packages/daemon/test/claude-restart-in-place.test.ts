@@ -1539,4 +1539,19 @@ describe("rig seat restart --keep-conversation, Claude: a fleet run's inputs (#3
     const next = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
     expect(next.lastRestart).toEqual({ outcome: "restarted", finishedAt: expect.any(String) });
   });
+
+  // PR #4488 review: a fleet run verifies its own restart, not whichever restart of the seat finished last.
+  it("--verify for a run checks that run's restart: another restart since is restart_superseded, not its evidence", async () => {
+    const w = world();
+    expect(await fleetRestart(w, async () => ({ idle: true, state: "idle", detail: "idle" }))).toMatchObject({ outcome: "restarted" });
+    expect(await w.service.verifyRestartInPlace({ seatRef: SEAT, fleetRun: "fleet-20261205070000-abcdef" })).toMatchObject({ ok: true });
+    const other = await w.service.verifyRestartInPlace({ seatRef: SEAT, fleetRun: "fleet-20261205080000-123456" });
+    expect(other).toMatchObject({ ok: false, code: "restart_superseded" });
+    expect((other as { message: string }).message).toContain("fleet-20261205080000-123456");
+    // A single-seat restart lands after the run's.
+    const single = world();
+    expect(await planThenRun(single)).toMatchObject({ outcome: "restarted" });
+    expect(await single.service.verifyRestartInPlace({ seatRef: SEAT, fleetRun: "fleet-20261205070000-abcdef" })).toMatchObject({ ok: false, code: "restart_superseded" });
+    expect(await single.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true });
+  });
 });

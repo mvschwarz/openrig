@@ -199,7 +199,7 @@ export type ClaudeRestartVerifyResult =
       settings: Array<{ name: string; result: string; live: "emitted" | "not_emitted" | "unknown"; detail: string }>;
       versions: { target: string | null; observedAfter: { executable: string | null; sameAsTarget: boolean | null; value: string | null; detail: string } };
     }
-  | { ok: false; code: "no_restart_recorded" | "restart_not_completed"; message: string };
+  | { ok: false; code: "no_restart_recorded" | "restart_not_completed" | "restart_superseded"; message: string };
 
 /** #3766: the step when the seat's state wasn't observed: a Claude (the original or its replacement) may still run, so no
  *  resume is offered. */
@@ -488,11 +488,15 @@ export class ClaudeInPlaceRestart {
   }
 
   /** `--verify`: re-read this restart's evidence without restarting anything or asking for a new model turn. */
-  async verify(target: ClaudeRestartTarget): Promise<ClaudeRestartVerifyResult> {
+  async verify(target: ClaudeRestartTarget, opts: { fleetRun?: string } = {}): Promise<ClaudeRestartVerifyResult> {
     const rows = this.deps.db.prepare("SELECT type, payload FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 1")
       .all(target.seat.nodeId, RESTART_STARTED, RESTART_FINISHED) as Array<{ type: string; payload: string }>;
     const latest = rows[0];
     if (!latest) return { ok: false, code: "no_restart_recorded", message: "This seat has no recorded in-place restart to verify." };
+    // #3766 fleet: a run verifies its own restart (a run restarts a seat once), never one that started or finished since.
+    if (opts.fleetRun !== undefined && (JSON.parse(latest.payload) as { fleetRun?: string }).fleetRun !== opts.fleetRun) {
+      return { ok: false, code: "restart_superseded", message: `Another restart of this seat started or finished after run ${opts.fleetRun}'s, so that restart's live verification isn't available.` };
+    }
     if (latest.type === RESTART_STARTED) return { ok: false, code: "restart_not_completed", message: "The latest in-place restart of this seat has not finished." };
     const finished = JSON.parse(latest.payload) as Extract<RigEvent, { type: "seat.restart_in_place_finished"; runtime: "claude-code" }>;
     if (finished.runtime !== "claude-code" || finished.outcome !== "restarted") {

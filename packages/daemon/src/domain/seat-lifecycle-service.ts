@@ -2474,14 +2474,14 @@ export class SeatLifecycleService {
   }
 
   /** `--verify`: report `moved` only with a completed tool turn since the restart and account-specific evidence. */
-  async verifyRestartInPlace(input: { seatRef: string; expectAccount?: string | null }): Promise<VerifyRestartInPlaceResult> {
+  async verifyRestartInPlace(input: { seatRef: string; expectAccount?: string | null; /** #3766 fleet: verify this run's restart only. */ fleetRun?: string }): Promise<VerifyRestartInPlaceResult> {
     const resolved = this.resolveSeat(input.seatRef);
     if ("code" in resolved) return resolved;
     if (this.seatRuntime(resolved) === "claude-code") {
       const claude = this.claudeRestarter();
       if ("code" in claude) return claude;
       const target = await this.claudeInPlaceTarget(resolved, input.seatRef);
-      return "code" in target ? target : claude.verify(target);
+      return "code" in target ? target : claude.verify(target, input.fleetRun !== undefined ? { fleetRun: input.fleetRun } : {});
     }
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;

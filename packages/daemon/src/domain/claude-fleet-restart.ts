@@ -134,7 +134,7 @@ export interface FleetDeps {
   hostId: string;
   restartInPlace(input: { seatRef: string; nodeId: string; plan?: boolean; reason?: string; operator?: string | null;
     fingerprint?: string | null } & FleetRestartOptions): Promise<RestartInPlaceResult>;
-  verifyRestartInPlace(input: { seatRef: string }): Promise<VerifyRestartInPlaceResult>;
+  verifyRestartInPlace(input: { seatRef: string; fleetRun?: string }): Promise<VerifyRestartInPlaceResult>;
   /** One send-readiness observation (no draft allowed); `paneOnly` reads the pane, not a fresh idle hook. */
   readiness?(sessionName: string, opts: { paneOnly: boolean; signal?: AbortSignal }): Promise<{ state: string; detail: string }>;
   now?(): Date;
@@ -581,8 +581,13 @@ class FleetRuns {
     const versions = { runningBefore: result.versions.runningBefore.value, target: result.versions.target.value,
       observedAfter: result.versions.observedAfter?.value ?? null };
     let verify: FleetSeatResult["verify"] = null;
+    let detail = result.message;
     if (outcome === "restarted") {
-      const read = await deps.verifyRestartInPlace({ seatRef: row.seat }).catch(() => null);
+      // This run's restart only: another that landed since lends the run neither its verdict nor its version.
+      const read = await deps.verifyRestartInPlace({ seatRef: row.seat, fleetRun: view.handle }).catch(() => null);
+      if (read && read.ok === false && read.code === "restart_superseded") {
+        detail = `${result.message} Its live verification isn't available: another restart of this seat started or finished since.`;
+      }
       verify = read && "cutover" in read
         ? { cutover: read.cutover.state, conversation: read.conversation.state, detail: read.message }
         : null;
@@ -590,7 +595,7 @@ class FleetRuns {
         versions.observedAfter = (read.versions.observedAfter as { value: string | null }).value ?? versions.observedAfter;
       }
     }
-    record({ ...base, kind: outcome, detail: result.message, versions, verify,
+    record({ ...base, kind: outcome, detail, versions, verify,
       ...(result.remainingStep || result.recoveryCommand ? { recovery: { ...(result.remainingStep ? { step: result.remainingStep } : {}),
         ...(result.recoveryCommand ? { command: result.recoveryCommand } : {}) } } : {}),
       childProcesses: result.childProcesses });
