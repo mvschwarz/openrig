@@ -512,6 +512,38 @@ describe("F6: a Codex seat's first catalog lists every skill written before laun
     } finally { db.close(); }
   });
 
+  it.skipIf(process.getuid?.() === 0)("says startup's own catalog scan didn't run when its catalog write throws, so the early notes stand (#4475)", async () => {
+    const db = createFullTestDb();
+    let readOnly: string | undefined;
+    try {
+      const rigRepo = new RigRepository(db);
+      const sessionRegistry = new SessionRegistry(db);
+      const rig = rigRepo.createRig("own-catalog-throws");
+      const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex" });
+      const session = sessionRegistry.registerSession(node.id, "dev-impl@own-catalog-throws");
+      const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "codex" });
+      writeSeatSkillCatalog(paths);
+      // The catalog's folder can't take the new file: the write throws after the scan, as a full disk would.
+      readOnly = dirname(paths.catalogPath);
+      chmodSync(readOnly, 0o555);
+      const result = await new StartupOrchestrator({ db, sessionRegistry, eventBus: new EventBus(db), tmuxAdapter: {} as TmuxAdapter, sleep: async () => {} }).startNode({
+        rigId: rig.id, nodeId: node.id, sessionId: session.id, binding: binding(scratch("seat-own-project-throws-")),
+        adapter: {
+          runtime: "codex", listInstalled: async () => [], checkReady: async () => ({ ready: true }), launchHarness: async () => ({ ok: true }),
+          project: async () => ({ projected: [], skipped: [], failed: [] }),
+          deliverStartup: async () => ({ delivered: 0, failed: [] }),
+        } as unknown as RuntimeAdapter,
+        plan: { runtime: "codex", cwd: ".", entries: [], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] } as never,
+        resolvedStartupFiles: [], startupActions: [], isRestore: false, skipHarnessLaunch: true,
+      });
+      expect(result.warnings?.some((warning) => warning.startsWith("seat skill catalog not written: ")), JSON.stringify(result.warnings)).toBe(true);
+      expect(result.seatCatalogScanned).toBeUndefined();
+    } finally {
+      if (readOnly) chmodSync(readOnly, 0o755);
+      db.close();
+    }
+  });
+
   it("names Claude's version limit for a seat whose skills come only from its profile or a startup file", () => {
     const none = { loadoutReceipts: 0, planEntries: [], startupFiles: [] };
     expect(claudeSeatSkillsNote(none)).toBeUndefined();

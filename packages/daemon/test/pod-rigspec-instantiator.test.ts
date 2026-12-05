@@ -1055,6 +1055,31 @@ profiles:
     expect(count, text).toBe(0);
   });
 
+  // #4475: the launch says whether startup's own catalog scan ran, so a restore's delegated fresh launch can drop its
+  // own early notes on the same rule.
+  it.each([
+    ["ran", false, true],
+    ["didn't run (projection failed first)", true, undefined],
+  ] as const)("says whether startup's own catalog scan %s", async (_label, failProjection, expected) => {
+    const scanned = new Map<string, true | undefined>();
+    await launchWithRejectedSkill(({ inst, codexAdapter }) => {
+      if (failProjection) {
+        vi.mocked(codexAdapter.project).mockResolvedValue({ projected: [], skipped: [], failed: [{ effectiveId: "x", error: "disk full" }] } as never);
+      }
+      // The agent launch every path ends in: the rig's own launch, launchBinding and launchPersistedFresh.
+      type AgentLaunch = (input: { qualifiedId: string }) => Promise<{ seatCatalogScanned?: true }>;
+      const target = inst as unknown as { launchExistingAgentMember: AgentLaunch };
+      const launch = target.launchExistingAgentMember.bind(inst);
+      vi.spyOn(target, "launchExistingAgentMember").mockImplementation(async (input) => {
+        const launched = await launch(input);
+        scanned.set(input.qualifiedId, launched.seatCatalogScanned);
+        return launched;
+      });
+    });
+    expect(scanned.has("dev.impl")).toBe(true);
+    expect(scanned.get("dev.impl")).toBe(expected);
+  });
+
   it("dedupes role guidance when the same file is referenced by resources.guidance and startup.files", async () => {
     const db = createFullTestDb();
     const rigRepo = new RigRepository(db);

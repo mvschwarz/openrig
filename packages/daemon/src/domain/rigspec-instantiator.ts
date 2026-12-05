@@ -2372,7 +2372,7 @@ export class PodRigInstantiator {
     /** The selected retained terminal name, paired with keepPane. */
     sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string;
-    warnings?: string[]; retryable?: boolean; processLimits?: LaunchLimits }> {
+    warnings?: string[]; retryable?: boolean; processLimits?: LaunchLimits; seatCatalogScanned?: true }> {
     return input.member.agentRef === "builtin:terminal"
       ? this.launchExistingTerminalMember(input)
       : this.launchExistingAgentMember(input);
@@ -2404,7 +2404,7 @@ export class PodRigInstantiator {
     sessionName?: string;
     },
   ): Promise<{ status: "launched" | "failed" | "attention_required"; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
-    processLimits?: SeatProcessLimitsNotice }> {
+    processLimits?: SeatProcessLimitsNotice; seatCatalogScanned?: true }> {
     const rig = this.deps.rigRepo.getRig(rigId);
     const node = rig?.nodes.find((candidate) => candidate.id === nodeId);
     if (!rig || !node) {
@@ -2763,7 +2763,7 @@ export class PodRigInstantiator {
     /** The selected retained terminal name, paired with keepPane. */
     sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
-    retryable?: boolean; processLimits?: LaunchLimits }> {
+    retryable?: boolean; processLimits?: LaunchLimits; seatCatalogScanned?: true }> {
     const guard = this.deps.tmuxAdapter?.deliveryGuard;
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingAgentMember(input));
@@ -3219,6 +3219,8 @@ export class PodRigInstantiator {
       const early = new Set(earlyRejections.map((warning) => `${canonicalSessionName}: ${warning}`));
       launchResult.warnings = launchResult.warnings.filter((warning) => !early.has(warning));
     }
+    // #4475: said to the caller too, so a restore's delegated fresh launch drops its own early notes on the same rule.
+    const scanned = startupResult.seatCatalogScanned ? { seatCatalogScanned: true as const } : {};
 
     // Bump fork_count only on launch success. lastUsedAt already
     // updated optimistically in the agent_image dispatch branch above.
@@ -3256,7 +3258,7 @@ export class PodRigInstantiator {
     if (startupResult.ok) {
       return {
         status: "launched",
-        sessionName: canonicalSessionName, ...limitsNotice,
+        sessionName: canonicalSessionName, ...limitsNotice, ...scanned,
         warnings: startupResult.warnings?.length ? [...(launchResult.warnings ?? []), ...startupResult.warnings] : launchResult.warnings,
       };
     }
@@ -3264,7 +3266,7 @@ export class PodRigInstantiator {
       status: startupResult.startupStatus === "attention_required" ? "attention_required" : "failed",
       error: startupResult.errors.join("; "),
       evidence: startupResult.evidence,
-      sessionName: canonicalSessionName, ...limitsNotice,
+      sessionName: canonicalSessionName, ...limitsNotice, ...scanned,
       warnings: startupResult.warnings?.length ? [...(launchResult.warnings ?? []), ...startupResult.warnings] : launchResult.warnings,
     };
   }
