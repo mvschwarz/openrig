@@ -4833,6 +4833,28 @@ export class SessionTransport {
       : fn();
   }
 
+  /** #3766 fleet, under a seat's lease: whether Claude's input box reads empty, as positive evidence. The pane classifier
+   *  can read a pane idle from its mode footer with a draft in the box above it; this reads the box itself. Claude's faint
+   *  prompt suggestion is an empty box (one capture with styling, as the classifier reads it); a typed, unreadable or
+   *  unrecognised box is not empty. Used by the fleet's idle check only: sends classify as before. */
+  async claudeComposerEmpty(sessionName: string): Promise<{ empty: boolean; detail: string }> {
+    const meta = this.getSessionMeta(sessionName);
+    const target = meta.pane ?? sessionName;
+    const plain = await this.tmuxAdapter.capturePaneContent(target, 20).catch(() => null);
+    let reading = readInputBox(plain, "claude-code", "");
+    if (reading !== "empty" && reading !== "unavailable" && reading !== "unrecognized") {
+      const styled = await this.tmuxAdapter.capturePaneContent(target, 20, { escapeSequences: true }).catch(() => null);
+      if (styled && promptTextIsFaint(styled)) {
+        const lines = styledLines(styled).map((cells) => cells.map((cell) => cell.ch).join(""));
+        const last = lastPromptLine(lines);
+        lines[last] = /^\s*[❯›]/.exec(lines[last]!)![0];
+        reading = readInputBox(lines.join("\n"), "claude-code", "");
+      }
+    }
+    return reading === "empty" ? { empty: true, detail: "the input box reads empty" }
+      : { empty: false, detail: `the input box doesn't read empty (${reading})` };
+  }
+
   /** Wait on the existing classifier without occupying the input/lifecycle lease. With `singleObservation`, one
    *  observation within `timeoutMs` and no wait after it: a busy reading returns at once. With `readinessFromPaneOnly`,
    *  the reading comes from the pane, not a fresh idle hook, so a draft typed just after a turn ended is seen (#3766 fleet). */

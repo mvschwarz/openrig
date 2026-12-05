@@ -799,7 +799,14 @@ export function fleetDeps(c: { get(key: never): unknown }): FleetDeps {
       // The send-readiness reading `rig send --wait-for-idle` uses, without allowDraft: one observation, no lease.
       const read = await transport.waitUntilIdle(sessionName, 5_000, opts.signal,
         { singleObservation: true, ...(opts.paneOnly ? { readinessFromPaneOnly: true as const } : {}) });
-      return read.ok ? { state: "idle", detail: "idle" } : { state: read.activity.state, detail: read.error };
+      if (!read.ok) return { state: read.activity.state, detail: read.error };
+      // Under the lease, idle also needs the input box itself to read empty: the pane can read idle from its mode footer
+      // with a draft in the box above it.
+      if (opts.paneOnly) {
+        const box = await transport.claudeComposerEmpty(sessionName);
+        if (!box.empty) return { state: "draft", detail: box.detail };
+      }
+      return { state: "idle", detail: "idle" };
     } } : {}),
   };
 }

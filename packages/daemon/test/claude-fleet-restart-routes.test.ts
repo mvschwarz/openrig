@@ -102,4 +102,22 @@ describe("fleet restart routes (#3766)", () => {
       { session: "dev-claude@alpha", opts: { singleObservation: true, readinessFromPaneOnly: true } },
     ]);
   });
+
+  // PR #4488 review: under the lease, a pane that reads idle still needs its input box to read empty.
+  it("under the lease, an idle pane whose input box doesn't read empty isn't idle; the reading before it isn't asked", async () => {
+    const boxes: string[] = [];
+    let box = { empty: false, detail: "the input box doesn't read empty (exact)" };
+    const transport = {
+      waitUntilIdle: async () => ({ ok: true }),
+      claudeComposerEmpty: async (session: string) => { boxes.push(session); return box; },
+    };
+    const setup = createTestApp(db);
+    const values: Record<string, unknown> = { rigRepo: setup.rigRepo, eventBus: setup.eventBus, sessionRegistry: setup.sessionRegistry, sessionTransport: transport };
+    const deps = fleetDeps({ get: (key: never) => values[key as string] });
+    expect(await deps.readiness!("dev-claude@alpha", { paneOnly: true })).toEqual({ state: "draft", detail: "the input box doesn't read empty (exact)" });
+    box = { empty: true, detail: "the input box reads empty" };
+    expect(await deps.readiness!("dev-claude@alpha", { paneOnly: true })).toEqual({ state: "idle", detail: "idle" });
+    expect(await deps.readiness!("dev-claude@alpha", { paneOnly: false })).toEqual({ state: "idle", detail: "idle" });
+    expect(boxes).toEqual(["dev-claude@alpha", "dev-claude@alpha"]);
+  });
 });

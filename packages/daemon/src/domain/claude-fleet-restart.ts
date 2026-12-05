@@ -267,7 +267,7 @@ export async function planFleet(deps: FleetDeps, request: FleetPlanRequest): Pro
     request.runtime ? "Claude Code seats." : "Claude Code only: the fleet restart supports no other runtime (no --runtime given).",
     "One seat at a time, each as rig seat restart <seat> --keep-conversation restarts it: pinned to its node, with its own plan's fingerprint checked under its lifecycle lease.",
     request.waitForIdle
-      ? `Idle-only: waits up to ${request.waitForIdle} s in all, only for a seat confirmed idle; passes over the others and returns to them, and reports any still waiting when the wait ends (there, unknown means "not seen idle"). Each seat's pane is read once more under its lease before anything stops. Text typed after that reading isn't seen. The wait never interrupts a restart under way.`
+      ? `Idle-only: waits up to ${request.waitForIdle} s in all, only for a seat confirmed idle; passes over the others and returns to them, and reports any still waiting when the wait ends (there, unknown means "not seen idle"). Each seat's pane is read once more under its lease before anything stops, and its input box must read empty (a draft, or a box that can't be read, isn't idle). Text typed after that reading isn't seen. The wait never interrupts a restart under way.`
       : "Without --wait-for-idle, seats are restarted as the single-seat restart does: activity, prompts and unknown readings are shown here, not refused; typing protection still applies.",
     "An incomplete or unknown result on one seat is recorded with its recovery guidance and the run carries on with the others; nothing is retried.",
     "--cancel stops further seats from starting; a restart already under way finishes.",

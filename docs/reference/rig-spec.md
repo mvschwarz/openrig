@@ -1284,7 +1284,9 @@ Following and cancelling restart nothing, so they don't take `--keep-conversatio
   already ended: the plan's `lastRestart` rows name the run that restarted each seat.
 - **`--wait-for-idle <seconds>`** (give it to the plan and the apply alike; it is part of the digest) restarts only
   seats confirmed idle. It passes over busy seats and returns to them until one deadline for the whole run. Each
-  seat's pane is read once more under its lease before anything stops. Text typed after that reading isn't seen.
+  seat's pane is read once more under its lease before anything stops, and its input box must read empty: a draft,
+  or a box that can't be read, isn't idle (Claude's faint suggestion is an empty box). Text typed after that reading
+  isn't seen.
   Seats never seen idle are reported as not restarted. Without it, activity is shown, not refused, as for one seat.
 - **`--cancel <handle>`** starts no further seat in that run. A restart already under way finishes.
 - **`--plan`** may be given to the plan form. Beside `--apply` or `--cancel` it is refused, so a command that reads
