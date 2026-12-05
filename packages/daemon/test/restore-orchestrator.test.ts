@@ -1116,6 +1116,31 @@ describe("RestoreOrchestrator", () => {
       expect(vi.mocked(claude.resume).mock.calls).toHaveLength(1);
     });
 
+    it.each([
+      { token: undefined, recoverable: "recoverable", resumes: true },
+      { token: null, recoverable: "detached", resumes: false },
+    ])("rig ps and the provider switch's prediction say what the launch then does (id recorded: $resumes)", async ({ token, recoverable, resumes }) => {
+      const { original, node } = freshLaunchWithoutItsSnapshot({ token, tickAfterStop: true });
+      expect(getNodeInventory(db, original.rigId).find(entry => entry.nodeId === node.id)?.lifecycleState).toBe(recoverable);
+      let lent!: ClaudeSeatRelaunch;
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        for (const [key, value] of Object.entries({ rigRepo, snapshotRepo, sessionRegistry,
+          providerService: { precheck: async (_i: unknown, _r: unknown, claudeSeat: ClaudeSeatRelaunch) => { lent = claudeSeat; return { safe: true }; } } })) {
+          c.set(key as never, value as never);
+        }
+        await next();
+      });
+      app.route("/api/provider", providerRoutes());
+      await app.request("/api/provider/precheck?seat=worker@rig&toAccount=work&tokenFile=%2Ftokens%2Fwork");
+      expect(lent.nextLaunch(original.rigId, node.id)).toMatchObject(resumes
+        ? { resumes: true, conversation: "the-fresh-conversation" } : { resumes: false });
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe(resumes ? "resumed" : "awaiting-decision");
+    });
+
     it("keeps a seat's relaunch_fresh policy", async () => {
       const { original, node } = freshLaunchWithoutItsSnapshot();
       db.prepare("UPDATE nodes SET restore_policy = 'relaunch_fresh' WHERE id = ?").run(node.id);
