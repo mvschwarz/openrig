@@ -320,7 +320,9 @@ describe("provider routes", () => {
       expect(lent.nextLaunch(rig.id, node.id)).toEqual({ snapshotId: "snap-a", resumes: true, via: "snapshot", conversation: "conv-9" });
       // A later snapshot that saved the seat without its conversation is what the launch would use, so it doesn't resume.
       insert.run("snap-b", rig.id, saved(null), "2026-10-29 10:05:00");
-      expect(lent.nextLaunch(rig.id, node.id)).toMatchObject({ snapshotId: "snap-b", resumes: false, why: "has no resume token for this seat" });
+      // This seat has no pod, so the reason says only --snapshot-id restores it.
+      expect(lent.nextLaunch(rig.id, node.id)).toMatchObject({ snapshotId: "snap-b", resumes: false,
+        why: "has no resume token for this seat, and this seat has no pod: only a launch with --snapshot-id restores it, which doesn't follow a newer conversation or use the periodic carry" });
       expect(capture.captureSnapshot).not.toHaveBeenCalled();
     } finally { db.close(); }
   });
