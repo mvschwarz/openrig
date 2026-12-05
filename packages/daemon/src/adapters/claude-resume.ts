@@ -94,9 +94,9 @@ export class ClaudeResumeAdapter {
     launchWrapper?: readonly string[],
     continuation?: ClaudeContinuationLaunch,
     claudeAutoMode?: ClaudeAutoModeChoice,
-    script?: string,
     /** The reserved occupant for this restore; the kept tmux pane may still carry its predecessor's value. */
     occupantGeneration?: string,
+    script?: string,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
       return { ok: false, code: "no_resume", message: "Claude resume not available" };

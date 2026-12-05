@@ -281,12 +281,13 @@ describe("durable tmux server selection", () => {
   });
 
   it("reads session ownership from the inspected server", async () => {
-    vi.spyOn(execution, "execArgvCommand").mockResolvedValue(`owned\t${home}\nlegacy\t\n`);
+    // Every row ends with the protocol's marker, so an empty owner field survives clients that trim lines.
+    vi.spyOn(execution, "execArgvCommand").mockResolvedValue(`owned\t${home}\topenrig-owner-v1\nlegacy\t\topenrig-owner-v1\n`);
     expect(await inspectTmuxServer(oldSocket)).toEqual({ state: "available", sessions: [
       { name: "owned", home }, { name: "legacy" },
     ] });
     expect(execution.execArgvCommand).toHaveBeenCalledWith([
-      "tmux", "-u", "-S", oldSocket, "list-sessions", "-F", "#{session_name}\t#{OPENRIG_HOME}",
+      "tmux", "-u", "-S", oldSocket, "list-sessions", "-F", "#{session_name}\t#{OPENRIG_HOME}\topenrig-owner-v1",
     ]);
   });
 
@@ -399,12 +400,12 @@ describe("durable tmux server selection", () => {
     expect(fs.readFileSync(file, "utf8")).toBe(original);
   });
 
-  it("reports the unsupported Windows selection without pretending to isolate psmux", async () => {
-    expect(await selectTmuxServer({ ...options(), platform: "win32", mode: "isolated" })).toMatchObject({
-      requestedMode: "isolated", mode: "inherit", serverArgs: [], migrationPending: true,
-      note: expect.stringContaining("POSIX"),
+  it("isolates a Windows selection as a native psmux socket under its own home", async () => {
+    const selected = await selectTmuxServer({ ...options(), platform: "win32", mode: "isolated" });
+    expect(selected).toMatchObject({
+      requestedMode: "isolated", mode: "isolated", migrationPending: false, serverArgs: ["-S", selected.socketPath],
     });
-    expect(fs.existsSync(home)).toBe(false);
+    expect(path.dirname(selected.socketPath!)).toBe(home);
   });
 
   it.each([
