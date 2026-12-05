@@ -781,7 +781,6 @@ describe("cross-host source close records the sender's provenance", () => {
 
   /** What this daemon has learned about its hosts' own ids, read by the handoff when it names a receiver. Tests set it and clear it again. */
   let learnedBindings: { version: 1; bindings: Record<string, { hostId: string; observedUrl?: string }> } = { version: 1, bindings: {} };
-  let registryReads = 0;
   afterEach(() => { learnedBindings = { version: 1, bindings: {} }; });
   function fullSchemaHarness(fetchImpl?: typeof fetch, registry: HostRegistry = REGISTRY) {
     const db = createDb();
@@ -789,18 +788,20 @@ describe("cross-host source close records the sender's provenance", () => {
     migrate(db, ALL_MIGRATIONS);
     const bus = new EventBus(db);
     const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    // This host's own reads of its registry, so a test can count one host's reads apart from the other's.
+    const registryReads = { count: 0 };
     const app = new Hono();
     app.use("*", async (c, next) => {
       const set = c.set.bind(c) as (k: string, v: unknown) => void;
       set("eventBus", bus);
       set("queueRepo", repo);
-      set("hostRegistryLoader", () => { registryReads += 1; return { ok: true, registry }; });
+      set("hostRegistryLoader", () => { registryReads.count += 1; return { ok: true, registry }; });
       set("hostBindingsLoader", () => learnedBindings);
       if (fetchImpl) set("remoteFetchImpl", fetchImpl);
       await next();
     });
     app.route("/api/queue", queueRoutes());
-    return { db, repo, app, bus };
+    return { db, repo, app, bus, registryReads };
   }
   // #3269: the origin and the remote are two hosts, each with its own id while it runs, so a re-drive relays a proven
   // sender the remote can match.
@@ -2518,13 +2519,13 @@ describe("cross-host source close records the sender's provenance", () => {
       describe("every answer reports every delivery recorded by the time it is built", () => {
         it("the comparison, the send and the record read the host registry once for one request", async () => {
           const { origin } = await partialOnce();
-          registryReads = 0;
+          origin.registryReads.count = 0;
           // A handoff to another seat is forwarded: the host is compared with the record, sent to and recorded for from one read.
           expect((await handoff(origin, OTHER)).status).toBe(201);
-          expect(registryReads).toBe(1);
-          registryReads = 0;
+          expect(origin.registryReads.count).toBe(1);
+          origin.registryReads.count = 0;
           expect((await handoff(origin, MINE)).status).toBe(409);
-          expect(registryReads).toBe(1);
+          expect(origin.registryReads.count).toBe(1);
         });
 
         it("an entry with no id whose URL was edited between the forward and the retry: the retry is sent, not answered from the old record", async () => {
