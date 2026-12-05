@@ -2478,27 +2478,27 @@ export class SeatLifecycleService {
     /** #3766 fleet: the node it restarted. A name that now reaches another seat, several or none is refused as the restart
      *  refuses it (#3625); without one the name is read, as before. */ nodeId?: string }): Promise<VerifyRestartInPlaceResult> {
     const resolved = this.resolveSeat(input.seatRef);
-    if (input.nodeId !== undefined) {
-      if ("code" in resolved && resolved.code === "seat_ambiguous") {
-        return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names more than one seat, not only the one this restart was for; nothing was verified.` };
-      }
-      if ("code" in resolved && resolved.code === "seat_not_found") {
-        return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" no longer names the seat this restart was for, or any seat; nothing was verified.` };
-      }
-      if (!("code" in resolved) && resolved.nodeId !== input.nodeId) {
-        return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names the seat in rig ${resolved.entry.rigName} (${resolved.entry.rigId}), not the one this restart was for; nothing was verified.` };
-      }
+    if (input.nodeId !== undefined && "code" in resolved && resolved.code === "seat_ambiguous") {
+      return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names more than one seat, not only the one this restart was for; nothing was verified.` };
     }
-    if ("code" in resolved) return resolved;
+    // No seat by the name, or the node gone by the time its target is read: the same as the restart's `gone`.
+    const gone = <T,>(r: T | SeatRefusal): T | SeatRefusal => input.nodeId !== undefined && typeof r === "object" && r !== null
+      && "code" in r && r.code === "seat_not_found"
+      ? { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" no longer names the seat this restart was for, or any seat; nothing was verified.` }
+      : r;
+    if ("code" in resolved) return gone(resolved);
+    if (input.nodeId !== undefined && resolved.nodeId !== input.nodeId) {
+      return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names the seat in rig ${resolved.entry.rigName} (${resolved.entry.rigId}), not the one this restart was for; nothing was verified.` };
+    }
     if (this.seatRuntime(resolved) === "claude-code") {
       const claude = this.claudeRestarter();
       if ("code" in claude) return claude;
-      const target = await this.claudeInPlaceTarget(resolved, input.seatRef);
+      const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
       return "code" in target ? target : claude.verify(target, input.fleetRun !== undefined ? { fleetRun: input.fleetRun } : {});
     }
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
-    const target = await this.inPlaceTarget(resolved, input.seatRef);
+    const target = gone(await this.inPlaceTarget(resolved, input.seatRef));
     return "code" in target ? target : prepared.verify(target, { expectAccount: input.expectAccount ?? null });
   }
 

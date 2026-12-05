@@ -598,14 +598,14 @@ class FleetRuns {
     let verify: FleetSeatResult["verify"] = null;
     let detail = result.message;
     if (outcome === "restarted") {
-      // This run's restart of this node only: another restart that landed since, or another seat that holds the name by
-      // now, lends the run neither its verdict nor its version.
+      // This run's restart of this node only: another restart that landed since, or a name that by now reaches another
+      // seat, several or none, lends the run neither its verdict nor its version.
       const read = await deps.verifyRestartInPlace({ seatRef: row.seat, nodeId: row.nodeId, fleetRun: view.handle }).catch(() => null);
       if (read && read.ok === false && read.code === "restart_superseded") {
         detail = `${result.message} Its live verification isn't available: another restart of this seat started or finished since.`;
       }
       if (read && read.ok === false && read.code === "seat_name_shared") {
-        detail = `${result.message} Its live verification isn't available: the seat's name now reaches another seat.`;
+        detail = `${result.message} Its live verification isn't available: the seat's name no longer reaches this seat alone.`;
       }
       verify = read && "cutover" in read
         ? { cutover: read.cutover.state, conversation: read.conversation.state, detail: read.message }

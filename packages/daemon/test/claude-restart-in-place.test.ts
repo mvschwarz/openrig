@@ -1566,4 +1566,21 @@ describe("rig seat restart --keep-conversation, Claude: a fleet run's inputs (#3
     expect((moved as { message: string }).message).toMatch(new RegExp(`^"${SEAT}" now names the seat in rig .+ \\(${w.node.rigId}\\), not the one this restart was for; nothing was verified\\.$`));
     expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true });
   });
+
+  // dev-review2 on 55b786281: a node removed between the name's lookup and the target read is refused like the other
+  // three for a verify by node; without a node it stays seat_not_found.
+  it.each([true, false])("--verify whose node is gone by its target read: seat_name_shared when it names the node (by node: %s)", async (byNode) => {
+    const w = world();
+    expect(await fleetRestart(w, async () => ({ idle: true, state: "idle", detail: "idle" }))).toMatchObject({ outcome: "restarted" });
+    const service = w.service as unknown as { inPlaceSeat: (...args: unknown[]) => Promise<unknown> };
+    const read = service.inPlaceSeat.bind(w.service);
+    vi.spyOn(service, "inPlaceSeat").mockImplementation(async (...args: unknown[]) => {
+      new RigRepository(w.db).deleteNode(w.node.id);
+      return read(...args);
+    });
+    const r = await w.service.verifyRestartInPlace({ seatRef: SEAT, fleetRun: "fleet-20261205070000-abcdef", ...(byNode ? { nodeId: w.node.id } : {}) });
+    expect(r).toMatchObject(byNode
+      ? { ok: false, code: "seat_name_shared", message: `"${SEAT}" no longer names the seat this restart was for, or any seat; nothing was verified.` }
+      : { ok: false, code: "seat_not_found" });
+  });
 });

@@ -391,7 +391,7 @@ describe("fleet restart (#3766)", () => {
     expect(a.kind).toBe("restarted");
     expect(a.verify).toBeNull();
     expect(a.versions!.observedAfter).toBeNull();
-    expect(a.detail).toBe("restarted Its live verification isn't available: the seat's name now reaches another seat.");
+    expect(a.detail).toBe("restarted Its live verification isn't available: the seat's name no longer reaches this seat alone.");
   });
 
   it("without --wait-for-idle a busy seat is restarted as the single-seat restart does, its activity shown", async () => {
