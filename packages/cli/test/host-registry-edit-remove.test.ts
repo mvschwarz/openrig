@@ -17,7 +17,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { addHostEntry, loadHostRegistry, updateHostEntry, removeHostEntry } from "../src/host-registry.js";
+import { addHostEntry, loadHostRegistry, updateHostEntry, removeHostEntry, removePairingTokenFile } from "../src/host-registry.js";
 
 describe("updateHostEntry (rig host edit write path)", () => {
   let dir: string;
@@ -145,6 +145,22 @@ describe("removeHostEntry (rig host remove write path)", () => {
     if (!loaded.ok) throw new Error(loaded.error);
     expect(loaded.registry.hosts).toHaveLength(1);
     expect(loaded.registry.hosts[0]!.id).toBe("vm-b");
+  });
+
+  it("the token file rig host pair wrote goes with its entry; any other credential file stays", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "hostreg-home-"));
+    try {
+      fs.mkdirSync(path.join(home, "secrets"));
+      const own = path.join(home, "secrets", "host-mini.token");
+      fs.writeFileSync(own, "t");
+      expect(removePairingTokenFile({ id: "mini", bearer_file: own }, home)).toEqual({ path: own, removed: true });
+      expect(fs.existsSync(own)).toBe(false);
+      const other = path.join(home, "secrets", "hand-made.token"); fs.writeFileSync(other, "t");
+      expect(removePairingTokenFile({ id: "mini", bearer_file: other }, home)).toBeNull();
+      expect(removePairingTokenFile({ id: "other", bearer_file: path.join(home, "secrets", "host-mini.token") }, home)).toBeNull();
+      expect(removePairingTokenFile({ id: "mini" }, home)).toBeNull();
+      expect(fs.existsSync(other)).toBe(true);
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
 
   it("remove an unknown id names it and lists known ids", () => {

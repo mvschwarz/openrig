@@ -218,27 +218,3 @@ describe("operatorAuthHeaders: the credential for operator-gated writes", () => 
   });
 });
 
-describe("rig host approve's disclosure (a person approving at a terminal)", () => {
-  it("says what linking gives away, as Studio's confirm does; a personal computer takes a typed 'I understand'", async () => {
-    const { approveDisclosure } = await import("../src/commands/host.js");
-    const server = approveDisclosure({ requester: "Maya's Studio (maya.example)", code: "123456", personal: false });
-    expect(server.lines[0]).toBe(`Link this machine to a Studio that calls itself "Maya's Studio (maya.example)"?`);
-    expect(server.lines).toContain("Approve only if your other Studio shows code 123456. If you didn't just ask from your other Studio, decline.");
-    expect(server.lines.join("\n")).toContain("see, start, stop and configure this machine's rigs and agents");
-    expect(server.lines.join("\n")).toContain("Its agents work with this machine's sign-ins");
-    expect(server.accepts("y")).toBe(true);
-    expect(server.accepts("")).toBe(false);
-    const laptop = approveDisclosure({ requester: "Maya's Studio", code: "123456", personal: true, described: "It also says: machine \"mini\"." });
-    expect(laptop.lines).toContain("It also says: machine \"mini\".");
-    expect(laptop.lines.join("\n")).toContain("This looks like a personal computer.");
-    expect(laptop.accepts("y")).toBe(false);
-    expect(laptop.accepts("I understand")).toBe(true);
-    // This machine's facts: the tailnet line when its daemon sees a tailnet; the terminal lines when it has its own terminal token.
-    const facts = approveDisclosure({ requester: "S", code: "1", personal: false, tailnet: true, terminalSeparate: true }).lines.join("\n");
-    expect(facts).toContain("Any device on your tailnet can already reach OpenRig here, linked or not, unless a Tailscale access rule limits it.");
-    expect(facts).toContain("https://openrig.dev/guides/lock-down-tailscale");   // the public guide, on the public site
-    expect(facts).toContain("While this machine has its own terminal token, S can't talk to its agents");
-    expect(facts).not.toContain("talk to them, act on their work");
-    expect(server.lines.join("\n")).not.toContain("tailnet");
-  });
-});

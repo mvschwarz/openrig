@@ -768,7 +768,7 @@ export function createApp(deps: AppDeps): Hono {
 
   // The reverse channel: a machine with no route in dials this home and holds one WebSocket; its `transport: reverse` entry is
   // served over that channel through the same fetch, registry and socket seams every remote path reads (domain/hosts/reverse-channel.ts).
-  // On when OPENRIG_REVERSE_CHANNEL=1 (a Hosted home sets it); off, nothing below changes and no route exists.
+  // On when OPENRIG_REVERSE_CHANNEL=1 (a home that machines dial sets it); off, nothing below changes and no route exists.
   const reverseHub = process.env.OPENRIG_REVERSE_CHANNEL === "1" ? new ReverseChannelHub({ pingMs: 15_000 }) : null;
   if (reverseHub) app.use("*", reverseChannelContext(reverseHub));
   // The machine's side: any daemon can dial its home once linked (`rig host dial-home`); it only dials when dial-home.json says where.

@@ -77,7 +77,7 @@ afterAll(() => { for (const s of servers) s.close(); rmSync(homeDir, { recursive
 
 const owner = (path: string, init: RequestInit = {}) => fetch(`http://127.0.0.1:${homePort}${path}`, { ...init, headers: { authorization: `Bearer ${OWNER}`, "content-type": "application/json", ...(init.headers ?? {}) } });
 async function newAttempt(id: string): Promise<string> {
-  const r = await owner("/api/hosts/reverse-attempts", { method: "POST", body: JSON.stringify({ id, requester: "Home Studio" }) });
+  const r = await owner("/api/hosts/reverse-attempts", { method: "POST", body: JSON.stringify({ id, requester: "Home machine" }) });
   expect(r.status).toBe(200);
   const j = await r.json() as { attempt: string; command: string };
   expect(j.command).toBe(`rig host dial-home https://box-r.example.test --attempt ${j.attempt}`);

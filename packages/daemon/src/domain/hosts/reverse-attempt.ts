@@ -38,7 +38,7 @@ export class ReverseAttempts {
     const taken = loaded.ok ? allRegistryEntries(loaded.registry).find((e) => e.id === hostId) : undefined;
     if (taken && !isReverseEntry(taken)) throw new Error(`'${hostId}' is already another machine's id here; choose another`);
     const id = randomBytes(16).toString("base64url");
-    const a: Attempt = { id, hostId, requester: requester.slice(0, 128) || "A Studio", createdAt: this.now(), used: false, status: "waiting-for-machine", events: [] };
+    const a: Attempt = { id, hostId, requester: requester.slice(0, 128) || "another OpenRig machine", createdAt: this.now(), used: false, status: "waiting-for-machine", events: [] };
     this.note(a, taken ? "attempt created (pairing a machine that dials in again)" : "attempt created");
     this.attempts.set(id, a);
     return a;

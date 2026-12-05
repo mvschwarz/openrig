@@ -25,7 +25,7 @@ import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, bearerAuthHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry } from "../host-registry.js";
+import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, bearerAuthHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry } from "../host-registry.js";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
 import { DaemonClient, operatorAuthHeaders } from "../client.js";
@@ -576,33 +576,6 @@ function authPointer(h: HostEntry): string {
 }
 
 /** The entry's kind as list and the write verbs print it: its transport, or `pull` for a pull receiver (#3269). */
-/**
- * What approving a pairing request gives away, said before a person approves at a terminal: the same disclosure Studio's confirm shows on
- * the machine being linked. A personal computer (macOS or Windows) takes a typed "I understand"; anything else a plain y.
- */
-export function approveDisclosure(o: { requester: string; code: string; described?: string | null; personal: boolean; tailnet?: boolean; terminalSeparate?: boolean }): { lines: string[]; ask: string; accepts: (answer: string) => boolean } {
-  const primary = o.requester;
-  // With this machine's own terminal token, the linked Studio can't talk to its agents or type into their terminals (one check today).
-  const third = o.terminalSeparate ? "  - act on their work and change OpenRig's settings here." : "  - talk to them, act on their work and change OpenRig's settings here.";
-  const lines = [
-    `Link this machine to a Studio that calls itself "${primary}"?`,
-    ...(o.described ? [o.described] : []),
-    `Approve only if your other Studio shows code ${o.code}. If you didn't just ask from your other Studio, decline.`,
-    "",
-    `Linking gives the machine running ${primary} this machine's OpenRig operator key. With it, that machine's OpenRig, its agents and anyone using it can:`,
-    "  - see, start, stop and configure this machine's rigs and agents, including the command an agent runs;",
-    "  - read their conversations and work;",
-    third,
-    ...(o.terminalSeparate ? [`While this machine has its own terminal token, ${primary} can't talk to its agents or type into their terminal sessions, but it can still start them with a command it chooses.`] : []),
-    `Everyone who can open ${primary}, and anything running on its machine, gets this access.`,
-    "Its agents work with this machine's sign-ins, such as Claude or Codex, so anyone with that access uses those accounts through them.",
-    ...(o.tailnet ? ["Any device on your tailnet can already reach OpenRig here, linked or not, unless a Tailscale access rule limits it. https://openrig.dev/guides/lock-down-tailscale"] : []),
-    ...(o.personal ? ["", `This looks like a personal computer. Linking gives everyone who can open ${primary} full control of OpenRig on it, including choosing what its agents run.`] : []),
-  ];
-  return o.personal
-    ? { lines, ask: `Type "I understand" to approve, or press Enter to stop: `, accepts: (a) => a.trim().toLowerCase() === "i understand" }
-    : { lines, ask: "Approve? [y/N] ", accepts: (a) => /^y(es)?$/i.test(a.trim()) };
-}
 
 function entryKind(e: RegistryEntry): string {
   return isPullReceiverEntry(e) ? "pull" : e.transport;
@@ -849,7 +822,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
 
   cmd
     .command("remove")
-    .description("Remove a host entry (deletes only the registry entry — credential files, the learned identity and the selection stay as they are)")
+    .description("Remove a host entry, and the token file rig host pair wrote for it (other credential files, the learned identity and the selection stay as they are)")
     .argument("<id>", "A registered host id")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
@@ -874,11 +847,14 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         return;
       }
       const wasSelected = readSelectedHost() === res.entry.id;
+      // The token file pairing wrote goes with the entry, as the daemon's remove does, so rig host pair to the same machine starts clean.
+      const token = removePairingTokenFile(res.entry as { id: string; bearer_file?: string });
       if (opts.json) {
-        console.log(JSON.stringify({ ok: true, path: res.path, entry: res.entry, wasSelected }));
+        console.log(JSON.stringify({ ok: true, path: res.path, entry: res.entry, wasSelected, ...(token ? { tokenFileRemoved: token.removed } : {}) }));
         return;
       }
-      console.log(`Removed host '${res.entry.id}' (${entryKind(res.entry)}) from ${res.path}`);
+      console.log(`Removed host '${res.entry.id}' (${entryKind(res.entry)}) from ${res.path}${token?.removed ? `, and deleted the token file pairing wrote (${token.path})` : ""}`);
+      if (token && !token.removed) console.log(`note: the token file pairing wrote (${token.path}) couldn't be deleted; delete it before pairing this machine again.`);
       if (wasSelected) console.log(`note: '${res.entry.id}' was the selected host — the selection still points at '${res.entry.id}' and was NOT changed. Pick another: rig host select <id>`);
     });
 
@@ -1075,11 +1051,16 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
   // this machine links to a home that can't reach it, and dials that home from then on (this daemon holds the channel).
   cmd
     .command("dial-home")
-    .description("Link this machine to a home that can't reach it: this machine dials the home and keeps the link, through restarts")
-    .argument("[home]", "The home's dial address, as its Studio shows it (https://<name>-r.<zone>)")
-    .option("--attempt <id>", "The link attempt the home's Studio made (single use, 10 minutes)")
-    .option("--status", "Show this machine's link to its home")
-    .option("--remove", "Stop dialing and forget the home (the home forgets this machine separately)")
+    .description("Link this machine to a home machine that can't reach it: this machine dials the home machine and keeps the link through restarts")
+    .argument("[address]", "The home machine's dial address, as given with the link attempt made there (an https URL)")
+    .option("--attempt <id>", "The link attempt's ID, made on the home machine (single use, 10 minutes)")
+    .option("--status", "Show this machine's link to its home machine")
+    .option("--remove", "Stop dialing and forget the home machine (the home machine forgets this machine separately)")
+    .addHelpText("after", `
+The home machine is the other OpenRig machine this one links to. Its owner makes a link attempt there
+(POST /api/hosts/reverse-attempts on its daemon), which gives the dial address and the attempt ID to use here.
+This machine then asks to pair; approve the request here with rig host approve <code>, after checking the code
+matches the one the home machine shows. On approval the home machine receives this machine's operator token.`)
     .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN)")
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean }) => {
@@ -1090,18 +1071,18 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         switch (st.state) {
           case "connected": return `Linked to ${st.homeUrl} as '${st.hostId}': connected since ${st.since}.`;
           case "connecting": return `Linked to ${st.homeUrl} as '${st.hostId}': connecting.`;
-          case "waiting": return `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home (next try ${st.nextDialAt}).`;
-          case "refused": return `Refused by the home (${st.homeUrl}): it no longer holds this machine's token. Link it again with a new attempt from the home's Studio.`;
+          case "waiting": return `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
+          case "refused": return `The home machine (${st.homeUrl}) refused this machine's last dial (HTTP 401). If this machine was forgotten there or its operator token changed, link it again with a new attempt made on the home machine.`;
           case "no-token": return `Linked to ${st.homeUrl}, but not dialing: this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so it has no grant to present.`;
-          case "linking": return st.code ? `Waiting for approval on this machine: approve pairing code ${st.code} (Studio's Needs you, or rig host approve ${st.code}). The home's Studio shows the same code.` : `Connecting to ${st.homeUrl}…`;
-          default: return st.config ? `Linked to ${st.config.homeUrl}, not dialing right now.` : "This machine isn't linked to a home.";
+          case "linking": return st.code ? `Waiting for approval on this machine: if the home machine shows code ${st.code}, approve it with rig host approve ${st.code}.` : `Connecting to ${st.homeUrl}…`;
+          default: return st.config ? `Linked to ${st.config.homeUrl}, not dialing right now.` : "This machine isn't linked to a home machine.";
         }
       };
       try {
         if (opts.remove) {
           const r = await client.delete<State>("/api/hosts/dial-home", { headers: operatorAuthHeaders(opts.bearer) });
           if (r.status !== 200) { console.error(r.data?.message ?? r.data?.error ?? `HTTP ${r.status}`); process.exitCode = 1; return; }
-          console.log(opts.json ? JSON.stringify(r.data) : r.data.removed ? "Stopped dialing and forgot the home. The home still lists this machine until it's forgotten there." : "This machine wasn't linked to a home.");
+          console.log(opts.json ? JSON.stringify(r.data) : r.data.removed ? "Stopped dialing and forgot the home machine. The home machine still lists this machine until it's forgotten there." : "This machine wasn't linked to a home machine.");
           return;
         }
         if (opts.status || !homeUrl) {
@@ -1109,7 +1090,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
           console.log(opts.json ? JSON.stringify(r.data) : say(r.data));
           return;
         }
-        if (!opts.attempt) { console.error("Give the attempt from the home's Studio: rig host dial-home <home> --attempt <id>"); process.exitCode = 1; return; }
+        if (!opts.attempt) { console.error("Give the link attempt's ID from the home machine: rig host dial-home <address> --attempt <id>"); process.exitCode = 1; return; }
         const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim() }, { headers: operatorAuthHeaders(opts.bearer) });
         if (started.status === 401) { console.error("This daemon refused without its operator bearer token. Set OPENRIG_AUTH_BEARER_TOKEN, or pass --bearer <token>."); process.exitCode = 1; return; }
         if (started.status !== 202) { console.error(started.data?.message ?? started.data?.error ?? `HTTP ${started.status}`); process.exitCode = 1; return; }
@@ -1126,8 +1107,8 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
             if (opts.json) console.log(JSON.stringify(st));
             else if (outcome === "approved") console.log(`Approved. ${say(st)}`);
             else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."
-              : outcome === "expired" ? "The attempt expired before it was approved. Make a new one in the home's Studio."
-              : `The link didn't complete (${outcome}). If the home's Studio still shows the attempt, try again; otherwise make a new one.`);
+              : outcome === "expired" ? "The attempt expired before it was approved. Make a new one on the home machine."
+              : `The link didn't complete (${outcome}). If the attempt is still open on the home machine, try again; otherwise make a new one there.`);
             if (outcome !== "approved") process.exitCode = 1;
             return;
           }
@@ -1140,6 +1121,14 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       }
     });
 
+  // What approving hands over, said in the help (never a second prompt): the facts of today's pairing grant.
+  const APPROVE_HELP = `
+Approving hands this host's operator token to the requesting machine, when it next checks. OpenRig on that machine can then use
+this host's operator-protected routes: read its rigs, agents, conversations and queue; act on queue items; and start, stop and
+configure its rigs and agents. It can also send to its agents and open their terminals, unless this host runs with its own,
+separate terminal token. The request's name and machine details are the requesting machine's own description, not a checked
+identity; match the pairing code to the one shown where you asked. To end it, remove the entry on the requesting machine, or change
+this host's operator token.`;
   for (const decision of ["approve", "deny"] as const) {
     cmd
       .command(decision)
@@ -1148,38 +1137,10 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         : "Deny a pairing request made to this host: nothing is handed over")
       .argument("<request>", "The pairing code, or the request's approval row id")
       .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN); pairing targets always have one")
-      .option("--yes", "Approve without showing what linking gives away (for scripts; a person at a terminal is asked)")
       .option("--json", "JSON output")
-      .action(async (request: string, opts: { bearer?: string; yes?: boolean; json?: boolean }) => {
+      .addHelpText("after", decision === "approve" ? APPROVE_HELP : "")
+      .action(async (request: string, opts: { bearer?: string; json?: boolean }) => {
         type Decided = { ok?: boolean; error?: string; message?: string; code?: string; requester?: string; by?: string };
-        // A person approving at a terminal sees what they give away first, as Studio's confirm shows it. Without a terminal (an agent acting
-        // on the person's own Approve in Studio or Needs you, where they saw it), or with --yes, nothing more is asked.
-        if (decision === "approve" && !opts.yes && !opts.json && process.stdin.isTTY && process.stderr.isTTY) {
-          type Pending = { code?: string; requester?: string; approvalQitemId?: string; requesterMachine?: string; requesterPlatform?: string; requesterAddress?: string; requesterAudience?: string };
-          let found: Pending | undefined;
-          try {
-            const list = await new DaemonClient().get<{ requests?: Pending[] }>("/api/hosts/pair-requests", { headers: operatorAuthHeaders(opts.bearer) });
-            found = list.data?.requests?.find((x) => x.code === request.trim() || x.approvalQitemId === request.trim());
-          } catch { /* asked below without the requester's name */ }
-          const parts = [found?.requesterMachine ? `machine "${found.requesterMachine}"${found.requesterPlatform ? ` ("${found.requesterPlatform}")` : ""}` : null,
-            found?.requesterAddress ? `reached at "${found.requesterAddress}"` : null, found?.requesterAudience ? `used by "${found.requesterAudience}"` : null].filter(Boolean);
-          // This machine's facts, read here: whether its daemon sees a tailnet (healthz bind.tailscaleDetected), and whether it runs with its
-          // own terminal token (daemon.json's bearer checks, recorded at start).
-          let tailnet = false, terminalSeparate = false;
-          try { const h = await new DaemonClient().get<{ bind?: { tailscaleDetected?: boolean } }>("/healthz"); tailnet = h.data?.bind?.tailscaleDetected === true; } catch { /* unknown: not said */ }
-          try { terminalSeparate = JSON.parse(readFileSync(join(getOpenRigHome(), "daemon.json"), "utf8"))?.bearerChecks?.terminal === "configured"; } catch { /* unknown: not said */ }
-          const d = approveDisclosure({ requester: found?.requester ?? "another Studio", code: found?.code ?? request.trim(),
-            described: parts.length ? `It also says: ${parts.join("; ")}. These are its own words; nothing here checks them.` : null,
-            personal: process.platform === "darwin" || process.platform === "win32", tailnet, terminalSeparate });
-          console.error(d.lines.join("\n"));
-          const { createInterface } = await import("node:readline");
-          const rl = createInterface({ input: process.stdin, output: process.stderr });
-          const accepted = await new Promise<boolean>((resolve) => {
-            rl.once("close", () => resolve(false));
-            rl.question(`\n${d.ask}`, (answer) => { resolve(d.accepts(answer)); rl.close(); });
-          });
-          if (!accepted) { console.error("Nothing was approved. The request stays open until it expires."); process.exitCode = 1; return; }
-        }
         // The decision is gated by the operator bearer (OPENRIG_AUTH_BEARER_TOKEN), as rig queue resolve and rig mode are.
         let res: { status: number; data: Decided };
         try {
