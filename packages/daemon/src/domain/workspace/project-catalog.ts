@@ -12,9 +12,7 @@ export function yamlObject(file: string): Record<string, any> {
     return value;
   } catch (err) { throw new ProjectReadError("workspace_catalog_invalid", `${file}: ${(err as Error).message}`); }
 }
-function readCatalogRows(catalogPath: string): Array<{ id: string; root: string; rigs?: unknown }> | null {
-  if (!fs.existsSync(catalogPath)) return null;
-  const entries = yamlObject(catalogPath).projects;
+export function validateCatalogRows(catalogPath: string, entries: unknown): Array<{ id: string; root: string; rigs?: unknown }> {
   if (!Array.isArray(entries) || entries.some(e => !e || typeof e.id !== "string" || typeof e.root !== "string"))
     throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath} projects must each declare string id and root values`);
   if (entries.some(e => !e.id || !e.root))
@@ -23,6 +21,9 @@ function readCatalogRows(catalogPath: string): Array<{ id: string; root: string;
   const duplicate = ids.find((id, i) => ids.indexOf(id) !== i);
   if (duplicate) throw new ProjectReadError("project_identity_ambiguous", `project id '${duplicate}' names multiple roots in ${catalogPath}`);
   return entries;
+}
+function readCatalogRows(catalogPath: string) {
+  return fs.existsSync(catalogPath) ? validateCatalogRows(catalogPath, yamlObject(catalogPath).projects) : null;
 }
 /** The existing workspace.yaml catalog, shared by work-install and project reads. */
 export function readProjectCatalog(catalogPath: string): Array<{ id: string; root: string }> | null {
