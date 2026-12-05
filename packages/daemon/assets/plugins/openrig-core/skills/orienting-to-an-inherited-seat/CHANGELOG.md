@@ -3,6 +3,15 @@
 The skill carries the current practice. This changelog retains portable change
 rationale, not local session outcomes or current runtime acceptance evidence.
 
+## 2026-12-04 — a handover stops the predecessor's watchdog jobs for this seat
+
+Rule 2 told a successor to re-check its queue but not that a handover also stops the armed watchdog jobs recorded as
+registered by its predecessor's generation to wake this seat (other than a blocked row's current `queue block` timer
+and a workflow keepalive), so such a recurring reminder does not carry over. It
+now says so, names the jobs that keep running (no registering generation recorded, a blocked row's current
+`queue block` timer, a workflow keepalive), and points to `rig watchdog list --all --full` and
+`rig watchdog show <jobId>` to find, check and register again the ones the successor still needs.
+
 ## 2026-12-03 — claimed rows come back pending after a handover
 
 Rule 2 told a successor to re-check its queue rather than trust the packet's snapshot, without naming the most common
