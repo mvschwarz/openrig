@@ -22,6 +22,8 @@ interface Seat {
   readingMs?: number;
   /** Send-readiness readings taken so far. */
   reads?: number;
+  /** How long (ms, on the test clock) its restart waits for the seat's lease, before the idle check under it. */
+  leaseMs?: number;
   /** Another restart of the seat finished after the run's (a single-seat one, say): its verify is that one's. */
   since?: string;
   /** The restart (not the plan) throws this. */
@@ -72,6 +74,7 @@ describe("fleet restart (#3766)", () => {
         if (input.fingerprint !== seat.fingerprint) return { ok: false, code: "plan_changed", message: "changed" } as never;
         if (seat.throws) throw new Error(seat.throws);
         if (input.idleCheck) {
+          clock += seat.leaseMs ?? 0;
           const check = await input.idleCheck();
           if (!check.idle) return { ok: false, code: "not_idle", message: "not idle" } as never;
         }
@@ -292,7 +295,8 @@ describe("fleet restart (#3766)", () => {
     if (!accepted.ok) throw new Error(accepted.message);
     const run = await fleetRuns.settled(accepted.run.handle);
     expect(calls).toEqual([]);
-    expect(run!.results.map((r) => [r.seat, r.kind])).toEqual([["a-claude@alpha", "not_restarted_waiting"]]);
+    expect(run!.results.map((r) => [r.seat, r.kind, r.detail])).toEqual([["a-claude@alpha", "not_restarted_waiting",
+      "not restarted: running when the wait ended (unknown means not seen idle)"]]);
     // Read by the plan, the run's own re-plan and its one pass: not again once the wait had been slept through.
     expect(seats.get("a-claude@alpha")!.reads).toBe(3);
 
@@ -308,7 +312,24 @@ describe("fleet restart (#3766)", () => {
     if (!acceptedB.ok) throw new Error(acceptedB.message);
     const runB = await fleetRuns.settled(acceptedB.run.handle);
     expect(calls).toEqual([]);
-    expect(runB!.results.map((r) => [r.seat, r.kind])).toEqual([["b-claude@beta", "not_restarted_waiting"]]);
+    // Said once: the seat's own sentence, not "<state> when the wait ended" with a second ending.
+    expect(runB!.results.map((r) => [r.seat, r.kind, r.detail])).toEqual([["b-claude@beta", "not_restarted_waiting",
+      "not restarted: it read idle only after the wait ended"]]);
+
+    // c: idle, but its restart waits two seconds for the seat's lease: the check under the lease finds the wait ended.
+    fleetRuns.reset(); calls = []; seats = new Map();
+    db.close(); db = createFullTestDb();
+    rig("gamma", [["c.claude", "claude-code"]]);
+    seats.set("c-claude@gamma", { fingerprint: "fc", applies: true, readiness: ["idle"] });
+    const plannedC = await planFleet(deps(), { rigs: ["gamma"], waitForIdle: 1 });
+    if (!plannedC.ok) throw new Error(plannedC.message);
+    seats.get("c-claude@gamma")!.leaseMs = 2_000;
+    const acceptedC = fleetRuns.accept(deps(), { rigs: ["gamma"], digest: plannedC.plan.digest, reason: "update", waitForIdle: 1 });
+    if (!acceptedC.ok) throw new Error(acceptedC.message);
+    const runC = await fleetRuns.settled(acceptedC.run.handle);
+    expect(calls.map((c) => c.seat)).toEqual(["c-claude@gamma"]);
+    expect(runC!.results.map((r) => [r.seat, r.kind, r.detail])).toEqual([["c-claude@gamma", "not_restarted_waiting",
+      "not restarted: the wait ended before its turn under the lease"]]);
   });
 
   // PR #4488 review: the run verifies its own restart. Another restart that lands meanwhile lends it nothing.

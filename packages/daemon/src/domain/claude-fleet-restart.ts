@@ -514,6 +514,8 @@ class FleetRuns {
     }));
     const deadline = now() + view.waitForIdle! * 1000;
     const last = new Map<string, string>();
+    // A seat the wait ran out on mid-step: the whole sentence, since "<state> when the wait ended" doesn't fit it.
+    const late = new Map<string, string>();
     let waiting = [...pending];
     while (waiting.length > 0) {
       for (const row of [...waiting]) {
@@ -523,14 +525,18 @@ class FleetRuns {
         const reading = await observe(deps, row.seat, false, run.abort.signal);
         last.set(row.nodeId, reading.state);
         if (reading.state !== "idle") { view.current = { seat: row.seat, doing: `waiting: ${reading.state}` }; continue; }
-        if (now() >= deadline) { last.set(row.nodeId, "idle only as the wait ended"); break; }
+        if (now() >= deadline) { late.set(row.nodeId, "not restarted: it read idle only after the wait ended"); break; }
         const restarted = await this.restartSeat(run, row, async (): Promise<FleetIdleCheck> => {
           // Under the lease, which may have been a wait of its own.
           if (now() >= deadline) return { idle: false, state: "wait_ended", detail: "the wait ended before its turn under the lease" };
           const pane = await observe(deps, row.seat, true);
           return { idle: pane.state === "idle", state: pane.state, detail: pane.detail };
         }, record);
-        if (restarted === "not_idle") { last.set(row.nodeId, now() >= deadline ? "the wait ended before its turn under the lease" : "busy under the lease"); continue; }
+        if (restarted === "not_idle") {
+          if (now() >= deadline) late.set(row.nodeId, "not restarted: the wait ended before its turn under the lease");
+          else last.set(row.nodeId, "busy under the lease");
+          continue;
+        }
         waiting = waiting.filter((w) => w !== row);
       }
       if (view.cancelRequested) { notReached(waiting, NOT_REACHED_CANCELLED); return; }
@@ -538,7 +544,7 @@ class FleetRuns {
       if (now() >= deadline) {
         for (const row of waiting) {
           record({ seat: row.seat, rigName: row.rigName, nodeId: row.nodeId, kind: "not_restarted_waiting",
-            detail: `not restarted: ${last.get(row.nodeId) ?? "unknown"} when the wait ended (unknown means not seen idle)`,
+            detail: late.get(row.nodeId) ?? `not restarted: ${last.get(row.nodeId) ?? "unknown"} when the wait ended (unknown means not seen idle)`,
             recovery: recoveryFor(row) });
         }
         return;
