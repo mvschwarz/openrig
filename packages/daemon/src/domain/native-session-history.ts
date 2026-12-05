@@ -7,14 +7,22 @@ import { FRESH_RECAP_HEADER } from "./predecessor-recap-resolver.js";
 
 /** What started a session, as the start path that wrote its row recorded it once the launch's result was known (migration 210). */
 export type SessionContinuity = "resumed" | "fresh" | "rebuilt" | "forked" | "failed" | "adopted";
-/** What Core saw of a predecessor recap sent as this session's first input, in handover's evidence terms: "consumed" it was
- *  seen leaving the input box; "accepted" typed and submitted on a runtime whose input box isn't read; "unconfirmed" sent,
- *  but nothing showed whether it was submitted; "none" no recap was sent. None of these says the agent read it. */
+/** What Core saw of a predecessor recap sent as this session's first input, as saved on its row by the path that sent it:
+ *  - "consumed": a fresh launch's recap was seen leaving Claude's input box (startup); a handover's packet send was seen
+ *    consumed; or a runtime switch committed, which happens only after the successor confirmed its packet;
+ *  - "accepted": typed and submitted on a runtime whose input box isn't read (Codex), or a handover packet reported so;
+ *  - "unconfirmed": sent, but nothing showed whether it was submitted;
+ *  - "none": no recap was sent.
+ *  None of these says the agent read it. */
 export type SessionRecap = "consumed" | "accepted" | "unconfirmed" | "none";
+/** A recap as the native-sessions list reports it: the saved value; "seen_in_record" when a recap saved as "accepted" or
+ *  "unconfirmed" now shows as a user message at the start of the session's own record (observed by the read, never
+ *  saved); "unknown" when the row recorded none (a row from before migration 210). */
+export type ListedRecap = SessionRecap | "seen_in_record" | "unknown";
 
 /** One start into a native session: a launch (its own Core session row), or an in-place restart that kept the row. */
 export type NativeSessionLaunch =
-  | { kind: "launch"; sessionId: string; startedAt: string; continuity: SessionContinuity | null; recap: SessionRecap | "unknown" }
+  | { kind: "launch"; sessionId: string; startedAt: string; continuity: SessionContinuity | null; recap: ListedRecap }
   | { kind: "restart_in_place"; at: string; outcome: string };
 
 /** One native session of a seat: the launches that kept the same native conversation, folded. Never a native id or token. */
@@ -30,12 +38,13 @@ export interface NativeSessionEntry {
   runtime: string | null;
   /** How this native session BEGAN: its first launch's facts. Null: not recorded (a row from before migration 210). */
   continuity: SessionContinuity | null;
-  recap: SessionRecap | "unknown";
+  recap: ListedRecap;
   /** Every start into this native session, in order: its first launch, any later launch that resumed it, and in-place
    *  restarts from their recorded events. */
   launches: NativeSessionLaunch[];
   /** Whether its native record is still where the seat's runtime home keeps it. Null when that can't be told: no native
-   *  id recorded, a runtime whose records aren't read here, or a home that couldn't be read. */
+   *  id recorded, a runtime whose records aren't read here, a home that couldn't be read, or a Codex record that isn't in
+   *  the folders for its start date (the list doesn't search a whole Codex home). */
   readable: boolean | null;
 }
 
@@ -87,20 +96,30 @@ export function nativeSessionsForNode(db: Database.Database, nodeId: string,
   const limit = Math.min(Math.max(1, Math.trunc(opts.limit ?? NATIVE_SESSIONS_PAGE.default)), NATIVE_SESSIONS_PAGE.max);
   const page = newest.slice(from, from + limit);
   const env = opts.env ?? process.env, home = opts.homedir ?? os.homedir();
+  // A read stays a read: nothing here writes, and each native record is looked up once per request, in the folders its
+  // start date puts it in (Codex), never by walking the whole home.
+  const records = new Map<string, string | "absent" | "unknown">();
+  const recordOf = (runtime: "claude-code" | "codex", nativeId: string, startedAt: string) => {
+    const key = `${runtime}\0${nativeId}`;
+    if (!records.has(key)) records.set(key, findNativeRecord(seatRecordHome(db, nodeId, runtime, env, home), runtime, nativeId, { startedAt }));
+    return records.get(key)!;
+  };
   const sessions = page.map(({ g, i }): NativeSessionEntry => {
     const first = g.rows[0]!, last = g.rows[g.rows.length - 1]!;
     const live = !ENDED.has(last.status);
     const runtime = runtimeOfRow(last.resume_type, last.agent_app);
-    for (const r of g.rows) r.recap = recapSeenInRecord(db, nodeId, r, env, home);
+    const recaps = new Map(g.rows.map((r) => [r.id, listedRecap(r, first.created_at, recordOf)]));
     const launches = [
       ...g.rows.map((r): NativeSessionLaunch => ({ kind: "launch", sessionId: r.id, startedAt: r.created_at,
-        continuity: r.continuity ?? null, recap: r.recap ?? "unknown" })),
+        continuity: r.continuity ?? null, recap: recaps.get(r.id)! })),
       ...(restarts.get(i) ?? []),
     ].sort((a, b) => launchAt(a).localeCompare(launchAt(b)));
+    const record = last.resume_token && (runtime === "claude-code" || runtime === "codex")
+      ? recordOf(runtime, last.resume_token, first.created_at) : null;
     return {
       id: first.id, startedAt: first.created_at, endedAt: live ? null : last.ended_at ?? null, current: live && last.id === newestRow?.id,
-      runtime, continuity: first.continuity ?? null, recap: first.recap ?? "unknown", launches,
-      readable: readableRecord(db, nodeId, runtime, last.resume_token, env, home),
+      runtime, continuity: first.continuity ?? null, recap: recaps.get(first.id)!, launches,
+      readable: record === null || record === "unknown" ? null : record !== "absent",
     };
   });
   return { sessions, nextCursor: from + limit < newest.length && page.length ? page[page.length - 1]!.g.rows[0]!.id : null };
@@ -123,17 +142,17 @@ function foldNativeSessions(rows: Row[]): Array<{ rows: Row[]; keys: Set<string>
 
 const launchAt = (l: NativeSessionLaunch): string => l.kind === "launch" ? l.startedAt : l.at;
 
-/** A recap whose send was only "unconfirmed" or "accepted" reads "consumed" once it shows in the session's own record as
- *  a user message, as `rig walk` confirms a piece. That's evidence the agent received it, never a resend. Saved once
- *  seen. Only the start of the record is read: the recap is one of a fresh session's first inputs. */
-function recapSeenInRecord(db: Database.Database, nodeId: string, row: Row, env: NodeJS.ProcessEnv, homedir: string): SessionRecap | null {
-  if (row.recap !== "unconfirmed" && row.recap !== "accepted") return row.recap;
+/** A row's recap as the list reports it. One saved as "unconfirmed" or "accepted" reads "seen_in_record" when it shows in
+ *  the session's own record as a user message, as `rig walk` confirms a piece: evidence the agent received it, never a
+ *  resend. Observed by this read and not saved, so a GET never writes. Only the start of the record is read: the recap is
+ *  one of a fresh session's first inputs. */
+function listedRecap(row: Row, startedAt: string,
+  recordOf: (runtime: "claude-code" | "codex", nativeId: string, startedAt: string) => string | "absent" | "unknown"): ListedRecap {
+  if (row.recap !== "unconfirmed" && row.recap !== "accepted") return row.recap ?? "unknown";
   const runtime = runtimeOfRow(row.resume_type, row.agent_app);
   if (!row.resume_token || (runtime !== "claude-code" && runtime !== "codex")) return row.recap;
-  const record = findNativeRecord(seatRecordHome(db, nodeId, runtime, env, homedir), runtime, row.resume_token);
-  if (record === "absent" || record === "unknown" || !userMessageInRecordStart(record, FRESH_RECAP_HEADER)) return row.recap;
-  try { db.prepare("UPDATE sessions SET recap = 'consumed' WHERE id = ? AND recap IN ('unconfirmed', 'accepted')").run(row.id); } catch { /* reported anyway */ }
-  return "consumed";
+  const record = recordOf(runtime, row.resume_token, startedAt);
+  return record !== "absent" && record !== "unknown" && userMessageInRecordStart(record, FRESH_RECAP_HEADER) ? "seen_in_record" : row.recap;
 }
 
 const RECORD_START_BYTES = 1024 * 1024;
@@ -179,14 +198,6 @@ function restartsInPlace(db: Database.Database, nodeId: string, rows: Row[], gro
   return found;
 }
 
-/** Whether a native record is in the seat's runtime home. Only Claude Code and Codex records are read here. */
-function readableRecord(db: Database.Database, nodeId: string, runtime: string | null, nativeId: string | null,
-  env: NodeJS.ProcessEnv, homedir: string): boolean | null {
-  if (!nativeId || (runtime !== "claude-code" && runtime !== "codex")) return null;
-  const found = findNativeRecord(seatRecordHome(db, nodeId, runtime, env, homedir), runtime, nativeId);
-  return found === "absent" ? false : found === "unknown" ? null : true;
-}
-
 /** A native record of this seat's, by the native id Core recorded for one of its sessions: found in the seat's runtime home. */
 export function seatNativeRecord(db: Database.Database, nodeId: string, runtime: "claude-code" | "codex", nativeId: string,
   opts: { env?: NodeJS.ProcessEnv; homedir?: string } = {}): string | "absent" | "unknown" {
@@ -200,8 +211,11 @@ function seatRecordHome(db: Database.Database, nodeId: string, runtime: "claude-
 
 /** A native record's file in a home, by its native id: Claude keeps `projects/<project>/<id>.jsonl`, Codex keeps
  *  `sessions/YYYY/MM/DD/rollout-…-<id>.jsonl`. "absent" only when the filesystem says so; "unknown" when a path couldn't be
- *  read or Codex's walk ran out of budget. Where Claude has the id under two projects, the newest file is the record. */
-export function findNativeRecord(home: string, runtime: "claude-code" | "codex", nativeId: string): string | "absent" | "unknown" {
+ *  read or Codex's walk ran out of budget. Where Claude has the id under two projects, the newest file is the record.
+ *  With `startedAt` (when Core first recorded the session, UTC), Codex is looked for only in that date's folder and the
+ *  days either side (Codex names its folders by local date), and a miss there is "unknown", never "absent". */
+export function findNativeRecord(home: string, runtime: "claude-code" | "codex", nativeId: string,
+  opts: { startedAt?: string } = {}): string | "absent" | "unknown" {
   try {
     if (runtime === "claude-code") {
       const projects = path.join(home, "projects");
@@ -213,8 +227,21 @@ export function findNativeRecord(home: string, runtime: "claude-code" | "codex",
       }
       return best ? best.file : unreadable ? "unknown" : "absent";
     }
-    let budget = 50_000;
     const suffix = `-${nativeId}.jsonl`;
+    const day = opts.startedAt ? Date.parse(`${opts.startedAt.slice(0, 10)}T00:00:00Z`) : NaN;
+    if (!Number.isNaN(day)) {
+      const sessions = path.join(home, "sessions");
+      fs.statSync(sessions); // no sessions folder at all: absent (ENOENT, below)
+      for (const offset of [0, -1, 1]) {
+        const date = new Date(day + offset * 86_400_000).toISOString().slice(0, 10).split("-");
+        let names: string[];
+        try { names = fs.readdirSync(path.join(sessions, ...date)); } catch { continue; }
+        const name = names.find((n) => n.startsWith("rollout-") && n.endsWith(suffix));
+        if (name) return path.join(sessions, ...date, name);
+      }
+      return "unknown";
+    }
+    let budget = 50_000;
     const walk = (dir: string, depth: number): string | null | undefined => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (--budget < 0) return undefined;

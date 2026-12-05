@@ -14,6 +14,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { PsProjectionService } from "../src/domain/ps-projection.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
@@ -1771,6 +1772,20 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     const snapshot = db.prepare("SELECT kind, data FROM snapshots WHERE rig_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(seat.rig.id) as { kind: string; data: string };
     expect(snapshot.kind).toBe("fresh-launch");
     expect(JSON.parse(snapshot.data).activeSessionIdByNode?.[seat.node.id]).toBe(result.ok ? result.sessionId : "");
+  });
+
+  it("still launches when that snapshot can't be taken, and says a launch can resume the replaced conversation until the next one", async () => {
+    seedSeat({ clean: true, runtime: "codex", model: "gpt-5.6-codex" });
+    harnessResult = { ok: true, resumeToken: "codex-fresh-uuid", resumeType: "codex_thread_id" };
+    paneCommand = "codex";
+    const capture = vi.spyOn(SnapshotCapture.prototype, "captureSnapshot").mockImplementation(() => { throw new Error("disk full"); });
+    try {
+      const result = await service.launchFresh({ seatRef: "dev.impl", fresh: true, reason: "codex blank restart" });
+      expect(result).toMatchObject({ ok: true, status: "ready" });
+      expect(result.warnings).toEqual(expect.arrayContaining([
+        "No snapshot was taken after this fresh launch (disk full). Until the next one is taken, a launch can resume the conversation this launch replaced.",
+      ]));
+    } finally { capture.mockRestore(); }
   });
 
   describe("an earlier session's recap, on request", () => {

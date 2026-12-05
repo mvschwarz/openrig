@@ -1910,10 +1910,12 @@ Examples:
     .addHelpText("after", `
 No resume, fork, rebuild, snapshot, checkpoint, or restore packet is used.
 With --recap, the new session's last startup input is a recap of the seat's earlier
-session: its last few exchanges, read from that session's record. The new session
-doesn't have the earlier conversation; the result's recap field says what was seen
-of the send (consumed, accepted, unconfirmed or none). --plan shows whether a recap
-is available.
+session: its last few exchanges, read from the record of the seat's newest session
+that has a recorded native id. The new session doesn't have the earlier conversation.
+The result's recap field says what was seen of the send: consumed (Claude's input box
+was seen to clear), accepted (submitted on Codex, whose input box isn't read),
+unconfirmed (sent, but whether it was submitted wasn't seen) or none (nothing sent).
+None of these says the agent read it. --plan shows whether a recap is available.
 A live managed seat requires --stop; adopted and unmanaged sessions are refused.
 A pane that holds only a shell after a failed start (the harness never started or
 returned to the shell, and the pane is an idle shell now) is replaced without --stop.

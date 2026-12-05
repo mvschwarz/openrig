@@ -133,7 +133,7 @@ describe("native session history", () => {
     expect(row(successor.id)).toBeNull();
   });
 
-  it("reads a recap as consumed once it shows as a user message in that session's own record, and saves it", () => {
+  it("reads a recap as seen_in_record once it shows as a user message in that session's own record, without saving it", () => {
     const header = "=== OpenRig: new session, with a recap of the earlier one ===";
     const dir = path.join(home, "projects", "-p");
     fs.mkdirSync(dir, { recursive: true });
@@ -156,9 +156,41 @@ describe("native session history", () => {
     const codex = start("node-1", { token: "thread-seen", type: "codex_id", status: "running" });
     registry.setRecap(codex, "accepted");
     const recaps = Object.fromEntries(page().sessions.map((e) => [e.id, e.recap]));
-    expect(recaps).toEqual({ [seen]: "consumed", [quoted]: "unconfirmed", [codex]: "consumed" });
+    expect(recaps).toEqual({ [seen]: "seen_in_record", [quoted]: "unconfirmed", [codex]: "seen_in_record" });
+    // The observation is the read's own word: each row keeps what its send saved.
     const saved = (id: string) => (db.prepare("SELECT recap FROM sessions WHERE id = ?").get(id) as { recap: string }).recap;
-    expect([saved(seen), saved(quoted), saved(codex)]).toEqual(["consumed", "unconfirmed", "consumed"]);
+    expect([saved(seen), saved(quoted), saved(codex)]).toEqual(["unconfirmed", "unconfirmed", "accepted"]);
+  });
+
+  it("never writes while serving the list", () => {
+    const header = "=== OpenRig: new session, with a recap of the earlier one ===";
+    fs.mkdirSync(path.join(home, "projects", "-p"), { recursive: true });
+    fs.writeFileSync(path.join(home, "projects", "-p", "conv-seen.jsonl"),
+      JSON.stringify({ type: "user", message: { role: "user", content: `${header}\nSeat: work-lead@walk` } }) + "\n");
+    registry.setRecap(start("node-1", { token: "conv-seen", status: "running" }), "unconfirmed");
+    const changes = () => (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+    const before = changes();
+    expect(page().sessions[0]).toMatchObject({ recap: "seen_in_record", readable: true });
+    expect(changes()).toBe(before);
+  });
+
+  it("looks for a Codex record only in the folders for its start date, and says unknown, not gone, when it isn't there", () => {
+    const rollout = (date: string, token: string) => {
+      const dir = path.join(home, "codex", "sessions", ...date.split("-"));
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `rollout-${date}T10-00-00-${token}.jsonl`), "{}\n");
+    };
+    const readable = () => Object.fromEntries(page().sessions.map((e) => [e.id, e.readable]));
+    // Rows start on 2026-12-04 (UTC); Codex names its folders by local date, so the day either side counts too.
+    const sameDay = start("node-1", { token: "thread-same", type: "codex_id", status: "superseded" });
+    const dayBefore = start("node-1", { token: "thread-before", type: "codex_id", status: "superseded" });
+    const farAway = start("node-1", { token: "thread-far", type: "codex_id", status: "superseded" });
+    const gone = start("node-1", { token: "thread-gone", type: "codex_id", status: "running" });
+    expect(readable()).toEqual({ [sameDay]: false, [dayBefore]: false, [farAway]: false, [gone]: false }); // no sessions folder at all
+    rollout("2026-12-04", "thread-same");
+    rollout("2026-12-03", "thread-before");
+    rollout("2026-10-01", "thread-far");
+    expect(readable()).toEqual({ [sameDay]: true, [dayBefore]: true, [farAway]: null, [gone]: null });
   });
 
   it("says whether each record is still in the seat's runtime home, and unknown when that can't be told", () => {
