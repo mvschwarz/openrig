@@ -1055,6 +1055,30 @@ describe("RestoreOrchestrator", () => {
   describe("an explicit relaunch returns to the seat's current conversation when the snapshot predates it", () => {
     // The fresh launch's own snapshot was never taken (it is best-effort), so the newest automatic snapshot still names the
     // conversation the fresh launch replaced. A supported stop follows, then `rig launch <rig> <seat>`.
+    it("keeps an earlier conversation recorded only in the snapshot from replacing an id-less current session", async () => {
+      const original = seedRigAndSnapshot({
+        nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: "before-fresh",
+      });
+      const node = original.data.nodes[0]!;
+      const old = sessionRegistry.getSessionsForRig(original.rigId)[0]!;
+      // Explicitly clearing a session does not erase the positive identity retained in its earlier snapshot.
+      sessionRegistry.clearResumeToken(old.id);
+      sessionRegistry.markSuperseded(old.id);
+      const fresh = sessionRegistry.registerSession(node.id, "r99-failed-fresh", "fresh");
+      sessionRegistry.updateStartupStatus(fresh.id, "failed");
+      sessionRegistry.updateStatus(fresh.id, "exited");
+      expect(db.prepare("SELECT 1 FROM seats_started WHERE node_id = ?").get(node.id)).toBeUndefined();
+      expect(original.data.sessions[0]?.resumeToken).toBe("before-fresh");
+      const before = db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all();
+      const tmux = mockTmux(), claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux, claude }).launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      expect(tmux.createSession).not.toHaveBeenCalled();
+      expect(claude.resume).not.toHaveBeenCalled();
+      expect(db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all()).toEqual(before);
+    });
+
     function freshLaunchWithoutItsSnapshot(opts?: { token?: string | null; tickAfterStop?: boolean; sibling?: boolean }) {
       const original = seedRigAndSnapshot({ nodes: [
         { logicalId: "worker", role: "worker", runtime: "claude-code" },

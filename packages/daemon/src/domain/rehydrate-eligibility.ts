@@ -169,9 +169,9 @@ export function followCurrentSeatSession(
   // whether the snapshot names an earlier occupant or none. Without that id the seat stops for a decision:
   // its current conversation is known but can't be resumed, so neither an older one nor a fresh start replaces it.
   if (current.resumeType === kind && current.resumeToken?.trim()) return { kind: "resume", session: current };
-  // A seat that never reached a ready start, and none of whose sessions recorded a conversation id, has had no
+  // A seat that never reached a ready start, and neither its sessions nor the chosen snapshot recorded a conversation id, has had no
   // conversation, so there is none to keep it on: the existing path.
-  if (!seatEverStarted(db, nodeId) && !rigSessions.some(row => row.nodeId === nodeId && row.resumeToken?.trim())) return { kind: "snapshot" };
+  if (!seatEverStarted(db, nodeId) && !snapshotSourceToken?.trim() && !rigSessions.some(row => row.nodeId === nodeId && row.resumeToken?.trim())) return { kind: "snapshot" };
   const id = current.id;
   const notInstead = snapshotSourceId === null ? "nor is a fresh conversation started in its place" : "the snapshot's older conversation is not resumed in its place";
   return { kind: "decide", error: (logicalId, freshCommand) => `${logicalId}'s current session (${id}) isn't the one this snapshot would resume, and its conversation id isn't recorded. No session was started: ${notInstead}. Launch it again once the id is recorded, or deliberately start only this seat fresh: ${freshCommand}.` };
