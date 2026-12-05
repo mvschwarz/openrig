@@ -1438,13 +1438,13 @@ Exit codes:
  *  does an HTTP host's node view; an SSH host runs its own `rig ps`. An HTTP host's rig view and the multi-host fan-out
  *  leave it out. Nothing when there are none. A list that can't be read isn't an empty one, so it gets one line saying
  *  check-in is unavailable, and the view's exit status stays as it was. */
-async function printConnectedAssistants(client: DaemonClient, rig?: string, requestHeaders?: Record<string, string>): Promise<void> {
+async function printConnectedAssistants(client: DaemonClient, rig?: string, requestOptions?: Parameters<DaemonClient["get"]>[1]): Promise<void> {
   let members: Array<Record<string, unknown>>;
   let unavailable: string | null = null;
   try {
-    const res = await client.get<{ members?: unknown }>("/api/queue/hosted-members", requestHeaders ? { headers: requestHeaders } : undefined);
+    const res = await client.get<{ members?: unknown }>("/api/queue/hosted-members", requestOptions);
     if (res.status === 404) unavailable = "this daemon doesn't serve it";
-    else if (res.status >= 400) unavailable = `the read failed: HTTP ${res.status}`;
+    else if (classifyHttpFailedStep(res.status) !== "none") unavailable = `the read failed: HTTP ${res.status}`;
     else if (!Array.isArray(res.data?.members)) unavailable = "the daemon's answer couldn't be read";
     members = unavailable ? [] : (res.data.members as unknown[]).filter((m): m is Record<string, unknown> => !!m && typeof m === "object" && typeof (m as Record<string, unknown>).seat === "string");
   } catch (err) {
@@ -1470,12 +1470,12 @@ async function handleNodes(
   limit: number | null,
   fields: string[] | null,
   useEnvelope: boolean,
-  requestHeaders?: Record<string, string>,
+  requestOptions?: Parameters<DaemonClient["get"]>[1],
   scopedToSessionRig?: boolean,
   backgroundWork?: DaemonStatus["backgroundWork"],
 ): Promise<void> {
-  const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestHeaders ? { headers: requestHeaders } : undefined);
-  if (rigRes.status >= 400) {
+  const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestOptions);
+  if (classifyHttpFailedStep(rigRes.status) !== "none") {
     const reason = (rigRes.data as unknown as { error?: unknown } | null)?.error;
     if (typeof reason === "string" && reason) console.error(reason);
     console.error(`Failed to fetch rig list from daemon (HTTP ${rigRes.status}). Check daemon status with: rig status`);
@@ -1499,7 +1499,7 @@ async function handleNodes(
   for (const rig of effectiveRigs) {
     let nodesRes: DaemonResponse<NodeEntry[]>;
     try {
-      nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, requestHeaders ? { headers: requestHeaders } : undefined);
+      nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, requestOptions);
     } catch (err) {
       // A read that throws (a timeout, a lost connection, an unreadable body) is skipped the same way, so the seats
       // already read are kept and the later rigs are still asked.
@@ -1508,7 +1508,7 @@ async function handleNodes(
       skippedRigs.push({ rigId: rig.rigId, rigName: rig.rigName ?? rig.name, error: reason });
       continue;
     }
-    if (nodesRes.status >= 400) {
+    if (classifyHttpFailedStep(nodesRes.status) !== "none") {
       console.error(`Warning: failed to fetch nodes for rig "${rig.rigName ?? rig.name}" (HTTP ${nodesRes.status}). List rigs with: rig ps`);
       skippedRigs.push({ rigId: rig.rigId, rigName: rig.rigName ?? rig.name, error: `HTTP ${nodesRes.status}` });
       continue;
@@ -1533,9 +1533,9 @@ async function handleNodes(
     // the same --include-archived pointer as the rig view.
     let archived = false;
     if (!opts.includeArchived) {
-      const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", requestHeaders ? { headers: requestHeaders } : undefined);
+      const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", requestOptions);
       // A failed lookup hasn't shown the rig is missing: report it as the first rig-list read does.
-      if (withArchived.status >= 400) {
+      if (classifyHttpFailedStep(withArchived.status) !== "none") {
         console.error(`Failed to fetch rig list from daemon (HTTP ${withArchived.status}). Check daemon status with: rig status`);
         process.exitCode = 2;
         return;
@@ -1619,7 +1619,7 @@ async function handleNodes(
       console.log("No nodes");
     }
     // A rig with no terminal seats can still have connected assistants.
-    await printConnectedAssistants(client, opts.rig, requestHeaders);
+    await printConnectedAssistants(client, opts.rig, requestOptions);
     return;
   }
 
@@ -1708,7 +1708,7 @@ async function handleNodes(
   for (const n of humanList as NodeEntry[]) {
     if (n.communityHarness) console.log(formatCommunityHarnessLine(n.canonicalSessionName ?? n.logicalId, n.communityHarness));
   }
-  await printConnectedAssistants(client, opts.rig, requestHeaders);
+  await printConnectedAssistants(client, opts.rig, requestOptions);
   for (const n of humanList as NodeEntry[]) {
     if (livenessUnconfirmed(n)) console.log(livenessLine(n.canonicalSessionName ?? n.logicalId, n));
     if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n));
@@ -1930,7 +1930,7 @@ async function runHttpPs(
       return;
     }
     if (opts.nodes) {
-      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, headers);
+      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, { headers, redirect });
       return;
     }
 
@@ -2098,7 +2098,7 @@ async function runFanOutPs(
         const nodes: NodeEntry[] = [];
         for (const rig of rigs) {
           const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes`, { headers, redirect });
-          if (nodesRes.status >= 400) {
+          if (classifyHttpFailedStep(nodesRes.status) !== "none") {
             return { host: id, ok: false, failedStep: classifyHttpFailedStep(nodesRes.status), error: `HTTP ${nodesRes.status} fetching nodes for rig ${rig.rigName ?? rig.name}` };
           }
           const parentRigName = rig.rigName ?? rig.name;

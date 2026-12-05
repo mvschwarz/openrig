@@ -1,9 +1,10 @@
 import { readFileSync, statSync } from "node:fs";
+import { validateHeaderName, validateHeaderValue } from "node:http";
 
 // A host's extra request headers (hosts.yaml `headers_file`): a private file of `Name: value` lines, such as an access
 // gateway's service-token headers, sent on every request to that host's `url` and to nowhere else. The file is read
 // when a request is made, as `bearer_file` is. Its values are never put in a result, error or log: errors name the file
-// and a line number only. The grammar is `rig mcp serve --grant-service-header-file`'s, one header per line.
+// and a line number only. The format is one HTTP header per line.
 
 /** Names the file can't set: the request sets its own address, credential and body headers, and OpenRig re-stamps its
  *  own x-openrig-* identity headers at each forwarding boundary. */
@@ -21,15 +22,17 @@ export function readHostHeaders(host: { id: string; headers_file?: string },
   let text: string;
   try { text = readFile(file); }
   catch { return { ok: false, detail: `headers file ${file} not readable for host ${host.id}` }; }
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = Object.create(null);
   const seen = new Set<string>();
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.trim();
     if (!line) continue;
-    const match = /^([A-Za-z0-9-]+):[ \t]*(\S(?:.*\S)?)$/.exec(line);
+    const match = /^([^:\s]+):[ \t]*(\S(?:.*\S)?)$/.exec(line);
     if (!match) return { ok: false, detail: `headers file ${file} line ${i + 1} must be Name: value (host ${host.id})` };
     const name = match[1]!;
+    try { validateHeaderName(name); validateHeaderValue(name, match[2]!); }
+    catch { return { ok: false, detail: `headers file ${file} line ${i + 1} must be Name: value (host ${host.id})` }; }
     const lower = name.toLowerCase();
     if (REQUEST_OWNED.has(lower) || lower.startsWith("x-openrig-")) {
       return { ok: false, detail: `headers file ${file} line ${i + 1} can't set ${name}: the request sets it (host ${host.id})` };
