@@ -75,7 +75,9 @@ launch when it keeps none, and a native resume sends none (its result names wher
 files and says it is a file to read, not an installed skill. `rig skill loadout --seat <seat> --apply` sends a changed list
 to the running seat, an empty one included. Each launch's `--settings` allows reading that list, the seat's own skills and
 `openrig-core`'s, beside the restore reads, and nothing else. A plugin-backed `agent_file`, `plugin_dirs` and a
-`CLAUDE_CODE_PLUGIN_DIRS` in the seat's `env:` are left out. Each launch names what the seat asked for and didn't get. When
+`CLAUDE_CODE_PLUGIN_DIRS` in the seat's `env:` are left out, and a relaunch that keeps the running Claude's arguments (a
+token-only `rig provider switch`, `rig seat restart <seat> --keep-conversation`) leaves out their `--agent openrig:<name>`,
+`--plugin-dir` and `--plugin-url`. Each launch names what the seat asked for and didn't get. When
 Claude's refusal is on the pane and the machine's managed settings file (`/etc/claude-code/managed-settings.json`, or
 `/Library/Application Support/ClaudeCode/managed-settings.json` on macOS) sets `disableSideloadFlags`, the launch's reason
 suggests the setting. OpenRig changes nothing else, and retries nothing.

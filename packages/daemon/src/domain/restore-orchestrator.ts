@@ -1,4 +1,4 @@
-import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
+import { captureClaudeContinuation, withoutSideloadedOptions, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
 import type { HarnessNotStartedReport } from "./harness-not-started-notice.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { automaticRestoreOverrides, type AutomaticSeatReplacement } from "./existing-rig-restore.js";
@@ -2023,7 +2023,9 @@ export class RestoreOrchestrator {
       const osExecutable = native.process.executablePath ?? (await this.readExecutablePaths([native.process.pid]).catch(() => new Map<number, string>())).get(native.process.pid) ?? null;
       const launcher = await this.claudeContinuationLauncher(nodeId, native.process, osExecutable);
       if (!keepLaunch) return { executable: selected, ...(launcher ? { launcher } : {}) };
-      const launch = await captureClaudeContinuation(native.process.pid, selected, session ? env => this.tmuxAdapter.differingSessionEnv(session, env) : undefined);
+      const captured = await captureClaudeContinuation(native.process.pid, selected, session ? env => this.tmuxAdapter.differingSessionEnv(session, env) : undefined);
+      // #3245: a token-only provider switch relaunches these arguments, so they leave off what a fresh launch would.
+      const launch = claudeSideloadEnabled() ? captured : withoutSideloadedOptions(captured);
       const current = await verifyClaudePaneRuntime({ target: pane, tmux: this.tmuxAdapter,
         ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
       if (!current || current.process.pid !== native.process.pid || current.process.startedAt !== native.process.startedAt) return undefined;

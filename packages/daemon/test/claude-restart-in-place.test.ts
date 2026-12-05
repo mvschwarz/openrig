@@ -230,7 +230,8 @@ function world(options: WorldOptions = {}) {
   let paneChecked = false;
   let remainOnExit: string | null = options.remainOnExit ?? null;
   const calls: string[] = [];
-  const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string }> = [];
+  const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string; unsetEnv?: readonly string[] }> = [];
+  const respawns: Array<Record<string, unknown>> = [];
   /** The occupant generation each launch step was given (the replacement's OPENRIG_OCCUPANT_GENERATION). */
   const launchGenerations: Array<[string, string | undefined]> = [];
 
@@ -337,8 +338,9 @@ function world(options: WorldOptions = {}) {
     restorePaneOption: async (_pane: string, _option: string, value: string | null): Promise<TmuxResult> => {
       calls.push(`restore remain-on-exit ${value}`); remainOnExit = value; return { ok: true };
     },
-    respawnPane: async (_pane: string, command?: string): Promise<TmuxResult> => {
+    respawnPane: async (_pane: string, command?: string, respawnOpts?: Record<string, unknown>): Promise<TmuxResult> => {
       calls.push(`respawn ${command}`);
+      respawns.push(respawnOpts ?? {});
       runningAtDispatch.push(claudePids());
       if (options.respawnFails) return { ok: false, code: "unknown", message: "injected respawn failure" } as TmuxResult;
       relaunch();
@@ -438,7 +440,7 @@ function world(options: WorldOptions = {}) {
   const sessionRows = () => (db.prepare("SELECT id FROM sessions WHERE node_id = ?").all(node.id) as Array<{ id: string }>).map((row) => row.id);
   const stored = () => (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string | null }).resume_token;
   const launchRecord = () => sessionRegistry.claudeLaunch(session.id);
-  return { db, eventBus, service, node, session, sessionRegistry, calls, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
+  return { db, eventBus, service, node, session, sessionRegistry, calls, builds, respawns, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
     setAuth: (label: string) => { authLabel = label; }, setAuthFile: (file: string) => { authFile = file; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; },
     failPanePid: () => { panePidFails = true; }, versionAsks };
@@ -923,6 +925,24 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
 
 
 describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --keep-conversation, Claude (%s)", (shape) => {
+  // #3245: with launch.claude_sideload off the relaunch leaves off what a fresh launch would (the seat's own agent, which only
+  // its generated plugin registers), and gets no CLAUDE_CODE_PLUGIN_DIRS from the pane's shell or session, which a launch with
+  // the setting on left there. (A running --plugin-dir isn't read as a Claude resume, so such a seat isn't restarted in place.)
+  it("with launch.claude_sideload off, relaunches without the seat's plugin-backed agent or CLAUDE_CODE_PLUGIN_DIRS", async () => {
+    vi.stubEnv("OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "false");
+    try {
+      const running = ["--agent", "openrig:reviewer", "--model", "opus", "--permission-mode", "auto"];
+      const w = world({ shape, runningOptions: running });
+      const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+      expect(plan.launch.notCarried).toEqual(["--agent"]);
+      expect(plan.warnings).toContain("claude_sideload_off: not carried from the running Claude, because launch.claude_sideload is off and each loads through a plugin: --agent openrig:reviewer");
+      expect(await planThenRun(w)).toMatchObject({ ok: true, outcome: "restarted" });
+      expect(w.builds).toEqual([{ resumeToken: TOKEN, executable: CLAUDE, args: ["--model", "opus", "--permission-mode", "auto"],
+        liveArgs: running, configDir: "/home/u/.claude-seat", unsetEnv: ["CLAUDE_CODE_PLUGIN_DIRS"] }]);
+      if (shape === "direct_native") expect(w.respawns).toEqual([expect.objectContaining({ removeEnv: ["CLAUDE_CODE_PLUGIN_DIRS"] })]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("stops Claude once and resumes the same conversation in the same pane, with the same occupant", async () => {
     const w = world({ shape });
     const rowsBefore = w.sessionRows();

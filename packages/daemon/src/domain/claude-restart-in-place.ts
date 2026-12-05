@@ -18,7 +18,8 @@ import { waitPaneDead, type PaneCutoverTiming } from "./pane-cutover.js";
 import { pinTerminal, signalChecked, type TerminalPin } from "./runtime-exit.js";
 import type { PaneTerminal, TmuxAdapter } from "../adapters/tmux.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
-import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
+import { captureClaudeContinuation, withoutSideloadedOptions, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
+import { CLAUDE_PLUGIN_DIRS_ENV, claudeSideloadEnabled } from "./claude-core-plugin-env.js";
 import { readClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
@@ -47,7 +48,7 @@ import {
 export interface InPlaceClaudeLauncher {
   restartSelections(nodeId: string, executable: string, opts?: { preview?: boolean }): Promise<OwnedSettingSelection>;
   buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }>;
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string; unsetEnv?: readonly string[] }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }>;
   sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
   verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
 }
@@ -223,6 +224,9 @@ interface Observed {
   relaunchArgs: string[];
   /** The running Claude's own arguments, as captured: the settings files they name stay while it may still run. */
   liveArgs: readonly string[];
+  /** `launch.claude_sideload`, as this restart read it once: off, the relaunch gets no CLAUDE_CODE_PLUGIN_DIRS from the
+   *  pane's shell or its session (#3245). */
+  sideload: boolean;
   configDir: string | null | undefined;
   executable: string;
   priorRemainOnExit: string | null;
@@ -362,7 +366,8 @@ export class ClaudeInPlaceRestart {
     // The relaunch runs in the folder the running Claude runs in (Claude keeps conversations per folder): a managed
     // launch's recorded folder only when it is that folder (checked in observe).
     const built = await this.deps.claude.buildRestartCommand({ ...binding, cwd: observed.relaunchCwd }, { resumeToken: launch.resumeToken, executable: launch.executable,
-      args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}) });
+      args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}),
+      ...(observed.sideload ? {} : { unsetEnv: [CLAUDE_PLUGIN_DIRS_ENV] }) });
     if (!built.ok) {
       return { ...report, outcome: "not_started", message: `Nothing was stopped: the restart command couldn't be built: ${built.error}` };
     }
@@ -436,7 +441,8 @@ export class ClaudeInPlaceRestart {
       }
       progress.stage = "respawn";
       recordLaunch();
-      const respawned = await this.deps.tmux.respawnPane(pane, built.command, { cwd: observed.relaunchCwd, groupSeatOf: target.seat.nodeId });
+      const respawned = await this.deps.tmux.respawnPane(pane, built.command, { cwd: observed.relaunchCwd, groupSeatOf: target.seat.nodeId,
+        ...(observed.sideload ? {} : { removeEnv: [CLAUDE_PLUGIN_DIRS_ENV] }) });
       if (!respawned.ok) return this.afterFailedStop(target, report, observed.chain, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
       if (respawned.warnings) report.warnings.push(...respawned.warnings);
       progress.stage = "resume";
@@ -604,13 +610,18 @@ export class ClaudeInPlaceRestart {
       return { ok: false, code: "launch_unreadable", message: `The executable to relaunch couldn't be established (${launcher.detail}). Nothing was stopped.`,
         guidance: "Nothing substitutes a fresh start or today's ordinary launch for an unreadable running one." };
     }
-    const captured = await this.io.captureLaunch(process.pid, launcher.target, sessionName);
-    if (!captured.args) {
+    const running = await this.io.captureLaunch(process.pid, launcher.target, sessionName);
+    if (!running.args) {
       return { ok: false, code: "launch_unreadable",
-        detail: { warnings: captured.warnings.map((w) => w.replace(/; using the seat's ordinary (?:launch settings|arguments)\./, "; this restart refuses rather than use the seat's ordinary launch.")) },
+        detail: { warnings: running.warnings.map((w) => w.replace(/; using the seat's ordinary (?:launch settings|arguments)\./, "; this restart refuses rather than use the seat's ordinary launch.")) },
         message: "The running Claude's launch couldn't be read or mapped, so it can't be kept: nothing replaces it with today's ordinary launch. Nothing was stopped.",
         guidance: "Its exact arguments are read from the OS (Linux /proc; macOS its launch record) and mapped with the target Claude's --help." };
     }
+    // #3245: with launch.claude_sideload off the relaunch leaves off what a fresh launch would, and its pane doesn't get
+    // CLAUDE_CODE_PLUGIN_DIRS from the session's environment, where a launch with the setting on may have left it.
+    const sideload = claudeSideloadEnabled();
+    const kept = { ...running, args: running.args };
+    const captured = sideload ? kept : withoutSideloadedOptions(kept);
     warnings.push(...captured.warnings);
     // The folder the running Claude runs in: the relaunch runs there too (Claude keeps conversations per folder).
     const facts = await this.io.readProcess(process.pid);
@@ -757,7 +768,7 @@ export class ClaudeInPlaceRestart {
       notVerified: NOT_VERIFIED,
       warnings,
     };
-    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, liveArgs: captured.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit, terminal,
+    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, liveArgs: running.args, configDir: captured.configDir, sideload, executable: launcher.target, priorRemainOnExit, terminal,
       ...(launchShell ? { launchShell } : {}),
       launchRecord: { launcher: launcher.launcher,
         launcherHow: !launcher.launcher ? `no launcher: ${launcher.detail}` : recorded?.launcher === launcher.launcher ? recorded.launcherHow
