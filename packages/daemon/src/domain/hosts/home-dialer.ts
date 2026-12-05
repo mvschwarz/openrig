@@ -104,6 +104,7 @@ export class HomeDialer {
     if (!HOME_URL.test(homeUrl)) throw new Error("the home's address must be an http(s) URL");
     if (!/^[A-Za-z0-9_-]{22}$/.test(attempt)) throw new Error("that isn't an attempt id from the home (22 letters, digits, '-' or '_')");
     if (this.current.state === "linking") throw new Error("already linking; wait for that to finish");
+    if (!this.deps.token) throw new Error("this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so linking has nothing to hand over; start it with one, then link");
     const localUrl = this.deps.localUrl();
     if (!localUrl) throw new Error("this daemon isn't listening yet");
     this.stop();

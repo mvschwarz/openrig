@@ -34,6 +34,8 @@ export class ReverseAttempts {
   /** A new attempt for `hostId`: a fresh id, or one a machine that dials in already holds (pairing it again). */
   create(hostId: string, requester: string): Attempt {
     if (!HOST_ID.test(hostId) || hostId === "local") throw new Error("a host id the registry takes (letters, digits, '.', '_', '-'; not 'local')");
+    // Link attempts hold their own channels under 'attempt-<id>' in the same hub, so a machine's id can't start that way.
+    if (hostId.startsWith("attempt-")) throw new Error("an id starting with 'attempt-' is kept for link attempts; choose another");
     const loaded = loadHostRegistry((this.deps.registryPath ?? defaultHostRegistryPath)());
     const taken = loaded.ok ? allRegistryEntries(loaded.registry).find((e) => e.id === hostId) : undefined;
     if (taken && !isReverseEntry(taken)) throw new Error(`'${hostId}' is already another machine's id here; choose another`);

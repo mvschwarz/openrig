@@ -83,4 +83,16 @@ describe("reverse pairing lifecycle boundaries", () => {
     const r = await app.request("/api/hosts/dial-home", { method: "POST", headers: { authorization: "Bearer owner", "content-type": "application/json" }, body: JSON.stringify({ homeUrl: "invalid", attempt: "bad" }) });
     expect(r.status).toBe(400); expect((await r.json()).error).toBe("bad_link");
   });
+  it("a machine's id can't take the prefix link attempts use in the hub", () => {
+    const dir = home(); const attempts = new ReverseAttempts(fakeHub(approved), { home: () => dir, registryPath: () => join(dir, "hosts.yaml") });
+    expect(() => attempts.create("attempt-abcdefghijklmnopqrstuv", "home")).toThrow(/kept for link attempts/);
+    expect(attempts.create("office", "home").hostId).toBe("office");
+  });
+  it("a daemon without an operator token is told so before anything dials", async () => {
+    const dir = home(); let dialed = false;
+    const d = new HomeDialer({ home: () => dir, token: null, localUrl: () => "http://127.0.0.1:1", attemptDial: async () => { dialed = true; return { outcome: "approved" }; } });
+    const app = new Hono(); app.route("/api/hosts", hostsRoutes({ bearerToken: "owner", homeDialer: d }));
+    const r = await app.request("/api/hosts/dial-home", { method: "POST", headers: { authorization: "Bearer owner", "content-type": "application/json" }, body: JSON.stringify({ homeUrl: "https://home.example", attempt: "A".repeat(22) }) });
+    expect(r.status).toBe(400); expect(JSON.stringify(await r.json())).toContain("without an operator token"); expect(dialed).toBe(false);
+  });
 });
