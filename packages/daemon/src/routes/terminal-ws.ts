@@ -61,7 +61,7 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
         let socket: ClientSocket;
         try {
           socket = openClientSocket(wantsGeometry ? `${target.socketUrl}?geometry=1` : target.socketUrl,
-            target.token ? { Authorization: `Bearer ${target.token}` } : {});
+            { ...(target.token ? { Authorization: `Bearer ${target.token}` } : {}), ...(target.headers ?? {}) });
         } catch {
           console.warn(`[terminal] ${session} on ${hostId}: invalid-entry. The terminal socket for that machine couldn't be opened from its registry entry.`);
           settle(REMOTE_TERMINAL_CLOSE["invalid-entry"], "invalid-entry");

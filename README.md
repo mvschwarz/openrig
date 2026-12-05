@@ -26,14 +26,14 @@ use:
 
 ```sh
 # Claude Code
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.28/skills/rigs --skill rigs --agent claude-code
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.29/skills/rigs --skill rigs --agent claude-code
 # Codex
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.28/skills/rigs --skill rigs --agent codex
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.29/skills/rigs --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.28/skills/rigs --skill rigs --agent pi
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.29/skills/rigs --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.28` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.29` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
@@ -55,6 +55,7 @@ Already have OpenRig? Use the tag that matches `rig --version`, or upgrade first
 
 If `rig seat set-runtime --help` lists `omp-tui`, you can tell the agent “Use Oh My Pi’s terminal UI for the reviewer.”
 That selects `runtime: omp-tui` for the reviewer. Other OMP seats use the RPC runner (`runtime: omp`) by default.
+`omp-tui` arrived in 0.7.28 and hasn't been tested with OMP itself yet, so try it on a test rig first.
 
 Prefer to type the commands yourself? [Install it yourself ↓](#install-it-yourself)
 
@@ -84,11 +85,11 @@ Setting up Node.js on Linux, on a Mac where you aren't an administrator, or on W
 
 ### Install it yourself
 
-This runs OpenRig's install script from the `v0.7.28` release. It checks Node.js and npm, installs the latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check, then runs `rig setup --dry-run` and `rig setup`. The first line prints that plan and changes nothing:
+This runs OpenRig's install script from the `v0.7.29` release. It checks Node.js and npm, installs the latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check, then runs `rig setup --dry-run` and `rig setup`. The first line prints that plan and changes nothing:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.28/scripts/install.sh | sh -s -- --dry-run
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.28/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.29/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.29/scripts/install.sh | sh
 ```
 
 If the last step isn't ready, the installer reports `INSTALLED, SETUP NOT COMPLETE` and points to the details from `rig setup` above. Follow that output and any reported Fix, then rerun `rig setup`; the CLI does not need reinstalling. If the only remaining failures are provider sign-ins, sign in to each selected provider as below and continue.
@@ -253,7 +254,10 @@ user's home; changing `OPENRIG_HOME` alone does not isolate provider configurati
   `~/.codex/config.toml`). With hooks enabled, daemon startup ensures the OpenRig
   activity relay commands and their trust hashes when a Codex seat is already
   recorded; otherwise the first Codex launch does so. With hooks disabled, startup
-  can remove a stale OpenRig-managed hook block even without a Codex seat. Seat startup adds
+  can remove a stale OpenRig-managed hook block even without a Codex seat. If you
+  turned off one of OpenRig's activity hooks there (`enabled = false`), removing
+  them saves that choice in `.openrig-activity-hook-disables.json` in the same
+  folder, so the hook comes back turned off. Seat startup adds
   `trust_level = "trusted"` for the workspace; selected config resources can
   add MCP settings. Managed launches pass `-c check_for_update_on_startup=false`,
   which writes no config; a recognized update notice that still appears can be

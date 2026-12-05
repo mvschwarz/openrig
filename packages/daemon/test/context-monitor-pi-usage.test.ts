@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -53,6 +53,7 @@ describe("ContextMonitor — Pi usage entries (context lane + burn series)", () 
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     monitor.stop();
     db.close();
     rmSync(tmpDir, { recursive: true, force: true });
@@ -138,8 +139,10 @@ describe("ContextMonitor — Pi usage entries (context lane + burn series)", () 
   });
 
   it("puts the Pi seat in the ranked burn view once two turns land", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     entry({ entryId: "e1", entryTimestamp: "2026-11-14T09:00:00.000Z", inputTokens: 1_000, outputTokens: 100, cacheReadTokens: 40_000 });
     await monitor.pollOnce();
+    vi.setSystemTime(Date.now() + 1_000);
     entry({ entryId: "e2", entryTimestamp: "2026-11-14T09:05:00.000Z", inputTokens: 500, outputTokens: 50, cacheReadTokens: 20_000 });
     await monitor.pollOnce();
 
