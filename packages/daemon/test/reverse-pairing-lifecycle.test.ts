@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -94,5 +94,36 @@ describe("reverse pairing lifecycle boundaries", () => {
     const app = new Hono(); app.route("/api/hosts", hostsRoutes({ bearerToken: "owner", homeDialer: d }));
     const r = await app.request("/api/hosts/dial-home", { method: "POST", headers: { authorization: "Bearer owner", "content-type": "application/json" }, body: JSON.stringify({ homeUrl: "https://home.example", attempt: "A".repeat(22) }) });
     expect(r.status).toBe(400); expect(JSON.stringify(await r.json())).toContain("without an operator token"); expect(dialed).toBe(false);
+  });
+});
+
+describe("pairing ownership follows actual files", () => {
+  it("a newly approved reverse pairing is removed by Forget, its own token included", async () => {
+    const dir = home(); vi.stubEnv("OPENRIG_HOME", dir);
+    const registry = join(dir, "hosts.yaml");
+    const attempts = new ReverseAttempts(fakeHub(approved), { home: () => dir, registryPath: () => registry, pollMs: 0 });
+    const a = attempts.create("mini", "home"); await attempts.run(a); expect(a.status).toBe("approved");
+    const token = join(dir, "secrets", "host-mini.token");
+    expect(readFileSync(token, "utf8")).toBe("new-pairing-grant\n");
+    const app = new Hono(); app.route("/api/hosts", hostsRoutes({ bearerToken: null }));
+    const result = await app.request("/api/hosts/remove", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "mini" }) });
+    expect(result.status).toBe(200);
+    expect(await result.json()).toMatchObject({ ok: true, tokenFileRemoved: true });
+    expect(existsSync(token)).toBe(false);
+    expect(existsSync(`${token}.paired`)).toBe(false);
+  });
+
+  it("a reverse pairing's file a person replaced stays on Forget", async () => {
+    const dir = home(); vi.stubEnv("OPENRIG_HOME", dir);
+    const registry = join(dir, "hosts.yaml");
+    const attempts = new ReverseAttempts(fakeHub(approved), { home: () => dir, registryPath: () => registry, pollMs: 0 });
+    const a = attempts.create("mini", "home"); await attempts.run(a); expect(a.status).toBe("approved");
+    const token = join(dir, "secrets", "host-mini.token");
+    renameSync(token, `${token}.aside`); writeFileSync(token, "a person's own file\n", { mode: 0o600, flag: "wx" });
+    const app = new Hono(); app.route("/api/hosts", hostsRoutes({ bearerToken: null }));
+    const result = await app.request("/api/hosts/remove", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "mini" }) });
+    expect(result.status).toBe(200);
+    expect(await result.json()).not.toHaveProperty("tokenFileRemoved");
+    expect(readFileSync(token, "utf8")).toBe("a person's own file\n");
   });
 });

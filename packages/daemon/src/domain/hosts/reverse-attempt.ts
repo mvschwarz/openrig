@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:f
 import { join } from "node:path";
 import type { Context, Hono, Next } from "hono";
 import { constantTimeEqual } from "../../middleware/auth-bearer-token.js";
+import { recordPairedToken, removePairedToken } from "./paired-token.js";
 import { addHostEntry, replaceReversePairingCredential } from "./hosts-registry-writer.js";
 import { allRegistryEntries, loadHostRegistry, defaultHostRegistryPath, isReverseEntry } from "./hosts-registry-reader.js";
 import type { ChannelWire, ReverseChannelHub } from "./reverse-channel.js";
@@ -116,6 +117,9 @@ export class ReverseAttempts {
       const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
       writeFileSync(tmp, `${token}\n`, { mode: 0o600, flag: "wx" });
       renameSync(tmp, file);
+      // The new grant is pairing's file now: its marker names these bytes, so Forget retires it (paired-token.ts). The old grant is
+      // already replaced, so a marker that can't be written is noted, never undone: Forget then leaves the file, the safe side.
+      try { recordPairedToken(file); } catch (err) { this.note(a, `the token file's ownership marker wasn't written (${(err as Error).message}); Forget will leave it`); }
       if (existing) {
         const changed = replaceReversePairingCredential(a.hostId, file, registryPath);
         if (!changed.ok) { a.status = "failed"; a.why = changed.error; this.note(a, `entry refused: ${changed.error}`); return; }
@@ -127,8 +131,12 @@ export class ReverseAttempts {
       return;
     }
     writeFileSync(file, `${token}\n`, { mode: 0o600, flag: "wx" });
+    // Ownership, recorded as part of pairing (as /pair/:id does): without the marker the pairing isn't finished, and its own file goes.
+    try { recordPairedToken(file); } catch (err) {
+      rmSync(file, { force: true }); a.status = "failed"; a.why = `the token file's ownership marker couldn't be written: ${(err as Error).message}`; this.note(a, a.why); return;
+    }
     const added = addHostEntry({ id: a.hostId, transport: "reverse", bearer_file: file, notes: `paired over an attempt connection ${new Date(this.now()).toISOString().slice(0, 10)}` }, registryPath);
-    if (!added.ok) { rmSync(file, { force: true }); a.status = "failed"; a.why = added.error; this.note(a, `entry refused: ${added.error}`); return; }
+    if (!added.ok) { removePairedToken(file); a.status = "failed"; a.why = added.error; this.note(a, `entry refused: ${added.error}`); return; }
     a.status = "approved"; this.note(a, "token file and reverse entry written");
   }
 }

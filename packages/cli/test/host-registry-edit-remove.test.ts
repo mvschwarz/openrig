@@ -17,6 +17,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { createHash } from "node:crypto";
 import { addHostEntry, loadHostRegistry, updateHostEntry, removeHostEntry, removePairingTokenFile } from "../src/host-registry.js";
 
 describe("updateHostEntry (rig host edit write path)", () => {
@@ -156,7 +157,12 @@ describe("removeHostEntry (rig host remove write path)", () => {
       // At the pairing path but with no marker: written by hand (the reference's own example), so it stays.
       expect(removePairingTokenFile({ id: "mini", bearer_file: own }, home)).toBeNull();
       expect(fs.existsSync(own)).toBe(true);
-      fs.writeFileSync(`${own}.paired`, "");   // what pairing leaves beside a file it created
+      fs.writeFileSync(`${own}.paired`, "");   // an empty marker proves only that pairing once wrote here: not enough
+      expect(removePairingTokenFile({ id: "mini", bearer_file: own }, home)).toBeNull();
+      fs.writeFileSync(`${own}.paired`, `${createHash("sha256").update("person's own\n").digest("hex")}\n`);   // names other bytes
+      expect(removePairingTokenFile({ id: "mini", bearer_file: own }, home)).toBeNull();
+      expect(fs.existsSync(own)).toBe(true);
+      fs.writeFileSync(`${own}.paired`, `${createHash("sha256").update("t").digest("hex")}\n`);   // what pairing leaves: the sha of its bytes
       expect(removePairingTokenFile({ id: "mini", bearer_file: own }, home)).toEqual({ path: own, removed: true });
       expect(fs.existsSync(own)).toBe(false);
       expect(fs.existsSync(`${own}.paired`)).toBe(false);

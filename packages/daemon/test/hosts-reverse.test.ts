@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hostsRoutes } from "../src/routes/hosts.js";
+import { recordPairedToken } from "../src/domain/hosts/paired-token.js";
 import { ReverseChannelHub, type ChannelWire, type HomeChannel } from "../src/domain/hosts/reverse-channel.js";
 
 const PAIRING_TOKEN = "pairing-token-not-a-secret";
@@ -48,8 +49,8 @@ beforeAll(() => {
   writeFileSync(join(home, "secrets", "host-other.token"), "other-token\n", { mode: 0o600 });
   writeFileSync(join(home, "my-own.token"), "a file someone pointed an entry at\n", { mode: 0o600 });
   // Pairing wrote these two, and left its marker beside each. host-handpath.token sits at the pairing path, but a person put it there.
-  writeFileSync(join(home, "secrets", "host-mini.token.paired"), "");
-  writeFileSync(join(home, "secrets", "host-other.token.paired"), "");
+  recordPairedToken(join(home, "secrets", "host-mini.token"));
+  recordPairedToken(join(home, "secrets", "host-other.token"));
   writeFileSync(join(home, "secrets", "host-handpath.token"), "written by hand\n", { mode: 0o600 });
 });
 afterAll(() => { rmSync(home, { recursive: true, force: true }); if (prevHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = prevHome; });
