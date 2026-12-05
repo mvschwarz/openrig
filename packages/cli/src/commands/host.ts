@@ -20,7 +20,7 @@
 // for display.
 
 import { Command } from "commander";
-import { existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
@@ -580,8 +580,10 @@ function authPointer(h: HostEntry): string {
  * What approving a pairing request gives away, said before a person approves at a terminal: the same disclosure Studio's confirm shows on
  * the machine being linked. A personal computer (macOS or Windows) takes a typed "I understand"; anything else a plain y.
  */
-export function approveDisclosure(o: { requester: string; code: string; described?: string | null; personal: boolean }): { lines: string[]; ask: string; accepts: (answer: string) => boolean } {
+export function approveDisclosure(o: { requester: string; code: string; described?: string | null; personal: boolean; tailnet?: boolean; terminalSeparate?: boolean }): { lines: string[]; ask: string; accepts: (answer: string) => boolean } {
   const primary = o.requester;
+  // With this machine's own terminal token, the linked Studio can't talk to its agents or type into their terminals (one check today).
+  const third = o.terminalSeparate ? "  - act on their work and change OpenRig's settings here." : "  - talk to them, act on their work and change OpenRig's settings here.";
   const lines = [
     `Link this machine to a Studio that calls itself "${primary}"?`,
     ...(o.described ? [o.described] : []),
@@ -590,9 +592,11 @@ export function approveDisclosure(o: { requester: string; code: string; describe
     `Linking gives the machine running ${primary} this machine's OpenRig operator key. With it, that machine's OpenRig, its agents and anyone using it can:`,
     "  - see, start, stop and configure this machine's rigs and agents, including the command an agent runs;",
     "  - read their conversations and work;",
-    "  - talk to them, act on their work and change OpenRig's settings here.",
+    third,
+    ...(o.terminalSeparate ? [`While this machine has its own terminal token, ${primary} can't talk to its agents or type into their terminal sessions, but it can still start them with a command it chooses.`] : []),
     `Everyone who can open ${primary}, and anything running on its machine, gets this access.`,
     "Its agents work with this machine's sign-ins, such as Claude or Codex, so anyone with that access uses those accounts through them.",
+    ...(o.tailnet ? ["Any device on your tailnet can already reach OpenRig here, linked or not, unless a Tailscale access rule limits it. https://openrig.ai/help/tailscale/"] : []),
     ...(o.personal ? ["", `This looks like a personal computer. Linking gives everyone who can open ${primary} full control of OpenRig on it, including choosing what its agents run.`] : []),
   ];
   return o.personal
@@ -1159,9 +1163,14 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
           } catch { /* asked below without the requester's name */ }
           const parts = [found?.requesterMachine ? `machine "${found.requesterMachine}"${found.requesterPlatform ? ` ("${found.requesterPlatform}")` : ""}` : null,
             found?.requesterAddress ? `reached at "${found.requesterAddress}"` : null, found?.requesterAudience ? `used by "${found.requesterAudience}"` : null].filter(Boolean);
+          // This machine's facts, read here: whether its daemon sees a tailnet (healthz bind.tailscaleDetected), and whether it runs with its
+          // own terminal token (daemon.json's bearer checks, recorded at start).
+          let tailnet = false, terminalSeparate = false;
+          try { const h = await new DaemonClient().get<{ bind?: { tailscaleDetected?: boolean } }>("/healthz"); tailnet = h.data?.bind?.tailscaleDetected === true; } catch { /* unknown: not said */ }
+          try { terminalSeparate = JSON.parse(readFileSync(join(getOpenRigHome(), "daemon.json"), "utf8"))?.bearerChecks?.terminal === "configured"; } catch { /* unknown: not said */ }
           const d = approveDisclosure({ requester: found?.requester ?? "another Studio", code: found?.code ?? request.trim(),
             described: parts.length ? `It also says: ${parts.join("; ")}. These are its own words; nothing here checks them.` : null,
-            personal: process.platform === "darwin" || process.platform === "win32" });
+            personal: process.platform === "darwin" || process.platform === "win32", tailnet, terminalSeparate });
           console.error(d.lines.join("\n"));
           const { createInterface } = await import("node:readline");
           const rl = createInterface({ input: process.stdin, output: process.stderr });
