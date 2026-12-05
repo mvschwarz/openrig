@@ -608,10 +608,14 @@ describe("Node Inventory Projection", () => {
       expect(state()).toBe("detached"); // nothing recorded yet: nothing to resume
       db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'reported-after-the-snapshot' WHERE id = 'sess-late'").run();
       expect(state()).toBe("recoverable");
-      // Another session's id never counts: a different row of this node with an id, while the occupant has none.
+      // Another session's id never counts: an earlier row of this node with an id, while the occupant has none.
       db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE id = 'sess-late'").run();
-      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-other", status: "exited", resumeType: "claude_id", resumeToken: "other-session" });
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-earlier", status: "exited", resumeType: "claude_id", resumeToken: "other-session" });
       expect(state()).toBe("detached");
+      // A later row is the seat's current session (relaunch follow-up c): an explicit relaunch resumes it from its own
+      // record, so it reads recoverable. That is a selection, not a completion of the occupant's id.
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-later", status: "exited", resumeType: "claude_id", resumeToken: "later-session" });
+      expect(state()).toBe("recoverable");
     });
 
     it("a stored snapshot whose occupant token isn't text is skipped without throwing, and other rigs still read (#4467 R3-C-F1)", () => {
