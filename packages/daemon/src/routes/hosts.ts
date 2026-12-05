@@ -807,7 +807,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     const method = c.req.method.toUpperCase();
     const body = method === "GET" || method === "HEAD" ? undefined : await c.req.text();
     try {
-      const r = await hub.fetchVia(undefined)(`${reverseHostUrl(entry.id)}${path}`, { method, headers, ...(body !== undefined ? { body } : {}) });
+      const r = await hub.fetchVia(undefined)(`${reverseHostUrl(entry.id)}${path}`, { method, headers, signal: c.req.raw.signal, ...(body !== undefined ? { body } : {}) });
       return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json" } });
     } catch (err) {
       const code = (err as { cause?: { code?: string } }).cause?.code;

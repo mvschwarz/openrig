@@ -8,9 +8,11 @@ import { join } from "node:path";
 import { addHostEntry, loadHostRegistry, resolveHost, reverseViaLocalDaemon, validateHostRegistry, isReverseEntry, allRegistryEntries } from "../src/host-registry.js";
 
 const dirs: string[] = [];
+const prevHome = process.env.OPENRIG_HOME;
 const prevUrl = process.env.OPENRIG_URL, prevToken = process.env.OPENRIG_AUTH_BEARER_TOKEN;
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  if (prevHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = prevHome;
   if (prevUrl === undefined) delete process.env.OPENRIG_URL; else process.env.OPENRIG_URL = prevUrl;
   if (prevToken === undefined) delete process.env.OPENRIG_AUTH_BEARER_TOKEN; else process.env.OPENRIG_AUTH_BEARER_TOKEN = prevToken;
 });
@@ -34,6 +36,7 @@ describe("the CLI registry twin: reverse entries", () => {
   });
 
   it("resolves one to this machine's daemon relay, with this daemon's own bearer when it has one", () => {
+    const home = mkdtempSync(join(tmpdir(), "reverse-resolve-")); dirs.push(home); process.env.OPENRIG_HOME = home;
     process.env.OPENRIG_URL = "http://127.0.0.1:7433";
     delete process.env.OPENRIG_AUTH_BEARER_TOKEN;
     const v = validateHostRegistry({ hosts: [{ id: "mini", hostId: "host-abc12345", transport: "reverse", bearer_file: "/h/secrets/host-mini.token" }] }, "t");
