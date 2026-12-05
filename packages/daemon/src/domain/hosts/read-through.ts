@@ -24,6 +24,7 @@ import type { Context, Next } from "hono";
 import { getSelfHostId, resolvesToLocalHost } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost } from "./hosts-registry-reader.js";
 import { remoteRawRequest } from "./remote-daemon-http.js";
+import { authBearerTokenMiddleware } from "../../middleware/auth-bearer-token.js";
 
 // The 5s single-host READ deadline class (matches the shipped aggregate
 // read class in attention-aggregator.ts; deadline is a REQUIRED arg on the
@@ -86,7 +87,15 @@ export const READ_THROUGH_ALLOWLIST = [
   // Talk: a paired seat's answer is its terminal transcript, read on its own machine (the read `rig transcript --host`
   // already makes). Only the tail: the grep sibling stays local.
   "/api/transcripts/:session/tail",
+  // A paired seat's earlier conversations: its native sessions, and one earlier
+  // session's raw record. The record is terminal-class, so the forwarding entry keeps its terminal guard (below).
+  "/api/rigs/:rigId/nodes/:logicalId/native-sessions",
+  "/api/sessions/:sessionName/generation-record-session",
 ] as const;
+
+/** Allowlisted reads that serve raw native records: terminal-class at their route, so forwarding them needs the same
+ *  terminal credential here, before anything is dialed (this edge runs before the route table and its guard). */
+const TERMINAL_CLASS_READS = [/^\/api\/sessions\/[^/]+\/generation-record-session$/];
 
 /** Exact paths an allowlist pattern's `:seg` would otherwise match: the queue router's other single-segment GETs. A
  *  test reads the router's source so a new one can't forward by accident. */
@@ -129,6 +138,10 @@ export function hostReadThrough() {
     // This handler selects its target before aggregation. Raw forwarding would
     // strip host and make the origin aggregate its subscriptions instead.
     if (c.req.method === "GET" && c.req.path === "/api/queue/attention-aggregate") return next();
+    // A terminal socket on a registered machine: its handler relays to that machine's own terminal socket
+    // (remote-terminal.ts). Only the upgrade: a plain GET on a terminal path with a remote host stays refused below.
+    if (c.req.method === "GET" && /^\/api\/terminal\/[^/]+$/.test(c.req.path)
+      && c.req.header("upgrade")?.toLowerCase() === "websocket") return next();
     const hostParam = c.req.query("host");
     // local / absent host param short-circuits to the existing handler. 51-09
     // incr 2: the daemon's OWN self-host id resolves home too (a distinct
@@ -153,6 +166,14 @@ export function hostReadThrough() {
         { error: "read_through_path_not_allowed", boundary: "MH-3", hostId, path, message: MH3_BOUNDARY_MESSAGE },
         403,
       );
+    }
+
+    if (TERMINAL_CLASS_READS.some((shape) => shape.test(path))) {
+      let admitted = false;
+      const refused = await authBearerTokenMiddleware({
+        expectedToken: (c.get("terminalBearerToken" as never) as string | null | undefined) ?? null, diagnosticContext: "terminal",
+      })(c, async () => { admitted = true; });
+      if (!admitted) return refused ?? c.json({ error: "unauthorized" }, 401);
     }
 
     // Arch P2 leg 1: registry-validated BEFORE any dial — an unknown id is a

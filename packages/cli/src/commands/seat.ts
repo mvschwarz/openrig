@@ -94,6 +94,8 @@ interface SeatStatusResponse {
   lifecycle_state?: string;
   /** Beside the lifecycle: the identity check saw a shell in the pane's foreground and didn't verify the seat's agent. */
   agent_liveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
+  conversation_unverified?: { since: string; detail: string };
   launch_cwd?: string | null;
   permissions_to?: string | null;
   runner?: boolean;
@@ -449,6 +451,7 @@ function printHuman(status: SeatStatusResponse): void {
     if (p.error) console.log(`  Unknown: ${p.error}`);
   }
   console.log(`Startup: ${display(status.startup_status, "unknown")}`);
+  if (status.conversation_unverified) console.log(conversationUnverifiedLine(status.conversation_unverified));
   console.log(`Occupant lifecycle: ${status.occupant_lifecycle}`);
   console.log(`Continuity outcome: ${display(status.continuity_outcome, "unverified")}`);
   console.log(`Handover result: ${display(status.handover_result)}`);
@@ -460,6 +463,12 @@ function printHuman(status: SeatStatusResponse): void {
       ? `committed; the ${sw.to} occupant holds the seat` : `not committed; the ${sw.from} occupant holds the seat`}, ${sw.phase}`);
     if (sw.attention) console.log(`  Needs attention: ${sw.attention} Finish it with rig seat set-runtime ${status.seat_ref} --recover.`);
   }
+}
+
+/** #4443: the runtime is ready, and the conversation it was asked to resume isn't proven yet. */
+export function conversationUnverifiedLine(unverified: { since: string; detail: string }): string {
+  return `Conversation: unverified since ${unverified.since}: the runtime is ready, but the conversation it was asked to `
+    + `resume isn't proven. A later match in Codex's own records marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
 }
 
 function printHumanHandoverPlan(plan: SeatHandoverPlan): void {
@@ -1606,7 +1615,7 @@ resume/successor launch reads it at call time. Examples:
     .option("--account-label <label>", "With --token-file, the selected account's label")
     .option("--permission-mode <mode>", "Target native permission choice; default: inherit the seat's member and rig policy")
     .option("--confirm-timeout <seconds>", "How long the successor has to confirm the handover (default 180)")
-    .option("--dry-run", "Show the plan (settings, what is cleared, costs) without changing anything")
+    .option("--dry-run", "Show the plan and any Claude permission mode blocker without changing anything")
     .option("--confirm <switch-id>", "For the staged successor only: confirm the handover (with --note)")
     .option("--note <text>", "With --confirm: what you'll do first")
     .option("--recover", "Finish an interrupted switch from its record")
@@ -1757,6 +1766,12 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       }
       const permission = data["permission"] as { mode: string; source: string } | undefined;
       if (permission) console.log(`  permissions: ${permission.source === "explicit" ? `${permission.mode} (as given)` : "the seat's member and rig policy"}`);
+      const permissionCheck = data["permissionCheck"] as { status: string; mode?: string; blocker?: { code: string; message: string } } | undefined;
+      if (data["dryRun"] && permissionCheck?.blocker) {
+        console.log(`Blocker (${permissionCheck.blocker.code}). ${permissionCheck.blocker.message}`);
+      } else if (data["dryRun"] && permissionCheck?.status === "offered") {
+        console.log(`The installed Claude offers permission mode '${permissionCheck.mode}'.`);
+      }
       const dropped = (data["dropped"] as Array<{ setting: string; value: string }> | undefined) ?? [];
       if (dropped.length) console.log(`Cleared from ${String(data["from"])}: ${dropped.map((d) => `${d.setting} ${d.value}`).join("; ")}.`);
       for (const line of (data["notRun"] as string[] | undefined) ?? []) console.log(`Not run: ${line}`);
@@ -1845,10 +1860,12 @@ An older daemon ignores these expectation fields.
 The saved directory doesn't move the running process. Adopt it with
   rig seat launch <seat> --fresh --stop --reason <text>   (a blank conversation) or
   rig seat handover <seat> --source rebuild --reason <text>   (carries durable context)
-Until then, background work can already use the saved directory. For a running
-Claude seat, for example, collector provisioning merges .claude/settings.local.json
-there (under its existing preservation rules; the collector script itself lives in
-instance state, not the seat's folder), and managed compaction, manual or automatic, asks the seat to write its
+Until then, background work can already use the saved directory. For a Claude
+session OpenRig adopted (rig attach --self, adopt, bind or reconcile), for example,
+collector provisioning merges .claude/settings.local.json there (under its existing
+preservation rules; the collector script itself lives in instance state, not the
+seat's folder); a managed Claude launch carries its collector in its own launch
+settings instead. Managed compaction, manual or automatic, asks a seat to write its
 restore map there, which may be outside its current workspace, where a seat
 without bypass permissions may meet a write prompt. Adopting promptly is guidance; it doesn't protect against a poll or
 a compaction that runs before your next command.
@@ -1888,11 +1905,19 @@ Examples:
     .option("--reason <text>", "Audit reason (required when executing, optional with --plan)")
     .option("--plan", "Preview this fresh launch without changing any seat or starting tmux")
     .option("--stop", "Stop the current live managed occupant before launching fresh")
+    .option("--recap", "Give the new session a recap of the seat's earlier session, read from its record; it stays a fresh session")
     .option("--operator <address>", "Operator recorded on the audit event")
     .option("--json", "JSON output for agents")
     .description("Launch a deliberate fresh occupant for exactly one existing seat")
     .addHelpText("after", `
 No resume, fork, rebuild, snapshot, checkpoint, or restore packet is used.
+With --recap, the new session's last startup input is a recap of the seat's earlier
+session: its last few exchanges, read from the record of the seat's newest session
+that has a recorded native id. The new session doesn't have the earlier conversation.
+The result's recap field says what was seen of the send: consumed (Claude's input box
+was seen to clear), accepted (submitted on Codex, whose input box isn't read),
+unconfirmed (sent, but whether it was submitted wasn't seen) or none (nothing sent).
+None of these says the agent read it. --plan shows whether a recap is available.
 A live managed seat requires --stop; adopted and unmanaged sessions are refused.
 A pane that holds only a shell after a failed start (the harness never started or
 returned to the shell, and the pane is an idle shell now) is replaced without --stop.
@@ -1905,8 +1930,9 @@ Unreadable tmux produces complete:false and unknown eligibility unless already b
 Examples:
   rig seat launch dev.impl --fresh --plan --json
   rig seat launch dev-impl@my-rig --fresh --reason "deliberate blank restart"
-  rig seat launch dev.impl --fresh --stop --reason "replace managed occupant" --json`)
-    .action(async (seat: string, opts: { fresh: boolean; reason?: string; plan?: boolean; stop?: boolean; operator?: string; json?: boolean }) => {
+  rig seat launch dev.impl --fresh --stop --reason "replace managed occupant" --json
+  rig seat launch dev.impl --fresh --stop --recap --reason "start over, with a recap"`)
+    .action(async (seat: string, opts: { fresh: boolean; reason?: string; plan?: boolean; stop?: boolean; recap?: boolean; operator?: string; json?: boolean }) => {
       if (!opts.plan && !opts.reason?.trim()) {
         const error = { ok: false, code: "missing_reason", message: "Execution requires --reason; use --plan for a read-only preview." };
         if (opts.json) console.log(JSON.stringify(error, null, 2));
@@ -1918,6 +1944,7 @@ Examples:
         fresh: opts.fresh === true,
         reason: opts.reason,
         stop: opts.stop === true,
+        ...(opts.recap ? { recap: true } : {}),
         operator: opts.operator,
       }, opts, (data) => {
         if (opts.plan) {
@@ -1933,6 +1960,8 @@ Examples:
           for (const sibling of data["siblings"] as Array<{ logicalId: string }>) console.log(`Sibling ${sibling.logicalId}: unchanged.`);
           // OPR.0.7.0.9: the seat's own launch additions, as the seat view shows them.
           for (const line of seatLaunchAdditionLines(data["launchAdditions"] as SeatLaunchAdditionsView | null | undefined)) console.log(line);
+          const recap = data["recap"] as { available: boolean; reason?: string } | undefined;
+          if (recap) console.log(recap.available ? "Recap: available with --recap." : `Recap: not available (${recap.reason}).`);
           return;
         }
         const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
@@ -1940,7 +1969,10 @@ Examples:
         console.log(`Fresh occupant ready: ${s?.logicalId}@${s?.rigName} (${String(data["sessionName"])}).`);
         console.log(`Generation: ${String(data["generation"])}; model: ${String(data["model"] ?? "none")}.`);
         console.log(`Startup policy: ${String(data["startupPolicyHash"])}; superseded sessions: ${superseded?.length ?? 0}.`);
-        console.log("No continuity source was used; siblings and durable work were preserved.");
+        const recap = data["recap"] as string | undefined;
+        console.log(recap === undefined || recap === "none"
+          ? "No continuity source was used; siblings and durable work were preserved."
+          : `A recap of the earlier session was sent (${recap}); the session is still a fresh one. Siblings and durable work were preserved.`);
       });
     });
 

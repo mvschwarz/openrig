@@ -42,10 +42,11 @@ in the case named:
 | `databaseWarnings` | When the daemon opened its database with warnings. |
 | `semver`, `commit`, `dirty`, `builtAt` | On a stamped (released) build; a development run has none. |
 | `selfHostId`, `selfHostIdSource` | After the boot reconcile has set this host's id. |
-| `eventLoop` | When the event-loop monitor runs: `lagMeanMs`, `lagP99Ms`, `utilization` (0 to 1), `lastTickAgeMs` and `healthy`. `lagMeanMs`, `lagP99Ms` (event-loop delay, in ms) and `utilization` accumulate over the monitor's run, from when the daemon started it; they don't cover a recent window. `utilization` is event-loop utilization, the share of time the loop was busy, not CPU use. If the monitor is stopped and started again, the utilization baseline resets at the start but the delay histogram isn't reset. `lastTickAgeMs` is the time since the monitor's last tick (it ticks every 250 ms) at the moment of the read, so it grows while the loop is blocked. `healthy` means `lagMeanMs` is under 250 and `lastTickAgeMs` is under 1,000. |
+| `eventLoop` | When the event-loop monitor runs: `lagMeanMs`, `lagP99Ms`, `utilization` (0 to 1), `lastTickAgeMs`, `healthy` and `recent`. `lagMeanMs`, `lagP99Ms` (event-loop delay, in ms) and `utilization` accumulate over the monitor's run, from when the daemon started it; `recent` is the last few minutes (below). `utilization` is event-loop utilization, the share of time the loop was busy, not CPU use. If the monitor is stopped and started again, the utilization baseline resets at the start but the delay histogram isn't reset. `lastTickAgeMs` is the time since the monitor's last tick (it ticks every 250 ms) at the moment of the read, so it grows while the loop is blocked. `healthy` means `lagMeanMs` is under 250 and `lastTickAgeMs` is under 1,000; it doesn't read `recent`. `recent` describes the last 600 seconds from the monitor's own 250 ms ticks, and reading it resets nothing and doesn't change what another poller sees. `windowMs` is 600000; `ageMs` is how long the monitor has run, up to `windowMs`; `warmingUp` is `true` until it has run that long; `observedMs` is how much of the window was seen, from the tick intervals that lie wholly inside it, so it is below `windowMs` after a start or restart. `maxGapMs` is the longest finished interval between ticks that ended inside the window, at its full length (it can exceed `windowMs`), and `recent.utilization` is the busy share over the observed part. Both are `null`, not 0, when there is nothing to report. A block that hasn't ended yet is in neither (`lastTickAgeMs` shows it); it becomes a gap when the loop ticks again. While the loop is blocked `/healthz` can't answer, so `recent` helps only the next poll that gets through. |
 | `routeTimings` | With `eventLoop`, for the routes the recorder names only: `GET /api/ps`, `GET /api/rigs`, `GET /api/rigs/summary`, `GET /api/rigs/:id/graph` and `GET /api/rigs/:id/nodes`. For each, `lastMs` is the duration of the last observed request, and `maxMs` and `count` accumulate since the daemon started. A route with no request yet has no entry. |
 | `slowOperations` | When the slow-operation recorder runs. |
 | `bind` | The bind plan: `mode` (`explicit` or `default`), `hosts` (the addresses bound), `tailscaleDetected`, and `ignoredRoutingHost` when a routing value was ignored. |
+| `listeners` | The daemon's HTTP sockets as bound, each with `address` and `port`. The guest activity listener isn't included. |
 | `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one. |
 | `terminals` | Whether the daemon reaches its tmux server, from what it last observed (healthz doesn't call tmux). `state` is `ok`, `degraded` (a server doesn't answer) or `unknown` (none observed yet, or a server's last reading couldn't be made); each entry of `servers` has `socket`, `state` (`reachable`, `unreachable`, or `unknown` when the return probe couldn't be read: not held, with the loss it was watching in `lastLoss`), `since` (when that state began), `lastCheckedAt`, `transitions`, and in `cause` the tmux diagnostic while unreachable or why the reading is unknown. `status` stays `"ok"`: the daemon is up even when its terminals can't be reached. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
@@ -96,6 +97,18 @@ bind (`rig daemon start --host`, the file's `daemon.host` setting or `OPENRIG_BI
 other networks. Startup requires a non-empty operator bearer token for an explicit bind outside loopback and
 tailnet (including hostnames that resolve outside them). Satisfying that startup check does not add bearer checks to other routes.
 
+**Keep the daemon off the internet.** Anyone who can reach a listener can use every route that checks neither token,
+such as `/api/queue`, `/api/files` and `/api/config`. Keep the default binds, and use Tailscale ACLs to decide which
+machines reach the tailnet address. When the daemon listens on a public address, or on `0.0.0.0` or `::` on a machine
+with a public interface address, `rig doctor` (check `daemon_exposure`), `rig daemon status` and the daemon's log at
+startup say so and name the address. The log does the same for the guest activity listener when
+`OPENRIG_GUEST_ACTIVITY_HOST` widens it, because `/healthz` doesn't report that listener. To fix it, run
+`rig config reset daemon.host` (or `rig config set daemon.host 127.0.0.1` for this machine only), unset
+`OPENRIG_BIND_HOST` (or `OPENRIG_GUEST_ACTIVITY_HOST`) where the daemon starts, then restart the daemon. These checks
+read address ranges only. Firewalls, NAT and port forwards aren't visible to them, and a tunnel or reverse proxy
+(cloudflared, Tailscale Serve or Funnel, `ssh -R`) delivers outside traffic from loopback, so a clean result doesn't
+show that the internet can't reach the daemon.
+
 The `/api/transcripts` routes (`GET /api/transcripts/<session>/tail`, `/grep` and `/full`) do not check either
 of these bearer tokens. On the default binds (loopback, and the tailnet address when Tailscale is active),
 a client that can reach the daemon can read them. The [Browser access](browser-access.md) boundary still applies.
@@ -138,6 +151,15 @@ With neither field the entry is anonymous: no `Authorization` header is sent, wh
 A pointer's name or location does not say whose credential it is. The person running the daemon chooses where that token lives, and it may sit outside `$OPENRIG_HOME`, behind a link, or in a variable with any name. The field to read is the entry's `url`: the pointer should hold the token of the daemon listening there.
 
 The value behind the pointer is sent as `Authorization: Bearer <token>` on every cross-host read and write, so a pointer and a `url` belong together. Never put a token value in `hosts.yaml`. The registry holds pointers, and a value there would put the secret in plain text in a file the rig reads and may copy.
+
+### Extra request headers for one machine
+
+When a machine's daemon sits behind something that needs its own headers, such as an access gateway's service token, an `http` entry can name **`headers_file`**. Set it with `rig host add --headers-file <path>` or `rig host edit <id> --headers-file <path>`; an empty string clears it.
+- **The file:** one `Name: value` header per line, with blank lines skipped. It can't set `Authorization`, `Host`, `Content-Type`, `Content-Length` or OpenRig's own `X-OpenRig-*` headers, since the request sets those itself.
+- **Reading:** the sending process reads it for each request, as it reads `bearer_file`. A file that's missing, empty or malformed stops the request before anything is sent, and the error names the file and line, never a value.
+- **Where the headers go:** to that entry's `url` only, on registered-host HTTP requests: the daemon's reads, writes and forwards, its terminal relay and the socket's handshake, and the CLI's `--host` commands. Pairing from a pasted URL (`rig host pair <url>`) does not read a registered host's headers file.
+- **Redirects:** with these headers, a redirect isn't followed, because fetch would carry them to the new address. A JSON request reports `redirected (HTTP <n>); not followed`, and a raw read passes the redirect response through as the machine sent it.
+- **Permissions:** keep the file `0600`. `rig host doctor <id>` warns when other users can read it; nothing refuses it.
 
 ## Event streams
 

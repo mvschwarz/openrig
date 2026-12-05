@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+import { readHostHeaders } from "@openrig/daemon/host-headers";
+import { existsSync, lstatSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { getDefaultOpenRigPath } from "./openrig-compat.js";
@@ -52,6 +53,17 @@ export function bearerAuthHeaders(token: string | undefined): Record<string, str
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+/** Everything a request to this host carries besides its own content: its bearer (if any) and the extra headers its
+ *  headers_file names (if any), read now. `extra` says the second applies, so the caller doesn't follow a redirect: it
+ *  would carry those headers to another address. A configured pointer that doesn't resolve fails, naming only its path. */
+export function hostRequestHeaders(host: HttpHostEntry): { ok: true; headers: Record<string, string>; extra: boolean } | RemoteBearerFailure {
+  const bearer = resolveRemoteBearer(host);
+  if (!bearer.ok) return bearer;
+  const extra = readHostHeaders(host);
+  if (!extra.ok) return { ok: false, failedStep: "permission-gate", error: extra.detail };
+  return { ok: true, headers: { ...bearerAuthHeaders(bearer.token), ...extra.headers }, extra: Object.keys(extra.headers).length > 0 };
+}
+
 export function classifyHttpFailedStep(status: number, body?: { error?: string }): FailedStep {
   if (status >= 200 && status < 300) return "none";
   if (status === 401 || status === 403) return "permission-gate";
@@ -94,6 +106,9 @@ export interface HttpHostEntry {
   url: string;
   bearer_env?: string;
   bearer_file?: string;
+  /** A private file of extra request headers for this host only (`Name: value` lines, such as an access gateway's
+   *  service token), read at call time and sent on every request to `url`, never to another origin. */
+  headers_file?: string;
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
   notes?: string;
@@ -123,7 +138,9 @@ export interface HostRegistry {
 
 export type HostRegistryLoadResult =
   | { ok: true; registry: HostRegistry }
-  | { ok: false; error: string };
+  /** `missing` is set only when the file is known to be absent (ENOENT): this machine declares no hosts. Any other
+   *  failure (permission, a read or parse error, an invalid entry) leaves it unset, so the registry's state is unknown. */
+  | { ok: false; error: string; missing?: true };
 
 export type HostResolution =
   | { ok: true; host: HostEntry }
@@ -181,6 +198,7 @@ export function loadHostRegistry(path: string = defaultHostRegistryPath()): Host
     return {
       ok: false,
       error: `host registry not found at ${path}. Create it with a 'hosts:' array; transport: ssh (target + user) or http (url; optional bearer_env or bearer_file — omit both for a tokenless daemon), or no transport with queue_delivery: pull for a host that receives queue rows by pull.`,
+      ...(registryFileMissing(path) ? { missing: true as const } : {}),
     };
   }
   let raw: string;
@@ -196,6 +214,17 @@ export function loadHostRegistry(path: string = defaultHostRegistryPath()): Host
     return { ok: false, error: `failed to parse host registry YAML at ${path}: ${(err as Error).message}` };
   }
   return validateHostRegistry(parsed, path);
+}
+
+/** `existsSync` is false for any failed check, a permission error included; only ENOENT on the path itself says the
+ *  file is absent. A dangling link or an unreadable directory isn't proof, so it reads as unknown. */
+function registryFileMissing(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
+  }
 }
 
 export function validateHostRegistry(parsed: unknown, sourcePath: string): HostRegistryLoadResult {
@@ -369,6 +398,10 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (hasFile && (typeof bearerFile !== "string" || bearerFile.trim() === "")) {
         return { ok: false, error: `${prefix}.bearer_file: must be a non-empty file path` };
       }
+      const headersFile = entry["headers_file"];
+      if (headersFile !== undefined && (typeof headersFile !== "string" || headersFile.trim() === "")) {
+        return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
+      }
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -376,6 +409,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         url: url as string,
         ...(hasEnv ? { bearer_env: bearerEnv as string } : {}),
         ...(hasFile ? { bearer_file: bearerFile as string } : {}),
+        ...(headersFile !== undefined ? { headers_file: headersFile as string } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
@@ -521,12 +555,12 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
 const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull", readonly string[]> = {
   ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
-  http: ["url", "notes", "queue_delivery"],
+  http: ["url", "notes", "queue_delivery", "headers_file"],
   pull: ["notes"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }

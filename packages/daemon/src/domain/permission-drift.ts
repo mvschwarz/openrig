@@ -64,13 +64,26 @@ export interface PermissionDriftFs {
 }
 
 export function parseClaudePermissionModes(help: string): string[] | null {
-  const start = help.indexOf("--permission-mode <mode>");
+  const lines = help.split(/\r?\n/);
+  const start = lines.findIndex(line => /^[ \t]*(?:-[A-Za-z0-9],[ \t]*)?--permission-mode[ \t]+<mode>(?=[ \t]|$)/.test(line));
   if (start < 0) return null;
-  const block = help.slice(start, start + 600);
-  const choices = block.match(/choices:\s*([^)]+)\)/)?.[1];
+  const option = lines[start]!;
+  const indent = option.search(/\S/);
+  const block = [option];
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.search(/\S/) <= indent || /^[ \t]*--?[A-Za-z0-9]/.test(line)) break;
+    block.push(line);
+  }
+  const choices = block.join("\n").match(/\bchoices:\s*([^)]+)\)/)?.[1];
   if (!choices) return null;
-  const values = [...choices.matchAll(/"([^"]+)"/g)].map((match) => match[1]!);
-  return values.length > 0 ? values : null;
+  const values: string[] = [];
+  for (const entry of choices.replace(/,\s*default:\s*"[^"\r\n]*"\s*$/, "").split(",")) {
+    const value = /^"([^"\r\n]+)"$/.exec(entry.trim())?.[1];
+    if (!value) return null;
+    values.push(value);
+  }
+  return values;
 }
 
 export function observeClaudePermission(flag: string): AppliedLaunchObservation {

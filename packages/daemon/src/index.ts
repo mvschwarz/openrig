@@ -3,6 +3,7 @@ import { cachedHookReviewCandidates, makeKernelHookReviewReader } from "./domain
 import { serve, type ServerType } from "@hono/node-server";
 import fs from "node:fs";
 import path from "node:path";
+import { networkInterfaces } from "node:os";
 import { pathToFileURL } from "node:url";
 import { endProbeGroupsOnStartupSignal, stopRuntimeProbes } from "./adapters/bounded-probe-exec.js";
 import { closeHttpServer, createDaemonShutdown, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, trackHttpServerResponses } from "./daemon-shutdown.js";
@@ -14,7 +15,7 @@ import { daemonEntryArguments } from "./daemon-entry-arguments.js";
 import { createGuestActivityApp } from "./server.js";
 import { createDaemon } from "./startup.js";
 import { removeParentSessionEnv } from "./domain/parent-session-env.js";
-import { resolveBindPlan } from "./domain/bind-plan.js";
+import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
 import { runQueueRetentionSweep, RETENTION_DEFAULTS } from "./domain/queue-retention.js";
 import {
   createStuckSweepStatus,
@@ -439,7 +440,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 
   // The fresh-DB Codex probe runs inside createDaemon, before the shutdown handlers below exist.
   const disarmStartupSignals = endProbeGroupsOnStartupSignal();
-  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, wakeRecovery, walCheckpointer } = await createDaemon({
+  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer } = await createDaemon({
     dbPath,
     guestActivityPort: guestPort,
     bearerToken: bearer.operatorToken,
@@ -463,19 +464,32 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   if (guestPort !== undefined) {
     const guest = createGuestActivityApp(deps);
     const endGuestBind = beginStartupPhase("bind", "guest");
-    const guestServer = serve({ fetch: guest.fetch, port: guestPort, hostname: guestHost }, () => {
+    const guestServer = serve({ fetch: guest.fetch, port: guestPort, hostname: guestHost }, (info) => {
       recordStartupPhase(deps.slowOpRecorder, endGuestBind());
+      // Not in /healthz.listeners, so this line is the only place its exposure shows.
+      const exposure = exposureLogLine("The guest activity listener", info.address, info.port, networkInterfaces(), "OPENRIG_GUEST_ACTIVITY_HOST");
+      if (exposure) console.warn(exposure);
     });
     // The --port remedy names the daemon port, not OPENRIG_GUEST_ACTIVITY_PORT: this line carries the errno message.
     exitOnListenFailure(guestServer, guestHost, guestPort, false);
     trackHttpServerResponses(guestServer);
     servers.push(guestServer);
   }
+  // Only the main daemon HTTP servers serve its API. Read the bound sockets, not the startup plan or guest listener.
+  const firstDaemonServer = servers.length;
+  deps.boundListeners = () => servers.slice(firstDaemonServer).flatMap(server => {
+    const address = server.address();
+    return address && typeof address !== "string" ? [{ address: address.address, port: address.port }] : [];
+  });
   for (const host of bindHosts) {
     const endBind = beginStartupPhase("bind", host === bindHosts[0] ? "primary" : "secondary");
     const srv = serve({ fetch: app.fetch, port: p, hostname: host }, (info) => {
       recordStartupPhase(deps.slowOpRecorder, endBind());
       console.log(`OpenRig daemon listening on http://${host}:${info.port}`);
+      // For a daemon a supervisor runs, where nobody runs rig doctor: a public listener is said at bind.
+      const exposure = exposureLogLine("The daemon", info.address, info.port, networkInterfaces(),
+        "OPENRIG_BIND_HOST where the daemon starts, or daemon.host in OpenRig's config file");
+      if (exposure) console.warn(exposure);
       listenerUp(host, info.port);
       if (!monitorsStarted) {
         monitorsStarted = true;
@@ -566,6 +580,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],
+      ["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],
       ["watchdog", () => deps.watchdogScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
@@ -580,7 +595,10 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
       ["event-loop-monitor", () => eventLoopMonitor.stop()],
       ["host-cpu-sampler", () => deps.hostResources?.stop()],
-      ["connections", () => Promise.all(servers.map((srv) => closeHttpServer(srv)))],
+      // HTTP and WebSocket together: an upgraded socket (an open terminal) holds the HTTP server's close until it ends.
+      ["connections", () => Promise.all([...servers.map((srv) => closeHttpServer(srv)), closeWebSocketConnections()])],
+      // Before tmux control closes: each terminal's pipe stops, including one still opening or still detaching.
+      ["terminal-sessions", () => closeTerminalSessions()],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
       ["recorder", async () => {

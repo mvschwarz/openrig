@@ -113,7 +113,12 @@ const selector = (i: NetworkInstallation, among: NetworkInstallation[]): string 
   return handle && hits.length === 1 && hits[0] === i ? handle : i.id;
 };
 /** Each enrollment and what to type for it. Two that would read alike also say their site. */
-const choices = (among: NetworkInstallation[]): string => among.map((i) => {
+const choices = (among: NetworkInstallation[]): string => [...among].sort((a, b) => {
+  for (const [left, right] of [[networkName(a), networkName(b)], [a.site, b.site], [a.id, b.id]]) {
+    if (left !== right) return left! < right! ? -1 : 1;
+  }
+  return 0;
+}).map((i) => {
   const name = networkName(i);
   const site = among.some((j) => j !== i && networkName(j) === name) ? ` at ${i.site}` : "";
   return `${name}${site}: ${selector(i, among)}`;
@@ -166,7 +171,9 @@ export class NetworkInstallationStore {
   constructor(
     private readonly db: Database.Database,
     private readonly home: string,
-    private readonly opts: { fetch?: AccountFetch; selfHostId: () => string | null; now?: () => Date; newId?: () => string; timeoutMs?: number },
+    private readonly opts: { fetch?: AccountFetch; selfHostId: () => string | null; now?: () => Date; newId?: () => string; timeoutMs?: number;
+      /** The name a person knows this machine by (machine-name.ts), sent with an enroll so the account can show it. */
+      machineName?: () => string | null },
   ) {
     this.fetch = opts.fetch ?? ((url, init) => fetch(url, init));
   }
@@ -313,7 +320,9 @@ export class NetworkInstallationStore {
   private async exchange(site: string, code: string, instance: string, until: number): Promise<{ installation: { id: string; name: string | null }; key: string; network: EnrolledNetwork | null }> {
     let answer;
     try {
-      answer = await this.call(site, "POST", "/api/connector/enroll", null, { code, instance }, until);
+      // The machine's name is display only: the account keys the installation on `instance`. Without a name, none is sent.
+      const name = (() => { try { return this.opts.machineName?.() ?? null; } catch { return null; } })();
+      answer = await this.call(site, "POST", "/api/connector/enroll", null, { code, instance, ...(name ? { name } : {}) }, until);
     } catch (error) {
       if (error instanceof NotSent) throw new NetworkBindingError(error.code, `${error.message} The code wasn't sent, so it's still good while it's current: try again.`, 503);
       if (error instanceof NetworkBindingError && error.code === "account_unavailable") {

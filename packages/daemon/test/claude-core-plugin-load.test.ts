@@ -31,6 +31,7 @@ import { ClaudeManagedLaunch as RealManagedLaunch } from "../src/domain/claude-m
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { SEAT_ENV_KEYS_VAR } from "../src/domain/seat-env.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { SEAT_LAUNCH_DIR_ENV } from "../src/domain/seat-launch-environment.js";
 import {
   persistedPluginPaths, pluginPathsOf, seatCorePluginDir, vendoredCorePluginDir, withCorePlugin,
@@ -354,7 +355,7 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     expect((await launcher.launchNode(rig.id, "elsewhere", { pluginPaths: [vendored], cwd: "/work/moved" })).ok).toBe(true);
     expect((await launcher.launchNode(rig.id, "nothing", { pluginPaths: [] })).ok).toBe(true);
     expect(created[0]!.env![SEAT_PROJECT_DIR_ENV]).toBe("/work/seat");
-    expect(created[0]!.env![SEAT_NODE_ENV]).toBe(process.execPath);
+    expect(created[0]!.env![SEAT_NODE_ENV]).toBe(durableNodeExecutable());
     expect(created[1]!.env![SEAT_PROJECT_DIR_ENV]).toBe("/work/moved"); // the folder the session actually starts in
     expect(created[2]!.env).not.toHaveProperty(SEAT_PROJECT_DIR_ENV);
     expect(created[2]!.env).not.toHaveProperty(SEAT_NODE_ENV);

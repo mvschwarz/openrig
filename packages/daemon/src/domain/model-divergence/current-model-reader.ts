@@ -192,8 +192,8 @@ export class CurrentModelReader {
 
   /** Both pane samples are bulk reads when supported. A native OMP writer needs one further
    * process census, shared by all such seats after their record and pane reads complete. */
-  observeInventory(nodes: InventoryNode[]): Promise<ModelObservation[]> {
-    return this.observeNodes(nodes, this.processCensus.cycleLister(), this.deps.readAllPaneProcesses);
+  observeInventory(nodes: InventoryNode[], listProcesses: CurrentGenerationDeps["listProcesses"] = this.processCensus.cycleLister()): Promise<ModelObservation[]> {
+    return this.observeNodes(nodes, listProcesses, this.deps.readAllPaneProcesses);
   }
 
   async observe(node: InventoryNode, listProcesses = this.processCensus.cycleLister()): Promise<ModelObservation> {

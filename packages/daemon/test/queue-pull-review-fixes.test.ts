@@ -262,6 +262,24 @@ describe("a pulled reply that arrived before its parent", () => {
     expect(laptop.db.prepare("SELECT remote_parent_id FROM queue_pull_unresolved_replies WHERE local_qitem_id = ?").get(reply)).toEqual({ remote_parent_id: "qitem-unproven-parent" });
   });
 
+  it("a push of the parent that names the sender but doesn't prove it, from a caller on this machine, links nothing even when that sender is the reply's", async () => {
+    const reply = await local(await accept("dell", "qitem-named-reply", { ...UPDATE, qitemId: "qitem-named-reply", replyTo: "qitem-named-parent" }));
+    // This daemon is the host the reply's receipt names, and the caller names a seat on it. Nothing relayed the create and no daemon minted it, so
+    // the sender is named, not proven: only a relayed or minted sender links a waiting reply.
+    const res = await as("host-sender", () => laptop.app.request("/api/queue/create", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": BASE.sourceSession },
+      body: JSON.stringify({ ...BASE, qitemId: "qitem-named-parent" }),
+    }, LOCAL));
+    expect(res.status).toBe(201);
+    expect(laptop.repo.getById("qitem-named-parent")).toMatchObject({ qitemId: "qitem-named-parent" });
+    // The push is recorded as this machine's own create, which is what makes it a named sender: without the local caller there would be no origin at all.
+    expect(laptop.db.prepare("SELECT sender_host_id, digest FROM queue_item_origins WHERE qitem_id = 'qitem-named-parent'").get())
+      .toEqual({ sender_host_id: "host-sender", digest: LOCAL_CREATE_ORIGIN_DIGEST });
+    expect(laptop.repo.getById(reply)!.replyTo ?? null).toBeNull();
+    expect(laptop.db.prepare("SELECT remote_parent_id FROM queue_pull_unresolved_replies WHERE local_qitem_id = ?").get(reply)).toEqual({ remote_parent_id: "qitem-named-parent" });
+    expect(laptop.repo.listTransitions(reply).filter((t) => t.transitionNote?.startsWith("reply linked to its parent"))).toEqual([]);
+  });
+
   it("is linked when the parent is the same sender's push, moved to another local id here", async () => {
     const parentId = "qitem-qa-reassigned-parent";
     const replyId = "qitem-qa-reassigned-reply";

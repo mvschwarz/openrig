@@ -151,6 +151,73 @@ describe("POST /api/hosts/add — the narrow named add seam", () => {
     }
   });
 
+  // What a client reads before offering a terminal there: `terminal` is false only for a confirmed outcome. With no usable
+  // answer the relay still makes the real attempt, so it stays true, and terminalReason says the check didn't confirm.
+  async function terminalCheckTarget(status: number): Promise<{ port: number; close: () => Promise<unknown> }> {
+    const server = http.createServer((_req, res) => { res.statusCode = status; res.end(); });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return { port: (server.address() as net.AddressInfo).port, close: () => new Promise((resolve) => server.close(resolve)) };
+  }
+
+  it("GET /api/hosts keeps a terminal offered when that machine's check answers a server error, with the reason", async () => {
+    const target = await terminalCheckTarget(503);
+    try {
+      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: busy\n    transport: http\n    url: http://127.0.0.1:${target.port}\n`);
+      const body = (await (await app.request("/api/hosts", { headers: auth })).json()) as { hosts: Array<Record<string, unknown>> };
+      expect(body.hosts.map((h) => [h.id, h.terminal, h.terminalReason])).toEqual([["busy", true, "unavailable"]]);
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("GET /api/hosts offers no terminal when that machine rejects the credential presented, with the reason", async () => {
+    const target = await terminalCheckTarget(401);
+    try {
+      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: locked\n    transport: http\n    url: http://127.0.0.1:${target.port}\n`);
+      const body = (await (await app.request("/api/hosts", { headers: auth })).json()) as { hosts: Array<Record<string, unknown>> };
+      expect(body.hosts.map((h) => [h.id, h.terminal, h.terminalReason])).toEqual([["locked", false, "refused"]]);
+    } finally {
+      await target.close();
+    }
+  });
+
+  // A person tells paired machines apart by the name each machine gives itself (its own GET /api/info). This daemon relays
+  // that name and never makes one up: no answer, or an older daemon that sends none, reads as unknown (null).
+  async function machineTarget(info: Record<string, unknown>): Promise<{ port: number; close: () => Promise<unknown> }> {
+    const server = http.createServer((req, res) => {
+      if (req.url === "/api/info") { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(info)); return; }
+      res.statusCode = 404; res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return { port: (server.address() as net.AddressInfo).port, close: () => new Promise((resolve) => server.close(resolve)) };
+  }
+
+  it("GET /api/hosts names a paired machine by the name it gives itself", async () => {
+    const target = await machineTarget({ installRoot: "/opt/openrig", name: "lab-box-1" });
+    try {
+      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: host-1a2b3c4d\n    transport: http\n    url: http://127.0.0.1:${target.port}\n`);
+      const body = (await (await app.request("/api/hosts", { headers: auth })).json()) as { hosts: Array<Record<string, unknown>> };
+      expect(body.hosts.map((h) => [h.id, h.name])).toEqual([["host-1a2b3c4d", "lab-box-1"]]);
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("GET /api/hosts reads a remote name as unknown when that machine sends none or can't be reached, never borrowing this machine's", async () => {
+    const older = await machineTarget({ installRoot: "/opt/openrig" });
+    const gone = await machineTarget({ name: "never-read" });
+    await gone.close();
+    try {
+      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: older\n    transport: http\n    url: http://127.0.0.1:${older.port}\n`
+        + `  - id: offline\n    transport: http\n    url: http://127.0.0.1:${gone.port}\n`);
+      const body = (await (await app.request("/api/hosts", { headers: auth })).json()) as { ownName: string; hosts: Array<Record<string, unknown>> };
+      expect(body.hosts.map((h) => [h.id, h.name])).toEqual([["older", null], ["offline", null]]);
+      expect(body.hosts.map((h) => h.name)).not.toContain(body.ownName);
+    } finally {
+      await older.close();
+    }
+  });
+
   // hosts-list-ssh-probe-inert.test.ts pins that passive SSH rows start no
   // process and open no socket. Keep excluding a loopback characterization that
   // marks a directly resolved SSH host as reachable.
