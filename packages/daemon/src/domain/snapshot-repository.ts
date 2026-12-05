@@ -4,6 +4,7 @@ import type { RestoreSnapshotSelection, RestoreSnapshotSummary, Snapshot, Snapsh
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
 import { resolveActiveSnapshotSession } from "./active-occupant.js";
+import { resumeTypeForRuntime } from "./resume-token-validation.js";
 
 export type RestoreSnapshotSelectionOutcome =
   | { ok: true; snapshot: Snapshot; selection: RestoreSnapshotSelection }
@@ -26,6 +27,44 @@ export interface ComebackSnapshotSelection {
 interface ListOptions {
   kind?: string;
   limit?: number;
+}
+
+/** A snapshot taken before its occupant's native id was known (a runtime that reports it just after it starts, as Codex
+ *  does) still restores that occupant's conversation: the id comes from the same session's own record. That's the row the
+ *  snapshot already selected as the node's occupant, on the same node, holding the kind of id the node's runtime records.
+ *  This completes metadata; it never selects an occupant: no other session, and never over an id the snapshot saved. A
+ *  completed row says so (`resumeIdFromSessionRecord`). Every read of a snapshot goes through it, so a launch, its plan
+ *  and the provider switch's next-launch prediction see the same result. */
+export function completeOccupantResumeIds(db: Database.Database, data: SnapshotData): void {
+  // Data restore can't use is left exactly as read, so a malformed record is still skipped or refused where it was.
+  if (!isRestoreUsableSnapshotData(data)) return;
+  for (const node of data.nodes) {
+    let occupant: ReturnType<typeof resolveActiveSnapshotSession<SnapshotData["sessions"][number]>>;
+    try { occupant = resolveActiveSnapshotSession(data, node.id); }
+    catch { continue; } // a malformed occupant entry: restore's own resolution decides what it means
+    if (occupant.kind !== "resolved") continue;
+    const row = occupant.session;
+    const kind = resumeTypeForRuntime(node.runtime ?? null);
+    // A stored token that isn't text (a damaged record) is left as read, and is never treated as a missing id.
+    const token: unknown = row.resumeToken;
+    if (token !== null && token !== undefined && typeof token !== "string") continue;
+    if (!kind || row.nodeId !== node.id || row.resumeToken?.trim() || (row.resumeType && row.resumeType !== kind)) continue;
+    let live: { node_id?: string; resume_type?: string | null; resume_token?: string | null; resume_provenance?: string | null } | undefined;
+    try { live = db.prepare("SELECT * FROM sessions WHERE id = ?").get(row.id) as typeof live; }
+    catch { continue; }
+    if (!live || live.node_id !== node.id || live.resume_type !== kind || !live.resume_token?.trim()) continue;
+    row.resumeType = kind;
+    row.resumeToken = live.resume_token;
+    if (live.resume_provenance !== undefined) row.resumeProvenance = live.resume_provenance;
+    row.resumeIdFromSessionRecord = true;
+  }
+}
+
+/** Automatic snapshots that keep a down seat's resume source (`periodicResumeSourcesByNode`) and let a named launch use it:
+ *  a periodic capture, and the fresh-launch and handover captures that outrank it, so they don't drop a stopped sibling's
+ *  conversation. */
+export function carriesDownSeatResumeSources(kind: string): boolean {
+  return kind === "auto-periodic" || kind === "fresh-launch" || kind === "handover";
 }
 
 export class SnapshotRepository {
@@ -69,13 +108,15 @@ export class SnapshotRepository {
    * structural metadata `RestoreOrchestrator.restore`'s pre-validation requires.
    *
    * OPR.0.3.4.9 Option Y: prefers the most-recent of the crash-insurance tier
-   * {auto-pre-down, auto-periodic, runtime-switch} -- the freshest wins. A newer
+   * {auto-pre-down, auto-periodic, runtime-switch, fresh-launch, handover} -- the freshest wins. A newer
    * auto-periodic beats a stale auto-pre-down (the crash fix); a genuinely-
    * fresher auto-pre-down still wins (graceful-cycle preserved). Manual,
    * pre_restore, and auto-rehydrate remain below the tier (unchanged). Slice 16: a committed runtime switch
-   * captures `runtime-switch` in the tier, so an older automatic snapshot can't restore the seat's previous runtime.
+   * captures `runtime-switch` in the tier, so an older automatic snapshot can't restore the seat's previous runtime. A fresh
+   * launch and a handover commit capture `fresh-launch` and `handover` there for the same reason: an older automatic
+   * snapshot would resume the conversation they replaced.
    *
-   * The SQL query orders by `(kind IN ('auto-pre-down','auto-periodic','runtime-switch')) DESC,
+   * The SQL query orders by `(kind IN ('auto-pre-down','auto-periodic','runtime-switch','fresh-launch','handover')) DESC,
    * created_at DESC, rowid DESC`. The in-memory loop validates each candidate and
    * skips snapshots with corrupted JSON or missing topology metadata, returning
    * the first usable row. Returns null when no usable snapshot exists.
@@ -91,7 +132,7 @@ export class SnapshotRepository {
     // between the ranking and its read is skipped like an unusable one.
     const ids = this.db
       .prepare(
-        "SELECT id FROM snapshots WHERE rig_id = ? ORDER BY (kind IN ('auto-pre-down', 'auto-periodic', 'runtime-switch')) DESC, created_at DESC, rowid DESC"
+        "SELECT id FROM snapshots WHERE rig_id = ? ORDER BY (kind IN ('auto-pre-down', 'auto-periodic', 'runtime-switch', 'fresh-launch', 'handover')) DESC, created_at DESC, rowid DESC"
       )
       .all(rigId) as Array<{ id: string }>;
 
@@ -105,6 +146,7 @@ export class SnapshotRepository {
         continue;
       }
       if (!isRestoreUsableSnapshotData(data)) continue;
+      completeOccupantResumeIds(this.db, data);
       return { id: row.id, rigId: row.rig_id, kind: row.kind, status: row.status, data, createdAt: row.created_at };
     }
     return null;
@@ -163,6 +205,7 @@ export class SnapshotRepository {
         });
         continue;
       }
+      completeOccupantResumeIds(this.db, data);
       return {
         chosen: { id: row.id, rigId: row.rig_id, kind: row.kind, status: row.status, data, createdAt: row.created_at },
         read,
@@ -217,7 +260,7 @@ export class SnapshotRepository {
         mode,
         rationale: mode === "explicit"
           ? "operator selected this exact restore-usable snapshot"
-          : "automatic crash-insurance ranking prefers auto-pre-down/auto-periodic/runtime-switch, then newest usable",
+          : "automatic crash-insurance ranking prefers auto-pre-down/auto-periodic/runtime-switch/fresh-launch/handover, then newest usable",
         newerUsableAlternative: newer ? summarizeSnapshot(newer, nowMs) : null,
       },
     };
@@ -289,12 +332,14 @@ export class SnapshotRepository {
   }
 
   private rowToSnapshot(row: SnapshotRow): Snapshot {
+    const data = decodeStoredSnapshotData(row.data);
+    completeOccupantResumeIds(this.db, data);
     return {
       id: row.id,
       rigId: row.rig_id,
       kind: row.kind,
       status: row.status,
-      data: decodeStoredSnapshotData(row.data),
+      data,
       createdAt: row.created_at,
     };
   }

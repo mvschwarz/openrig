@@ -1132,6 +1132,16 @@ for input and receipt examples, rollback, and snapshot behavior.
 
 - Claude-only, read-only threshold triage. Pi support in `rig compact` does not extend this planner to Pi or OMP.
 - `--threshold-tokens` and `--threshold-percent` set the plan's own candidate thresholds (the percentage applies when a seat's context window size is missing). They are not the automatic compaction setting: the output labels them as the plan's own and shows `policies.claude_compaction` (`enabled`, `threshold_percent`) separately, for comparison only, or says it couldn't be read.
+- `thresholdRoom` has one entry per Claude seat, built from the inventory's latest sample:
+  - **The basis automatic compaction compares:** Claude's compaction figure on Claude Code 2.1.336+, else the full-window percentage.
+  - **The observed input tokens.**
+  - **The configured window:** `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, labelled configured.
+  - **The estimates:** the window estimated from that sample (input ÷ Claude's figure), the threshold's tokens, Claude's assumed point (the window less 33,000) and the margin between them.
+  - **`room`:** `may_be_too_small` under a 40,000-token allowance for the preparation turn, `estimated`, or `unknown` with `unknownReason`. A stale or missing sample, a pre-2.1.336 sample, a figure under 10% or an unreadable threshold is unknown, never zero.
+  - **`sample.conversationBinding`:** the sample's conversation id against the seat's recorded `claude_id`. `verified` when they match; `mismatched` when they differ, which makes the room unknown; `unverified` when either id is missing, where the estimate stands with that label.
+  - **Policy fields:** `policy.thresholdRoomAssumptions` names the assumptions, and `policy.automaticCompactionThresholdSource` says where the threshold came from (`env`, `file` or `default`).
+  - **Human output:** a summary line, and each seat whose room may be too small.
+  - Nothing here changes when compaction runs.
 
 ### compact
 

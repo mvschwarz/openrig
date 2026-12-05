@@ -135,6 +135,7 @@ import { telemetryRoutes } from "./routes/telemetry.js";
 import { proofRoutes } from "./routes/proof.js";
 import { scopeApproveRoutes } from "./routes/scope-approve.js";
 import { registerTerminalWs } from "./routes/terminal-ws.js";
+import { closeWebSocketServer } from "./daemon-shutdown.js";
 import { createNodeWebSocket } from "@hono/node-ws";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
@@ -908,8 +909,10 @@ export function createApp(deps: AppDeps): Hono {
     const ws = createNodeWebSocket({ app });
     injectWebSocket = ws.injectWebSocket as never;
     _lastInjectWebSocket = injectWebSocket;
-    registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
+    const closeTerminalSessions = registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
       fixedGeometry: () => deps.settingsStore?.resolveOne("terminal.fixed_geometry").value === true });
+    // Shutdown's connections phase closes these clients; the terminals' cleanup is awaited before tmux control closes.
+    _lastWebSocketShutdown = { closeWebSocketConnections: () => closeWebSocketServer(ws.wss), closeTerminalSessions };
   }
   app.route("/api/activity", activityRoutes);
   app.route("/api/ask", askRoutes);
@@ -1057,11 +1060,24 @@ export function createApp(deps: AppDeps): Hono {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let _lastInjectWebSocket: ((server: any) => void) | null = null;
+let _lastWebSocketShutdown: WebSocketShutdown | null = null;
+
+/** The daemon's WebSocket side of shutdown: close the clients (connections phase), then await the terminals' cleanup. */
+export interface WebSocketShutdown {
+  closeWebSocketConnections: () => Promise<void>;
+  closeTerminalSessions: () => Promise<void>;
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function createAppWithWebSocket(deps: AppDeps): { app: Hono; injectWebSocket: (server: any) => void } {
+export function createAppWithWebSocket(deps: AppDeps): { app: Hono; injectWebSocket: (server: any) => void } & WebSocketShutdown {
   deps.enableNodeWebSocket = true;
   _lastInjectWebSocket = null;
+  _lastWebSocketShutdown = null;
   const app = createApp(deps);
-  return { app, injectWebSocket: _lastInjectWebSocket ?? (() => {}) };
+  const none = async () => {};
+  // createApp sets it; the cast keeps TypeScript from reading the reset above as its only value.
+  const shutdown = _lastWebSocketShutdown as WebSocketShutdown | null;
+  return { app, injectWebSocket: _lastInjectWebSocket ?? (() => {}),
+    closeWebSocketConnections: shutdown?.closeWebSocketConnections ?? none,
+    closeTerminalSessions: shutdown?.closeTerminalSessions ?? none };
 }

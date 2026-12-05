@@ -16,6 +16,8 @@ import { removeOwnedClaudeSettings } from "../src/domain/claude-owned-settings.j
 import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../src/domain/telemetry-state-paths.js";
 
+const CUSTOM_STATUS_LINE_NOTICE = "OpenRig kept your configured Claude status line and did not add its context collector. If your status line does not already collect OpenRig samples, see the wrapper: https://github.com/mvschwarz/openrig/blob/main/docs/reference/claude-status-line.md#feed-both-commands-the-same-input";
+
 const fixtureRoots: string[] = [];
 afterEach(() => { for (const root of fixtureRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 
@@ -47,6 +49,7 @@ describe("Claude seat launch telemetry", () => {
     expect(f.read(composed)).toMatchObject({ ...prior, statusLine: { type: "command", command: expect.stringContaining(f.collector) },
       hooks: { ...prior.hooks, SessionStart: [...prior.hooks.SessionStart, { hooks: [{ type: "command", command: expect.stringContaining(f.relay) }] }] } });
     expect(fs.existsSync(f.local)).toBe(false);
+    expect(f.warnings).toEqual([]);
   });
 
   it.each(["user", "project", "local", "flag"] as const)("keeps a %s status line while preparing selected activity hooks", layer => {
@@ -58,7 +61,22 @@ describe("Claude seat launch telemetry", () => {
     const result = f.read(f.compose(layer === "flag" ? ["--settings", JSON.stringify(renderer)] : []));
     expect(result.statusLine).toEqual(layer === "flag" ? renderer.statusLine : undefined);
     expect(result.hooks).toHaveProperty("SessionStart");
+    expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE]);
     if (filename) expect(fs.readFileSync(filename, "utf8")).toBe(JSON.stringify(renderer));
+  });
+
+  it("conditionally explains an opaque renderer wrapper without inspecting or running it", () => {
+    const f = fixture();
+    const wrapper = path.join(f.configDir, "wrapper.sh"), marker = path.join(f.configDir, "ran");
+    const script = `printf ran > '${marker}'\n`;
+    fs.writeFileSync(wrapper, script);
+    const settings = JSON.stringify({ statusLine: { type: "command", command: `sh '${wrapper}'` } });
+    fs.writeFileSync(path.join(f.configDir, "settings.json"), settings);
+    expect(f.read(f.compose()).statusLine).toBeUndefined();
+    expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE]);
+    expect(fs.readFileSync(path.join(f.configDir, "settings.json"), "utf8")).toBe(settings);
+    expect(fs.readFileSync(wrapper, "utf8")).toBe(script);
+    expect(fs.existsSync(marker)).toBe(false);
   });
 
   it.each(["user", "project", "launch"] as const)("keeps the complete %s renderer for this launch while a sibling uses the project collector", winner => {
@@ -103,6 +121,7 @@ describe("Claude seat launch telemetry", () => {
     const staged = first[first.indexOf("--settings") + 1]!;
     expect(fs.statSync(staged).mode & 0o777).toBe(0o600);
     expect(f.read(first)).toMatchObject({ ...explicit, statusLine: before });
+    expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE]);
     expect(JSON.parse(ownClaudeSettings(staged, f.material)!)).toEqual(explicit);
 
     fs.writeFileSync(source, JSON.stringify({ statusLine: after }));
@@ -111,7 +130,7 @@ describe("Claude seat launch telemetry", () => {
     expect(f.read(resumed)).toMatchObject({ ...explicit, statusLine: after });
     expect(fs.readFileSync(source, "utf8")).toBe(JSON.stringify({ statusLine: after }));
     expect(fs.readFileSync(f.local, "utf8")).toBe(retained);
-    expect(f.warnings).toEqual([]);
+    expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE, CUSTOM_STATUS_LINE_NOTICE]);
   });
 
   it("keeps one runnable fallback after local cleanup and leaves core-provided events to the plugin", () => {
@@ -256,7 +275,7 @@ describe("Claude seat launch telemetry", () => {
     fs.writeFileSync(path.join(f.configDir, "renderer.json"), '{"statusLine":{"type":"command","command":"echo custom"}}');
     fs.symlinkSync("renderer.json", path.join(f.configDir, "settings.json"));
     expect(f.read(f.compose()).statusLine).toBeUndefined();
-    expect(f.warnings).toEqual([]);
+    expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE]);
   });
 
   it.each([true, false])("handles an unreadable worktree root when local settings enabled is %s", localEnabled => {
@@ -287,6 +306,7 @@ describe("Claude seat launch telemetry", () => {
     const f = fixture();
     fs.writeFileSync(path.join(f.configDir, "settings.json"), '{"statusLine":{"type":"command","command":"echo custom"}}');
     expect(f.read(f.compose(["--setting-sources=project,local"])).statusLine.command).toContain(f.collector);
+    expect(f.warnings).toEqual([]);
   });
 
   it("replaces an earlier launch's own collector when the throttle selection changes", () => {
@@ -321,6 +341,7 @@ describe("Claude seat launch telemetry", () => {
           contextUsageDirectory(f.openrigHome), providerUsageDirectory(f.openrigHome))
         : command;
       expect(resumed).toMatchObject({ statusLine: { ...statusLine, command: expected }, env: { EXAMPLE: "kept" } });
+      expect(f.warnings).toEqual(rebase ? [] : [CUSTOM_STATUS_LINE_NOTICE]);
     });
   });
 

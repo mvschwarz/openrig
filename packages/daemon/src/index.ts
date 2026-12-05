@@ -439,7 +439,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 
   // The fresh-DB Codex probe runs inside createDaemon, before the shutdown handlers below exist.
   const disarmStartupSignals = endProbeGroupsOnStartupSignal();
-  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, wakeRecovery, walCheckpointer } = await createDaemon({
+  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer } = await createDaemon({
     dbPath,
     guestActivityPort: guestPort,
     bearerToken: bearer.operatorToken,
@@ -585,7 +585,10 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
       ["event-loop-monitor", () => eventLoopMonitor.stop()],
       ["host-cpu-sampler", () => deps.hostResources?.stop()],
-      ["connections", () => Promise.all(servers.map((srv) => closeHttpServer(srv)))],
+      // HTTP and WebSocket together: an upgraded socket (an open terminal) holds the HTTP server's close until it ends.
+      ["connections", () => Promise.all([...servers.map((srv) => closeHttpServer(srv)), closeWebSocketConnections()])],
+      // Before tmux control closes: each terminal's pipe stops, including one still opening or still detaching.
+      ["terminal-sessions", () => closeTerminalSessions()],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
       ["recorder", async () => {
