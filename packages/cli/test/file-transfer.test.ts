@@ -385,6 +385,8 @@ describe("classifyRsyncResult / runFileCopy", () => {
     const stdout = [
       ">f+++++++++ Total transferred file size: 999 bytes",
       ">f+++++++++ Number of regular files transferred: 99",
+      ">f+++++++++ notes\u2028Total transferred file size: 888 bytes",
+      ">f+++++++++ notes\u2029Number of regular files transferred: 88",
       "Number of regular files transferred: 2",
       "Total transferred file size: 17 bytes",
     ].join("\n");
