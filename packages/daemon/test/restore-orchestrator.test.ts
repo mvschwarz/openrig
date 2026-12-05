@@ -1038,6 +1038,93 @@ describe("RestoreOrchestrator", () => {
     expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
   });
 
+  describe("an explicit relaunch returns to the seat's current conversation when the snapshot predates it", () => {
+    // The fresh launch's own snapshot was never taken (it is best-effort), so the newest automatic snapshot still names the
+    // conversation the fresh launch replaced. A supported stop follows, then `rig launch <rig> <seat>`.
+    function freshLaunchWithoutItsSnapshot(opts?: { token?: string | null; tickAfterStop?: boolean; sibling?: boolean }) {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "worker", role: "worker", runtime: "claude-code" },
+        ...(opts?.sibling ? [{ logicalId: "lead", role: "lead", runtime: "claude-code" }] : []),
+      ], edges: [], resumeType: "claude_id", resumeToken: "before-fresh" });
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const node = original.data.nodes.find(n => n.logicalId === "worker")!;
+      const replaced = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(node.id) as { id: string };
+      db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(node.id);
+      const fresh = sessionRegistry.registerSession(node.id, "r99-fresh", "fresh");
+      sessionRegistry.updateStatus(fresh.id, "running");
+      sessionRegistry.markIntentionallyStopped(fresh.id); // the supported stop
+      // Codex records its id just after a fresh launch returns: here the id lands after the stop, before the relaunch.
+      if (opts?.token !== null) sessionRegistry.updateResumeToken(fresh.id, "claude_id", opts?.token ?? "the-fresh-conversation");
+      if (opts?.tickAfterStop) snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      return { original, periodic, node, replaced, fresh };
+    }
+
+    it("resumes the stopped fresh conversation, not the one the snapshot names", async () => {
+      const { original, periodic } = freshLaunchWithoutItsSnapshot();
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
+      expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("before-fresh");
+    });
+
+    it("resumes it after a periodic snapshot taken while it was stopped", async () => {
+      const { original } = freshLaunchWithoutItsSnapshot({ tickAfterStop: true });
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
+    });
+
+    it("never resumes the older conversation when the current one's id isn't recorded", async () => {
+      const { original } = freshLaunchWithoutItsSnapshot({ token: null });
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      expect(result.launched?.[0]?.error).toMatch(/current session/);
+      expect(claude.resume).not.toHaveBeenCalled();
+    });
+
+    it("keeps a person's explicit snapshot choice", async () => {
+      const { original, periodic } = freshLaunchWithoutItsSnapshot();
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "before-fresh") })
+        .launchSingleNode(original.rigId, "worker", { snapshotId: periodic.id });
+      expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("the-fresh-conversation");
+      expect(result.launched?.[0]?.status).not.toBe("failed");
+    });
+
+    it("keeps cold start's stop for a decision", async () => {
+      const { original } = freshLaunchWithoutItsSnapshot();
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "worker", { requireCurrentOccupant: true });
+      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      expect(claude.resume).not.toHaveBeenCalled();
+    });
+
+    it("leaves a sibling seat as it was", async () => {
+      const { original } = freshLaunchWithoutItsSnapshot({ sibling: true });
+      const lead = original.data.nodes.find(n => n.logicalId === "lead")!;
+      const before = db.prepare("SELECT id, status, resume_token FROM sessions WHERE node_id = ? ORDER BY id").all(lead.id);
+      const claude = mockClaudeResume();
+      await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(db.prepare("SELECT id, status, resume_token FROM sessions WHERE node_id = ? ORDER BY id").all(lead.id)).toEqual(before);
+      expect(vi.mocked(claude.resume).mock.calls).toHaveLength(1);
+    });
+
+    it("keeps a seat's relaunch_fresh policy", async () => {
+      const { original, node } = freshLaunchWithoutItsSnapshot();
+      db.prepare("UPDATE nodes SET restore_policy = 'relaunch_fresh' WHERE id = ?").run(node.id);
+      const claude = mockClaudeResume();
+      await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "worker");
+      expect(claude.resume).not.toHaveBeenCalled();
+    });
+  });
+
   it("#1822 passes the carried source to a pod-aware runtime adapter", async () => {
     const { StubRuntimeAdapter } = await import("../src/adapters/stub-runtime-adapter.js");
     const rig = rigRepo.createRig("carried-pod");
