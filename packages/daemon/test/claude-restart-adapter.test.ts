@@ -99,6 +99,22 @@ describe("buildRestartCommand, classic launch", () => {
     expect((await run(true)).out).toBe("/seat/plugin|--model");
   });
 
+  // #3245: the kept arguments can predate the setting, so the relaunch adds the seat's skill reads, once, before --resume.
+  it("allows reading the seat's skill list and skills with --allowedTools, with the setting off only, without repeating a carried rule", async () => {
+    const reads = { files: ["/home/seat/catalog.md"], trees: ["/home/seat/plugin/skills"] };
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {}, sideloadOffReads: () => reads });
+    const build = async (claudeSideload: boolean, args: string[]) => {
+      const built = await adapter.buildRestartCommand(binding({ claudeSideload }), { resumeToken: TOKEN, executable: CLAUDE, args, configDir: null });
+      if (!built.ok) throw new Error(built.error);
+      return built.core;
+    };
+    expect(await build(false, ["--model", "opus"])).toContain(
+      `'--model' 'opus' '--allowedTools' 'Read(//home/seat/catalog.md)' 'Read(//home/seat/plugin/skills/**)' '--resume' '${TOKEN}'`);
+    expect(await build(true, ["--model", "opus"])).not.toContain("--allowedTools");
+    const carried = await build(false, ["--allowedTools", "Read(//home/seat/catalog.md)", "Read(//home/seat/plugin/skills/**)"]);
+    expect(carried.match(/--allowedTools/g)).toHaveLength(1);
+  });
+
   it("runs through the seat's launch wrapper, resolved on the seat's PATH", async () => {
     const tmux = mockTmux();
     const { bin, environment } = launchEnvironment(tmux);

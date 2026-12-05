@@ -521,7 +521,11 @@ it.each([
   granted(argvOf(f.commands.at(-1)!));
   const resume = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, claudeManagedLaunch: f.claudeManagedLaunch, sideloadOffReads: () => reads });
   vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
-  await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "acceptEdits", "node", undefined, undefined, false, true,
+  // Only the resume's own command is checked, not the launch's above.
+  f.commands.length = 0;
+  const resumed = await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "acceptEdits", "node", undefined, undefined, false, true,
     undefined, undefined, undefined, undefined, "/native/claude", undefined, undefined, continuation, undefined, undefined, false);
-  granted(argvOf(f.commands.at(-1)!));
+  expect(resumed.ok, JSON.stringify(resumed)).toBe(true);
+  expect(f.commands).toHaveLength(1);
+  granted(argvOf(f.commands[0]!));
 });

@@ -7,7 +7,7 @@ import {
   CLAUDE_PLUGIN_DIRS_ENV, claudeManagedSettingsPath, persistedActivityHooksSelected, sideloadOffExtraSkillsRoots, sideloadOffSkillReads, claudeSideloadEnabled, claudeSideloadOffNotes, claudeSideloadPolicyFile, seatPluginEnv,
 } from "../src/domain/claude-core-plugin-env.js";
 import { prepareSeatLaunchAdditions, seatLaunchAdditionsForLaunch, seatLaunchAdditionsReport } from "../src/domain/seat-launch-additions.js";
-import { ensureSeatSkillPlugin, seatSkillPaths, writeSeatSkillCatalog, writeSeatSkillRouter } from "../src/domain/seat-skill-storage.js";
+import { claudeSeatSkillPathsForNode, ensureSeatSkillPlugin, seatSkillPaths, writeSeatSkillCatalog, writeSeatSkillRouter } from "../src/domain/seat-skill-storage.js";
 
 // #3245: a Claude login whose managed settings set disableSideloadFlags refuses CLAUDE_CODE_PLUGIN_DIRS, so no Claude seat
 // starts. With launch.claude_sideload off, a Claude seat starts without OpenRig's plugin folders, gets its skills as a list
@@ -102,6 +102,18 @@ describe("what a seat reads by path when the setting is off", () => {
       expect(sideloadOffSkillReads(node, db, false, seat, plugins)).toEqual({ files: [seat.catalogPath], trees: [seat.skillsRoot, join(core, "skills")] });
       expect(sideloadOffSkillReads({ id: "other", runtime: "claude-code" }, db, false, seat, plugins)).toEqual({ files: [seat.catalogPath], trees: [seat.skillsRoot] });
       expect(sideloadOffSkillReads({ ...node, runtime: "codex" }, db, false, seat, plugins)).toEqual({ files: [], trees: [] });
+    } finally { db.close(); }
+  });
+
+  it("is the seat's Claude storage, though its row still names Codex (a switch's staged Claude successor)", () => {
+    const db = new Database(":memory:");
+    try {
+      db.exec("CREATE TABLE nodes(id TEXT, rig_id TEXT, logical_id TEXT, runtime TEXT)");
+      db.prepare("INSERT INTO nodes VALUES ('node', 'rig', 'dev.impl', 'codex')").run();
+      const claude = seatSkillPaths({ rigId: "rig", logicalId: "dev.impl", runtime: "claude-code" });
+      expect(claudeSeatSkillPathsForNode(db, "node")).toEqual(claude);
+      expect(claude.catalogPath).not.toBe(seatSkillPaths({ rigId: "rig", logicalId: "dev.impl", runtime: "codex" }).catalogPath);
+      expect(claudeSeatSkillPathsForNode(db, "gone")).toBeUndefined();
     } finally { db.close(); }
   });
 });

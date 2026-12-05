@@ -20,6 +20,9 @@ export type ClaudeLaunchTelemetry = (input: {
   warnings: string[];
   /** #3766: leave the project's shared settings as they are (an in-place restart, whose running Claude may still read them). */
   keepProjectSettings?: boolean;
+  /** #3245: false when this launch runs with launch.claude_sideload off, so it loads no openrig-core whatever the session's
+   *  CLAUDE_CODE_PLUGIN_DIRS still names (an in-place restart reads it before the respawn removes it). */
+  claudeSideload?: boolean;
 }) => Promise<string[]>;
 
 type Settings = Record<string, unknown>;

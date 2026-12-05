@@ -569,6 +569,32 @@ describe("rig seat restart --keep-conversation, Claude: nothing to change", () =
     expect(w.events()).toEqual([]);
   });
 
+  // #3245: with launch.claude_sideload off, what the relaunch leaves off is a change; nothing left off stays a no-op.
+  it("with launch.claude_sideload off, a plugin-backed option or CLAUDE_CODE_PLUGIN_DIRS the running Claude has is a change", async () => {
+    vi.stubEnv("OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "false");
+    try {
+      const agent = world({ launchRecord: {}, seatEnv: {}, runningOptions: ["--agent", "openrig:reviewer", "--model", "opus", "--permission-mode", "auto"] });
+      expect(await planThenRun(agent)).toMatchObject({ outcome: "restarted",
+        change: { applies: true, reasons: ["launch.claude_sideload is off: the relaunch leaves off --agent"] } });
+      const env = world({ launchRecord: {}, seatEnv: { CLAUDE_CODE_PLUGIN_DIRS: "/plugins/openrig-core" } });
+      expect(await planThenRun(env)).toMatchObject({ outcome: "restarted",
+        change: { applies: true, reasons: ["launch.claude_sideload is off: the relaunch leaves off the running Claude's CLAUDE_CODE_PLUGIN_DIRS"] } });
+      const unread = world({ launchRecord: {}, seatEnv: null });
+      expect(await planThenRun(unread)).toMatchObject({ outcome: "restarted", change: { applies: true, unknown: [expect.stringContaining("CLAUDE_CODE_PLUGIN_DIRS")] } });
+      expect(await planThenRun(world({ launchRecord: {}, seatEnv: {} }))).toMatchObject({ outcome: "nothing_to_change", change: { applies: false, reasons: [], unknown: [] } });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("a plan shown before launch.claude_sideload changed is refused, though the arguments are the same", async () => {
+    const w = world({ launchRecord: {}, seatEnv: {} });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    vi.stubEnv("OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "false");
+    try {
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint, restartAnyway: true })).toMatchObject({ ok: false, code: "plan_changed" });
+      expect(effects(w.calls)).toEqual([]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("--restart-anyway restarts a conclusive no-op", async () => {
     const w = world({ launchRecord: {} });
     const result = await planThenRun(w, { restartAnyway: true });

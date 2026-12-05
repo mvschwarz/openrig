@@ -1,7 +1,7 @@
 import { HookBridge } from "./domain/hook-bridge.js";
 import { durableNodeExecutable } from "./domain/durable-node-executable.js";
 import { ompSeatLocation } from "./domain/omp-seat-location.js";
-import { seatSkillPathsForNode } from "./domain/seat-skill-storage.js";
+import { claudeSeatSkillPathsForNode, seatSkillPathsForNode } from "./domain/seat-skill-storage.js";
 import { beginStartupPhase, recordStartupPhase } from "./domain/startup-phase-timing.js";
 import { RunnerChannel } from "./domain/runner-channel.js";
 import { ActivityGrantStore } from "./domain/activity-grants.js";
@@ -997,7 +997,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       input.warnings.push("OpenRig could not load the selected activity hooks and kept the existing hooks.");
       events = undefined;
     }
-    if (events?.length && corePlugin) {
+    // #3245: a launch with launch.claude_sideload off loads no openrig-core, so its relay events stay OpenRig's own.
+    if (events?.length && corePlugin && input.claudeSideload !== false) {
       const pluginFlag = "--plugin-dir";
       const flagDirs = input.args.flatMap((arg, index) => arg.startsWith(`${pluginFlag}=`) ? [arg.slice(pluginFlag.length + 1)]
         : arg === pluginFlag && input.args[index + 1] !== undefined ? [input.args[index + 1]!] : []);
@@ -1038,9 +1039,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         workspaceRoot: root("workspace.root"), topologyRoot: root("topology.root"), contextRoot: root("context.root") };
     } catch { return null; }
   };
-  // #3245: a Claude seat with launch.claude_sideload off reads its skills by path, so each launch allows those reads.
+  // #3245: a Claude seat with launch.claude_sideload off reads its skills by path, so each launch allows those reads. They
+  // are the Claude storage's: a switch's staged Claude successor launches while the seat's row still names its old runtime.
   const sideloadOffReads = (nodeId: string) => sideloadOffSkillReads(
-    { id: nodeId, runtime: "claude-code" }, db, false, seatSkillPathsForNode(db, nodeId));
+    { id: nodeId, runtime: "claude-code" }, db, false, claudeSeatSkillPathsForNode(db, nodeId));
   const claudeResume = new ClaudeResumeAdapter(tmuxAdapter, { claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,
     hookBridgeLaunch: (nodeId, executable) => hookBridge.launchWanted(nodeId, executable),
     launchTelemetry: claudeLaunchTelemetry, sideloadOffReads });

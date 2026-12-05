@@ -185,3 +185,10 @@ export function managedRestoreReadRules(context: RestoreReadContext): string[] {
   }
   return [...new Set(files.map(file => `Read(/${file})`))];
 }
+
+/** #3245: only the skill reads of a seat with launch.claude_sideload off (`sideloadOffSkillReads`), as Read rules: what an
+ *  in-place restart, which keeps the running Claude's other arguments, adds with --allowedTools. */
+export function sideloadOffSkillReadRules(reads: { files: string[]; trees: string[] }): string[] {
+  return [...new Set([...reads.files.flatMap(file => spellings(file)), ...reads.trees.flatMap(tree => spellings(tree).map(dir => `${dir}/**`))]
+    .map(file => `Read(/${file})`))];
+}

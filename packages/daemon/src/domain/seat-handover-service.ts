@@ -39,7 +39,7 @@ import { AppliedLaunchObservationStore } from "./applied-launch-observation-stor
 import { findOtherSessionOwner } from "./session-owner.js";
 import { heldMessagesNotice } from "./outbox-handler.js";
 import { claudeSideloadEnabled, claudeSideloadOffNotes, persistedActivityHooksSelected, seatCodexCorePluginDir, seatCorePluginDir, seatCorePluginSelection, seatPluginEnv } from "./claude-core-plugin-env.js";
-import { retireSeatCoreSkillCopiesForNode, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog } from "./seat-skill-storage.js";
+import { retireSeatCoreSkillCopiesForNode, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, writeSeatSkillRouter } from "./seat-skill-storage.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { inspectStartupStagedText, startupNoInputLine, startupOwnCollapsedPaste, STARTUP_UNCONFIRMED_REASON } from "./startup-submission-evidence.js";
 import { abandonOpenHandoverAttempt, closeHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt, type SeatHandoverAttempt } from "./seat-handover-attempts.js";
@@ -1395,8 +1395,13 @@ export class SeatHandoverService {
     if (!paths) return [];
     try {
       const coreDir = seatCorePluginSelection(node, this.db, undefined, this.pluginsDir);
-      const catalog = writeSeatSkillCatalog(paths, { claudeWithoutPlugin: true, extraSkillsRoots: coreDir ? [nodePath.join(coreDir, "skills")] : [], coreNotLoaded: !!coreDir });
-      return catalog.count > 0 || catalog.reason === "edited" ? [{ absolutePath: catalog.path, required: false, present: true, role: false }] : [];
+      const extraSkillsRoots = coreDir ? [nodePath.join(coreDir, "skills")] : [];
+      // The router the successor reads as a file lists the same skills, as a start writes it (an edited one is kept).
+      try { writeSeatSkillRouter(paths, { claudeWithoutPlugin: true, extraSkillsRoots }); } catch { /* the catalog still goes */ }
+      const catalog = writeSeatSkillCatalog(paths, { claudeWithoutPlugin: true, extraSkillsRoots, coreNotLoaded: !!coreDir });
+      // A linked catalog isn't read through its link, so it isn't sent.
+      return catalog.reason !== "linked" && (catalog.count > 0 || catalog.reason === "edited")
+        ? [{ absolutePath: catalog.path, required: false, present: true, role: false }] : [];
     } catch { return []; }
   }
 

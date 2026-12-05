@@ -169,6 +169,8 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   const notRun: string[] = [];
   const preLaunch: ResolvedStartupFile[] = [];
   const postLaunch: ResolvedStartupFile[] = [];
+  // Set by `prepare` when the catalog's path runs through a link: it isn't read through it, so it isn't sent.
+  let catalogLinked = false;
   // A community harness places no startup files (its docs say so), so `send_text` material is not queued for delivery to
   // one: the successor would read a contract the harness was never meant to take. The identity line still goes in the
   // handover itself, which is what the seat needs.
@@ -198,6 +200,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
     settings, dropped, resolvedSpec, plan, files, actions, seatSkills, pluginPaths, claudeSideload: input.claudeSideload, notRun, warnings,
     get firstTurn() {
       const texts = postLaunch.flatMap((file) => {
+        if (catalogLinked && file.absolutePath === seatSkills.catalogPath) return [];
         try { return [`--- Seat material: ${file.path} ---\n${fsOps.readFile(file.absolutePath)}`]; }
         catch { return []; }
       });
@@ -248,6 +251,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
           ? { claudeWithoutPlugin: true, extraSkillsRoots: coreDir ? [nodePath.join(coreDir, "skills")] : [], coreNotLoaded: !!coreDir } : undefined;
         const catalog = writeSeatSkillCatalog(seatSkills, sideloadOff);
         if (catalog.kept) notes.push(seatCatalogKeptNote(catalog));
+        catalogLinked = catalog.reason === "linked";
         // The router the seat reads as a file lists the same skills, as a start writes it.
         if (sideloadOff) {
           try {

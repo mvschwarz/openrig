@@ -72,14 +72,18 @@ if (process.argv.includes("--version")) {
       execFileSync("/bin/sh", ["-c", command], { cwd, timeout: 5000, env: { HOME: root, FIXTURE_SETTINGS: settingsOutput } });
       return { ok: true };
     });
-    const launch = async () => {
-      expect(await adapter.launchHarness(binding, { name: "worker" })).toMatchObject({ ok: true });
+    const launch = async (launched: typeof binding & { claudeSideload?: boolean } = binding) => {
+      expect(await adapter.launchHarness(launched, { name: "worker" })).toMatchObject({ ok: true });
       expect(existsSync(join(cwd, ".claude", "settings.local.json"))).toBe(false);
       return relayCounts(JSON.parse(readFileSync(settingsOutput, "utf8")));
     };
     expect(await launch()).toEqual({});
     declared = other;
     expect(await launch()).toEqual(plugin);
+    // #3245: a launch with launch.claude_sideload off loads no core plugin, whatever the session still names (an in-place
+    // restart reads it before its respawn removes it), so it keeps OpenRig's own relay.
+    declared = alias;
+    expect(await launch({ ...binding, claudeSideload: false })).toEqual(plugin);
   } finally {
     eventLoopMonitor.stop();
     db.close();

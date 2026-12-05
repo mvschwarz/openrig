@@ -67,15 +67,18 @@ exits 0 before running anything unless OpenRig gave that seat `OPENRIG_SEAT_PROJ
 `OPENRIG_NODE`.
 
 **Under managed `disableSideloadFlags`.** Claude Code refuses `CLAUDE_CODE_PLUGIN_DIRS` at startup when its managed settings
-set `disableSideloadFlags`, so no Claude seat starts. `rig config set launch.claude_sideload false` (default `true`) launches
+set `disableSideloadFlags`, so a Claude seat that gets it (any seat with `openrig-core`, its own skill plugin or a
+`plugin_dirs` entry) doesn't start. `rig config set launch.claude_sideload false` (default `true`) launches
 Claude seats without the variable on every path above. Such a seat doesn't load `openrig-core`, so these hooks don't run
-there, and its activity reports come only from the `claude_activity_hooks` copy in its `settings.local.json`. Its skills,
+there, and its activity reports come only from the `claude_activity_hooks` copy in its `settings.local.json`, when its
+profile selects `claude_activity_hooks`; otherwise it reports no activity. Its skills,
 `openrig-core`'s included, are sent once it's ready as a list of files to read, as a Codex seat's are, and that list tells
 the agent `openrig-core`'s hooks don't run when the seat selected it; no list is sent at
 launch when it keeps none, and a native resume sends none (its result names where the list is). Its router lists the same
 files and says it is a file to read, not an installed skill. `rig skill loadout --seat <seat> --apply` sends a changed list
 to the running seat, an empty one included. Each launch's `--settings` allows reading that list, the seat's own skills and
-`openrig-core`'s, beside the restore reads, and nothing else. A plugin-backed `agent_file`, `plugin_dirs` and a
+`openrig-core`'s, beside the restore reads, and nothing else; a relaunch that keeps the running Claude's arguments adds
+those reads with `--allowedTools`. A plugin-backed `agent_file`, `plugin_dirs` and a
 `CLAUDE_CODE_PLUGIN_DIRS` in the seat's `env:` are left out, and a relaunch that keeps the running Claude's arguments (a
 token-only `rig provider switch`, `rig seat restart <seat> --keep-conversation`) leaves out their `--agent openrig:<name>`,
 `--plugin-dir` and `--plugin-url`. Each launch names what the seat asked for and didn't get. When

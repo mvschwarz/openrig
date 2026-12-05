@@ -534,7 +534,9 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
   function restoreHarness(entries: unknown[], memberEnv?: Record<string, string>, opts: { fresh?: boolean; files?: unknown[]; realFs?: boolean;
     seatSkillSelection?: RestoreOrchestratorDeps["seatSkillSelection"]; armContinuity?: RestoreOrchestratorDeps["armContinuity"];
     /** The seat's saved folder, and a restore's `--cwd` for this run. */
-    cwd?: string; cwdOverride?: string } = {}) {
+    cwd?: string; cwdOverride?: string;
+    /** A seat in no pod: its restore resumes through the legacy path, before startup runs with no resume token. */
+    legacy?: boolean } = {}) {
     const { pluginsDir } = vendoredPlugins(root);
     const db = createFullTestDb(); dbs.push(db);
     const rigRepo = new RigRepository(db);
@@ -545,7 +547,7 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
     const rig = rigRepo.createRig("restore-test");
     db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("restore-pod", rig.id, "Test");
-    const node = rigRepo.addNode(rig.id, "test.c", { runtime: "claude-code", podId: "restore-pod", ...(memberEnv ? { env: memberEnv } : {}),
+    const node = rigRepo.addNode(rig.id, "test.c", { runtime: "claude-code", ...(opts.legacy ? {} : { podId: "restore-pod" }), ...(memberEnv ? { env: memberEnv } : {}),
       ...(opts.cwd ? { cwd: opts.cwd } : {}) });
     const name = "test-c@restore-test";
     const token = "00000000-0000-4000-8000-000000000006";
@@ -589,7 +591,12 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
             : { exists: () => false, readFile: () => "", writeFile: () => {}, mkdirp: () => {}, copyFile: () => {} } });
         const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, sessionEnv: { OPENRIG_HOME: "/state" }, pluginsDir });
         const restore = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
-          checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume: new ClaudeResumeAdapter(tmux),
+          checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume: (() => {
+            const resume = new ClaudeResumeAdapter(tmux);
+            // The legacy path's own resume isn't what's under test: it reports the conversation resumed.
+            if (opts.legacy) vi.spyOn(resume, "resume").mockResolvedValue({ ok: true } as Awaited<ReturnType<ClaudeResumeAdapter["resume"]>>);
+            return resume;
+          })(),
           codexResume: new CodexResumeAdapter(tmux), listProcesses, ...(opts.seatSkillSelection ? { seatSkillSelection: opts.seatSkillSelection } : {}),
           ...(opts.armContinuity ? { armContinuity: opts.armContinuity } : {}) });
         const project = adapter.project.bind(adapter);
@@ -796,6 +803,39 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     expect(JSON.stringify(result)).toContain(`claude_sideload_off: the resumed conversation isn't sent this seat's skill list; it's in ${seat.catalogPath}`);
     expect(readFileSync(seat.catalogPath, "utf8")).toContain("These are files to read, not Claude Code skills");
     expect(JSON.stringify(vi.mocked(h.tmux.sendText).mock.calls)).not.toContain("files to read");
+  }, 30_000);
+
+  it("#3245 fresh restore with launch.claude_sideload off sends no skill list whose path is a link out of the seat's storage", async () => {
+    const h = restoreHarness([], undefined, { fresh: true, realFs: true });
+    const seat = seatSkillPaths({ rigId: h.rigId, logicalId: "test.c", runtime: "claude-code" });
+    ensureSeatSkillPlugin(seat);
+    const body = "---\nname: review\ndescription: Use to review a change.\n---\n\nReview it.\n";
+    const src = join(root, "src-review", "review", "SKILL.md"), file = join(seat.skillsRoot, "review", "SKILL.md");
+    for (const path of [src, file]) { mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, body); }
+    recordSeatSkillWrite(seat.skillsRoot, file, src, body);
+    const outside = join(root, "outside-secret.md");
+    writeFileSync(outside, "not the seat's to send\n");
+    symlinkSync(outside, seat.catalogPath);
+    const result = await sideloadOff(() => h.run());
+    expect(JSON.stringify(result)).toContain(`seat_catalog_refused: ${seat.catalogPath}`);
+    const sent = JSON.stringify([...vi.mocked(h.tmux.sendText).mock.calls, ...vi.mocked(h.tmux.sendShellCommand).mock.calls]);
+    expect(sent).not.toContain("not the seat's to send");
+    expect(sent).not.toContain(seat.catalogPath);
+  }, 30_000);
+
+  it("#3245 legacy restore (native resume, no pod) with launch.claude_sideload off types nothing into the conversation either", async () => {
+    const h = restoreHarness([], undefined, { realFs: true, legacy: true });
+    const seat = seatSkillPaths({ rigId: h.rigId, logicalId: "test.c", runtime: "claude-code" });
+    ensureSeatSkillPlugin(seat);
+    const body = "---\nname: review\ndescription: Use to review a change.\n---\n\nReview it.\n";
+    const src = join(root, "src-review", "review", "SKILL.md"), file = join(seat.skillsRoot, "review", "SKILL.md");
+    for (const path of [src, file]) { mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, body); }
+    recordSeatSkillWrite(seat.skillsRoot, file, src, body);
+    const result = await sideloadOff(() => h.run());
+    // The fixture's pane fails the restore's process check afterwards; startup has run by then.
+    expect(JSON.stringify(result)).toContain("Exact native session resumed");
+    expect(JSON.stringify(result)).toContain(`claude_sideload_off: the resumed conversation isn't sent this seat's skill list; it's in ${seat.catalogPath}`);
+    expect(JSON.stringify([...vi.mocked(h.tmux.sendText).mock.calls, ...vi.mocked(h.tmux.sendShellCommand).mock.calls])).not.toContain("files to read");
   }, 30_000);
 
   it("#3245 fresh restore with the setting on sends no skill list: the seat loads its skills from its plugin", async () => {
@@ -1026,6 +1066,21 @@ describe("handover successor, on a real tmux server", () => {
       expect(readFileSync(catalogPath, "utf8")).toContain(`Read before you use it: \`${coreSkill}\``);
       expect(readFileSync(catalogPath, "utf8")).toContain("OpenRig's openrig-core plugin isn't loaded in this session (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run here.");
       expect(pane).toContain(catalogPath);
+    } finally {
+      rmSync(join(vendored, "skills"), { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  it.runIf(available)("#3245: rewrites the router a predecessor started with the setting on, so the successor reads it as a file", async () => {
+    const { vendored } = vendoredPlugins(scratch);
+    const coreSkill = join(vendored, "skills", "refocusing", "SKILL.md");
+    mkdirSync(dirname(coreSkill), { recursive: true });
+    writeFileSync(coreSkill, "---\nname: refocusing\ndescription: Use when a long-running agent may have lost the outcome.\n---\n\nRefocus.\n");
+    try {
+      await successorEnviron("coreplug-router", ["vendored"], true, undefined, sideloadOff);
+      const router = join(dirname(lastHandover!.catalogPath), "plugin", "skills", "openrig-seat-router", "SKILL.md");
+      expect(readFileSync(router, "utf8")).toContain("This file and the skills it lists are files to read, not Claude Code skills");
+      expect(readFileSync(router, "utf8")).toContain(coreSkill);
     } finally {
       rmSync(join(vendored, "skills"), { recursive: true, force: true });
     }

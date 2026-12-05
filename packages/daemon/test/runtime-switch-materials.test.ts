@@ -2,7 +2,7 @@
 // The spec here declares a Claude model on its profile and Codex defaults, so each direction shows which applies and
 // which is dropped (P5: a default declared for the source runtime doesn't reach the target).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import type Database from "better-sqlite3";
@@ -105,6 +105,33 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
       { setting: "effort (agent spec, spec defaults, declared for codex)", value: "high" },
     ]));
     expect(materials.resolvedSpec?.name).toBe("impl");
+  });
+
+  // #3245: a catalog whose path runs through a link isn't read through it, so the successor's first turn doesn't carry it.
+  it.each([true, false])("a Claude target with launch.claude_sideload off sends its skill list in the first turn, unless its path is a link out (%s)", async (linked) => {
+    const node = seat("codex");
+    const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: false, runtime: "claude-code",
+      explicit: {}, saved: savedContext(node, "codex"), openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
+    const target = seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "claude-code" }, home);
+    // The adapter, stubbed here, projects the seat's skills; one is already in its storage.
+    mkdirSync(nodePath.join(target.skillsRoot, "review"), { recursive: true });
+    writeFileSync(nodePath.join(target.skillsRoot, "review", "SKILL.md"), "---\nname: review\ndescription: Use when reviewing.\n---\n# Review\n");
+    const outside = nodePath.join(tmp, "outside.md");
+    if (linked) {
+      writeFileSync(outside, "not the seat's to send\n");
+      mkdirSync(target.root, { recursive: true });
+      symlinkSync(outside, target.catalogPath);
+    }
+    const adapter = { project: async () => ({ projected: [], skipped: [], failed: [], warnings: [] }), deliverStartup: async () => ({ delivered: 0, failed: [] }) };
+    const notes = await materials.prepare({ nodeId: node.id, cwd: node.cwd, tmuxSession: "openrig-switch-staged", ...materials.bindingAdditions() } as NodeBinding, adapter as never);
+    if (linked) {
+      expect(notes).toContain(`seat_catalog_refused: ${target.catalogPath} is not inside this seat's storage (a link on the way); nothing was written there`);
+      expect(materials.firstTurn).not.toContain("not the seat's to send");
+      expect(materials.firstTurn).not.toContain("openrig-seat-skills.md");
+    } else {
+      expect(materials.firstTurn).toContain("--- Seat material: openrig-seat-skills.md ---");
+      expect(materials.firstTurn).toContain("These are files to read, not Claude Code skills");
+    }
   });
 
   it("Claude Code to Codex: the spec's Codex defaults apply, and its Claude model is dropped and named", () => {

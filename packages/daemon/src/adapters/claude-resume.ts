@@ -165,7 +165,7 @@ export class ClaudeResumeAdapter {
     const transportSettings = async (args: string[]) => transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
       args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName,
       configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
-      executable: managed?.executable ?? executable, warnings: tokenWarnings,
+      executable: managed?.executable ?? executable, warnings: tokenWarnings, ...(claudeSideload === false ? { claudeSideload: false } : {}),
     }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);

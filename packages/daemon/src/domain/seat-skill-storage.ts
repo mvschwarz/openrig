@@ -297,6 +297,17 @@ export function rehydrateSeatSkills(paths: SeatSkillPaths): SeatSkillRehydration
   return out;
 }
 
+/** #3245: where this seat's Claude storage is, whatever runtime its row names now: a switch's staged Claude successor
+ *  launches while the row still names the runtime it leaves. Undefined for a node that isn't there. */
+export function claudeSeatSkillPathsForNode(db: { prepare(sql: string): { get(...params: unknown[]): unknown } }, nodeId: string): SeatSkillPaths | undefined {
+  try {
+    const row = db.prepare("SELECT rig_id, logical_id FROM nodes WHERE id = ?").get(nodeId) as { rig_id: string; logical_id: string } | undefined;
+    return row ? seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: "claude-code" }) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The storage of a seat that uses it (a Claude seat with its plugin, a Codex seat with its catalog), from its node
  *  record, or undefined (no storage: the project, as before). */
 export function seatSkillPathsForNode(

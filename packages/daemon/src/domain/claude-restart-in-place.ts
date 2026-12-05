@@ -695,6 +695,13 @@ export class ClaudeInPlaceRestart {
     for (const setting of composed.settings) {
       if (setting.result === "set" || setting.result === "cleared") reasons.push(`${setting.name}: ${setting.detail}`);
     }
+    // #3245: with launch.claude_sideload off, what the relaunch leaves off that the running Claude has is a change too.
+    if (!sideload) {
+      if (captured !== kept) reasons.push(`launch.claude_sideload is off: the relaunch leaves off ${captured.dropped?.filter((flag) => !kept.dropped?.includes(flag)).join(", ")}`);
+      const env = await this.io.readEnvironment(process.pid).catch(() => null);
+      if (!env) unknown.push(`whether the running Claude has ${CLAUDE_PLUGIN_DIRS_ENV} (its environment couldn't be read), which the relaunch leaves off with launch.claude_sideload off`);
+      else if (env[CLAUDE_PLUGIN_DIRS_ENV] !== undefined) reasons.push(`launch.claude_sideload is off: the relaunch leaves off the running Claude's ${CLAUDE_PLUGIN_DIRS_ENV}`);
+    }
     const applies = reasons.length > 0 || unknown.length > 0;
 
     const options = composed.args.filter((arg) => arg.startsWith("-")).map((arg) => arg.split("=", 1)[0]!);
@@ -724,6 +731,8 @@ export class ClaudeInPlaceRestart {
       // What the run applies besides the arguments: the seat's token reference, the permission selection that picks the
       // managed or classic launch, and the shell a wrapped relaunch runs in.
       auth: auth ? [auth.label, auth.kind, auth.tokenFile] : null, permission: [binding.permissionMode ?? null, binding.launchPosture ?? null], launchShell: launchShell ?? null,
+      // #3245: the setting decides the relaunch's options and environment, whatever its arguments.
+      sideload,
     });
     if (!targetVersion) couldNotSee.push(`the target's version (${launcher.target} --version)`);
     if (!executablePath) couldNotSee.push("the running Claude's executable file (the OS didn't name it)");

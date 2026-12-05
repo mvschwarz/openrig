@@ -1,5 +1,5 @@
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
-import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, withAllowedRules } from "../domain/claude-continuation-launch.js";
+import { compactionPacketLaunchEnv, managedRestoreReadRules, sideloadOffSkillReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { operationalLaunchArgs } from "./kernel-authority.js";
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
@@ -583,6 +583,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       args, nodeId: binding.nodeId, cwd: binding.cwd, session: opts.name, paneSession: binding.tmuxSession!,
       configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined,
       executable: managed?.executable ?? binding.claudeExecutable, activitySelected: binding.claudeActivitySelected, warnings: tokenWarnings,
+      ...(binding.claudeSideload === false ? { claudeSideload: false } : {}),
     }) ?? args, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
     const restoreContext = (nativeSessionId: string) => ({
       openrigHome: this.stateDir, session: opts.name, cwd: binding.cwd, nativeSessionId, ...(this.restoreReadPolicy?.() ?? {}),
@@ -749,7 +750,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
     const warnings: string[] = [];
     const settingsSeat = { openrigHome: this.stateDir, session: binding.tmuxSession };
-    let composed: string[] = [...opts.args, "--resume", opts.resumeToken];
+    // #3245: with launch.claude_sideload off the relaunch reads its skills by path; the kept arguments may predate that.
+    const skillRules = binding.claudeSideload === false && this.sideloadOffReads ? sideloadOffSkillReadRules(this.sideloadOffReads(binding.nodeId)) : [];
+    let composed: string[] = [...withAllowedRules(opts.args, skillRules), "--resume", opts.resumeToken];
     const packetEnv = compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken });
     // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)
     // and activity hooks are composed into this launch's own settings, and an earlier launch's are replaced. The project's
@@ -757,7 +760,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (this.launchTelemetry && binding.cwd) {
       composed = await this.launchTelemetry({ args: composed, nodeId: binding.nodeId, cwd: binding.cwd, session: binding.tmuxSession,
         paneSession: binding.tmuxSession, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
-        warnings, keepProjectSettings: true });
+        warnings, keepProjectSettings: true, ...(binding.claudeSideload === false ? { claudeSideload: false } : {}) });
     }
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, [...opts.args, ...(opts.liveArgs ?? [])]);
     if (binding.permissionMode !== undefined) {

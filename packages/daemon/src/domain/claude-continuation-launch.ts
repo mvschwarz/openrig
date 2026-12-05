@@ -275,13 +275,18 @@ export function resumedClaudeArguments(launch: ClaudeContinuationLaunch | undefi
   // --allowedTools rules to the ones in --settings, whether inline or a file, where a second --settings would replace the
   // first (2.1.330). The flag takes several values, so it goes just before --resume. A Claude that was itself continued
   // already carries them in its captured --allowedTools, so only the missing ones are added: argv doesn't grow each time.
+  return [...withAllowedRules(args, restoreReads), "--resume", conversation];
+}
+
+/** `args` with the `rules` they don't already carry in an --allowedTools, added in one more --allowedTools at the end. */
+export function withAllowedRules(args: readonly string[], rules: readonly string[]): string[] {
   const carried = new Set<string>();
   args.forEach((arg, at) => {
     if (arg.startsWith("--allowedTools=") || arg.startsWith("--allowed-tools=")) carried.add(arg.slice(arg.indexOf("=") + 1));
     else if (arg === "--allowedTools" || arg === "--allowed-tools") for (let n = at + 1; n < args.length && !args[n]!.startsWith("-"); n++) carried.add(args[n]!);
   });
-  const missing = restoreReads.filter(rule => !carried.has(rule));
-  return [...args, ...(missing.length ? ["--allowedTools", ...missing] : []), "--resume", conversation];
+  const missing = rules.filter(rule => !carried.has(rule));
+  return [...args, ...(missing.length ? ["--allowedTools", ...missing] : [])];
 }
 
 export function continuationPermission(launch: ClaudeContinuationLaunch): string {

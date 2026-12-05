@@ -71,7 +71,8 @@ export function startupProofHeldBackWarning(reason: string | undefined): string 
 }
 
 type PendingForkContext = { parentToken: string; isRestore: boolean };
-export type PendingStartupContext = { eventSeq: number } & (
+/** `claudeSideload`: launch.claude_sideload as the launch read it (#3245); absent in an event from before it was recorded. */
+export type PendingStartupContext = { eventSeq: number; claudeSideload?: boolean } & (
   | { mode: "fresh"; guidanceLaunchInstructions?: true }
   | ({ mode: "fork" } & PendingForkContext)
 );
@@ -82,12 +83,13 @@ export function readPendingStartupContext(db: Database.Database, nodeId: string,
   if (!row) return null;
   const event = JSON.parse(row.payload);
   if (event.type !== "node.startup_failed" || event.sessionId !== sessionId) return null;
+  const sideload = typeof event.claudeSideload === "boolean" ? { claudeSideload: event.claudeSideload as boolean } : {};
   if (event.freshContextPending === true) {
-    return { eventSeq: row.seq, mode: "fresh", ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}) };
+    return { eventSeq: row.seq, mode: "fresh", ...sideload, ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}) };
   }
   const fork = event.forkContextPending;
   if (typeof fork?.parentToken === "string" && fork.parentToken.trim() && typeof fork.isRestore === "boolean") {
-    return { eventSeq: row.seq, mode: "fork", parentToken: fork.parentToken, isRestore: fork.isRestore };
+    return { eventSeq: row.seq, mode: "fork", ...sideload, parentToken: fork.parentToken, isRestore: fork.isRestore };
   }
   return null;
 }
@@ -759,9 +761,12 @@ export class StartupOrchestrator {
         try {
           const catalog = writeSeatSkillCatalog(claudeSeatSkills, { claudeWithoutPlugin: true, extraSkillsRoots, coreNotLoaded: !!coreDir });
           if (catalog.kept) warnings.push(`${seatCatalogKeptNote(catalog)}${catalog.reason === "edited" ? ", and that file is what the seat's startup text sends" : ""}`);
-          const sends = catalog.count > 0 || catalog.reason === "edited";
-          // A resume types nothing into the resumed conversation, which may predate the setting: it's named instead.
-          if (sends && input.resumeToken) {
+          // A linked catalog isn't read through its link (as `rig skill loadout --apply` refuses it), so it isn't sent.
+          const sends = catalog.reason !== "linked" && (catalog.count > 0 || catalog.reason === "edited");
+          // A resume types nothing into the resumed conversation, which may predate the setting: it's named instead. A
+          // legacy restore resumes before this runs (no token, no launch here); only a fresh continuation or a fork's is sent.
+          const resumed = Boolean(input.resumeToken) || (input.skipHarnessLaunch === true && !input.continueFreshStartup && !input.forkSource);
+          if (sends && resumed) {
             warnings.push(`claude_sideload_off: the resumed conversation isn't sent this seat's skill list; it's in ${catalog.path}`);
           } else if (sends) {
             postLaunchFiles.push({ path: "openrig-seat-skills.md", absolutePath: catalog.path, ownerRoot: claudeSeatSkills.root,
@@ -1401,6 +1406,8 @@ export class StartupOrchestrator {
       // A fresh launch that carried its guidance as developer instructions says so, so its continuation keeps that choice (#875).
       ...(pendingContext === true ? { freshContextPending: true, ...(input.binding.guidanceLaunchInstructions ? { guidanceLaunchInstructions: true } : {}) }
         : pendingContext ? { forkContextPending: pendingContext } : {}),
+      // #3245: the continuation delivers to this launch's Claude, so it keeps the setting this launch read.
+      ...(pendingContext ? { claudeSideload: input.claudeSideload } : {}),
       ...(input.submissionDiagnostics?.length ? { submissionDiagnostics: input.submissionDiagnostics } : {}),
       ...(stage ? { stage } : {}),
       ...(hasPendingWork !== undefined ? { hasPendingWork } : {}),
