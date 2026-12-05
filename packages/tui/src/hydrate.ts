@@ -23,7 +23,7 @@ import { DaemonClient } from "./daemon-client.js";
 import { parse as parseYaml } from "yaml";
 import type { AgentRow, FleetSnapshot, HealthCoverage, HealthRecord, HostNode, NeedsItem, PodNode, QueueRead, RecentTransitionSnap, SeatActivitySummary, SeatEffortRead, SliceDetailSnap, SpecEntry, ViewState } from "./types.js";
 import { isHumanSeatSession } from "./pulse/pulse-model.js";
-import { sanitizeHostDisplayName } from "./topology/host-label.js";
+import { PULL_RECEIVER_NAVIGATION_PREFIX, sanitizeHostDisplayName } from "./topology/host-label.js";
 import { connectedAssistantsOf } from "./connected-assistants.js";
 
 // Narrow read-shapes: just the served fields this module consumes (names match
@@ -824,8 +824,8 @@ export async function hydrateSnapshot(
   }));
   const pullReceiverHosts = Array.from(pullReceivers, (id): HostNode => ({
     id,
-    // A registry alias can match the local daemon's self ID. Registry IDs cannot contain a colon.
-    name: id === localHost.name ? `pull:${id}` : id,
+    // Keep the navigation name stable even when health starts reporting the local host ID.
+    name: `${PULL_RECEIVER_NAVIGATION_PREFIX}${id}`,
     reachable: null,
     pullReceiver: true,
     rigs: [],

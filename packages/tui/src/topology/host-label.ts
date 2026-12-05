@@ -2,6 +2,13 @@ import { terminalSafeText } from "../terminal-safe-text.js";
 import { columnIndex, columns } from "../visual-layout.js";
 import type { HostNode } from "../types.js";
 
+// Registry aliases cannot contain a colon.
+export const PULL_RECEIVER_NAVIGATION_PREFIX = "pull:";
+
+export function hostNavigationLabel(name: string): string {
+  return name.startsWith(PULL_RECEIVER_NAVIGATION_PREFIX) ? name.slice(PULL_RECEIVER_NAVIGATION_PREFIX.length) : name;
+}
+
 export function sanitizeHostDisplayName(value: string): string {
   // A configured display name is a label, so it is trimmed, keeps no bidi marks, and closes the gap a
   // removed control byte leaves: a name that never meant to contain one should read as the name it was.
