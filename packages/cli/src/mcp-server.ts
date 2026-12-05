@@ -6,7 +6,7 @@ import nodePath from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ToolAnnotations } from "@modelcontextprotocol/server";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, operatorAuthHeaders, remoteDaemonClient, terminalAuthHeaders, type DaemonResponse } from "./client.js";
-import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolveRemoteBearer, type HostRegistryLoadResult } from "./host-registry.js";
+import { hostRequestHeaders, loadHostRegistry, resolveHost, type HostRegistryLoadResult } from "./host-registry.js";
 import { loadHostBindings, type HostBindingsFile } from "./host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { CONVERSATION_KEY_TAG_PREFIX, conversationKeyTag } from "@openrig/daemon/conversation-key";
@@ -1247,14 +1247,15 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       const message = `Host ${name} is registered over SSH, not as a daemon URL; MCP reaches http hosts only. Use rig <verb> --host ${name} for an SSH host.`;
       return errorResult(message, "host_not_http", message);
     }
-    const bearer = resolveRemoteBearer(match.host);
+    const bearer = hostRequestHeaders(match.host);
     if (!bearer.ok) return errorResult(bearer.error, "host_bearer_unavailable", bearer.error);
-    return { client: remoteDaemonClient(clientFactory, match.host.url, undefined, seatOf()), headers: bearerAuthHeaders(bearer.token), remote: true, name: match.host.id };
+    return { client: remoteDaemonClient(clientFactory, match.host.url, undefined, seatOf()), headers: bearer.headers, remote: true, name: match.host.id,
+      ...(bearer.extra ? { redirect: "manual" as const } : {}) };
   };
   /** Request options for a host target: a remote call carries that host's bearer; a local one keeps the terminal token. */
-  const hostOptions = (target: { headers: Record<string, string>; remote: boolean }, timeout?: { timeoutMs?: number; signal?: AbortSignal }) =>
+  const hostOptions = (target: { headers: Record<string, string>; remote: boolean; redirect?: "manual" }, timeout?: { timeoutMs?: number; signal?: AbortSignal }) =>
     target.remote
-      ? { ...(timeout ?? {}), ...(Object.keys(target.headers).length > 0 ? { headers: target.headers } : {}) }
+      ? { ...(timeout ?? {}), ...(Object.keys(target.headers).length > 0 ? { headers: target.headers } : {}), ...(target.redirect ? { redirect: target.redirect } : {}) }
       : transportRequestOptions(timeout);
   /** A call with no options stays a one-argument call (the request shape existing callers and tests expect). */
   const hostGet = <T = unknown>(target: { client: DaemonClient; headers: Record<string, string>; remote: boolean }, path: string, timeout?: { timeoutMs?: number; signal?: AbortSignal }) => {
