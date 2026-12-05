@@ -41,29 +41,30 @@ describe("recent turn results", () => {
     expect(classifyStopReason("length")).toBe("stopped");
     const tracker = new PiTurnResults();
     tracker.observe({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "answer" }], stopReason: "stop" } });
-    expect(tracker.observe({ type: "agent_end" })).toEqual({ marker: "stop", entryId: null });
+    expect(tracker.observe({ type: "agent_end" })).toEqual({ marker: "stop", endingTimestamp: null });
   });
 
-  it("carries the ending assistant message's own entry id to the terminal marker", () => {
+  it("carries the ending assistant message's own timestamp for the saved-entry lookup", () => {
     const tracker = new PiTurnResults();
     tracker.observe({ type: "turn_start" });
-    tracker.observe({ type: "message_end", entryId: "entry-9", message: { role: "assistant", stopReason: "error" } });
-    // A later tool result's entry id is a different entry, never the turn's identity.
-    tracker.observe({ type: "message_end", entryId: "tool-entry", message: { role: "toolResult", toolCallId: "t" } });
-    expect(tracker.observe({ type: "agent_end" })).toEqual({ marker: "error", entryId: "entry-9" });
+    tracker.observe({ type: "message_end", message: { role: "assistant", stopReason: "error", timestamp: "2026-12-03T08:00:00.000Z" } });
+    // A later tool result's message is a different entry, never the turn's identity.
+    tracker.observe({ type: "message_end", message: { role: "toolResult", toolCallId: "t" } });
+    expect(tracker.observe({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", timestamp: "2026-12-03T08:00:00.000Z" }] }))
+      .toEqual({ marker: "error", endingTimestamp: "2026-12-03T08:00:00.000Z" });
   });
 
   it("does not settle a Pi retry until the harness exhausts it or completes", () => {
     const tracker = new PiTurnResults();
     const message = { role: "assistant", stopReason: "error" };
     tracker.observe({ type: "message_end", message });
-    expect(tracker.observe({ type: "agent_end", willRetry: true })).toEqual({ marker: "retry", entryId: null });
+    expect(tracker.observe({ type: "agent_end", willRetry: true })).toEqual({ marker: "retry", endingTimestamp: null });
     expect(tracker.observe({ type: "auto_retry_start", attempt: 1 })).toBeNull();
     tracker.observe({ type: "turn_start" });
     tracker.observe({ type: "turn_end", message });
-    expect(tracker.observe({ type: "agent_end", willRetry: false })).toEqual({ marker: "error", entryId: null });
+    expect(tracker.observe({ type: "agent_end", willRetry: false })).toEqual({ marker: "error", endingTimestamp: null });
     expect(tracker.observe({ type: "auto_retry_end", success: false })).toBeNull();
-    expect(tracker.exited(1)).toEqual({ marker: "process-error", entryId: null });
+    expect(tracker.exited(1)).toEqual({ marker: "process-error", endingTimestamp: null });
   });
 
   it("has no sample on a fresh seat or a replaced agent", () => {

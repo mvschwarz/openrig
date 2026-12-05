@@ -107,7 +107,7 @@ it.each([null, { turnResultRefusal: { status: 409, code: "turn_result_unattribut
   expect(reports).toEqual([original, ...(firstReply === null ? [original] : []), expect.objectContaining({ sequence: 2, turnMarker: "stop" })]);
 });
 
-it("posts the ending assistant message's own entry id with the turn result", async () => {
+it("posts the ending assistant message's entry id, resolved from the saved entries after the turn", async () => {
   const f = fakeIo();
   const reports: Record<string, unknown>[] = [];
   f.io.postActivity = async (payload) => {
@@ -116,10 +116,47 @@ it("posts the ending assistant message's own entry id with the turn result", asy
   };
   const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
   core.handlePiLine(JSON.stringify({ type: "agent_start" }));
-  core.handlePiLine(JSON.stringify({ type: "message_end", entryId: "entry-77", message: { role: "assistant", stopReason: "error" } }));
-  core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error" }] }));
+  // Pi's RPC message_end carries no entry id and is forwarded before the message is saved: the live
+  //  report can only name the entry the get_entries refresh after agent_end returns.
+  core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" } }));
+  core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" }] }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([]);
+  const refresh = f.rpc.find(cmd => cmd.type === "get_entries") as { id: string };
+  expect(refresh).toBeTruthy();
+  core.handlePiLine(JSON.stringify({ type: "response", id: refresh.id, data: { entries: [
+    { type: "message", id: "older-entry", message: { role: "assistant", timestamp: "2026-07-06T09:59:50.000Z" } },
+    { type: "message", id: "entry-77", message: { role: "assistant", timestamp: "2026-07-06T09:59:58.000Z" } },
+  ] } }));
   await new Promise<void>(resolve => setImmediate(resolve));
   expect(reports).toEqual([expect.objectContaining({ turnMarker: "error", turnEntryId: "entry-77" })]);
+});
+
+it("attaches no entry id when no saved entry matches the ending message, never an older turn's", async () => {
+  const f = fakeIo();
+  const reports: Record<string, unknown>[] = [];
+  f.io.postActivity = async (payload) => {
+    if (payload.eventFamily === "turn_result") reports.push(payload);
+    return { ok: true };
+  };
+  const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
+  core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+  core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" } }));
+  core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" }] }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const refresh = f.rpc.find(cmd => cmd.type === "get_entries") as { id: string };
+  // The reply holds only an older turn's assistant entry: the exact message-timestamp match rejects it.
+  core.handlePiLine(JSON.stringify({ type: "response", id: refresh.id, data: { entries: [
+    { type: "message", id: "older-entry", message: { role: "assistant", timestamp: "2026-07-06T09:59:50.000Z" } },
+  ] } }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([]);
+  // The hold is bounded: once the wait for a naming reply is past, the report posts with no id at all.
+  f.io.now = () => "2026-07-06T10:00:11Z";
+  core.heartbeat();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([expect.objectContaining({ turnMarker: "error" })]);
+  expect(reports[0]).not.toHaveProperty("turnEntryId");
 });
 
 describe("Pi extension UI requests", () => {

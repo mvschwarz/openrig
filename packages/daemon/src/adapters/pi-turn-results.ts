@@ -1,9 +1,11 @@
 export type TurnMarker = "stop" | "error" | "aborted" | "length" | "retry" | "process-error";
 
-/** One terminal observation: the marker, and the ending assistant message's persisted entry id when the event
- *  stream named it. That entry id is the turn's real identity: Pi's own usage entry for the same message carries
- *  the same id, so a live report and a usage entry can be joined by it even though their timestamps differ. */
-export type TurnResult = { readonly marker: TurnMarker; readonly entryId: string | null };
+/** One terminal observation: the marker, and the ending assistant message's own `timestamp` — the exact
+ *  message field that names the SAVED entry the same message persisted as. Pi's RPC events carry no entry id
+ *  (verified against Pi 0.87.1: neither message_end nor turn_end has one, and message_end is forwarded before
+ *  the message is saved), so the runner resolves the id from the saved entries after the turn, by matching
+ *  this timestamp to the entry's `message.timestamp`. */
+export type TurnResult = { readonly marker: TurnMarker; readonly endingTimestamp: string | number | null };
 
 function assistantReason(message: unknown) {
   if (!message || typeof message !== "object" || !("role" in message) || message.role !== "assistant"
@@ -13,21 +15,23 @@ function assistantReason(message: unknown) {
     ? reason : null;
 }
 
-/** The persisted entry id an event names: the RPC's `entryId`, or the extension event's `messageEntryId`. */
-function entryIdOf(event: Record<string, unknown>): string | null {
-  if (typeof event.entryId === "string" && event.entryId) return event.entryId;
-  if (typeof event.messageEntryId === "string" && event.messageEntryId) return event.messageEntryId;
-  return null;
+/** The ending assistant message's own `timestamp`, in whatever scalar shape the runtime gives it. The saved
+ *  entry for the same message carries the identical field, compared with strict equality — a nearby time is
+ *  never evidence of a match. Non-assistant messages never name the turn's identity. */
+function assistantTimestamp(message: unknown): string | number | null {
+  if (!message || typeof message !== "object" || (message as { role?: unknown }).role !== "assistant") return null;
+  const { timestamp } = message as { timestamp?: unknown };
+  return typeof timestamp === "string" || typeof timestamp === "number" ? timestamp : null;
 }
 
 export class PiTurnResults {
   private reason: ReturnType<typeof assistantReason> = null;
   private retrying = false;
   private reportedFailure = false;
-  private entryId: string | null = null;
+  private endingTimestamp: string | number | null = null;
 
   private result(marker: TurnMarker): TurnResult {
-    return { marker, entryId: this.entryId };
+    return { marker, endingTimestamp: this.endingTimestamp };
   }
 
   observe(event: Record<string, unknown>): TurnResult | null {
@@ -36,16 +40,14 @@ export class PiTurnResults {
       case "turn_start":
         this.reason = null;
         this.reportedFailure = false;
-        this.entryId = null;
+        this.endingTimestamp = null;
         break;
       case "turn_end":
       case "message_end": {
         const reason = assistantReason(event.message);
         if (reason) this.reason = reason;
-        // Only an assistant message's entry is this turn's identity; a tool result's id is a different entry.
-        if (event.message && typeof event.message === "object" && (event.message as { role?: unknown }).role === "assistant") {
-          this.entryId = entryIdOf(event) ?? this.entryId;
-        }
+        const timestamp = assistantTimestamp(event.message);
+        if (timestamp !== null) this.endingTimestamp = timestamp;
         break;
       }
       case "auto_retry_start":
@@ -68,6 +70,10 @@ export class PiTurnResults {
       case "agent_end": {
         const messages: readonly unknown[] = Array.isArray(event.messages) ? event.messages : [];
         const reason = [...messages].reverse().map(assistantReason).find(value => value !== null) ?? this.reason;
+        const ending = [...messages].reverse().find(message => message !== null && typeof message === "object"
+          && (message as { role?: unknown }).role === "assistant");
+        const endingAt = ending === undefined ? null : assistantTimestamp(ending);
+        if (endingAt !== null) this.endingTimestamp = endingAt;
         this.reason = null;
         if (event.willRetry === true || event.isTerminal === false || event.willContinue === true) {
           if (reason !== "error" || this.retrying) return null;
@@ -90,8 +96,8 @@ export class PiTurnResults {
   private retryAttempt: unknown;
 
   exited(code: number | null): TurnResult | null {
-    // A process exit has no ending assistant entry to name, so it carries no turn identity.
-    if (code !== null && code !== 0) return { marker: "process-error", entryId: null };
-    return this.retrying ? { marker: "aborted", entryId: this.entryId } : null;
+    // A process exit persisted no ending assistant message, so it names no saved entry either.
+    if (code !== null && code !== 0) return { marker: "process-error", endingTimestamp: null };
+    return this.retrying ? this.result("aborted") : null;
   }
 }

@@ -1,5 +1,5 @@
 import type { PiManagedRequest } from "./pi-runner-protocol.js";
-import { PiTurnResults, type TurnResult } from "./pi-turn-results.js";
+import { PiTurnResults, type TurnMarker, type TurnResult } from "./pi-turn-results.js";
 // OPR.0.4.6.PI1 — the pane-hosted pi-runner (compiled entry in the daemon dist).
 //
 // The runner is what makes a Pi seat behave like a normal OpenRig tmux seat
@@ -1619,9 +1619,74 @@ export class RunnerCore {
   private readonly pendingTurnResults: Record<string, unknown>[] = [];
   private postingTurnResults = false;
 
-  private postTurnResult(result: TurnResult | null): void {
+  /** The saved entries the last get_entries reply returned — the source the ending assistant message's entry
+   *  id is resolved from. Pi's RPC events carry no entry id, so this refresh after every agent_end is the
+   *  only place the just-persisted ending message can be seen. */
+  private savedEntries: unknown[] = [];
+  /** A terminal turn result waiting for its saved-entry id: posted when a get_entries reply names the entry,
+   *  or without an id once nothing more can name it (a later marker, a process exit, or the wait below). */
+  private heldTurnResult: { result: TurnResult; at: string } | null = null;
+  private heldTurnResultAtMs: number | null = null;
+
+  /** The saved entry id of the ending assistant message, matched by the message's own `timestamp` — an EXACT
+   *  field match against the saved entries' `message.timestamp` (the same approach the OMP extension's
+   *  endingAssistantEntryId uses). The RPC event names no id, and a nearby observation time is never
+   *  evidence: only the message's own field is. No match means no id — an older turn's entry is never attached. */
+  private resolveTurnEntryId(endingTimestamp: string | number | null): string | null {
+    if (endingTimestamp === null) return null;
+    for (let index = this.savedEntries.length - 1; index >= 0; index -= 1) {
+      const entry = this.savedEntries[index];
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const { type, id, message } = entry as { type?: unknown; id?: unknown; message?: unknown };
+      if (type !== "message" || message === null || typeof message !== "object" || Array.isArray(message)) continue;
+      const { role, timestamp } = message as { role?: unknown; timestamp?: unknown };
+      if (role !== "assistant" || timestamp !== endingTimestamp) continue;
+      return typeof id === "string" && id ? id : null;
+    }
+    return null;
+  }
+
+  /** Post a turn result, resolving the ending assistant message's entry id from the saved entries. A retry or
+   *  a process exit posts at once (the daemon needs the retry state now, and a dead child answers no refresh);
+   *  any other terminal result whose ending message carries a timestamp is held until a get_entries reply
+   *  names its entry. A message with no timestamp, or none that matches, posts with no id — explicitly, never
+   *  an older turn's. */
+  private postTurnResult(result: TurnResult | null, immediate = false): void {
     if (!result || !this.identity.generation) return;
-    const { marker, entryId } = result;
+    const entryId = this.resolveTurnEntryId(result.endingTimestamp);
+    if (entryId || immediate || result.marker === "retry" || result.endingTimestamp === null) {
+      this.flushHeldTurnResult();
+      this.queueTurnResult(result.marker, entryId);
+      return;
+    }
+    this.flushHeldTurnResult();
+    this.heldTurnResult = { result, at: this.io.now() };
+    this.heldTurnResultAtMs = Date.parse(this.io.now());
+  }
+
+  /** Post the held terminal result now, with its entry id if the saved entries name it by now. */
+  private flushHeldTurnResult(): void {
+    const held = this.heldTurnResult;
+    if (!held) return;
+    this.heldTurnResult = null;
+    this.heldTurnResultAtMs = null;
+    this.queueTurnResult(held.result.marker, this.resolveTurnEntryId(held.result.endingTimestamp), held.at);
+  }
+
+  /** A get_entries reply arrived: post the held result if it names the ending message's saved entry. A reply
+   *  without the entry keeps the hold — the message may not be persisted yet — bounded by the flush triggers. */
+  private settleHeldTurnResult(): void {
+    const held = this.heldTurnResult;
+    if (!held) return;
+    const entryId = this.resolveTurnEntryId(held.result.endingTimestamp);
+    if (entryId) {
+      this.heldTurnResult = null;
+      this.heldTurnResultAtMs = null;
+      this.queueTurnResult(held.result.marker, entryId, held.at);
+    }
+  }
+
+  private queueTurnResult(marker: TurnMarker, entryId: string | null, occurredAt?: string): void {
     if (this.pendingTurnResults.length >= MAX_PENDING_TURN_RESULTS) {
       this.diag(`[${this.runtime}-runner] turn-result backlog full; could not retain a new ${marker} report`);
       void this.retryTurnResults();
@@ -1629,7 +1694,7 @@ export class RunnerCore {
     }
     this.pendingTurnResults.push({ eventFamily: "turn_result", turnMarker: marker, sequence: ++this.turnResultSequence,
       sessionName: this.identity.sessionName, nodeId: this.identity.nodeId ?? null,
-      generation: this.identity.generation, runtime: this.runtime, occurredAt: this.io.now(),
+      generation: this.identity.generation, runtime: this.runtime, occurredAt: occurredAt ?? this.io.now(),
       ...(entryId ? { turnEntryId: entryId } : {}),
       ...(this.identity.runId ? { runId: this.identity.runId } : { reporterId: this.turnResultReporterId }) });
     void this.retryTurnResults();
@@ -1666,7 +1731,7 @@ export class RunnerCore {
     this.reportDroppedFrame(this.frameDecoder?.incomplete());
     this.io.mirrorLine(`[${this.runtime}-runner] EXITED ${this.runtime} exited (code ${code ?? "unknown"})`);
     this.writeSidecar({ exited: { code, at: this.io.now() } });
-    this.postTurnResult(this.turnResults.exited(code));
+    this.postTurnResult(this.turnResults.exited(code), true);
     this.io.postActivity(this.activityPayload("Stop", `${this.runtime}_exited`));
     this.refreshPaneStatus();
   }
@@ -1943,6 +2008,10 @@ export class RunnerCore {
         return;
       }
       const entries = rawEntries;
+      // The saved entries are the runner's only source of the ending message's entry id: keep the latest batch
+      //  and settle any terminal turn result waiting for the id it names.
+      this.savedEntries = entries;
+      this.settleHeldTurnResult();
       const last = entries.at(-1);
       const lastId = last !== null && typeof last === "object" && !Array.isArray(last)
         && typeof (last as Record<string, unknown>).id === "string" && ((last as Record<string, unknown>).id as string).length > 0
@@ -2251,6 +2320,13 @@ export class RunnerCore {
    *  on the beat — long silent turns stay covered. */
   heartbeat(): void {
     void this.retryTurnResults();
+    // A terminal result still waiting for its saved-entry id cannot wait forever: a refresh reply was lost or
+    //  settled without the entry, so post it without the id. Checked before the readiness gates so a runner
+    //  between turns (or one whose child just exited) still releases the report.
+    if (this.heldTurnResult !== null && this.heldTurnResultAtMs !== null
+      && Date.parse(this.io.now()) - this.heldTurnResultAtMs >= TURN_RESULT_ENTRY_ID_WAIT_MS) {
+      this.flushHeldTurnResult();
+    }
     if (this.runtime === "omp" || !this.ready || this.attention) return;
     const now = Date.parse(this.io.now());
     if (this.streaming) {
@@ -2894,6 +2970,8 @@ export function inOrder<A, R>(send: (arg: A) => Promise<R>): (arg: A) => Promise
 
 /** How often an OMP runner re-delivers an unconfirmed session identity. */
 const IDENTITY_RETRY_MS = 30_000;
+/** How long a terminal turn result waits for the saved-entry refresh to name its entry id before posting without one. */
+const TURN_RESULT_ENTRY_ID_WAIT_MS = 10_000;
 const MAX_PENDING_TURN_RESULTS = 128;
 /** Below the daemon's 5 minute hook freshness window (AGENT_ACTIVITY_FRESHNESS_MS). */
 const IDLE_HEARTBEAT_MS = 3 * 60_000;
