@@ -1,4 +1,4 @@
-// C4: the CLI's registry twin takes a machine that dials in (transport: reverse) exactly as the daemon's does, keeps it through a
+// the CLI's registry twin takes a machine that dials in (transport: reverse) exactly as the daemon's does, keeps it through a
 // rewrite, and resolves it to this machine's own daemon's relay for it (/api/hosts/<id>/via), so every --host verb reaches it with no
 // address of its own and no parallel transport.
 import { afterEach, describe, expect, it } from "vitest";

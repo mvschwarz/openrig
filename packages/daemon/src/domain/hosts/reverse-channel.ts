@@ -1,4 +1,4 @@
-// The reverse channel (C4): a machine with no route in (behind NAT, no tailnet) dials its home daemon and holds one WebSocket;
+// The reverse channel: a machine with no route in (behind NAT, no tailnet) dials its home daemon and holds one WebSocket;
 // the home serves its existing remote paths for that machine over it, exactly as if the machine were reachable by http.
 // Nothing new is built for the paths themselves: the home's read-through (read-through.ts), Talk (remote-talk.ts) and terminal
 // relay (terminal-ws.ts) already take a fetch, a registry loader and a socket opener from the request context. This module
@@ -10,7 +10,7 @@
 //   wraps unchanged (existing http and ssh hosts behave exactly as before);
 // - a socket opener that opens the machine's terminal socket over the channel, and real sockets for everything else.
 //
-// The grant is today's (C4 design revision 2; Root 12-05): the machine dials with its own operator token, which pairing handed
+// The grant is today's: the machine dials with its own operator token, which pairing handed
 // the home and the home keeps in the entry's bearer_file; every request the home sends carries that same token, and the
 // machine's own per-route checks decide, exactly as for a paired http host. The channel reaches what that token reaches, no
 // more and no less. A reverse entry never resolves to an address: there is no direct-dial fallback.
@@ -56,13 +56,13 @@ const PASSED_REQUEST_HEADERS = ["authorization", "content-type", "x-openrig-sess
 const MAX_EARLY_FRAMES = 32;
 /** Backpressure on the machine's side: when the channel holds more than HIGH_WATER bytes the home hasn't taken (a link slower than this
  *  machine's terminal output), the relay stops reading its local terminal sockets, so their output waits in this daemon's own terminal
- *  path instead of in front of every other answer on the channel; below LOW_WATER it reads again. Measured on two TEST daemons at a
- *  256 KB/s uplink (C4 production): without it the channel buffered 1.77 MB and quick reads waited up to the 5 s deadline. */
+ *  path instead of in front of every other answer on the channel; below LOW_WATER it reads again. Measured on two daemons at a
+ *  256 KB/s uplink: without it the channel buffered 1.77 MB and quick reads waited up to the 5 s deadline. */
 export const CHANNEL_HIGH_WATER = 256 * 1024;
 export const CHANNEL_LOW_WATER = 64 * 1024;
 /** Credit on a relayed terminal: the home acknowledges each terminal frame as it relays it (ws-ack), and the machine keeps at most this
  *  many unacknowledged bytes of one terminal's output in flight, end to end. The socket buffers along the path (the machine's, the
- *  network's, the home's) are then bounded too, so an answer waits behind at most this much terminal output: measured on two TEST
+ *  network's, the home's) are then bounded too, so an answer waits behind at most this much terminal output: measured on two
  *  daemons at 256 KB/s, the high-water mark alone left quick reads waiting up to 5 s behind those buffers. Only when the home says it
  *  acknowledges (hello `flow: 1`), so a newer machine never stalls on an older home. */
 export const TERMINAL_CREDIT = 128 * 1024;
@@ -139,7 +139,7 @@ export class HomeChannel {
   private readonly pending = new Map<string, Pending>();
   private readonly sockets = new Map<string, ChannelSocket>();
   private closed = false;
-  /** When the machine last sent anything (a pong counts): the home's half of liveness (C4 rev 2: a half-open channel is noticed on both sides). */
+  /** When the machine last sent anything (a pong counts): the home's half of liveness (rev 2: a half-open channel is noticed on both sides). */
   lastFrameAt = Date.now();
   constructor(readonly hostId: string, private readonly wire: ChannelWire) {}
 

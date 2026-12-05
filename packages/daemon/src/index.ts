@@ -496,7 +496,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // #2940: keep_alive seats are watched from here on; boot-time recovery stays with the kernel boot in createDaemon.
         deps.keepAliveSupervisor?.start();
         deps.networkConnector?.start();
-        // C4: a machine linked to a home that can't reach it dials that home now (dial-home.json; nothing to do otherwise).
+        // a machine linked to a home that can't reach it dials that home now (dial-home.json; nothing to do otherwise).
         deps.homeDialer?.start();
         // Guarded-delivery restart recovery runs in createDaemon, before the hook bridge's sweep can take a claim.
         // S10 — start the gateway subsystem's NETWORK services (replay, outbound poll,

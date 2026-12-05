@@ -1,4 +1,4 @@
-// The machine's side of a reverse link (C4): this daemon dials its home and holds the channel, with no sidecar and nothing for the
+// The machine's side of a reverse link: this daemon dials its home and holds the channel, with no sidecar and nothing for the
 // person to keep running. `rig host dial-home <home> --attempt <id>` asks this daemon to pair over the home's attempt connection; on
 // approval it saves where home is (dial-home.json under the OpenRig home: the home's URL and this machine's id there, no secret) and
 // starts the dialer, which then starts with this daemon every time. The credential is this daemon's own operator token, read at start:

@@ -111,7 +111,7 @@ export interface PullReceiverEntry {
   notes?: string;
 }
 
-/** A machine with no route in that dials its home daemon and holds a channel there (the daemon's reverse-channel.ts; C4). Never called,
+/** A machine with no route in that dials its home daemon and holds a channel there (the daemon's reverse-channel.ts). Never called,
  *  so it has no address; its bearer is the pairing token, which the home sends with each request over that channel. The daemon's
  *  reader twin holds the same shape (hosts-registry-reader.ts ReverseHostEntry). */
 export interface ReverseHostEntry {

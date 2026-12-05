@@ -1,4 +1,4 @@
-// Pairing a machine the home can't reach (C4): over a short-lived connection the machine opens to the home, the home runs today's pair
+// Pairing a machine the home can't reach: over a short-lived connection the machine opens to the home, the home runs today's pair
 // client. Correlation, not authority: the attempt id only matches the incoming connection to the owner's attempt. The authority is
 // today's, in exactly two places: the home's owner starts the attempt (operator bearer), and the machine's person approves the pairing
 // request on the machine (/api/hosts/pair-decision). The token leaves the machine only on the first decided read of

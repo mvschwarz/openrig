@@ -1044,7 +1044,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
 
   // The explicit decision on a pairing request made to THIS host: run by the agent that reads the person's answer, or by
   // a person at a terminal here. One decision per request; the daemon records who made it.
-  // C4: this machine links to a home that can't reach it, and dials that home from then on (this daemon holds the channel).
+  // this machine links to a home that can't reach it, and dials that home from then on (this daemon holds the channel).
   cmd
     .command("dial-home")
     .description("Link this machine to a home that can't reach it: this machine dials the home and keeps the link, through restarts")
@@ -1182,7 +1182,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       );
       // #3269: pull receivers list after the transport entries. They have no address, so they are never probed.
       const pullReceivers = loaded.registry.pullReceivers ?? [];
-      // C4: machines that dial in list after those. They have no address either; their status is their channel's, which only this
+      // machines that dial in list after those. They have no address either; their status is their channel's, which only this
       // machine's daemon knows (connected / down / refused / never-connected), read from it with a short bound ("unknown" without it).
       const reverseHosts = loaded.registry.reverseHosts ?? [];
       const linkStates = new Map<string, string>();

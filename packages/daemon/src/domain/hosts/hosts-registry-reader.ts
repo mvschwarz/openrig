@@ -68,7 +68,7 @@ export interface PullReceiverEntry {
 /** Any entry hosts.yaml holds: a transport entry or an address-less pull receiver. */
 export type RegistryEntry = HostEntry | PullReceiverEntry | ReverseHostEntry;
 
-/** A machine with no route in that dials THIS daemon and holds a channel (reverse-channel.ts; C4). Never called, so no address. Its
+/** A machine with no route in that dials THIS daemon and holds a channel (reverse-channel.ts). Never called, so no address. Its
  *  bearer is the pairing token: what the machine presents when it dials, and what this daemon sends with each request over the
  *  channel. Kept out of `hosts`, as pull receivers are, so no transport consumer ever sees an entry it cannot call; reverse-channel.ts
  *  projects them in at their reserved address. The CLI's twin (packages/cli/src/host-registry.ts) holds the same shape. */
@@ -83,7 +83,7 @@ export interface ReverseHostEntry {
 
 export interface HostRegistry {
   hosts: HostEntry[];
-  /** `transport: reverse` entries, in file order (C4). */
+  /** `transport: reverse` entries, in file order. */
   reverseHosts?: ReverseHostEntry[];
   /** #3269: address-less `queue_delivery: pull` entries, in file order. Kept out of `hosts` so no
    *  transport consumer ever sees an entry it cannot call. The validator always sets it; optional so
@@ -405,7 +405,7 @@ export function isPullReceiverEntry(entry: RegistryEntry): entry is PullReceiver
   return !("transport" in entry);
 }
 
-/** True for a `transport: reverse` entry (C4). */
+/** True for a `transport: reverse` entry. */
 export function isReverseEntry(entry: RegistryEntry): entry is ReverseHostEntry {
   return "transport" in entry && entry.transport === "reverse";
 }

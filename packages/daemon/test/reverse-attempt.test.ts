@@ -1,4 +1,4 @@
-// C4: pairing a machine the home can't reach, over a connection the machine opens. The authority is today's: the home's owner makes
+// pairing a machine the home can't reach, over a connection the machine opens. The authority is today's: the home's owner makes
 // the attempt, the machine's person approves on the machine, and the token crosses only on the first decided read. Then the machine's
 // own daemon (HomeDialer) saves where home is and dials the live channel itself. Pairing the same machine again replaces its token.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
