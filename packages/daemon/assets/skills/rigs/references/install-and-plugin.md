@@ -27,11 +27,11 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   in the handoff so the operator fits the team before anything starts.
 
 - **Then offer the openrig plugin for this app** (once, and once more only as below), unless this app already has it. **Ask it as its own question,
-  once you've relayed the person's answers to the operator's first questions after the handover, or, if its first reply asks them nothing,
-  once you've passed that reply on (SKILL.md step 2), and never right after the handover or in a list of what's left: not
-  in a list of optional extras, and not together with joining, registering or the operator's questions.** If another
-  question to the person is open then, ask or relay it first and wait for the reply; then offer the plugin in your next
-  message, alone. Never ask it before that handover, or in the same dialog as any other choice. A message that lists several choices,
+  once you've relayed the person's answers to the operator's first questions after the handover, or, if it asks none, once the
+  background wait is running and you've told them what happens next (SKILL.md step 2), in a message of its own: not
+  in a list of optional extras, and not together with joining, registering or the operator's questions.** If a
+  question to the person is open then, wait for their reply and relay it; then make the offer your very next message,
+  alone, ahead of any seat prompts that came in meanwhile, which you relay right after it. Never ask it before that handover, or in the same dialog as any other choice. A message that lists several choices,
   numbered or not, counts as one dialog, so the offer is the only choice in its message. If your app asks with a choice
   dialog, give it a dialog of its own and list installing it first, since a dialog marks its first option; the person
   can still say no.

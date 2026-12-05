@@ -46,12 +46,12 @@ handoff first; new rules apply only from the next Codex session. Keep the permis
    only for two hours after each Claude Code turn, and a setting can turn them off. Without the plugin or a running
    wait, nothing tells you the team asked: its questions wait until the person asks you. Don't say you'll notice the
    team's next task unless one of them is on.
-5. Then offer the openrig plugin, unless this app already has it (step 2). If any other question to the person is open
-   (registering, the OpenRig window, a commit author, the operator's first questions), ask or relay it first and wait
-   for the reply; then offer the plugin in your next message, alone, never in a list or a plan they approve. It's due
-   once their answers to the operator's first questions are relayed or, if its first reply asks them nothing, once
-   you've passed that reply on: never right after the handover, and never as an item in a list of what's left. It
-   doesn't hold up the work. In Claude Code, a yes is one command they type here, which installs it and makes it
+5. Then offer the openrig plugin, unless this app already has it (step 2). It's due once their answers to the
+   operator's first questions are relayed or, if it asks none, once the wait is running and you've told them what
+   happens next. Keep your handover message to the handover; the offer comes later, in a message of its own, with no
+   other choice in it. If a question to the person is open when it's due, relay their reply, then make the offer your
+   very next message, ahead of any seat prompts that came in meanwhile, which you relay right after it. It doesn't
+   hold up the work. In Claude Code, a yes is one command they type here, which installs it and makes it
    active; they can type it while you work. After a yes, until it's installed or they say not now, end each message to
    them with that command, relays included, so the team's prompts don't push it off their screen. In Codex, make it as
    the fact it answers: nothing wakes you between turns, so a question the team sends while they're away waits until
@@ -270,11 +270,12 @@ commands; if the two ever differ, this step is right.
     team plugin `openrig-core` that a Codex team adds to their Codex config isn't it; a setup they limited isn't a no to
     hearing about it: [references/writes-and-scope.md](references/writes-and-scope.md)), at one point: once you've
     relayed the person's answers to the operator's first questions (they arrive soon after the handover: the team, its
-    launch, a commit author), or, if its first reply asks them nothing, once you've passed that reply on and told
-    them what happens next. Not before: right after the handover, don't mention the plugin, even as an item in a list
-    of what's left. Ask any earlier setup question that's still open (registering, the OpenRig window) before then, or drop it.
-    If another question to the person is open at that point, ask or relay it, wait for the reply, and offer the plugin
-    in your next message. Make the offer in a message of its own with no other choice in it. Never
+    launch, a commit author), or, if it asks none, once the wait is running and you've told the person what happens
+    next. Your handover message covers the handover and what happens next; the offer comes in a later message of its
+    own. Ask any earlier setup question that's still open (registering, the OpenRig window) before then, or drop it.
+    If a question to the person is open at that point, wait for their reply and relay it, then make the offer your very
+    next message: ahead of any seat prompts that arrived meanwhile, which you relay right after it, so a steady stream
+    of the team's prompts can't push it out. Make the offer in a message of its own with no other choice in it. Never
     make it an item in a list of things to approve: in a list it reads as one more approval, and the person can't weigh
     what it adds. In Codex, make it as the fact it answers: nothing wakes you between turns, so a question the team
     sends while they're away waits until they next write. With a Codex whose `codex queue` has `--resume` (0.171.0

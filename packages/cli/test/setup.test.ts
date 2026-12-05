@@ -410,8 +410,9 @@ describe("rig setup", () => {
     expect.soft(out).not.toMatch(/plugin offer is the exception/);
     // The closing reminder names the offer's own point, not the crowded moment right after the handover.
     expect(installingAgentReminderLines().join(" ")).toContain("Then offer the plugin alone, unless this app has it: once the person's "
-      + "answers to the operator's first questions are relayed, other open questions first, or, if its first reply asks them nothing, "
-      + "once you've passed it on. Not right after the handover, and not as an item in a list.");
+      + "answers to the operator's first questions are relayed, other open questions first, or, if it asks none, once the wait is running "
+      + "and you've told them what happens next. Keep the handover message to the handover; at that point the offer is your very next "
+      + "message, on its own, ahead of seat prompts that came in meanwhile.");
     expect(installingAgentReminderLines().join(" ")).not.toMatch(/after step 5's handover and wait, offer the plugin/);
     // An agent may read only setup's tail, so the reminder carries step 5's handover command, not only its number.
     expect(installingAgentReminderLines().join(" ")).toContain("rig queue create --destination <it> --return-route auto");

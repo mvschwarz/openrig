@@ -894,7 +894,7 @@ export function goldenPathNextSteps(): string[] {
     "     (--return-route self if this session joined); what the task carries: the rigs skill's \"If the person stays with you\"",
     "     Include any choice the person made that the operator must keep, such as a trust or hook-review prompt they declined",
     "     Ask or relay any other open question to the person first (registering, the window, a commit author, the operator's first questions) and wait for the reply",
-    "     Once the person's answers to the operator's first questions are relayed (or, if its first reply asks them nothing, once you've passed it on), offer its openrig plugin as its own question in your next message, unless this app already has it: it brings the team's questions into this conversation; the rigs skill's step 2 has its words and activation",
+    "     Once the person's answers to the operator's first questions are relayed (or, if it asks none, once the wait is running and you've told them what happens next), offer its openrig plugin as its own question in your next message, unless this app already has it: it brings the team's questions into this conversation; the rigs skill's step 2 has its words and activation",
     "     Only if the person chose to answer in the operator pane: rig send it the goal and folder, saying: This is the agent that installed OpenRig. The person will answer in your pane",
     "     Or they type the goal and folder in the operator pane; show where it answers",
     "     Do not implement the person's project yourself. The operator helps them choose and start a team",
@@ -921,7 +921,7 @@ export function installingAgentReminderLines(): string[] {
   return [
     "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one.",
     "  Step 5's handover: find operator.agent's canonicalSessionName with rig ps --nodes --rig kernel --json, then rig queue create --destination <it> --return-route auto --summary \"<the goal in a sentence>\" --body-file <file> --verify",
-    "  Then offer the plugin alone, unless this app has it: once the person's answers to the operator's first questions are relayed, other open questions first, or, if its first reply asks them nothing, once you've passed it on. Not right after the handover, and not as an item in a list.",
+    "  Then offer the plugin alone, unless this app has it: once the person's answers to the operator's first questions are relayed, other open questions first, or, if it asks none, once the wait is running and you've told them what happens next. Keep the handover message to the handover; at that point the offer is your very next message, on its own, ahead of seat prompts that came in meanwhile.",
     "  If your skill tool doesn't list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
 }
