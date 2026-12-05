@@ -798,14 +798,18 @@ export function fleetDeps(c: { get(key: never): unknown }): FleetDeps {
     verifyRestartInPlace: (input) => lifecycle.verifyRestartInPlace(input),
     ...(transport ? { readiness: async (sessionName: string, opts: { paneOnly: boolean; signal?: AbortSignal }) => {
       // The send-readiness reading `rig send --wait-for-idle` uses, without allowDraft: one observation, no lease.
-      const read = await transport.waitUntilIdle(sessionName, 5_000, opts.signal,
+      const readPane = () => transport.waitUntilIdle(sessionName, 5_000, opts.signal,
         { singleObservation: true, ...(opts.paneOnly ? { readinessFromPaneOnly: true as const } : {}) });
+      const read = await readPane();
       if (!read.ok) return { state: read.activity.state, detail: read.error };
       // Under the lease, idle also needs the input box itself to read empty: the pane can read idle from its mode footer
-      // with a draft in the box above it.
+      // with a draft in the box above it. Then the pane once more: a prompt submitted between the two readings leaves an
+      // empty box while its turn runs, and that turn shows in the pane's frame or in its fresh runtime hook.
       if (opts.paneOnly) {
         const box = await transport.claudeComposerEmpty(sessionName);
         if (!box.empty) return { state: "draft", detail: box.detail };
+        const again = await readPane();
+        if (!again.ok) return { state: again.activity.state, detail: again.error };
       }
       return { state: "idle", detail: "idle" };
     } } : {}),

@@ -120,4 +120,21 @@ describe("fleet restart routes (#3766)", () => {
     expect(await deps.readiness!("dev-claude@alpha", { paneOnly: false })).toEqual({ state: "idle", detail: "idle" });
     expect(boxes).toEqual(["dev-claude@alpha", "dev-claude@alpha"]);
   });
+
+  // PR #4488 review, round 4 (4813864355): a prompt submitted between the pane reading and the box reading leaves an empty
+  // box while its turn runs. The pane is read once more after the box, so that turn (by its frame or its fresh hook) isn't
+  // read as idle.
+  it("under the lease, a turn that starts while the input box is read isn't idle: the pane is read again after the box", async () => {
+    const asks: Array<Record<string, unknown>> = [];
+    const answers = [{ ok: true }, { ok: false, activity: { state: "running" }, error: "a turn is running" }];
+    const transport = {
+      waitUntilIdle: async (_session: string, _ms: number, _signal: unknown, opts: Record<string, unknown>) => { asks.push(opts); return answers.shift(); },
+      claudeComposerEmpty: async () => ({ empty: true, detail: "the input box reads empty" }),
+    };
+    const setup = createTestApp(db);
+    const values: Record<string, unknown> = { rigRepo: setup.rigRepo, eventBus: setup.eventBus, sessionRegistry: setup.sessionRegistry, sessionTransport: transport };
+    const deps = fleetDeps({ get: (key: never) => values[key as string] });
+    expect(await deps.readiness!("dev-claude@alpha", { paneOnly: true })).toEqual({ state: "running", detail: "a turn is running" });
+    expect(asks).toEqual([{ singleObservation: true, readinessFromPaneOnly: true }, { singleObservation: true, readinessFromPaneOnly: true }]);
+  });
 });
