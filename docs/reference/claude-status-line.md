@@ -138,6 +138,31 @@ in the graph and topology views. The main percentage shown stays raw usage, and 
 do the `contextUsage.percent` filter, the `context-usage-threshold` watchdog policy
 and context-pressure health findings. The configured budget drives none of these.
 
+### Where to set the managed compaction threshold
+
+On Claude Code 2.1.336 and later, `policies.claude_compaction.threshold_percent`
+is a percent of Claude's auto-compact window (of the full window when Claude's
+auto-compact is off), because managed compaction compares it with Claude's
+compaction figure. Claude compacts on its own about 33K tokens below that window.
+Claude Code's documentation gives about 367K tokens for a 400K window and about
+967K for 1M, which is about 92% and 97%.
+
+OpenRig's preparation turn, which writes the restore map before `/compact`, adds
+tokens of its own, so keep the threshold at least about 40K tokens below Claude's
+point. That margin is OpenRig's estimate, not a Claude figure. The default 80
+suits windows of 400K and larger: 80% of 400K is 320K, about 47K below Claude's
+point. On a 200K window, use about 60 or lower (120K, about 47K below). That
+figure is inferred: Claude's documentation doesn't give the 200K point, and the
+same 33K buffer would put it near 167K, about 83%. To compact later, raise Claude's `autoCompactWindow`
+rather than the threshold. When that window is already the model's full window,
+Claude caps it there, so raise the threshold instead, as long as it still leaves
+the room above (about 40K, OpenRig's estimate): on a 1M window, 90 moves the trigger
+from 800K to 900K, about 67K below the documented 967K point.
+
+Before 2.1.336, Claude's figure measured the full context window, so a threshold
+chosen then fires earlier on 2.1.336 and later whenever the auto-compact window is
+smaller than the full window.
+
 ## Claude usage-limit detection
 
 The status line supplies subscription usage windows and their reset timestamps.
