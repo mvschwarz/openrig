@@ -87,6 +87,13 @@ it("delivers through the other machine's own send route, wrapped as rig send --h
   expect(local.send).not.toHaveBeenCalled();
 });
 
+it("carries readsBack to the other machine only when the caller says it shows the sender this seat's conversation", async () => {
+  await send({ session: "dev-impl@lab", text: "Which audience?", host: "box2", readsBack: true }, "owner@external");
+  await send({ session: "dev-impl@lab", text: "Which audience?", host: "box2" }, "owner@external");
+  expect(calls[0]!.body).toMatchObject({ fromAnotherHost: true, readsBack: true });
+  expect(calls[1]!.body).not.toHaveProperty("readsBack");
+});
+
 it("an unsigned send goes unsigned: no sender header, and the envelope's unknown-sender marker", async () => {
   const out = await send({ session: "dev-impl@lab", text: "hello", host: "box2", actorSession: "claimed@lab" });
   expect(out.status).toBe(200);
