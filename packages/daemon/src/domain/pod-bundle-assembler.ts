@@ -164,6 +164,7 @@ export class PodBundleAssembler {
 
         // Collect import entries — always record provenance, only vendor once
         const importEntries: PodBundleAgentImportEntry[] = [];
+        const wrapped = result.resolved.wrapped;
         for (const imp of result.imports) {
           const importVendorPath = `agents/${imp.spec.name}`;
 
@@ -177,13 +178,27 @@ export class PodBundleAssembler {
             name: imp.spec.name,
             version: imp.spec.version,
             path: importVendorPath,
-            originalRef: this.findOriginalImportRef(result.resolved.spec, imp.spec.name, result.imports),
+            originalRef: wrapped
+              ? wrapped.refs.find((r) => r.spec.sourcePath === imp.sourcePath)?.ref ?? `unknown:${imp.spec.name}`
+              : this.findOriginalImportRef(result.resolved.spec, imp.spec.name, result.imports),
             hash: imp.hash,
           });
         }
 
+        // #4314: a wrapper's own file points at the stock spec (`wraps`) and at its imports, and the stock spec's file at
+        // its imports: each is rewritten to the vendored folders, so an installed bundle resolves them from the archive.
+        if (wrapped) {
+          for (const [file, dir] of [["wrapper", agentVendorPath], ["base", `agents/${wrapped.base.spec.name}`]] as const) {
+            this.rewriteAgentYamlImportRefs(
+              nodePath.join(opts.outputDir, dir, "agent.yaml"),
+              dir,
+              wrapped.refs.filter((r) => r.file === file).map((r) => ({ originalRef: r.ref, vendoredPath: `agents/${r.spec.spec.name}` })),
+            );
+          }
+        }
+
         // Rewrite vendored agent.yaml import refs to local: vendored paths
-        if (result.imports.length > 0) {
+        if (!wrapped && result.imports.length > 0) {
           this.rewriteAgentYamlImportRefs(
             nodePath.join(opts.outputDir, agentVendorPath, "agent.yaml"),
             agentVendorPath,
