@@ -145,21 +145,21 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
           const source = captured.kind === "resolved" ? captured.session : carriedSource?.nodeId === nodeId ? carriedSource : null;
           const follow = followCurrentSeatSession(rigRepo.db, sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
             source?.id ?? null, "claude-code", source?.resumeToken);
-          if (follow.kind === "resume") return { snapshotId: snapshot.id, resumes: true, automatic: false, conversation: follow.session.resumeToken ?? null };
+          if (follow.kind === "resume") return { snapshotId: snapshot.id, resumes: true, via: "current-conversation", conversation: follow.session.resumeToken ?? null };
           if (follow.kind === "decide") return { snapshotId: snapshot.id, resumes: false, why: `stops for a decision: ${follow.error(node?.logicalId ?? nodeId, "rig seat launch --fresh")}` };
         }
       }
       const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", carry, node?.restorePolicy);
       if (outcome.kind !== "resume") return { snapshotId: snapshot.id, resumes: false, why: outcome.why };
       const occupant = resolveActiveSnapshotSession(snapshot.data, nodeId);
-      if (occupant.kind === "resolved") return { snapshotId: snapshot.id, resumes: true, automatic: false, conversation: occupant.session.resumeToken ?? null };
+      if (occupant.kind === "resolved") return { snapshotId: snapshot.id, resumes: true, via: "snapshot", conversation: occupant.session.resumeToken ?? null };
       const carried = snapshot.data.periodicResumeSourcesByNode?.[nodeId];
       const sessions = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
       if (!carried || !sessions || !periodicCarryIsCurrent(rigRepo.db, sessions.getSessionsForRig(rigId), rigId, nodeId, carried,
         node?.runtime, snapshot.data.nodes.find((n) => n.id === nodeId)?.runtime, node?.restorePolicy)) {
         return { snapshotId: snapshot.id, resumes: false, why: "carries a periodic resume source that is no longer this seat's current resumable session" };
       }
-      return { snapshotId: snapshot.id, resumes: true, automatic: true, conversation: carried.resumeToken ?? null };
+      return { snapshotId: snapshot.id, resumes: true, via: "periodic-carry", conversation: carried.resumeToken ?? null };
     },
     effortChange: async (nodeId, pane) => {
       const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
