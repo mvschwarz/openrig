@@ -62,6 +62,15 @@ export const LAST_TICK_STALE_MS = 1000;
  */
 export const HEALTHZ_RESPONSIVENESS_BUDGET_MS = 250;
 
+/**
+ * Length (ms) of the recent window reported as `recent` on `/healthz`. Ten minutes is twice a five-minute poll, so
+ * consecutive polls overlap and a gap between them is not lost; the 250 ms tick interval would make 40 ticks only 10 s.
+ */
+export const EVENT_LOOP_RECENT_WINDOW_MS = 600_000;
+
+/** Upper bound on the interval ring, so an unusually small `tickIntervalMs` cannot ask for a huge allocation. */
+const RECENT_RING_MAX_INTERVALS = 65_536;
+
 export interface EventLoopHealthInput {
   lagMeanMs: number;
   lastTickAgeMs: number;
@@ -77,6 +86,28 @@ export function evaluateEventLoopHealthy(input: EventLoopHealthInput): boolean {
     && input.lastTickAgeMs < LAST_TICK_STALE_MS;
 }
 
+/**
+ * How the loop behaved over the last {@link EVENT_LOOP_RECENT_WINDOW_MS}, and how much of it was seen. Missing data is
+ * `null`, never 0: a window that was not observed must not read as a quiet one.
+ */
+export interface EventLoopRecent {
+  /** The window length (ms). */
+  windowMs: number;
+  /** How long the monitor has run since `start()`, capped at `windowMs`. */
+  ageMs: number;
+  /** Total length (ms) of the finished tick intervals that lie wholly inside the window; never above `windowMs`. */
+  observedMs: number;
+  /** True while the monitor has run for less than `windowMs`. */
+  warmingUp: boolean;
+  /**
+   * Longest finished tick interval (ms) that ENDED inside the window, at its full length (it may be longer than the
+   * window); `null` when none ended inside it. A block still in progress has no end yet and is not counted.
+   */
+  maxGapMs: number | null;
+  /** Event-loop utilization (0..1) over the wholly-observed intervals; `null` when there are none. */
+  utilization: number | null;
+}
+
 export interface EventLoopSnapshot {
   /** Mean event-loop delay in ms (histogram mean, ns→ms). */
   lagMeanMs: number;
@@ -88,6 +119,8 @@ export interface EventLoopSnapshot {
   lastTickAgeMs: number;
   /** Verdict from {@link evaluateEventLoopHealthy}. */
   healthy: boolean;
+  /** The last few minutes, read without resetting or consuming anything. */
+  recent: EventLoopRecent;
 }
 
 export interface EventLoopMonitorOptions {
@@ -105,6 +138,8 @@ export interface EventLoopMonitorOptions {
   /** Optional diagnostic observation on the existing tick; never a new timer. */
   onTick?: (at: number, previous: number) => void;
   monotonicNow?: () => number;
+  /** Cumulative event-loop utilization reading (ms of active and idle time). Defaults to `performance.eventLoopUtilization()`. */
+  eventLoopUtilization?: () => { active: number; idle: number };
 }
 
 const NS_PER_MS = 1_000_000;
@@ -120,6 +155,14 @@ export class EventLoopMonitor {
   private monotonicTick: number;
   private readonly monotonicNow: () => number;
   private readonly onTick?: (at: number, previous: number) => void;
+  private readonly readElu: () => { active: number; idle: number };
+  // Recent window: one interval per tick, (end, length, active, idle) in a ring allocated once.
+  private readonly ring: Float64Array;
+  private readonly ringCapacity: number;
+  private ringHead = 0;
+  private ringCount = 0;
+  private startedAtMono: number | null = null;
+  private lastElu: { active: number; idle: number };
 
   constructor(opts: EventLoopMonitorOptions = {}) {
     this.now = opts.now ?? Date.now;
@@ -127,6 +170,13 @@ export class EventLoopMonitor {
     this.monotonicTick = this.monotonicNow();
     this.onTick = opts.onTick;
     this.tickIntervalMs = opts.tickIntervalMs ?? EVENT_LOOP_TICK_INTERVAL_MS;
+    this.readElu = opts.eventLoopUtilization ?? (() => performance.eventLoopUtilization());
+    this.ringCapacity = Math.min(
+      RECENT_RING_MAX_INTERVALS,
+      Math.ceil(EVENT_LOOP_RECENT_WINDOW_MS / Math.max(1, this.tickIntervalMs)) + 2,
+    );
+    this.ring = new Float64Array(this.ringCapacity * 4);
+    this.lastElu = this.readElu();
     this.histogram = monitorEventLoopDelay({
       resolution: opts.resolutionMs ?? EVENT_LOOP_DELAY_RESOLUTION_MS,
     });
@@ -143,6 +193,11 @@ export class EventLoopMonitor {
     this.eluBaseline = performance.eventLoopUtilization();
     this.lastTickAt = this.now();
     this.monotonicTick = this.monotonicNow();
+    // A (re)start begins a new window: no interval from before it is carried over.
+    this.ringHead = 0;
+    this.ringCount = 0;
+    this.startedAtMono = this.monotonicTick;
+    this.lastElu = this.readElu();
     this.timer = setInterval(() => this.recordTick(), this.tickIntervalMs);
     // A monitor tick must never keep the daemon alive on its own.
     this.timer.unref?.();
@@ -153,7 +208,57 @@ export class EventLoopMonitor {
     this.lastTickAt = this.now();
     const previous = this.monotonicTick;
     this.monotonicTick = this.monotonicNow();
+    if (this.started) this.recordInterval(previous, this.monotonicTick);
     try { this.onTick?.(this.monotonicTick, previous); } catch { /* Health never depends on diagnostics. */ }
+  }
+
+  /** Store the finished interval (start, end] with the event-loop active and idle time spent over it. */
+  private recordInterval(start: number, end: number): void {
+    const elu = this.readElu();
+    const base = this.ringHead * 4;
+    this.ring[base] = end;
+    this.ring[base + 1] = end - start;
+    this.ring[base + 2] = Math.max(0, elu.active - this.lastElu.active);
+    this.ring[base + 3] = Math.max(0, elu.idle - this.lastElu.idle);
+    this.lastElu = elu;
+    this.ringHead = (this.ringHead + 1) % this.ringCapacity;
+    if (this.ringCount < this.ringCapacity) this.ringCount++;
+  }
+
+  /**
+   * The window `(now - W, now]` on the monotonic clock. Gaps count by where they END, at full length; coverage and
+   * utilization use only intervals that lie wholly inside the window (nothing is interpolated at the left edge).
+   * Reading only computes over the ring: it resets nothing and keeps no per-reader state.
+   */
+  private recentWindow(): EventLoopRecent {
+    const windowMs = EVENT_LOOP_RECENT_WINDOW_MS;
+    const now = this.monotonicNow();
+    const cutoff = now - windowMs;
+    let maxGapMs: number | null = null;
+    let observedMs = 0;
+    let active = 0;
+    let idle = 0;
+    for (let n = 0; n < this.ringCount; n++) {
+      const base = n * 4;
+      const end = this.ring[base]!;
+      const gap = this.ring[base + 1]!;
+      if (end <= cutoff) continue;
+      if (maxGapMs === null || gap > maxGapMs) maxGapMs = gap;
+      if (end - gap > cutoff) {
+        observedMs += gap;
+        active += this.ring[base + 2]!;
+        idle += this.ring[base + 3]!;
+      }
+    }
+    const runMs = this.startedAtMono === null ? 0 : Math.max(0, now - this.startedAtMono);
+    return {
+      windowMs,
+      ageMs: Math.min(windowMs, runMs),
+      observedMs,
+      warmingUp: runMs < windowMs,
+      maxGapMs,
+      utilization: active + idle > 0 ? active / (active + idle) : null,
+    };
   }
 
   snapshot(): EventLoopSnapshot {
@@ -167,6 +272,7 @@ export class EventLoopMonitor {
       utilization: elu.utilization,
       lastTickAgeMs,
       healthy: evaluateEventLoopHealthy({ lagMeanMs, lastTickAgeMs }),
+      recent: this.recentWindow(),
     };
   }
 

@@ -1762,6 +1762,17 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(JSON.parse(event.payload)).toMatchObject({ nativeSessionId: "codex-fresh-uuid" });
   });
 
+  it("takes a snapshot that names the new occupant, as a runtime switch does, so a later relaunch resumes its conversation", async () => {
+    const seat = seedSeat({ clean: true, runtime: "codex", model: "gpt-5.6-codex" });
+    harnessResult = { ok: true, resumeToken: "codex-fresh-uuid", resumeType: "codex_thread_id" };
+    paneCommand = "codex";
+    const result = await service.launchFresh({ seatRef: "dev.impl", fresh: true, reason: "codex blank restart" });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    const snapshot = db.prepare("SELECT kind, data FROM snapshots WHERE rig_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(seat.rig.id) as { kind: string; data: string };
+    expect(snapshot.kind).toBe("fresh-launch");
+    expect(JSON.parse(snapshot.data).activeSessionIdByNode?.[seat.node.id]).toBe(result.ok ? result.sessionId : "");
+  });
+
   it("supersedes historically ambiguous dead rows without selecting a continuity source", async () => {
     const seat = seedSeat();
     alive.delete(seat.sessionName);

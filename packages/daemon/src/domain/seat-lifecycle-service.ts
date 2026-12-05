@@ -52,11 +52,11 @@ import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import type { PaneCutoverTiming } from "./pane-cutover.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import {
-  effortPrecedence, emittedEffortFromArgv, readNativeEffort, readSeatEffort, resolveSeatEffort, unknownLevelWarning,
+  effortPrecedence, emittedEffortFromArgv, readLaunchedEffort, readNativeEffort, readSeatEffort, resolveSeatEffort, unknownLevelWarning,
   type EffortResolution, type NativeEffortObservation,
 } from "./seat-effort.js";
 import {
-  claudeCommandSessionToken, codexProcessArgv, codexProcessResumeToken, observeClaudePaneRuntime, observeCodexPaneProcess, processArgv,
+  claudeCommandSessionToken, codexProcessResumeToken, processArgv,
 } from "./native-process-lineage.js";
 import { defaultInPlaceRestartIo } from "./seat-restart-in-place.js";
 import nodePath from "node:path";
@@ -76,6 +76,9 @@ import { neverStarted, recordStopBeforeStart } from "./seat-stop-before-start.js
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { recordedProcessEnded, recordedProcessStillRunning } from "./reconciler.js";
 import { readProcessTable, readProcessTableCensusNow, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
+import { SnapshotCapture } from "./snapshot-capture.js";
+import { SnapshotRepository } from "./snapshot-repository.js";
+import { CheckpointStore } from "./checkpoint-store.js";
 import { applySelectedHome, readRuntimeHomeState, recordRuntimeHome, revertSelectedHome, RECORDABLE_HOME_RUNTIMES, type RecordRuntimeHomeResult, type RuntimeHomeRecordRef,
   type RuntimeHomeState, type SelectedHomePlan } from "./seat-runtime-home-record.js";
 
@@ -1030,20 +1033,17 @@ export class SeatLifecycleService {
     } else if (runtime === "pi") {
       ({ emitted, observed } = await this.piEffort(seat.nodeId, session.session_name, saved));
     } else {
-      const observe = runtime === "claude-code" ? observeClaudePaneRuntime : observeCodexPaneProcess;
-      const process = (await observe({ target, tmux: this.tmuxAdapter, ...(runtime === "codex" ? { requireArgv: true } : {}),
-        ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) }))?.process;
-      if (!process) {
+      const launch = await readLaunchedEffort({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+      if (!launch) {
         emitted = { state: "unknown", detail: `No single ${runtime === "claude-code" ? "Claude" : "Codex"} process could be read in the seat's pane.` };
         observed = { state: "not_verified", detail: "The running process could not be read, so no turn can be tied to its launch." };
       } else {
-        const argv = runtime === "codex" ? codexProcessArgv(process) : processArgv(process.command);
-        if (!argv) {
+        const { process } = launch;
+        if (!launch.emitted) {
           emitted = { state: "unknown", detail: "The running Codex's exact arguments could not be read, so its launch effort is unknown." };
           observed = { state: "not_verified", detail: "The running Codex's exact arguments could not be read, so no native turn can be tied to its launch." };
         } else {
-          const flag = emittedEffortFromArgv(runtime, argv);
-          const value = flag.flag === "present" ? flag.value : null;
+          const { value } = launch.emitted;
           emitted = { state: "observed", value, pid: process.pid, startedAt: process.startedAt ?? null, matchesSaved: value === saved.effective };
           // Native effort is attributed only from the transcript of the conversation this process is on.
           const joined = await this.joinedTranscript(runtime, session, process);
@@ -2366,6 +2366,14 @@ export class SeatLifecycleService {
       } catch (error) {
         resultWarnings = [...(warnings ?? []), `continuity policy was not armed for ${seat.logicalId}: ${(error as Error).message}`];
       }
+    }
+    // The newest default restore describes the new occupant, as a runtime switch's does: an older automatic snapshot would
+    // resume the conversation this launch replaced.
+    try {
+      new SnapshotCapture({ db: this.db, rigRepo: this.rigRepo, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus,
+        snapshotRepo: new SnapshotRepository(this.db), checkpointStore: new CheckpointStore(this.db) }).captureSnapshot(seat.rigId, "fresh-launch");
+    } catch (error) {
+      resultWarnings = [...(resultWarnings ?? []), `No snapshot was taken after this fresh launch (${(error as Error).message}). Until the next one is taken, a launch can resume the conversation this launch replaced.`];
     }
 
     if (attentionRequired) {

@@ -14,8 +14,11 @@ import { wrapPaneEnvelope } from "../lib/pane-envelope.js";
 import { isBoundTerminalSeat } from "../domain/terminal-seat.js";
 import { physicalSessionName } from "../domain/session-registry.js";
 import { isIssuedConversationAddress } from "../domain/issued-conversation-address.js";
-import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
+import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { captureRemoteSeat, sendToRemoteSeat, type TalkDeps } from "../domain/hosts/remote-talk.js";
+import { loadHostRegistry, type HostRegistryLoadResult } from "../domain/hosts/hosts-registry-reader.js";
+import { loadLearnedHostBindings, type LearnedHostBindingsFile } from "../domain/hosts/learned-host-bindings.js";
+import { correctReplyRouteHint } from "../domain/hosts/reply-route-hint.js";
 
 /** A registered machine a request names with `host`, other than this one; null for this machine or none. */
 function remoteHost(value: unknown): string | null {
@@ -247,7 +250,15 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     }
     const sendStartedAt = new Date().toISOString();
 
-    const result = await transport.send(body.session, body.text ?? "", {
+    // A message from another machine: its reply line was rendered there. When this machine knows it has no route for
+    // the command that line shows, only that line changes to say so (reply-route-hint.ts); the rest is delivered as sent.
+    const text = correctReplyRouteHint({
+      text: body.text ?? "", exactText, sender: derivedActor, fromAnotherHost: body.fromAnotherHost, selfHostId: getSelfHostId(),
+      loadRegistry: (c.get("hostRegistryLoader" as never) as (() => HostRegistryLoadResult) | undefined) ?? loadHostRegistry,
+      loadBindings: (c.get("hostBindingsLoader" as never) as (() => LearnedHostBindingsFile) | undefined) ?? loadLearnedHostBindings,
+    });
+
+    const result = await transport.send(body.session, text, {
       deliveryId: body.deliveryId,
       expectedIdentity,
       verify: body.verify,
@@ -342,7 +353,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
           const entry = outbox.record({
             senderSession: derivedActor,
             destinationSession: body.session,
-            body: result.envelopeOmitted && exactText !== undefined ? exactText : body.text,
+            body: result.envelopeOmitted && exactText !== undefined ? exactText : text,
             ...sendIdentity,
           });
           // The input was dispatched successfully; mark its audit row as broadcast does.

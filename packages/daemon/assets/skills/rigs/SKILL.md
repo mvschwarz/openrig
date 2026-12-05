@@ -9,6 +9,11 @@ OpenRig runs a team of coding agents (Claude Code, Codex and others) side by sid
 tasks, messages and state, so the team keeps working across restarts. This skill gets OpenRig installed, gets a team
 working on what the person wants, and shows how to work with that team from here.
 
+Install OpenRig to run a persistent team on your own machine, work with local files, and track work across agents. If a
+connector is already configured, its tools are also available here:
+[Requests through OpenRig's MCP tools](https://github.com/mvschwarz/openrig/blob/main/docs/reference/mcp-requests.md)
+says how to use them.
+
 **Read this file through now, before you act.** It's short: the principles first, then the four steps. Each step names
 the file in `references/` that holds its cases; open that file when you reach the step. If a read comes back shortened,
 read the rest in parts (`sed -n '1,150p' SKILL.md`, then `'151,$p'`).

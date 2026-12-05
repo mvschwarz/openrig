@@ -41,8 +41,10 @@ process.stdin.on("end", () => {
         total_output_tokens: contextWindow.total_output_tokens ?? null,
         current_usage: contextWindow.current_usage ?? null,
       },
-      // Capture the session environment, never the daemon's environment. Other native
-      // settings and runtime defaults are not observable through this payload.
+      // What `used_percentage` is measured against depends on the Claude Code version, so the daemon needs it.
+      claude_version: typeof raw.version === "string" ? raw.version : null,
+      // Capture the session environment, never the daemon's environment. This reads no
+      // settings files and guesses no runtime default.
       configured_budget_tokens: configuredBudgetTokens(contextWindow.context_window_size),
       session_id: raw.session_id ?? null,
       session_name: raw.session_name ?? null,

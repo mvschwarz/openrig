@@ -68,6 +68,8 @@ export interface SeatStatus {
   /** Beside the lifecycle, as `rig ps --nodes` reads it (node-inventory's agentLiveness): the current identity check saw a
    *  shell in the pane's foreground and didn't verify the seat's agent. Absent otherwise. */
   agent_liveness?: NonNullable<NodeInventoryEntry["agentLiveness"]>;
+  /** Beside the startup status, as `rig ps --nodes` reads it (node-inventory's conversationUnverified, #4443). */
+  conversation_unverified?: NonNullable<NodeInventoryEntry["conversationUnverified"]>;
   session_reason: SeatIdentityVerdict["reason"];
   startup_status: NodeInventoryEntry["startupStatus"];
   occupant_lifecycle: NodeInventoryEntry["occupantLifecycle"];
@@ -222,6 +224,7 @@ export class SeatStatusService {
       ...(entry.standbyStopped ? { standby_stopped: true as const } : {}),
       lifecycle_state: entry.lifecycleState,
       ...(entry.agentLiveness ? { agent_liveness: entry.agentLiveness } : {}),
+      ...(entry.conversationUnverified ? { conversation_unverified: entry.conversationUnverified } : {}),
       ...(entry.activityState !== undefined ? { activityState: entry.activityState } : {}),
       session_reason: entry.identityVerdict?.reason ?? null,
       startup_status: entry.startupStatus,

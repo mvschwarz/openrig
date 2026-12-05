@@ -129,7 +129,12 @@ it("preserves the actual status message in markerless activity-hook trust", () =
   const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: fs, activityRelayPath: RELAY });
   adapter.ensureCodexActivityHooks();
   const output = fs._store[CONFIG]!;
-  expect(output).toBe(input.replace(stale.hash, own.hash));
+  // The original groups and native choices keep their positions; missing events are added after them.
+  expect(output.startsWith(input.replace(stale.hash, own.hash))).toBe(true);
+  const hooks = parseToml(output).hooks as Record<string, Array<{ hooks: Array<{ command: string }> }>>;
+  for (const event of ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"]) {
+    expect(hooks[event]?.some(group => group.hooks.some(hook => hook.command === COMMAND))).toBe(true);
+  }
   adapter.ensureCodexActivityHooks();
   expect(fs._store[CONFIG]).toBe(output);
 });

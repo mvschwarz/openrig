@@ -14,6 +14,7 @@ import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWi
 import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
 import { resolveWindowsCommand } from "./windows-command.js";
 import { readPlatformEnv } from "./platform-env.js";
+import { durableNodeExecutable, homebrewNodeExecutable } from "./durable-node-executable.js";
 
 // Explicit public launch metadata, not a prefix/denylist over credential names.
 // Provider keys and OPENRIG_ACTIVITY_HOOK_TOKEN keep their non-typed channel.
@@ -113,24 +114,23 @@ function pairedCli(): { folder: string; rig: string } {
   throw new Error("Paired CLI unavailable");
 }
 
-/** The command that runs this daemon's paired `rig`: the node it runs on, then the CLI's rig file. The daemon records it
- *  in its home's activity-endpoint.json, where the openrig plugin finds it when an app has `rig` on no PATH. Null when
- *  there's no paired CLI. */
+/** The daemon records its paired `rig` command (its Node installation and CLI entry file) in activity-endpoint.json.
+ *  The openrig plugin reads this when an app has `rig` on no PATH. Null when there's no paired CLI. */
 export function pairedRigCommand(): string[] | null {
-  try { return [process.execPath, pairedCli().rig]; } catch { return null; }
+  try { return [durableNodeExecutable(), pairedCli().rig]; } catch { return null; }
 }
 
 /** The folders a seat's rig reads, for the Codex sandbox check (codexRigReach): the OpenRig home holding the seat's
  * rig link, the paired CLI that link resolves to, and the node running this daemon. rig in the seat runs on the first
- * node on the pane's PATH, which may be another one, so that node is a hint, never a definite gap. A folder that can't
- * be found is left out. */
+ * node on the pane's PATH, which may be another one, so that node is a hint, never a definite gap. Keep Homebrew's
+ * stable hook interpreter path rather than resolving it to a keg. A path that can't be found is left out. */
 export function seatRigReachPaths(env: Readonly<Record<string, string | undefined>> = {}): Omit<CodexRigReachPaths, "cwd"> {
   const real = (find: () => string) => { try { return realpathSync(find()); } catch { return undefined; } };
   const openrigHome = path.resolve(getOpenRigHome());
   const rigEntry = real(() => pairedCli().rig);
   return { openrigHome, rigInstall: real(() => pairedCli().folder), rigEntry,
     rigAlias: rigEntry ? path.join(rigAliasDirectory(openrigHome, rigEntry), "rig") : undefined,
-    node: real(() => process.execPath), home: env.HOME ?? os.homedir(),
+    node: homebrewNodeExecutable(process.execPath) ?? real(() => process.execPath), home: env.HOME ?? os.homedir(),
     tmpdir: env.TMPDIR ?? process.env.TMPDIR ?? os.tmpdir() };
 }
 

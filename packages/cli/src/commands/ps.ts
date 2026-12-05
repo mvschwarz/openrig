@@ -101,6 +101,8 @@ export interface NodeEntry {
   /** The daemon's reading beside the lifecycle: the current identity check saw a shell in the foreground and didn't verify
    *  the seat's agent. Absent otherwise. */
   agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
+  conversationUnverified?: { since: string; detail: string };
   /** The registry's recorded session status, kept when the served sessionStatus is corrected. */
   storedSessionStatus?: string | null;
   /** A community harness's seat: its label, maintainer and declared limits. */
@@ -140,6 +142,8 @@ export interface NodeEntry {
     availability: "known" | "unknown";
     usedPercentage: number | null;
     configuredBudget?: { tokens: number; usedPercentage: number | null; source: string } | null;
+    /** Claude Code 2.1.336+: Claude's percentage of its auto-compact window; `usedPercentage` is of the full window. */
+    compactionUsedPercentage?: number | null;
     fresh: boolean;
     state?: "critical" | "warning" | "low" | "unknown";
     sampledAt: string | null;
@@ -399,8 +403,9 @@ function parseFilter(filter: string): ParsedFilter | { error: string } {
   return { key, value, op };
 }
 
-// PL-012: derive a context-usage tier from a numeric percent. Lockstep
-// with daemon-side computeContextHealthSummary thresholds.
+// PL-012: derive a context-usage tier from a numeric percent: Claude's
+// compaction figure where a sample has one, else the full-window percent.
+// Lockstep with daemon-side computeContextHealthSummary thresholds.
 function deriveContextUsageState(percent: number | null | undefined): "critical" | "warning" | "low" | "unknown" {
   if (typeof percent !== "number") return "unknown";
   if (percent >= 80) return "critical";
@@ -550,7 +555,8 @@ function applyNodeFilter(entries: NodeEntry[], filter: ParsedFilter): NodeEntry[
       }
     }
     if (filter.key === "contextUsage.state") {
-      const derived = n.contextUsage?.state ?? deriveContextUsageState(n.contextUsage?.usedPercentage ?? null);
+      const derived = n.contextUsage?.state
+        ?? deriveContextUsageState(n.contextUsage?.compactionUsedPercentage ?? n.contextUsage?.usedPercentage ?? null);
       return derived === filter.value;
     }
     return true;
@@ -696,6 +702,12 @@ function agentLivenessLine(seat: string, node: NodeEntry): string {
   return `Liveness (${seat}): recorded running, agent not verified: the pane's foreground is ${command}, not a verified `
     + `${node.runtime ?? "agent"} agent (identity check at ${observedAt}). It may have exited to its shell, or run behind a `
     + `wrapper; rig capture ${seat} shows the pane.`;
+}
+
+/** #4443: startup reads ready from the pane, while the conversation the seat was asked to resume isn't proven. */
+function conversationUnverifiedPsLine(seat: string, unverified: { since: string; detail: string }): string {
+  return `Conversation (${seat}): unverified since ${unverified.since}: the runtime is ready, but the conversation it was `
+    + `asked to resume isn't proven. A later match in Codex's own records marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
 }
 
 // OPR.0.4.0.34 — the compact orch field set (PRD FR-4). Carries the
@@ -856,6 +868,8 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       compact.identityVerdict = { ...(verdict ? { verdict } : {}), ...(reason ? { reason } : {}), ...(observedAt ? { observedAt } : {}) };
     }
     if (n.agentLiveness) compact.agentLiveness = n.agentLiveness;
+    // #4443: the unproven conversation and its receipt, beside a ready startup.
+    if (n.conversationUnverified) compact.conversationUnverified = n.conversationUnverified;
     // held/attention reason (short) when present.
     if (n.heldReason) compact.heldReason = n.heldReason;
     if (n.startedWithoutRequired?.length) compact.startedWithoutRequired = n.startedWithoutRequired;
@@ -1622,7 +1636,7 @@ async function handleNodes(
         ? (n.needsAttention === true && servesQuestion(n) ? questionReason(n) ?? "reason unavailable"
           : n.latestError ? truncate(n.latestError, 40) : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 40)
           : n.agentActivity?.reason ?? "—")
-        : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : "—");
+        : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—");
       console.log(padCompactNodeRow(
         n.rigName,
         n.canonicalSessionName ?? "—",
@@ -1659,7 +1673,7 @@ async function handleNodes(
         n.restoreOutcome,
         missingSessionGuidance(n) ?? (n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
-          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : "—"),
+          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));
     }
@@ -1669,11 +1683,17 @@ async function handleNodes(
   }
   for (const line of modelLines(humanList as NodeEntry[])) console.log(line);
   for (const n of humanList as NodeEntry[]) {
-    if (n.contextUsage?.source === "claude_statusline_json" && n.contextUsage.configuredBudget) {
+    if (n.contextUsage?.source === "claude_statusline_json") {
       const budget = n.contextUsage.configuredBudget;
-      const detail = `configured ${budget.tokens} tokens from ${budget.source}`;
-      const percent = budget.usedPercentage == null ? "?" : `${budget.usedPercentage}%`;
-      console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} / ${percent} budget; ${detail}; sample ${n.contextUsage.sampledAt ?? "unknown"}`);
+      const compaction = n.contextUsage.compactionUsedPercentage;
+      // Claude's own figure replaces the budget estimate; a figure equal to full-window usage adds nothing.
+      const beside = typeof compaction === "number" && compaction !== n.contextUsage.usedPercentage
+        ? `${compaction}% compaction (Claude)`
+        : budget ? `${budget.usedPercentage == null ? "?" : `${budget.usedPercentage}%`} budget` : null;
+      if (beside) {
+        const detail = budget ? `configured ${budget.tokens} tokens from ${budget.source}; ` : "";
+        console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} / ${beside}; ${detail}sample ${n.contextUsage.sampledAt ?? "unknown"}`);
+      }
     }
     if (n.contextUsage?.source === "runner_reported") {
       console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} (runner-reported); sample ${n.contextUsage.sampledAt ?? "unknown"}`);
@@ -1692,6 +1712,7 @@ async function handleNodes(
   for (const n of humanList as NodeEntry[]) {
     if (livenessUnconfirmed(n)) console.log(livenessLine(n.canonicalSessionName ?? n.logicalId, n));
     if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n));
+    if (n.conversationUnverified) console.log(conversationUnverifiedPsLine(n.canonicalSessionName ?? n.logicalId, n.conversationUnverified));
     if (!n.intentionallyStopped && n.identityVerdict?.verdict === "pane_missing"
       && ["session_missing", "pane_pid_gone", "pane_exited"].includes(n.identityVerdict.reason ?? "")) {
       const missing = n.identityVerdict.reason === "session_missing" ? "session" : "pane";

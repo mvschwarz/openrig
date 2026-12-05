@@ -585,7 +585,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
       const migrate = () => {
         const warnings: string[] = [];
-        adapter.removeLegacyLaunchSettings(cwd, node.id, warnings, newer.sessionName);
+        adapter.prepareLegacyLaunchSettingsCleanup(cwd, node.id, warnings, newer.sessionName)?.apply();
         expect(warnings).toEqual([]);
         return JSON.parse(fs.readFileSync(settings, "utf8"));
       };

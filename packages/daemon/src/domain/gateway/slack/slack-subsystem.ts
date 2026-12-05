@@ -39,6 +39,9 @@ import { resolveRigRepresentative } from "../../queue-owner.js";
 import { recoveryTag } from "../../queue-recovery.js";
 import { getSelfHostId } from "../../hosts/fanout-contract.js";
 import { SettingsStore, type ResolvedSetting } from "../../user-settings/settings-store.js";
+import { hostname as osHostname } from "node:os";
+import { machineName } from "../../hosts/machine-name.js";
+import { RigRepository } from "../../rig-repository.js";
 import { envelopeChannel, forwardChannelProblems, makeEnvelopeForwarder } from "./forwarding.js";
 import type { HostRegistryLoadResult } from "../../hosts/hosts-registry-reader.js";
 import { startSocketInbound, type SocketInboundHandle, type WsLike } from "./socket-inbound.js";
@@ -343,12 +346,12 @@ function deadLetterBacklogFields(
   return { deadLetterBacklog: records, deadLetterBacklogState: "ok" };
 }
 
-/** The chosen host.name is display-only, including reserved-looking names. Only
- *  an unconfigured default or empty name falls back to the durable self-host id. */
-export function selfMachineLabel(displayName: Pick<ResolvedSetting, "value" | "source"> | null | undefined, selfId: string | null): string | null {
-  const name = displayName?.source !== "default" && typeof displayName?.value === "string" ? displayName.value.trim() : "";
-  if (name) return name;
-  return selfId;
+/** The chosen host.name is display-only, including reserved-looking names. Without one, the machine's hostname or its
+ *  one rig names it (machine-name.ts, the rule every machine label follows); only when none applies does the label fall
+ *  back to the durable self-host id. */
+export function selfMachineLabel(displayName: Pick<ResolvedSetting, "value" | "source"> | null | undefined, selfId: string | null,
+  machine: { hostname?: string | null; rigNames?: readonly string[] } = {}): string | null {
+  return machineName({ setting: displayName ?? null, hostname: machine.hostname, rigNames: machine.rigNames }) ?? selfId;
 }
 
 /** Build the production Slack gateway wire from config + secrets. Never throws on a missing
@@ -375,6 +378,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   const machineLabel = selfMachineLabel(
     (() => { try { return new SettingsStore().resolveOne("host.name"); } catch { return null; } })(),
     machineId,
+    {
+      hostname: (() => { try { return osHostname(); } catch { return null; } })(),
+      rigNames: (() => { try { return new RigRepository(opts.queueRepo.db).listUnarchivedRigNames(); } catch { return []; } })(),
+    },
   );
   const receiver = (() => { try { return resolveDefaultReceiver(opts.queueRepo.db); } catch { return null; } })();
   const inbound = effectiveInboundDestination(cfg, receiver?.session ?? null);

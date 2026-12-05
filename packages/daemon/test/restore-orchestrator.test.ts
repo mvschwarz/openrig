@@ -798,6 +798,125 @@ describe("RestoreOrchestrator", () => {
     expect(vi.mocked(claude.resume).mock.calls.at(-1)?.slice(1, 3)).toEqual(["claude_id", "carried-conversation"]);
   });
 
+  // A runtime that reports its native id just after it starts (Codex) can leave the fresh launch's snapshot without it.
+  // Reading the snapshot completes the id from that same occupant's own session record: no other session, never over a
+  // saved id, and the launch plan reads the same completed snapshot.
+  describe("a snapshot occupant whose native id was recorded after the snapshot", () => {
+    function freshOccupantWithoutId() {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "lead", role: "lead", runtime: "claude-code" },
+        { logicalId: "worker", role: "worker", runtime: "claude-code" },
+      ], edges: [], resumeType: "claude_id", resumeToken: "before-fresh" });
+      const lead = original.data.nodes.find(node => node.logicalId === "lead")!;
+      const worker = original.data.nodes.find(node => node.logicalId === "worker")!;
+      db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(lead.id);
+      const fresh = sessionRegistry.registerSession(lead.id, "r99-fresh", "fresh");
+      sessionRegistry.updateStatus(fresh.id, "running");
+      const snapshot = snapshotCapture.captureSnapshot(original.rigId, "fresh-launch");
+      expect(snapshot.data.sessions.find(row => row.id === fresh.id)?.resumeToken ?? null).toBeNull();
+      return { original, lead, worker, fresh, snapshot };
+    }
+    const plan = (rigId: string) => buildRestorePlanPreview(rigRepo.getRig(rigId)!, snapshotRepo.findLatestRestoreUsable(rigId), [], undefined, Date.now(), {})
+      .nodes.find(n => n.logicalId === "lead")!;
+
+    it("resumes the occupant's own conversation once its native id is recorded, and the launch plan says so", async () => {
+      const { original, fresh, snapshot } = freshOccupantWithoutId();
+      sessionRegistry.updateResumeToken(fresh.id, "claude_id", "reported-after-the-snapshot");
+      sessionRegistry.updateStatus(fresh.id, "exited"); // the relaunch's stop
+      const read = snapshotRepo.findLatestRestoreUsable(original.rigId)!;
+      expect(read.id).toBe(snapshot.id);
+      expect(read.data.sessions.find(row => row.id === fresh.id)).toMatchObject({ resumeType: "claude_id", resumeToken: "reported-after-the-snapshot", resumeIdFromSessionRecord: true });
+      expect(plan(original.rigId)).toMatchObject({ intendedAction: "resume-original", occupantSessionId: fresh.id });
+      // The provider switch's next-launch prediction reads the same selection.
+      const selected = snapshotRepo.selectRestoreUsable(original.rigId);
+      expect(selected.ok && snapshotLaunchOutcome(selected.snapshot.data, fresh.nodeId, "claude-code", "claude-code").kind).toBe("resume");
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "reported-after-the-snapshot") })
+        .launchSingleNode(original.rigId, "lead");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]?.slice(1, 3)).toEqual(["claude_id", "reported-after-the-snapshot"]);
+    });
+
+    it("still stops for a decision while the occupant's native id isn't recorded, and the plan says so", async () => {
+      const { original, fresh } = freshOccupantWithoutId();
+      sessionRegistry.updateStatus(fresh.id, "exited");
+      expect(plan(original.rigId).intendedAction).toBe("awaiting-decision");
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "lead");
+      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      expect(claude.resume).not.toHaveBeenCalled();
+    });
+
+    it("never takes an id from another session: not a newer row of the same agent, nor another agent's", async () => {
+      const { original, lead, worker, fresh } = freshOccupantWithoutId();
+      // The occupant itself never reports an id. A newer row of the same agent and the other agent both have one.
+      sessionRegistry.updateStatus(fresh.id, "exited");
+      const newer = sessionRegistry.registerSession(lead.id, "r99-newer");
+      sessionRegistry.updateResumeToken(newer.id, "claude_id", "a-newer-row");
+      sessionRegistry.updateStatus(newer.id, "exited");
+      db.prepare("UPDATE sessions SET resume_token = 'worker-conversation' WHERE node_id = ?").run(worker.id);
+      const read = snapshotRepo.findLatestRestoreUsable(original.rigId)!;
+      expect(read.data.sessions.find(row => row.id === fresh.id)?.resumeToken ?? null).toBeNull();
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "lead");
+      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      expect(claude.resume).not.toHaveBeenCalled();
+    });
+
+    it("never replaces an id the snapshot saved, even after the session's record changes", async () => {
+      const { original, fresh } = freshOccupantWithoutId();
+      sessionRegistry.updateResumeToken(fresh.id, "claude_id", "saved-in-the-snapshot");
+      const saved = snapshotCapture.captureSnapshot(original.rigId, "fresh-launch");
+      expect(saved.data.sessions.find(row => row.id === fresh.id)?.resumeToken).toBe("saved-in-the-snapshot");
+      db.prepare("UPDATE sessions SET resume_token = 'changed-later' WHERE id = ?").run(fresh.id);
+      sessionRegistry.updateStatus(fresh.id, "exited");
+      const read = snapshotRepo.findLatestRestoreUsable(original.rigId)!;
+      expect(read.data.sessions.find(row => row.id === fresh.id)).toMatchObject({ resumeToken: "saved-in-the-snapshot" });
+      expect(read.data.sessions.find(row => row.id === fresh.id)?.resumeIdFromSessionRecord).toBeUndefined();
+      const claude = mockClaudeResume();
+      await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "saved-in-the-snapshot") }).launchSingleNode(original.rigId, "lead");
+      expect(vi.mocked(claude.resume).mock.calls[0]?.slice(1, 3)).toEqual(["claude_id", "saved-in-the-snapshot"]);
+    });
+  });
+
+  // The fresh-launch and handover snapshots outrank the periodic one, so they keep its carry for a down sibling.
+  it.each([
+    ["fresh-launch", "immediately"], ["fresh-launch", "after the next periodic tick"],
+    ["handover", "immediately"], ["handover", "after the next periodic tick"],
+  ] as const)("#1822 a down agent resumes its own conversation after the other agent's %s snapshot (%s)", async (kind, when) => {
+    const original = seedRigAndSnapshot({ nodes: [
+      { logicalId: "lead", role: "lead", runtime: "claude-code" },
+      { logicalId: "worker", role: "worker", runtime: "claude-code" },
+    ], edges: [], resumeType: "claude_id", resumeToken: "lead-conversation" });
+    const lead = original.data.nodes.find(node => node.logicalId === "lead")!;
+    const worker = original.data.nodes.find(node => node.logicalId === "worker")!;
+    // Each agent has its own conversation, so a resume with the other agent's id can't pass (R1-C-F1).
+    db.prepare("UPDATE sessions SET resume_token = 'worker-conversation' WHERE node_id = ?").run(worker.id);
+    snapshotCapture.captureSnapshot(original.rigId, "auto-pre-down");
+    db.prepare("UPDATE sessions SET status = 'exited'").run();
+    const claude = mockClaudeResume();
+    const leadLaunch = await createOrchestrator({ claude, listProcesses: nativeLineage("claude-code", "lead-conversation") }).launchSingleNode(original.rigId, "lead");
+    expect(leadLaunch.launched?.[0]?.status).toBe("resumed");
+    expect(vi.mocked(claude.resume).mock.calls.at(-1)?.slice(1, 3)).toEqual(["claude_id", "lead-conversation"]);
+    await new PeriodicSnapshotScheduler({ db, snapshotCapture, snapshotRepo }).tick();
+    expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.data.periodicResumeSourcesByNode?.[worker.id]).toBeTruthy();
+    // The lead moves to a new conversation, and its fresh launch or handover takes its snapshot.
+    db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ? AND status = 'running'").run(lead.id);
+    const next = sessionRegistry.registerSession(lead.id, "r99-lead-next", kind === "fresh-launch" ? "fresh" : "handover");
+    sessionRegistry.updateResumeToken(next.id, "claude_id", "lead-new-conversation");
+    sessionRegistry.updateStatus(next.id, "running");
+    const taken = snapshotCapture.captureSnapshot(original.rigId, kind);
+    expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(taken.id);
+    if (when === "after the next periodic tick") {
+      await new PeriodicSnapshotScheduler({ db, snapshotCapture, snapshotRepo }).tick();
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.kind).toBe("auto-periodic");
+    }
+    const result = await createOrchestrator({ claude, listProcesses: nativeLineage("claude-code", "worker-conversation") }).launchSingleNode(original.rigId, "worker");
+    expect(result.snapshotSelection?.mode).toBe("automatic");
+    expect(result.launched?.[0]?.status).toBe("resumed");
+    expect(vi.mocked(claude.resume).mock.calls.at(-1)?.slice(1, 3)).toEqual(["claude_id", "worker-conversation"]);
+  });
+
   it("a stopped Claude seat's switch prediction across a periodic capture matches what rig launch then does: the plain launch resumes by carry, a pinned one doesn't", async () => {
     const original = seedRigAndSnapshot({ nodes: [
       { logicalId: "lead", role: "lead", runtime: "claude-code" },
@@ -896,6 +1015,28 @@ describe("RestoreOrchestrator", () => {
       expect(claude.resume).not.toHaveBeenCalled();
       expect(db.prepare("SELECT * FROM sessions ORDER BY id").all()).toEqual(before);
     });
+
+  // A relaunch (stop, then launch) right after a fresh launch resumed the conversation the fresh launch had replaced,
+  // because the newest snapshot was the periodic one taken before it. The fresh launch's own snapshot outranks it.
+  it("resumes a fresh launch's conversation from the snapshot it took, not the periodic one taken before it", async () => {
+    const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+      edges: [], resumeType: "claude_id", resumeToken: "before-fresh" });
+    const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+    const node = original.data.nodes[0]!;
+    db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(node.id);
+    const fresh = sessionRegistry.registerSession(node.id, "r99-fresh", "fresh");
+    sessionRegistry.updateResumeToken(fresh.id, "claude_id", "the-fresh-conversation");
+    sessionRegistry.updateStatus(fresh.id, "running");
+    expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
+    const named = snapshotCapture.captureSnapshot(original.rigId, "fresh-launch");
+    sessionRegistry.updateStatus(fresh.id, "exited"); // the relaunch's stop
+    expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(named.id);
+    const claude = mockClaudeResume();
+    const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+      .launchSingleNode(original.rigId, "worker");
+    expect(result.launched?.[0]?.status).toBe("resumed");
+    expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
+  });
 
   it("#1822 passes the carried source to a pod-aware runtime adapter", async () => {
     const { StubRuntimeAdapter } = await import("../src/adapters/stub-runtime-adapter.js");

@@ -141,6 +141,31 @@ describe("SnapshotRepository", () => {
     expect(() => repo.listSnapshots("rig-1")).toThrow();
   });
 
+  // #4467 R2-C-F1: reading a snapshot completes its occupant's late native id only for data restore can use, so a
+  // malformed record is refused or skipped exactly as before, and never throws during a healthy selection.
+  it.each([
+    ["a JSON null", "null"],
+    ["an object without the restore structure", JSON.stringify({ rig: { id: "rig-1" } })],
+  ])("an explicitly selected unusable snapshot (%s) is still refused as unusable", (_label, data) => {
+    db.prepare("INSERT INTO snapshots (id, rig_id, kind, data, created_at) VALUES ('unusable', 'rig-1', 'manual', ?, '2026-09-30 01:00:00')").run(data);
+    expect(repo.selectRestoreUsable("rig-1", "unusable")).toEqual(expect.objectContaining({ ok: false, code: "snapshot_unusable" }));
+    expect(repo.getSnapshot("unusable")?.data).toEqual(JSON.parse(data));
+  });
+
+  it("a healthy automatic selection isn't broken by newer unusable alternatives", () => {
+    const good = repo.createSnapshot("rig-1", "auto-pre-down", sampleData());
+    const insert = db.prepare("INSERT INTO snapshots (id, rig_id, kind, data, created_at) VALUES (?, 'rig-1', 'manual', ?, '2099-01-01 00:00:00')");
+    insert.run("newer-null", "null");
+    insert.run("newer-shapeless", JSON.stringify({ rig: { id: "rig-1" } }));
+    // Structurally usable, but its occupant entry is malformed (an ambiguous state with no candidates).
+    insert.run("newer-bad-occupant", JSON.stringify({ ...sampleData(), nodes: [{ id: "n1", logicalId: "lead" }],
+      activeOccupantsByNode: { n1: { kind: "ambiguous" } } }));
+    let selection: ReturnType<SnapshotRepository["selectRestoreUsable"]> | undefined;
+    expect(() => { selection = repo.selectRestoreUsable("rig-1"); }).not.toThrow();
+    expect(selection?.ok && selection.snapshot.id).toBe(good.id);
+    expect(() => repo.selectRestoreUsable("rig-1", "newer-bad-occupant")).not.toThrow();
+  });
+
   it("malformed nested roster data cannot throw or block a healthy fallback", () => {
     const good = repo.createSnapshot("rig-1", "manual", sampleData());
     db.prepare("UPDATE snapshots SET created_at = '2026-01-01 00:00:00' WHERE id = ?").run(good.id);

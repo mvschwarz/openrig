@@ -120,6 +120,8 @@ interface InventoryRow {
   resume_type: string | null;
   resume_token: string | null;
   resume_provenance?: string | null;
+  resume_last_verified?: string | null;
+  resume_last_probe_status?: string | null;
   startup_completed_at: string | null;
   binding_attachment_type: string | null;
   binding_id: string | null;
@@ -508,6 +510,75 @@ function deriveOccupantLifecycle(
   return "unknown";
 }
 
+/** NodeInventoryEntry.conversationUnverified (#4443). The context monitor promotes a Codex seat's startup to ready from its
+ *  pane alone, which reads the runtime, not the conversation. The receipt is the session's own record that its start
+ *  couldn't prove the requested conversation (unprovenResumeFailure). Only proof of that conversation ordered after it
+ *  clears it: a strict reconcile of this occupant's restore recorded after it while the session still holds that token,
+ *  or a later `resumable` stamp for that token from a reader of live state. A node's stored continuity label is a
+ *  historical fact with no order against this failure, so it doesn't count. */
+function deriveConversationUnverified(
+  db: Database.Database,
+  row: Pick<InventoryRow, "runtime" | "node_id" | "session_id" | "resume_token" | "resume_last_verified" | "resume_last_probe_status">,
+  sessionStatus: string | null,
+  startupStatus: string | null,
+  restore: RestoreProjection | undefined,
+): NodeInventoryEntry["conversationUnverified"] {
+  if (row.runtime !== "codex" || sessionStatus !== "running" || startupStatus !== "ready" || !row.session_id) return undefined;
+  const failed = unprovenResumeFailure(db, row.node_id, row.session_id);
+  if (!failed) return undefined;
+  const requested = failed.requestedResumeToken;
+  if (restore && !restore.retiredOccupant && restore.resumedRuntime === row.runtime && (restore.reconciledSeq ?? 0) > failed.seq
+    && row.resume_token?.trim() === requested) return undefined;
+  if (laterResumableStamp(db, row, row.session_id, requested, failed.createdAt)) return undefined;
+  return { since: sqliteUtcToIso(failed.createdAt), detail: failed.error ?? "" };
+}
+
+/** The current session's own record that its start couldn't prove the conversation it was asked to resume: its newest
+ *  `node.startup_failed` at the harness launch (where the resume itself is checked) that requested a token. A Codex
+ *  resume launch succeeds only with that proof, so a failure at a later step doesn't count. The harness launches once per
+ *  session, so a later `node.startup_ready` for it (a completed continue, or a readiness promotion) proves nothing and
+ *  doesn't end the receipt. */
+function unprovenResumeFailure(db: Database.Database, nodeId: string, sessionId: string):
+  { requestedResumeToken: string; error?: string; createdAt: string; seq: number } | undefined {
+  const row = db.prepare(
+    "SELECT payload, created_at, seq FROM events WHERE node_id = ? AND type = 'node.startup_failed' AND json_extract(payload, '$.sessionId') = ? AND json_extract(payload, '$.stage') = 'harness_launch' ORDER BY seq DESC LIMIT 1",
+  ).get(nodeId, sessionId) as { payload: string; created_at: string; seq: number } | undefined;
+  if (!row) return undefined;
+  try {
+    const event = JSON.parse(row.payload) as { requestedResumeToken?: unknown; error?: unknown };
+    const requested = typeof event.requestedResumeToken === "string" ? event.requestedResumeToken.trim() : "";
+    if (!requested) return undefined;
+    return { requestedResumeToken: requested, ...(typeof event.error === "string" ? { error: event.error } : {}), createdAt: row.created_at, seq: row.seq };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether the session's `resumable` stamp is later proof of the requested conversation: written after the failure, for the
+ *  same token, and not by an operator's token write. `rig seat set-resume-token` stamps the same fields without observing
+ *  the process or Codex's records, and records `session.resume_token_set`, so a stamp no later than the session's newest
+ *  such event doesn't count. A stamp inside the failure's own second can't be ordered against it either; the next
+ *  stamp is later. */
+function laterResumableStamp(
+  db: Database.Database,
+  row: Pick<InventoryRow, "node_id" | "resume_token" | "resume_last_verified" | "resume_last_probe_status">,
+  sessionId: string,
+  requested: string,
+  failedAt: string,
+): boolean {
+  const stampedAt = row.resume_last_verified;
+  if (row.resume_last_probe_status !== "resumable" || !stampedAt || stampedAt <= failedAt || row.resume_token?.trim() !== requested) return false;
+  const operatorSet = db.prepare(
+    "SELECT created_at FROM events WHERE node_id = ? AND type = 'session.resume_token_set' AND json_extract(payload, '$.sessionId') = ? ORDER BY seq DESC LIMIT 1",
+  ).get(row.node_id, sessionId) as { created_at: string } | undefined;
+  return !operatorSet || stampedAt > operatorSet.created_at;
+}
+
+/** SQLite's datetime('now') text ("YYYY-MM-DD HH:MM:SS", UTC) as ISO; any other text unchanged. */
+function sqliteUtcToIso(text: string): string {
+  return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(text) ? `${text.replace(" ", "T")}Z` : text;
+}
+
 function deriveContinuityOutcome(
   row: InventoryRow,
   restore: RestoreProjection | undefined,
@@ -537,6 +608,8 @@ function deriveContinuityOutcome(
 interface RestoreProjection {
   outcome: NodeRestoreOutcome;
   resumedRuntime?: "claude-code" | "codex" | "pi" | "omp";
+  /** With `resumedRuntime`: the sequence of the strict reconcile receipt that set it, so a reader can order it. */
+  reconciledSeq?: number;
   /** The attempt started before the node's latest completed handover, so it restored an earlier occupant. */
   retiredOccupant?: true;
 }
@@ -618,7 +691,8 @@ function buildRestoreOutcomeMap(db: Database.Database, rigId?: string): Map<stri
       const key = restoreKey(row.rig_id, event.nodeId);
       map.set(key, {
         outcome: mapStatus(event.to),
-        ...(strict ? { resumedRuntime: evidence!.fgProcess === "claude" ? "claude-code" as const : evidence!.fgProcess as "codex" | "pi" | "omp" } : {}),
+        ...(strict ? { resumedRuntime: evidence!.fgProcess === "claude" ? "claude-code" as const : evidence!.fgProcess as "codex" | "pi" | "omp",
+          reconciledSeq: row.seq } : {}),
       });
       // A zero attemptId names no attempt (every subset clear writes it): it acknowledges the outcome it
       // replaces, so it is as current as that outcome. With nothing replaced, it describes no attempt.
@@ -967,6 +1041,8 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       s.resume_type,
       s.resume_token,
       s.resume_provenance,
+      s.resume_last_verified,
+      s.resume_last_probe_status,
       s.startup_completed_at,
       b.attachment_type as binding_attachment_type,
       b.id as binding_id,
@@ -1131,6 +1207,7 @@ function buildInventoryItem(
     identityVerdict: identityVerdict?.verdict ?? null,
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
+  const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
   const entry: NodeInventoryEntry = {
     nodeId: row.node_id,
     rigId: row.rig_id,
@@ -1222,6 +1299,7 @@ function buildInventoryItem(
     // never observed; carries evidence on mismatch/missing.
     identityVerdict,
     ...(agentLiveness ? { agentLiveness } : {}),
+    ...(conversationUnverified ? { conversationUnverified } : {}),
     heldReason: deriveHeldReason(db, row.rig_id, row.node_id, sessionStatus),
     ...(row.handover_at ? startedWithoutRequired(db, row.node_id, row.session_id) : {}),
   };

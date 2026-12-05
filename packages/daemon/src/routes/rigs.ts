@@ -336,6 +336,7 @@ rigsRoutes.get("/:id/graph", async (c) => {
     oriented: n.oriented,
     contextUsedPercentage: n.contextUsage?.usedPercentage ?? null,
     contextConfiguredBudget: n.contextUsage?.configuredBudget ?? null,
+    contextCompactionUsedPercentage: n.contextUsage?.compactionUsedPercentage ?? null,
     contextFresh: n.contextUsage?.fresh ?? false,
     contextAvailability: n.contextUsage?.availability ?? "unknown",
     contextTotalInputTokens: n.contextUsage?.totalInputTokens ?? null,

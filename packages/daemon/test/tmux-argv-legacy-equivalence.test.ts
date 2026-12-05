@@ -135,6 +135,8 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   await a.serverStartTime(SESSION);
   await a.probeSession(SESSION);
   await a.hasSession(SESSION);
+  await a.probeTarget("%1");
+  await a.probeTarget("%1", { pid: "4242", start: "1700000000" }); // a pane's probe held to its server (if-shell -F)
   await a.createSession(SESSION, "/w x", { PATH: "/a b:$HOME", Q: "it's" });
   await a.sendText(SESSION, "hello");
   await a.sendText(SESSION, "1", undefined, { bracketed: false });
@@ -176,6 +178,7 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   await a.hasSessionEnvBatch(SESSION, ["OPENRIG_NODE_ID", "OPENRIG_RUNTIME"]);
   await a.startPipePane(SESSION, "/tmp/out dir/it's.log");
   await a.stopPipePane(SESSION);
+  await a.stopPipePane("%1", { pid: "4242", start: "1700000000" }); // a pane's stop held to its server (if-shell -F)
   await a.capturePanesContent([SESSION, "alpha", "missing"], 50);
   await a.capturePaneContent(SESSION, 30);
   await a.capturePaneContent(SESSION, 30, { escapeSequences: true });
