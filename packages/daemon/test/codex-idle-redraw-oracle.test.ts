@@ -1,0 +1,234 @@
+import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { SeatActivityService } from "../src/domain/seat-activity-service.js";
+import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
+import { CODEX_ACTIVITY_RUNG_INVENTORY } from "../src/domain/activity-taxonomy.js";
+import { attachAgentActivity } from "../src/domain/node-inventory.js";
+
+// Sanitized Codex 0.169.0 idle captures (completed prompt without warnings,
+// rate-limit warning above the composer, and the Warnings modal after a compact error).
+const COMPLETED_NO_WARNINGS = [
+  "  Finished the task. Queue is empty.",
+  "",
+  "  Worked for 6m 0s • 03:09",
+  "",
+  "",
+  "› Ask Codex to do anything",
+  "",
+  "  GPT-6.1-Sol medium · ~/example/work…",
+  "  ← for agents · ? for shortcuts",
+].join("\n");
+
+const WARNING_ABOVE_IDLE_PROMPT = [
+  "⚠ Heads up, you have less than 5% of your",
+  "  weekly limit left. Run /status for a",
+  "  breakdown.",
+  "",
+  "",
+  "› Ask Codex to do anything",
+  "",
+  "  GPT-6.1-Sol medium · ~/example/work…",
+  "  ← for agents · ? for shortcuts",
+].join("\n");
+
+const WARNINGS_MODAL_IDLE = [
+  "■ Error running remote compact task: You’ve hit your usage limit. Visit",
+  "https://chatgpt.com/settings/usage to purchase more credits or try again",
+  "at Dec 10th, 2026 9:14 AM.",
+  "",
+  "",
+  "  Warnings",
+  "",
+  "  No warnings",
+  "",
+  "  k keep & next · esc dismiss & close · ^o copy · ←/→ warning",
+].join("\n");
+
+const WORKING_SCREEN = readFileSync(
+  new URL("./fixtures/input-box/codex-0.167.0/working.txt", import.meta.url),
+  "utf8",
+);
+
+const STREAMING_NO_SPINNER = [
+  "• Streaming an unfinished answer line 1",
+  "",
+  "",
+  "› Ask Codex to do anything",
+  "",
+  "  GPT-6.1-Sol medium · ~/example/work…",
+  "  ← for agents · ? for shortcuts",
+].join("\n");
+
+function makeCodexHarness(initialScreen: string) {
+  let time = Date.parse("2026-12-04T07:50:00.200Z");
+  let screen = initialScreen;
+  let pane = { id: "%10", pid: 9040 };
+  let windowActivitySec = Math.floor(time / 1000) - 60;
+  const session = "worker@fixture";
+  const node = "node-codex-1";
+  const structural = new SeatStructuralActivityService(
+    { capturePaneContent: async () => screen } as never,
+    () => new Date(time),
+  );
+  const oracle = new SeatActivityService({
+    tmux: { readPaneLastActivity: async () => windowActivitySec },
+    defaultWindowSeconds: 3,
+    now: () => new Date(time),
+    structuralActivity: structural,
+  } as never);
+  oracle.declareRungInventory({ seatNodeId: node, sessionName: session }, CODEX_ACTIVITY_RUNG_INVENTORY);
+  oracle.recordCodexOccupant(node, { paneId: pane.id, pid: pane.pid });
+
+  const capture = async () => structural.pollSeat(
+    session,
+    new Map([[session, { text: screen, capturedAt: new Date(time + 50), pane }]]),
+    "codex",
+    null,
+    new Date(time),
+  );
+
+  // Mirror startup.ts order: SeatActivityService runs first, then SeatStructuralActivityService.
+  const tickActivityFirst = async (stepMs = 1000) => {
+    time += stepMs;
+    await oracle.pollSeat(session);
+    await capture();
+  };
+
+  return {
+    session,
+    node,
+    structural,
+    oracle,
+    capture,
+    tickActivityFirst,
+    now: () => new Date(time),
+    setScreen: (next: string) => { screen = next; },
+    setPane: (next: { id: string; pid: number }) => { pane = next; },
+    bumpWindowActivity: () => { windowActivitySec = Math.floor(time / 1000); },
+    setWindowActivitySec: (sec: number) => { windowActivitySec = sec; },
+    advance: (ms: number) => { time += ms; },
+    state: () => oracle.getSeatState(node)!,
+  };
+}
+
+describe("Codex idle no-op PTY redraws never flip the activity oracle to working", () => {
+  it.each([
+    ["completed idle prompt without warnings", COMPLETED_NO_WARNINGS],
+    ["warning banner above idle prompt", WARNING_ABOVE_IDLE_PROMPT],
+    ["warnings modal after rate-limit error", WARNINGS_MODAL_IDLE],
+  ])("keeps %s idle across periodic window_activity bumps with identical pane text", async (_label, idleScreen) => {
+    const h = makeCodexHarness(idleScreen);
+    // Establish settled idle state (two captures of identical screen).
+    await h.capture();
+    await h.tickActivityFirst();
+    expect(h.state().activity).toBe("idle-at-prompt");
+    const seqBefore = h.state().seq;
+
+    // Simulate a periodic background rate-limit refresh writing a byte-identical redraw to the PTY.
+    h.advance(1000);
+    h.bumpWindowActivity();
+    await h.oracle.pollSeat(h.session);
+    expect(h.state().activity).toBe("idle-at-prompt");
+    await h.capture();
+
+    for (let i = 0; i < 4; i++) {
+      await h.tickActivityFirst();
+      expect(h.state().activity).toBe("idle-at-prompt");
+    }
+    expect(h.state().seq).toBe(seqBefore);
+  });
+
+  it("still flips to working promptly when real Codex work starts after an idle period", async () => {
+    const h = makeCodexHarness(COMPLETED_NO_WARNINGS);
+    await h.capture();
+    await h.tickActivityFirst();
+    expect(h.state().activity).toBe("idle-at-prompt");
+
+    // A real turn starts: window_activity bumps and the pane shows active work.
+    h.advance(1000);
+    h.bumpWindowActivity();
+    h.setScreen(WORKING_SCREEN);
+    await h.oracle.pollSeat(h.session);
+    await h.capture();
+    await h.tickActivityFirst();
+    expect(h.state().activity).toBe("working");
+  });
+
+  it("still flips to working when visible streaming text changes without a working spinner", async () => {
+    const h = makeCodexHarness(COMPLETED_NO_WARNINGS);
+    await h.capture();
+    await h.tickActivityFirst();
+    expect(h.state().activity).toBe("idle-at-prompt");
+
+    // Spinner-hidden streaming changes the visible pane text.
+    h.advance(1000);
+    h.bumpWindowActivity();
+    h.setScreen(STREAMING_NO_SPINNER);
+    await h.oracle.pollSeat(h.session);
+    await h.capture();
+    await h.tickActivityFirst();
+    expect(h.state().activity).toBe("working");
+  });
+
+  it("falls back to working if structural capture stops refreshing after a window_activity bump", async () => {
+    const h = makeCodexHarness(COMPLETED_NO_WARNINGS);
+    await h.capture();
+    await h.tickActivityFirst();
+    expect(h.state().activity).toBe("idle-at-prompt");
+
+    h.advance(1000);
+    h.bumpWindowActivity();
+    // Structural stops running; after the brief confirmation window (<2s), window_activity takes over.
+    await h.oracle.pollSeat(h.session);
+    expect(h.state().activity).toBe("idle-at-prompt");
+    h.advance(2100);
+    await h.oracle.pollSeat(h.session);
+    expect(h.state().activity).toBe("working");
+  });
+
+  it("does not carry unchanged-pane proof across a pane process restart", async () => {
+    const h = makeCodexHarness(WARNING_ABOVE_IDLE_PROMPT);
+    await h.capture();
+    await h.tickActivityFirst();
+    expect(h.state().activity).toBe("idle-at-prompt");
+
+    // In-place restart changes the pane PID.
+    h.advance(1000);
+    h.setPane({ id: "%10", pid: 9999 });
+    h.oracle.recordCodexOccupant(h.node, { paneId: "%10", pid: 9999 });
+    h.bumpWindowActivity();
+    await h.capture();
+    await h.oracle.pollSeat(h.session);
+    expect(h.state().activity).toBe("working");
+  });
+
+  it("keeps legacy attachAgentActivity idle on a confirmed post-write no-op redraw above a warning", async () => {
+    const h = makeCodexHarness(WARNING_ABOVE_IDLE_PROMPT);
+    await h.capture();
+    h.advance(1000);
+    h.bumpWindowActivity();
+    const writeSec = Math.floor(h.now().getTime() / 1000);
+    h.advance(1100);
+    await h.capture();
+    await h.oracle.pollSeat(h.session);
+    const out = await attachAgentActivity(
+      [{ canonicalSessionName: h.session, nodeId: h.node, runtime: "codex", attachmentType: "tmux", logicalId: "dev.worker" }] as never,
+      {
+        now: h.now(),
+        tmuxAdapter: { hasSession: async () => true } as never,
+        activityStore: { getLatestForNode: () => null } as never,
+        structuralActivity: h.structural,
+        seatActivity: {
+          getSeatActivity: () => ({
+            paneId: h.session,
+            isActiveWithinWindow: true,
+            silenceWindowSeconds: 3,
+            lastActivityAt: new Date(writeSec * 1000).toISOString(),
+            lastObservedAt: h.now().toISOString(),
+          }),
+        },
+      },
+    );
+    expect(out[0]!.agentActivity?.state).toBe("idle");
+  });
+});

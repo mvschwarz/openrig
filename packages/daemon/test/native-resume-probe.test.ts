@@ -249,6 +249,38 @@ describe("native resume probe", () => {
         codexProcessVerified: true,
       }).status).toBe("resumed");
     });
+    it.each([
+      "• Working (3s • esc to interrupt)\n› Continue\n  Daybreak Blue high · /project · main",
+      "› Continue\n  Daybreak Blue medium · /project/subdir…",
+    ])("recognizes a Daybreak conversation only with foreground process proof", (paneContent) => {
+      const input = { runtime: "codex", paneCommand: "sh", paneContent };
+      expect(assessNativeResumeProbe(input).code).toBe("returned_to_shell");
+      expect(assessNativeResumeProbe({ ...input, codexProcessVerified: true })).toMatchObject({
+        status: "resumed", code: "active_runtime",
+      });
+    });
+
+    it.each([
+      "  Daybreak Blue high · /project\n› codex resume",
+      "› Continue\n  Daybreak Blue high priority · /project",
+      "$ echo 'Daybreak Blue high · /project'",
+    ])("rejects misplaced or quoted Daybreak status text", (paneContent) => {
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent,
+        codexProcessVerified: true }).code).toBe("returned_to_shell");
+    });
+
+    it.each([
+      [firstLoginPrompt, "login_required"],
+      [currentUpdatePrompt, "update_gate"],
+      ["Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No", "trust_gate"],
+      ["Hooks need review\n› 1. Trust all and continue\n  2. Cancel", "hook_trust_gate"],
+      ["› 1. gpt-8-example\n  2. gpt-8-other", "model_selection_gate"],
+    ])("keeps the current gate authoritative after a Daybreak conversation", (panel, code) => {
+      const paneContent = `› Earlier prompt\n  Daybreak Blue high · /project\n${panel}`;
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent,
+        codexProcessVerified: true }).code).toBe(code);
+    });
+
     it("recognizes the issue 1764 warning footer after process verification", () => {
       const paneContent = [
         "› ",

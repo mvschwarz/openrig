@@ -6976,6 +6976,27 @@ describe("RestoreOrchestrator", () => {
       return { tmux, listProcesses };
     };
 
+    it.each(["tok-abc-123", "another-token"])("clears full-restore Daybreak attention only for the saved token (%s)", async token => {
+      const seeded = seedFailedAttempt({ runtime: "codex", restoreOutcome: "attention_required", withResumeToken: true });
+      const session = sessionRegistry.getSessionsForRig(seeded.rig.id)[0]!;
+      sessionRegistry.updateStartupStatus(session.id, "attention_required");
+      const { tmux, listProcesses } = resumedCodexPane(token);
+      vi.mocked(tmux.capturePaneContent).mockResolvedValue("› Continue\n  Daybreak Blue high · /project");
+      const restore = createOrchestrator({ tmux, listProcesses });
+      const reconciler = new SeatAttentionReconciler({ db, sessionRegistry, eventBus,
+        agentActivityStore: new AgentActivityStore({ db, eventBus }),
+        reconcileRestoreOutcome: (rigId, nodeId) => restore.reconcileNodeRuntimeTruth(rigId, nodeId),
+      });
+      const result = await reconciler.clearAttention(seeded.sessionName);
+      const matched = token === "tok-abc-123";
+      expect(result.ok).toBe(matched);
+      expect(sessionRegistry.getSessionsForRig(seeded.rig.id)[0]?.startupStatus).toBe(matched ? "ready" : "attention_required");
+      const receipts = db.prepare("SELECT json_extract(payload, '$.to') AS outcome FROM events WHERE type = 'restore.outcome_reconciled'").all();
+      expect(receipts).toEqual(matched ? [{ outcome: "operator_recovered" }] : []);
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+    });
+
     it.each(["attention_required", "failed"] as const)("reconciles a subset-launched Codex seat (%s) from the same exact lineage, keeping its outcome and appending the recovery", async (outcome) => {
       const seeded = seedSubsetAttempt(outcome);
       const original = db.prepare("SELECT payload FROM events WHERE type = 'restore.subset_completed'").get();

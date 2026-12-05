@@ -136,6 +136,7 @@ export class SeatActivityService {
   // seat-structural-activity-service (MUST-FIX 2). A slowed tmux can never accumulate
   // overlapping whole-fleet sweeps — at most one sweep's worth is ever in flight.
   private sweeping = false;
+  private pollIntervalMs = DEFAULT_POLL_INTERVAL_MS;
   private samplingAuthorityWindowMs = SAMPLING_AUTHORITY_WINDOW_MS;
   private readonly permissionPromptReader?: SeatActivityServiceDeps["permissionPromptReader"];
   private readonly permissionPromptChanged?: SeatActivityServiceDeps["permissionPromptChanged"];
@@ -248,7 +249,33 @@ export class SeatActivityService {
           && observedAt.getTime() - proofAt < DEFAULT_STRUCTURAL_STALE_MS && frameStarted <= proofAt;
         if (codexFrameWorking) codexFrameProofAt = frame!.codexWorkingFrame!.proofAt;
       }
-      const paneOverridesQuietWindow = codexFrameWorking && !isActiveWithinWindow;
+      let codexIdleSuppressesMotion = false;
+      if (seat && seat.inventory?.runtime === "codex" && this.structuralActivity && isActiveWithinWindow && !codexFrameWorking && frame !== null) {
+        const frameCheckedMs = Date.parse(frame.checkedAt ?? frame.observedAt);
+        const frameFresh = Number.isFinite(frameCheckedMs) && observedAt.getTime() - frameCheckedMs < DEFAULT_STRUCTURAL_STALE_MS;
+        if (frameFresh && frame.state !== "agent_active") {
+          const idleStartMs = frame.state === "agent_idle" && frame.idleFrame?.sessionName === paneId && frame.idleFrame.runtime === "codex"
+            ? Date.parse(frame.idleFrame.captureStartedAt) : NaN;
+          const idleConfirmed = Number.isFinite(idleStartMs)
+            && this.codexFrameQualifies(seat, frame.idleFrame!.captureStartedAt, frame.pane, "if-known")
+            && Math.floor(idleStartMs / 1000) > lastActivityEpochSeconds;
+          const unchangedStartMs = frame.codexUnchangedFrame ? Date.parse(frame.codexUnchangedFrame.captureStartedAt) : NaN;
+          const unchangedQualified = Number.isFinite(unchangedStartMs)
+            && this.codexFrameQualifies(seat, frame.codexUnchangedFrame!.captureStartedAt, frame.pane, "if-known");
+          const writeAgeMs = observedAt.getTime() - lastActivityEpochSeconds * 1000;
+          // Suppress a Codex window_activity bump when a post-write capture proves the pane text did not change,
+          // or—while an already-idle seat awaits its next structural capture—hold idle briefly so periodic no-op
+          // PTY redraws (e.g. background rate-limit refreshes) never flash a false "working" tick before confirmation.
+          const noopRedraw = unchangedQualified && (
+            Math.floor(unchangedStartMs / 1000) > lastActivityEpochSeconds
+            || (seat.arbitrated.activity === "idle-at-prompt"
+              && writeAgeMs >= -1_000 && writeAgeMs < Math.max(2_000, this.pollIntervalMs + 1_000))
+          );
+          codexIdleSuppressesMotion = idleConfirmed || noopRedraw;
+        }
+      }
+      const effectiveActiveWithinWindow = isActiveWithinWindow && !codexIdleSuppressesMotion;
+      const paneOverridesQuietWindow = codexFrameWorking && !effectiveActiveWithinWindow;
       this.reportEvidence({
         seatNodeId,
         sessionName: paneId,
@@ -256,7 +283,7 @@ export class SeatActivityService {
         sourceId: paneOverridesQuietWindow ? "codex:working-frame-fallback" : "tmux:window-activity",
         seq,
         observedAt: paneOverridesQuietWindow ? codexFrameProofAt! : record.lastObservedAt,
-        activity: isActiveWithinWindow || codexFrameWorking ? "working" : "idle-at-prompt",
+        activity: effectiveActiveWithinWindow || codexFrameWorking ? "working" : "idle-at-prompt",
       });
       // #2515: a Codex choice prompt can be answered on screen with no hook after it. The same structural frame, under
       // the working frame's boundary (captured after this seat's inventory began, and fresh), says whether a choice is
@@ -521,6 +548,7 @@ export class SeatActivityService {
    */
   start(db: Database.Database, intervalMs: number = DEFAULT_POLL_INTERVAL_MS): void {
     if (this.timer) return;
+    this.pollIntervalMs = intervalMs;
     this.samplingAuthorityWindowMs = Math.max(SAMPLING_AUTHORITY_WINDOW_MS, intervalMs * 3);
     this.timer = setInterval(() => {
       void this.pollAllRunningTmuxSeats(db);
