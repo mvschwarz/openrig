@@ -479,7 +479,7 @@ export class SeatIdentityReconciler {
       const later = second[index]?.proof;
       nativeProofs.set(seat.node_id, earlier && later && earlier.fingerprint === later.fingerprint ? later : null);
       // A changed process or pane is contrary evidence; a changed label or unread sample is only unproved.
-      if (second[index]?.contradicted || (earlier && later && (earlier.panePid !== later.panePid
+      if ((first[index]?.contradicted && second[index]?.contradicted) || (earlier && later && (earlier.panePid !== later.panePid
         || earlier.paneStartedAt !== later.paneStartedAt || earlier.process.pid !== later.process.pid
         || earlier.process.startedAt !== later.process.startedAt))) contradictedNative.add(seat.node_id);
     });
@@ -493,7 +493,7 @@ export class SeatIdentityReconciler {
     const readRunnerProcesses = () => runnerProcesses ??= Promise.resolve().then(() => this.readRunnerCensus());
     for (const seat of seats) {
       try {
-        const verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id));
+        const verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
         if (generation !== this.generation) return;
         if (!this.selectionIsCurrent(seat)) continue;
         if (!this.store.upsert(verdict)) continue;
@@ -609,6 +609,7 @@ export class SeatIdentityReconciler {
     panes: Map<string, PaneObservation> | null = null,
     readRunnerProcesses: () => Promise<RunnerProcessCensus>,
     nativeContradicted = false,
+    nativeSelected = false,
   ): Promise<SeatIdentityVerdict> {
     const base = {
       nodeId: seat.node_id,
@@ -690,7 +691,7 @@ export class SeatIdentityReconciler {
     if (command === null && seat.runtime === "claude-code") {
       return this.tmuxUnavailableVerdict(seat, base.observedAt, !liveSessions.has(seat.session_name));
     }
-    if (seat.runtime === "codex" || (seat.runtime === "claude-code" && (seat.resume_token != null || native !== null)
+    if (seat.runtime === "codex" || (seat.runtime === "claude-code" && (nativeSelected || seat.resume_token != null || native !== null)
       && classifyPaneRuntimeMatch(command, seat.runtime) === "mismatch" && isShellForeground(command?.trim().toLowerCase() ?? ""))) {
       let verified = native?.panePid === pid;
       if (verified && seat.runtime === "claude-code" && seat.resume_token == null) {

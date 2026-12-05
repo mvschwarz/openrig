@@ -41,8 +41,11 @@ async function check(runtime: "claude-code" | "codex", rows: NativeProcessRow[] 
 async function detail(...args: Parameters<typeof check>): Promise<string> {
   const { result, verdict } = await check(...args);
   expect(result.ok).toBe(false);
-  // The outcome is unchanged: the same code-bearing verdict as before the message was reworded.
-  expect(verdict).toEqual({ verdict: "mismatch", reason: "process_identity_ambiguous" });
+  // Wording never opens the gate; the identity suites distinguish uncertainty from a contradiction.
+  expect([
+    { verdict: "unconfirmed", reason: "process_identity_ambiguous" },
+    { verdict: "mismatch", reason: "process_identity_mismatch" },
+  ]).toContainEqual(verdict);
   return result.ok ? "" : result.detail;
 }
 
@@ -196,7 +199,7 @@ describe("the explanation names only a cause the check tested", () => {
     expect(result).toMatchObject({
       ok: false, reason: "tmux_unavailable", detail: expect.stringContaining("native process listing failed: ps: fork failed"),
     });
-    expect(verdict).toEqual({ verdict: runtime === "codex" ? "mismatch" : "tmux_unavailable", reason: "tmux_unavailable" });
+    expect(verdict).toEqual({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
   });
   it.each(["claude-code", "codex"] as const)("an empty process table for %s is inconclusive", async (runtime) => {
     const text = await detail(runtime, []);
@@ -349,7 +352,10 @@ async function wordingOnly(...args: Parameters<typeof check>): Promise<string> {
   expect(explained.result.ok).toBe(false);
   expect({ ...explained.result, detail: "" }).toEqual({ ...quiet.result, detail: "" });
   expect(explained.verdict).toEqual(quiet.verdict);
-  expect(explained.verdict).toEqual({ verdict: "mismatch", reason: "process_identity_ambiguous" });
+  expect([
+    { verdict: "unconfirmed", reason: "process_identity_ambiguous" },
+    { verdict: "mismatch", reason: "process_identity_mismatch" },
+  ]).toContainEqual(explained.verdict);
   return explained.result.ok ? "" : explained.result.detail;
 }
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;

@@ -881,8 +881,15 @@ export function explainNativeRejection(rows: NativeProcessRow[], panePid: number
 /** Positive contrary evidence from the snapshot identity proof reads. Missing, unreadable or ambiguous
  * evidence is not a contradiction. Reuse the conversation selector and idle-shell proof, without another census. */
 export function nativeProcessContradicts(rows: NativeProcessRow[], panePid: number, runtime: NativeRuntime,
-  expectedToken?: string | null, rotation?: ClaudeResumeRotation | null): boolean {
-  if (idleShellRoot(rows, panePid)) return true;
+  expectedToken?: string | null, rotation?: ClaudeResumeRotation | null, includeIdleShell = true): boolean {
+  if (includeIdleShell && idleShellRoot(rows, panePid)) return true;
+  // A shell label may wrap the other runtime. Use the same foreground selectors;
+  // an opaque Codex argv or multiple candidates cannot prove that replacement.
+  if (nativeProcessCandidates(rows, panePid, runtime).length === 0) {
+    if (runtime === "codex") {
+      if (nativeProcessCandidates(rows, panePid, "claude-code").length === 1) return true;
+    } else if (selectNativeProcess(rows, panePid, undefined, false, "codex", undefined, undefined, undefined, true)) return true;
+  }
   if (typeof expectedToken !== "string" || !expectedToken.trim()) return false;
   const rejected = explainNativeRejection(rows, panePid, runtime, expectedToken, false, rotation);
   return rejected.kind === "other_conversation" || rejected.kind === "conflicting_conversations"

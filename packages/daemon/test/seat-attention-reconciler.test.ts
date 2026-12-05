@@ -260,6 +260,42 @@ describe("SeatAttentionReconciler", () => {
     });
   });
 
+  it.each(["ambiguous", "other-runtime", "idle", "direct-other", "other-conversation"])("R1 clear-attention stores truthful %s proof and keeps its gate closed", async mode => {
+    const rig = rigRepo.createRig("r-native-proof");
+    const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "codex" });
+    const session = sessionRegistry.registerSession(node.id, "worker@r-native-proof");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateStartupStatus(session.id, "ready");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: session.sessionName, tmuxPane: "%1" });
+    new SeatIdentityStore(db).upsert({ nodeId: node.id, verdict: "mismatch", evidenceSource: "pane_process",
+      reason: "process_identity_ambiguous", evidence: { registeredPane: "%1", observedPid: 10,
+        observedCommand: "sh", matchedLayer: null }, sessionName: session.sessionName,
+      observedAt: new Date(Math.max(Date.now(), decodeTime(session.id)) + 1).toISOString() });
+    db.prepare("UPDATE sessions SET resume_token = 'saved-token' WHERE id = ?").run(session.id);
+    const contradicted = ["other-runtime", "direct-other", "other-conversation"].includes(mode);
+    const listProcesses = vi.fn(async () => mode === "direct-other" ? [] : [
+      { pid: 10, ppid: 1, pgid: 10, tpgid: mode === "idle" ? 10 : 11,
+        executableName: "sh", command: "sh", startedAt: "start" },
+      ...(mode === "idle" ? [] : [{ pid: 11, ppid: 10, pgid: 11, tpgid: 11,
+        executableName: mode === "other-runtime" ? "claude" : "codex",
+        command: mode === "other-runtime" ? "claude --resume other-token" : "codex resume other-token",
+        argv: mode === "other-conversation" ? ["codex", "resume", "other-token"] : null, startedAt: "start" }]),
+    ]);
+    const checked = new SeatAttentionReconciler({ sessionRegistry, eventBus, agentActivityStore: activityStore, db,
+      listProcesses, tmux: {
+        listPanes: vi.fn(async () => [{ id: "%1", index: 0, cwd: "/", width: 80, height: 24, active: true }]),
+        getPanePid: vi.fn(async () => 10), getPaneCommand: vi.fn(async () => mode === "direct-other" ? "claude" : "sh"),
+      } });
+    while (Date.now() <= decodeTime(session.id) + 2) await new Promise(resolve => setTimeout(resolve, 1));
+    const result = await checked.clearAttention(session.sessionName, { reason: "Check native identity" });
+    expect(result).toMatchObject({ ok: false, code: "not_demonstrably_responsive" });
+    expect(new SeatIdentityStore(db).getForNode(node.id)).toMatchObject({
+      verdict: contradicted ? "mismatch" : "unconfirmed",
+      reason: contradicted ? "process_identity_mismatch" : "process_identity_ambiguous",
+    });
+    expect(db.prepare("SELECT startup_status FROM sessions WHERE id = ?").get(session.id)).toEqual({ startup_status: "ready" });
+  });
+
   it("rebinds a healthy replacement pane and clears the pane-identity attention class", async () => {
     const rig = rigRepo.createRig("r-pane-rebind");
     const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });

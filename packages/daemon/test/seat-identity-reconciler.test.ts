@@ -267,6 +267,51 @@ describe("A3 Claude shell sampling", () => {
     expect(f.verdict()?.verdict).toBe("binding_absent");
   });
 
+  it.each(["codex", "claude-code"])("R1 keeps a wrapped other runtime mismatched for %s", async runtime => {
+    const f = fixture("sh", runtime);
+    f.listProcesses.mockImplementation(async () => [f.rows()[0]!, { pid: 11, ppid: 10, pgid: 11, tpgid: 11,
+      executableName: runtime === "codex" ? "claude" : "codex", startedAt: "start",
+      command: runtime === "codex" ? "claude --resume other-token" : "codex resume other-token",
+      ...(runtime === "codex" ? {} : { argv: ["codex", "resume", "other-token"] }) }]);
+    await f.rec.reconcileAll();
+    expect(f.verdict()).toMatchObject({ verdict: "mismatch", reason: "process_identity_mismatch" });
+    expect(f.listProcesses).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["first", "second"])("R1 leaves a shell idle in only the %s sample unconfirmed", async idleAt => {
+    const f = fixture("sh", "codex");
+    const idle = [{ ...f.rows()[0]!, pgid: 10, tpgid: 10 }];
+    f.listProcesses.mockResolvedValueOnce(idleAt === "first" ? idle : f.rows())
+      .mockResolvedValueOnce(idleAt === "second" ? idle : f.rows());
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("unconfirmed");
+  });
+
+  it("R1 preserves tokenless Claude uncertainty after a reconciler restart", async () => {
+    const f = fixture("sh", "claude-code");
+    f.db.prepare("UPDATE sessions SET resume_token = NULL").run();
+    const tmux = { ...f.tmux, listPanes: vi.fn(async () => [{ id: "%1" }]) } as unknown as TmuxAdapter;
+    const rec = new SeatIdentityReconciler({ db: f.db, tmux, listProcesses: f.listProcesses, now: NOW });
+    await rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("verified");
+    f.listProcesses.mockRejectedValue(new Error("process read unavailable"));
+    const restarted = new SeatIdentityReconciler({ db: f.db, tmux, listProcesses: f.listProcesses,
+      now: () => new Date("2026-07-02T12:00:01.000Z") });
+    await restarted.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("unconfirmed");
+  });
+
+  it.each(["opaque", "ambiguous"])("R1 leaves %s wrapped Codex evidence unconfirmed for a Claude seat", async mode => {
+    const f = fixture("sh", "claude-code");
+    f.listProcesses.mockImplementation(async () => {
+      const other = { pid: 11, ppid: 10, pgid: 11, tpgid: 11, executableName: "codex",
+        command: "codex resume other-token", argv: mode === "opaque" ? null : ["codex", "resume", "other-token"], startedAt: "start" };
+      return [f.rows()[0]!, other, ...(mode === "ambiguous" ? [{ ...other, pid: 12 }] : [])];
+    });
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe("unconfirmed");
+  });
+
   it("leaves Codex sampling and command count unchanged", async () => {
     const f = fixture("codex", "codex");
     await f.rec.reconcileAll();
