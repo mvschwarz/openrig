@@ -5,7 +5,7 @@ import { automaticRestoreOverrides, type AutomaticSeatReplacement } from "./exis
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 import { leftAttachedReason, restorePermissionSeat } from "./restore-plan-preview.js";
 import { planRestorePermission, type RestorePermissionPreview } from "./permission-account.js";
-import { assessSnapshotCurrentOccupants, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
+import { assessSnapshotCurrentOccupants, followCurrentSeatSession, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
 import { nonInterruptiveNotice, nonInterruptiveSummary } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { effortPrecedence, readSeatEffort, type LaunchEffortSelection } from "./seat-effort.js";
@@ -932,6 +932,10 @@ export class RestoreOrchestrator {
     const { snapshot, selection: snapshotSelection } = selected;
     const resumePeriodicCarry = opts.namedAgent === true && carriesDownSeatResumeSources(snapshot.kind)
       && snapshotSelection.mode === "automatic";
+    // An explicit relaunch of a seat returns to its current conversation even when the automatic snapshot predates it.
+    // Cold start keeps its stop for a decision (requireCurrentOccupant); an explicit snapshot or history keeps the choice.
+    const followCurrentSession = opts.namedAgent === true && snapshotSelection.mode === "automatic"
+      && !opts.requireCurrentOccupant && !opts.selectedHistory;
     if (opts.selectedHistory && (opts.snapshotId !== snapshot.id || !opts.selectedHistory.beforeEffect())) {
       return { ok: false, code: "selection_changed", message: "The selected history or seat changed. Refresh the review." };
     }
@@ -1102,7 +1106,7 @@ export class RestoreOrchestrator {
       const planEntry = { node: liveChoice ? { ...node, cwd: liveChoice.cwd, model: liveChoice.model,
         effort: currentEffort?.effective ?? null, effortChoice: currentEffort?.choice ?? null } : node };
       const result = await this.restoreNodeWithCompensation(
-        planEntry, rigId, snapshot.id, snapshot.data, { adapters: opts?.adapters, fsOps: opts?.fsOps, selectedHistory: opts.selectedHistory, resumePeriodicCarry, requireCurrentOccupant: opts.requireCurrentOccupant,
+        planEntry, rigId, snapshot.id, snapshot.data, { adapters: opts?.adapters, fsOps: opts?.fsOps, selectedHistory: opts.selectedHistory, resumePeriodicCarry, followCurrentSession, requireCurrentOccupant: opts.requireCurrentOccupant,
           ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings,
       );
       launched.push(result);
@@ -1505,7 +1509,7 @@ export class RestoreOrchestrator {
     rigId: string,
     snapshotId: string,
     data: SnapshotData,
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean },
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean },
     warnings?: string[],
     preserveStoppedCurrent = false,
   ): Promise<RestoreNodeResult> {
@@ -1582,14 +1586,29 @@ export class RestoreOrchestrator {
           ...notStarted };
       }
     }
-    const carried = opts?.resumePeriodicCarry && !selectedHistory && !freshRequested
+    const snapshotCarry = opts?.resumePeriodicCarry && !selectedHistory && !freshRequested
       && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible"
       && occupantResolution.kind === "none" && liveNode?.id === nodeId
       ? data.periodicResumeSourcesByNode?.[nodeId] : undefined;
-    if (carried && carried.nodeId !== nodeId) {
+    // The seat's current session, when the snapshot's choice (its occupant, else its carried source) predates it.
+    let currentSession: Session | undefined;
+    if (opts?.followCurrentSession && !selectedHistory && !freshRequested && liveNode?.id === nodeId
+      && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible") {
+      const snapshotSourceId = occupantResolution.kind === "resolved" ? occupantResolution.session.id
+        : snapshotCarry?.nodeId === nodeId ? snapshotCarry.id : null;
+      const follow = followCurrentSeatSession(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
+        snapshotSourceId, liveNode.runtime ?? node.runtime);
+      if (follow.kind === "decide") {
+        return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
+          error: follow.error(node.logicalId, this.freshSeatCommand(rigId, data, node.logicalId)), ...notStarted };
+      }
+      if (follow.kind === "resume") currentSession = follow.session;
+    }
+    const carried = currentSession ?? snapshotCarry;
+    if (!currentSession && carried && carried.nodeId !== nodeId) {
       return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", error: "The periodic resume source belongs to another agent. No session was started." };
     }
-    if (carried) {
+    if (carried && !currentSession) {
       // The launch lifecycle lease is held here, before any stale-state cleanup
       // or destination registration. Capture-time eligibility can have expired
       // without another tick; never resume a conversation a fresh launch retired.
@@ -1628,7 +1647,7 @@ export class RestoreOrchestrator {
           ...notStarted };
       }
     }
-    const resumeSession = occupantResolution.kind === "resolved" ? occupantResolution.session : carried ?? null;
+    const resumeSession = currentSession ?? (occupantResolution.kind === "resolved" ? occupantResolution.session : carried ?? null);
     if (occupantResolution.kind === "none" && preserveStoppedCurrent && !freshRequested && !carried) {
       return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", error: stoppedSnapshotReason(node.logicalId, data.rig.name) };
     }

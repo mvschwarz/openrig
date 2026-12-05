@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
-import { deriveRehydrateOccupantsByNode, freshSeatLaunchCommand, resolveActiveOccupantRow, resolveActiveSnapshotSession } from "./active-occupant.js";
+import { activeOccupantAmbiguityError, deriveRehydrateOccupantsByNode, freshSeatLaunchCommand, resolveActiveOccupantRow, resolveActiveSnapshotSession } from "./active-occupant.js";
 import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
+import { resumeTypeForRuntime } from "./resume-token-validation.js";
 import { effectiveRestorePolicy } from "./restore-policy.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
 import type { RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
@@ -97,6 +98,61 @@ export function assessSnapshotCurrentOccupants(
     }
   }
   return { matches: true, stoppedNodeIds };
+}
+
+/** What an explicit relaunch of one seat (`rig launch <rig> <seat>`, automatic snapshot selection) resumes when the
+ *  snapshot's choice is no longer the seat's current session: the snapshot stands, the seat's current session is resumed
+ *  instead, or the seat stops for a decision. */
+export type CurrentSeatSessionFollow =
+  | { kind: "snapshot" }
+  | { kind: "resume"; session: Session }
+  | { kind: "decide"; error: (logicalId: string, freshCommand: string) => string };
+
+/**
+ * The seat's current session, as its recorded replacements leave it: a fresh launch, handover, runtime switch and restore
+ * each supersede the rows they replace, a current-generation fresh launch names its successor (`readFreshOccupantRelations`,
+ * contradictory effects stay ambiguous), and otherwise the latest registered row is the current occupant generation (each
+ * registration mints one tenure). Unlike `deriveRehydrateOccupantsByNode`, which captures who is running, a deliberately
+ * stopped or lost row stays current here: an explicit relaunch asks for that seat's own conversation.
+ *
+ * The snapshot's choice stands when it is that session, names a later one, or the seat has no current session. When the
+ * snapshot predates the current session (its fresh-launch or handover snapshot wasn't taken, or a periodic one copied an
+ * older source), or the snapshot recorded no occupant and the current session is a supported stop, the current session is
+ * resumed from its own record when that holds an id of the seat's runtime. Without one the seat stops for a decision:
+ * the older conversation is never resumed as if it were the current one.
+ */
+export function followCurrentSeatSession(
+  db: Database.Database,
+  rigSessions: readonly Session[],
+  rigId: string,
+  nodeId: string,
+  snapshotSourceId: string | null,
+  runtime: string | null | undefined,
+): CurrentSeatSessionFollow {
+  const rows = rigSessions.filter(row => row.nodeId === nodeId && row.status !== "superseded");
+  const recorded = readFreshOccupantRelations(db, rigId);
+  let current: Session | null;
+  if (Object.prototype.hasOwnProperty.call(recorded, nodeId)) {
+    const named = recorded[nodeId] ? rows.find(row => row.id === recorded[nodeId]) : undefined;
+    if (!named) {
+      const candidateIds = rows.map(row => row.id);
+      return { kind: "decide", error: (logicalId, freshCommand) => `${activeOccupantAmbiguityError(candidateIds,
+        `${logicalId}'s current fresh launch is contradictory or names no live session row`)} No session was started. To deliberately start only this seat fresh, run: ${freshCommand}.` };
+    }
+    current = named;
+  } else {
+    current = rows.reduce<Session | null>((latest, row) => !latest || row.id > latest.id ? row : latest, null);
+  }
+  if (!current || current.id === snapshotSourceId) return { kind: "snapshot" };
+  if (snapshotSourceId !== null && current.id < snapshotSourceId) return { kind: "snapshot" };
+  if (snapshotSourceId === null) {
+    const stop = db.prepare("SELECT status, intentionally_stopped FROM sessions WHERE id = ?").get(current.id) as { status: string; intentionally_stopped: number | null } | undefined;
+    if (stop?.status !== "exited" || stop.intentionally_stopped !== 1) return { kind: "snapshot" };
+  }
+  const kind = resumeTypeForRuntime(runtime ?? null);
+  if (kind && current.resumeType === kind && current.resumeToken?.trim()) return { kind: "resume", session: current };
+  const id = current.id;
+  return { kind: "decide", error: (logicalId, freshCommand) => `${logicalId}'s current session (${id}) started after this snapshot's, and its conversation id isn't recorded. No session was started: the snapshot's older conversation is not resumed in its place. Launch it again once the id is recorded, or deliberately start only this seat fresh: ${freshCommand}.` };
 }
 
 export function snapshotMatchesCurrentOccupants(db: Database.Database, rig: RigWithRelations, snapshot: Snapshot): boolean {

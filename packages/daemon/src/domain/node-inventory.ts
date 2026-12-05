@@ -8,8 +8,10 @@ import fs from "node:fs";
 import type { CaptureObserver, ObservedBinding } from "./capture-observer.js";
 import type Database from "better-sqlite3";
 import { decodeTime } from "ulid";
-import { resolveActiveOccupantRow } from "./active-occupant.js";
-import type { NodeInventoryEntry, NodeDetailEntry, NodeDetailPeer, NodeDetailEdge, NodeDetailCompactSpec, NodeRestoreOutcome, NodeOriented, NodeLifecycleState, Binding, RestoreResult, NodeRecoveryGuidance, Snapshot, WorkspaceSpec, SeatIdentityVerdict, SeatIdentityVerdictKind, AgentActivity, SeatActivity } from "./types.js";
+import { resolveActiveOccupantRow, resolveActiveSnapshotSession } from "./active-occupant.js";
+import { followCurrentSeatSession, type CurrentSeatSessionFollow } from "./rehydrate-eligibility.js";
+import { carriesDownSeatResumeSources } from "./snapshot-repository.js";
+import type { NodeInventoryEntry, NodeDetailEntry, NodeDetailPeer, NodeDetailEdge, NodeDetailCompactSpec, NodeRestoreOutcome, NodeOriented, NodeLifecycleState, Binding, RestoreResult, NodeRecoveryGuidance, Snapshot, Session, WorkspaceSpec, SeatIdentityVerdict, SeatIdentityVerdictKind, AgentActivity, SeatActivity } from "./types.js";
 import { identityVerdictConfirmsSessionMissing, identityVerdictConfirmsExecutorStopped, identityVerdictDownranksRunning } from "./types.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { resolveSeatEffort } from "./seat-effort.js";
@@ -442,6 +444,9 @@ export function deriveNodeLifecycleState(input: {
    *  `attention_required` (no false-green). `verified`, `tmux_unavailable`,
    *  and an absent verdict leave the projection unchanged. */
   identityVerdict?: SeatIdentityVerdictKind | null;
+  /** What an explicit relaunch resumes when the snapshot's choice predates the seat's current session
+   *  (followCurrentSeatSession), so recoverable says what `rig launch <rig> <seat>` will do. */
+  currentSeatSession?: CurrentSeatSessionFollow;
 }): NodeLifecycleState {
   // L3: the explicit `attention_required` outcome (Claude resume-selection
   // prompt) and the L2 proxy (failed + alive tmux session) both surface as
@@ -461,6 +466,8 @@ export function deriveNodeLifecycleState(input: {
     if (identityVerdictDownranksRunning(input.identityVerdict)) return "attention_required";
     return "running";
   }
+  if (input.usableSnapshot && input.currentSeatSession?.kind === "resume") return "recoverable";
+  if (input.usableSnapshot && input.currentSeatSession?.kind === "decide") return "detached";
   if (input.usableSnapshot) {
     // OPR.0.5.7.1 — recoverability follows the RESOLVED occupant (the same
     // four-way ladder execution consumes), never the first matching row: a
@@ -1199,6 +1206,8 @@ function buildInventoryItem(
     nodeId: row.node_id,
     usableSnapshot,
     identityVerdict: identityVerdict?.verdict ?? null,
+    currentSeatSession: sessionStatus !== "running" && usableSnapshot
+      ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot) : undefined,
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
@@ -1300,6 +1309,24 @@ function buildInventoryItem(
     codexResolution,
     codexDaemonOptOut: recordedLaunch?.daemonOptOut,
   };
+}
+
+/** The explicit relaunch's current-session decision for a seat that isn't running, read from this projection's snapshot
+ *  as the launch reads its occupant and carried source. */
+function psCurrentSeatSession(db: Database.Database, rigId: string, nodeId: string, runtime: string | null,
+  restorePolicy: string | null, snapshot: Snapshot): CurrentSeatSessionFollow | undefined {
+  if ((restorePolicy ?? "resume_if_possible") !== "resume_if_possible") return undefined;
+  try {
+    const captured = resolveActiveSnapshotSession(snapshot.data, nodeId);
+    if (captured.kind === "ambiguous") return undefined;
+    const carried = captured.kind === "none" && carriesDownSeatResumeSources(snapshot.kind) ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
+    const sessions = db.prepare("SELECT id, node_id AS nodeId, status, resume_type AS resumeType, resume_token AS resumeToken FROM sessions WHERE node_id = ?")
+      .all(nodeId) as Session[];
+    return followCurrentSeatSession(db, sessions, rigId, nodeId,
+      captured.kind === "resolved" ? captured.session.id : carried?.nodeId === nodeId ? carried.id : null, runtime);
+  } catch {
+    return undefined; // a projection read never fails on this forecast
+  }
 }
 
 function buildInventoryEntry(
