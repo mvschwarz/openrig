@@ -152,6 +152,15 @@ A pointer's name or location does not say whose credential it is. The person run
 
 The value behind the pointer is sent as `Authorization: Bearer <token>` on every cross-host read and write, so a pointer and a `url` belong together. Never put a token value in `hosts.yaml`. The registry holds pointers, and a value there would put the secret in plain text in a file the rig reads and may copy.
 
+### Extra request headers for one machine
+
+When a machine's daemon sits behind something that needs its own headers, such as an access gateway's service token, an `http` entry can name **`headers_file`**. Set it with `rig host add --headers-file <path>` or `rig host edit <id> --headers-file <path>`; an empty string clears it.
+- **The file:** one `Name: value` header per line, with blank lines skipped. It can't set `Authorization`, `Host`, `Content-Type`, `Content-Length` or OpenRig's own `X-OpenRig-*` headers, since the request sets those itself.
+- **Reading:** the sending process reads it for each request, as it reads `bearer_file`. A file that's missing, empty or malformed stops the request before anything is sent, and the error names the file and line, never a value.
+- **Where the headers go:** to that entry's `url` only, on registered-host HTTP requests: the daemon's reads, writes and forwards, its terminal relay and the socket's handshake, and the CLI's `--host` commands. Pairing from a pasted URL (`rig host pair <url>`) does not read a registered host's headers file.
+- **Redirects:** with these headers, a redirect isn't followed, because fetch would carry them to the new address. A JSON request reports `redirected (HTTP <n>); not followed`, and a raw read passes the redirect response through as the machine sent it.
+- **Permissions:** keep the file `0600`. `rig host doctor <id>` warns when other users can read it; nothing refuses it.
+
 ## Event streams
 
 All of them are server-sent events (`text/event-stream`):

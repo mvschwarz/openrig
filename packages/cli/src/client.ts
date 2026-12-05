@@ -171,6 +171,8 @@ interface DaemonRequestOptions {
   signal?: AbortSignal;
   /** Per-call header overrides (e.g., `Authorization: Bearer ...`). */
   headers?: Record<string, string>;
+  /** Absent: fetch's default (follow). "manual": a 3xx comes back as its status, not followed. */
+  redirect?: "follow" | "manual" | "error";
 }
 
 interface DaemonClientOptions {
@@ -451,7 +453,7 @@ export class DaemonClient {
     try {
       const identity = await untilAborted(signal, () => this.identity ??= this.identityHeaders());
       const headers = { ...(init.headers as Record<string, string> ?? {}), ...options?.headers, ...identity };
-      const request = { ...init, headers, signal };
+      const request = { ...init, headers, signal, ...(options?.redirect ? { redirect: options.redirect } : {}) };
       const fetchImpl = budgetMs >= FETCH_HEADERS_TIMEOUT_MS ? this.longFetchImpl : this.fetchImpl;
 
       for (let attempt = 1; ; attempt++) {

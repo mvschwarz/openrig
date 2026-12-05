@@ -1,5 +1,6 @@
 import { DaemonClient, remoteDaemonClient, requestMayHaveArrived } from "./client.js";
-import { loadHostRegistry, resolveHost, resolveRemoteBearer, bearerAuthHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "./host-registry.js";
+import { loadHostRegistry, resolveHost, classifyHttpFailedStep, classifyHttpError, hostRequestHeaders, type HttpHostEntry } from "./host-registry.js";
+import { redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { resolveOriginSelfHostId, type LifecycleDeps } from "./daemon-lifecycle.js";
 import type { FailedStep } from "./cross-host-types.js";
 
@@ -58,17 +59,18 @@ export async function runRemoteHttpOp(
   }
 
   const httpHost = host as HttpHostEntry;
-  const bearerResult = resolveRemoteBearer(httpHost);
-  if (!bearerResult.ok) {
-    return { ok: false, failedStep: bearerResult.failedStep, error: bearerResult.error };
+  const sent = hostRequestHeaders(httpHost);
+  if (!sent.ok) {
+    return { ok: false, failedStep: sent.failedStep, error: sent.error };
   }
 
   // A4: the SINGLE remote-origin construction for the 8 modules that route through this chokepoint —
   // stamp the origin triple (fail-open to 2-part when the local selfHostId is unavailable / no lifecycleDeps).
   const originSelfHostId = deps.lifecycleDeps ? await resolveOriginSelfHostId(deps.lifecycleDeps) : undefined;
   const client = remoteDaemonClient(deps.clientFactory, httpHost.url, originSelfHostId);
-  const headers = bearerAuthHeaders(bearerResult.token);
-  const requestOptions = opts.timeoutMs !== undefined ? { headers, timeoutMs: opts.timeoutMs } : { headers };
+  const headers = sent.headers;
+  // With the host's extra headers, a redirect isn't followed: it would carry them to another address.
+  const requestOptions = { headers, ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}), ...(sent.extra ? { redirect: "manual" as const } : {}) };
 
   try {
     const res = method === "POST"
@@ -76,6 +78,9 @@ export async function runRemoteHttpOp(
       : await client.get<unknown>(apiPath, requestOptions);
 
     const failedStep = classifyHttpFailedStep(res.status);
+    if (sent.extra && res.status >= 300 && res.status < 400) {
+      return { ok: false, failedStep, error: redirectNotFollowed(res.status) };
+    }
     if (failedStep !== "none") {
       // Carry the origin response body on failures too (additive): the
       // remote route's own error text is the honest detail a caller
