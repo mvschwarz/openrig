@@ -526,14 +526,23 @@ class FleetRuns {
         last.set(row.nodeId, reading.state);
         if (reading.state !== "idle") { view.current = { seat: row.seat, doing: `waiting: ${reading.state}` }; continue; }
         if (now() >= deadline) { late.set(row.nodeId, "not restarted: it read idle only after the wait ended"); break; }
+        // Why the check under the lease refused for the deadline, when it did: said as the seat's whole sentence.
+        let leaseLate: string | null = null;
         const restarted = await this.restartSeat(run, row, async (): Promise<FleetIdleCheck> => {
-          // Under the lease, which may have been a wait of its own.
-          if (now() >= deadline) return { idle: false, state: "wait_ended", detail: "the wait ended before its turn under the lease" };
+          // Under the lease, which may have been a wait of its own; and again after its reading, as above.
+          if (now() >= deadline) {
+            leaseLate = "not restarted: the wait ended before its turn under the lease";
+            return { idle: false, state: "wait_ended", detail: "the wait ended before its turn under the lease" };
+          }
           const pane = await observe(deps, row.seat, true);
+          if (pane.state === "idle" && now() >= deadline) {
+            leaseLate = "not restarted: it read idle only after the wait ended";
+            return { idle: false, state: "wait_ended", detail: "it read idle only after the wait ended" };
+          }
           return { idle: pane.state === "idle", state: pane.state, detail: pane.detail };
         }, record);
         if (restarted === "not_idle") {
-          if (now() >= deadline) late.set(row.nodeId, "not restarted: the wait ended before its turn under the lease");
+          if (leaseLate) late.set(row.nodeId, leaseLate);
           else last.set(row.nodeId, "busy under the lease");
           continue;
         }

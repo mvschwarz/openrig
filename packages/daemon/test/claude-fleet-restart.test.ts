@@ -24,6 +24,8 @@ interface Seat {
   reads?: number;
   /** How long (ms, on the test clock) its restart waits for the seat's lease, before the idle check under it. */
   leaseMs?: number;
+  /** How long (ms, on the test clock) its pane-only reading under the lease takes. */
+  paneMs?: number;
   /** Another restart of the seat finished after the run's (a single-seat one, say): its verify is that one's. */
   since?: string;
   /** The restart (not the plan) throws this. */
@@ -94,7 +96,7 @@ describe("fleet restart (#3766)", () => {
       },
       readiness: async (seat, opts) => {
         const s = seats.get(seat)!;
-        if (!opts.paneOnly) { clock += s.readingMs ?? 0; s.reads = (s.reads ?? 0) + 1; }
+        if (!opts.paneOnly) { clock += s.readingMs ?? 0; s.reads = (s.reads ?? 0) + 1; } else clock += s.paneMs ?? 0;
         const state = opts.paneOnly ? next(s.pane, "idle") : next(s.readiness, "idle");
         return { state, detail: state };
       },
@@ -330,6 +332,22 @@ describe("fleet restart (#3766)", () => {
     expect(calls.map((c) => c.seat)).toEqual(["c-claude@gamma"]);
     expect(runC!.results.map((r) => [r.seat, r.kind, r.detail])).toEqual([["c-claude@gamma", "not_restarted_waiting",
       "not restarted: the wait ended before its turn under the lease"]]);
+
+    // d (PR #4488 review, round 2): its turn under the lease starts in time, but the pane reading there takes two
+    // seconds of a one-second wait and comes back idle: refused under the lease, nothing stopped, said once.
+    fleetRuns.reset(); calls = []; seats = new Map();
+    db.close(); db = createFullTestDb();
+    rig("delta", [["d.claude", "claude-code"]]);
+    seats.set("d-claude@delta", { fingerprint: "fd", applies: true, readiness: ["idle"], pane: ["idle"] });
+    const plannedD = await planFleet(deps(), { rigs: ["delta"], waitForIdle: 1 });
+    if (!plannedD.ok) throw new Error(plannedD.message);
+    seats.get("d-claude@delta")!.paneMs = 2_000;
+    const acceptedD = fleetRuns.accept(deps(), { rigs: ["delta"], digest: plannedD.plan.digest, reason: "update", waitForIdle: 1 });
+    if (!acceptedD.ok) throw new Error(acceptedD.message);
+    const runD = await fleetRuns.settled(acceptedD.run.handle);
+    expect(seats.get("d-claude@delta")!.fingerprint).toBe("fd");
+    expect(runD!.results.map((r) => [r.seat, r.kind, r.detail])).toEqual([["d-claude@delta", "not_restarted_waiting",
+      "not restarted: it read idle only after the wait ended"]]);
   });
 
   // PR #4488 review: the run verifies its own restart. Another restart that lands meanwhile lends it nothing.
