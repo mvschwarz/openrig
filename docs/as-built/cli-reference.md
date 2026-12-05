@@ -176,7 +176,9 @@ the sections that were not read are `null`. On `running` and `unverified`, `daem
 daemon's two bearer checks had when it started, never a token: `operator` is `configured`, `empty`, `absent` or `unknown`,
 and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 [Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
-the same as one line.
+the same as one line. `rig daemon status` also prints the addresses the daemon listens on and its bind plan, and warns
+when a listener outside loopback and the tailnet has no operator or terminal bearer check, or when one is on a public
+address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning.
 
 ### snapshot
 
