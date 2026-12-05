@@ -1355,8 +1355,26 @@ describe("RestoreOrchestrator", () => {
     expect(claude.resume).not.toHaveBeenCalled();
   });
 
+  it("#1822 missing token: an automatic relaunch stops for a decision when the seat's current session has no id (relaunch follow-up c, Root 568148)", async () => {
+    const freshAdapters = mockFreshAdapters();
+    const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+      edges: [], resumeType: "claude_id" });
+    snapshotCapture.captureSnapshot(original.rigId, "auto-pre-down");
+    db.prepare("UPDATE sessions SET status = 'exited'").run();
+    const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+    expect(periodic.data.periodicResumeSourcesByNode).toBeUndefined();
+    const tmux = mockTmux();
+    const claude = mockClaudeResume();
+    const result = await createOrchestrator({ tmux, claude }).launchSingleNode(original.rigId, "worker", { adapters: freshAdapters });
+    expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+    expect(result.launched?.[0]?.error).toMatch(/conversation id isn't recorded/);
+    expect(tmux.createSession).not.toHaveBeenCalled();
+    expect(claude.resume).not.toHaveBeenCalled();
+    expect(freshAdapters["claude-code"].launchHarness).not.toHaveBeenCalled();
+  });
+
   it.each([
-    ["automatic", "claude-code"], ["explicit", "claude-code"], ["whole rig", "claude-code"],
+    ["explicit", "claude-code"], ["whole rig", "claude-code"],
     ["explicit", "terminal"], ["whole rig", "terminal"],
   ])("#1822 missing token keeps the existing fresh path for %s (%s)", async (mode, runtime) => {
     const freshAdapters = mockFreshAdapters();
