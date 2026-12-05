@@ -1,3 +1,4 @@
+import { readHostHeaders } from "@openrig/daemon/host-headers";
 import { existsSync, lstatSync, readFileSync, writeFileSync, renameSync, mkdirSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -53,6 +54,17 @@ export function bearerAuthHeaders(token: string | undefined): Record<string, str
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+/** Everything a request to this host carries besides its own content: its bearer (if any) and the extra headers its
+ *  headers_file names (if any), read now. `extra` says the second applies, so the caller doesn't follow a redirect: it
+ *  would carry those headers to another address. A configured pointer that doesn't resolve fails, naming only its path. */
+export function hostRequestHeaders(host: HttpHostEntry): { ok: true; headers: Record<string, string>; extra: boolean } | RemoteBearerFailure {
+  const bearer = resolveRemoteBearer(host);
+  if (!bearer.ok) return bearer;
+  const extra = readHostHeaders(host);
+  if (!extra.ok) return { ok: false, failedStep: "permission-gate", error: extra.detail };
+  return { ok: true, headers: { ...bearerAuthHeaders(bearer.token), ...extra.headers }, extra: Object.keys(extra.headers).length > 0 };
+}
+
 export function classifyHttpFailedStep(status: number, body?: { error?: string }): FailedStep {
   if (status >= 200 && status < 300) return "none";
   if (status === 401 || status === 403) return "permission-gate";
@@ -95,6 +107,9 @@ export interface HttpHostEntry {
   url: string;
   bearer_env?: string;
   bearer_file?: string;
+  /** A private file of extra request headers for this host only (`Name: value` lines, such as an access gateway's
+   *  service token), read at call time and sent on every request to `url`, never to another origin. */
+  headers_file?: string;
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
   notes?: string;
@@ -313,7 +328,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
 
     if (isReverse) {
       // A machine that dials in is never called, so it takes no address; its one bearer is the pairing token (the daemon's twin).
-      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
+      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"] as const) {
         if (entry[key] !== undefined) {
           return { ok: false, error: `${prefix}.${key}: a reverse host dials its home daemon and is never called, so it takes no ${key}` };
         }
@@ -425,6 +440,10 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (hasFile && (typeof bearerFile !== "string" || bearerFile.trim() === "")) {
         return { ok: false, error: `${prefix}.bearer_file: must be a non-empty file path` };
       }
+      const headersFile = entry["headers_file"];
+      if (headersFile !== undefined && (typeof headersFile !== "string" || headersFile.trim() === "")) {
+        return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
+      }
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -432,6 +451,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         url: url as string,
         ...(hasEnv ? { bearer_env: bearerEnv as string } : {}),
         ...(hasFile ? { bearer_file: bearerFile as string } : {}),
+        ...(headersFile !== undefined ? { headers_file: headersFile as string } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
@@ -606,14 +626,14 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
 const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly string[]> = {
   ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
-  http: ["url", "notes", "queue_delivery"],
+  http: ["url", "notes", "queue_delivery", "headers_file"],
   pull: ["notes"],
   // A machine that dials in: its notes only; its credential changes by pairing again.
   reverse: ["notes"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }

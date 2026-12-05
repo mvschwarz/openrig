@@ -672,9 +672,13 @@ export interface RestoreNodeResult {
   nothingStopped?: true;
   nodeId: string;
   logicalId: string;
-  /** Set only by an explicit selected-history startup; these are runtime row IDs, not native tokens. */
+  /** Set by an explicit selected-history startup, and when an explicit relaunch followed the seat's current session
+   *  (followedCurrentSession); these are runtime row IDs, not native tokens. */
   sourceSessionId?: string;
   resultSessionId?: string;
+  /** An explicit relaunch launched the seat's current session's conversation instead of the selected snapshot's
+   *  (followCurrentSeatSession): its runtime row and the native conversation id it resumes. `status` says how it went. */
+  followedCurrentSession?: { sessionId: string; resumeType: string | null; nativeId: string | null };
   /** Set by an explicit selected-history startup, and by a keep_alive relaunch refused for a daemon shutdown (#2940):
    *  this launch was rolled back (every terminal it started was stopped, tmux confirmed it), and the seat's binding and
    *  sessions as they were before it were put back. */

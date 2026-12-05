@@ -105,6 +105,10 @@
       "types": "./dist/learned-host-bindings-surface.d.ts",
       "import": "./dist/learned-host-bindings-surface.js"
     },
+    "./host-headers": {
+      "types": "./dist/host-headers-surface.d.ts",
+      "import": "./dist/host-headers-surface.js"
+    },
     "./codex-auth": {
       "types": "./dist/codex-auth-surface.d.ts",
       "import": "./dist/codex-auth-surface.js"
