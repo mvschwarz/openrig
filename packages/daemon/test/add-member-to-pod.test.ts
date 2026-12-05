@@ -373,6 +373,17 @@ describe("a fork's launch additions through add-member (OPR.0.7.0.9)", () => {
     expect(named.ok, JSON.stringify(named)).toBe(true);
     const ownNode = app.rigRepo.getRig(rig.id)!.nodes.find((n) => n.logicalId === "infra.own")!;
     expect(readClaudeSeatTokenRef(db, ownNode.id)).toEqual({ label: "mine", tokenFile: own });
+    // A member whose own env: names an absolute config dir keeps that account: no token from the rig, and the plan keeps it.
+    const ownHome = join(home, "claude-mine");
+    const homed = await app.podInstantiator.addMemberToPod(rig.id, "infra", { ...claude("homed"), env: { CLAUDE_CONFIG_DIR: ownHome } }, home);
+    expect(homed.ok, JSON.stringify(homed)).toBe(true);
+    const homedNode = app.rigRepo.getRig(rig.id)!.nodes.find((n) => n.logicalId === "infra.homed")!;
+    expect(readClaudeSeatTokenRef(db, homedNode.id)).toBeNull();
+    const replanned = await svc.assignmentPlan({ rig: rig.id, provider: "claude", label: "sub3", includeOverrides: false, daemon: "host-a" });
+    expect(replanned.ok, JSON.stringify(replanned)).toBe(true);
+    if (!replanned.ok) return;
+    const homedRow = replanned.plan.rows.find((r) => r.seat.startsWith("infra-homed@"));
+    expect(homedRow?.effect, JSON.stringify(replanned.plan.rows)).toBe("kept_override");
   });
 
   it("a source record that isn't launch additions is named and not carried, and the fork still launches", async () => {

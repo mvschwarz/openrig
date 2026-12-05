@@ -1259,9 +1259,11 @@ export class PodRigInstantiator {
     const qualifiedId = `${podNamespace}.${member.id}`;
 
     // A Claude seat added to a rig with a Claude account assignment starts on that account, not the default login: its
-    // first launch may already be handing it work. A token the member names itself wins.
+    // first launch may already be handing it work. A token the member names itself wins, and so does a config dir its own
+    // `env:` names (an absolute CLAUDE_CONFIG_DIR is its own account, which the plan keeps as a seat override).
     let assignedAccount: AccountRef | null = null;
-    if (member.runtime === "claude-code" && member.claudeTokenRef === undefined) {
+    const ownConfigDir = member.env?.CLAUDE_CONFIG_DIR;
+    if (member.runtime === "claude-code" && member.claudeTokenRef === undefined && !(ownConfigDir && nodePath.isAbsolute(ownConfigDir))) {
       const assigned = new ProviderAccountAssignmentsRepository(this.db).intent(rigId, "claude");
       const account = assigned ? new ProviderAccountRefsRepository(this.db).get("claude", assigned.label) : null;
       if (account?.file) {
