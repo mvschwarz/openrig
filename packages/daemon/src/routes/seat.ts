@@ -420,8 +420,14 @@ seatRoutes.post("/set-runtime/:seatRef/recover", async (c) => {
 });
 
 
-seatRoutes.post("/handover/:seatRef", async (c) => {
+// A separate checked route is intentional: an older daemon returns 404 instead of ignoring a new body field.
+const handoverHandler = (checked: boolean) => async (c: Context) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  if (checked && (!body || typeof body !== "object" || Array.isArray(body) || typeof body["expectOccupant"] !== "string")) return c.json({ ok: false,
+    code: "invalid_expect_occupant", noEffect: true, message: "A checked handover requires expectOccupant as a full generation UUID." }, 400);
+  // Refuse misplaced expectations too: a caller must never mistake this route for a checked operation.
+  if (!checked && "expectOccupant" in body) return c.json({ ok: false, code: "occupant_check_unavailable", noEffect: true,
+    message: "Use the checked handover route to enforce expectOccupant." }, 409);
   const service = new SeatHandoverService(handoverDeps(c));
   const result = await service.handover({
     seatRef: c.req.param("seatRef")!,
@@ -429,12 +435,15 @@ seatRoutes.post("/handover/:seatRef", async (c) => {
     source: typeof body["source"] === "string" ? body["source"] : null,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
     dryRun: body["dryRun"] === true,
+    ...(checked && typeof body["expectOccupant"] === "string" ? { expectOccupant: body["expectOccupant"] } : {}),
   });
 
   if (result.ok) {
     return c.json("plan" in result ? result.plan : result.result);
   }
 
+  if (result.code === "invalid_expect_occupant") return c.json(result, 400);
+  if (result.code === "occupant_changed" || result.code === "occupant_check_unavailable") return c.json(result, 409);
   if (result.code === "missing_reason" || result.code === "invalid_source") {
     return c.json(result, 400);
   }
@@ -465,18 +474,30 @@ seatRoutes.post("/handover/:seatRef", async (c) => {
     return c.json(result, 500);
   }
   return c.json(result, 404);
-});
+};
+seatRoutes.post("/handover/:seatRef", handoverHandler(false));
+seatRoutes.post("/handover/:seatRef/checked", handoverHandler(true));
 
 // #2985 / #2861: adopt the running successor of a handover that failed after launching it, keeping its conversation.
-seatRoutes.post("/handover/:seatRef/recover", async (c) => {
+const handoverRecoverHandler = (checked: boolean) => async (c: Context) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const service = new SeatHandoverService(handoverDeps(c));
+  if (checked && (!body || typeof body !== "object" || Array.isArray(body))) return c.json({ ok: false,
+    code: "invalid_expect_occupant", noEffect: true, message: "A checked recovery requires an object with expectOccupant." }, 400);
+  if (checked && ("source" in body || body["dryRun"] === true)) return c.json({ ok: false,
+    code: "invalid_options", noEffect: true, message: "Checked recovery takes no source and has no dry run." }, 400);
+  if (checked && typeof body["expectOccupant"] !== "string") return c.json({ ok: false,
+    code: "invalid_expect_occupant", noEffect: true, message: "A checked recovery requires expectOccupant as a full generation UUID." }, 400);
+  if (!checked && "expectOccupant" in body) return c.json({ ok: false, code: "occupant_check_unavailable", noEffect: true,
+    message: "Use the checked recovery route to enforce expectOccupant." }, 409);
   const result = await service.recover({
+    ...(checked && typeof body["expectOccupant"] === "string" ? { expectOccupant: body["expectOccupant"] } : {}),
     seatRef: c.req.param("seatRef")!,
     reason: typeof body["reason"] === "string" ? body["reason"] : null,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
   });
   if (result.ok) return c.json("plan" in result ? result.plan : result.result);
+  if (result.code === "invalid_expect_occupant") return c.json(result, 400);
   if (result.code === "missing_reason" || result.code === "seat_ref_required") return c.json(result, 400);
   if (result.code === "no_handover_to_recover" || result.code === "discovered_not_found") return c.json(result, 404);
   if (result.code === "recover_runtime_unsupported") return c.json(result, 501);
@@ -484,7 +505,9 @@ seatRoutes.post("/handover/:seatRef/recover", async (c) => {
   if (result.code === "handover_commit_failed") return c.json(result, 500);
   if (result.code === "seat_not_found") return c.json(result, 404);
   return c.json(result, 409);
-});
+};
+seatRoutes.post("/handover/:seatRef/recover", handoverRecoverHandler(false));
+seatRoutes.post("/handover/:seatRef/checked/recover", handoverRecoverHandler(true));
 
 // S5 (OPR.0.5.4.7) — the seat-lifecycle verb surface: set-model / stop / clean.
 // One service, one resolution path, one status mapping shared by all three verbs.

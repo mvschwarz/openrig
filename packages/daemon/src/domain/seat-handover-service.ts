@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import type { CodexPermissionEnvelope, CodexPermissionContinuity, CodexRebuildPermissions } from "./codex-rebuild-permissions.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { lstartToMinTs } from "./codex-thread-id.js";
@@ -193,7 +195,13 @@ export interface SeatHandoverMutationResult {
   recoveredFrom?: { attemptId: string; failedStep: string; failureCode: string; failedAt: string };
 }
 
+type OccupantComparison = { expected: string; current: string; matches: boolean };
+type OccupantCheckFailure = { ok: false; code: "invalid_expect_occupant" | "occupant_changed" | "occupant_check_unavailable";
+  noEffect: true; message: string; guidance: string };
+const occupantGeneration = z.uuid();
+
 export type SeatHandoverResult =
+  | OccupantCheckFailure
   | { ok: true; plan: SeatHandoverPlan }
   | { ok: true; result: SeatHandoverMutationResult }
   | { ok: false; code: "missing_reason" | "invalid_source" | "successor_creation_not_implemented" | "source_not_supported" | "resume_token_unavailable" | "fork_source_not_found"; message: string; guidance: string }
@@ -428,13 +436,65 @@ export class SeatHandoverService {
     };
   }
 
+  /** Checked requests share the existing lifecycle lease with the entire operation. A preview only reads.
+   * Never turn an error after entering the operation into a no-effect refusal: it may have launched a successor. */
+  private async withExpectedOccupant(
+    input: { seatRef: string; expectOccupant?: string; dryRun?: boolean },
+    operation: (comparison: OccupantComparison) => Promise<SeatHandoverResult>,
+  ): Promise<SeatHandoverResult> {
+    const refuse = (code: OccupantCheckFailure["code"], message: string): OccupantCheckFailure => ({
+      ok: false, code, noEffect: true, message,
+      guidance: "No handover effect occurred. Inspect the seat and its full occupant generation before making a new request.",
+    });
+    const parsed = occupantGeneration.safeParse(input.expectOccupant);
+    if (!parsed.success) return refuse("invalid_expect_occupant", "--expect-occupant requires a full occupant generation UUID.");
+    const status = this.statusService.getStatus(input.seatRef);
+    if (!status.ok) return status;
+    const node = this.lookupNode(status.status);
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (!input.dryRun && !guard) return refuse("occupant_check_unavailable", "This daemon cannot enforce the occupant check without its lifecycle lease.");
+    const run = async (): Promise<SeatHandoverResult> => {
+      let current: string | undefined;
+      try { current = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid; }
+      catch { return refuse("occupant_check_unavailable", "The current occupant generation could not be read."); }
+      if (!occupantGeneration.safeParse(current).success || !current) {
+        return refuse("occupant_check_unavailable", "The seat has no verifiable current occupant generation.");
+      }
+      const comparison = { expected: parsed.data, current, matches: current === parsed.data };
+      if (!input.dryRun && !comparison.matches) return refuse("occupant_changed", "The seat's occupant generation differs from --expect-occupant.");
+      return operation(comparison);
+    };
+    if (input.dryRun || !guard || guard.ownsLifecycle(node.id)) return run();
+    let entered = false;
+    try {
+      return await guard.lifecycle([node.id], () => { entered = true; return run(); });
+    } catch (error) {
+      if (!entered) {
+        if (error instanceof DeliveryGuardError && error.code === "guard_target_changed") {
+          return refuse("occupant_changed", "The seat's occupant or binding changed while the request waited for its lifecycle lease.");
+        }
+        return refuse("occupant_check_unavailable", "The lifecycle lease could not be acquired to enforce the occupant check.");
+      }
+      throw error;
+    }
+  }
+
   async handover(input: {
     seatRef: string;
     reason?: string | null;
     source?: string | null;
     operator?: string | null;
     dryRun?: boolean;
+    expectOccupant?: string;
   }): Promise<SeatHandoverResult> {
+    if (input.expectOccupant !== undefined) {
+      return this.withExpectedOccupant(input, async comparison => {
+        const result = await this.handover({ ...input, expectOccupant: undefined });
+        return result.ok && "plan" in result
+          ? { ok: true, plan: { ...result.plan, occupantExpectation: comparison } }
+          : result;
+      });
+    }
     if (input.dryRun) {
       const planResult = this.planner.plan({ ...input, dryRun: true });
       if (planResult.ok) {
@@ -977,7 +1037,10 @@ export class SeatHandoverService {
    * successor's identity hooks are accepted from then on. It types nothing into the pane, respawns nothing and kills
    * nothing: a packet the failed handover didn't deliver is not delivered here, and the result says so.
    */
-  async recover(input: { seatRef: string; reason?: string | null; operator?: string | null }): Promise<SeatHandoverResult> {
+  async recover(input: { seatRef: string; reason?: string | null; operator?: string | null; expectOccupant?: string }): Promise<SeatHandoverResult> {
+    if (input.expectOccupant !== undefined) {
+      return this.withExpectedOccupant(input, () => this.recover({ ...input, expectOccupant: undefined }));
+    }
     const reason = input.reason?.trim() ?? "";
     if (!reason) {
       return { ok: false, code: "missing_reason", message: "A handover recovery needs a reason.",
