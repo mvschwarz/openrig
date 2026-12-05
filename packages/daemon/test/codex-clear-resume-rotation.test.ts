@@ -1,0 +1,422 @@
+// A managed Codex seat resumed with `codex resume <T1>` keeps argv naming T1 after `/clear`, while its hook
+// records the new conversation. The send guard accepts that argv only for the process whose own hook the
+// daemon read, before the `/clear`, as the one running T1 (its process table, not an id the hook carries), and refuses
+// otherwise. Order follows the report: resume, `/clear`, the first send, then the sends after it.
+
+import { describe, expect, it, vi } from "vitest";
+import { Hono } from "hono";
+import { createFullTestDb } from "./helpers/test-app.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { SessionTransport } from "../src/domain/session-transport.js";
+import { activityRoutes } from "../src/routes/activity.js";
+import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import type { TmuxAdapter } from "../src/adapters/tmux.js";
+
+const T1 = "01a0ef72-c681-7a21-abc6-c0bdd0a3bc98";
+const T2 = "01a0ef72-c681-7a21-abc6-c0bdd0a3bc99";
+const T3 = "01a0ef72-c681-7a21-abc6-c0bdd0a3bca0";
+const NAME = "dev-check@my-rig";
+const STARTED = "Tue Sep 29 23:33:00 2026";
+
+/** pane shell -> `sh <launch script>` -> Node launcher -> native Codex, as a staged launch runs. */
+function paneRows(argvTail: string[] = ["resume", T1], codexPid = 1205, codexStartedAt = STARTED): NativeProcessRow[] {
+  const command = ["/opt/native/codex", ...argvTail].join(" ");
+  return [
+    { pid: 1135, ppid: 1, pgid: 1135, tpgid: 1196, executableName: "zsh", command: "-zsh", startedAt: STARTED },
+    { pid: 1196, ppid: 1135, pgid: 1196, tpgid: 1196, executableName: "bash", command: "/bin/sh /tmp/launch.txt", startedAt: STARTED },
+    { pid: 1199, ppid: 1196, pgid: 1196, tpgid: 1196, executableName: "node", command: `node /opt/bin/codex ${argvTail.join(" ")}`, startedAt: STARTED },
+    { pid: codexPid, ppid: 1199, pgid: 1196, tpgid: 1196, executableName: "codex", command, argv: ["/opt/native/codex", ...argvTail], startedAt: codexStartedAt },
+  ];
+}
+
+/** A hook's own process: relay -> `sh -c` -> its parent. */
+function hookRows(parentPid: number): NativeProcessRow[] {
+  return [
+    { pid: 1299, ppid: parentPid, pgid: 1299, tpgid: 1196, executableName: "bash", command: "/bin/sh -c hook", startedAt: STARTED },
+    { pid: 1300, ppid: 1299, pgid: 1299, tpgid: 1196, executableName: "node", command: "node activity-relay.cjs", startedAt: STARTED },
+  ];
+}
+
+function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null } = {}) {
+  const db = createFullTestDb();
+  const rigRepo = new RigRepository(db), registry = new SessionRegistry(db), eventBus = new EventBus(db);
+  const rig = rigRepo.createRig("my-rig");
+  const node = rigRepo.addNode(rig.id, "dev.check", { role: "worker", runtime: "codex" });
+  const session = registry.registerSession(node.id, NAME);
+  registry.updateStatus(session.id, "running");
+  registry.updateBinding(node.id, { tmuxSession: NAME, tmuxPane: "%1" });
+  if (opts.stored !== null) registry.updateResumeToken(session.id, "codex_id", opts.stored ?? T1, "adoption");
+  const generation = registry.currentOccupantTenure(node.id)!.generationUuid;
+  const sendText = vi.fn(async () => ({ ok: true as const }));
+  const sendKeys = vi.fn(async () => ({ ok: true as const }));
+  const tmux = {
+    hasSession: async () => true, probeSession: async () => ({ state: "present" as const }), sendText, sendKeys,
+    capturePaneContent: async () => "idle prompt\n❯ ", getPanePid: async () => 1135, listPanes: async () => [{ id: "%1" }],
+    getPaneCommand: async () => "bash",
+  } as unknown as TmuxAdapter;
+  const listProcesses = vi.fn(async () => rows());
+  const activity = new AgentActivityStore({ db, eventBus });
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("agentActivityStore" as never, activity as never);
+    c.set("activityHookToken" as never, "fixture" as never);
+    c.set("sessionRegistry" as never, registry as never);
+    c.set("eventBus" as never, eventBus as never);
+    c.set("tmuxAdapter" as never, tmux as never);
+    c.set("listProcesses" as never, listProcesses as never);
+    await next();
+  });
+  app.route("/api/activity", activityRoutes);
+  /** The hook the resumed process sends as it starts: it reports the conversation its argv resumes. */
+  const resumeHook = (extra: Record<string, unknown> = {}) => hook(T1, { source: "resume", ...extra });
+  const hook = async (sessionId: string, { status = 200, ...extra }: Record<string, unknown> = {}) => {
+    const response = await app.request("/api/activity/hooks", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-openrig-activity-token": "fixture" },
+      body: JSON.stringify({ eventFamily: "session_identity", hookEvent: "SessionStart", runtime: "codex", sessionName: NAME, nodeId: node.id,
+        sessionId, source: "clear", generation, hookPid: 1300, ...extra }),
+    });
+    expect(response.status).toBe(status);
+    return response.json() as Promise<{ tokenPersisted: boolean }>;
+  };
+  const transport = new SessionTransport({ db, rigRepo, sessionRegistry: registry, eventBus, tmuxAdapter: tmux, listProcesses, sleep: async () => {} });
+  const stored = () => db.prepare("SELECT resume_token, resume_provenance, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?").get(session.id) as
+    { resume_token: string; resume_provenance: string; resume_rotated_from: string | null; resume_rotated_process: string | null };
+  const send = () => transport.send(NAME, "next task", { verify: true });
+  /** A reconcile, bind or self-attach registers the live process again: a new generation, the process unchanged. */
+  const adopt = () => registry.mintOccupantTenure(node.id, "adopt");
+  /** The resume launch's record of the process it started on T1. */
+  const resumed = () => launchAnchor({ pid: 1205, startedAt: STARTED });
+  /** What the resume launch records for the process it proved on the conversation. */
+  const launchAnchor = (process: { pid: number; startedAt: string }) => registry.recordCodexResumeLaunchAnchor(session.id, T1, process);
+  const relaunch = () => registry.mintOccupantTenure(node.id, "fresh");
+  return { db, hook, resumeHook, resumed, send, stored, sendText, sendKeys, listProcesses, adopt, relaunch, launchAnchor };
+}
+
+describe("a resumed Codex seat after /clear (#3484)", () => {
+  it("delivers in the reported order: resume, /clear, the first send, then the sends after it", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, send, stored, sendText } = setup(() => rows);
+    try {
+      resumed();
+      expect(stored()).toMatchObject({ resume_token: T1, resume_rotated_from: T1,
+        resume_rotated_process: JSON.stringify({ pid: 1205, startedAt: STARTED }) });
+      expect((await send()).ok).toBe(true);
+      expect(sendText).toHaveBeenCalledTimes(1);
+
+      expect(await hook(T2)).toMatchObject({ tokenPersisted: true });
+      expect(stored()).toMatchObject({ resume_token: T2, resume_provenance: "hook", resume_rotated_from: T1,
+        resume_rotated_process: JSON.stringify({ pid: 1205, startedAt: STARTED }) });
+
+      for (let i = 0; i < 3; i++) expect(await send()).toMatchObject({ ok: true });
+      expect(sendText).toHaveBeenCalledTimes(4);
+    } finally { db.close(); }
+  });
+
+  it("refuses after a second /clear, with the why-and-next message: two later reports can arrive in either order", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, send, stored, sendText } = setup(() => rows);
+    try {
+      resumed();
+      await hook(T2);
+      expect(await send()).toMatchObject({ ok: true });
+      await hook(T3);
+      expect(stored()).toMatchObject({ resume_token: T3, resume_rotated_from: null, resume_rotated_process: null });
+      const result = await send();
+      expect(result).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
+      expect((result as { error: string }).error).toContain("rig seat launch dev-check@my-rig --fresh --stop");
+      expect(sendText).toHaveBeenCalledTimes(1);
+    } finally { db.close(); }
+  });
+
+  it("does not let a delayed first report finish after a later one and authorize a send under the older conversation", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, send, stored, sendText, listProcesses } = setup(() => rows);
+    let release: () => void = () => {};
+    try {
+      resumed();
+      const calls = listProcesses.mock.calls.length;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const impl = listProcesses.getMockImplementation()!;
+      listProcesses.mockImplementationOnce(async () => { await gate; return impl(); });
+      const older = hook(T2);
+      for (let i = 0; i < 50 && listProcesses.mock.calls.length === calls; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(listProcesses.mock.calls.length).toBe(calls + 1);
+      await hook(T3);
+      release();
+      await older;
+      // The later report was read before the older one wrote: the older one is read against T1, which the seat has left.
+      expect(stored().resume_rotated_from).toBeNull();
+      expect(await send()).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
+      expect(sendText).not.toHaveBeenCalled();
+    } finally { release(); db.close(); }
+  });
+
+  it("refuses when an older report is first read after a later one was recorded", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, send, stored, sendText } = setup(() => rows);
+    try {
+      resumed();
+      await hook(T3);
+      await hook(T2);
+      expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: null, resume_rotated_process: null });
+      expect(await send()).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
+      expect(sendText).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("refuses, and says why and what to do, when the conversation moved without a hook from the process", async () => {
+    // The stored conversation moved (a hook with no process evidence), and the process still names T1.
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, send, stored, sendText } = setup(() => rows);
+    try {
+      await hook(T2, { hookPid: undefined });
+      expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: null });
+      const result = await send();
+      expect(result).toMatchObject({ ok: false, sent: false, reason: "target_runtime_unverified" });
+      expect((result as { error: string }).error).toContain("started to resume a different conversation");
+      expect((result as { error: string }).error).toContain("rig seat launch dev-check@my-rig --fresh --stop");
+      expect(sendText).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it.each([
+    ["a hook from a Codex started inside the seat", () => [...paneRows(), { pid: 1250, ppid: 1205, pgid: 1250, tpgid: 1196, executableName: "codex", command: "codex exec resume x", argv: ["codex", "exec", "resume", "x"], startedAt: STARTED }, ...hookRows(1250)]],
+    ["a hook that is not beneath the pane's Codex", () => [...paneRows(), ...hookRows(1135)]],
+    ["a hook whose process is not in the table", () => paneRows()],
+  ])("records no rotation for %s, and the send is refused", async (_name, rows) => {
+    const { db, hook, resumed, send, stored, sendText } = setup(rows);
+    try {
+      resumed();
+      await hook(T2);
+      expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: null, resume_rotated_process: null });
+      expect(await send()).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
+      expect(sendText).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("records no rotation for a hook that does not carry the seat's current occupant generation", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, stored } = setup(() => rows);
+    try {
+      resumed();
+      await hook(T2, { generation: "00000000-0000-4000-8000-000000000000" });
+      expect(stored().resume_rotated_from).toBeNull();
+      await hook(T3, { generation: undefined });
+      expect(stored()).toMatchObject({ resume_token: T3, resume_rotated_from: null });
+    } finally { db.close(); }
+  });
+
+  it.each([
+    ["a generation a launch has replaced", (s: ReturnType<typeof setup>) => s.relaunch(), 409],
+    ["a generation followed by an adoption of the same process", (s: ReturnType<typeof setup>) => s.adopt(), 200],
+  ] as const)("records no rotation for a hook of %s", async (_name, change, status) => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const world = setup(() => rows);
+    try {
+      world.resumed();
+      change(world);
+      await world.hook(T2, { status });
+      expect(world.stored().resume_rotated_from).toBe(status === 409 ? T1 : null);
+      if (status === 200) expect(await world.send()).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
+    } finally { world.db.close(); }
+  });
+
+  it.each([
+    ["a new process naming the old conversation", () => [...paneRows(["resume", T1], 1400, "Wed Sep 30 01:00:00 2026")]],
+    ["a reused pid with another start time", () => [...paneRows(["resume", T1], 1205, "Wed Sep 30 01:00:00 2026")]],
+    ["the recorded process naming a different conversation", () => [...paneRows(["resume", T3])]],
+  ])("still refuses %s after the rotation was recorded", async (_name, after) => {
+    let rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, send, stored, sendText } = setup(() => rows);
+    try {
+      resumed();
+      await hook(T2);
+      expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: T1 });
+      rows = after();
+      expect(await send()).toMatchObject({ ok: false, sent: false, reason: "target_runtime_unverified" });
+      expect(sendText).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("refuses when only a launcher names the earlier conversation and the deepest process's arguments are unreadable", async () => {
+    let rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, send, stored, sendText } = setup(() => rows);
+    try {
+      resumed();
+      await hook(T2);
+      expect(stored().resume_rotated_from).toBe(T1);
+      rows = paneRows().map((row) => row.pid === 1199 ? { ...row, executableName: "codex", argv: ["/opt/bin/codex", "resume", T1] }
+        : row.pid === 1205 ? { ...row, argv: undefined } : row);
+      expect(await send()).toMatchObject({ ok: false, sent: false, reason: "target_runtime_unverified" });
+      expect(sendText).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("records nothing for a fresh launch, whose argv names no conversation, and still delivers", async () => {
+    const rows = [...paneRows([]), ...hookRows(1205)];
+    const { db, hook, send, stored } = setup(() => rows, { stored: T1 });
+    try {
+      await hook(T2);
+      expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: null });
+      expect(await send()).toMatchObject({ ok: true });
+    } finally { db.close(); }
+  });
+
+  it("drops the rotation when the stored conversation changes by another route", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, stored } = setup(() => rows);
+    try {
+      resumed();
+      await hook(T2);
+      new SessionRegistry(db).updateResumeToken((db.prepare("SELECT id FROM sessions").get() as { id: string }).id, "codex_id", T3, "hook");
+      expect(stored()).toMatchObject({ resume_token: T3, resume_rotated_from: null, resume_rotated_process: null });
+    } finally { db.close(); }
+  });
+
+  it("records no rotation for a seat whose launch recorded no process (restored, restarted in place or resumed before this change), and refuses", async () => {
+    // Not even an ordinary hook of that process, reporting the stored conversation, makes it the anchor.
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumeHook, send, stored, sendText } = setup(() => rows);
+    try {
+      await resumeHook();
+      expect(stored().resume_rotated_from).toBeNull();
+      await hook(T2);
+      expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: null, resume_rotated_process: null });
+      expect(await send()).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
+      expect(sendText).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("records no rotation for a process that replaced the one the launch recorded (a restart in place), and refuses", async () => {
+    let rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, send, stored, sendText } = setup(() => rows);
+    try {
+      resumed();
+      rows = [...paneRows(["resume", T1], 1400, "Wed Sep 30 01:00:00 2026"), ...hookRows(1400)];
+      await hook(T2);
+      expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: null, resume_rotated_process: null });
+      expect(await send()).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
+      expect(sendText).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it.each(["before", "after"] as const)("records no rotation for a delayed hook read after the record moved to a replacement (process table read %s the replacement)", async (read) => {
+    let rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, send, stored, launchAnchor, listProcesses } = setup(() => rows);
+    let release: () => void = () => {};
+    try {
+      resumed();
+      const calls = listProcesses.mock.calls.length;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const before = [...rows];
+      listProcesses.mockImplementationOnce(async () => { await gate; return read === "before" ? before : rows; });
+      const delayed = hook(T2);
+      for (let i = 0; i < 50 && listProcesses.mock.calls.length === calls; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(listProcesses.mock.calls.length).toBe(calls + 1);
+      const later = "Wed Sep 30 01:00:00 2026";
+      rows = paneRows(["resume", T1], 1500, later);
+      expect(launchAnchor({ pid: 1500, startedAt: later })).toBe(true);
+      release();
+      await delayed;
+      expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: null, resume_rotated_process: null });
+      expect(await send()).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
+    } finally { release(); db.close(); }
+  });
+
+  it("records no rotation for a report read against a conversation the seat has since left (two overlapping /clear)", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, send, stored, listProcesses } = setup(() => rows);
+    let release: () => void = () => {};
+    try {
+      resumed();
+      const calls = listProcesses.mock.calls.length;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const impl = listProcesses.getMockImplementation()!;
+      listProcesses.mockImplementationOnce(async () => { await gate; return impl(); });
+      const early = hook(T2);
+      for (let i = 0; i < 50 && listProcesses.mock.calls.length === calls; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(listProcesses.mock.calls.length).toBe(calls + 1);
+      expect(await hook(T3)).toMatchObject({ tokenPersisted: true });
+      expect(stored()).toMatchObject({ resume_token: T3, resume_rotated_from: T1 });
+      release();
+      await early;
+      // The early report was read against T1, which the seat has left: it cannot vouch for a rotation any more.
+      expect(stored().resume_rotated_from).toBeNull();
+      expect(await send()).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
+    } finally { release(); db.close(); }
+  });
+
+  it("records the process a resume launch proved only for the stored conversation", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, stored, launchAnchor } = setup(() => rows, { stored: T3 });
+    try {
+      expect(launchAnchor({ pid: 1205, startedAt: STARTED })).toBe(false);
+      expect(stored().resume_rotated_from).toBeNull();
+    } finally { db.close(); }
+  });
+
+  it("records no rotation for a hook whose generation was adopted while its process was read", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, send, stored, adopt, listProcesses } = setup(() => rows);
+    let release: () => void = () => {};
+    try {
+      resumed();
+      const calls = listProcesses.mock.calls.length;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const impl = listProcesses.getMockImplementation()!;
+      listProcesses.mockImplementationOnce(async () => { await gate; return impl(); });
+      const waiting = hook(T2);
+      for (let i = 0; i < 50 && listProcesses.mock.calls.length === calls; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(listProcesses.mock.calls.length).toBe(calls + 1);
+      adopt();
+      release();
+      await waiting;
+      expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: null, resume_rotated_process: null });
+      expect(await send()).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
+    } finally { release(); db.close(); }
+  });
+
+  it("still accepts the recorded process after the daemon reopened the database (the process is unchanged, the record is the daemon's own)", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, send, stored } = setup(() => rows);
+    try {
+      resumed();
+      // A new registry over the same stored rows reads the same launch record: nothing of it is kept in memory.
+      expect(new SessionRegistry(db).codexResumeState((db.prepare("SELECT id FROM sessions").get() as { id: string }).id).anchor)
+        .toEqual({ pid: 1205, startedAt: STARTED });
+      await hook(T2);
+      expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: T1 });
+      expect(await send()).toMatchObject({ ok: true });
+    } finally { db.close(); }
+  });
+
+  it("records no rotation when the report's own write is refused by a higher-ranked record", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, resumed, stored } = setup(() => rows);
+    try {
+      const sessionId = (db.prepare("SELECT id FROM sessions").get() as { id: string }).id;
+      const registry = new SessionRegistry(db);
+      registry.updateResumeToken(sessionId, "codex_id", T1, "operator");
+      resumed();
+      const process = { pid: 1205, startedAt: STARTED };
+      expect(registry.recordCodexHookSessionIdentity(sessionId, "codex_id", T2, { token: T3, process, storedToken: T1 })).toBe(false);
+      expect(stored()).toMatchObject({ resume_token: T1, resume_provenance: "operator", resume_rotated_from: T1, resume_rotated_process: JSON.stringify(process) });
+    } finally { db.close(); }
+  });
+
+  it("writes the token but no rotation at the registry for process evidence that is not the recorded process", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, resumed, stored } = setup(() => rows);
+    try {
+      resumed();
+      const sessionId = (db.prepare("SELECT id FROM sessions").get() as { id: string }).id;
+      new SessionRegistry(db).recordCodexHookSessionIdentity(sessionId, "codex_id", T3,
+        { token: T1, process: { pid: 1400, startedAt: "Wed Sep 30 01:00:00 2026" }, storedToken: T1 });
+      expect(stored()).toMatchObject({ resume_token: T3, resume_rotated_from: null, resume_rotated_process: null });
+    } finally { db.close(); }
+  });
+});

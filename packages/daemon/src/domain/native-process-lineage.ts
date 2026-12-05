@@ -702,6 +702,15 @@ export interface ClaudeLaunchedProcess { pid: number; startedAt: string }
  *  instead of the stored one only in that same process. */
 export interface ClaudeResumeRotation { token: string; process: ClaudeLaunchedProcess }
 
+/** #3484: whether a Codex chain's argv may name the rotation's earlier conversation: the deepest process (the one that
+ *  takes input) is the process the rotation was recorded for and names it itself in readable arguments, and every other
+ *  link that names a conversation names it too. A launcher naming it is not enough. */
+function codexRotationApplies(identities: Array<string | null | undefined>, process: NativeProcessRow, rotation: ClaudeResumeRotation | null | undefined): boolean {
+  const named = identities.filter((value) => typeof value === "string");
+  return !!rotation && named.length > 0 && identities[0] === rotation.token && named.every((value) => value === rotation.token)
+    && rotationProcess(process, rotation);
+}
+
 function rotationProcess(row: NativeProcessRow, rotation: ClaudeResumeRotation | null | undefined): boolean {
   return !!rotation && row.pid === rotation.process.pid && !!row.startedAt && row.startedAt === rotation.process.startedAt;
 }
@@ -800,9 +809,12 @@ function selectNativeProcess(rows: NativeProcessRow[], panePid: number, expected
     // Exact resume proof needs readable argv across the whole foreground chain:
     // an opaque launcher may name another conversation even when its child agrees.
     if ((requireResume || requireArgv) && chain.some((link) => !codexProcessArgv(link.process))) return null;
-    if (requireResume && (!expectedToken || identities[0] !== expectedToken)) return null;
-    if (expectedToken !== undefined && identities.some((value) => value !== undefined
-      && (!expectedToken || value !== expectedToken))) return null;
+    // #3484: the recorded rotation stands in for the stored token only when the chain names that earlier conversation
+    // and its deepest process is the one the rotation was recorded for.
+    const expected = codexRotationApplies(identities, process, rotation) ? rotation!.token : expectedToken;
+    if (requireResume && (!expected || identities[0] !== expected)) return null;
+    if (expected !== undefined && identities.some((value) => value !== undefined
+      && (!expected || value !== expected))) return null;
   }
   return observation;
 }
@@ -863,17 +875,26 @@ export function explainNativeRejection(rows: NativeProcessRow[], panePid: number
   }
   const identities = chain.map((link) => codexProcessResumeToken(link.process));
   if (new Set(identities.filter((value) => typeof value === "string")).size > 1) return { kind: "conflicting_conversations" };
+  const rotated = codexRotationApplies(identities, process, rotation);
+  const expected = rotated ? rotation!.token : expectedToken;
   if (requireResume) {
-    if (!expectedToken) return { kind: "no_recorded_conversation" };
+    if (!expected) return { kind: "no_recorded_conversation" };
     if (chain.some((link) => !validCodexArgv(link.process))) return { kind: "not_a_resume" };
     if (identities[0] === undefined) return { kind: "not_a_resume" };
     if (identities[0] === null) return { kind: "names_no_conversation" };
-    if (identities[0] !== expectedToken) return { kind: "other_conversation", conversation: identities[0] };
+    if (identities[0] !== expected) {
+      return rotation && identities[0] === rotation.token ? { kind: "rotation_process_mismatch", conversation: identities[0] }
+        : { kind: "other_conversation", conversation: identities[0] };
+    }
   }
-  if (expectedToken !== undefined) {
-    const named = identities.find((value) => value !== undefined && (!expectedToken || value !== expectedToken));
+  if (expected !== undefined) {
+    const named = identities.find((value) => value !== undefined && (!expected || value !== expected));
     if (named === null) return { kind: "names_no_conversation" };
-    if (typeof named === "string") return { kind: "other_conversation", conversation: named };
+    if (typeof named === "string") {
+      // #3484: the rotation names this conversation, but not for this process.
+      if (rotation && named === rotation.token) return { kind: "rotation_process_mismatch", conversation: named };
+      return { kind: "other_conversation", conversation: named };
+    }
   }
   return { kind: "passes" };
 }
@@ -891,7 +912,7 @@ async function observeNativePaneProcess(input: {
   /** Claude only: the frozen executable is a `#!` script, so a process whose OS executable path is named `claude` is
    *  recognised when no exact-path match exists, and that path is read from the OS (see `claudeProcessAfterScript`). */
   scriptLaunch?: boolean;
-  /** Claude only: the recorded rotation into `expectedToken` (`claudeResumeRotation`). Its process
+  /** The recorded rotation into `expectedToken` (`claudeResumeRotation`, `codexResumeRotation`). Its process
    *  may name the rotation's token instead of `expectedToken`. */
   rotation?: ClaudeResumeRotation | null;
 }, runtime: NativeRuntime): Promise<NativeProcessObservation | null> {
@@ -900,7 +921,7 @@ async function observeNativePaneProcess(input: {
     if (!pid) return null;
     const rows = await (input.listProcesses ?? (() => listNativeProcesses({ claudeLaunchPaths: input.scriptLaunch === true, frozenExecutable: input.selectedExecutable })))();
     return selectNativeProcess(rows, pid, input.expectedToken, input.requireResume, runtime, input.selectedExecutable,
-      runtime === "claude-code" ? input.rotation : undefined, input.scriptLaunch, input.requireArgv);
+      input.rotation, input.scriptLaunch, input.requireArgv);
   } catch { return null; }
 }
 
@@ -974,6 +995,44 @@ export async function claudeHookFromLaunchedProcess(input: {
           ? { pid: current.pid, startedAt: current.startedAt } : null;
       }
       if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) return null;
+    }
+    return null;
+  } catch { return null; }
+}
+
+/** #3484 — the Codex process that ran a SessionStart hook, when it is the one OpenRig can prove is the seat's: the
+ *  pane's single foreground Codex chain, whose argv resumes the stored conversation (or, after an earlier
+ *  rotation, the conversation that rotation names), with the hook's own process beneath its deepest process (a hook runs
+ *  through a shell, which may exec it) and no other Codex between them. The daemon reads the process table itself;
+ *  the hook only names its own pid. Returns that process and the earlier conversation its argv names, or null for
+ *  anything unobserved, a fresh launch (argv names no conversation), a Codex started inside the seat, or another process. */
+export async function codexHookFromResumedProcess(input: {
+  target: string;
+  tmux: { getPanePid(target: string): Promise<number | null> };
+  listProcesses?: NativeProcessLister;
+  storedToken: string;
+  rotation?: ClaudeResumeRotation | null;
+  hookPid: number;
+}): Promise<{ process: ClaudeLaunchedProcess; token: string } | null> {
+  try {
+    const panePid = await input.tmux.getPanePid(input.target);
+    if (!panePid) return null;
+    const rows = await (input.listProcesses ?? listNativeProcesses)();
+    const observation = selectNativeProcess(rows, panePid, input.storedToken, true, "codex", undefined, input.rotation);
+    const launched = observation?.process;
+    if (!launched?.startedAt) return null;
+    const named = codexProcessResumeToken(launched);
+    if (typeof named !== "string") return null;
+    const byPid = new Map(rows.map((row) => [row.pid, row]));
+    let current = byPid.get(input.hookPid);
+    if (!current) return null;
+    for (let hop = 0; hop < 6; hop++) {
+      current = byPid.get(current.ppid);
+      if (!current) return null;
+      if (current.pid === launched.pid) {
+        return current.startedAt === launched.startedAt ? { process: { pid: current.pid, startedAt: current.startedAt }, token: named } : null;
+      }
+      if (current.executableName === "codex") return null;
     }
     return null;
   } catch { return null; }
