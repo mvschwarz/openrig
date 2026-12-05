@@ -858,7 +858,7 @@ describe("RestoreOrchestrator", () => {
       const read = snapshotRepo.findLatestRestoreUsable(original.rigId)!;
       expect(read.data.sessions.find(row => row.id === fresh.id)?.resumeToken ?? null).toBeNull();
       // The completion above never fills the occupant's id from another row. Which session the relaunch resumes is a
-      // separate selection (relaunch follow-up c): the newer row is this seat's current session, so it is resumed from its
+      // separate selection: the newer row is this seat's current session, so it is resumed from its
       // own record; the other agent's id is never used.
       const claude = mockClaudeResume();
       const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "a-newer-row") }).launchSingleNode(original.rigId, "lead");
@@ -1013,8 +1013,8 @@ describe("RestoreOrchestrator", () => {
       const tmux = mockTmux();
       const claude = mockClaudeResume();
       if (mode === "newer session" || mode === "fresh successor") {
-        // The newer row is the seat's current session with its own id: an explicit relaunch returns to it (relaunch
-        // follow-up c), and the retired carried conversation is still never resumed.
+        // The newer row is the seat's current session with its own id: an explicit relaunch returns to it, and the
+        // retired carried conversation is still never resumed.
         const followed = await createOrchestrator({ tmux, claude, listProcesses: nativeLineage("claude-code", "new-conversation") })
           .launchSingleNode(original.rigId, "worker");
         expect(followed.launched?.[0]?.status).toBe("resumed");
@@ -1073,7 +1073,7 @@ describe("RestoreOrchestrator", () => {
       return { original, periodic, node, replaced, fresh };
     }
 
-    it.each(["detached", "exited-unintentional", "exited-intentional"])("QA F1B follows a current %s session after a real empty-worker snapshot", async mode => {
+    it.each(["detached", "exited-unintentional", "exited-intentional"])("follows a current %s session with a recorded id after a real empty-worker snapshot", async mode => {
       const original = seedRigAndSnapshot({ nodes: [
         { logicalId: "worker", role: "worker", runtime: "claude-code" },
         { logicalId: "lead", role: "lead", runtime: "claude-code" },
@@ -1105,7 +1105,7 @@ describe("RestoreOrchestrator", () => {
     it.each([
       ["claude-code", "detached"], ["claude-code", "exited-unintentional"], ["claude-code", "exited-intentional"],
       ["codex", "detached"], ["codex", "exited-unintentional"], ["codex", "exited-intentional"],
-    ] as const)("QA F2 keeps a known %s %s conversation without an id awaiting decision after an empty snapshot", async (runtime, mode) => {
+    ] as const)("keeps a known %s %s conversation without an id awaiting decision after an empty snapshot", async (runtime, mode) => {
       const original = seedRigAndSnapshot({ nodes: [
         { logicalId: "worker", role: "worker", runtime },
         { logicalId: "lead", role: "lead", runtime: "claude-code" },
@@ -1127,9 +1127,6 @@ describe("RestoreOrchestrator", () => {
       const before = db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all();
       const tmux = mockTmux(), claude = mockClaudeResume(), codex = mockCodexResume();
       const result = await createOrchestrator({ tmux, claude, codex }).launchSingleNode(original.rigId, "worker");
-      console.log("QA_F2", JSON.stringify({runtime,mode,result,createCalls:vi.mocked(tmux.createSession).mock.calls.length,
-        claudeResumeCalls:vi.mocked(claude.resume).mock.calls.length,codexResumeCalls:vi.mocked(codex.resume).mock.calls.length,
-        rowsBefore:before,rowsAfter:db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all()}));
       expect(result.launched?.[0]?.status).toBe("awaiting-decision");
       expect(tmux.createSession).not.toHaveBeenCalled();
       expect(claude.resume).not.toHaveBeenCalled();
@@ -1355,7 +1352,7 @@ describe("RestoreOrchestrator", () => {
     expect(claude.resume).not.toHaveBeenCalled();
   });
 
-  it("#1822 missing token: an automatic relaunch stops for a decision when the seat's current session has no id (relaunch follow-up c, Root 568148)", async () => {
+  it("#1822 missing token: an automatic relaunch stops for a decision when the seat's current session has no id", async () => {
     const freshAdapters = mockFreshAdapters();
     const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
       edges: [], resumeType: "claude_id" });

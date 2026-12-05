@@ -163,7 +163,7 @@ export function followCurrentSeatSession(
   // A runtime that resumes nothing has no conversation to follow: the existing path decides.
   if (!kind) return { kind: "snapshot" };
   // The seat's current session is followed whenever it holds an id of the seat's runtime: stopped, lost or exited, and
-  // whether the snapshot names an earlier occupant or none. Without that id the seat stops for a decision (Root 568148):
+  // whether the snapshot names an earlier occupant or none. Without that id the seat stops for a decision:
   // its current conversation is known but can't be resumed, so neither an older one nor a fresh start replaces it.
   if (current.resumeType === kind && current.resumeToken?.trim()) return { kind: "resume", session: current };
   const id = current.id;

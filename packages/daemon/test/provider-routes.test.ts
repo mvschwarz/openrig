@@ -325,7 +325,7 @@ describe("provider routes", () => {
     } finally { db.close(); }
   });
 
-  it.each(["current-recorded-id", "current-missing-id"])("QA F3 provider forecast and ps follow %s after a real empty-worker snapshot", async mode => {
+  it.each(["current-recorded-id", "current-missing-id"])("the provider forecast and ps follow %s after a real empty-worker snapshot", async mode => {
     const { SnapshotCapture } = await import("../src/domain/snapshot-capture.js");
     const { CheckpointStore } = await import("../src/domain/checkpoint-store.js");
     const { getNodeInventory } = await import("../src/domain/node-inventory.js");
@@ -354,7 +354,6 @@ describe("provider routes", () => {
       await app.request("/api/provider/precheck?seat=worker@forecast-current-fixture&toAccount=work&tokenFile=%2Ftokens%2Fwork");
       const count = snapshots.listSnapshots(rig.id).length, forecast = lent.nextLaunch(rig.id, node.id);
       const inventory = getNodeInventory(db, rig.id).find(n => n.nodeId === node.id);
-      console.log("QA_F3", JSON.stringify({mode,forecast,inventory}));
       expect(snapshots.listSnapshots(rig.id)).toHaveLength(count);
       if (mode === "current-recorded-id") {
         expect(forecast).toMatchObject({snapshotId:snapshot.id,resumes:true,conversation:"current-conversation"});

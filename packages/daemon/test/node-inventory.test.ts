@@ -612,7 +612,7 @@ describe("Node Inventory Projection", () => {
       db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE id = 'sess-late'").run();
       seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-earlier", status: "exited", resumeType: "claude_id", resumeToken: "other-session" });
       expect(state()).toBe("detached");
-      // A later row is the seat's current session (relaunch follow-up c): an explicit relaunch resumes it from its own
+      // A later row is the seat's current session: an explicit relaunch resumes it from its own
       // record, so it reads recoverable. That is a selection, not a completion of the occupant's id.
       seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-later", status: "exited", resumeType: "claude_id", resumeToken: "later-session" });
       expect(state()).toBe("recoverable");
