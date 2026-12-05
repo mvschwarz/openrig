@@ -1182,6 +1182,16 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       );
       // #3269: pull receivers list after the transport entries. They have no address, so they are never probed.
       const pullReceivers = loaded.registry.pullReceivers ?? [];
+      // C4: machines that dial in list after those. They have no address either; their status is their channel's, which only this
+      // machine's daemon knows (connected / down / refused / never-connected), read from it with a short bound ("unknown" without it).
+      const reverseHosts = loaded.registry.reverseHosts ?? [];
+      const linkStates = new Map<string, string>();
+      if (reverseHosts.length) {
+        try {
+          const r = await new DaemonClient().get<{ hosts?: Array<{ id: string; link?: { state?: string } }> }>("/api/hosts", { timeoutMs: 3_000 });
+          for (const h of r.data?.hosts ?? []) if (h.link?.state) linkStates.set(h.id, h.link.state);
+        } catch { /* the daemon isn't answering: "unknown" below */ }
+      }
       if (opts.json) {
         // Entries as validated: bearer fields are NAMES by construction.
         // ADDITIVE ONLY (the shipped bare-array shape is a contract —
@@ -1197,6 +1207,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         const rows: Array<{ entry: RegistryEntry; transport: string; status: string }> = [
           ...loaded.registry.hosts.map((h, i) => ({ entry: h as RegistryEntry, transport: h.transport, status: statuses[i]! })),
           ...pullReceivers.map((p) => ({ entry: p as RegistryEntry, transport: "pull", status: "pull" })),
+          ...reverseHosts.map((r) => ({ entry: r as RegistryEntry, transport: "reverse", status: linkStates.get(r.id) ?? "unknown" })),
         ];
         console.log(JSON.stringify(rows.map(({ entry: h, transport, status }) => ({
           ...h,
@@ -1209,7 +1220,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         }))));
         return;
       }
-      if (loaded.registry.hosts.length === 0 && pullReceivers.length === 0) {
+      if (loaded.registry.hosts.length === 0 && pullReceivers.length === 0 && reverseHosts.length === 0) {
         console.log(`No hosts registered in ${registryPath}. Pair one from a single address: rig host pair <url> (advanced/manual path: rig host add --id <id> --transport <ssh|http> ...)`);
         return;
       }
@@ -1231,6 +1242,8 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       const tableRows = [
         ...loaded.registry.hosts.map((h, i) => ({ entry: h as RegistryEntry, transport: transportCells[i]!, target: hostDisplayTarget(h), status: statuses[i]!, auth: authPointer(h) })),
         ...pullReceivers.map((p) => ({ entry: p as RegistryEntry, transport: "pull", target: "-", status: "pull", auth: "-" })),
+        ...reverseHosts.map((r) => ({ entry: r as RegistryEntry, transport: "reverse", target: "(dials in)", status: linkStates.get(r.id) ?? "unknown",
+          auth: r.bearer_file ? `file:${r.bearer_file}` : r.bearer_env ? `env:${r.bearer_env}` : "-" })),
       ];
       console.log(`${pad("", 2)}${pad("ID", 20)} ${pad("HOST-ID", 18)} ${pad("TRANSPORT", transportWidth)} ${pad("TARGET", 30)} ${pad("STATUS", 12)} ${pad("AUTH", 24)} NOTES`);
       for (const row of tableRows) {

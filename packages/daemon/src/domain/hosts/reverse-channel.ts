@@ -32,6 +32,7 @@
 // Liveness on both ends: the home pings every channel and closes one that answers nothing for 2.5 pings (4408); the machine
 // closes and redials when nothing arrives for its idle bound.
 import { randomUUID } from "node:crypto";
+import WsClient from "ws";
 import type { Context, Hono, Next } from "hono";
 import { constantTimeEqual } from "../../middleware/auth-bearer-token.js";
 import { resolveBearer } from "./remote-daemon-http.js";
@@ -53,6 +54,12 @@ const PASSED_ANSWER_HEADERS = ["content-type", "x-openrig-limit", "x-openrig-tru
 const PASSED_REQUEST_HEADERS = ["authorization", "content-type", "x-openrig-session", "x-openrig-relay"];
 /** Frames a relayed terminal may queue before the peer's own terminal socket opens (the relay's own bound). */
 const MAX_EARLY_FRAMES = 32;
+/** Backpressure on the machine's side: when the channel holds more than HIGH_WATER bytes the home hasn't taken (a link slower than this
+ *  machine's terminal output), the relay stops reading its local terminal sockets, so their output waits in this daemon's own terminal
+ *  path instead of in front of every other answer on the channel; below LOW_WATER it reads again. Measured on two TEST daemons at a
+ *  256 KB/s uplink (C4 production): without it the channel buffered 1.77 MB and quick reads waited up to the 5 s deadline. */
+export const CHANNEL_HIGH_WATER = 256 * 1024;
+export const CHANNEL_LOW_WATER = 64 * 1024;
 /** Statuses a Response may not carry a body with. */
 const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 /** Connection errors meaning the peer's own daemon was never reached (remote-daemon-http.ts NOT_CONNECTED_CODES). */
@@ -479,7 +486,13 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
     let ended = false;
     let idle: ReturnType<typeof setTimeout> | null = null;
     const inflight = new Map<string, AbortController>();
-    const locals = new Map<string, { socket: WebSocket; early: string[] }>();
+    const locals = new Map<string, { socket: WsClient; early: string[]; paused: boolean }>();
+    // Resumes paused terminal reads once the channel has drained below the low-water mark.
+    const drain = setInterval(() => {
+      if (ended || ws.bufferedAmount > CHANNEL_LOW_WATER) return;
+      for (const l of locals.values()) if (l.paused) { l.paused = false; try { l.socket.resume(); } catch { /* closing */ } }
+    }, 25);
+    drain.unref?.();
     let ws: WebSocket;
     try {
       ws = openSocket(`${wsBase}/api/reverse-channel/${encodeURIComponent(opts.hostId)}`, { Authorization: `Bearer ${opts.token}` });
@@ -496,6 +509,7 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
     const finish = () => {
       if (ended) return;
       ended = true;
+      clearInterval(drain);
       if (idle) clearTimeout(idle);
       opts.onSocket?.(null);
       opts.signal.removeEventListener("abort", onAbort);
@@ -551,19 +565,19 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
       const id = String(frame.id);
       const allowed = peerPath("GET", String(frame.path ?? ""), true);
       if (!allowed.ok) { send({ t: "ws-close", id, code: 4403, reason: "refused" }); return; }
-      let socket: WebSocket;
-      try { socket = openSocket(`${localWsBase}${allowed.path}`, typeof frame.auth === "string" ? { Authorization: frame.auth } : {}); } catch { send({ t: "ws-close", id, code: 4503, reason: "unavailable" }); return; }
-      socket.binaryType = "arraybuffer";
-      const entry = { socket, early: [] as string[] };
+      let socket: WsClient;
+      try { socket = new WsClient(`${localWsBase}${allowed.path}`, { headers: typeof frame.auth === "string" ? { Authorization: frame.auth } : {} }); } catch { send({ t: "ws-close", id, code: 4503, reason: "unavailable" }); return; }
+      const entry = { socket, early: [] as string[], paused: false };
       locals.set(id, entry);
       let closedSent = false;
       const closeOnce = (code: number, reason: string) => { if (closedSent) return; closedSent = true; locals.delete(id); send({ t: "ws-close", id, code, reason }); };
-      socket.onopen = () => { send({ t: "ws-opened", id }); while (entry.early.length) socket.send(entry.early.shift()!); };
-      socket.onmessage = (e) => {
-        send(typeof e.data === "string" ? { t: "ws-data", id, s: e.data } : { t: "ws-data", id, b: Buffer.from(e.data as ArrayBuffer).toString("base64") });
-      };
-      socket.onerror = () => { closeOnce(4503, "unavailable"); };
-      socket.onclose = (e) => { closeOnce(e.code === 1005 || e.code === 1006 ? 4503 : e.code, e.reason); };
+      socket.on("open", () => { send({ t: "ws-opened", id }); while (entry.early.length) socket.send(entry.early.shift()!); });
+      socket.on("message", (data: Buffer, isBinary: boolean) => {
+        send(isBinary ? { t: "ws-data", id, b: Buffer.from(data).toString("base64") } : { t: "ws-data", id, s: Buffer.from(data).toString("utf8") });
+        if (!entry.paused && ws.bufferedAmount > CHANNEL_HIGH_WATER) { entry.paused = true; socket.pause(); }
+      });
+      socket.on("error", () => { closeOnce(4503, "unavailable"); });
+      socket.on("close", (code: number, reason: Buffer) => { closeOnce(code === 1005 || code === 1006 ? 4503 : code, Buffer.from(reason ?? "").toString("utf8")); });
     };
 
     ws.onopen = () => { armIdle(); opts.onSocket?.(ws); };
@@ -582,7 +596,7 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
           if (!l) return;
           const data = typeof frame.s === "string" ? frame.s : null;
           if (data === null) return; // Terminal input is text.
-          if (l.socket.readyState === l.socket.OPEN) l.socket.send(data);
+          if (l.socket.readyState === WsClient.OPEN) l.socket.send(data);
           else if (l.early.length < MAX_EARLY_FRAMES) l.early.push(data);
           return;
         }
