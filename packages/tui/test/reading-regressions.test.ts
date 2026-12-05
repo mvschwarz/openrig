@@ -1,8 +1,17 @@
 import { describe, expect, it } from "vitest";
+import { referenceLines } from "../src/reading.js";
 import { fieldLine, wrapDetailLines } from "../src/detail.js";
 import { createViewState, emptySnapshot } from "../src/state.js";
 
 describe("installed Specs reading regressions", () => {
+  it("lists each prose destination once, keeping different anchors", () => {
+    const lines = referenceLines("Read docs/plan.md#a, then docs/plan.md#b; see docs/plan.md#a again.",
+      { root: "project", path: "spec.yaml" }, { prosePaths: true });
+    expect(lines.map(line => line.action)).toEqual(["a", "b"].map(anchor => ({
+      type: "file-open", target: { root: "project", path: "docs/plan.md", anchor },
+    })));
+  });
+
   it("keeps multiline YAML summaries in explicit terminal rows at both widths", () => {
     for (const width of [54, 106]) {
       const lines = wrapDetailLines([fieldLine({ label: "purpose", value: "A useful purpose.\nA second paragraph.\n" })], width);

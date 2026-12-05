@@ -46,7 +46,9 @@ export function referenceLines(text: string, origin: FileTarget, options: { pros
   }
   if (options.prosePaths) {
     for (const match of text.replace(markdownLink, " ").matchAll(/(?:[\w.-]+\/)+[\w.-]+\.(?:md|txt|ya?ml)(?:#[\w-]+)?/g)) {
-      if (!seen.has(match[0])) links.push(listItem(`Reference: ${match[0]} · relative to source`, referenceAction(origin, match[0])));
+      if (seen.has(match[0])) continue;
+      seen.add(match[0]);
+      links.push(listItem(`Reference: ${match[0]} · relative to source`, referenceAction(origin, match[0])));
     }
   }
   return links;
