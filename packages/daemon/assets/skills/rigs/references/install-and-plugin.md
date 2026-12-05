@@ -27,15 +27,18 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   in the handoff so the operator fits the team before anything starts.
 
 - **Then offer the openrig plugin for this app** (once, and once more only as below), unless this app already has it. **Ask it as its own question,
-  once you've relayed the person's answers to the operator's first questions after the handover, or, if it asks none, once the
-  background wait is running and you've told them what happens next (SKILL.md step 2), in a message of its own: not
+  once you've relayed the person's answers to the operator's first questions after the handover, or, at your first turn
+  after the handover, if no question from the operator is waiting then (SKILL.md step 2), in a message of its own: not
   in a list of optional extras, and not together with joining, registering or the operator's questions.** If a
-  question to the person is open then, wait for their reply and relay it; then make the offer your very next message,
-  alone, ahead of any seat prompts that came in meanwhile, which you relay right after it. Never ask it before that handover, or in the same dialog as any other choice. A message that lists several choices,
+  question you've already put to the person is open then, wait for their reply and relay it; then make the offer your
+  very next message, alone, ahead of any seat prompts that came in meanwhile, which you relay right after it. Never ask it before that handover, or in the same dialog as any other choice. A message that lists several choices,
   numbered or not, counts as one dialog, so the offer is the only choice in its message. If your app asks with a choice
   dialog, give it a dialog of its own and list installing it first, since a dialog marks its first option; the person
   can still say no.
-  **In Codex, ask it in your reply as one plain question, and end your turn to wait.** Don't use a question tool for it:
+  **In Codex, ask it in your reply as one plain question, and end your turn to wait.** Because that ends your turn,
+  relay any seat prompts that came in meanwhile first, in the same reply, and put the offer last, as its own question:
+  that's the one exception to a message of its own, so they don't wait for the person's next message. A bare yes to
+  that reply isn't a yes to the plugin: ask it once more, alone. Don't use a question tool for it:
   Codex can keep that question in a list of pending questions the person may never open (seen with Codex 0.171). And
   don't let an approval prompt stand in for it: approving the install command isn't their answer to the offer, so run
   the command only after they answer.
