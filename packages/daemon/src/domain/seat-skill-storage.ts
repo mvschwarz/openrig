@@ -55,7 +55,7 @@ export function seatSkillPaths(key: SeatSkillKey, openrigHome: string = getOpenR
     pluginDir,
     pluginManifestPath: nodePath.join(pluginDir, ".claude-plugin", "plugin.json"),
     // Claude reads skills through the generated plugin; a Codex seat's trees sit beside its catalog (no plugin).
-    skillsRoot: key.runtime === "codex" ? nodePath.join(root, "skills") : nodePath.join(pluginDir, "skills"),
+    skillsRoot: (key.runtime === "codex" || key.runtime === "omp-tui") ? nodePath.join(root, "skills") : nodePath.join(pluginDir, "skills"),
     manifestPath: nodePath.join(root, "skill-loadout.json"),
     projectionsPath: nodePath.join(root, "skill-projections.json"),
     catalogPath: nodePath.join(root, "catalog.md"),
@@ -70,7 +70,7 @@ export function seatSkillName(skillId: string): string {
 /** Where the skill loadout reconciler keeps this seat's skills, and the name each is recorded with. */
 export function seatSkillLocation(paths: SeatSkillPaths, runtime: string = "claude-code"): SkillLoadoutLocation {
   // A Codex seat reads its skills by path from its catalog, so they keep their own names.
-  return { targetRoot: paths.skillsRoot, manifestPath: paths.manifestPath, qualifiedName: runtime === "codex" ? (id) => id : seatSkillName,
+  return { targetRoot: paths.skillsRoot, manifestPath: paths.manifestPath, qualifiedName: (runtime === "codex" || runtime === "omp-tui") ? (id) => id : seatSkillName,
     // The reconciler stages beside the skills folder and writes its manifest at the seat's root, both on the skills
     // folder's anchored path, so this one check covers every write and removal it makes there.
     refuseMutation: () => anchored(seatsAnchor(paths.root), paths.skillsRoot, "folder") && anchored(seatsAnchor(paths.root), paths.manifestPath, "file")
@@ -306,8 +306,9 @@ export function seatSkillPathsForNode(
   try {
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
-    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex")) return undefined;
+    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui")) return undefined;
     const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime });
+    if (row.runtime === "omp-tui") return paths;
     // A Claude seat uses its storage once its plugin exists; a Codex seat once its catalog does.
     return fs.existsSync(row.runtime === "codex" ? paths.catalogPath : paths.pluginManifestPath) ? paths : undefined;
   } catch {
@@ -329,8 +330,12 @@ export function refusedSeatSkillsRootForNode(
   try {
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
-    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex")) return undefined;
+    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui")) return undefined;
     const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime });
+    if (row.runtime === "omp-tui") {
+      const reason = seatSkillLocation(paths, "omp-tui").refuseMutation?.();
+      return reason ? { skillsRoot: paths.skillsRoot, reason } : undefined;
+    }
     const marker = row.runtime === "codex" ? paths.catalogPath : paths.pluginManifestPath;
     if (fs.existsSync(marker)) return undefined; // the storage is found the ordinary way
     // The same paths the writers refuse: the Claude manifest; the Codex catalog and its projection record.
@@ -633,6 +638,25 @@ export function packagedSeatSkills(entries: ReadonlyArray<Pick<CatalogSkill, "id
 
 const realOrResolved = (path: string): string => { try { return fs.realpathSync(path); } catch { return nodePath.resolve(path); } };
 
+/** The common umasks an install runs under. npm applies the installing shell's umask to every file of a package, so the
+ *  same packaged file is 0600 (0700 for a script) under 077 and 0644 (0755) under 022. */
+const INSTALL_UMASKS = [0o022, 0o002, 0o027, 0o007, 0o077, 0o000];
+
+/**
+ * The modes to try for the recorded files `rig down` removed, whose own modes are gone: today's packaged modes first,
+ * then those modes as each common install umask would have left them (one umask for the whole install). A removed file's
+ * mode only completes the recorded digest; a match proves the present files are as OpenRig wrote them, bytes and modes,
+ * so a seat's own mode change on a present file is still found. Without this, an upgrade installed under another umask
+ * than the one before reads as a mode OpenRig didn't write, and the old copy is kept.
+ */
+function removedModeCandidates(removed: readonly string[], packagedMode: ReadonlyMap<string, number>): Array<Record<string, number>> {
+  const today = Object.fromEntries(removed.map((rel) => [rel, packagedMode.get(rel)!]));
+  if (removed.length === 0) return [today];
+  // The package's own mode, before any umask: the owner's read and execute bits given to group and others (0700 -> 0755).
+  const unmasked = (mode: number) => mode | ((mode & 0o500) >> 3) | ((mode & 0o500) >> 6);
+  return [today, ...INSTALL_UMASKS.map((mask) => Object.fromEntries(removed.map((rel) => [rel, unmasked(packagedMode.get(rel)!) & ~mask & 0o777])))];
+}
+
 /**
  * For a restore, before the saved skills are put back: bring OpenRig's own packaged skills in the seat's loadout up to
  * the packaged source as it is now, so an upgrade's changed copy comes back with today's bytes instead of being named
@@ -683,7 +707,8 @@ function followPackagedSeatSkills(paths: SeatSkillPaths, packaged: ReadonlyArray
     }
     // The copy here must be OpenRig's: every present file recorded, at its recorded bytes, and the saved digest (bytes
     // and modes, the reconciler's rule) rebuilt from the present files' modes and, for what `rig down` removed, today's
-    // packaged modes: rig down removes a file only while its source still has it.
+    // packaged modes, or those modes as another install umask left them (removedModeCandidates): rig down removes a file
+    // only while its source still has its bytes, and an upgrade installed under another umask changes its packaged mode.
     let why: string | undefined;
     if (!insideSeatStorageFolder(paths.root, dir)) why = "it is not inside this seat's storage (a link on the way)";
     else {
@@ -697,13 +722,17 @@ function followPackagedSeatSkills(paths: SeatSkillPaths, packaged: ReadonlyArray
         }
         if (!why && present.length > 0) {
           const packagedMode = new Map(tree.files.map((file) => [file.rel, file.mode]));
-          const modes: Record<string, number> = {};
+          const presentModes: Record<string, number> = {};
+          const removed: string[] = [];
           for (const rel of Object.keys(recorded)) {
-            if (present.includes(rel)) modes[rel] = fs.lstatSync(nodePath.join(dir, rel)).mode & 0o777;
-            else if (packagedMode.has(rel)) modes[rel] = packagedMode.get(rel)!;
+            if (present.includes(rel)) presentModes[rel] = fs.lstatSync(nodePath.join(dir, rel)).mode & 0o777;
+            else if (packagedMode.has(rel)) removed.push(rel);
             else { why = `${nodePath.join(dir, rel)} is gone, so OpenRig can't tell this copy is as it wrote it`; break; }
           }
-          if (!why && skillTreeDigest(recorded, modes) !== skill.digest) why = `${dir} has file modes OpenRig didn't write`;
+          if (!why && !removedModeCandidates(removed, packagedMode)
+            .some((removedModes) => skillTreeDigest(recorded, { ...presentModes, ...removedModes }) === skill.digest)) {
+            why = `${dir} has file modes OpenRig didn't write`;
+          }
         }
       } catch { why = `${dir} can't be read`; }
     }

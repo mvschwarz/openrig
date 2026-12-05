@@ -26,6 +26,7 @@ const DEFAULT_EXTRA_INSTRUCTION_FILE_SUFFIX = "compaction/post-compact-extra.md"
 function clearEnv(): () => void {
   const keys = [
     "OPENRIG_PORT", "OPENRIG_HOST", "OPENRIG_DB", "OPENRIG_TMUX_SERVER", "OPENRIG_TERMINAL_FIXED_GEOMETRY", "OPENRIG_DAEMON_DB_CONFLICT",
+    "OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS",
     "OPENRIG_TRANSCRIPTS_ENABLED", "OPENRIG_TRANSCRIPTS_PATH",
     "OPENRIG_TRANSCRIPTS_LINES", "OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS",
     "OPENRIG_WORKSPACE_ROOT", "OPENRIG_WORKSPACE_SLICES_ROOT",
@@ -47,6 +48,10 @@ function clearEnv(): () => void {
     "OPENRIG_FEED_SUBSCRIPTIONS_AUDIT_LOG",
     "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED",
     "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS",
+    "OPENRIG_RETENTION_EVENTS_DAYS",
+    "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED",
+    "OPENRIG_OUTPUT_REBUILD_RECAPS",
+    "OPENRIG_BUNDLE_SERVICES_ENABLED",
     // Slice 27 — Claude auto-compaction policy env-map.
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
@@ -85,6 +90,7 @@ describe("SettingsStore (User Settings v0)", () => {
     restoreEnv = clearEnv();
   });
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(tmpDir, { recursive: true, force: true });
     restoreEnv();
   });
@@ -99,6 +105,50 @@ describe("SettingsStore (User Settings v0)", () => {
     expect(() => store.set("terminal.tmux_server", "isolate")).toThrow('must be "inherit" or "isolated"');
   });
 
+  it("rejects out-of-range attempts, base and cap at set()", () => {
+    const store = new SettingsStore(configPath);
+    expect(() => store.set("transport.retry_attempts", "99")).toThrow(/1 and 20/);
+    expect(() => store.set("transport.retry_base_ms", "0")).toThrow(/1 and 120000/);
+    expect(() => store.set("transport.retry_cap_ms", "-5")).toThrow(/1 and 120000/);
+    expect(() => store.set("transport.retry_cap_ms", "120001")).toThrow(/1 and 120000/);
+  });
+
+  it("rejects fractional and suffixed transport retry values, keeping the existing file", () => {
+    writeFileSync(configPath, JSON.stringify({ transport: { retryBaseMs: 400, retryCapMs: 120000, retryAttempts: 20 } }));
+    const store = new SettingsStore(configPath);
+    expect(() => store.set("transport.retry_base_ms", "1.5")).toThrow(/1 and 120000/);
+    expect(() => store.set("transport.retry_cap_ms", "1junk")).toThrow(/1 and 120000/);
+    expect(() => store.set("transport.retry_attempts", "3junk")).toThrow(/1 and 20/);
+    expect(store.resolveOne("transport.retry_base_ms")?.value).toBe(400);
+    expect(store.resolveOne("transport.retry_cap_ms")?.value).toBe(120000);
+    expect(store.resolveOne("transport.retry_attempts")?.value).toBe(20);
+  });
+
+  it("falls back to the file or default when an environment retry value is invalid", () => {
+    writeFileSync(configPath, JSON.stringify({ transport: { retryBaseMs: 400 } }));
+    process.env.OPENRIG_TRANSPORT_RETRY_BASE_MS = "1junk";
+    const store = new SettingsStore(configPath);
+    const baseResolved = store.resolveOne("transport.retry_base_ms");
+    expect(baseResolved.value).toBe(400);
+    expect(baseResolved.source === "file" || baseResolved.source === "default").toBe(true);
+    delete process.env.OPENRIG_TRANSPORT_RETRY_BASE_MS;
+    process.env.OPENRIG_TRANSPORT_RETRY_ATTEMPTS = "1junk";
+    expect(store.resolveOne("transport.retry_attempts")).toMatchObject({ value: 6, source: "default" });
+    delete process.env.OPENRIG_TRANSPORT_RETRY_ATTEMPTS;
+  });
+
+  it("accepts in-range retry values at set()", () => {
+    const store = new SettingsStore(configPath);
+    store.set("transport.retry_attempts", "20");
+    store.set("transport.retry_base_ms", "400");
+    store.set("transport.retry_cap_ms", "120000");
+    store.set("transport.retry_enabled", "false");
+    expect(store.resolveOne("transport.retry_attempts")?.value).toBe(20);
+    expect(store.resolveOne("transport.retry_base_ms")?.value).toBe(400);
+    expect(store.resolveOne("transport.retry_enabled")?.value).toBe(false);
+  });
+
+
   it("web fixed geometry is off by default and explicitly selectable through file or environment", () => {
     const store = new SettingsStore(configPath);
     expect(store.resolveOne("terminal.fixed_geometry")).toMatchObject({ value: false, source: "default" });
@@ -111,6 +161,8 @@ describe("SettingsStore (User Settings v0)", () => {
   it("SETTINGS_VALID_KEYS matches the documented settings key set", () => {
     expect([...SETTINGS_VALID_KEYS]).toEqual([
       "daemon.port", "daemon.host", "daemon.db_conflict", "daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms",
+      // #3637 — how long a start waits for its child's readiness.
+      "daemon.start_readiness_wait_seconds",
       // OPR.0.4.6.MH1 FR-1/FR-4 — host-selection pointer + own-host name.
       "host.selected",
       "host.name",
@@ -174,6 +226,12 @@ describe("SettingsStore (User Settings v0)", () => {
       // B6 founder ruling — auto-registration is not default-on.
       "policies.idle_gate_qitem.auto_register",
       "policies.idle_gate_qitem.opt_in_sessions",
+      "policies.seat_scale.enabled",
+      "policies.seat_scale.observe",
+      "policies.seat_scale.idle_threshold_minutes",
+      "policies.seat_scale.max_reaps_per_24h",
+      "policies.seat_scale.protected_rigs",
+      "policies.seat_scale.opt_in_rigs",
       "snapshots.periodic.enabled",
       "snapshots.periodic.interval_seconds",
       "snapshots.periodic.retention_keep",
@@ -197,6 +255,10 @@ describe("SettingsStore (User Settings v0)", () => {
       "usage.pi_openrouter_charge",
       "transport.verify_input_box",
       "transport.local_user_guard",
+      "transport.retry_enabled",
+      "transport.retry_base_ms",
+      "transport.retry_cap_ms",
+      "transport.retry_attempts",
       "transport.draft_delivery",
       // Slice 22 (OPR.0.7.2.22) — typed decisions, off by default.
       "decisions.enabled",
@@ -396,6 +458,29 @@ describe("SettingsStore (User Settings v0)", () => {
       .toMatchObject({ value: 900, source: "default", defaultValue: 900 });
   });
 
+  it("resolves the daemon start wait like the CLI and drops an out-of-range env value with a warning", () => {
+    const store = new SettingsStore(configPath);
+    expect(store.resolveOne("daemon.start_readiness_wait_seconds")).toMatchObject({ value: 180, source: "default" });
+    store.set("daemon.start_readiness_wait_seconds", "240");
+    expect(store.resolveOne("daemon.start_readiness_wait_seconds")).toMatchObject({ value: 240, source: "file" });
+    process.env["OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS"] = "30";
+    expect(store.resolveOne("daemon.start_readiness_wait_seconds")).toMatchObject({ value: 30, source: "env" });
+    // Above 600 (a 15-minute start), up to the Node timer bound on the TUI's budget.
+    for (const value of ["900", "2147464"]) expect(() => store.set("daemon.start_readiness_wait_seconds", value)).not.toThrow();
+    store.set("daemon.start_readiness_wait_seconds", "240");
+    for (const value of ["0", "2147465", "1.5", "45junk", "abc"]) {
+      expect(() => store.set("daemon.start_readiness_wait_seconds", value)).toThrow(/Invalid value for daemon\.start_readiness_wait_seconds/);
+    }
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      process.env["OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS"] = "2147465";
+      expect(store.resolveOne("daemon.start_readiness_wait_seconds")).toMatchObject({ value: 240, source: "file" });
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining("env override for daemon.start_readiness_wait_seconds rejected"));
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   it("resolves the launch readiness window from default, file, and env", () => {
     const store = new SettingsStore(configPath);
     expect(store.resolveOne("runtime.readiness_timeout_seconds")).toMatchObject({ value: 30, source: "default" });
@@ -540,6 +625,25 @@ describe("SettingsStore (User Settings v0)", () => {
       process.env.OPENRIG_TRANSPORT_LOCAL_USER_GUARD = "false";
       expect(store.resolveOne("transport.local_user_guard")).toMatchObject({ value: false, source: "env" });
     } finally { delete process.env.OPENRIG_TRANSPORT_LOCAL_USER_GUARD; }
+  });
+
+  it("transport retry keys resolve with rig config's defaults, from the file, then the env", () => {
+    const store = new SettingsStore(configPath);
+    const expected = {
+      "transport.retry_enabled": true,
+      "transport.retry_base_ms": 1_000,
+      "transport.retry_cap_ms": 30_000,
+      "transport.retry_attempts": 6,
+    };
+    for (const [key, value] of Object.entries(expected)) {
+      expect(store.resolveOne(key)).toMatchObject({ value, source: "default" });
+    }
+    store.set("transport.retry_attempts", "9");
+    expect(store.resolveOne("transport.retry_attempts")).toMatchObject({ value: 9, source: "file" });
+    try {
+      process.env.OPENRIG_TRANSPORT_RETRY_ATTEMPTS = "4";
+      expect(store.resolveOne("transport.retry_attempts")).toMatchObject({ value: 4, source: "env" });
+    } finally { delete process.env.OPENRIG_TRANSPORT_RETRY_ATTEMPTS; }
   });
 
   it("transport.verify_input_box is off by default and resolves file, then env", () => {
@@ -1048,4 +1152,6 @@ describe("compaction preparation root", () => {
     expect(() => store.set(key, value)).toThrow(/absolute path/);
     expect(store.resolveClaudeCompactionPolicy().preparationRoot).toBe(root);
   });
+
 });
+

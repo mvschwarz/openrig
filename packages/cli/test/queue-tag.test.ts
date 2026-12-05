@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterAll, describe, it, expect, vi, beforeEach } from "vitest";
 import type { QueueDeps } from "../src/commands/queue.js";
 import { createProgram } from "../src/index.js";
 
@@ -24,6 +24,8 @@ function makeDeps(response: { status: number; data: unknown }) {
   return { deps, posts };
 }
 
+const initialExitCode = process.exitCode;
+
 describe("rig queue tag", () => {
   let out: string[];
   let errors: string[];
@@ -36,6 +38,7 @@ describe("rig queue tag", () => {
     vi.spyOn(console, "error").mockImplementation((...args) => errors.push(args.join(" ")));
     process.exitCode = undefined;
   });
+  afterAll(() => { process.exitCode = initialExitCode; });
   const run = (deps: QueueDeps, ...args: string[]) => createProgram({ queueDeps: deps }).parseAsync(["node", "rig", "queue", "tag", ...args]);
 
   it("sends each --add exactly, and says which tags were added", async () => {

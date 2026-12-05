@@ -1,4 +1,5 @@
 import { belongsToProject } from "../workspace/project-catalog.js";
+import type { CatalogMissionsRoots } from "../workspace/project-read.js";
 // Slice Story View v0 — slice indexer.
 //
 // Reads slice folders from a configured filesystem root. The default
@@ -19,7 +20,9 @@ import * as path from "node:path";
 import type Database from "better-sqlite3";
 import { parseScopeTags } from "./qitem-membership.js";
 import { AsciiLiteralMatcher } from "./ascii-literal-matcher.js";
+import { cooperativeReadFile, readRowsCooperatively } from "../execution-candidate-reader.js";
 import { NODE_FILE_PRECEDENCE, resolveNodeFile, withSpecFirst } from "../scope/node-file.js";
+import { readLegacyMissionStatus } from "../scope/mission-frontmatter.js";
 import { runSyncSite } from "../sync-site-wrap.js";
 
 export type SliceStatus = "active" | "done" | "closed" | "blocked" | "draft";
@@ -43,6 +46,28 @@ export type SliceQueueCounts = Record<ObservedQueueState, number>;
 
 const KNOWN_QUEUE_STATES = new Set<string>(QUEUE_COUNT_STATES);
 
+/** Queue-derived state (#2729) for `GET /api/slices`, read beside the authored
+ *  `status` and never stored. Order of precedence among open rows is
+ *  blocked, then in-progress, then pending. `idle` means matched rows exist
+ *  and none is open; it does not say nobody is working on the slice. `none`
+ *  means no row matched. `unknown` means the counts could not be read, and is
+ *  never reported as `idle` or `none`.
+ */
+export const SLICE_QUEUE_DERIVED_STATES = ["blocked", "in-progress", "pending", "idle", "none", "unknown"] as const;
+export type SliceQueueDerivedState = (typeof SLICE_QUEUE_DERIVED_STATES)[number];
+
+/** Derive the queue state from observed counts. `null` or absent counts are `unknown`. */
+export function deriveSliceQueueState(counts: SliceQueueCounts | null | undefined): SliceQueueDerivedState {
+  if (!counts) return "unknown";
+  if (counts.blocked > 0) return "blocked";
+  if (counts["in-progress"] > 0) return "in-progress";
+  if (counts.pending > 0) return "pending";
+  for (const state of QUEUE_COUNT_STATES) {
+    if (counts[state] > 0) return "idle";
+  }
+  return "none";
+}
+
 function zeroQueueCounts(): SliceQueueCounts {
   return {
     pending: 0,
@@ -56,12 +81,69 @@ function zeroQueueCounts(): SliceQueueCounts {
   };
 }
 
-function canonicalPhysicalPath(absPath: string): string | null {
+type PhysicalPathResolution =
+  | { ok: true; path: string }
+  | { ok: false; missing: boolean; error: unknown };
+
+/** Physical path for queue-count keys. A symlinked root without `..` keeps its alias spelling,
+ *  and its target can itself contain `..` after another symlink, so use the native realpath. */
+function resolveCanonicalPhysicalPath(absPath: string): PhysicalPathResolution {
   try {
-    return fs.realpathSync(absPath);
-  } catch {
-    return null;
+    return { ok: true, path: fs.realpathSync.native(absPath) };
+  } catch (err) {
+    return { ok: false, missing: (err as NodeJS.ErrnoException).code === "ENOENT", error: err };
   }
+}
+
+function canonicalPhysicalPath(absPath: string): string | null {
+  const resolved = resolveCanonicalPhysicalPath(absPath);
+  return resolved.ok ? resolved.path : null;
+}
+
+export type ConfiguredRootResolution = {
+  identity: string;
+  physicalPath: string | null;
+  status: "ok" | "missing" | "unreadable";
+  captureError?: unknown;
+};
+
+/** The absolute identity and physical path of a configured root, used for the walk, the
+ *  duplicate check, project ownership, readiness, and every published path. A relative
+ *  spelling is made absolute from the working directory. The kernel applies a `..` component
+ *  to the directory a symlink points at, but `path.resolve` removes it from the text first,
+ *  so `/work/link/../missions` and `/work/missions` can be two directories. Every configured
+ *  root is resolved once with `fs.realpathSync.native`: a `..` root takes the resolved
+ *  physical path as its identity, while a root without `..` keeps its normalized spelling as
+ *  its identity alongside the captured physical path. If resolution fails, its spelling is
+ *  retained only as identity metadata while its status marks it missing (`ENOENT`) or
+ *  unreadable so walks, route ownership, and project readiness never re-resolve or walk an
+ *  unresolved root during the same operation. */
+function resolveConfiguredRoot(root: string): ConfiguredRootResolution {
+  if (root.length === 0) {
+    return {
+      identity: root,
+      physicalPath: null,
+      status: "missing",
+      captureError: Object.assign(new Error("ENOENT: no such file or directory, scandir ''"), { code: "ENOENT" }),
+    };
+  }
+  const absolute = path.isAbsolute(root) ? root : process.cwd() + path.sep + root;
+  const hasDotDot = absolute.split(/[\\/]+/).includes("..");
+  const lookupPath = hasDotDot ? absolute : path.resolve(absolute);
+  const resolved = resolveCanonicalPhysicalPath(lookupPath);
+  if (!resolved.ok) {
+    return {
+      identity: lookupPath,
+      physicalPath: null,
+      status: resolved.missing ? "missing" : "unreadable",
+      captureError: resolved.error,
+    };
+  }
+  return {
+    identity: hasDotDot ? resolved.path : lookupPath,
+    physicalPath: resolved.path,
+    status: "ok",
+  };
 }
 
 function parseTypedQueueScope(rawTags: string | null | undefined): {
@@ -199,6 +281,10 @@ export interface SliceIndexerOpts {
   slicesRoot: string;
   /** Additional compatible roots to scan after the primary root. */
   additionalSliceRoots?: string[];
+  /** Catalogued projects' missions roots (#3553). Carried for terminal mission/slice view index contexts only; the indexer's own listing keeps using `slicesRoot` + `additionalSliceRoots`.
+   * When a getter is given, the roots are re-read on every access, so a project added after daemon start joins terminal scope resolution without a restart.
+   * The getter also names the roots it couldn't read, so a scope that may live there reads as unavailable, not gone. */
+  catalogMissionsRoots?: readonly string[] | (() => CatalogMissionsRoots);
   /** Root directory containing dogfood-evidence directories. */
   dogfoodEvidenceRoot: string | null;
   /** SQLite handle for read-only joins to queue_items + transitions + actions. */
@@ -209,6 +295,8 @@ export interface SliceIndexerOpts {
 
 interface CachedListing {
   entries: SliceListEntry[];
+  physicalPathsBySlicePath: ReadonlyMap<string, string>;
+  rootsKey: string;
   expiresAt: number;
 }
 
@@ -223,6 +311,7 @@ interface CachedSlice {
 interface SliceIdAliases {
   nameById: Map<string, string>;
   idByName: Map<string, string>;
+  rootsKey: string;
   expiresAt: number;
 }
 
@@ -234,6 +323,7 @@ interface SliceLocation {
   name: string;
   missionId: string | null;
   slicePath: string;
+  physicalSlicePath: string;
 }
 
 /** the per-generation batch membership index. Replaces the
@@ -261,6 +351,61 @@ interface MembershipIndex {
    *  mid-operation (not in this set) forces a rebuild so fresh folders
    *  resolve membership exactly like the per-slice path did. */
   knownSlices: Set<string>;
+}
+
+type TypedMembershipRow = { qitem_id: string; tags: string | null };
+type FallbackMembershipRow = { qitem_id: string; body: string; tags?: string | null };
+/** The rows one membership build asks for next. A fallback scan's rows arrive in rowid-ordered batches, then null. */
+type MembershipScan = { kind: "typed" } | { kind: "fallback"; tagsColumnPresent: boolean };
+type MembershipBuild = Generator<MembershipScan, MembershipIndex, Iterable<TypedMembershipRow> | Iterable<FallbackMembershipRow> | null>;
+
+const TYPED_MEMBERSHIP_SQL = `SELECT qitem_id, tags FROM queue_items WHERE tags LIKE '%slice:%' ORDER BY ts_created DESC, qitem_id DESC`;
+const FALLBACK_MEMBERSHIP_SQL = `SELECT qitem_id, body, tags FROM queue_items`;
+const FALLBACK_BODY_MEMBERSHIP_SQL = `SELECT qitem_id, body FROM queue_items`;
+// The same scans one rowid window at a time, for readRowsCooperatively. The typed window carries ts_created so the
+// rows can be put in TYPED_MEMBERSHIP_SQL's order afterwards.
+const WINDOW = `queue_items.rowid > ? AND queue_items.rowid <= ?`;
+const TYPED_MEMBERSHIP_WINDOW_SQL = `SELECT qitem_id, tags, ts_created FROM queue_items WHERE ${WINDOW} AND tags LIKE '%slice:%'`;
+const FALLBACK_MEMBERSHIP_WINDOW_SQL = `SELECT qitem_id, body, tags FROM queue_items WHERE ${WINDOW}`;
+const FALLBACK_BODY_MEMBERSHIP_WINDOW_SQL = `SELECT qitem_id, body FROM queue_items WHERE ${WINDOW}`;
+
+/** SQLite's ascending order for one column value: NULL, then numbers, then text by its UTF-8 bytes (BINARY), then
+ *  blobs by their bytes. Nothing is allocated per comparison: the typed sort makes O(n log n) of them. */
+function compareSqliteValues(a: unknown, b: unknown): number {
+  const rank = (v: unknown) => v === null || v === undefined ? 0 : typeof v === "number" || typeof v === "bigint" ? 1 : typeof v === "string" ? 2 : 3;
+  const ra = rank(a), rb = rank(b);
+  if (ra !== rb) return ra - rb;
+  if (ra === 0) return 0;
+  if (ra === 1) return (a as number) < (b as number) ? -1 : (a as number) > (b as number) ? 1 : 0;
+  if (ra === 2) return compareUtf8(a as string, b as string);
+  return Buffer.compare(a as Buffer, b as Buffer);
+}
+
+/** Two strings in the order of their UTF-8 bytes, which is code point order. UTF-16 unit order differs only where a
+ *  surrogate (U+D800-DFFF, half of a code point above U+FFFF) meets a unit in U+E000-FFFF: moving surrogates above
+ *  that range at the first differing unit gives code point order. */
+function compareUtf8(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    let x = a.charCodeAt(i), y = b.charCodeAt(i);
+    if (x === y) continue;
+    if (x >= 0xd800 && y >= 0xd800) {
+      x = x >= 0xe000 ? x - 0x800 : x + 0x2000;
+      y = y >= 0xe000 ? y - 0x800 : y + 0x2000;
+    }
+    return x - y;
+  }
+  return a.length - b.length;
+}
+
+/** Puts windowed typed rows in TYPED_MEMBERSHIP_SQL's order: ts_created DESC, then qitem_id DESC. */
+function inTypedMembershipOrder(rows: Array<TypedMembershipRow & { ts_created: unknown }>): TypedMembershipRow[] {
+  return rows.sort((a, b) => compareSqliteValues(b.ts_created, a.ts_created) || compareSqliteValues(b.qitem_id, a.qitem_id));
+}
+
+function sameServedScope(a: Set<string> | null, b: Set<string> | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.size === b.size && [...a].every((name) => b.has(name));
 }
 
 // --- SQL-LIKE-equivalent matching -------------------------
@@ -368,13 +513,19 @@ export function sliceStatusBucket(raw: string | undefined): SliceStatus {
   return "active";
 }
 
+export type QueueCountRow = { state: string; tags: string | null };
+const QUEUE_COUNT_SQL = `SELECT state, tags FROM queue_items WHERE tags LIKE '%slice:%'`;
+// The same rows one rowid window at a time, for readRowsCooperatively. The count is per row, so their order is free.
+const QUEUE_COUNT_WINDOW_SQL = `SELECT state, tags FROM queue_items WHERE queue_items.rowid > ? AND queue_items.rowid <= ? AND tags LIKE '%slice:%'`;
+
 export class SliceIndexer {
   readonly projectId?: string;
   /** `projectId` and its declared former ids: the tags this indexer's project membership accepts. */
   readonly projectIds: readonly string[];
   readonly missionId?: string;
-  readonly slicesRoot: string;
-  readonly additionalSliceRoots: string[];
+  private readonly configuredSlicesRoot: string;
+  private readonly configuredAdditionalSliceRoots: string[];
+  private resolvedRootsForOperation: ConfiguredRootResolution[] | null = null;
   readonly dogfoodEvidenceRoot: string | null;
   /** Workflows in Spec Library v0: exposed read-only so the slices
    *  route's `boundToWorkflow` lens filter can call
@@ -382,11 +533,16 @@ export class SliceIndexer {
    *  the db handle elsewhere. Internal callers continue to use it
    *  the same way; read-only consumer outside the class. */
   readonly db: Database.Database;
+  private readonly catalogMissionsRootsSource: readonly string[] | (() => CatalogMissionsRoots);
   private readonly cacheTtlMs: number;
   private listingCache: CachedListing | null = null;
   private detailCache: Map<string, CachedSlice> = new Map();
   // batch membership index (see MembershipIndex doc).
   private membershipIndex: MembershipIndex | null = null;
+  // An index read cooperatively for the next build with the same served scope (getCooperatively).
+  private preparedMembership: { served: Set<string> | null; index: MembershipIndex } | null = null;
+  // Counts invalidate() calls, so a cooperative read can tell that one landed during its awaits.
+  private invalidations = 0;
   // Slice id <-> directory name map, built once per cache window (same TTL as the listing).
   private idAliases: SliceIdAliases | null = null;
   private missionAliases: MissionIdAliases | null = null;
@@ -403,16 +559,107 @@ export class SliceIndexer {
     this.projectId = opts.projectId;
     this.projectIds = opts.projectId ? [opts.projectId, ...(opts.projectAliases ?? [])] : [];
     this.missionId = opts.missionId;
-    this.slicesRoot = opts.slicesRoot;
-    this.additionalSliceRoots = opts.additionalSliceRoots ?? [];
+    this.configuredSlicesRoot = opts.slicesRoot;
+    this.configuredAdditionalSliceRoots = opts.additionalSliceRoots ?? [];
+    this.catalogMissionsRootsSource = opts.catalogMissionsRoots ?? [];
     this.dogfoodEvidenceRoot = opts.dogfoodEvidenceRoot;
     this.db = opts.db;
     this.cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
   }
 
+  /** Current filesystem identity of the configured root, resolved at read time. */
+  get slicesRoot(): string {
+    return (this.resolvedRootsForOperation ?? this.resolveConfiguredRoots())[0]?.identity ?? "";
+  }
+
+  /** Current filesystem identities of the configured additional roots. */
+  get additionalSliceRoots(): string[] {
+    return (this.resolvedRootsForOperation ?? this.resolveConfiguredRoots()).slice(1).map((root) => root.identity);
+  }
+
+  /** The walkable catalog roots (catalogRoots().roots). */
+  get catalogMissionsRoots(): readonly string[] {
+    return this.catalogRoots().roots;
+  }
+
+  /** The catalog's walkable and unreadable roots from one read: an array source unchanged with none unreadable, or a
+   *  getter called on every access. Any throw degrades to none, so catalog discovery failure keeps today's fallback. */
+  catalogRoots(): CatalogMissionsRoots {
+    if (typeof this.catalogMissionsRootsSource !== "function") return { roots: this.catalogMissionsRootsSource, unavailable: [] };
+    try { return this.catalogMissionsRootsSource(); }
+    catch { return { roots: [], unavailable: [] }; }
+  }
+
+  /** Configured roots with captured identity, physical path, and status for the current operation. */
+  configuredRootResolutions(): ReadonlyArray<ConfiguredRootResolution> {
+    return (this.resolvedRootsForOperation ?? this.resolveConfiguredRoots()).map((root) => ({ ...root }));
+  }
+
+  /** Capture configured roots once for an operation that spans async yields. */
+  captureConfiguredRoots(): ConfiguredRootResolution[] {
+    return this.resolvedRootsForOperation
+      ? this.resolvedRootsForOperation.map((root) => ({ ...root }))
+      : this.resolveConfiguredRoots();
+  }
+
+  /** Run a synchronous step with a previously captured root snapshot, without holding it across awaits. */
+  withCapturedRoots<T>(roots: ReadonlyArray<ConfiguredRootResolution>, fn: () => T): T {
+    const previous = this.resolvedRootsForOperation;
+    this.resolvedRootsForOperation = roots.map((root) => ({ ...root }));
+    try {
+      return fn();
+    } finally {
+      this.resolvedRootsForOperation = previous;
+    }
+  }
+
+  /** Map a published path under a captured configured root identity to the corresponding path
+   *  under that root's captured physical target so reads never re-traverse a symlink alias. */
+  physicalPathFor(publishedPath: string): string {
+    const normalized = path.resolve(publishedPath);
+    const rootsKey = this.rootsCacheKey();
+    if (
+      this.listingCache
+      && this.listingCache.expiresAt > Date.now()
+      && this.listingCache.rootsKey === rootsKey
+    ) {
+      const cached = this.listingCache.physicalPathsBySlicePath.get(normalized);
+      if (cached !== undefined) return cached;
+    }
+    const roots = this.sliceRootResolutions();
+    if (roots.length > 1) {
+      const location = this.readSliceLocations().find((candidate) => path.resolve(candidate.slicePath) === normalized);
+      if (location) return location.physicalSlicePath;
+    }
+    let bestMatch: { identity: string; physicalPath: string } | null = null;
+    for (const root of roots) {
+      if (normalized !== root.identity) {
+        const prefix = root.identity.endsWith(path.sep) ? root.identity : `${root.identity}${path.sep}`;
+        if (!normalized.startsWith(prefix)) continue;
+      }
+      if (!bestMatch || root.identity.length > bestMatch.identity.length) {
+        bestMatch = root;
+      }
+    }
+    if (!bestMatch || bestMatch.identity === bestMatch.physicalPath) return publishedPath;
+    const relative = path.relative(bestMatch.identity, normalized);
+    return relative.length === 0 ? bestMatch.physicalPath : path.join(bestMatch.physicalPath, relative);
+  }
+
+  /** Keep one configured-root snapshot across a synchronous compound read. */
+  withResolvedRoots<T>(fn: () => T): T {
+    if (this.resolvedRootsForOperation !== null) return fn();
+    this.resolvedRootsForOperation = this.resolveConfiguredRoots();
+    try {
+      return fn();
+    } finally {
+      this.resolvedRootsForOperation = null;
+    }
+  }
+
   /** Returns true when any configured slice root exists on disk. */
   isReady(): boolean {
-    return this.sliceRoots().some((root) => this.isDirectory(root));
+    return this.sliceRootResolutions().some((root) => this.isDirectory(root.physicalPath));
   }
 
   /** The explicit COMPOSITE-OPERATION scope: a
@@ -446,10 +693,12 @@ export class SliceIndexer {
 
   /** Drops both caches. Used by tests + by a future explicit-refresh route. */
   invalidate(): void {
+    this.invalidations++;
     this.listingCache = null;
     this.detailCache.clear();
     this.missionStatusCache = null;
     this.membershipIndex = null;
+    this.preparedMembership = null;
     this.idAliases = null;
     this.missionAliases = null;
   }
@@ -474,8 +723,8 @@ export class SliceIndexer {
    *  missions with at least one INDEXED slice (zero-slice missions have no
    *  indexed slices and never appear here — the tree's discovery walk owns
    *  that population). Read semantics are LOCKSTEP with
-   *  routes/missions.ts readMissionStatus (README.md only, raw string, no
-   *  enum validation, non-empty-or-null) — pinned by test. */
+   *  routes/missions.ts readMissionStatus (SPEC.md first, then README.md;
+   *  the top-level YAML status string, no enum validation, non-empty-or-null) — pinned by test. */
   missionAuthoredStatuses(): Record<string, { authoredStatus: string | null }> {
     if (!this.isReady()) return {};
     const now = Date.now();
@@ -487,7 +736,7 @@ export class SliceIndexer {
       if (entry.missionId) indexedMissionIds.add(entry.missionId);
     }
     const statuses: Record<string, { authoredStatus: string | null }> = {};
-    for (const root of this.sliceRoots()) {
+    for (const { physicalPath: root } of this.sliceRootResolutions()) {
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(root, { withFileTypes: true });
@@ -510,27 +759,23 @@ export class SliceIndexer {
   /** Lockstep twin of routes/missions.ts readMissionStatus (see the sidecar
    *  doc above; the lockstep test pins both reads agree on the same bytes). */
   private readMissionAuthoredStatus(missionPath: string): string | null {
-    const readmePath = resolveNodeFile(missionPath);
-    if (!readmePath) return null;
-    let raw: string;
-    try {
-      raw = fs.readFileSync(readmePath, "utf8");
-    } catch {
-      return null;
-    }
-    const fm = parseFrontmatter(raw);
-    const value = fm["status"];
-    return typeof value === "string" && value.length > 0 ? value : null;
+    return readLegacyMissionStatus(missionPath);
   }
 
   list(): SliceListEntry[] {
+    if (this.resolvedRootsForOperation === null) return this.withResolvedRoots(() => this.list());
     if (!this.isReady()) return [];
     if (this.batchDepth === 0) this.reconcileComposition();
     const now = Date.now();
-    if (this.listingCache && this.listingCache.expiresAt > now) {
+    const rootsKey = this.rootsCacheKey();
+    if (this.listingCache && this.listingCache.expiresAt > now && this.listingCache.rootsKey === rootsKey) {
       return this.listingCache.entries;
     }
     const locations = this.readSliceLocations();
+    const physicalPathsBySlicePath = new Map<string, string>();
+    for (const location of locations) {
+      physicalPathsBySlicePath.set(path.resolve(location.slicePath), location.physicalSlicePath);
+    }
     // ONE batch membership index serves this whole rebuild (the <=4 LIKE-
     // execution load contract), then drops so later uncached operations
     // read current queue state (operation scoping) — unless
@@ -542,7 +787,7 @@ export class SliceIndexer {
     } finally {
       if (this.batchDepth === 0) this.membershipIndex = null;
     }
-    this.listingCache = { entries, expiresAt: now + this.cacheTtlMs };
+    this.listingCache = { entries, physicalPathsBySlicePath, rootsKey, expiresAt: now + this.cacheTtlMs };
     return entries;
   }
 
@@ -582,10 +827,82 @@ export class SliceIndexer {
     return record;
   }
 
+  /** get(), for a route: when the record isn't cached, its membership scans are read first on their own read-only
+   *  connection, one rowid window at a time, yielding to the event loop between windows (readRowsCooperatively).
+   *  A standalone get() otherwise reads every queue row, bodies included, in one synchronous stretch. The record is
+   *  then built exactly as get() builds it, from that index. Inside an open withMembershipBatch scope, or when the
+   *  read can't run cooperatively (a transaction, a memory database or a non-WAL file), this is get(). */
+  async getCooperatively(name: string, roots?: ReadonlyArray<ConfiguredRootResolution>): Promise<SliceRecord | null> {
+    const captured = roots ?? this.captureConfiguredRoots();
+    const withRoots = <TValue>(step: () => TValue): TValue => this.withCapturedRoots(captured, step);
+    const plan = withRoots(() => {
+      if (this.batchDepth > 0 || !this.isReady()) return { immediate: true as const, record: this.get(name) };
+      this.reconcileComposition();
+      const cached = this.detailCache.get(name);
+      const file = cached && cached.expiresAt > Date.now() ? null : cooperativeReadFile(this.db);
+      if (!file || !this.findSliceLocation(name)) return { immediate: true as const, record: this.get(name) };
+      return { immediate: false as const, file };
+    });
+    if (plan.immediate) return plan.record;
+    return this.withCooperativeMembership(plan.file, new Set([name]), () => withRoots(() => this.get(name)), captured);
+  }
+
+  /** withMembershipBatch(), for a route whose batch starts with list(): when the listing isn't cached, the batch's
+   *  membership index is read first as getCooperatively reads it, then `fn` runs in the batch with that index. */
+  async withMembershipBatchCooperatively<T>(fn: () => T, roots?: ReadonlyArray<ConfiguredRootResolution>): Promise<T> {
+    const captured = roots ?? this.captureConfiguredRoots();
+    const withRoots = <TValue>(step: () => TValue): TValue => this.withCapturedRoots(captured, step);
+    const plan = withRoots(() => {
+      if (this.batchDepth > 0 || !this.isReady()) return { immediate: true as const, value: this.withMembershipBatch(fn) };
+      this.reconcileComposition();
+      const file = this.listingCache
+        && this.listingCache.expiresAt > Date.now()
+        && this.listingCache.rootsKey === this.rootsCacheKey()
+        ? null
+        : cooperativeReadFile(this.db);
+      if (!file) return { immediate: true as const, value: this.withMembershipBatch(fn) };
+      return { immediate: false as const, file };
+    });
+    if (plan.immediate) return plan.value;
+    return this.withCooperativeMembership(plan.file, null, () => withRoots(() => this.withMembershipBatch(fn)), captured);
+  }
+
+  /** Reads the membership index for `served` cooperatively, then runs `fn` with it as the next membership build. An
+   *  invalidate() during the read's awaits makes that index older than the caches `fn` fills: the request is still
+   *  answered from it, as of the read's start, and nothing it cached is kept. */
+  private async withCooperativeMembership<T>(
+    file: string,
+    served: Set<string> | null,
+    fn: () => T,
+    roots?: ReadonlyArray<ConfiguredRootResolution>,
+  ): Promise<T> {
+    const invalidations = this.invalidations;
+    const index = await this.readMembershipIndexCooperatively(file, served, roots);
+    if (invalidations === this.invalidations) return this.withPreparedMembership(served, index, fn);
+    try {
+      return this.withPreparedMembership(served, index, fn);
+    } finally {
+      this.invalidate();
+    }
+  }
+
+  /** Runs `fn` with `index` as the next membership build for `served`. The await that read it is over, so nothing
+   *  else runs between here and that build; a cache drop in between (invalidate) discards it. */
+  private withPreparedMembership<T>(served: Set<string> | null, index: MembershipIndex, fn: () => T): T {
+    this.preparedMembership = { served, index };
+    try {
+      return fn();
+    } finally {
+      this.preparedMembership = null;
+    }
+  }
+
   // Quiet reconciliation must notice new native membership before the legacy metadata TTL.
-  // This is a cache key over authored bytes and directory entries, not another scope parser.
+  // This is a cache key over physical roots, authored bytes and directory entries, not another scope parser.
   private reconcileComposition(): void {
-    const rows = this.sliceRoots().flatMap(root => {
+    const roots = this.sliceRootResolutions();
+    const rootIdentities = roots.map((root) => [root.identity, root.physicalPath]);
+    const rows = roots.flatMap(({ physicalPath: root }) => {
       if (!fs.existsSync(root)) return [];
       return fs.readdirSync(root, { withFileTypes: true }).filter(e => e.isDirectory()).flatMap(entry => {
         const mission = path.join(root, entry.name), manifest = path.join(mission, "mission.yaml");
@@ -594,7 +911,7 @@ export class SliceIndexer {
         return [[manifest, fs.readFileSync(manifest, "utf8"), fs.existsSync(children) ? fs.readdirSync(children).sort() : []]];
       });
     });
-    const next = JSON.stringify(rows);
+    const next = JSON.stringify({ rootIdentities, rows });
     if (this.compositionBasis !== null && this.compositionBasis !== next) this.invalidate();
     this.compositionBasis = next;
   }
@@ -610,7 +927,7 @@ export class SliceIndexer {
    *  authored ID, unless a differently named mission in any configured root claims that ID. */
   missionTagKeys(missionId: string, slicePath?: string): string[] {
     const aliases = this.missionIdAliases();
-    const missionPath = slicePath ? this.missionPathOfSlice(missionId, slicePath) : null;
+    const missionPath = slicePath ? this.missionPathOfSlice(missionId, this.physicalPathFor(slicePath)) : null;
     const id = missionPath
       ? aliases.idByPath.get(missionPath)
       : aliases.idByName.get(missionId);
@@ -632,7 +949,11 @@ export class SliceIndexer {
   observedQueueCounts(
     entries: ReadonlyArray<Pick<SliceListEntry, "name" | "missionId" | "slicePath">>,
     resolveProjectId: (slicePath: string) => string | null = () => this.projectId ?? null,
-    candidateOptions: { additionalSliceRoots?: readonly string[]; complete?: boolean; canonicalProjectId?: (id: string) => string } = {},
+    candidateOptions: { additionalSliceRoots?: readonly string[]; complete?: boolean; canonicalProjectId?: (id: string) => string;
+      /** Hands over the per-row count instead of running the statement: the caller runs it over rows it read itself
+       *  (readQueueCountRowsCooperatively, countQueueRowsCooperatively), filling the returned counts in place. It's
+       *  not called when there's nothing to count. */
+      deferRows?: (countRow: (row: QueueCountRow) => void) => void } = {},
   ): Map<string, SliceQueueCounts | null> {
     const result = new Map<string, SliceQueueCounts | null>();
     interface TargetScope {
@@ -645,14 +966,19 @@ export class SliceIndexer {
     const targetsBySliceToken = new Map<string, TargetScope[]>();
     const visibleCountsByPath = new Map<string, SliceQueueCounts | null>();
     const projectIdsByPath = new Map<string, string | null>();
-    const canonicalPathsByInput = new Map<string, string | null>();
+    const canonicalPathsByInput = new Map<string, PhysicalPathResolution>();
     let physicalIdentityComplete = true;
-    const canonicalizeCountPath = (slicePath: string): string | null => {
+    const resolveCountPath = (slicePath: string): PhysicalPathResolution => {
       const inputPath = path.resolve(slicePath);
-      if (!canonicalPathsByInput.has(inputPath)) {
-        canonicalPathsByInput.set(inputPath, canonicalPhysicalPath(slicePath));
-      }
-      return canonicalPathsByInput.get(inputPath) ?? null;
+      const cached = canonicalPathsByInput.get(inputPath);
+      if (cached) return cached;
+      const resolved = resolveCanonicalPhysicalPath(slicePath);
+      canonicalPathsByInput.set(inputPath, resolved);
+      return resolved;
+    };
+    const canonicalizeCountPath = (slicePath: string): string | null => {
+      const resolved = resolveCountPath(slicePath);
+      return resolved.ok ? resolved.path : null;
     };
     const projectForPath = (slicePath: string): string | null => {
       const physicalPath = canonicalizeCountPath(slicePath);
@@ -667,13 +993,15 @@ export class SliceIndexer {
     };
 
     for (const entry of entries) {
-      const physicalPath = canonicalizeCountPath(entry.slicePath);
-      if (!physicalPath) {
-        physicalIdentityComplete = false;
+      const readPath = this.physicalPathFor(entry.slicePath);
+      const resolved = resolveCountPath(readPath);
+      if (!resolved.ok) {
+        if (!resolved.missing) physicalIdentityComplete = false;
         result.set(entry.slicePath, null);
         continue;
       }
-      const projectId = entry.missionId ? projectForPath(entry.slicePath) : null;
+      const physicalPath = resolved.path;
+      const projectId = entry.missionId ? projectForPath(readPath) : null;
       const counts = entry.missionId && projectId ? zeroQueueCounts() : null;
       if (!visibleCountsByPath.has(physicalPath)) {
         visibleCountsByPath.set(physicalPath, counts);
@@ -708,7 +1036,7 @@ export class SliceIndexer {
     // first visible location that happens to share its directory name.
     const locationsByPath = new Map<string, SliceLocation>();
     for (const location of candidateLocations) {
-      const physicalPath = canonicalizeCountPath(location.slicePath);
+      const physicalPath = canonicalizeCountPath(location.physicalSlicePath);
       if (!physicalPath) {
         candidateScanComplete = false;
         continue;
@@ -732,7 +1060,7 @@ export class SliceIndexer {
     const pathsBySliceId = new Map<string, Set<string>>();
     for (const [physicalPath, location] of locationsByPath) {
       const id = this.readSliceIdForCounting(
-        location.slicePath,
+        location.physicalSlicePath,
         () => { candidateScanComplete = false; },
       );
       sliceIdsByPath.set(physicalPath, id);
@@ -745,7 +1073,7 @@ export class SliceIndexer {
     for (const [physicalPath, location] of locationsByPath) {
       const missionKeys = new Set<string>();
       if (location.missionId) {
-        const missionPath = this.missionPathOfSlice(location.missionId, location.slicePath);
+        const missionPath = this.missionPathOfSlice(location.missionId, location.physicalSlicePath);
         const canonicalMissionPath = missionPath ? canonicalizeCountPath(missionPath) : null;
         if (!canonicalMissionPath) {
           candidateScanComplete = false;
@@ -761,7 +1089,7 @@ export class SliceIndexer {
         sliceKeys.add(sliceId);
       }
       const target: TargetScope = {
-        projectId: projectForPath(location.slicePath),
+        projectId: projectForPath(location.physicalSlicePath),
         missionId: location.missionId,
         missionKeys,
         sliceKeys,
@@ -780,23 +1108,30 @@ export class SliceIndexer {
 
     if (targetsBySliceToken.size === 0) return result;
 
-    const columns = this.db.prepare(`PRAGMA table_info(queue_items)`).all() as Array<{ name: string }>;
-    if (columns.length === 0 || !columns.some((c) => c.name === "tags")) {
-      return result;
-    }
+    // The state-count read is a separate operation from the slice listing, which is
+    // already built by now. If it fails at any point (schema inspection, prepare or
+    // a row read part-way through), drop every partial counter and report null
+    // counts (derived state `unknown`) so the available slice rows still return.
+    // A failure of the listing itself is not caught here and propagates as before.
+    try {
+      const columns = this.db.prepare(`PRAGMA table_info(queue_items)`).all() as Array<{ name: string }>;
+      if (columns.length === 0 || !columns.some((c) => c.name === "tags")) {
+        // The queue cannot be read, so no row can be called absent. Report null
+        // counts (derived state `unknown`) instead of observed zero.
+        for (const slicePath of result.keys()) result.set(slicePath, null);
+        return result;
+      }
 
-    const stmt = this.db.prepare(`SELECT state, tags FROM queue_items WHERE tags LIKE '%slice:%'`);
-    runSyncSite("slices.queue_counts_scan", () => {
-      for (const row of stmt.iterate() as Iterable<{ state: string; tags: string | null }>) {
-        if (!KNOWN_QUEUE_STATES.has(row.state)) continue;
+      const countRow = (row: QueueCountRow): void => {
+        if (!KNOWN_QUEUE_STATES.has(row.state)) return;
         const scope = parseTypedQueueScope(row.tags);
-        if (!scope || scope.projects.size > 1 || scope.slices.size === 0) continue;
+        if (!scope || scope.projects.size > 1 || scope.slices.size === 0) return;
         const taggedProject = scope.projects.values().next().value;
         // A former id a catalogued project declares counts as that project (#3261).
         const rowProject = taggedProject === undefined ? undefined : candidateOptions.canonicalProjectId?.(taggedProject) ?? taggedProject;
         const firstSlice = scope.slices.values().next().value!;
         const candidates = targetsBySliceToken.get(firstSlice);
-        if (!candidates) continue;
+        if (!candidates) return;
 
         let uniqueMatch: TargetScope | null = null;
         for (const target of candidates) {
@@ -824,15 +1159,50 @@ export class SliceIndexer {
           uniqueMatch = target;
         }
 
-        if (!uniqueMatch?.projectId || !uniqueMatch.missionId || !uniqueMatch.counts) continue;
+        if (!uniqueMatch?.projectId || !uniqueMatch.missionId || !uniqueMatch.counts) return;
         uniqueMatch.counts[row.state as ObservedQueueState]++;
+      };
+      if (candidateOptions.deferRows) {
+        candidateOptions.deferRows(countRow);
+        return result;
       }
-    });
+      const rows = this.db.prepare(QUEUE_COUNT_SQL).iterate() as Iterable<QueueCountRow>;
+      runSyncSite("slices.queue_counts_scan", () => {
+        for (const row of rows) countRow(row);
+      });
+    } catch {
+      for (const slicePath of result.keys()) result.set(slicePath, null);
+    }
 
     return result;
   }
 
   // --- internals ---
+
+  /** observedQueueCounts' rows, read on their own read-only connection one rowid window at a time, yielding to the event
+   *  loop between windows (readRowsCooperatively), for a route to pass in as `rows` before its synchronous work. The
+   *  statement reads every row's tags, which sit past its body, in one stretch. Null when the read can't run this way
+   *  (a transaction, a memory database or a non-WAL file) or there's no tags column: the count then reads them itself. */
+  /** Runs a deferred count (observedQueueCounts' deferRows) over the rows in time-sized chunks, yielding to the event
+   *  loop between chunks, so counting a large queue's tagged rows isn't one synchronous stretch. A chunk ends once it
+   *  has run `targetMs`; each row is counted once, in order. */
+  async countQueueRowsCooperatively(rows: readonly QueueCountRow[], countRow: (row: QueueCountRow) => void, targetMs = 16): Promise<void> {
+    let next = 0;
+    while (next < rows.length) {
+      const started = performance.now();
+      do countRow(rows[next++]!);
+      while (next < rows.length && performance.now() - started < targetMs);
+      if (next < rows.length) await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+
+  async readQueueCountRowsCooperatively(): Promise<QueueCountRow[] | null> {
+    const file = cooperativeReadFile(this.db);
+    if (!file) return null;
+    const columns = this.db.prepare(`PRAGMA table_info(queue_items)`).all() as Array<{ name: string }>;
+    if (!columns.some((c) => c.name === "tags")) return null;
+    return (await readRowsCooperatively<QueueCountRow>(file, "queue_items", QUEUE_COUNT_WINDOW_SQL, [])).rows;
+  }
 
   private readSliceLocations(): SliceLocation[] {
     return this.walkSliceLocations(false, [], undefined, this.missionId || undefined);
@@ -858,22 +1228,27 @@ export class SliceIndexer {
       locations.push(location);
     };
 
-    for (const root of this.sliceRoots(additionalRoots)) {
+    const seenPhysicalRoots = new Set<string>();
+    for (const { identity, physicalPath } of this.sliceRootResolutions(additionalRoots, onReadError)) {
+      if (seenPhysicalRoots.has(physicalPath)) continue;
+      seenPhysicalRoots.add(physicalPath);
       let entries: fs.Dirent[];
       try {
-        entries = fs.readdirSync(root, { withFileTypes: true });
+        entries = fs.readdirSync(physicalPath, { withFileTypes: true });
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") onReadError?.();
         continue;
       }
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-        const entryPath = path.join(root, entry.name);
+        const entryPath = path.join(identity, entry.name);
+        const physicalEntryPath = path.join(physicalPath, entry.name);
         const nestedSlicesRoot = path.join(entryPath, "slices");
-        if (this.isDirectory(nestedSlicesRoot, onReadError)) {
+        const physicalNestedSlicesRoot = path.join(physicalEntryPath, "slices");
+        if (this.isDirectory(physicalNestedSlicesRoot, onReadError)) {
           let nestedEntries: fs.Dirent[];
           try {
-            nestedEntries = fs.readdirSync(nestedSlicesRoot, { withFileTypes: true });
+            nestedEntries = fs.readdirSync(physicalNestedSlicesRoot, { withFileTypes: true });
           } catch {
             nestedEntries = [];
             onReadError?.();
@@ -884,6 +1259,7 @@ export class SliceIndexer {
               name: nested.name,
               missionId: entry.name,
               slicePath: path.join(nestedSlicesRoot, nested.name),
+              physicalSlicePath: path.join(physicalNestedSlicesRoot, nested.name),
             });
           }
           continue;
@@ -892,15 +1268,25 @@ export class SliceIndexer {
           name: entry.name,
           missionId: null,
           slicePath: entryPath,
+          physicalSlicePath: physicalEntryPath,
         });
       }
     }
     return locations.sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  /** The cache key for the roots in effect: the operation's captured snapshot, else the roots as they resolve now. A
+   *  plain read (`/api/missions/:id` calls list() directly) and a captured one (`/api/slices`) get the same key while the
+   *  roots are the same, so they share one cached listing; a key per kind of caller made each rebuild the other's. */
+  private rootsCacheKey(): string {
+    return JSON.stringify(this.sliceRootResolutions().map((root) => [root.identity, root.physicalPath]));
+  }
+
   private sliceIdAliases(): SliceIdAliases {
+    if (this.resolvedRootsForOperation === null) return this.withResolvedRoots(() => this.sliceIdAliases());
     const now = Date.now();
-    if (this.idAliases && this.idAliases.expiresAt > now) return this.idAliases;
+    const rootsKey = this.rootsCacheKey();
+    if (this.idAliases && this.idAliases.expiresAt > now && this.idAliases.rootsKey === rootsKey) return this.idAliases;
     // Claims are counted over every physical slice folder in every mission, not just the
     // ones this indexer shows: a mission-scoped indexer must still see that another
     // mission's slice shares the id, and so must one that hides a same-named folder.
@@ -910,8 +1296,8 @@ export class SliceIndexer {
     const idOfPath = new Map<string, string | null>();
     const claims = new Map<string, Set<string>>();
     for (const location of physical) {
-      const id = this.readSliceId(location.slicePath);
-      idOfPath.set(location.slicePath, id);
+      const id = this.readSliceId(location.physicalSlicePath);
+      idOfPath.set(location.physicalSlicePath, id);
       if (!id || names.has(id)) continue;
       const claimants = claims.get(id) ?? new Set<string>();
       claimants.add(`${location.missionId ?? ""}/${location.name}`);
@@ -920,12 +1306,12 @@ export class SliceIndexer {
     const nameById = new Map<string, string>();
     const idByName = new Map<string, string>();
     for (const location of this.readSliceLocations()) {
-      const id = idOfPath.get(location.slicePath);
+      const id = idOfPath.get(location.physicalSlicePath);
       if (!id || claims.get(id)?.size !== 1) continue;
       nameById.set(id, location.name);
       idByName.set(location.name, id);
     }
-    this.idAliases = { nameById, idByName, expiresAt: now + this.cacheTtlMs };
+    this.idAliases = { nameById, idByName, rootsKey, expiresAt: now + this.cacheTtlMs };
     return this.idAliases;
   }
 
@@ -944,14 +1330,7 @@ export class SliceIndexer {
     const missions: Array<{ name: string; missionPath: string; id: string | null }> = [];
     const claims = new Map<string, Set<string>>();
     const seenRoots = new Set<string>();
-    for (const configuredRoot of this.sliceRoots(additionalRoots)) {
-      let root: string;
-      try {
-        root = fs.realpathSync(configuredRoot);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") onReadError();
-        continue;
-      }
+    for (const { physicalPath: root } of this.sliceRootResolutions(additionalRoots, onReadError)) {
       if (seenRoots.has(root)) continue;
       seenRoots.add(root);
       let entries: fs.Dirent[];
@@ -989,12 +1368,14 @@ export class SliceIndexer {
   }
 
   private missionIdAliases(): MissionIdAliases {
+    if (this.resolvedRootsForOperation === null) return this.withResolvedRoots(() => this.missionIdAliases());
     const now = Date.now();
-    if (this.missionAliases && this.missionAliases.expiresAt > now) return this.missionAliases;
+    const rootsKey = this.rootsCacheKey();
+    if (this.missionAliases && this.missionAliases.expiresAt > now && this.missionAliases.rootsKey === rootsKey) return this.missionAliases;
     const missionNames = new Set<string>();
     const missions: Array<{ name: string; missionPath: string; id: string | null }> = [];
     const claims = new Map<string, Set<string>>();
-    for (const root of this.sliceRoots()) {
+    for (const { physicalPath: root } of this.sliceRootResolutions()) {
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(root, { withFileTypes: true });
@@ -1034,7 +1415,7 @@ export class SliceIndexer {
       const only = ids.values().next().value;
       if (only) idByName.set(name, only);
     }
-    this.missionAliases = { nameById, idByName, idByPath, expiresAt: now + this.cacheTtlMs };
+    this.missionAliases = { nameById, idByName, idByPath, rootsKey, expiresAt: now + this.cacheTtlMs };
     return this.missionAliases;
   }
 
@@ -1093,32 +1474,55 @@ export class SliceIndexer {
     }
   }
 
-  private sliceRoots(additionalRoots: readonly string[] = []): string[] {
-    const roots = [this.slicesRoot, ...this.additionalSliceRoots, ...additionalRoots].filter((root) => root.length > 0);
+  /** The distinct, absolute roots to scan, each with its metadata identity and captured
+   *  physical path (see `resolveConfiguredRoot`). Published slice paths are built from
+   *  `identity` (keeping a symlink alias as metadata), while filesystem walks and reads use
+   *  `physicalPath` so one operation reads one captured root. Inside `withResolvedRoots`, the
+   *  captured snapshot roots are used as they are so one request does not re-resolve them
+   *  mid-operation. A root that was missing at capture stays excluded for that operation, and
+   *  an unreadable root reports a read error and stays excluded rather than passing an
+   *  unresolved spelling to `fs.readdirSync` and `path.join`. */
+  private sliceRootResolutions(
+    additionalRoots: readonly string[] = [],
+    onReadError?: () => void,
+  ): Array<{ identity: string; physicalPath: string }> {
+    const configuredRoots = this.resolvedRootsForOperation ?? this.resolveConfiguredRoots();
+    const roots = [
+      ...configuredRoots,
+      ...additionalRoots.map(resolveConfiguredRoot),
+    ];
     const seen = new Set<string>();
-    const out: string[] = [];
+    const out: Array<{ identity: string; physicalPath: string }> = [];
     for (const root of roots) {
-      const resolved = path.resolve(root);
-      if (seen.has(resolved)) continue;
-      seen.add(resolved);
-      out.push(root);
+      if (root.status === "missing") continue;
+      if (root.status === "unreadable") {
+        onReadError?.();
+        continue;
+      }
+      if (root.identity.length === 0 || root.physicalPath === null || seen.has(root.identity)) continue;
+      seen.add(root.identity);
+      out.push({ identity: root.identity, physicalPath: root.physicalPath });
     }
     return out;
   }
 
+  private resolveConfiguredRoots(): ConfiguredRootResolution[] {
+    return [this.configuredSlicesRoot, ...this.configuredAdditionalSliceRoots].map(resolveConfiguredRoot);
+  }
+
   private toListEntry(location: SliceLocation, served: Set<string> | null): SliceListEntry {
-    const { name, missionId, slicePath } = location;
-    const frontmatter = this.readPrimaryFrontmatter(slicePath);
+    const { name, missionId, slicePath, physicalSlicePath } = location;
+    const frontmatter = this.readPrimaryFrontmatter(physicalSlicePath);
     const status = this.mapStatus(frontmatter["status"] as string | undefined);
     const railItem = this.extractRailItem(frontmatter, missionId);
     const qitemIds = this.matchQitems(name, served);
     const proofPacket = this.findProofPacket(name, this.missionId ? missionId : null);
-    const lastActivityAt = this.computeLastActivity(slicePath, qitemIds, proofPacket);
+    const lastActivityAt = this.computeLastActivity(physicalSlicePath, qitemIds, proofPacket);
 
     return {
       name,
       missionId,
-      displayName: this.extractDisplayName(slicePath, frontmatter, name),
+      displayName: this.extractDisplayName(physicalSlicePath, frontmatter, name),
       railItem,
       workflowSpec: parseWorkflowSpecRef(frontmatter["workflow_spec"]),
       status,
@@ -1137,21 +1541,21 @@ export class SliceIndexer {
   }
 
   private buildRecord(location: SliceLocation, served: Set<string> | null): SliceRecord {
-    const { name, missionId, slicePath } = location;
-    const frontmatter = this.readPrimaryFrontmatter(slicePath);
+    const { name, missionId, slicePath, physicalSlicePath } = location;
+    const frontmatter = this.readPrimaryFrontmatter(physicalSlicePath);
     const status = this.mapStatus(frontmatter["status"] as string | undefined);
     const railItem = this.extractRailItem(frontmatter, missionId);
     const qitemIds = this.matchQitems(name, served);
     const proofPacket = this.findProofPacket(name, this.missionId ? missionId : null);
-    const lastActivityAt = this.computeLastActivity(slicePath, qitemIds, proofPacket);
+    const lastActivityAt = this.computeLastActivity(physicalSlicePath, qitemIds, proofPacket);
     const commitRefs = this.extractCommitRefs(frontmatter);
-    const files = this.listSliceFiles(slicePath);
+    const files = this.listSliceFiles(physicalSlicePath);
 
     return {
       name,
       missionId,
       slicePath,
-      displayName: this.extractDisplayName(slicePath, frontmatter, name),
+      displayName: this.extractDisplayName(physicalSlicePath, frontmatter, name),
       railItem,
       status,
       rawStatus: (frontmatter["status"] as string | undefined) ?? null,
@@ -1389,7 +1793,63 @@ export class SliceIndexer {
     if (this.membershipIndex) {
       return this.membershipIndex;
     }
+    // A cooperative read made for this operation's scope serves its first build, once.
+    const prepared = this.preparedMembership;
+    if (prepared && sameServedScope(prepared.served, served)) {
+      this.preparedMembership = null;
+      this.membershipIndex = prepared.index;
+      return prepared.index;
+    }
 
+    // The same build as readMembershipIndexCooperatively, over synchronous statements on this connection.
+    const build = this.membershipBuild(served);
+    let step = build.next();
+    while (!step.done) {
+      if (step.value.kind === "typed") {
+        step = build.next(this.db.prepare(TYPED_MEMBERSHIP_SQL).iterate() as Iterable<TypedMembershipRow>);
+      } else {
+        const scan = this.db.prepare(step.value.tagsColumnPresent ? FALLBACK_MEMBERSHIP_SQL : FALLBACK_BODY_MEMBERSHIP_SQL);
+        // The build reads the whole scan as one batch, so this labels the scan as main did. The cooperative read's
+        // windows aren't labelled: each is bounded, and a label writes two log records per call.
+        runSyncSite("slices.membership_term_scan", () => build.next(scan.iterate() as Iterable<FallbackMembershipRow>));
+        step = build.next(null);
+      }
+    }
+    this.membershipIndex = step.value;
+    return this.membershipIndex;
+  }
+
+  /** The membership build readRowsCooperatively drives: the same scans, read on their own read-only connection one
+   *  rowid window at a time, yielding to the event loop between windows. Each scan is one read transaction, so the
+   *  fallback scan's snapshot can be newer than the typed scan's. A read or build failure propagates and nothing is
+   *  published; the caller hands the index to the next build (withPreparedMembership). */
+  private async readMembershipIndexCooperatively(
+    file: string,
+    served: Set<string> | null,
+    roots?: ReadonlyArray<ConfiguredRootResolution>,
+  ): Promise<MembershipIndex> {
+    const withRoots = <TValue>(fn: () => TValue): TValue => (roots ? this.withCapturedRoots(roots, fn) : fn());
+    const build = this.membershipBuild(served);
+    let step = withRoots(() => build.next());
+    while (!step.done) {
+      if (step.value.kind === "typed") {
+        const typed = await readRowsCooperatively<TypedMembershipRow & { ts_created: unknown }>(file, "queue_items", TYPED_MEMBERSHIP_WINDOW_SQL, []);
+        step = withRoots(() => build.next(inTypedMembershipOrder(typed.rows)));
+      } else {
+        const sql = step.value.tagsColumnPresent ? FALLBACK_MEMBERSHIP_WINDOW_SQL : FALLBACK_BODY_MEMBERSHIP_WINDOW_SQL;
+        await readRowsCooperatively<FallbackMembershipRow>(file, "queue_items", sql, [], undefined, undefined, {
+          onWindow: (rows) => { withRoots(() => build.next(rows)); },
+        });
+        step = withRoots(() => build.next(null));
+      }
+    }
+    return step.value;
+  }
+
+  /** One membership build (ensureMembershipIndex's doc above), as a generator that asks its driver for each scan's
+   *  rows: the typed scan's in TYPED_MEMBERSHIP_SQL's order, then the fallback scan's in rowid-ordered batches ending
+   *  with null. It reads frontmatter and builds the maps itself, so both drivers build the same index. */
+  private *membershipBuild(served: Set<string> | null): MembershipBuild {
     const typedBySlice = new Map<string, string[]>();
     const fallbackTermsBySlice = new Map<string, string[]>();
     const fallbackByTerm = new Map<string, string[]>();
@@ -1420,12 +1880,10 @@ export class SliceIndexer {
     // real fault, not a shape fact, and must not be laundered into a
     // "tags column missing" degrade nor allow a later fallback scan.
     if (!tableAbsent && tagsColumnPresent) {
-      const stmt = this.db.prepare(
-        `SELECT qitem_id, tags FROM queue_items WHERE tags LIKE '%slice:%' ORDER BY ts_created DESC, qitem_id DESC`,
-      );
+      const typedRows = (yield { kind: "typed" }) as Iterable<TypedMembershipRow>;
       const scanOrder = new Map<string, number>();
       runSyncSite("slices.membership_typed_scan", () => {
-        for (const r of stmt.iterate() as Iterable<{ qitem_id: string; tags: string | null }>) {
+        for (const r of typedRows) {
           if (this.projectId && !belongsToProject(r.tags, this.projectIds)) continue;
           scanOrder.set(r.qitem_id, scanOrder.size);
           for (const tagged of parseScopeTags(r.tags).slices) {
@@ -1482,7 +1940,7 @@ export class SliceIndexer {
       if (served !== null && !served.has(slice)) continue;
       const typed = typedBySlice.get(slice);
       if (typed && typed.length > 0) continue;
-      const frontmatter = this.readPrimaryFrontmatter(location.slicePath);
+      const frontmatter = this.readPrimaryFrontmatter(location.physicalSlicePath);
       const railItem = this.extractRailItem(frontmatter, location.missionId);
       const explicitRailItem = this.extractExplicitRailItem(frontmatter);
       const modernMission = location.missionId !== null && typedMissions.has(location.missionId);
@@ -1526,61 +1984,59 @@ export class SliceIndexer {
       // propagates and NOTHING is published.
       const localBuckets = new Map<string, string[]>();
       for (const term of termList) localBuckets.set(term, []);
-      const scan = tagsColumnPresent
-        ? this.db.prepare(`SELECT qitem_id, body, tags FROM queue_items`)
-        : this.db.prepare(`SELECT qitem_id, body FROM queue_items`);
       let stamp = 0;
-      runSyncSite("slices.membership_term_scan", () => {
-        for (const r of scan.iterate() as Iterable<{ qitem_id: string; body: string; tags?: string | null }>) {
-          if (this.projectId && !belongsToProject(r.tags, this.projectIds)) continue;
-          // A non-TEXT value (a BLOB) failed the build here before this matcher:
-          // asciiFold/sqliteVisiblePrefix threw on it. The literal pass reads
-          // code units and would skip it silently, so fail it the same way.
-          if (typeof r.body !== "string" || (r.tags != null && typeof r.tags !== "string")) {
-            throw new TypeError(`queue_items row ${r.qitem_id}: body and tags must be TEXT`);
-          }
-          // Stamps tell this row's marks from earlier rows' without clearing;
-          // restart them before the Uint32 wraps.
-          if (stamp === 0xffffffff) {
-            literalMarks.fill(0);
-            stamp = 0;
-          }
-          stamp++;
-          // Both haystacks are scanned (no short-circuit) so every literal hit is marked.
-          const bodyHit = literal !== null && literal.scan(r.body, literalMarks, stamp);
-          const tagsHit = literal !== null && r.tags != null && literal.scan(r.tags, literalMarks, stamp);
-          let hayBody: string | null = null;
-          let hayTags: string | null = null;
-          let patternHit = false;
-          if (patternPrefilter) {
-            hayBody = asciiFold(sqliteVisiblePrefix(r.body));
-            hayTags = r.tags != null ? asciiFold(sqliteVisiblePrefix(r.tags)) : null;
-            patternHit = patternPrefilter.test(hayBody) || (hayTags !== null && patternPrefilter.test(hayTags));
-          }
-          if (!bodyHit && !tagsHit && !patternHit) continue;
-          for (let index = 0; index < termList.length; index++) {
-            const literalId = literalIdOfTerm[index]!;
-            const re = patternRegexes[index];
-            const hit = literalId !== -1
-              ? literalMarks[literalId] === stamp
-              : patternHit && (re!.test(hayBody!) || (hayTags !== null && re!.test(hayTags)));
-            if (hit) {
-              const bucket = localBuckets.get(termList[index]!)!;
-              if (bucket.length < 500) bucket.push(r.qitem_id);
-            }
+      for (
+        let batch = (yield { kind: "fallback", tagsColumnPresent }) as Iterable<FallbackMembershipRow> | null;
+        batch !== null;
+        batch = (yield { kind: "fallback", tagsColumnPresent }) as Iterable<FallbackMembershipRow> | null
+      ) for (const r of batch) {
+        if (this.projectId && !belongsToProject(r.tags, this.projectIds)) continue;
+        // A non-TEXT value (a BLOB) failed the build here before this matcher:
+        // asciiFold/sqliteVisiblePrefix threw on it. The literal pass reads
+        // code units and would skip it silently, so fail it the same way.
+        if (typeof r.body !== "string" || (r.tags != null && typeof r.tags !== "string")) {
+          throw new TypeError(`queue_items row ${r.qitem_id}: body and tags must be TEXT`);
+        }
+        // Stamps tell this row's marks from earlier rows' without clearing;
+        // restart them before the Uint32 wraps.
+        if (stamp === 0xffffffff) {
+          literalMarks.fill(0);
+          stamp = 0;
+        }
+        stamp++;
+        // Both haystacks are scanned (no short-circuit) so every literal hit is marked.
+        const bodyHit = literal !== null && literal.scan(r.body, literalMarks, stamp);
+        const tagsHit = literal !== null && r.tags != null && literal.scan(r.tags, literalMarks, stamp);
+        let hayBody: string | null = null;
+        let hayTags: string | null = null;
+        let patternHit = false;
+        if (patternPrefilter) {
+          hayBody = asciiFold(sqliteVisiblePrefix(r.body));
+          hayTags = r.tags != null ? asciiFold(sqliteVisiblePrefix(r.tags)) : null;
+          patternHit = patternPrefilter.test(hayBody) || (hayTags !== null && patternPrefilter.test(hayTags));
+        }
+        if (!bodyHit && !tagsHit && !patternHit) continue;
+        for (let index = 0; index < termList.length; index++) {
+          const literalId = literalIdOfTerm[index]!;
+          const re = patternRegexes[index];
+          const hit = literalId !== -1
+            ? literalMarks[literalId] === stamp
+            : patternHit && (re!.test(hayBody!) || (hayTags !== null && re!.test(hayTags)));
+          if (hit) {
+            const bucket = localBuckets.get(termList[index]!)!;
+            if (bucket.length < 500) bucket.push(r.qitem_id);
           }
         }
-      });
+      }
       for (const [term, ids] of localBuckets) fallbackByTerm.set(term, ids);
     }
 
-    this.membershipIndex = { typedBySlice, fallbackTermsBySlice, fallbackByTerm, knownSlices };
-    return this.membershipIndex;
+    return { typedBySlice, fallbackTermsBySlice, fallbackByTerm, knownSlices };
   }
 
   private discoverMissionIds(): Set<string> {
     const missionIds = new Set<string>();
-    for (const root of this.sliceRoots()) {
+    for (const { physicalPath: root } of this.sliceRootResolutions()) {
       let entries: fs.Dirent[];
       try { entries = fs.readdirSync(root, { withFileTypes: true }); }
       catch { continue; }

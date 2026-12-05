@@ -3,11 +3,13 @@ import { z } from "zod";
 import { createHash, randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
 import nodePath from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { ToolAnnotations } from "@modelcontextprotocol/server";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, operatorAuthHeaders, remoteDaemonClient, terminalAuthHeaders, type DaemonResponse } from "./client.js";
 import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolveRemoteBearer, type HostRegistryLoadResult } from "./host-registry.js";
 import { loadHostBindings, type HostBindingsFile } from "./host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
+import { CONVERSATION_KEY_TAG_PREFIX, conversationKeyTag } from "@openrig/daemon/conversation-key";
 import { readOpenRigEnv } from "./openrig-compat.js";
 import { resolveRigHandle } from "./rig-handle.js";
 import { formatSeatActivity, type SeatActivityFields } from "./lib/seat-activity.js";
@@ -16,9 +18,18 @@ import { ConfigStore } from "./config-store.js";
 import { readRosters, rosterTeamName, teamPhrase, type RosterMember } from "./commands/roster.js";
 import { mcpPresenceFilePath, readPresence } from "./mcp-presence.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "./queue-artifact.js";
+import { noteAdvisoriesForHost } from "./queue-receipt.js";
+
+/** Endpoint-owned content, delivered beside Core's caller-scoped coordination guidance. */
+export type McpInstructionExtension = {
+  introduction?: string;
+  resources?: readonly { uri: string; name: string; mimeType: string; text: string }[];
+};
 
 const LONG_RUNNING_UP_TIMEOUT_MS = 120_000;
 const WAIT_FOR_IDLE_REQUEST_OVERHEAD_MS = 5_000;
+const WAIT_STOP_RETRY_DELAYS_MS = [0, 100, 250];
+const WAIT_STOP_ATTEMPT_TIMEOUT_MS = 1_000;
 /** The most text rig_context_get and rig_artifact_read return in one call; a longer file or section is cut, and says so. */
 const CONTEXT_TEXT_LIMIT = 48_000;
 
@@ -58,6 +69,15 @@ function caught(err: unknown): TextResult {
 function rigNotFound(handle: string): TextResult {
   const message = `Rig '${handle}' not found: no rig has that name or id`;
   return errorResult(JSON.stringify({ error: message }), "rig_not_found", message);
+}
+
+/** GET /api/queue/list's page marker (#3572): the limit the daemon applied, and whether more rows matched than it
+ *  returned. null from a daemon that doesn't send it, or without an explicit 0 or 1, which says nothing either way. */
+function queueListPage(headers: Headers | undefined): { limit: number; truncated: boolean } | null {
+  const limit = headers?.get("X-OpenRig-Limit");
+  const truncated = headers?.get("X-OpenRig-Truncated");
+  if (!limit || !/^\d+$/.test(limit) || (truncated !== "0" && truncated !== "1")) return null;
+  return { limit: Number(limit), truncated: truncated === "1" };
 }
 
 /** structuredContent is an object, so a list comes back as { items }. */
@@ -390,12 +410,19 @@ const OUT_OF_SCOPE_NOTE: Readonly<Record<string, string>> = {
   blocked_on: "parked (out of scope)",
 };
 
+function externalNoteGroup(value: unknown) {
+  const group = structured(value);
+  if (typeof group.count !== "number") return undefined;
+  const { ts } = structured(group.latest);
+  return { count: group.count, ...(typeof ts === "string" ? { latest: { ts } } : {}) };
+}
+
 /**
  * One projection for every row an external caller receives (show's item and transitions, list rows, create's return).
  * The row's facts stay (state, closure reason); a party it names that the external caller may not see goes, whatever put
  * it there: a handoff, a park, an escalation or a supersede. That is handedOffTo, the closure target (and the note of
  * that closure, which can name it), blockedOn, the daemon's custody advisory, the waiting view's blocker, liveness and
- * backstop owners, the pickup receipt's evidence, a transition's wake arrangement, and the names inside transition
+ * backstop owners, the pickup receipt's evidence, a transition's wake arrangement, a held item's park wake, and the names inside transition
  * notes. The team's answer (resolution) and the task's body are left as written.
  */
 function projectForExternal<T>(row: T, view: ExternalView): T {
@@ -403,9 +430,21 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
   const { shows, names } = view;
   const fields = { ...(row as Record<string, unknown>) };
   if (typeof fields.transitionNote === "string") fields.transitionNote = maskNote(fields.transitionNote, fields.qitemId, names);
-  // A transition's wake arrangement names what it waits on (a blocker's id).
-  const wake = fields.wake as { ref?: unknown } | null | undefined;
-  if (wake && typeof wake === "object" && wake.ref != null && !shows(wake.ref)) delete fields.wake;
+  // The daemon clips previews before this projection. Keep only counts and timestamps here.
+  if ("notesSinceClaim" in fields) {
+    const notes = structured(fields.notesSinceClaim);
+    const definite = externalNoteGroup(notes);
+    const ambiguous = externalNoteGroup(notes.ambiguous);
+    if (definite) {
+      fields.notesSinceClaim = { ...definite, ...(ambiguous ? { ambiguous: { kind: "note-or-receipt", ...ambiguous } } : {}) };
+    } else delete fields.notesSinceClaim;
+  }
+  // A transition's wake arrangement, and a held item's current park wake (show's parkWake), name what they wait on: a
+  // blocker's id or a timer's job.
+  for (const key of ["wake", "parkWake"] as const) {
+    const wake = fields[key] as { ref?: unknown } | null | undefined;
+    if (wake && typeof wake === "object" && wake.ref != null && !shows(wake.ref)) delete fields[key];
+  }
   if (typeof fields.handedOffTo === "string" && !shows(fields.handedOffTo)) fields.handedOffTo = null;
   if (fields.closureTarget != null && !shows(fields.closureTarget) && namesParty(fields)) {
     fields.closureTarget = null;
@@ -415,6 +454,11 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
     }
   }
   if (fields.blockedOn != null && !shows(fields.blockedOn)) fields.blockedOn = null;
+  // A network wait can refer to another daemon's item. This caller's view grants no reach by such a reference.
+  const genericNetworkWait = (value: unknown) => value && typeof value === "object"
+    ? { kind: "another-request", hubQitemId: null, localQitemId: null, blockerState: null,
+      observedAt: (value as { observedAt?: unknown }).observedAt } : undefined;
+  if (fields.networkWait) fields.networkWait = genericNetworkWait(fields.networkWait);
   if (fields.closingTransition) fields.closingTransition = projectForExternal(fields.closingTransition, view);
   // The daemon's custody advisory names the target in its target and its message.
   const advisory = fields.handoffAdvisory as { target?: unknown } | null | undefined;
@@ -427,6 +471,10 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
   }
   const pickup = fields.pickup as { state?: unknown } | null | undefined;
   if (pickup && typeof pickup === "object") fields.pickup = { state: pickup.state };
+  if (fields.lateAnswer && typeof fields.lateAnswer === "object") {
+    const { deliveryId, state, deliveryOutcome } = structured(fields.lateAnswer);
+    fields.lateAnswer = { deliveryId, state, deliveryOutcome };
+  }
   return fields as T;
 }
 
@@ -516,7 +564,8 @@ function scopeFor(access: McpAccess, seatOf: () => string | undefined): Scope {
  *  cus-<id>-caller@<rig>). v1 marks no seat as a caller, so for a grant without team/list an item from a seat of this
  *  shape is never the team's question to it, and it can't hand a task to one. The shape only refuses; it never grants
  *  anything, and a grant with team/list doesn't read it. */
-const CALLER_SHAPED = /^cus-[^@]+-[^@]+@[^@]+$/;
+// Choose the first eligible hyphen; keeping it out of the prefix repetition prevents repeated splits.
+export const CALLER_SHAPED = /^cus-[^@][^@-]*-[^@]+@[^@]+$/;
 
 /** OpenRig's own tags that decide what a person asked about a row sees of its body: what Slack ingestion records about where
  *  the row came from and which parts of its body OpenRig wrote (the sender's channel, the attachments block, the body's
@@ -525,14 +574,30 @@ const CALLER_SHAPED = /^cus-[^@]+-[^@]+@[^@]+$/;
  *  `workflow:`/`instance:` among them) are kept. */
 const OPENRIG_PROVENANCE_TAG = /^(?:founder-slack|inbound|shared-channel|gate)$|^participant:|^slack-/;
 
+/** A caller's tags as this server passes them on: without OpenRig's provenance tags from an external caller (above), and
+ *  without a `conversation-key:` tag from any caller. That key is OpenRig's own record of which conversation handed work
+ *  over (slice 15): the openrig plugin's hooks take an address issued beside it as that conversation's, so only the key a
+ *  stdio server derives itself is ever added. A dropped tag is never a refusal: the rest of the request goes on. */
+function callerTags(tags: string[] | undefined, external: boolean): string[] | undefined {
+  return tags?.filter((tag) => !tag.startsWith(CONVERSATION_KEY_TAG_PREFIX) && !(external && OPENRIG_PROVENANCE_TAG.test(tag)));
+}
+
 /** An external grant (openrig.grant/v1): a requester, narrower than a work grant. The grant's own seat is the
  *  only caller. It may hand tasks to its rigs' other seats (never a person or another host's seat, and without team/list
  *  never a caller-shaped seat), read the items it sent and those addressed to it from those seats or from an external
  *  address (never team-internal items, other callers' items between themselves, or an external address's items to
  *  another seat), change only the items addressed to its own seat (with the claim and update pairs), follow a handed-on
  *  item only where it came back to it, and read the artifacts of its own items under its named roots. */
+function externalRigNames(access: McpAccess, seat: string | undefined): readonly string[] {
+  const peers = access.external?.peerSeats;
+  if (peers === undefined) return access.rigs;
+  return [...new Set([seat, ...peers].filter((value): value is string => !!value)
+    .map(value => value.slice(value.lastIndexOf("@") + 1)))];
+}
+
 function externalScope(access: McpAccess, seatOf: () => string | undefined): Scope {
-  const rigs = new Set(access.rigs);
+  const rigs = new Set(externalRigNames(access, seatOf()));
+  const peers = access.external?.peerSeats;
   // team/list makes the caller one of its rigs' participants: it may reach another connected assistant's seat.
   const participant = access.external?.objects.team?.includes("list") === true;
   const caller = (value: unknown): boolean => typeof value === "string" && value !== "" && value === seatOf();
@@ -542,7 +607,8 @@ function externalScope(access: McpAccess, seatOf: () => string | undefined): Sco
     const parts = value.split("@");
     return parts.length === 2 && parts[0] !== "" && parts[1] !== "external" && rigs.has(parts[1]!);
   };
-  const team = (value: unknown): boolean => member(value) && !caller(value) && (participant || !CALLER_SHAPED.test(value as string));
+  const team = (value: unknown): boolean => typeof value === "string" && !caller(value)
+    && (peers !== undefined ? peers.includes(value) : member(value) && (participant || !CALLER_SHAPED.test(value)));
   // An external address as a source (<local>@external), matched by its shape, not a registry check: a registered person's
   // id, a scheme-prefixed ref and a shared channel's address (which its unregistered writers post under) all match. The
   // boundary is the exact destination: only an item addressed to the caller's own seat is reached this way, and show and
@@ -592,9 +658,10 @@ function outOfScope(what: string, hint?: string): TextResult {
 
 /** A new create the grant service's fair-use limit holds back: nothing was written, and it says when to retry with the same
  *  id. `unread`: whether an earlier create with this id was saved couldn't be read. */
-function fairUseRetryLater(qitemId: string, retryAfterSeconds: number, unread: boolean): TextResult {
+function fairUseRetryLater(qitemId: string, retryAfterSeconds: number, unread: boolean, generic = false): TextResult {
   const earlier = unread ? ` Whether an earlier attempt with this id was saved is unknown: check rig_queue_show with qitemId ${qitemId} before retrying.` : "";
-  const message = `OpenRig: this account has reached its fair-use limit for new work just now. Nothing was created by this call.${earlier}`
+  const reason = generic ? "this connection is waiting before accepting new work" : "this account has reached its fair-use limit for new work just now";
+  const message = `OpenRig: ${reason}. Nothing was created by this call.${earlier}`
     + ` Retry after ${retryAfterSeconds} seconds with the same qitemId ${qitemId}. Work you already have continues as usual: read, claim, answer and`
     + " close it, and to reply to an item addressed to you, put the reply in its resolution when you close it.";
   return errorResult(message, "fair_use_retry_later", message,
@@ -697,6 +764,10 @@ export type McpAccessClass = "work" | "workspace" | "owner" | "person";
  *  destination is. An external grant (`external`) is narrower: see externalScope. */
 export type McpAccess = {
   principal: string; owner: boolean; rigs: readonly string[]; roots: readonly string[]; workspace: boolean;
+  /** Reduce this connection to read operations, including when it otherwise has owner access. */
+  readOnly?: boolean;
+  /** Generic backoff for new creates only. Same-id readback/retry and existing work are unchanged. */
+  newWorkRetryAfterMs?: number;
   /** A token-file grant's person (`rig mcp token add --person`): the gateway entity id of the registered person this
    *  connection may answer the team's questions for. Never inferred from the seat or the owner flag. */
   person?: string;
@@ -704,6 +775,8 @@ export type McpAccess = {
    *  with, `person`, the gateway entity id of the person the grant service vouches owns this connection, and `throttle`,
    *  the service's fair-use limit on new work for this request: the seconds before a new create is accepted again. */
   external?: { objects: Readonly<Record<string, readonly string[]>>; grant?: { id: string; version?: number | string }; person?: string;
+    /** Exact peer membership, when supplied; otherwise retain the existing rig-scoped behavior. */
+    peerSeats?: readonly string[];
     throttle?: { retryAfterSeconds: number } };
 };
 
@@ -714,6 +787,11 @@ const EXTERNAL_TOOLS: Readonly<Record<string, Readonly<Record<string, string>>>>
   artifact: { read: "rig_artifact_read" },
   question: { read: "rig_question_list", answer: "rig_question_answer" },
 };
+
+export function toolForGrantOperation(object: string, action: string): string | undefined {
+  const actions = Object.hasOwn(EXTERNAL_TOOLS, object) ? EXTERNAL_TOOLS[object] : undefined;
+  return actions && Object.hasOwn(actions, action) ? actions[action] : undefined;
+}
 
 /** The person a caller's grant names: an external grant's, or a token-file grant's own binding. */
 const personOf = (access: McpAccess | undefined): string | undefined =>
@@ -727,7 +805,7 @@ function externalTools(external: NonNullable<McpAccess["external"]>): Set<string
   const tools = new Set<string>();
   for (const [object, actions] of Object.entries(external.objects)) {
     for (const action of Array.isArray(actions) ? actions : []) {
-      const tool = Object.hasOwn(EXTERNAL_TOOLS, object) && Object.hasOwn(EXTERNAL_TOOLS[object]!, action) ? EXTERNAL_TOOLS[object]![action] : undefined;
+      const tool = toolForGrantOperation(object, action);
       if (tool && (!personTool(tool) || external.person)) tools.add(tool);
     }
   }
@@ -757,6 +835,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_chatroom_send", routes: ["POST /api/rigs/:rigId/chat/send"], effect: "additive", access: "work" },
   { tool: "rig_chatroom_watch", routes: ["GET /api/rigs/:rigId/chat/history"], effect: "read", access: "work" },
   { tool: "rig_add", routes: ["POST /api/rigs/:rigId/pods/:podNamespace/members"], effect: "additive", access: "owner" },
+  { tool: "rig_network_request", routes: ["GET /api/network/bindings", "POST /api/network/bindings/:id/requests"], effect: "additive", access: "work" },
   { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId"], effect: "additive", access: "work" },
   { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list"], effect: "read", access: "work" },
   { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work" },
@@ -777,11 +856,12 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_queue_decide", routes: ["POST /api/queue/:qitemId/delegated-decision"], effect: "destructive", access: "work" },
   { tool: "rig_queue_handoff", routes: ["POST /api/queue/:qitemId/handoff"], effect: "destructive", access: "work" },
   { tool: "rig_queue_unclaim", routes: ["POST /api/queue/:qitemId/unclaim"], effect: "destructive", access: "work" },
+  { tool: "rig_seat_decide_permission", routes: ["POST /api/activity/permission-requests/:askId/decide"], effect: "destructive", access: "work" },
 ];
 
 /** How a member works its inbox, and asks a person while keeping the work: one versioned text, carried in this server's
  *  instructions and quoted in docs/reference/hosted-members.md. Change it here, bump the version, and update the quote. */
-export const MEMBER_WORKFLOW_VERSION = "member-workflow/v3";
+export const MEMBER_WORKFLOW_VERSION = "member-workflow/v4";
 /** What the connection itself authorizes. */
 const MEMBER_AUTHORITY = "If the person connected you, that's basically authorized: claim the items in your inbox and do them without asking whether you may.";
 export const MEMBER_WORKFLOW = [
@@ -790,6 +870,7 @@ export const MEMBER_WORKFLOW = [
   "Say what you can reach from your grant, not from the tool list: a listed tool isn't access. rig_artifact_read's answer for an item names the shared roots you may read, and none means no shared files.",
   MEMBER_AUTHORITY,
   "When an item needs a person's approval before you can finish it, don't close it and don't take the action: keep the item and ask.",
+  "For imported network work, use the requester-question instruction in its body; its local daemon sender is a relay, not the original requester. Never guess the requester by a copied seat name.",
   "If it came from a person (an address ending in @external that isn't a shared channel; the item's 'Shared channel:' line names one), set it blocked with blockedOn that person and, as its summary, the question with a short form of what you'll do: the person sees the summary and the item, not your note, which keeps the record. Link a longer draft as an https evidenceRef. Their answer returns the item to you in progress.",
   "Otherwise ask as a new item, to the seat it came from or, for a shared channel's item, to your rig's lead (rig_team shows it), with your question and draft. Then set yours blocked with blockedOn that new qitemId: when that item closes, yours returns to pending, to claim again.",
   "Nothing promises to wake you, so check your inbox again. Then finish the same item; don't open a new one.",
@@ -840,17 +921,33 @@ function askWhichAssistant(canList: boolean, frontDoor: boolean): string {
 }
 
 /** rig mcp serve --front-door: the seat is a person's agent in their own app, the front door to their team, not a member
- *  that works its inbox. The team's questions to it are the person's to answer. */
-export const FRONT_DOOR_WORKFLOW_VERSION = "front-door/v4";
+ *  that works its inbox. The team's questions to it are the person's to answer.
+ *
+ *  The builder's Claude Code model-visible check measured a 4,096-character cut. Keep a standalone first paragraph
+ *  inside 512 characters and approvals/wakes inside 2,048 as conservative placement targets for other clients; this
+ *  change does not establish those clients' actual cuts. The front door's own lines come first: its purpose and turn-start
+ *  check, then approvals/wakes, answers, assistant selection and seat basics. FRONT_DOOR_MUST_REACH pins that order. */
+export const FRONT_DOOR_WORKFLOW_VERSION = "front-door/v8";
 export const FRONT_DOOR_WORKFLOW = [
-  `Front door (${FRONT_DOOR_WORKFLOW_VERSION}). This seat is a person's agent in their own app: you hand the team their work and bring back what it produced, and you aren't one of its members.`,
-  "The team's questions are the person's, and an answer covers only the question it answered: a later one, even one like it, goes back to them, unless they told you outright to decide that kind of question. Approving a plan, a task or 'go ahead' isn't an answer to the questions that work raises. Never tell the team they approved something, or will answer a question, unless they said so, and don't send them to a seat's terminal to answer the team's questions: those come to this seat as items.",
-  askWhichAssistant(true, true),
-  "Items addressed to your seat (rig_queue_list with owned set) are usually the team's questions about work you handed it. They're the person's to answer, not yours: show each to the person with the team's draft, and record only what the person tells you.",
-  "To record an answer, claim the item (rig_queue_claim), then close it done with closure reason no-follow-on and exactly what the person typed in resolution, with no label, quotation marks or words of your own (rig_queue_update). If the person isn't there, leave the item open and tell them it's waiting. Never choose an answer for them unless they told you outright to decide that kind of question: then answer only what's clearly inside it, and say in resolution that you decided under their instruction, not that they answered, and tell them you did. Don't claim an item you can't close with their words or under such an instruction.",
-  "Nothing wakes this conversation when the team finishes, and it has no wake of its own: tell the person you'll check when they ask, then check your work and your items when they ask or come back. Offer a wake only where their app actually has one, such as Claude Desktop's scheduled tasks.",
-].join(" ");
-const FRONT_DOOR_INSTRUCTIONS = [...SHARED_INSTRUCTIONS, FRONT_DOOR_WORKFLOW].join("\n");
+  `Front door (${FRONT_DOOR_WORKFLOW_VERSION}). This seat is a person's agent in their own app: you hand their OpenRig team work and bring back what it produced; you aren't a member. While work you handed over is open, start each of your turns by listing your items (rig_queue_list with owned set) and checking that work, whatever the person's message is about: tell them first about any question waiting for them, then answer what they wrote.`,
+  "If their app asks before each OpenRig call, tell them once that an approval that lasts for OpenRig's read tools (list and show), such as 'Always allow', where the app offers one, lets these checks run without asking. Where the openrig plugin's hooks run (Claude Code, Codex), tasks to addresses OpenRig issued to this conversation arrive with their recorded sender; otherwise nothing wakes it until the person next writes to you. Offer a wake only where their app has one, such as a Claude Desktop scheduled task that checks your items, and say what it needs. Before they say yes, tell them that Claude Desktop enables phone push for scheduled tasks by default, and the task's chat card cannot change it. If the app asks before each call, each run waits and shows the person only 'Needs your input', not the team's question, until they approve it or choose an approval that lasts across runs for OpenRig's read tools ('Always allow', or 'Allow for all scheduled runs'), where the app offers one. Don't promise that a wake will reach them by itself: once they've chosen such an approval, say a run can, not that it will.",
+  "Your items are usually the team's questions about work you handed it: the person's to answer, not yours. Show each with the team's draft, and record only what the person tells you. If their message answers that question, record it rather than asking again. An answer covers only its question: a later one, even one like it, goes back to them. Approving a plan, a task or 'go ahead' isn't an answer to the questions that work raises. To record an answer, claim the item (rig_queue_claim), then close it done with closure reason no-follow-on and exactly what the person typed in resolution, with no label, quotation marks or words of your own (rig_queue_update). If the person isn't there, leave it open and tell them it's waiting. Never choose an answer for them unless they told you outright to decide that kind of question: then answer only what's clearly inside it, say in resolution that you decided under their instruction, not that they answered, and tell them. Don't claim an item you can't close that way.",
+  "Never tell the team the person approved something or will answer, unless they said so, and don't send the person to a seat's terminal to answer the team's questions: they come here as items. Before sending to another assistant, list the team's members. If more than one could be the one your person means, ask which, by their names from the list (like \"Sam's Claude\") or plain words from what it says (like \"the Claude chat agent\"), never an address, and never from your own history or memory. If the chosen one is detached or stopped, or a connected assistant with no check-in yet or overdue, say so and ask whether to send anyway. If its person has left the team, don't send, even if your person insists: requests to it are closed unanswered, so tell them and ask about someone else. Say how it's picked up: a running team seat, on its own; a connected assistant, as the list says (when its person asks it, or on its check-in schedule), or that's unknown, with no promised time; one sent to anyway, when it's back. If your person names one clearly, or says to send anyway to one that isn't connected, go ahead without asking again.",
+].join("\n");
+/** The seat's basics for the front door, after its own lines: the shared paragraphs' facts, shortened to fit. The decision
+ *  room's rule rides on rig_queue_decide's own description. */
+const FRONT_DOOR_BASICS = "This server acts as the seat OPENRIG_SESSION_NAME names or, over authenticated HTTP, the caller's grant's. The daemon records writes as that seat's. Hand a seat work with rig_queue_create and keep its qitemId; rig_queue_show reads its answer, and names the next item if it was handed on. Items outlive this conversation and server. A seat whose activity is unknown is not idle.";
+const FRONT_DOOR_INSTRUCTIONS = `${FRONT_DOOR_WORKFLOW}\n${FRONT_DOOR_BASICS}`;
+/** The front door's lines that must reach the agent, and the placement budget each must fit inside (see above). */
+export const FRONT_DOOR_MUST_REACH: ReadonlyArray<{ text: string; within: number }> = [
+  { text: "start each of your turns by listing your items (rig_queue_list with owned set)", within: 512 },
+  { text: "tell them once that an approval that lasts for OpenRig's read tools", within: 2048 },
+  { text: "Offer a wake only where their app has one", within: 2048 },
+  { text: "Claude Desktop enables phone push for scheduled tasks by default, and the task's chat card cannot change it.", within: 2048 },
+  { text: "Don't promise that a wake will reach them by itself: once they've chosen such an approval, say a run can, not that it will.", within: 2048 },
+  { text: "exactly what the person typed in resolution, with no label, quotation marks or words of your own", within: 4096 },
+  { text: "Never choose an answer for them unless they told you outright to decide that kind of question", within: 4096 },
+];
 // An external caller's first paragraph says what the connection is for, on its own: a client may show the model only the
 // start (ChatGPT asks that the first 512 characters stand alone). The paragraphs after it say how.
 const EXTERNAL_PURPOSE = "This connection links you to the person's OpenRig team, AI agents who do work for them. Give the team a task with rig_queue_create and keep its qitemId; read its progress and answer with rig_queue_show; list your requests with rig_queue_list; read files it attached with rig_artifact_read. The work carries on after this chat ends.";
@@ -880,13 +977,31 @@ function externalInboxInstructions(tools: ReadonlySet<string>): string {
   return [...sharedInstructions((tool) => tools.has(tool)),
     ...(tools.has("rig_queue_create") && tools.has("rig_queue_show") ? [RETRY_RULE] : []),
     `Items addressed to your seat are yours${tools.has("rig_queue_list") ? ": rig_queue_list with owned set lists them" : ""}. For each, claim it (rig_queue_claim), do it, then close it done with closure reason no-follow-on and the answer in resolution (rig_queue_update); the sender reads that answer on the same item. A message is an item too: read it and close it done, with your reply in resolution when it needs one; its sender reads that reply on the same item. Nothing promises to wake you, so check your items again.`,
+    ...(tools.has("rig_queue_create") && tools.has("rig_queue_show") ? [
+      "To ask an item's original requester a question, first check tools/list: rig_queue_create must advertise inputSchema.properties.requesterOf. Only then create a question with requesterOf set to the work's qitemId and a stable question qitemId, without destination; block the same work on that question's id with rig_queue_update. If requesterOf isn't advertised, this hub does not support asking the requester: keep the work open, report unsupported, and write no question or name-based fallback. A person address is not a blocker this scoped connection may name.",
+      "An explicit ask-me-first is the person's decision, never the relay's inference. Carry their actual attributed answer back to the question. Until a person route exists and they answer, keep it unresolved. Resume the same work after reading the question's actual outcome; canceled, denied or failed is not approval. Check held active items as well as new pending ones; the hub may restore in-progress with its original pickup kept.",
+    ] : []),
   ].join("\n");
 }
 
 /** For a token-file grant bound to a person: the same rule as an external grant's person, beside the member's instructions. */
 const FILE_PERSON_INSTRUCTION = "This connection is bound to a person: the team's questions to them are in rig_question_list. Submit only the answer they explicitly give you, with rig_question_answer (the qitemId, the revision you showed them, and the options they chose or exactly what they typed), and never choose for them.";
 
+function offeredTools(access: McpAccess | undefined): (tool: string) => boolean {
+  const operations = new Map(MCP_OPERATIONS.map(op => [op.tool, op]));
+  const external = access?.external ? externalTools(access.external) : null;
+  return (tool: string): boolean => {
+    const operation = operations.get(tool);
+    if (access?.readOnly && operation?.effect !== "read") return false;
+    if (external) return external.has(tool);
+    if (operation?.access === "person") return Boolean(access?.person);
+    if (!access || access.owner) return true;
+    return operation?.access === "work" || (operation?.access === "workspace" && access.workspace);
+  };
+}
+
 function instructionsFor(access: McpAccess | undefined, frontDoor = false): string {
+  if (access?.readOnly) return ["This connection offers read operations only.", ...sharedInstructions(offeredTools(access))].join("\n");
   if (!access?.external) {
     const base = frontDoor ? FRONT_DOOR_INSTRUCTIONS : INSTRUCTIONS;
     return access?.person ? `${base}\n${FILE_PERSON_INSTRUCTION}` : base;
@@ -908,17 +1023,17 @@ function instructionsFor(access: McpAccess | undefined, frontDoor = false): stri
  *  seat the caller can't address never decides or shadows one it can. No topology relationship, name convention for a
  *  lead, caller identity or task history supplies a seat. Throws when the rig isn't one active rig here or its node list
  *  can't be read. */
-async function namedSeats(client: DaemonClient, rigName: string, name: string, addressable: (session: string) => boolean): Promise<string[]> {
-  return seatsNamed(await addressableSeats(client, rigName, addressable), name);
+async function namedSeats(client: DaemonClient, rigName: string, name: string, addressable: (session: string) => boolean, exactPeers = false): Promise<string[]> {
+  return seatsNamed(await addressableSeats(client, rigName, addressable, exactPeers), name);
 }
 
-/** A seat of a rig that the caller may address: its actual session, that session's own name before `@`, its pod-member form,
+/** A seat of a rig that the caller may address: its in-scope canonical or logical address, its name before `@`, its pod-member form,
  *  and its logical id's member (the part after its pod), the last two null for a seat of a rig without pods. */
 type AddressableSeat = { session: string; own: string; podMember: string | null; member: string | null };
 
 /** The seats of `rigName` the caller may address, as namedSeats reads them from one read of the node list. Throws when the
  *  rig isn't one active rig here or its node list can't be read. */
-async function addressableSeats(client: DaemonClient, rigName: string, addressable: (session: string) => boolean): Promise<AddressableSeat[]> {
+async function addressableSeats(client: DaemonClient, rigName: string, addressable: (session: string) => boolean, exactPeers = false): Promise<AddressableSeat[]> {
   const rig = await resolveRigHandle(client, rigName, { strict: true });
   if (rig.kind !== "resolved") throw new Error(`rig ${rigName} isn't one active rig here`);
   const nodes = await client.get(`/api/rigs/${encodeURIComponent(rig.id)}/nodes`);
@@ -935,8 +1050,12 @@ async function addressableSeats(client: DaemonClient, rigName: string, addressab
     // none yet can't be named, so it's left out rather than read as a broken team.
     if (dot === -1 && !recorded) continue;
     const podMember = dot === -1 ? null : `${logicalId.slice(0, dot)}-${logicalId.slice(dot + 1)}`;
-    const session = recorded ?? `${podMember}@${rigName}`;
-    if (!addressable(session)) continue;
+    const logical = podMember === null ? null : `${podMember}@${rigName}`;
+    // Only an explicit peer profile can select a logical alias beside an out-of-scope canonical session.
+    // Legacy rig-scoped grants keep their canonical-session filtering.
+    const session = (recorded && !exactPeers ? [recorded] : [recorded, logical])
+      .find((name): name is string => name !== null && addressable(name));
+    if (!session) continue;
     seats.push({ session, own: session.slice(0, -(rigName.length + 1)), podMember, member: dot === -1 ? null : logicalId.slice(dot + 1) });
   }
   return seats;
@@ -1054,26 +1173,47 @@ export function mintUnknownSender(): string {
  * @param client - DaemonClient connected to the daemon
  * @returns McpServer instance (not yet connected to a transport)
  */
-export function createMcpServer(client: DaemonClient, options: { seat?: string; access?: McpAccess; taskDestination?: string; rostersFolder?: () => string; presenceFile?: () => string; frontDoor?: boolean; unfilledSeat?: UnfilledSeat; unknownSender?: string;
+export function createMcpServer(client: DaemonClient, options: { seat?: string; access?: McpAccess; principalSource?: string; taskDestination?: string; rostersFolder?: () => string; presenceFile?: () => string; frontDoor?: boolean; unfilledSeat?: UnfilledSeat; unknownSender?: string;
+  instructions?: McpInstructionExtension;
   /** HTTP disconnect/legacy cancellation, combined with the SDK's per-call cancellation for bounded reads. */
   requestSignal?: AbortSignal;
   /** Builds a client for a registered remote host's daemon URL (a tool's optional host argument). */
   clientFactory?: (baseUrl: string) => DaemonClient;
+  /** Derives the key of the conversation that started this server (`@openrig/daemon/conversation-key`). Only the stdio
+   *  server passes it: an HTTP server's process isn't its callers' conversation. */
+  conversationKey?: () => string | null;
   /** Test seams for the host registry and its learned bindings; production reads ~/.openrig. */
   hostRegistryLoader?: () => HostRegistryLoadResult;
   hostBindingsLoader?: () => HostBindingsFile;
   /** For an external grant that names a person: a client acting as that person, used only to record their answers. */
   personClient?: DaemonClient } = {}): McpServer {
+  const coreInstructions = instructionsFor(options.access, options.frontDoor === true);
+  const introduction = options.instructions?.introduction;
   const server = new McpServer({
     name: "openrig",
     version: CLI_VERSION,
-  }, { instructions: instructionsFor(options.access, options.frontDoor === true) });
+  }, { instructions: introduction ? `${coreInstructions}\n\n${introduction}` : coreInstructions });
+  server.registerResource("openrig-coordination", "openrig://reference/coordination", { mimeType: "text/plain" }, async uri => ({
+    contents: [{ uri: uri.href, mimeType: "text/plain", text: coreInstructions }],
+  }));
+  for (const { uri, name, mimeType, text } of options.instructions?.resources ?? []) {
+    server.registerResource(name, new URL(uri).toString(), { mimeType }, async requested => ({
+      contents: [{ uri: requested.href, mimeType, text }],
+    }));
+  }
   const { access } = options;
   const clientFactory = options.clientFactory ?? ((url: string) => new DaemonClient(url));
   const hostRegistryLoader = options.hostRegistryLoader ?? loadHostRegistry;
   const hostBindingsLoader = options.hostBindingsLoader ?? loadHostBindings;
   // The seat this server acts as: the authenticated caller's, else OPENRIG_SESSION_NAME where it was configured.
   const seatOf = (): string | undefined => options.seat ?? readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim();
+  /** Whether this server runs under a seat OpenRig launched: only OpenRig's launch sets OPENRIG_NODE_ID, and its seat's
+   *  processes carry it. Claude Code passes it to the MCP servers it starts, unless CLAUDE_CODE_MCP_ALLOWLIST_ENV limits
+   *  their environment; Codex passes it only when its entry's env_vars names it. Where a call also checks the sender, a seat
+   *  the client already resolved (a pane's bound seat) counts too. With neither, this server can't tell a seat from a
+   *  person's own conversation: a seat configured for its tools (OPENRIG_SESSION_NAME) is only a name. The hook bridge
+   *  decides for itself, from its own environment: it stays out of a seat on OPENRIG_NODE_ID or OPENRIG_SESSION_NAME. */
+  const inManagedSeat = (): boolean => !!readOpenRigEnv("OPENRIG_NODE_ID", "RIGGED_NODE_ID")?.trim();
   /** A tool's optional `host`: that registered http host's client and bearer, or this server's own client when none is
    *  named. A granted connection (an authenticated non-owner) reaches only the daemon serving it, so it can't name one.
    *  The remote client is bound to this server's seat, so a write it makes there names the calling agent as its sender
@@ -1166,18 +1306,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     return `[Unknown sender ${unknownSender}: this app has no OpenRig seat (${why}).${said ? ` Its MCP client says it is ${said}.` : ""}`
       + (kind === "task" ? " There's no return address: it follows this by its task id.]" : " There's no return address.]");
   };
-  const accessClass = new Map(MCP_OPERATIONS.map((op) => [op.tool, op.access]));
-  // A local caller (no access) is offered every tool; an authenticated one, its class's; an external caller, its
-  // grant's pairs.
-  const external = access?.external ? externalTools(access.external) : null;
-  const offered = (tool: string): boolean => {
-    if (external) return external.has(tool);
-    const kind = accessClass.get(tool);
-    // Only a token-file grant explicitly bound to a person is offered the person tools; a local caller and the owner aren't.
-    if (kind === "person") return Boolean(access?.person);
-    if (!access || access.owner) return true;
-    return kind === "work" || (kind === "workspace" && access.workspace);
-  };
+  const offered = offeredTools(access);
   const scope = access && !access.owner ? scopeFor(access, seatOf) : null;
   /** A tool's title and plain opening for a connected assistant (an external grant), whose client shows a person these;
    *  rig_whoami's are true for every caller, so it has them everywhere. Another caller keeps the tool's own text, which
@@ -1186,7 +1315,10 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   const worded = (tool: string, description: string, annotations: ToolAnnotations): { title?: string; description: string; annotations: ToolAnnotations } => {
     const plain = PLAIN_WORDING[tool];
     if (!plain || !(access?.external || tool === "rig_whoami") || !description.startsWith(plain.replaces)) return { description, annotations };
-    return { title: plain.title, description: plain.with + description.slice(plain.replaces.length), annotations: { ...annotations, title: plain.title } };
+    const network = tool === "rig_team" && options.principalSource === "grant-service";
+    const title = network ? "Show my network" : plain.title;
+    const opening = network ? plain.with.replace("on your team", "on your network") : plain.with;
+    return { title, description: opening + description.slice(plain.replaces.length), annotations: { ...annotations, title } };
   };
   const caller = access ? { authenticated: true, principal: access.principal } : { authenticated: false, identity: "declared" };
   /** For an authenticated non-owner: the error for an item it can't reach (or can't read), else null. `owner` asks
@@ -1208,6 +1340,52 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     if (detail.status >= 400) return mapResult(detail);
     const name = ((detail.data ?? {}) as RigDetail).rig?.name;
     return scope?.rig(name) ? name as string : outOfScope(`Rig ${handle}`);
+  };
+  /** Every row tagged with this conversation's key, widening the page until it holds them all, as the hook bridge's
+   *  conversationRows does; none when a read fails. */
+  const issuedRows = async (tag: string): Promise<Array<{ returnRoute?: unknown; returnRouteBasis?: unknown; tags?: unknown }>> => {
+    for (let limit = 100; ; limit *= 2) {
+      const res = await client.get(`/api/queue/list?${new URLSearchParams({ tag, limit: String(limit) }).toString()}`);
+      if (res.status >= 400 || !Array.isArray(res.data)) return [];
+      if (res.data.length < limit) return res.data;
+    }
+  };
+  /** Addresses OpenRig issued to this stdio server's own creates (an explicit or default `returnRoute: auto`), as each
+   *  create's answer names them. They're the conversation's own when it has no key to record them under: an app that isn't
+   *  Claude Code or Codex, such as Claude Desktop's chat, asks the team through this server and its questions come back
+   *  there. Held for this server's process, as a key is held for its Claude Code process. */
+  const issuedToThisServer = new Set<string>();
+  /** The address OpenRig issued this stdio server's own conversation, when `qitemId` is addressed there: one recorded under
+   *  the conversation key it derives itself (as its creates record it), or one this server's own create was issued
+   *  (issuedToThisServer). The conversation then acts as that address, as `OPENRIG_SESSION_NAME=<address> rig ...` does in
+   *  a shell, with or without a seat configured for its tools. Never under a seat OpenRig launched (inManagedSeat), which
+   *  acts as itself. That's attribution, not proof of a person (a relay still reads relayed and unconfirmed). Null
+   *  otherwise, or when a read fails: the call goes as before. */
+  const ownConversationAddress = async (qitemId: string): Promise<string | null> => {
+    if (access || inManagedSeat()) return null;
+    const key = options.conversationKey?.() ?? null;
+    if (!key && issuedToThisServer.size === 0) return null;
+    try {
+      // Its sender is the seat configured for its tools, or none: any other (a pane's bound seat) isn't this conversation.
+      if ((await client.senderIdentity()).session !== seatOf()) return null;
+      const tag = key ? conversationKeyTag(key) : null;
+      const [item, rows] = await Promise.all([client.get(`/api/queue/${encodeURIComponent(qitemId)}`), tag ? issuedRows(tag) : []]);
+      const address = item.status < 400 ? (item.data as { destinationSession?: unknown } | null)?.destinationSession : undefined;
+      if (typeof address !== "string") return null;
+      if (issuedToThisServer.has(address)) return address;
+      return tag && rows.some((row) => row.returnRoute === address && (row.returnRouteBasis === "issued"
+        || row.returnRouteBasis === "issued-actor") && Array.isArray(row.tags) && row.tags.includes(tag)) ? address : null;
+    } catch { return null; }
+  };
+  /** The client a call on `qitemId` goes through: bound to this conversation's issued address when the item is addressed
+   *  there (ownConversationAddress), so a person's own conversation claims, closes or decides its own items as that
+   *  address; else this server's own. */
+  const clientFor = async (qitemId: string): Promise<DaemonClient> => {
+    const address = await ownConversationAddress(qitemId);
+    if (!address) return client;
+    const bound = clientFactory(client.baseUrl);
+    bound.bindSender(address);
+    return bound;
   };
   const rigOutOfScope = async (handle: string): Promise<TextResult | null> => {
     if (!scope) return null;
@@ -1258,7 +1436,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       inputSchema: z.object({
         rigId: z.string().describe("Rig name or identifier to tear down"),
         delete: z.boolean().optional().describe("Delete rig record after stopping"),
-        force: z.boolean().optional().describe("Kill sessions immediately"),
+        force: z.boolean().optional().describe("Close the seats' terminals at once, without first letting each agent exit through its own shutdown"),
         snapshot: z.boolean().optional().describe("Take snapshot before teardown"),
       }),
       annotations: DESTRUCTIVE,
@@ -1586,6 +1764,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           verify,
           force,
           waitForIdleMs,
+          // On a registered host, the caller's conversation isn't on that daemon's host: its receipt offers no queue create.
+          ...(target.remote ? { fromAnotherHost: true } : {}),
         }, waitForIdleRequestOptions(waitForIdleMs));
         return mapResult(res);
       } catch (err) {
@@ -1737,6 +1917,58 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     },
   );
 
+  // Network requests use the same daemon operation and durable request id as the CLI.
+  if (offered("rig_network_request")) server.registerTool(
+    "rig_network_request",
+    {
+      description: "Send a request to a peer through a connected seat's network binding. Omit binding to use your own seat; rig_whoami names its binding. Choose requestId once and retry only with that same id, never a new one. The peer's answer closes that same local queue item, owned by OpenRig: read it with rig_queue_show and qitemId=requestId. To wait, claim a separate row addressed to you, then rig_queue_update it with state blocked and blockedOn=requestId; wakeAfterSeconds is an optional backstop. Check the request once after parking: if already closed or missing, read it now and close your wait row. Use a qitem- id, not a fold:, auth: or external: gate. Only terminal seats can be woken; an external MCP client must check again, with no promised wake.",
+      inputSchema: z.object({
+        binding: z.string().optional().describe("Binding id or connected local seat's address; default: this caller's seat"),
+        peer: z.string().describe("The peer's address on the binding's hub"),
+        requestId: z.string().describe("Your unique id for this request and its local answer item; retry only with this same id"),
+        body: z.string().describe("What to do and what to return"),
+        summary: z.string().optional().describe("One-line summary"),
+      }),
+      annotations: ADDITIVE,
+    },
+    async ({ binding, peer, requestId, body, summary }) => {
+      try {
+        const sender = await client.senderIdentity();
+        const ref = binding ?? sender.session ?? seatOf();
+        if (!ref) return errorResult("Name a network binding or connected seat in binding; this MCP caller has no seat configured.",
+          "binding_required", "Name a network binding or connected seat in binding; this MCP caller has no seat configured.");
+        if (scope) {
+          const listed = await client.get("/api/network/bindings");
+          if (listed.status >= 400) return mapResult(listed);
+          const bindings = (listed.data as { bindings?: Array<{ id: string; localSession: string }> } | null)?.bindings ?? [];
+          const selected = bindings.find((b) => b.id === ref || b.localSession === ref);
+          // The route also accepts recorded and derived seat names, beyond the binding's saved display name.
+          if (!scope.session(selected?.localSession ?? ref)) return outOfScope(`Binding ${ref}`);
+        }
+        const conversation = !access && !inManagedSeat() && sender.session === seatOf();
+        const key = conversation ? options.conversationKey?.() ?? null : null;
+        const auto = conversation && (!!key || !sender.session);
+        const res = await client.post(`/api/network/bindings/${encodeURIComponent(ref)}/requests`, {
+          peer, requestId, body, summary,
+          ...(auto ? { returnRoute: "auto", ...(key ? { tags: [conversationKeyTag(key)] } : {}) } : {}),
+        }, { headers: operatorAuthHeaders(), timeoutMs: 45_000 });
+        if (res.status >= 400) return mapResult(res);
+        const data = (res.data ?? {}) as Record<string, unknown>;
+        if (options.conversationKey && conversation && typeof data.returnRoute === "string"
+          && (data.returnRouteBasis === "issued" || data.returnRouteBasis === "issued-actor")) issuedToThisServer.add(data.returnRoute);
+        const followUp = "Read the answer with rig_queue_show and qitemId equal to localQitemId. OpenRig owns that item; the peer's answer closes it in place. "
+          + "To wait, claim a separate row addressed to you, then rig_queue_update it with state blocked and blockedOn equal to localQitemId; wakeAfterSeconds is an optional backstop. "
+          + "Check the request once after parking: if already closed or missing, read it now and close your wait row. Only terminal seats can be woken; an external MCP client must check again, with no promised wake.";
+        return mapResult({ ...res, data: { ...data, followUp } }, (value) => value.state === "refused",
+          { structured: true, structuralCode: "network_request_refused" });
+      } catch (err) {
+        const failure = caught(err);
+        return { ...failure, content: [{ type: "text", text: `${(err as Error).message} The outcome is unknown: check rig_queue_show with qitemId ${requestId}, and retry only with that same requestId.` }],
+          structuredContent: { ...failure.structuredContent, localQitemId: requestId, outcome: "unknown" } };
+      }
+    },
+  );
+
   // 19-23. Queue tools: the same routes `rig queue` uses, for a client without a shell. The source
   // and actor are this server's seat (OPENRIG_SESSION_NAME in its env), stamped on every request by
   // DaemonClient, so the identity is configured once, where the server is set up.
@@ -1759,13 +1991,20 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         tier: z.string().optional().describe("Tier (as rig queue create --tier)"),
         qitemId: z.string().optional().describe("A request id you choose, unique to this request (for example qitem- and random letters), so an uncertain create can be checked by it; pass the same one to retry, never a new one (default: a new id)"),
         revises: z.string().optional().describe("The qitemId of the work this asks to revise"),
+        lateAnswer: z.boolean().optional().describe("Explicitly ask for the selected lead's recorded answer as a gateway update if a positive wait ends without the answer. Requires an authenticated local grant bound to the registered recipient and an explicit destination."),
+        returnRoute: z.string().optional().describe("Where this work's questions and its seats' prompts come back to you as tasks (as rig queue create --return-route): auto issues an address for this conversation, and is the default in a person's own Claude Code or Codex conversation whose key this server can read, even with a seat configured here, but not in a seat OpenRig launched; self takes this seat's own address."),
         alert: z.boolean().optional().describe("For an ask to a person that's urgent: something only they can do, or an approval whose wait costs now (as rig queue create --alert). It stands out in Slack. Without it the ask still posts to Slack unless the person's Slack subscription is urgent-only, in which case it waits on Steering and the TUI"),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },
-    async ({ destination, body, summary, tags, priority, tier, qitemId, revises, alert, host }) => {
+    async ({ destination, body, summary, tags, priority, tier, qitemId, revises, lateAnswer, alert, host, returnRoute }) => {
       const target = hostTarget(host);
       if ("content" in target) return target;
+      const recipient = lateAnswer ? personOf(access) : undefined;
+      if (lateAnswer && (!recipient || !options.principalSource || target.remote || !destination?.includes("@"))) {
+        const message = "A late answer needs your authenticated local connection's registered person and an explicit lead address (member@rig).";
+        return errorResult(message, "late_answer_refused", message);
+      }
       // The server's one receiver counts for this connection only when its grant reaches it. Then a refused destination
       // says how to reach it, so the assistant retries instead of telling the person the connection lacks access. It
       // never names the receiver.
@@ -1779,11 +2018,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         // Check scope before looking up the configured receiver: configuration never expands a grant or reveals
         // another rig's destination. An explicit destination continues through the existing path below.
         if (!scope?.destination(destination)) return outOfScope("Configured task destination");
-        // The receiver is exactly one seat this connection may address, and the item goes to that seat's actual session.
+        // The receiver is exactly one seat this connection may address, using its in-scope canonical or logical address.
         const at = destination.lastIndexOf("@");
         let seats: string[];
         try {
-          seats = await namedSeats(client, destination.slice(at + 1), destination.slice(0, at), (seat) => scope?.destination(seat) === true);
+          seats = await namedSeats(client, destination.slice(at + 1), destination.slice(0, at), (seat) => scope?.destination(seat) === true, access.external.peerSeats !== undefined);
         } catch { return unavailable(); }
         if (seats.length !== 1) return unavailable();
         destination = seats[0]!;
@@ -1805,7 +2044,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         let near: string[] = [];
         try {
           if (named !== "") {
-            const seats = await addressableSeats(client, rigName, (seat) => scope?.destination(seat) === true);
+            const seats = await addressableSeats(client, rigName, (seat) => scope?.destination(seat) === true, access.external.peerSeats !== undefined);
             reachable = seatsNamed(seats, named);
             if (reachable.length === 0) near = seatsWithMemberName(seats, named);
           }
@@ -1848,27 +2087,60 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       const id = qitemId ?? `qitem-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${randomBytes(8).toString("hex")}`;
       // The grant service's fair-use limit holds back new work only. A retry of a create that already landed isn't new
       // work: the daemon answers it from the stored row, so it goes through as before.
-      const throttle = access?.external?.throttle;
+      const delay = access?.newWorkRetryAfterMs;
+      const throttle = delay === undefined ? access?.external?.throttle
+        : delay > 0 ? { retryAfterSeconds: Math.min(600, Math.max(1, Math.ceil(delay / 1000))) } : undefined;
       if (throttle) {
         let landed: boolean | undefined = false;
         if (qitemId) {
           try {
-            const existing = await client.get(`/api/queue/${encodeURIComponent(qitemId)}`);
+            const existing = await hostGet(target, `/api/queue/${encodeURIComponent(qitemId)}`);
             landed = existing.status < 400 ? true : existing.status === 404 ? false : undefined;
           } catch { landed = undefined; }
         }
-        if (landed !== true) return fairUseRetryLater(id, throttle.retryAfterSeconds, landed === undefined);
+        if (landed !== true) return fairUseRetryLater(id, throttle.retryAfterSeconds, landed === undefined, delay !== undefined);
       }
       // With no seat, the task goes to its destination as from the unknown sender, with the note at the top of its body.
       const note = unknownSenderNote("task");
+      // Slice 15: the key of the conversation (Claude Code or Codex) that started this stdio server, on this host's daemon.
+      // A person's own conversation with one asks for an issued return route by default, so the team's questions about this
+      // work come back to it, where the openrig plugin's hooks find them under that key. That holds with or without a seat
+      // configured for its tools: with one, the seat stays the row's sender; with none, the issued address is the row's
+      // declared sender (claimed:v1), and the note says where the questions go instead of "no return address". A seat
+      // OpenRig launched (inManagedSeat, or a sender the client already resolved that isn't the configured seat) has its
+      // own delivery, and the hooks never read an issued address there, so it gets no such default. An explicit returnRoute always decides. With no key (another app, an HTTP connection, another
+      // host's daemon, or Codex without its session id in this server's env) nothing could read that address, so the create
+      // keeps its sender and the usual path for its questions.
+      const wantsKey = !access && !target.remote && (returnRoute === undefined
+        ? !inManagedSeat() && (await client.senderIdentity()).session === seatOf()
+        : returnRoute.trim() === "auto");
+      const key = wantsKey ? options.conversationKey?.() ?? null : null;
+      const route = returnRoute ?? (key ? "auto" : undefined);
+      const taskNote = note && route === "auto"
+        ? note.replace(/ There's no return address: it follows this by its task id\.\]$/, " Its team's questions come back to this conversation's issued return route.]") : note;
+      const sentTags = callerTags(tags, !!access?.external);
       try {
         const res = await hostPost(target, "/api/queue/create", {
-          qitemId: id, destinationSession: destination, body: note ? `${note}\n\n${lineage?.body ?? body}` : lineage?.body ?? body,
-          ...(note ? { sourceSession: unknownSender } : {}), summary, priority, tier,
-          tags: access?.external ? tags?.filter((tag) => !OPENRIG_PROVENANCE_TAG.test(tag)) : tags,
+          qitemId: id, destinationSession: destination, body: taskNote ? `${taskNote}\n\n${lineage?.body ?? body}` : lineage?.body ?? body,
+          ...(note && route !== "auto" ? { sourceSession: unknownSender } : {}), summary, priority, tier,
+          ...(route !== undefined ? { returnRoute: route } : {}),
+          tags: key && route === "auto" ? [...(sentTags ?? []), conversationKeyTag(key)] : sentTags,
           ...(alert ? { humanAlert: true } : {}),
           ...(lineage ? { chainOfRecord: lineage.chainOfRecord } : {}),
+          ...(recipient ? { lateAnswerRecipient: `${recipient}@external` } : {}),
         });
+        if (recipient && res.status >= 200 && res.status < 300) {
+          const binding = structured(structured(res.data).lateAnswer);
+          if (binding.recipient !== `${recipient}@external` || typeof binding.deliveryId !== "string" || !binding.deliveryId) {
+            const message = `The daemon did not confirm late-answer registration. The question may already exist under qitemId ${id}. Keep this id to follow up on the same question.`;
+            return errorResult(message, "late_answer_unconfirmed", message, { qitemId: id, status: res.status });
+          }
+        }
+        // The address OpenRig issued this stdio server's create on its own daemon: the team's questions about this work come
+        // there, and this conversation answers them as that address (ownConversationAddress), with or without a key.
+        const created = (res.status < 400 ? res.data ?? {} : {}) as { returnRoute?: unknown; returnRouteBasis?: unknown };
+        if (options.conversationKey && !access && !target.remote && !inManagedSeat() && typeof created.returnRoute === "string"
+          && (created.returnRouteBasis === "issued" || created.returnRouteBasis === "issued-actor")) issuedToThisServer.add(created.returnRoute);
         // An external caller reusing the id of an item it can't see learns only that the id is taken, never that item's
         // parties.
         const conflict = (res.data ?? {}) as { error?: unknown; existingSource?: unknown; existingDestination?: unknown };
@@ -1878,12 +2150,22 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         }
         // A create's return, a retry's stored row included, goes through the same external projection as show and list.
         const view = externalView(scope);
-        // An unknown sender has no return address, so it says how to follow the task.
-        const sent = note && res.status < 400 && res.data && typeof res.data === "object" ? { ...res, data: { ...res.data,
+        // An unknown sender with no return route has no return address, so it says how to follow the task.
+        const sent = note && route === undefined && res.status < 400 && res.data && typeof res.data === "object" ? { ...res, data: { ...res.data,
           unknownSender: { label: unknownSender, followUp: `No return address: read this task with rig_queue_show and qitemId ${id}${target.remote && target.name ? ` and host ${target.name}` : ""}.` } } } : res;
         // A seat whose roster entry says it takes no requests still gets the item, and the answer says so, on a retry too.
-        return mapResult(await withRequestsAdvisory(view && sent.status < 400 ? { ...sent, data: projectForExternal(sent.data, view) } : sent,
-          destination, target.remote), undefined, { structured: true });
+        const result = await withRequestsAdvisory(view && sent.status < 400 ? { ...sent, data: projectForExternal(sent.data, view) } : sent,
+          destination, target.remote);
+        // The daemon reports its atomic create decision; an older daemon's absent header proves neither outcome.
+        if (res.headers?.get("X-OpenRig-Queue-Created") === "0" && result.status < 400
+          && result.data && typeof result.data === "object" && !Array.isArray(result.data)) {
+          const row = result.data as Record<string, unknown>;
+          result.data = { ...row, advisories: [...(Array.isArray(row.advisories) ? row.advisories : []), {
+            code: "qitem_already_exists",
+            message: `qitemId ${id} named an existing row (state: ${typeof row.state === "string" ? row.state : "unknown"}); this call created nothing and scheduled no new wake.`,
+          }] };
+        }
+        return mapResult(result, undefined, { structured: true });
       } catch (err) {
         const failure = caught(err);
         const text = `${(err as Error).message} The outcome is unknown: check rig_queue_show with qitemId ${id}${target.remote && target.name ? ` and host ${target.name}` : ""} before retrying, and retry only with that same qitemId.`;
@@ -1904,6 +2186,19 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       }),
     },
     async ({ qitemId, host, waitSeconds }, ctx) => {
+      let recordStop: (() => Promise<DaemonResponse<unknown> | undefined>) | undefined;
+      const withFollowUpOnError = async (failure: TextResult): Promise<TextResult> => {
+        if (!recordStop) return failure;
+        const stop = await recordStop();
+        const followUp = stop && stop.status < 400 ? "recorded" : "unconfirmed";
+        return {
+          ...failure,
+          content: followUp === "unconfirmed"
+            ? [...failure.content, { type: "text", text: "The follow-up could not be confirmed." }]
+            : failure.content,
+          structuredContent: { ...failure.structuredContent, followUp },
+        };
+      };
       try {
         const target = hostTarget(host);
         if ("content" in target) return target;
@@ -1912,21 +2207,57 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         if (item.status >= 400) return mapResult(item);
         if (scope && !scope.item(item.data)) return outOfScope(`Item ${qitemId}`);
         let waited: unknown;
+        let followUp: "recorded" | "unconfirmed" | undefined;
+        const httpSignal = options.requestSignal;
+        const signal = httpSignal ? AbortSignal.any([ctx.mcpReq.signal, httpSignal]) : ctx.mcpReq.signal;
+        const question = structured(item.data);
+        const person = personOf(access);
+        if (waitSeconds && httpSignal && !target.remote && options.principalSource && !access?.readOnly && person
+          && structured(question.lateAnswer).recipient === `${person}@external` && question.sourceSession === seatOf()) {
+          let stopped: Promise<DaemonResponse<unknown> | undefined> | undefined;
+          const writeStop = async () => {
+            for (const delay of WAIT_STOP_RETRY_DELAYS_MS) {
+              if (delay) await sleep(delay);
+              const result = await hostPost(target, `/api/queue/${id}/wait-stopped`, { recipient: `${person}@external` },
+                { timeoutMs: WAIT_STOP_ATTEMPT_TIMEOUT_MS }).catch(() => undefined);
+              if (result && result.status < 500) return result;
+            }
+            return undefined;
+          };
+          recordStop = () => stopped ??= writeStop();
+          // The stop write must survive the canceled read and the loss of a response containing a ready answer.
+          const stopWait = recordStop;
+          const onStop = () => { void stopWait().then(result => {
+            if (!result || result.status >= 400) console.error("MCP queue wait ended without a confirmed follow-up record");
+          }); };
+          // The SDK also aborts its own request signal during normal handler teardown.
+          if (httpSignal.aborted) onStop();
+          else httpSignal.addEventListener("abort", onStop, { once: true });
+        }
         if (waitSeconds && ["pending", "in-progress"].includes(String(structured(item.data).state))) {
           // Scope is checked before parking and again after: the item may have changed parties while waiting.
           // Only this call gets a longer deadline; the client's ordinary five-second default stays intact.
           item = await hostGet(target, `/api/queue/${id}?waitSeconds=${waitSeconds}`, {
             timeoutMs: waitSeconds * 1000 + WAIT_FOR_IDLE_REQUEST_OVERHEAD_MS,
-            signal: options.requestSignal ? AbortSignal.any([ctx.mcpReq.signal, options.requestSignal]) : ctx.mcpReq.signal,
+            signal,
           });
-          if (item.status >= 400) return mapResult(item);
+          if (item.status >= 400) return withFollowUpOnError(mapResult(item));
           if (scope && !scope.item(item.data)) return outOfScope(`Item ${qitemId}`);
           const { waited: marker, ...row } = structured(item.data);
           waited = marker;
           item = { ...item, data: row };
         }
+        if (recordStop && structured(structured(item.data).lateAnswer).hasAnswer !== true) {
+          const stop = await recordStop();
+          followUp = stop && stop.status < 400 ? "recorded" : "unconfirmed";
+          if (stop && stop.status < 400) item = { ...item, data: { ...structured(item.data), lateAnswer: structured(stop.data).lateAnswer } };
+          if (waited) {
+            waited = { ...structured(waited), followUp };
+            followUp = undefined;
+          }
+        }
         const transitions = await hostGet(target, `/api/queue/${id}/transitions`);
-        if (transitions.status >= 400) return mapResult(transitions);
+        if (transitions.status >= 400) return withFollowUpOnError(mapResult(transitions));
         const row = (item.data ?? {}) as { state?: unknown; closureReason?: unknown; closureTarget?: unknown };
         const handedOn = row.state === "handed-off" || row.closureReason === "handed_off_to";
         const view = externalView(scope);
@@ -1937,9 +2268,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           ? labelActors({ item: projectForExternal(shownItem, view), transitions: Array.isArray(transitions.data) ? transitions.data.map((t) => projectForExternal(t, view)) : transitions.data },
             { seat: seatOf() ?? null, principal: access?.principal ?? null, grant: access?.external?.grant?.id ?? null })
           : { item: shownItem, transitions: transitions.data };
-        return mapResult({ status: 200, data: { ...data, ...(handedOn ? { successor } : {}), ...(waited ? { waited } : {}) } }, undefined, { structured: true });
+        return mapResult({ status: 200, data: { ...data, ...(handedOn ? { successor } : {}), ...(waited ? { waited } : {}), ...(followUp ? { followUp } : {}) } }, undefined, { structured: true });
       } catch (err) {
-        return caught(err);
+        return withFollowUpOnError(caught(err));
       }
     },
   );
@@ -2007,6 +2338,13 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         if (handedOffFrom) params.set("handedOffFrom", handedOffFrom);
         params.set("limit", String(limit ?? 100));
         const res = await hostGet(target, `/api/queue/list?${params.toString()}`);
+        // Keep pagination metadata beside the items without adding text to the JSON payload read by existing clients.
+        // A daemon that doesn't send a page marker leaves the result as it was.
+        const page = res.status < 400 ? queueListPage(res.headers) : null;
+        const paged = (result: TextResult): TextResult => !page || result.isError ? result : {
+          ...result,
+          structuredContent: { ...result.structuredContent, limit: page.limit, truncated: page.truncated },
+        };
         const ignored = res.status < 400 ? ignoredFilter(res.data, { since, handedOffFrom, tags }) : null;
         if (ignored) {
           const message = `The daemon didn't apply ${ignored}, so this list isn't filtered by it; it needs a newer daemon.`;
@@ -2016,17 +2354,18 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         if (scope && res.status < 400 && Array.isArray(res.data)) {
           const view = externalView(scope);
           const rows = res.data.filter((row) => scope.item(row)).map(withoutDaemonLinkedRows);
-          const result = mapResult({ ...res, data: view ? rows.map((row) => projectForExternal(row, view)) : rows }, undefined, { structured: true });
+          const result = paged(mapResult({ ...res, data: view ? rows.map((row) => projectForExternal(row, view)) : rows }, undefined, { structured: true }));
           // An external caller's empty inbox says so in a line its assistant can repeat, naming the team as the person
           // knows it. The rows keep their shape; the line rides beside them, only when nothing narrowed the list. The
           // default list holds open items only, so its empty answer says no open requests, never none at all.
           const inbox = access?.external && (owned || mine) && !destination && !source && !state && tags.length === 0 && !since && !handedOffFrom;
-          if (!inbox || rows.length > 0) return result;
+          // A cut page can't say that nothing is addressed to the caller.
+          if (!inbox || rows.length > 0 || page?.truncated) return result;
           const team = teamPhrase(rosterTeamName(rostersFolder(), sessionName!.split("@")[1] ?? "").name);
           const message = `No ${all ? "" : "open "}requests are addressed to you on ${team}.`;
           return { ...result, content: [...result.content, { type: "text", text: message }], structuredContent: { ...result.structuredContent, message } };
         }
-        return mapResult(res, undefined, { structured: true });
+        return paged(mapResult(res, undefined, { structured: true }));
       } catch (err) {
         return caught(err);
       }
@@ -2044,7 +2383,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       try {
         const denied = await itemOutOfScope(qitemId);
         if (denied) return denied;
-        const res = await client.post(`/api/queue/${encodeURIComponent(qitemId)}/claim`, {});
+        const res = await (await clientFor(qitemId)).post(`/api/queue/${encodeURIComponent(qitemId)}/claim`, {});
         // An external caller's claimed item goes through the same projection as show and list.
         const view = externalView(scope);
         return mapResult(view && res.status < 400 ? { ...res, data: projectForExternal(res.data, view) } : res, undefined, { structured: true });
@@ -2086,12 +2425,14 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const blocker = blockedOn?.startsWith("qitem-") ? await client.get(`/api/queue/${encodeURIComponent(blockedOn)}`) : null;
           if (!blocker || blocker.status >= 400 || !scope?.item(blocker.data)) return outOfScope(`Blocker ${blockedOn ?? "(none named)"}`);
         }
-        const res = await hostPost(target, `/api/queue/${encodeURIComponent(qitemId)}/update`, {
+        const res = await hostPost(host ? target : { ...target, client: await clientFor(qitemId) }, `/api/queue/${encodeURIComponent(qitemId)}/update`, {
           state, closureReason, closureTarget, summary, evidenceRef, blockedOn, wakeAfterSeconds, transitionNote: note, resolution, reopen,
         });
+        // A note on another host's item gets that daemon's advice; its commands run from here, so they carry the host.
+        const routed = target.remote && res.status < 400 ? { ...res, data: noteAdvisoriesForHost(res.data, target.name) } : res;
         // An external caller's updated item goes through the same projection as show and list.
         const view = externalView(scope);
-        return mapResult(view && res.status < 400 ? { ...res, data: projectForExternal(res.data, view) } : res, undefined, { structured: true });
+        return mapResult(view && routed.status < 400 ? { ...routed, data: projectForExternal(routed.data, view) } : routed, undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }
@@ -2177,10 +2518,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const why = options.unfilledSeat ? unfilledSeatText(options.unfilledSeat) : "OPENRIG_SESSION_NAME isn't set where it was configured";
           const message = `This server has no seat: ${why}, so it acts as no seat and never as another seat. Reads work. `
             + `Messages (rig_send), new tasks (rig_queue_create) and chat go through as the unknown sender ${unknownSender}, each `
-            + "with a note saying so: there's no return address, so follow a task by its qitemId with rig_queue_show. "
-            + "Claiming, updating, handing off or deciding a task, answering a question asked of a seat, and listing your own "
-            + "items (owned or mine) need this app's seat; reply to the team's questions as a message or a new task naming the "
-            + "question's qitemId. To act as this app's address on the team, such as cursor@my-team, the server needs "
+            + "with a note saying so. A task created with returnRoute auto gets an address of this conversation's own: the team's "
+            + "questions about it come there, and this server claims and answers them as that address. Without one there's no "
+            + "return address, so follow a task by its qitemId with rig_queue_show. Claiming, updating, handing off or deciding "
+            + "any other item, answering a question asked of a seat, and listing your own items (owned or mine) need this app's "
+            + "seat; reply to those questions as a message or a new task naming the question's qitemId. To act as this app's address on the team, such as cursor@my-team, the server needs "
             + "OPENRIG_SESSION_NAME: in Claude Code, set the plugin's OpenRig seat; in Codex, pass it with --env on codex mcp add. "
             + "VS Code, Copilot CLI and Cursor can't give a plugin's server a value: add your own rig mcp serve --front-door "
             + "server with OPENRIG_SESSION_NAME in its env and turn the plugin's openrig server off (in VS Code, give yours "
@@ -2236,7 +2578,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
             const message = "Pass a rig name or identifier as rigId.";
             return errorResult(message, "rig_required", message);
           }
-          const rigs = [...new Set(access.rigs)];
+          const rigs = [...new Set(externalRigNames(access, seatOf()))];
           if (rigs.length !== 1) return mapResult({ status: 200, data: { rigs,
             message: rigs.length ? "Choose one of this grant's rigs and pass its name as rigId." : "This grant names no rigs; ask the connection operator to check its scope." } }, undefined, { structured: true });
           rigId = rigs[0]!;
@@ -2260,6 +2602,23 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const inventory = Array.isArray(nodes.data) ? nodes.data as Array<{ logicalId?: string; canonicalSessionName?: string | null; hostSelfId?: string | null }> : [];
         // A node is a seat whether or not it has a session yet: its address derives from its logical id (pod.member).
         const logicalAddress = (logicalId: unknown) => typeof logicalId === "string" ? `${logicalId.replace(".", "-")}@${rigName}` : null;
+        const exactPeers = access?.external?.peerSeats !== undefined;
+        if (exactPeers) {
+          const selected: Array<Record<string, unknown>> = (view.seats as Array<Record<string, unknown>>).flatMap(seat => {
+            const address = logicalAddress(seat.logicalId);
+            const name = scope?.names?.(seat.session as string) ? seat.session : address && scope?.names?.(address) ? address : null;
+            return name ? [{ ...seat, session: name }] : [];
+          });
+          const ids = new Set(selected.map(seat => seat.logicalId));
+          const links = (value: unknown) => Array.isArray(value) ? value.filter(id => ids.has(id)) : [];
+          view.seats = selected.map(seat => ({ ...seat, reportsTo: links(seat.reportsTo), delegatesTo: links(seat.delegatesTo) }));
+          const lead = view.lead as { session: string; logicalId: string | null } | null;
+          if (lead) {
+            const visible = selected.find(seat => seat.logicalId === lead.logicalId || seat.session === lead.session);
+            view.lead = visible ? { ...lead, session: visible.session } : null;
+            if (!visible) view.leadNote = "The rig's lead is outside this connection's peer scope.";
+          }
+        }
         const nodeSeats = new Set(inventory.flatMap((seat) => [seat.canonicalSessionName, logicalAddress(seat.logicalId)])
           .filter((name): name is string => typeof name === "string"));
         // An external caller's own seat, under any name it's matched by: its session's name or its logical address, the
@@ -2298,7 +2657,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const note = hosted.note ? { hostedMembersNote: hosted.note } : {};
         // A declared entry point names the lead only where the daemon names no single lead; a lead it names always wins.
         // One per seat (either of its names) and team: the same seat declaring two teams is two declarations.
-        const resolved = (hosted.declaredLeads ?? []).map((d) => ({ ...d, logicalId: inventory.find((seat) =>
+        const resolved = (hosted.declaredLeads ?? []).filter(d => !exactPeers || scope?.names?.(d.session)).map((d) => ({ ...d, logicalId: inventory.find((seat) =>
           seat.canonicalSessionName === d.session || logicalAddress(seat.logicalId) === d.session)?.logicalId ?? null }));
         const declaredSeat = (d: { session: string; logicalId: string | null }) => d.logicalId ?? d.session;
         const led = declaredLead(view, resolved.filter((d, i) =>
@@ -2319,7 +2678,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const { activity: _activity, sessionStatus: _status, ...identity } = merged;
           return identity;
         });
-        const hostedMembers = hosted.members.map((member) => {
+        const hostedMembers = hosted.members.filter(member => !exactPeers || scope?.names?.(member.session)).map((member) => {
           if (!ownNames.has(member.session)) return member;
           const { activity: _activity, ...identity } = member;
           return identity;
@@ -2561,13 +2920,13 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_question_answer")) server.registerTool(
     "rig_question_answer",
     {
-      description: "Submit the person's answer to a question rig_question_list showed them: only what they explicitly told you, never your own choice. Name the revision you showed them, and give either the options they chose (one per question) or exactly what they typed, with no label or words of your own. It's recorded as their answer, given through this connection, and the team's work continues. After an uncertain result, send the same call again: it confirms or finishes what was recorded.",
+      description: "Submit the person's answer to a question rig_question_list showed them: only what they explicitly told you, never your own choice. Name the revision you showed them, and give either the options they chose (one per question) or exactly what they typed, with no label or words of your own. It's recorded as their answer, given through this connection, and the team's work continues. Their typed words answer one part of a question with several parts (the first still unanswered); the question stays open until every part has an answer. After an uncertain result, send the same call again: it confirms or finishes what was recorded.",
       inputSchema: z.object({
         qitemId: z.string().describe("The question's qitemId, from rig_question_list"),
         revision: z.string().describe("The revision rig_question_list gave for the question you showed the person"),
         choices: z.array(z.object({ questionId: z.string(), optionId: z.string() })).min(1).max(4).optional()
           .describe("The options the person chose, one per question"),
-        words: z.string().min(1).optional().describe("Exactly what the person typed, when they answered in their own words"),
+        words: z.string().min(1).optional().describe("Exactly what the person typed, when they answered in their own words. On a question with several parts it answers the first part still unanswered only"),
       }),
       annotations: DESTRUCTIVE,
     },
@@ -2802,7 +3161,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       }
       try {
         return mapResult(await withRequestsAdvisory(await hostPost(target, `/api/queue/${encodeURIComponent(qitemId)}/handoff`, {
-          toSession: to, body, transitionNote: note, summary, tags, priority, evidenceRef,
+          // The new item keeps the work's return route, so a conversation's key is no caller's to give it.
+          toSession: to, body, transitionNote: note, summary, tags: callerTags(tags, !!access?.external), priority, evidenceRef,
         }), to, target.remote), undefined, { structured: true });
       } catch (err) {
         const failure = caught(err);
@@ -2828,6 +3188,35 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const denied = await itemOutOfScope(qitemId, "owner");
         if (denied) return denied;
         return mapResult(await client.post(`/api/queue/${encodeURIComponent(qitemId)}/unclaim`, { reason }), undefined, { structured: true });
+      } catch (err) {
+        return caught(err);
+      }
+    },
+  );
+
+  // 37. rig_seat_decide_permission — answer a seat's permission ask, the route `rig seat decide-permission` uses
+  if (offered("rig_seat_decide_permission")) server.registerTool(
+    "rig_seat_decide_permission",
+    {
+      description: "Answer a seat's permission ask (qitem-runner-permission-…) with one of the options it offers, as rig seat decide-permission does. Show your person the exact action first. A plain yes or no is their own answer: set relay and pass their exact words in personSaid; it's recorded as relayed by you, unconfirmed, since OpenRig didn't get it from them. For their words or a condition, decide whether this exact action meets them, with reason and personSaid. That includes a standing instruction they gave earlier (\"don't ask me about the tests\") that clearly covers this exact action: decide it under those words without asking again, quoting them in personSaid, and tell them what you decided. With no seat, the decision names this conversation's own address when the ask is addressed to it. An ask already answered, ended in the seat's terminal, or stale comes back as it is, and nothing is decided. A reply with native.notReached is recorded but hasn't reached the seat's prompt (its hook isn't reading the ask): tell your person what it says.",
+      inputSchema: z.object({
+        askId: z.string().describe("The ask's id (qitem-runner-permission-…)"),
+        option: z.string().describe("One of the ask's options, by its id: allow or deny for a seat's own Claude Code prompt"),
+        relay: z.boolean().optional().describe("A seat's own prompt only: the person chose this option themselves and you pass it on exactly; recorded as relayed by you, not your decision, and unconfirmed"),
+        personSaid: z.string().optional().describe("The person's own words, exactly as they gave them, recorded as your report of what they said"),
+        reason: z.string().optional().describe("Why, recorded with the decision (say what the person meant)"),
+      }),
+      annotations: DESTRUCTIVE,
+    },
+    async ({ askId, option, relay, personSaid, reason }) => {
+      try {
+        const denied = await itemOutOfScope(askId);
+        if (denied) return denied;
+        // A conversation with no seat answers its own ask as the address it was issued, not as someone outside a seat.
+        const decider = await clientFor(askId);
+        return mapResult(await decider.post(`/api/activity/permission-requests/${encodeURIComponent(askId)}/decide`, {
+          optionId: option, reason: reason ?? "", ...(personSaid !== undefined ? { personSaid } : {}), ...(relay ? { relay: true } : {}),
+        }), undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }

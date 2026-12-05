@@ -32,6 +32,8 @@ import { workflowSpecJsonSchema } from "../src/db/migrations/050_workflow_spec_j
 import { workflowResumeSchema } from "../src/db/migrations/051_workflow_resume.js";
 import { workflowInstanceBoundRigSchema } from "../src/db/migrations/052_workflow_instance_bound_rig.js";
 import { workflowInstanceScopeSchema } from "../src/db/migrations/110_workflow_instance_scope.js";
+import { workflowRunTitleSchema } from "../src/db/migrations/194_workflow_run_title.js";
+import { workflowLifecycleParallelSchema } from "../src/db/migrations/079_workflow_lifecycle_parallel.js";
 
 const SPEC = `workflow:
   id: routes-fixture
@@ -104,6 +106,29 @@ describe("workflow routes (PL-004 Phase D)", () => {
   afterEach(() => {
     db.close();
     rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("normalizes titles without preventing starts and reports what was stored", async () => {
+    migrate(db, [queueItemSummarySchema, workflowRunTitleSchema]);
+    const queueRepo = new QueueRepository(db, bus, { validateRig: () => true });
+    queueRepo.attachOutbox(new OutboxHandler(db));
+    runtime = new WorkflowRuntime({ db, eventBus: bus, queueRepo });
+    app = buildApp({ eventBus: bus, runtime });
+    const request = (runTitle: unknown) => app.request("/api/workflow/instantiate", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ specPath, rootObjective: "full objective", createdBySession: "ops@rig", runTitle }),
+    });
+    for (const [input, expected] of [["", null], ["  ", null], ["two\nlines\u009fhere", "two lines here"], ["x".repeat(121), "x".repeat(120)], [123, null], ["  Release  ", "Release"]] as const) {
+      const response = await request(input);
+      expect(response.status).toBe(201);
+      const result = await response.json();
+      expect(result.instance.runTitle).toBe(expected);
+      expect(queueRepo.getById(result.entryQitemId)?.summary).toBe(expected ? `${expected} — produce` : null);
+      expect(result.advisories).toEqual(expect.arrayContaining([expect.stringContaining(expected ? JSON.stringify(expected) : "untitled")]));
+      expect(result.scopeIgnored).toBeUndefined();
+    }
+    const unchanged = await request("Release");
+    expect((await unchanged.json()).advisories ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("title normalized")]));
   });
 
   it("POST /validate returns ok=true for a valid spec", async () => {
@@ -789,6 +814,55 @@ describe("workflow routes — FAC-1 bound-rig HTTP status mapping (guard blocker
   function post(path: string, body: unknown): Promise<Response> {
     return app.request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   }
+
+  it("POST /project reports an ambiguous next owner as input error without changing the packet or workflow", async () => {
+    // The shared core fixture omits frontier tables; the runtime snapshots their presence at construction.
+    migrate(db, [workflowLifecycleParallelSchema]);
+    const queueRepo = new QueueRepository(db, bus, { validateRig: () => true });
+    queueRepo.attachOutbox(new OutboxHandler(db));
+    runtime = new WorkflowRuntime({ db, eventBus: bus, queueRepo });
+    app = buildApp({ eventBus: bus, runtime });
+    const specPath = writeSpec("branching.yaml", `workflow:
+  id: branching-route
+  version: 1
+  entry: {role: producer}
+  roles:
+    producer: {preferred_targets: [producer@rig]}
+    reviewer: {preferred_targets: [reviewer@rig]}
+  steps:
+    - id: produce
+      actor_role: producer
+      depends_on: []
+      allowed_exits: [handoff]
+    - id: review_a
+      actor_role: reviewer
+      depends_on: [produce]
+      allowed_exits: [done]
+    - id: review_b
+      actor_role: reviewer
+      depends_on: [produce]
+      allowed_exits: [done]
+`);
+    const create = await post("/api/workflow/instantiate", { specPath, rootObjective: "x", createdBySession: "ops@rig" });
+    const created = await create.json();
+    expect(create.status, JSON.stringify(created)).toBe(201);
+    const input = { instanceId: created.instance.instanceId, currentPacketId: created.entryQitemId,
+      exit: "handoff", actorSession: "producer@rig" };
+    const beforePacket = db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(created.entryQitemId);
+    const beforeInstance = db.prepare("SELECT * FROM workflow_instances WHERE instance_id = ?").get(input.instanceId);
+    const beforeCount = db.prepare("SELECT COUNT(*) AS count FROM queue_items").get();
+    const res = await post("/api/workflow/project", { ...input, nextOwnerSession: "other@rig" });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "next_owner_ambiguous", stepIds: ["review_a", "review_b"], nextOwnerSession: "other@rig" });
+    expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(created.entryQitemId)).toEqual(beforePacket);
+    expect(db.prepare("SELECT * FROM workflow_instances WHERE instance_id = ?").get(input.instanceId)).toEqual(beforeInstance);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM queue_items").get()).toEqual(beforeCount);
+    expect(runtime.trailLog.listForInstance(input.instanceId)).toEqual([]);
+    // Omitting the ambiguous override still advances both configured successors.
+    const advance = await post("/api/workflow/project", input);
+    expect(advance.status).toBe(200);
+    expect(await advance.json()).toMatchObject({ nextStepIds: ["review_a", "review_b"] });
+  });
 
   it("POST /instantiate: explicit --rig unknown → 400 bound_rig_unknown + structured details, no instance row (arch-ruling public contract)", async () => {
     const before = db.prepare(`SELECT COUNT(*) c FROM workflow_instances`).get() as { c: number };

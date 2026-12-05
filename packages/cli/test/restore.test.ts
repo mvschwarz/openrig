@@ -73,7 +73,7 @@ describe("Restore CLI (L3)", () => {
       res.writeHead(404);
       res.end();
     });
-    await new Promise<void>((resolve) => { server.listen(0, resolve); });
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
     port = (server.address() as { port: number }).port;
   });
 
@@ -131,6 +131,21 @@ describe("Restore CLI (L3)", () => {
 
     expect(errLogs.join("\n")).toMatch(/not found/i);
     expect(exitCode).toBe(1);
+  });
+
+  it.each([false, true])("all-drained status retains its verdict and JSON=%s, with one agent explanation", async json => {
+    const keptDown = [{ nodeId: "n-agent", logicalId: "worker-s1", reason: "drained pool agent, not started" }];
+    const warning = "Restore: nothing to launch: worker-s1 is a drained seat pool agent, kept down until the pool brings it back.";
+    routeResponse = { status: 200, body: { ok: true, attemptId: 42, intendedRoster: [{ logicalId: "worker-s1" }],
+      originalResult: { rigResult: "fully_restored", nodes: [], keptDown, warnings: [warning] },
+      currentIntendedSetVerdict: "fully_restored", unresolvedIntendedSeats: [] } };
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "restore", "status", "42", "--rig", "rig-1", ...(json ? ["--json"] : [])]));
+    expect(exitCode).toBeUndefined();
+    if (json) expect(JSON.parse(logs.join("\n")).originalResult.keptDown).toEqual(keptDown);
+    else {
+      expect(logs.join("\n").match(/worker-s1/g)).toHaveLength(1);
+      expect(logs.join("\n")).toContain("unresolved: 0");
+    }
   });
 
   it("#729: restore status renders the original and current intended-set verdicts", async () => {

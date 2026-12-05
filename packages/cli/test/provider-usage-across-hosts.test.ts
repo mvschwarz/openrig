@@ -218,10 +218,14 @@ describe("rig provider status --all-hosts", () => {
 
 describe("round 2 through the CLI", () => {
   // Nine registry entries for one host whose status and settings each answer after 4.5 s: four at a time, the view
-  // needs about 27 s, past the CLI's 20 s wait. The daemon answers at its 15 s deadline with what it has.
+  // needs about 27 s, past the CLI's 20 s wait. The daemon answers at its 15 s deadline with what it has. Each read must
+  // succeed slowly, as described, rather than meet the hub's own 5 s read timeout half a second later on a slow runner:
+  // a read that times out frees its slot early and lets a fifth host finish inside the deadline. So the hub here allows
+  // each read 10 s; the view's 15 s deadline, which these cases judge, is the shipped one.
   async function nineSlowEntries(): Promise<UsageHost> {
     const slow = await host("slow", { usageWindows: false, slowReadMs: 4_500 });
-    return host("hub", { registry: Array.from({ length: 9 }, (_, i) => slow.entry({ id: `slow${i + 1}` } as never)) });
+    return host("hub", { registry: Array.from({ length: 9 }, (_, i) => slow.entry({ id: `slow${i + 1}` } as never)),
+      routes: { usageAcrossHosts: { now: () => NOW, readTimeoutMs: 10_000 } } });
   }
 
   it("a registry larger than the view's deadline allows: a partial view naming the late hosts, exit 0", async () => {

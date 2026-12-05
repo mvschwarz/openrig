@@ -36,8 +36,16 @@ export const READ_THROUGH_TIMEOUT_MS = 5_000;
 // `/*` matches one-or-more tail segments. v1 = the MVP read screens
 // (topology / project / library / dashboard-ps) exactly.
 //
-// DELIBERATE EXCLUSIONS (recorded, not oversights): /api/queue/* (queue is
-// the MH-3 lane — MH-1's queue-negative boundary, read included for now);
+// Queue reads: a paired seat's queue (the list, with its filters and page
+// marker) and one row (the detail a row view and a decision action read).
+// The other single-segment queue GETs share the row's one-segment shape, so
+// READ_THROUGH_EXCLUDED names them and they stay refused (live streams,
+// identity and the operator views). GET /api/queue/attention-aggregate
+// bypasses this middleware because its handler selects its host.
+//
+// DELIBERATE EXCLUSIONS (recorded, not oversights): the queue GETs named in
+// READ_THROUGH_EXCLUDED, and deeper queue reads (transitions, lineage,
+// inbox/outbox, staged pulls);
 // /api/files/* (local FS discovery; the twin derives remote missions from
 // the host-keyed slice list instead); /api/slices/:name/proof-asset/*
 // (binary — the raw transport is text-only by design);
@@ -58,6 +66,8 @@ export const READ_THROUGH_ALLOWLIST = [
   // must stay REFUSED — pinned by named negatives.
   "/api/rigs/:rigId/nodes/:logicalId",
   "/api/ps",
+  // A paired machine's CPU, memory and storage: the measurements `rig ps --resources --host` already reads.
+  "/api/ps/resources",
   "/api/slices",
   "/api/slices/:name",
   "/api/slices/:name/doc/*",
@@ -68,10 +78,37 @@ export const READ_THROUGH_ALLOWLIST = [
   // target keep its origin host — the detail read crosses the edge with the
   // same GET discipline as the reads above (origin shape stays the law).
   "/api/scopes/slice",
+  "/api/queue/open-human-updates",
+  // A paired machine's queue: the selected seat's list and one of its rows. An action on a listed row keeps
+  // its host through the mission-control forward.
+  "/api/queue/list",
+  "/api/queue/:qitemId",
+  // Talk: a paired seat's answer is its terminal transcript, read on its own machine (the read `rig transcript --host`
+  // already makes). Only the tail: the grep sibling stays local.
+  "/api/transcripts/:session/tail",
 ] as const;
+
+/** Exact paths an allowlist pattern's `:seg` would otherwise match: the queue router's other single-segment GETs. A
+ *  test reads the router's source so a new one can't forward by accident. */
+export const READ_THROUGH_EXCLUDED = [
+  "/api/queue/whoami",
+  "/api/queue/attention-aggregate",
+  "/api/queue/human-updates",
+  "/api/queue/overdue",
+  "/api/queue/hosted-members",
+  "/api/queue/undelivered",
+  "/api/queue/recent-transitions",
+  "/api/queue/watch",
+  "/api/queue/sse",
+] as const;
+
+/** Origin response headers a forwarded read keeps: the queue list's page marker (the limit applied, and whether more
+ *  rows matched), which the CLI and MCP read to say a list was cut. */
+export const READ_THROUGH_RESPONSE_HEADERS = ["X-OpenRig-Limit", "X-OpenRig-Truncated"] as const;
 
 export function isReadThroughPath(path: string): boolean {
   const parts = path.split("/").filter((s) => s !== "");
+  if ((READ_THROUGH_EXCLUDED as readonly string[]).includes(`/${parts.join("/")}`)) return false;
   return READ_THROUGH_ALLOWLIST.some((pattern) => {
     const pat = pattern.split("/").filter((s) => s !== "");
     const tailWild = pat[pat.length - 1] === "*";
@@ -89,6 +126,13 @@ const MH3_BOUNDARY_MESSAGE =
  *  passes everything else through untouched. */
 export function hostReadThrough() {
   return async (c: Context, next: Next) => {
+    // This handler selects its target before aggregation. Raw forwarding would
+    // strip host and make the origin aggregate its subscriptions instead.
+    if (c.req.method === "GET" && c.req.path === "/api/queue/attention-aggregate") return next();
+    // A terminal socket on a registered machine: its handler relays to that machine's own terminal socket
+    // (remote-terminal.ts). Only the upgrade: a plain GET on a terminal path with a remote host stays refused below.
+    if (c.req.method === "GET" && /^\/api\/terminal\/[^/]+$/.test(c.req.path)
+      && c.req.header("upgrade")?.toLowerCase() === "websocket") return next();
     const hostParam = c.req.query("host");
     // local / absent host param short-circuits to the existing handler. 51-09
     // incr 2: the daemon's OWN self-host id resolves home too (a distinct
@@ -143,12 +187,14 @@ export function hostReadThrough() {
     const res = await remoteRawRequest(resolved.host, forwardPath, {
       timeoutMs: READ_THROUGH_TIMEOUT_MS,
       fetchImpl,
+      passHeaders: READ_THROUGH_RESPONSE_HEADERS,
     });
     if (res.ok) {
       // Arch P3: the origin ANSWERED — its status/content-type/body ARE the
-      // answer, passed through untouched (its own 404/500 included). Edge
-      // taxonomy errors below are only for the forward itself failing.
-      return c.body(res.bodyText, res.status as never, { "Content-Type": res.contentType });
+      // answer, passed through untouched (its own 404/500 included), with the
+      // named page-marker headers. Edge taxonomy errors below are only for the
+      // forward itself failing.
+      return c.body(res.bodyText, res.status as never, { ...res.headers, "Content-Type": res.contentType });
     }
     switch (res.kind) {
       case "bearer":

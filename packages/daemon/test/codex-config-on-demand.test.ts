@@ -1,3 +1,4 @@
+import { closeComposedDaemon } from "./helpers/close-composed-daemon.js";
 // Run in CI's clean HOME, without provider credentials. Every executable below is a fixture.
 // The Codex config.toml is the user's file: a daemon touches it only when it has or launches a Codex seat.
 import { afterEach, expect, it, vi } from "vitest";
@@ -41,13 +42,13 @@ it("a daemon with no Codex seat leaves an existing config.toml byte-identical", 
     expect(daemon.db.prepare("SELECT count(*) AS n FROM nodes WHERE runtime = 'codex'").get()).toEqual({ n: 0 });
     expect(fs.readFileSync(f.config, "utf8")).toBe(USER_CONFIG);
     expect(fs.statSync(f.config).mtimeMs).toBe(before);
-  } finally { daemon.db.close(); }
+  } finally { await closeComposedDaemon(daemon); }
 }, 60000);
 
 it("a daemon with no Codex seat does not create config.toml", async () => {
   const f = fixture();
   const daemon = await startDaemon(f);
-  try { expect(fs.existsSync(f.config)).toBe(false); } finally { daemon.db.close(); }
+  try { expect(fs.existsSync(f.config)).toBe(false); } finally { await closeComposedDaemon(daemon); }
 }, 60000);
 
 it("a daemon with no Codex seat and hooks enabled leaves a block an earlier daemon wrote as it was", async () => {
@@ -56,7 +57,7 @@ it("a daemon with no Codex seat and hooks enabled leaves a block an earlier daem
   const written = fs.readFileSync(f.config);
   expect(written.toString()).toContain(HOOKS_BLOCK);
   const daemon = await startDaemon(f);
-  try { expect(fs.readFileSync(f.config)).toEqual(written); } finally { daemon.db.close(); }
+  try { expect(fs.readFileSync(f.config)).toEqual(written); } finally { await closeComposedDaemon(daemon); }
 }, 60000);
 
 it("a daemon with no Codex seat and hooks disabled strips a stale managed block at boot", async () => {
@@ -69,7 +70,7 @@ it("a daemon with no Codex seat and hooks disabled strips a stale managed block 
     const text = fs.readFileSync(f.config, "utf8");
     expect(text).not.toContain(HOOKS_BLOCK);
     expect(text).toContain(USER_CONFIG);
-  } finally { daemon.db.close(); }
+  } finally { await closeComposedDaemon(daemon); }
 }, 60000);
 
 it("a daemon with no Codex seat and hooks disabled leaves a config without the block byte-identical, or absent", async () => {
@@ -79,10 +80,10 @@ it("a daemon with no Codex seat and hooks disabled leaves a config without the b
   try {
     expect(fs.readFileSync(f.config, "utf8")).toBe(USER_CONFIG);
     expect(fs.statSync(f.config).mtimeMs).toBe(before);
-  } finally { daemon.db.close(); }
+  } finally { await closeComposedDaemon(daemon); }
   const g = fixture();
   const other = await startDaemon(g, false);
-  try { expect(fs.existsSync(g.config)).toBe(false); } finally { other.db.close(); }
+  try { expect(fs.existsSync(g.config)).toBe(false); } finally { await closeComposedDaemon(other); }
 }, 60000);
 
 it("a daemon with a selected Codex seat installs its plugin while retaining inline activity hooks", async () => {
@@ -92,7 +93,7 @@ it("a daemon with a selected Codex seat installs its plugin while retaining inli
   first.db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES ('node-1', 'rig-1', 'dev.impl', 'codex')").run();
   first.db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'codex')")
     .run("node-1", JSON.stringify([{ category: "plugin", absolutePath: path.join(f.env.OPENRIG_HOME, "plugins", "openrig-core") }]));
-  first.db.close();
+  await closeComposedDaemon(first);
   expect(fs.readFileSync(f.config, "utf8")).toBe(USER_CONFIG);
   const second = await startDaemon(f);
   try {
@@ -103,7 +104,7 @@ it("a daemon with a selected Codex seat installs its plugin while retaining inli
     const calls = fs.existsSync(f.calls) ? fs.readFileSync(f.calls, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]) : [];
     expect(calls.filter((args) => args[0] === "plugin").map(args => args.slice(0,2))).toEqual([["plugin", "marketplace"], ["plugin", "add"]]);
     // The stub records native calls only; it does not emulate Codex's cache/config writes.
-  } finally { second.db.close(); }
+  } finally { await closeComposedDaemon(second); }
 }, 60000);
 
 it("a legacy Codex restore on a daemon with no Codex seat ensures the hooks block and trust before it resumes", async () => {
@@ -117,7 +118,7 @@ it("a legacy Codex restore on a daemon with no Codex seat ensures the hooks bloc
     expect(text).toContain(USER_CONFIG);
     expect(text).toContain(HOOKS_BLOCK);
     expect(text).toContain("trusted_hash");
-  } finally { daemon.db.close(); }
+  } finally { await closeComposedDaemon(daemon); }
 }, 60000);
 
 it("a legacy Codex resume that cannot resume does not touch the config", async () => {
@@ -126,7 +127,7 @@ it("a legacy Codex resume that cannot resume does not touch the config", async (
   try {
     expect((await (daemon.deps.restoreOrchestrator as any).codexResume.resume("seat@rig", "codex_id", null, f.cwd)).code).toBe("no_resume");
     expect(fs.readFileSync(f.config, "utf8")).toBe(USER_CONFIG);
-  } finally { daemon.db.close(); }
+  } finally { await closeComposedDaemon(daemon); }
 }, 60000);
 
 function launchableAdapter(f: ReturnType<typeof fixture>, hooksEnabled: boolean) {

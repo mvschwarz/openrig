@@ -86,7 +86,6 @@ describe("the rigs skill installed globally", () => {
     vi.stubEnv("OPENRIG_HOME", root);
     vi.stubEnv("OPENRIG_NO_KERNEL", "1");
     vi.spyOn(os, "homedir").mockReturnValue(root);
-    vi.spyOn(PluginVendorService.prototype, "attemptAutoFetch").mockResolvedValue();
 
     const { db } = await createDaemon({ dbPath: ":memory:", tmuxExec: async () => "", cmuxFactory: async () => { throw new Error("inert fixture"); } });
     try {

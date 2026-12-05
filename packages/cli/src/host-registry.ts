@@ -77,6 +77,12 @@ export interface SshHostEntry {
   transport: "ssh";
   target: string;
   user?: string;
+  /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `target`. */
+  queue_delivery?: "pull";
+  /** #3269: `rig queue pull` on this side pulls the queue rows the host at `target` staged for this one. */
+  queue_pull?: true;
+  /** #3269: the receiver name this side pulls as on that host (default: this host's self id). Needs queue_pull. */
+  queue_pull_as?: string;
   notes?: string;
 }
 
@@ -88,13 +94,31 @@ export interface HttpHostEntry {
   url: string;
   bearer_env?: string;
   bearer_file?: string;
+  /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
+  queue_delivery?: "pull";
   notes?: string;
 }
 
 export type HostEntry = SshHostEntry | HttpHostEntry;
 
+/** A host that receives queue rows by pulling them (#3269): no address, because it is never called. */
+export interface PullReceiverEntry {
+  id: string;
+  /** The observed self-id of the receiving host (the join key). See SshHostEntry.hostId. */
+  hostId?: string;
+  queue_delivery: "pull";
+  notes?: string;
+}
+
+/** Any entry hosts.yaml holds: a transport entry or an address-less pull receiver. */
+export type RegistryEntry = HostEntry | PullReceiverEntry;
+
 export interface HostRegistry {
   hosts: HostEntry[];
+  /** #3269: address-less `queue_delivery: pull` entries, in file order. Kept out of `hosts` so no
+   *  transport consumer ever sees an entry it cannot call. The validator always sets it; optional so
+   *  a registry literal of transport entries alone still type-checks. */
+  pullReceivers?: PullReceiverEntry[];
 }
 
 export type HostRegistryLoadResult =
@@ -123,6 +147,12 @@ export const RESERVED_HOST_IDS = new Set(["kernel", "host", "local", ...VIRTUAL_
 
 const KNOWN_TRANSPORTS = new Set(["ssh", "http"]);
 
+/** #3269: the address keys a pull receiver refuses: it is never called, so an address belongs on an ssh or http entry. */
+const PULL_RECEIVER_ADDRESS_FIELDS = ["target", "url", "user", "bearer_env", "bearer_file"] as const;
+
+/** #3269: the pull runs over ssh, so only an ssh entry may opt into pulling from its host. */
+const SSH_ONLY_QUEUE_FIELDS = ["queue_pull", "queue_pull_as"] as const;
+
 export function defaultHostRegistryPath(): string {
   return getDefaultOpenRigPath("hosts.yaml");
 }
@@ -136,6 +166,12 @@ export function defaultHostRegistryPath(): string {
  *         target: remote-dev.local
  *         user: your-username  # optional
  *         notes: "Tart VM"     # optional
+ *       - id: laptop           # #3269: a pull receiver (no transport, no address)
+ *         queue_delivery: pull
+ *
+ * #3269 queue delivery by pull: `queue_delivery: pull` on any entry stages that
+ * host's queue rows here for it to pull; `queue_pull: true` (+ optional
+ * `queue_pull_as`) on an ssh entry makes `rig queue pull` fetch from that host.
  *
  * Operator-managed; v0 does NOT auto-write or auto-modify this file. A missing
  * file returns a clear error pointing at the canonical path.
@@ -144,7 +180,7 @@ export function loadHostRegistry(path: string = defaultHostRegistryPath()): Host
   if (!existsSync(path)) {
     return {
       ok: false,
-      error: `host registry not found at ${path}. Create it with a 'hosts:' array; transport: ssh (target + user) or http (url; optional bearer_env or bearer_file — omit both for a tokenless daemon).`,
+      error: `host registry not found at ${path}. Create it with a 'hosts:' array; transport: ssh (target + user) or http (url; optional bearer_env or bearer_file — omit both for a tokenless daemon), or no transport with queue_delivery: pull for a host that receives queue rows by pull.`,
     };
   }
   let raw: string;
@@ -174,6 +210,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
 
   const seenIds = new Set<string>();
   const validated: HostEntry[] = [];
+  const pullReceivers: PullReceiverEntry[] = [];
   for (let i = 0; i < hosts.length; i++) {
     const raw = hosts[i];
     const prefix = `host registry at ${sourcePath}: hosts[${i}]`;
@@ -204,11 +241,18 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       };
     }
     seenIds.add(id);
+    // #3269: `queue_delivery: pull` stages this host's queue rows here for it to pull. With no
+    // transport the entry is a pull receiver: no address, because nothing ever calls it.
+    const queueDelivery = entry["queue_delivery"];
+    if (queueDelivery !== undefined && queueDelivery !== "pull") {
+      return { ok: false, error: `${prefix}.queue_delivery: optional, but if present must be "pull" (got ${JSON.stringify(queueDelivery)})` };
+    }
     const transport = entry["transport"];
-    if (typeof transport !== "string" || !KNOWN_TRANSPORTS.has(transport)) {
+    const isPullReceiver = transport === undefined && queueDelivery === "pull";
+    if (!isPullReceiver && (typeof transport !== "string" || !KNOWN_TRANSPORTS.has(transport))) {
       return {
         ok: false,
-        error: `${prefix}.transport: must be one of ${[...KNOWN_TRANSPORTS].sort().join(", ")} (got ${JSON.stringify(transport)})`,
+        error: `${prefix}.transport: must be one of ${[...KNOWN_TRANSPORTS].sort().join(", ")} (got ${JSON.stringify(transport)})${transport === undefined ? "; a host that receives queue rows by pull has no transport and sets queue_delivery: pull instead" : ""}`,
       };
     }
     const notes = entry["notes"];
@@ -236,7 +280,28 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
     }
 
-    if (transport === "ssh") {
+    if (isPullReceiver) {
+      for (const key of PULL_RECEIVER_ADDRESS_FIELDS) {
+        if (entry[key] !== undefined) {
+          return { ok: false, error: `${prefix}.${key}: a pull receiver (queue_delivery: pull, no transport) has no address, because it is never called. An address belongs on an ssh or http entry.` };
+        }
+      }
+    }
+    if (transport !== "ssh") {
+      for (const key of SSH_ONLY_QUEUE_FIELDS) {
+        if (entry[key] !== undefined) {
+          return { ok: false, error: `${prefix}.${key}: only an ssh entry can pull queue rows from its host (the pull runs over ssh)` };
+        }
+      }
+    }
+    if (isPullReceiver) {
+      pullReceivers.push({
+        id,
+        ...(hostId !== undefined ? { hostId: hostId as string } : {}),
+        queue_delivery: "pull",
+        ...(notes !== undefined ? { notes: notes as string } : {}),
+      });
+    } else if (transport === "ssh") {
       const target = entry["target"];
       if (typeof target !== "string" || target.trim() === "") {
         return { ok: false, error: `${prefix}.target: required non-empty string (an ssh target)` };
@@ -245,12 +310,42 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (user !== undefined && (typeof user !== "string" || user.trim() === "")) {
         return { ok: false, error: `${prefix}.user: optional, but if present must be a non-empty string` };
       }
+      // `queue_pull: false` says the same as no key, so it is dropped rather than written back.
+      const queuePull = entry["queue_pull"];
+      if (queuePull !== undefined && typeof queuePull !== "boolean") {
+        return { ok: false, error: `${prefix}.queue_pull: optional, but if present must be true or false` };
+      }
+      // queue_pull_as names this host on the sender, so it earns the same rules as a host id.
+      const queuePullAs = entry["queue_pull_as"];
+      if (queuePullAs !== undefined) {
+        if (queuePull !== true) {
+          return { ok: false, error: `${prefix}.queue_pull_as: needs queue_pull: true (it names this host on that host for the pull)` };
+        }
+        if (typeof queuePullAs !== "string" || queuePullAs.trim() === "") {
+          return { ok: false, error: `${prefix}.queue_pull_as: optional, but if present must be a non-empty string` };
+        }
+        if (RESERVED_HOST_IDS.has(queuePullAs)) {
+          return {
+            ok: false,
+            error: `${prefix}.queue_pull_as: '${queuePullAs}' is a reserved host id (reserved set: ${[...RESERVED_HOST_IDS].sort().join(", ")}). It names this host as a pull receiver, so it can never be one of these.`,
+          };
+        }
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(queuePullAs)) {
+          return {
+            ok: false,
+            error: `${prefix}.queue_pull_as: '${queuePullAs}' is not a valid host id. Allowed: letters, digits, dot, underscore, dash (starting with a letter or digit).`,
+          };
+        }
+      }
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
         transport: "ssh",
         target,
         ...(user !== undefined ? { user: user as string } : {}),
+        ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
+        ...(queuePull === true ? { queue_pull: true as const } : {}),
+        ...(queuePullAs !== undefined ? { queue_pull_as: queuePullAs as string } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     } else if (transport === "http") {
@@ -281,11 +376,12 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         url: url as string,
         ...(hasEnv ? { bearer_env: bearerEnv as string } : {}),
         ...(hasFile ? { bearer_file: bearerFile as string } : {}),
+        ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     }
   }
-  return { ok: true, registry: { hosts: validated } };
+  return { ok: true, registry: { hosts: validated, pullReceivers } };
 }
 
 /**
@@ -319,6 +415,31 @@ export function resolveHost(
   };
 }
 
+/** #3269: true for an address-less pull receiver, false for an ssh or http entry. */
+export function isPullReceiverEntry(entry: RegistryEntry): entry is PullReceiverEntry {
+  return !("transport" in entry);
+}
+
+/** #3269: every entry in the order a rewrite writes it back: transport entries, then pull receivers. */
+export function allRegistryEntries(registry: HostRegistry): RegistryEntry[] {
+  return [...registry.hosts, ...(registry.pullReceivers ?? [])];
+}
+
+/** #3269: the registry entry a queue destination host token names when that host receives queue rows by pull.
+ *  Matches id, then hostId, across pull receivers and hosts with queue_delivery: "pull". null when the token
+ *  names no such entry (an ordinary entry or an unknown id). */
+export function resolvePullReceiver(
+  registry: HostRegistry,
+  token: string,
+): { id: string; hostId?: string; entry: PullReceiverEntry | HostEntry } | null {
+  // resolveHost's order: an `id` match across every entry before any join key. The first match decides,
+  // so a token that names an ordinary entry stays that entry's and is never staged for a pull.
+  const all = allRegistryEntries(registry);
+  const match = all.find((e) => e.id === token) ?? all.find((e) => e.hostId === token);
+  if (!match || match.queue_delivery !== "pull") return null;
+  return { id: match.id, ...(match.hostId !== undefined ? { hostId: match.hostId } : {}), entry: match };
+}
+
 // ---------------------------------------------------------------------------
 // OPR.0.4.4.13 FR-1 — the registry WRITE path (rig host add).
 //
@@ -332,7 +453,7 @@ export function resolveHost(
 // ---------------------------------------------------------------------------
 
 export type AddHostResult =
-  | { ok: true; path: string; entry: HostEntry }
+  | { ok: true; path: string; entry: RegistryEntry }
   | { ok: false; error: string };
 
 /** OPR.0.4.6.MH1 (arch P3/P4): the CLI half of the ONE registry write
@@ -346,13 +467,14 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
   // Load what exists; a MISSING file is a valid starting point for `add`
   // (the verb exists so operators never hand-create the YAML), but a present-
   // but-invalid file is a loud error — never silently clobber operator state.
-  let existing: HostEntry[] = [];
+  // #3269: pull receivers ride along with every rewrite; dropping them on an unrelated add would lose them.
+  let existing: RegistryEntry[] = [];
   if (existsSync(path)) {
     const loaded = loadHostRegistry(path);
     if (!loaded.ok) {
       return { ok: false, error: `refusing to modify an invalid registry: ${loaded.error}` };
     }
-    existing = loaded.registry.hosts;
+    existing = allRegistryEntries(loaded.registry);
   }
 
   const candidate = { hosts: [...existing, rawEntry] };
@@ -360,12 +482,13 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
   if (!validated.ok) {
     return { ok: false, error: validated.error };
   }
-  const entry = validated.registry.hosts[validated.registry.hosts.length - 1]!;
+  // Ids are unique across both lists, and the validator refused a non-string id, so this finds the new entry.
+  const entry = allRegistryEntries(validated.registry).find((e) => e.id === rawEntry["id"])!;
 
   try {
     mkdirSync(dirname(path), { recursive: true });
     const tmp = join(dirname(path), `.hosts.yaml.tmp-${process.pid}`);
-    writeFileSync(tmp, yaml().stringify({ hosts: validated.registry.hosts }), { mode: 0o600 });
+    writeFileSync(tmp, yaml().stringify({ hosts: allRegistryEntries(validated.registry) }), { mode: 0o600 });
     renameSync(tmp, path);
   } catch (err) {
     return { ok: false, error: `failed to write host registry at ${path}: ${(err as Error).message}` };
@@ -386,40 +509,44 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 // notes) — clearing is how a wrong value is dropped, while required fields
 // (target, url) keep the validator's non-empty rule; remove deletes ONLY the
 // registry entry (no credential files, no learned identity, no selection).
+// #3269: queue_delivery, queue_pull and queue_pull_as clear the same way; a
+// pull receiver edits its notes only; every rewrite keeps the pull receivers
+// (written after the transport entries).
 //
 // The daemon twin (packages/daemon/src/domain/hosts/hosts-registry-writer.ts)
 // mirrors updateHostEntry/removeHostEntry verbatim; byte parity is pinned by
 // packages/daemon/test/hosts-registry-parity.test.ts.
 // ---------------------------------------------------------------------------
 
-/** Fields an edit may touch, per transport. id/transport never appear here. */
-const EDITABLE_FIELDS: Record<"ssh" | "http", readonly string[]> = {
-  ssh: ["target", "user", "notes"],
-  http: ["url", "notes"],
+/** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
+const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull", readonly string[]> = {
+  ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
+  http: ["url", "notes", "queue_delivery"],
+  pull: ["notes"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"]);
 
 export type UpdateHostResult =
-  | { ok: true; path: string; entry: HostEntry; previous: HostEntry }
+  | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }
   | { ok: false; error: string };
 
 export type RemoveHostResult =
-  | { ok: true; path: string; entry: HostEntry }
+  | { ok: true; path: string; entry: RegistryEntry }
   | { ok: false; error: string };
 
 /** The write-path load: MISSING is an error here (nothing to edit/remove) with
  *  the loader's canonical message; INVALID is a loud refusal, never clobbered. */
-function loadExistingForWrite(path: string): { ok: true; existing: HostEntry[] } | { ok: false; error: string } {
+function loadExistingForWrite(path: string): { ok: true; existing: RegistryEntry[] } | { ok: false; error: string } {
   const loaded = loadHostRegistry(path);
-  if (loaded.ok) return { ok: true, existing: loaded.registry.hosts };
+  if (loaded.ok) return { ok: true, existing: allRegistryEntries(loaded.registry) };
   const prefix = existsSync(path) ? "refusing to modify an invalid registry: " : "";
   return { ok: false, error: prefix + loaded.error };
 }
 
 /** Unknown-id error for a WRITE: names the id, lists known ids (resolveHost's shape). */
-function unknownHostIdError(existing: HostEntry[], id: string): string {
+function unknownHostIdError(existing: RegistryEntry[], id: string): string {
   const knownIds = existing.map(h => h.id).slice(0, 10);
   const hint = knownIds.length > 0
     ? ` Known host ids: ${knownIds.join(", ")}${existing.length > knownIds.length ? ` (+${existing.length - knownIds.length} more)` : ""}.`
@@ -428,7 +555,7 @@ function unknownHostIdError(existing: HostEntry[], id: string): string {
 }
 
 /** The atomic registry write the write contract shares (tmp+rename, 0600). */
-function writeRegistryFile(path: string, hosts: HostEntry[]): string | null {
+function writeRegistryFile(path: string, hosts: RegistryEntry[]): string | null {
   try {
     mkdirSync(dirname(path), { recursive: true });
     const tmp = join(dirname(path), `.hosts.yaml.tmp-${process.pid}`);
@@ -452,15 +579,16 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
   if (changes["id"] !== undefined && changes["id"] !== id) {
     return { ok: false, error: `an edit keeps the host's id fixed — '${id}' cannot become '${String(changes["id"])}'` };
   }
+  const kind = isPullReceiverEntry(previous) ? "pull" : previous.transport;
   if (changes["transport"] !== undefined) {
-    return { ok: false, error: `an edit keeps the host's transport fixed — '${id}' stays '${previous.transport}'` };
+    return { ok: false, error: `an edit keeps the host's transport fixed — '${id}' stays '${kind}'` };
   }
-  const allowed = EDITABLE_FIELDS[previous.transport];
+  const allowed = EDITABLE_FIELDS[kind];
   const effective: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(changes)) {
     if (key === "id") continue; // an id echo naming the same host is a no-op
     if (!allowed.includes(key)) {
-      return { ok: false, error: `field '${key}' is not editable on an ${previous.transport} host (editable fields: ${allowed.join(", ")})` };
+      return { ok: false, error: `field '${key}' is not editable on ${kind === "pull" ? "a pull receiver" : `an ${kind} host`} (editable fields: ${allowed.join(", ")})` };
     }
     effective[key] = value;
   }
@@ -473,12 +601,12 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
     if (CLEARABLE_FIELDS.has(key) && value === "") delete updated[key];
     else updated[key] = value;
   }
-  const candidate = loaded.existing.map((h, i) => (i === idx ? updated as unknown as HostEntry : h));
+  const candidate = loaded.existing.map((h, i) => (i === idx ? updated : h));
   const validated = validateHostRegistry({ hosts: candidate }, path);
   if (!validated.ok) return { ok: false, error: validated.error };
-  const entry = validated.registry.hosts.find(h => h.id === id);
+  const entry = allRegistryEntries(validated.registry).find(h => h.id === id);
   if (!entry) return { ok: false, error: `host '${id}' did not survive validation` };
-  const writeError = writeRegistryFile(path, validated.registry.hosts);
+  const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
   if (writeError) return { ok: false, error: writeError };
   return { ok: true, path, entry, previous };
 }
@@ -493,7 +621,7 @@ export function removeHostEntry(id: string, path: string = defaultHostRegistryPa
   const remaining = loaded.existing.filter((_, i) => i !== idx);
   const validated = validateHostRegistry({ hosts: remaining }, path);
   if (!validated.ok) return { ok: false, error: validated.error };
-  const writeError = writeRegistryFile(path, validated.registry.hosts);
+  const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
   if (writeError) return { ok: false, error: writeError };
   return { ok: true, path, entry };
 }

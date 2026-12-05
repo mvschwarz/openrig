@@ -146,6 +146,34 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
   const create = (sourceSession: string, destinationSession: string, body: string) =>
     repo.create({ sourceSession, destinationSession, body, nudge: false } as never);
 
+  it.each(["cus_VVMAexample01", "acct_0123456789ABCDEF"])("accepts the issuing service's principal %s without changing its identity", async (principal) => {
+    thisHostsDaemon();
+    seat("team-a", "lead");
+    const caller = principal.startsWith("cus_") ? CALLER : "issuer-helper@team-a";
+    if (caller !== CALLER) seat("team-a", "issuer-helper");
+    const key = `${"8977f2dc0000aaaa1111bbbb"}.${principal}.${"ab".repeat(24)}`;
+    answer = () => [200, active({ principal: { id: principal }, seat: caller })];
+    const ask = await connect((await listen()).url, key);
+    const result = await ask("rig_queue_create", { destination: "lead@team-a", body: "Read this caller's task" });
+    expect(result.isError).toBe(false);
+    const row = db.prepare("SELECT source_session AS source FROM queue_items WHERE qitem_id = ?")
+      .get(result.structured.qitemId) as { source: string };
+    expect(row.source).toBe(caller);
+    const transition = db.prepare("SELECT identity_principal AS principal FROM queue_transitions WHERE qitem_id = ? ORDER BY transition_id LIMIT 1")
+      .get(result.structured.qitemId) as { principal: string };
+    expect(JSON.parse(transition.principal)).toMatchObject({ source: "grant-service", id: principal });
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every(request => request.headers.authorization === `Bearer ${key}`)).toBe(true);
+    expect(asked.every(request => JSON.parse(request.body).instance === INSTANCE)).toBe(true);
+  });
+
+  it("keeps malformed key fields outside the grant-service request", async () => {
+    const served = await listen();
+    const malformed = [KEY + "x", KEY.replace("cus_VVMAexample01", "acct_short"), KEY.replace("8977f2dc0000aaaa1111bbbb", "not-a-connection")];
+    for (const key of malformed) expect((await post(served.url, { Authorization: `Bearer ${key}` })).status).toBe(401);
+    expect(asked).toHaveLength(0);
+  });
+
   it("routes an address-free first task to the operator's receiver with caller attribution, retry identity and revision lineage", async () => {
     seat("team-a", "lead"); // pod.lead exists without any delegates_to edge.
     const { url } = await listen(undefined, "pod-lead@team-a");
@@ -175,6 +203,16 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     db.prepare("UPDATE queue_items SET evidence_ref = ? WHERE qitem_id = ?").run(path.join(shared, "first-result.md"), args.qitemId);
     expect((await ask("rig_artifact_read", { qitemId: args.qitemId })).text).toContain("Team's returned file");
     expect((await ask("rig_artifact_read", { root: "proof", path: "first-result.md" })).structured.code).toBe("out_of_scope");
+  });
+
+  it("describes rig_team as the network for an authenticated grant-service caller", async () => {
+    answer = () => [200, active({ objects: { team: ["list"] } })];
+    const { url } = await listen();
+    const ask = await connect(url);
+    const tool = (await ask.catalog()).tools.find(tool => tool.name === "rig_team");
+    expect(tool?.title).toBe("Show my network");
+    expect(tool?.annotations?.title).toBe("Show my network");
+    expect(tool?.description).toContain("on your network");
   });
 
   it("also serves an address-free first task to a client pinned to protocol 2026-07-28", async () => {
@@ -1534,6 +1572,72 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       expect(text).not.toContain(child.qitemId);
       expect(text).not.toContain("qa@team-b");
     }
+  });
+
+  it("a task held with its own timer shows no park wake to an assistant, while the seat's own read keeps it", async () => {
+    const { asExternal, asLead, mine } = await externalAndLead();
+    const parked = await mine("park me with a timer");
+    expect((await asLead(`${parked}/update`, { state: "blocked", blockedOn: "external:release-notes", wakeAfterSeconds: 3600 })).status).toBe(200);
+    const seatRead = await (await fetch(`${daemonUrl}/api/queue/${parked}`, { headers: { "X-OpenRig-Session": "lead@team-a" } })).json() as
+      { parkWake?: { kind?: string; ref?: string } | null };
+    expect(seatRead.parkWake).toMatchObject({ kind: "timer" });
+    const shown = await asExternal("rig_queue_show", { qitemId: parked });
+    expect(shown.structured.item).toMatchObject({ state: "blocked" });
+    expect(shown.structured.item).not.toHaveProperty("parkWake");
+    expect(shown.text).not.toContain(seatRead.parkWake!.ref!);
+  });
+
+  it("projects observed network waits without exposing another hub's ids or blocker state", async () => {
+    const { asExternal, mine } = await externalAndLead();
+    const id = await mine("Network work");
+    db.prepare("UPDATE queue_items SET destination_session = 'daemon@kernel' WHERE qitem_id = ?").run(id);
+    const wait = { kind: "requester-question", hubQitemId: "qitem-SECRET-HUB", localQitemId: "qitem-SECRET-LOCAL", blockerState: "in-progress", observedAt: "2026-01-01T00:00:00.000Z" };
+    db.prepare(`INSERT INTO network_requests (local_qitem_id,binding_id,node_id,hub_url,hub_seat,peer,hub_qitem_id,body_sha256,created_at,remote_wait)
+      VALUES (?, 'binding-fixture', 'node-fixture', 'https://hub.example/mcp', 'member@hub', 'peer@hub', 'qitem-remote', 'hash', '2026-01-01', ?)`).run(id, JSON.stringify(wait));
+    const shown = await asExternal("rig_queue_show", { qitemId: id });
+    expect(shown.structured.item).toMatchObject({ networkWait: { kind: "another-request", hubQitemId: null, localQitemId: null, blockerState: null, observedAt: wait.observedAt } });
+    expect(shown.text).not.toContain("SECRET");
+    expect((await asExternal("rig_queue_list", { all: true })).text).not.toContain("SECRET");
+  });
+
+  it("shows only note counts and times to an external caller and keeps the owner's previews", async () => {
+    const { asExternal, mine } = await externalAndLead();
+    const qitemId = await mine("Review the draft");
+    repo.claim({ qitemId, destinationSession: "lead@team-a" });
+    const note = "Check the draft with writer@team-b for qitem-other-draft.";
+    repo.update({ qitemId, actorSession: "helper@team-b", transitionNote: note });
+    repo.update({ qitemId, actorSession: "reviewer@team-b", summary: "Draft review" });
+
+    seat("team-a", "owner");
+    const tokenFile = path.join(home, "owner-tokens.json");
+    const token = await addGrant(tokenFile, { name: "owner", seat: "owner@team-a", rigs: ["team-a"], roots: [],
+      workspace: false, owner: true });
+    const ownerServer = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile });
+    closers.push(() => ownerServer.close());
+    const asOwner = await connect(ownerServer.url, token);
+    const owner = await asOwner("rig_queue_show", { qitemId });
+    expect(owner.isError).toBe(false);
+    const notes = owner.structured.item.notesSinceClaim;
+    expect(notes).toEqual({
+      count: 1, latest: { actorSession: "helper@team-b", excerpt: note, ts: expect.any(String) },
+      ambiguous: { kind: "note-or-receipt", count: 1,
+        latest: { actorSession: "reviewer@team-b", excerpt: "summary updated", ts: expect.any(String) } },
+      transitionsCommand: expect.any(String),
+    });
+
+    const external = await asExternal("rig_queue_show", { qitemId });
+    expect(external.isError).toBe(false);
+    const projected = {
+      count: 1, latest: { ts: notes.latest.ts },
+      ambiguous: { kind: "note-or-receipt", count: 1, latest: { ts: notes.ambiguous.latest.ts } },
+    };
+    expect(external.structured.item.notesSinceClaim).toEqual(projected);
+    expect(JSON.parse(external.text).item.notesSinceClaim).toEqual(projected);
+
+    const list = await asExternal("rig_queue_list", { mine: true });
+    expect(list.isError).toBe(false);
+    expect(list.structured.items).toContainEqual(expect.objectContaining({ qitemId }));
+    expect(list.structured.items.find((item: { qitemId: string }) => item.qitemId === qitemId)).not.toHaveProperty("notesSinceClaim");
   });
 
   it("an escalated task keeps its closure, without the escalation target or the note naming it", async () => {

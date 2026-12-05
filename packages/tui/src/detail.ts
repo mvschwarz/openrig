@@ -9,6 +9,7 @@
 // The glance test is the bar: same fact type, same visual place, every page.
 import type { Action } from "./types.js";
 import type { Token } from "./theme.js";
+import { columns } from "./visual-layout.js";
 
 /** First `end` UTF-16 units of `text`, one shorter when that would split a surrogate pair. */
 export function sliceWhole(text: string, end: number): string {
@@ -86,7 +87,7 @@ export interface Section {
 }
 
 function pad(text: string, width: number): string {
-  return text.length >= width ? text : text + " ".repeat(width - text.length);
+  return text + " ".repeat(Math.max(0, width - columns(text)));
 }
 
 export function fieldLine(field: Field): ContentLine {

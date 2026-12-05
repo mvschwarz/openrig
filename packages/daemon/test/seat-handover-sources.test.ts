@@ -18,7 +18,7 @@ import { buildRebuildPrimingChain } from "../src/domain/rebuild-priming-chain.js
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, realpathSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, realpathSync, utimesSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -54,6 +54,7 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
   let rebuildChain: ReturnType<typeof vi.fn>;
   let artifactExists: ReturnType<typeof vi.fn>;
   let service: SeatHandoverService;
+  const getSessionEnv = vi.fn<TmuxAdapter["getSessionEnv"]>();
 
   beforeEach(() => {
     vi.stubEnv("OPENRIG_OUTPUT_REBUILD_RECAPS", "3");
@@ -84,6 +85,7 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     captureCodexThreadId = vi.fn(async () => "codex-discovered-tok");
     getDefaultShell = vi.fn(async () => "/bin/zsh");
     getPaneCommand = vi.fn(async () => "zsh");
+    getSessionEnv.mockReset().mockResolvedValue(undefined);
     rebuildChain = vi.fn(() => ({
       artifacts: [
         { address: "/seats/dev-impl/RECAP.md", label: "authored recap (chain depth 2)" },
@@ -100,7 +102,8 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
   });
 
   function tmux(): TmuxAdapter {
-    return { hasSession, createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, sendText, sendKeys, capturePaneScreen, getDefaultShell, getPaneCommand } as unknown as TmuxAdapter;
+    return { hasSession, createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, sendText, sendKeys, capturePaneScreen, getDefaultShell, getPaneCommand,
+      getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
   }
 
   function codexAdapter(): RuntimeAdapter {
@@ -201,6 +204,27 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     // the parent's token.
     const successor = sessionRegistry.getBindingForNode(node.id);
     expect(successor?.tmuxSession).toBe("dev-impl@seat-rig");
+  });
+
+  it("fork: drops a removed key from the departing session and carries the saved value to the successor", async () => {
+    const { rig } = seedSeat({ resumeToken: "native-abc" });
+    rigRepo.setRigEnv(rig.id, { MODE: "new" });
+    const departing: Record<string, string | undefined> = {
+      OPENRIG_SEAT_ENV_KEYS: "MODE,RETIRED", MODE: "old", RETIRED: "remove me", AMBIENT: "leave me alone",
+    };
+    getSessionEnv.mockImplementation(async (_session, key) => departing[key]);
+
+    const result = await service.handover({
+      seatRef: "dev-impl@seat-rig", source: "fork:dev-impl@seat-rig", reason: "changed environment",
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(respawnPane).toHaveBeenCalledWith("%9", expect.any(String), expect.objectContaining({
+      seatEnvironment: { set: { MODE: "new", OPENRIG_SEAT_ENV_KEYS: "MODE" }, remove: ["RETIRED"] },
+    }));
+    expect(launchHarness.mock.calls.at(-1)?.[1]).toMatchObject({
+      forkSource: { kind: "native_id", value: "native-abc" },
+    });
   });
 
   it("fork: refuses honestly BEFORE any respawn when no native resume id is discoverable — no successor is created, the seat is untouched", async () => {
@@ -315,6 +339,60 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     const history = delivered.split(historyHeading)[1]!;
     expect(history.indexOf("RECAP-2000.md")).toBeGreaterThanOrEqual(0);
     expect(history.indexOf("RECAP-2000.md")).toBeLessThan(history.indexOf("RECAP-1000.md"));
+  });
+
+  it.each([
+    ["older marker", "2026-08-27T10:30:00Z", 0, true],
+    ["older marker, many older recaps", "2026-08-27T12:30:00+02:00", 5, true],
+    ["marker one nanosecond earlier", "2026-08-27T11:59:59.999999999Z", 0, true],
+    ["marker one nanosecond earlier, positive offset", "2026-08-27T13:59:59.999999999+02:00", 5, true],
+    ["equal marker, nanosecond spelling", "2026-08-27T12:00:00.000000000Z", 0, false],
+    ["marker one nanosecond newer", "2026-08-27T12:00:00.000000001Z", 5, false],
+    ["equal marker", "2026-08-27T14:00:00+02:00", 0, false],
+    ["newer marker", "2026-08-27T13:00:00Z", 5, false],
+    ["zoneless marker", "2026-08-27T10:30:00", 0, false],
+  ] as const)("rebuild: the real builder's packet hint reaches the briefing instruction (#4324, %s)", async (_name, createdAt, olderRecaps, hinted) => {
+    seedSeat();
+    const topologyRoot = mkdtempSync(join(tmpdir(), "i4324-topo-"));
+    const openrigHome = mkdtempSync(join(tmpdir(), "i4324-home-"));
+    try {
+      const seatDir = join(topologyRoot, "rigs", "seat-rig", "seats", "dev-impl");
+      mkdirSync(join(seatDir, "recap-superseded"), { recursive: true });
+      writeFileSync(join(seatDir, "RECAP.md"), "recap");
+      writeFileSync(join(seatDir, "LEARNED.md"), "lessons");
+      const mtime = new Date("2026-08-27T12:00:00Z");
+      utimesSync(join(seatDir, "RECAP.md"), mtime, mtime);
+      for (let index = 0; index < olderRecaps; index++) writeFileSync(join(seatDir, "recap-superseded", `RECAP-${1000 + index}.md`), "older");
+      const packetDir = join(openrigHome, "packet");
+      mkdirSync(packetDir);
+      mkdirSync(join(openrigHome, "compaction", "restore-pending"), { recursive: true });
+      writeFileSync(join(openrigHome, "compaction", "restore-pending", "dev-impl@seat-rig.json"), JSON.stringify({ version: 1, createdAt, outputDir: packetDir }));
+      rebuildChain.mockImplementation((seatRef: string) => buildRebuildPrimingChain(seatRef, { topologyRoot, openrigHome }));
+      artifactExists.mockImplementation((path: string) => existsSync(path));
+
+      const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "degraded-incumbent", source: "rebuild" });
+
+      expect(result.ok).toBe(true);
+      const delivered = sendText.mock.calls.map((call) => String(call[1] ?? call[0])).join("\n");
+      const heading = hinted
+        ? "Priming artifacts (in order; read each, except an item marked \"read if needed\", which you read only if you need it):"
+        : "Priming artifacts (read each, in order):";
+      expect(delivered).toContain(heading);
+      const required = delivered.split(heading)[1]!.split("\n\n")[0]!.trim().split("\n");
+      const hint = " — packet marker predates this recap file's recorded modification time; read if needed";
+      expect(required).toEqual([
+        `- ${join(seatDir, "RECAP.md")} — authored seat recap (highest trust)`,
+        `- ${join(seatDir, "LEARNED.md")} — seat lineage lessons`,
+        `- ${packetDir} — latest restore packet from the compaction seam (marker created ${createdAt})${hinted ? hint : ""}`,
+      ]);
+      expect(delivered.includes("read if needed")).toBe(hinted);
+      // Older recaps keep their section, cap and folder pointer.
+      expect(delivered.includes("Older recaps, newest first")).toBe(olderRecaps > 0);
+      expect(delivered.includes(`All ${olderRecaps} older recaps: ${join(seatDir, "recap-superseded")}`)).toBe(olderRecaps > 3);
+    } finally {
+      rmSync(topologyRoot, { recursive: true, force: true });
+      rmSync(openrigHome, { recursive: true, force: true });
+    }
   });
 
   it.each(["shared folder", "different folder", "relative paths"])("rebuild: long optional history remains reachable (%s)", async (layout) => {
@@ -924,6 +1002,104 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
       [packetDir, false],
       [join(seatDir, "recap-superseded", "RECAP-1000.md"), true],
     ]);
+  });
+
+  // ── #4324: packet marker predates the current RECAP.md file's mtime ──
+  const RECAP_MTIME = new Date("2026-08-27T12:00:00.000Z");
+
+  function seedPacket(createdAt: unknown, opts: { recap?: boolean; olderRecaps?: boolean } = {}): string {
+    const packetDir = join(openrigHome, "packet-z");
+    mkdirSync(packetDir, { recursive: true });
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, outputDir: packetDir, ...(createdAt === undefined ? {} : { createdAt }) }));
+    if (opts.recap !== false) {
+      writeFileSync(join(seatDir, "RECAP.md"), "recap");
+      utimesSync(join(seatDir, "RECAP.md"), RECAP_MTIME, RECAP_MTIME);
+    }
+    if (opts.olderRecaps) {
+      mkdirSync(join(seatDir, "recap-superseded"), { recursive: true });
+      writeFileSync(join(seatDir, "recap-superseded", "RECAP-1000.md"), "older");
+    }
+    return packetDir;
+  }
+
+  function packetLabel(packetDir: string): string {
+    const packet = chain().find((artifact) => artifact.address === packetDir);
+    if (!packet) throw new Error("packet not declared");
+    return packet.label;
+  }
+
+  it.each([
+    ["Z, 90 minutes earlier", "2026-08-27T10:30:00Z"],
+    ["positive offset", "2026-08-27T13:59:59.999+02:00"],
+    ["offset without colon", "2026-08-27T07:00:00-0400"],
+    ["lowercase z", "2026-08-27t11:00:00z"],
+  ])("a marker strictly earlier than RECAP.md's mtime gets the hint, same place and kind (%s)", (_name, createdAt) => {
+    for (const olderRecaps of [false, true]) {
+      rmSync(join(seatDir, "recap-superseded"), { recursive: true, force: true });
+      const packetDir = seedPacket(createdAt, { olderRecaps });
+      const artifacts = chain();
+      expect(artifacts.map((artifact) => [artifact.address, artifact.optional === true])).toEqual([
+        [join(seatDir, "RECAP.md"), false],
+        [join(seatDir, "LEARNED.md"), false],
+        [packetDir, false],
+        ...(olderRecaps ? [[join(seatDir, "recap-superseded", "RECAP-1000.md"), true]] : []),
+      ]);
+      expect(packetLabel(packetDir)).toBe(
+        `latest restore packet from the compaction seam (marker created ${createdAt}) — packet marker predates this recap file's recorded modification time; read if needed`,
+      );
+    }
+  });
+
+  it.each([
+    ["equal instant, Z", "2026-08-27T12:00:00Z"],
+    ["equal instant, other offset", "2026-08-27T14:00:00.000+02:00"],
+    ["newer marker", "2026-08-27T12:00:00.001Z"],
+    ["zoneless (ambiguous)", "2026-08-27T10:00:00"],
+    ["date only (ambiguous)", "2026-08-27"],
+    ["invalid text", "yesterday"],
+    ["rolled-over date", "2026-02-30T00:00:00Z"],
+    ["non-string", 1_788_000_000_000],
+    ["missing", undefined],
+  ])("uncertain, equal or newer times keep the normal label (%s)", (_name, createdAt) => {
+    const packetDir = seedPacket(createdAt);
+    const label = packetLabel(packetDir);
+    expect(label.startsWith("latest restore packet from the compaction seam")).toBe(true);
+    expect(label).not.toContain("read if needed");
+  });
+
+  it("a missing RECAP.md keeps the normal label (no recap time to compare)", () => {
+    const packetDir = seedPacket("2000-01-01T00:00:00Z", { recap: false });
+    expect(packetLabel(packetDir)).toBe("latest restore packet from the compaction seam (marker created 2000-01-01T00:00:00Z)");
+  });
+
+  it.skipIf(process.getuid?.() === 0)("an unreadable RECAP.md keeps the normal label", () => {
+    const packetDir = seedPacket("2000-01-01T00:00:00Z");
+    chmodSync(join(seatDir, "RECAP.md"), 0o000);
+    try {
+      expect(packetLabel(packetDir)).not.toContain("read if needed");
+    } finally {
+      chmodSync(join(seatDir, "RECAP.md"), 0o644);
+    }
+  });
+
+  it("the hint follows file metadata, not content: touching RECAP.md alone flips it", () => {
+    const packetDir = seedPacket("2026-08-27T11:00:00Z");
+    expect(packetLabel(packetDir)).toContain("read if needed");
+    // Same bytes, mtime moved before the marker (e.g. a copy with preserved timestamps).
+    const earlier = new Date("2026-08-27T10:00:00Z");
+    utimesSync(join(seatDir, "RECAP.md"), earlier, earlier);
+    expect(packetLabel(packetDir)).not.toContain("read if needed");
+  });
+
+  it("invalid markers and a gone packet dir are unchanged by the hint", () => {
+    writeFileSync(join(seatDir, "RECAP.md"), "recap");
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, createdAt: "2000-01-01T00:00:00Z" }));
+    expect(chain().find((artifact) => artifact.address === markerPath())?.label).toBe(
+      "restore-pending marker present but INVALID (no packet address) — inspect the marker itself",
+    );
+    const goneDir = join(openrigHome, "packet-gone");
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, createdAt: "2000-01-01T00:00:00Z", outputDir: goneDir }));
+    expect(chain().map((artifact) => artifact.address)).toEqual([join(seatDir, "RECAP.md"), join(seatDir, "LEARNED.md"), goneDir]);
   });
 
   it("an unparseable seat ref is a NAMED empty chain, never a guess", () => {

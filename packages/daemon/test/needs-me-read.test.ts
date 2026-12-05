@@ -73,7 +73,7 @@ describe("needs-me.read: answers on the ask, by link", () => {
 
   it("an answer in the person's words reads back as those words, without the footer", async () => {
     const f = fixture(); const id = await f.ask();
-    expect(await f.act({ verb: "answer", qitemId: id, decision: "Hold until Friday" })).toMatchObject({ status: 200 });
+    expect(await f.act({ verb: "answer", qitemId: id, decision: "Hold until Friday", closeAsk: true })).toMatchObject({ status: 200 });
     expect((await f.read(id)).answers).toMatchObject([{ by: PERSON, text: "Hold until Friday" }]);
   });
 
@@ -104,7 +104,7 @@ describe("needs-me.read: answers on the ask, by link", () => {
     expect((await f.read(old)).answers).toEqual([expect.objectContaining({ qitemId: "qitem-slack-inbound-old-1", episode: null })]);
     // Once a tagged answer exists, a later untagged reply on the ask is correspondence, not a second answer.
     const id = await f.ask();
-    const done = await f.act({ verb: "answer", qitemId: id, decision: "Ship it" });
+    const done = await f.act({ verb: "answer", qitemId: id, decision: "Ship it", closeAsk: true });
     legacy("qitem-slack-inbound-later", id, PERSON, ASKER);
     expect((await f.read(id)).answers).toEqual([expect.objectContaining({ qitemId: done.body.createdQitemId, text: "Ship it" })]);
     // Replies posted to an update's thread are never its answers.

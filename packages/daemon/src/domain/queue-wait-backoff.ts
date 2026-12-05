@@ -96,9 +96,13 @@ export function armQueueWait(db: Database.Database, jobs: WatchdogJobsRepository
 /** Event-first schedule update; also run once on startup to bridge an interrupted
  * event delivery. Replays compare durable transition identity and write nothing. */
 export function refreshQueueWaits(db: Database.Database, jobs: WatchdogJobsRepository, changedQitem?: string, proofChanged = false): void {
-  // ponytail: one scan of active watchdogs per queue event; index this metadata
-  // if measured job volume makes the scan material. No second scheduler/store.
-  for (const job of jobs.listActive()) {
+  // A queue event concerns only the waits blocked on its row, and a wait's spec holds its blocker as a JSON string. So
+  // an event reads just the active jobs whose spec contains that whole quoted string (an id that's a prefix of another
+  // doesn't match), not every active job: on a large store each stuck-sweep finding used to load and parse them all
+  // again. The exact blocker check below still decides. A proof change or a full reconcile still reads them all.
+  // No second scheduler or store.
+  const active = changedQitem ? jobs.listActiveContaining(JSON.stringify(changedQitem)) : jobs.listActive();
+  for (const job of active) {
     const spec = readWait(job);
     if (!spec) continue;
     const state = spec.context.queue_wait;

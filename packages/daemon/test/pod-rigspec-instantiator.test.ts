@@ -1,5 +1,11 @@
+import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
+import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
+import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
+import { CheckpointStore } from "../src/domain/checkpoint-store.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { readStandbyStop } from "../src/domain/seat-standby.js";
 import { createHash } from "node:crypto";
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -24,6 +30,8 @@ import Database from "better-sqlite3";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { parseWatchdogSpec } from "../src/domain/watchdog-policy-engine.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { armSeatPoolOnLaunch, reconcileSeatPoolsAtStartup, type SeatPoolArming } from "../src/domain/seat-pool-registration.js";
 import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
 import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
 import { stringify as stringifyYaml } from "yaml";
@@ -42,7 +50,9 @@ function mockTmux(): TmuxAdapter {
     hasSession: vi.fn(async () => true),
     listSessions: vi.fn(async () => []),
     listWindows: vi.fn(async () => []),
-    listPanes: vi.fn(async () => []),
+    listPanes: vi.fn(async () => [{ id: "%1", index: 0, cwd: "/project", width: 80, height: 24, active: true }]),
+    getPanePid: vi.fn(async () => 4242),
+    getPaneCommand: vi.fn(async () => "claude"),
     sendKeys: vi.fn(async () => ({ ok: true as const })),
   } as unknown as TmuxAdapter;
 }
@@ -97,7 +107,9 @@ describe("PodRigInstantiator", () => {
     const eventBus = new EventBus(db);
     const tmux = mockTmux();
     const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, ...(launcherDeps ?? {}) });
-    const startupOrch = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux, sleep: async () => {} });
+    const startupOrch = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux, sleep: async () => {},
+      listProcesses: async () => [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "codex",
+        command: "codex", argv: ["codex"], startedAt: "Sat Jan  1 12:00:00 2000" }] });
     const adapter = mockAdapter();
     const codexAdapter = mockAdapter("codex");
     const files = fsFiles ?? { [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") };
@@ -145,6 +157,83 @@ describe("PodRigInstantiator", () => {
     expect(done.edges.outgoing).toMatchObject([{ kind: "delegates_to", to: { logicalId: "dev.qa" } }]);
   });
 
+  it("notifies started agents only after the complete roster is visible", async () => {
+    const files = { [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl"), [`${RIG_ROOT}/agents/qa/agent.yaml`]: agentYaml("qa") };
+    let observed: unknown;
+    const notice = vi.fn(async (rigId: string, sessions: string[]) => {
+      const first = rigRepo.getRig(rigId)!.nodes.find(node => node.logicalId === "dev.impl")!;
+      observed = whoami.resolve({ nodeId: first.id });
+      expect(sessions).toHaveLength(2);
+      return [];
+    });
+    const { db, rigRepo, sessionRegistry, inst } = setup(files, undefined, undefined, undefined, undefined, { rosterReadyNotice: notice });
+    const whoami = new WhoamiService({ db, rigRepo, sessionRegistry, transcriptStore: new TranscriptStore({ transcriptsRoot: "/tmp/transcripts", enabled: true }) });
+    const spec = makeRigSpec({ pods: [{ id: "dev", label: "Dev", members: [
+      { id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." },
+      { id: "qa", agentRef: "local:agents/qa", profile: "default", runtime: "claude-code", cwd: "." },
+    ], edges: [{ from: "impl", to: "qa", kind: "delegates_to" }] }] });
+    try {
+      const outcome = await inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT);
+      expect(outcome.ok, JSON.stringify(outcome)).toBe(true);
+      expect(notice).toHaveBeenCalledOnce();
+      expect(observed).not.toHaveProperty("rosterState");
+      expect(observed).toMatchObject({ edges: { outgoing: [{ kind: "delegates_to", to: { logicalId: "dev.qa" } }] } });
+    } finally { db.close(); }
+  });
+
+  it("does not report a complete roster when an edge could not be recorded", async () => {
+    const notice = vi.fn(async () => []);
+    const files = { [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl"), [`${RIG_ROOT}/agents/qa/agent.yaml`]: agentYaml("qa") };
+    const { db, rigRepo, inst } = setup(files, undefined, undefined, undefined, undefined, { rosterReadyNotice: notice });
+    vi.spyOn(rigRepo, "addEdge").mockImplementation(() => { throw new Error("write failed"); });
+    const spec = makeRigSpec();
+    spec.pods[0]!.members.push({ id: "qa", agentRef: "local:agents/qa", profile: "default", runtime: "claude-code", cwd: "." });
+    spec.pods[0]!.edges = [{ from: "impl", to: "qa", kind: "delegates_to" }];
+    try {
+      const outcome = await inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT);
+      expect(outcome.ok, JSON.stringify(outcome)).toBe(true);
+      if (outcome.ok) expect(outcome.result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("dev.impl -> dev.qa (delegates_to) could not be recorded")]));
+      expect(notice).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it.each(["lookup", "callback"])("keeps a successful launch when roster notification %s fails", async failure => {
+    const notice = vi.fn(async () => {
+      if (failure === "callback") throw new Error("notice callback failed");
+      return [];
+    });
+    const adapter = mockAdapter();
+    adapter.launchHarness = vi.fn(async () => ({ ok: true, warnings: ["prior launch warning"] }));
+    const { db, rigRepo, eventBus, inst, tmux } = setup(undefined, { "claude-code": adapter }, undefined, undefined, undefined, { rosterReadyNotice: notice });
+    try {
+      if (failure === "lookup") {
+        const emit = eventBus.emit.bind(eventBus);
+        vi.spyOn(eventBus, "emit").mockImplementation(event => {
+          const result = emit(event);
+          if (event.type === "rig.imported") vi.spyOn(rigRepo, "getRig").mockImplementation(() => { throw new Error("roster lookup failed"); });
+          return result;
+        });
+      }
+      const outcome = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+      expect(outcome.ok, JSON.stringify(outcome)).toBe(true);
+      if (!outcome.ok) return;
+      expect(outcome.result.nodes[0]?.status).toBe("launched");
+      expect(outcome.result.warnings).toEqual(expect.arrayContaining([expect.stringContaining(failure === "lookup" ? "roster lookup failed" : "notice callback failed")]));
+      expect(outcome.result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("prior launch warning")]));
+      expect(tmux.killSession).not.toHaveBeenCalled();
+      if (failure === "lookup") expect(notice).not.toHaveBeenCalled();
+    } finally { vi.restoreAllMocks(); db.close(); }
+  });
+
+  it("does not send roster notices for a failed build", async () => {
+    const notice = vi.fn(async () => []);
+    const { db, inst } = setup({}, undefined, undefined, undefined, undefined, { rosterReadyNotice: notice });
+    try {
+      expect((await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT)).ok).toBe(false);
+      expect(notice).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
   it.each(["pi", "omp", "claude-code", "codex", "stub"])("limits Core-observed pane forwarding to grant-owning runtimes: %s", async runtime => {
     const adapter = mockAdapter(runtime);
     const { db, inst, tmux, sessionRegistry } = setup(undefined, { [runtime]: adapter });
@@ -162,7 +251,8 @@ describe("PodRigInstantiator", () => {
 
   it.each(["pi", "omp"])("does not invent an unresolved launch pane for grant-owning %s", async runtime => {
     const adapter = mockAdapter(runtime);
-    const { db, inst } = setup(undefined, { [runtime]: adapter });
+    const { db, inst, tmux } = setup(undefined, { [runtime]: adapter });
+    vi.mocked(tmux.listPanes).mockResolvedValue([]);
     try {
       const spec = makeRigSpec(); spec.pods[0]!.members[0]!.runtime = runtime;
       expect((await inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT)).ok).toBe(true);
@@ -908,6 +998,289 @@ profiles:
     db.close();
   });
 
+  it("replaces an inherited rig action for an added seat without changing its sibling", async () => {
+    const { editSavedStartupText } = await import("../src/domain/seat-startup-text.js");
+    const files = { [nodePath.resolve(RIG_ROOT, "agents/impl/agent.yaml")]: agentYaml("impl"), [nodePath.resolve(RIG_ROOT, "agents/worker/agent.yaml")]: agentYaml("worker") };
+    const { db, rigRepo, sessionRegistry, inst, tmux } = setup(files);
+    try {
+      const spec = makeRigSpec();
+      spec.startup = { files: [], actions: [{ type: "send_text", value: "shared rig text", phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true }] };
+      const created = await inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT);
+      expect(created.ok, JSON.stringify(created)).toBe(true);
+      if (!created.ok) return;
+      const rigId = created.result.rigId;
+      const added = await inst.addMemberToPod(rigId, "dev", { id: "worker", agent_ref: "local:agents/worker", profile: "default", runtime: "claude-code", cwd: "." }, RIG_ROOT);
+      expect(added.ok, JSON.stringify(added)).toBe(true);
+      const worker = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.worker")!;
+      const sibling = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+      expect(rigRepo.getNodeLaunchRecipe(worker.id)?.rigSpec.startup).toBeUndefined();
+      const actions = JSON.parse((db.prepare("SELECT startup_actions_json FROM node_startup_context WHERE node_id = ?").get(worker.id) as { startup_actions_json: string }).startup_actions_json);
+      const contextIndex = actions.findIndex((a: { value: string }) => a.value === "shared rig text");
+      const request = { nodeId: worker.id, logicalId: worker.logicalId, layer: "context" as const, recipeIndex: 0, contextIndex, value: "worker only" };
+      const preview = editSavedStartupText(db, request);
+      expect(preview.ok).toBe(true);
+      if (!preview.ok) return;
+      expect(editSavedStartupText(db, { ...request, expectedRevision: preview.revision }).ok).toBe(true);
+      expect(rigRepo.getRigStartupLayers(rigId)?.startup?.actions[0]?.value).toBe("shared rig text");
+      const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
+      const exporter = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) });
+      expect(exporter.seatStartupTextNotCarried(rigId)).toEqual(["dev.worker"]);
+      expect(JSON.stringify(db.prepare("SELECT startup_actions_json FROM node_startup_context WHERE node_id = ?").get(sibling.id))).toContain("shared rig text");
+      for (const session of sessionRegistry.getSessionsForRig(rigId)) {
+        sessionRegistry.markDetached(session.id);
+        sessionRegistry.clearBinding(session.nodeId);
+      }
+      tmux.startServer = vi.fn(async () => {});
+      tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+      (tmux.sendText as ReturnType<typeof vi.fn>).mockClear();
+      const launched = await inst.launchPersistedFresh(rigId, worker.id);
+      expect(launched.status, JSON.stringify(launched)).toBe("launched");
+      expect((tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.some(([, text]) => typeof text === "string" && text.includes("worker only"))).toBe(true);
+    } finally { db.close(); }
+  });
+
+  it.each(["missing agent", "throwing resolver"])("running kept-pane recipe failure preserves the actual shell (%s)", async mode => {
+    const agentPath = `${RIG_ROOT}/agents/impl/agent.yaml`;
+    const files = { [agentPath]: agentYaml("impl") };
+    let unavailable = false;
+    const fsOps: AgentResolverFsOps = { readFile: path => { if (path in files) return files[path]!; throw new Error(`Not found: ${path}`); },
+      exists: path => { if (unavailable && path === agentPath) { if (mode === "throwing resolver") throw new Error("fixture resolver threw"); return false; } return path in files; } };
+    const { db, rigRepo, sessionRegistry, eventBus, inst, adapter, tmux } = setup(files, undefined, undefined, undefined, undefined, { fsOps });
+    try {
+      migrate(db, ALL_MIGRATIONS);
+      const made = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+      expect(made.ok).toBe(true); if (!made.ok) return;
+      const rigId = made.result.rigId, node = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+      const original = sessionRegistry.getSessionsForRig(rigId).find(s => s.nodeId === node.id)!;
+      expect(original.status).toBe("running");
+      db.prepare("UPDATE nodes SET restore_policy='relaunch_fresh' WHERE id=?").run(node.id);
+      db.prepare("DELETE FROM node_startup_context WHERE node_id=?").run(node.id);
+      const guard = new SeatDeliveryGuard(db, target => resolveGuardTarget(db, target)); tmux.deliveryGuard = guard;
+      Object.assign(tmux, { getDefaultShell: vi.fn(async () => "/bin/sh"),
+        respawnPane: vi.fn(async () => ({ ok: true as const })), setRemainOnExit: vi.fn(async () => ({ ok: true as const })),
+        isPaneDead: vi.fn(async () => true), signalPaneProcess: vi.fn(async () => ({ ok: true as const })) });
+      const snapshotRepo = new SnapshotRepository(db), checkpointStore = new CheckpointStore(db);
+      const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
+      const snap = snapshotCapture.captureSnapshot(rigId, "manual");
+      const restore = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture, checkpointStore,
+        nodeLauncher: (inst as any).deps.nodeLauncher, tmuxAdapter: tmux,
+        claudeResume: { canResume: () => false, resume: vi.fn() } as never,
+        codexResume: { canResume: () => false, resume: vi.fn() } as never,
+        freshLaunch: (id, nodeId, opts) => inst.launchPersistedFresh(id, nodeId, opts),
+        freshLaunchAvailable: (id, nodeId) => inst.canLaunchPersistedFresh(id, nodeId) });
+      expect(inst.canLaunchPersistedFresh(rigId, node.id)).toBe(true); unavailable = true;
+      expect(inst.canLaunchPersistedFresh(rigId, node.id)).toBe(true);
+      const registrations = vi.spyOn(sessionRegistry, "registerSession");
+      vi.mocked(adapter.launchHarness!).mockClear(); vi.mocked(tmux.createSession).mockClear(); vi.mocked(tmux.killSession).mockClear();
+      const result = await guard.lifecycle([node.id], () => restore.launchSingleNode(rigId, node.logicalId, { keepPane: true, snapshotId: snap.id }));
+      expect(result.launched?.[0], JSON.stringify(result)).toMatchObject({ status: "failed", error: expect.stringContaining(mode === "missing agent" ? "No agent.yaml" : "fixture resolver threw") });
+      expect(tmux.signalPaneProcess).toHaveBeenCalledTimes(1); expect(tmux.respawnPane).toHaveBeenCalledTimes(1);
+      expect(tmux.killSession).not.toHaveBeenCalled(); expect(tmux.createSession).not.toHaveBeenCalled();
+      expect(adapter.launchHarness).not.toHaveBeenCalled(); expect(registrations).toHaveBeenCalledTimes(1);
+      const provisional = registrations.mock.results[0]!.value;
+      const sessions = sessionRegistry.getSessionsForRig(rigId);
+      expect(sessions.find(s => s.id === original.id)?.status).toBe("superseded");
+      expect(sessions.filter(s => s.nodeId === node.id && s.status === "running").map(s => s.id)).toEqual([provisional.id]);
+      expect(sessionRegistry.getBindingForNode(node.id)).toMatchObject({ tmuxSession: original.sessionName, tmuxPane: "%1" });
+      expect(snapshotCapture.captureSnapshot(rigId, "auto-periodic").data.activeOccupantsByNode?.[node.id])
+        .toEqual({ kind: "resolved", sessionId: provisional.id });
+    } finally { db.close(); }
+  });
+
+  it.each(["dev-impl@test-rig", "retained-worker@older-rig", "Adopted Worker", "Adopted Worker (refused harness)"])(
+    "fresh standby recipe keeps %s and one active occupant through the real launch chain",
+    async testName => {
+      const refusedHarness = testName.endsWith(" (refused harness)");
+      const retainedName = refusedHarness ? "Adopted Worker" : testName;
+      const { db, rigRepo, sessionRegistry, eventBus, inst, adapter, tmux } = setup();
+      try {
+        migrate(db, ALL_MIGRATIONS);
+        const made = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+        expect(made.ok).toBe(true); if (!made.ok) return;
+        const rigId = made.result.rigId, node = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+        const original = sessionRegistry.getSessionsForRig(rigId).find(s => s.nodeId === node.id)!;
+        db.prepare("UPDATE nodes SET restore_policy='relaunch_fresh' WHERE id=?").run(node.id);
+        db.prepare("UPDATE sessions SET session_name=? WHERE id=?").run(retainedName, original.id);
+        sessionRegistry.updateBinding(node.id, { tmuxSession: retainedName, tmuxPane: "%1" });
+        sessionRegistry.markIntentionallyStopped(original.id);
+        db.prepare("DELETE FROM node_startup_context WHERE node_id=?").run(node.id);
+        const identity = "$1|42|100|%1";
+        eventBus.emit({ type: "session.stopped", rigId, nodeId: node.id, sessionId: original.id, sessionName: retainedName,
+          operator: "daemon:seat-reaper", reason: "idle_reap", standbyPane: identity });
+        const standby = readStandbyStop(db, node.id); expect(standby).not.toBeNull();
+        const guard = new SeatDeliveryGuard(db, target => resolveGuardTarget(db, target)); tmux.deliveryGuard = guard;
+        Object.assign(tmux, {
+          getDefaultShell: vi.fn(async () => "/bin/sh"), standbyPaneIdentity: vi.fn(async () => identity),
+          respawnPane: vi.fn(async () => ({ ok: true as const })), setRemainOnExit: vi.fn(async () => ({ ok: true as const })),
+          isPaneDead: vi.fn(async () => true), signalPaneProcess: vi.fn(async () => ({ ok: true as const })),
+        });
+        const snapshotRepo = new SnapshotRepository(db), checkpointStore = new CheckpointStore(db);
+        const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
+        const restore = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture, checkpointStore,
+          nodeLauncher: (inst as any).deps.nodeLauncher, tmuxAdapter: tmux,
+          claudeResume: { canResume: () => false, resume: vi.fn() } as never,
+          codexResume: { canResume: () => false, resume: vi.fn() } as never,
+          freshLaunch: (id, nodeId, opts) => inst.launchPersistedFresh(id, nodeId, opts),
+        });
+        const registrations = vi.spyOn(sessionRegistry, "registerSession");
+        vi.mocked(adapter.launchHarness!).mockClear(); vi.mocked(tmux.createSession).mockClear(); vi.mocked(tmux.killSession).mockClear();
+        if (refusedHarness) vi.mocked(adapter.launchHarness!).mockResolvedValue({ ok: false, code: "harness_refused", message: "fixture harness refused" });
+        const result = await guard.lifecycle([node.id], () => restore.launchSingleNode(rigId, node.logicalId, { standby: standby! }));
+        expect(result.launched?.[0], JSON.stringify(result)).toMatchObject({ status: refusedHarness ? "failed" : "fresh-primed" });
+        expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
+        expect(tmux.killSession).not.toHaveBeenCalled(); expect(tmux.createSession).not.toHaveBeenCalled();
+        const registered = registrations.mock.results.map(call => call.value);
+        expect(registered).toHaveLength(2);
+        const [provisional, replacement] = registered;
+        const sessions = sessionRegistry.getSessionsForRig(rigId);
+        expect(sessions.find(s => s.id === provisional.id)?.status).toBe("superseded");
+        expect(sessions.filter(s => s.nodeId === node.id && s.status === "running").map(s => s.id)).toEqual([replacement.id]);
+        expect(replacement.sessionName).toBe(retainedName);
+        expect(sessionRegistry.getBindingForNode(node.id)).toMatchObject({ tmuxSession: retainedName, tmuxPane: "%1" });
+        expect(snapshotCapture.captureSnapshot(rigId, "auto-periodic").data.activeOccupantsByNode?.[node.id])
+          .toEqual({ kind: "resolved", sessionId: replacement.id });
+      } finally { db.close(); }
+    },
+  );
+
+  it("persisted fresh launch forwards the retained pane to the existing node launcher", async () => {
+    const { db, rigRepo, sessionRegistry, inst, adapter } = setup();
+    try {
+      const created = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+      expect(created.ok).toBe(true); if (!created.ok) return;
+      const rigId = created.result.rigId, node = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+      const session = sessionRegistry.getSessionsForRig(rigId).find(s => s.nodeId === node.id)!;
+      const binding = sessionRegistry.getBindingForNode(node.id)!;
+      const native = vi.spyOn((inst as any).deps.nodeLauncher, "launchNode").mockResolvedValue({ ok: true, session, binding });
+      vi.mocked(adapter.launchHarness!).mockClear();
+      const launched = await inst.launchPersistedFresh(rigId, node.id, { keepPane: "%1" });
+      expect(launched.status, JSON.stringify(launched)).toBe("launched");
+      expect(native).toHaveBeenCalledWith(rigId, node.logicalId, expect.objectContaining({ keepPane: "%1" }));
+      expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
+    } finally { db.close(); }
+  });
+
+  it("#3870: a kept-pane launch that fails keeps the launcher's warnings in its result", async () => {
+    const { db, rigRepo, inst } = setup();
+    try {
+      const created = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+      expect(created.ok).toBe(true); if (!created.ok) return;
+      const rigId = created.result.rigId, node = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+      const warning = "Could not update OPENRIG_SEAT_PROJECT_DIR in tmux session \"x\"; fixture";
+      vi.spyOn((inst as any).deps.nodeLauncher, "launchNode")
+        .mockResolvedValue({ ok: false, code: "pane_not_respawned", message: "fixture respawn failed", warnings: [warning] });
+      const launched = await inst.launchPersistedFresh(rigId, node.id, { keepPane: "%1" });
+      expect(launched).toMatchObject({ status: "failed", code: "pane_not_respawned", warnings: [warning] });
+    } finally { db.close(); }
+  });
+
+  it("launches an edited rig-layer action from the seat's recipe", async () => {
+    const { editSavedStartupText } = await import("../src/domain/seat-startup-text.js");
+    const { db, rigRepo, sessionRegistry, inst, tmux } = setup({ [nodePath.resolve(RIG_ROOT, "agents/impl/agent.yaml")]: agentYaml("impl") });
+    try {
+      const spec = makeRigSpec();
+      spec.startup = { files: [], actions: [{ type: "send_text", value: "rig original", phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true }] };
+      const result = await inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT);
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      if (!result.ok) return;
+      const rigId = result.result.rigId;
+      const node = rigRepo.getRig(rigId)!.nodes[0]!;
+      const actions = JSON.parse((db.prepare("SELECT startup_actions_json FROM node_startup_context WHERE node_id = ?").get(node.id) as { startup_actions_json: string }).startup_actions_json);
+      const contextIndex = actions.findIndex((action: { value: string }) => action.value === "rig original");
+      const input = { nodeId: node.id, logicalId: node.logicalId, layer: "rig" as const, recipeIndex: 0, contextIndex, value: "rig replacement" };
+      const preview = editSavedStartupText(db, input);
+      expect(preview.ok).toBe(true);
+      if (!preview.ok) return;
+      expect(editSavedStartupText(db, { ...input, expectedRevision: preview.revision }).ok).toBe(true);
+      for (const session of sessionRegistry.getSessionsForRig(rigId)) { sessionRegistry.markDetached(session.id); sessionRegistry.clearBinding(session.nodeId); }
+      tmux.startServer = vi.fn(async () => {});
+      tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+      vi.mocked(tmux.sendText).mockClear();
+      const launched = await inst.launchPersistedFresh(rigId, node.id);
+      expect(launched.status, JSON.stringify(launched)).toBe("launched");
+      expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toContain("rig replacement");
+    } finally { db.close(); }
+  });
+
+  it("keeps a seat-only replacement when a fresh launch resolves the shared agent source again", async () => {
+    const { editSavedStartupText } = await import("../src/domain/seat-startup-text.js");
+    const agent = `${agentYaml("impl")}\nstartup:\n  actions:\n    - type: send_text\n      value: shared original\n      phase: after_ready\n      applies_on: [fresh_start, restore]\n      idempotent: true\n`;
+    const agentPath = nodePath.resolve(RIG_ROOT, "agents/impl/agent.yaml");
+    const files = { [agentPath]: agent };
+    const { db, rigRepo, sessionRegistry, inst, tmux } = setup(files);
+    try {
+      const created = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+      expect(created.ok, JSON.stringify(created)).toBe(true);
+      if (!created.ok) return;
+      const rigId = created.result.rigId;
+      const node = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+      const actions = JSON.parse((db.prepare("SELECT startup_actions_json FROM node_startup_context WHERE node_id = ?").get(node.id) as { startup_actions_json: string }).startup_actions_json);
+      const contextIndex = actions.findIndex((a: { value: string }) => a.value === "shared original");
+      const request = { nodeId: node.id, logicalId: node.logicalId, layer: "context" as const, recipeIndex: 0, contextIndex, value: "seat replacement" };
+      const preview = editSavedStartupText(db, request);
+      expect(preview.ok).toBe(true);
+      if (!preview.ok) return;
+      expect(editSavedStartupText(db, { ...request, expectedRevision: preview.revision }).ok).toBe(true);
+      for (const session of sessionRegistry.getSessionsForRig(rigId)) {
+        sessionRegistry.markDetached(session.id);
+        sessionRegistry.clearBinding(session.nodeId);
+      }
+      tmux.startServer = vi.fn(async () => {});
+      tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+      (tmux.sendText as ReturnType<typeof vi.fn>).mockClear();
+      const launched = await inst.launchPersistedFresh(rigId, node.id);
+      expect(launched.status, JSON.stringify(launched)).toBe("launched");
+      expect((tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.some(([, text]) => typeof text === "string" && text.includes("seat replacement"))).toBe(true);
+      expect(agent).toContain("shared original");
+      for (const session of sessionRegistry.getSessionsForRig(rigId)) {
+        sessionRegistry.markDetached(session.id);
+        sessionRegistry.clearBinding(session.nodeId);
+      }
+      files[agentPath] = agent.replace("shared original", "changed source");
+      (tmux.sendText as ReturnType<typeof vi.fn>).mockClear();
+      const sessionCount = sessionRegistry.getSessionsForRig(rigId).length;
+      const { inspectSavedStartupText } = await import("../src/domain/seat-startup-text.js");
+      const currentSource = await inst.inspectStartupActions(rigId, node.id);
+      expect(inspectSavedStartupText(db, node.id, node.logicalId, currentSource)).toMatchObject({ overrides: [{ status: "stale", value: "seat replacement" }] });
+      const changedSource = await inst.launchPersistedFresh(rigId, node.id);
+      expect(changedSource).toMatchObject({ status: "launched", warnings: expect.arrayContaining([expect.stringContaining("stale")]) });
+      expect(sessionRegistry.getSessionsForRig(rigId)).toHaveLength(sessionCount + 1);
+      expect((tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.some(([, text]) => typeof text === "string" && text.includes("changed source"))).toBe(true);
+    } finally { db.close(); }
+  });
+
+  it("uses an updated member action on a fresh launch from its saved recipe", async () => {
+    const { editSavedStartupText } = await import("../src/domain/seat-startup-text.js");
+    const { db, rigRepo, sessionRegistry, inst, tmux } = setup({ [nodePath.resolve(RIG_ROOT, "agents/impl/agent.yaml")]: agentYaml("impl") });
+    try {
+      const spec = makeRigSpec();
+      spec.pods[0]!.members[0]!.startup = { files: [], actions: [{ type: "send_text", value: "old instruction", phase: "after_ready", idempotent: true, appliesOn: ["fresh_start", "restore"] }] };
+      const created = await inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT);
+      expect(created.ok, JSON.stringify(created)).toBe(true);
+      if (!created.ok) return;
+      const rigId = created.result.rigId;
+      const node = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+      const actions = JSON.parse((db.prepare("SELECT startup_actions_json FROM node_startup_context WHERE node_id = ?").get(node.id) as { startup_actions_json: string }).startup_actions_json);
+      const contextIndex = actions.findIndex((a: { value: string }) => a.value === "old instruction");
+      const request = { nodeId: node.id, logicalId: node.logicalId, layer: "member" as const, recipeIndex: 0, contextIndex, value: "new instruction" };
+      const preview = editSavedStartupText(db, request);
+      expect(preview.ok).toBe(true);
+      if (!preview.ok) return;
+      expect(editSavedStartupText(db, { ...request, expectedRevision: preview.revision }).ok).toBe(true);
+      for (const session of sessionRegistry.getSessionsForRig(rigId)) {
+        sessionRegistry.markDetached(session.id);
+        sessionRegistry.clearBinding(session.nodeId);
+      }
+      tmux.startServer = vi.fn(async () => {});
+      tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+      (tmux.sendText as ReturnType<typeof vi.fn>).mockClear();
+      const launched = await inst.launchPersistedFresh(rigId, node.id);
+      expect(launched.status, JSON.stringify(launched)).toBe("launched");
+      expect((tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.some(([, text]) => typeof text === "string" && text.includes("new instruction"))).toBe(true);
+      expect((tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.some(([, text]) => typeof text === "string" && text.includes("old instruction"))).toBe(false);
+    } finally { db.close(); }
+  });
+
   it("injects rig identity context into launched agent startup actions", async () => {
     const { db, inst, tmux } = setup();
     const yaml = RigSpecCodec.serialize(makeRigSpec());
@@ -998,6 +1371,32 @@ profiles:
     expect(paths[paths.indexOf("openrig-start.md") + 1]).toBe("openrig-context-entry.md");
 
     db.close();
+  });
+
+  it.each([true, false])("projects the rig override and the inherited default independently (daemon default %s)", async daemonDefault => {
+    const { db, inst, adapter, rigRepo } = setup(undefined, undefined, undefined, () => daemonDefault);
+    try {
+      const rigs = [{ name: "overridden", override: !daemonDefault }, { name: "inherited" }];
+      for (const { name, override } of rigs) {
+        const spec = makeRigSpec({ name, defaultOnboardingPack: override });
+        const materialized = await inst.materialize(RigSpecCodec.serialize(spec), RIG_ROOT);
+        if (!materialized.ok) throw new Error(JSON.stringify(materialized));
+        const { rigId } = materialized.result;
+        const node = rigRepo.getRig(rigId)?.nodes[0];
+        if (!node) throw new Error(`No seat materialized for ${name}`);
+
+        vi.mocked(adapter.deliverStartup).mockClear();
+        const launched = await inst.launchPersistedFresh(rigId, node.id);
+        expect(launched, JSON.stringify(launched)).toMatchObject({ status: "launched" });
+        const delivered = vi.mocked(adapter.deliverStartup).mock.calls.flatMap(([files]) => files.map(file => file.path));
+        expect(delivered).toEqual(expect.arrayContaining(["openrig-start.md", "openrig-context-entry.md"]));
+        expect(delivered.filter(file => file.startsWith("openrig-onboarding-"))).toEqual(
+          (override ?? daemonDefault) ? ["openrig-onboarding-01.md", "openrig-onboarding-02.md"] : [],
+        );
+      }
+    } finally {
+      db.close();
+    }
   });
 
   it("does not rewrite an existing rig when onboarding is enabled for future launches", async () => {
@@ -1342,6 +1741,283 @@ profiles:
     db.close();
   });
 
+  it("#3579 seatContinuityPolicy reads the strategy and mechanic the spec says today, for a restore or a fresh launch of a seat that started earlier", async () => {
+    const agentPath = `${RIG_ROOT}/agents/impl/agent.yaml`;
+    const files: Record<string, string> = { [agentPath]: agentYaml("impl") };
+    const { db, rigRepo, inst } = setup(files);
+    const yaml = `
+version: "0.2"
+name: test-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: claude-code
+        cwd: .
+    edges: []
+edges: []
+`;
+    const result = await inst.instantiate(yaml, RIG_ROOT);
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    const rigId = result.result.rigId;
+    const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+    // As first started, the spec selected nothing: nothing to arm.
+    expect(await inst.seatContinuityPolicy(rigId, nodeId)).toMatchObject({ ok: true, compactionStrategy: "default-compaction", runtime: "claude-code" });
+    // The spec changes later (the role now selects managed-compaction): the seat's next start reads it as it is now.
+    files[agentPath] = "version: \"0.2\"\nname: impl\ndefaults:\n  runtime: claude-code\n  lifecycle:\n    compaction_strategy: managed-compaction\nresources:\n  skills: []\nprofiles:\n  default:\n    uses:\n      skills: []";
+    expect(await inst.seatContinuityPolicy(rigId, nodeId)).toMatchObject({ ok: true, compactionStrategy: "managed-compaction", runtime: "claude-code" });
+    // The apprentice strategy carries its mechanic, resolved the same three-level way as a first start.
+    files[agentPath] = "version: \"0.2\"\nname: impl\ndefaults:\n  runtime: claude-code\n  lifecycle:\n    compaction_strategy: apprentice-handover\n    mechanic: mech@rig\nresources:\n  skills: []\nprofiles:\n  default:\n    uses:\n      skills: []";
+    expect(await inst.seatContinuityPolicy(rigId, nodeId)).toMatchObject({ ok: true, compactionStrategy: "apprentice-handover", mechanic: "mech@rig" });
+    // A spec that can no longer be read says why (a warning for the caller); a seat with no launch recipe is silent.
+    delete files[agentPath];
+    expect(await inst.seatContinuityPolicy(rigId, nodeId)).toMatchObject({ ok: false });
+    const bare = rigRepo.addNode(rigId, "dev.adopted", { runtime: "claude-code" });
+    expect(await inst.seatContinuityPolicy(rigId, bare.id)).toEqual({ ok: false, reason: "no launch recipe or runtime", silent: true });
+    db.close();
+  });
+
+  it("a member's own compaction_strategy and mechanic survive rig export: the re-imported seat resolves the same continuity", async () => {
+    const { db, rigRepo, sessionRegistry, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+    try {
+      const yaml = `
+version: "0.2"
+name: test-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: claude-code
+        cwd: .
+        compaction_strategy: apprentice-handover
+        mechanic: ops-mech@mech-rig
+    edges: []
+edges: []
+`;
+      const continuity = { ok: true, compactionStrategy: "apprentice-handover", mechanic: "ops-mech@mech-rig" };
+      const original = await inst.instantiate(yaml, RIG_ROOT);
+      expect(original.ok, JSON.stringify(original)).toBe(true);
+      if (!original.ok) return;
+      const originalNode = rigRepo.getRig(original.result.rigId)!.nodes[0]!.id;
+      expect(await inst.seatContinuityPolicy(original.result.rigId, originalNode)).toMatchObject(continuity);
+
+      const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
+      const exported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(original.result.rigId) as RigSpec;
+      const imported = await inst.instantiate(RigSpecCodec.serialize({ ...exported, name: "test-rig-imported" }), RIG_ROOT);
+      expect(imported.ok, JSON.stringify(imported)).toBe(true);
+      if (!imported.ok) return;
+      const importedNode = rigRepo.getRig(imported.result.rigId)!.nodes[0]!.id;
+      expect(await inst.seatContinuityPolicy(imported.result.rigId, importedNode)).toMatchObject(continuity);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("a pod's cold_start opt-in survives rig export for its seats, and a seat added later without it stays out", async () => {
+    const { db, rigRepo, sessionRegistry, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+    // A seat cold-starts on its recipe's member cold_start, else on its recipe's pod cold_start.
+    const optedIn = (rigId: string) => Object.fromEntries(rigRepo.getRig(rigId)!.nodes.map((node) => {
+      const pod = rigRepo.getNodeLaunchRecipe(node.id)?.rigSpec.pods.find((p) => p.id === "dev");
+      const member = pod?.members.find((m) => m.id === node.logicalId.split(".")[1]);
+      return [node.logicalId, (member?.coldStart ?? pod?.coldStart) === true];
+    }));
+    try {
+      const yaml = `
+version: "0.2"
+name: cold-rig
+pods:
+  - id: dev
+    label: Dev
+    cold_start: true
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: claude-code
+        cwd: .
+    edges: []
+edges: []
+`;
+      const original = await inst.instantiate(yaml, RIG_ROOT);
+      expect(original.ok, JSON.stringify(original)).toBe(true);
+      if (!original.ok) return;
+      const added = await inst.addMemberToPod(original.result.rigId, "dev",
+        { id: "extra", agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }, RIG_ROOT);
+      expect(added, JSON.stringify(added)).toMatchObject({ ok: true });
+      expect(optedIn(original.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": false });
+
+      const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
+      const exported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(original.result.rigId) as RigSpec;
+      const imported = await inst.instantiate(RigSpecCodec.serialize({ ...exported, name: "cold-rig-imported" }), RIG_ROOT);
+      expect(imported.ok, JSON.stringify(imported)).toBe(true);
+      if (!imported.ok) return;
+      expect(optedIn(imported.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": false });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("#3579 R2: a seat that is not Claude is not resolved against its spec: no warning for a notice it never had", async () => {
+    const agentPath = `${RIG_ROOT}/agents/impl/agent.yaml`;
+    const files: Record<string, string> = { [agentPath]: agentYaml("impl") };
+    const { db, rigRepo, inst } = setup(files);
+    const yaml = `
+version: "0.2"
+name: test-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: codex
+        cwd: .
+    edges: []
+edges: []
+`;
+    const result = await inst.instantiate(yaml, RIG_ROOT);
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    const rigId = result.result.rigId;
+    const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+    expect(await inst.seatContinuityPolicy(rigId, nodeId)).toEqual({ ok: true, compactionStrategy: "default-compaction", mechanic: undefined, runtime: "codex" });
+    // Its spec can no longer be read: still no resolution and no warning (a Claude seat in the same state warns, as the test above shows).
+    delete files[agentPath];
+    expect(await inst.seatContinuityPolicy(rigId, nodeId)).toEqual({ ok: true, compactionStrategy: "default-compaction", mechanic: undefined, runtime: "codex" });
+    db.close();
+  });
+
+  describe("a seat moved with rig seat set-runtime", () => {
+    let root: string;
+    afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+    /** A seat materialized on Codex, with a model and effort its member authored for Codex, then moved to Claude as
+     *  rig seat set-runtime records it: the node's runtime and the settings the move chose (none here: Claude's own
+     *  defaults). Its launch recipe keeps the member as materialized. Its agent selects a plugin only Claude reads (no
+     *  Codex manifest), one of whose skills holds a link: resolving the seat for Claude leaves that skill out with a
+     *  warning, and resolving it for Codex never reads the plugin. */
+    async function movedSeat() {
+      root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "moved-seat-"));
+      const put = (file: string, text: string) => { fs.mkdirSync(nodePath.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+      const plugin = nodePath.join(root, "plugins", "claude-only");
+      put(nodePath.join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "claude-only", version: "1.0.0" }));
+      for (const id of ["review", "handoff"]) put(nodePath.join(plugin, "skills", id, "SKILL.md"), `---\nname: ${id}\ndescription: ${id}\n---\n${id}`);
+      fs.symlinkSync(nodePath.join(plugin, "skills", "handoff", "SKILL.md"), nodePath.join(plugin, "skills", "review", "linked.md"));
+      const rigRoot = nodePath.join(root, "rig");
+      const agentPath = nodePath.join(rigRoot, "agents", "impl", "agent.yaml");
+      const agentText = `name: impl\nversion: "1.0"\nresources:\n  plugins:\n    - id: claude-only\n      source: { kind: local, path: ${plugin} }\nprofiles:\n  default:\n    uses:\n      plugins: [claude-only]\n`;
+      put(agentPath, agentText);
+      const fixture = setup(undefined, undefined, undefined, undefined, undefined,
+        { fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf8"), exists: (p: string) => fs.existsSync(p) } });
+      const result = await fixture.inst.instantiate(`
+version: "0.2"
+name: test-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: codex
+        model: gpt-6-astra
+        effort: xhigh
+        cwd: .
+    edges: []
+edges: []
+`, rigRoot);
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      const rigId = result.result.rigId;
+      const nodeId = fixture.rigRepo.getRig(rigId)!.nodes[0]!.id;
+      const before = await fixture.inst.seatSkillSelection(rigId, nodeId);
+      fixture.db.prepare("UPDATE nodes SET runtime = 'claude-code', model = NULL, effort = NULL, advisor = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+      expect(fixture.rigRepo.getNodeLaunchRecipe(nodeId)!.rigSpec.pods[0]!.members[0]).toMatchObject({ runtime: "codex", model: "gpt-6-astra" });
+      return { ...fixture, rigId, nodeId, before, agentPath, agentText };
+    }
+    /** Its session ends and a restore launches it fresh from the recipe: on Claude, never Codex. The Claude launch's binding. */
+    async function launchFresh(f: Awaited<ReturnType<typeof movedSeat>>) {
+      for (const session of f.sessionRegistry.getSessionsForRig(f.rigId)) f.sessionRegistry.markDetached(session.id);
+      f.sessionRegistry.clearBinding(f.nodeId);
+      vi.mocked(f.adapter.launchHarness).mockClear();
+      vi.mocked(f.codexAdapter.launchHarness).mockClear();
+      const fresh = await f.inst.launchPersistedFresh(f.rigId, f.nodeId);
+      expect(fresh.status, JSON.stringify(fresh)).toBe("launched");
+      expect(f.codexAdapter.launchHarness).not.toHaveBeenCalled();
+      expect(f.adapter.launchHarness).toHaveBeenCalledTimes(1);
+      return vi.mocked(f.adapter.launchHarness).mock.calls[0]![0];
+    }
+    const pluginSkipped = (out: Awaited<ReturnType<PodRigInstantiator["seatSkillSelection"]>>) =>
+      out.ok && out.selection.warnings.some((w) => w.startsWith("plugin_skill_skipped: plugin claude-only"));
+
+    it("resolves today's skill selection for its new runtime", async () => {
+      const { db, inst, rigId, nodeId, before } = await movedSeat();
+      expect(pluginSkipped(before), JSON.stringify(before)).toBe(false);
+      const after = await inst.seatSkillSelection(rigId, nodeId);
+      expect(pluginSkipped(after), JSON.stringify(after)).toBe(true);
+      db.close();
+    });
+
+    it("launches fresh on its new runtime, without the old runtime's model or effort", async () => {
+      const f = await movedSeat();
+      const binding = await launchFresh(f);
+      expect(binding.model).toBeUndefined();
+      expect(binding.effort).toBeUndefined();
+      expect(f.db.prepare("SELECT runtime, model, effort FROM nodes WHERE id = ?").get(f.nodeId)).toEqual({ runtime: "claude-code", model: null, effort: null });
+      f.db.close();
+    });
+
+    it("launches fresh with the advisor its move stored, though the agent spec names another since", async () => {
+      const f = await movedSeat();
+      f.db.prepare("UPDATE nodes SET advisor = 'advisor-at-move' WHERE id = ?").run(f.nodeId);
+      fs.writeFileSync(f.agentPath, `${f.agentText}defaults:\n  advisor: advisor-now\n`);
+      expect((await launchFresh(f)).advisor).toBe("advisor-at-move");
+      expect(f.db.prepare("SELECT advisor FROM nodes WHERE id = ?").get(f.nodeId)).toEqual({ advisor: "advisor-at-move" });
+      f.db.close();
+    });
+  });
+
+  it("a seat that was not moved keeps its recipe's model and effort when its node has none stored", async () => {
+    const files: Record<string, string> = { [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") };
+    const { db, rigRepo, sessionRegistry, inst, codexAdapter } = setup(files);
+    const result = await inst.instantiate(`
+version: "0.2"
+name: test-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: codex
+        model: gpt-6-astra
+        effort: xhigh
+        cwd: .
+    edges: []
+edges: []
+`, RIG_ROOT);
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    const rigId = result.result.rigId;
+    const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+    db.prepare("UPDATE nodes SET model = NULL WHERE id = ?").run(nodeId);
+    for (const session of sessionRegistry.getSessionsForRig(rigId)) sessionRegistry.markDetached(session.id);
+    sessionRegistry.clearBinding(nodeId);
+    vi.mocked(codexAdapter.launchHarness).mockClear();
+    const fresh = await inst.launchPersistedFresh(rigId, nodeId);
+    expect(fresh.status, JSON.stringify(fresh)).toBe("launched");
+    expect(vi.mocked(codexAdapter.launchHarness).mock.calls[0]![0]).toMatchObject({ model: "gpt-6-astra", effort: "xhigh" });
+    db.close();
+  });
+
   // CP2-R3: Topological ordering enforced (delegates_to edge)
   it("launches nodes in topological order based on edges", async () => {
     const files = {
@@ -1466,6 +2142,20 @@ profiles:
       expect(sessions.length).toBeGreaterThan(0);
       expect(sessions[0]!.restore_policy).toBe("checkpoint_only");
     }
+    db.close();
+  });
+
+  it("#3579 a terminal-only seat with a launch recipe reads no continuity policy, silently (builtin:terminal is not an agent spec)", async () => {
+    const { db, rigRepo, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+    const spec = makeRigSpec({ pods: [{ id: "infra", label: "Infra",
+      members: [{ id: "server", agentRef: "builtin:terminal", profile: "none", runtime: "terminal", cwd: "." }], edges: [] }] });
+    const result = await inst.materialize(RigSpecCodec.serialize(spec), RIG_ROOT);
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    const node = rigRepo.getRig(result.result.rigId)!.nodes[0]!;
+    // The control: the seat does keep a launch recipe, the shape materialize, expand and add-member all create.
+    expect(rigRepo.getNodeLaunchRecipe(node.id)).not.toBeNull();
+    expect(await inst.seatContinuityPolicy(result.result.rigId, node.id)).toEqual({ ok: false, reason: "a terminal seat selects no continuity strategy", silent: true });
     db.close();
   });
 
@@ -2480,6 +3170,168 @@ profiles:
     });
   });
 
+  describe("keep_alive resolution and retention (#2940)", () => {
+    const keptAgentYaml = (name: string) =>
+      `name: ${name}\nversion: "1.0.0"\ndefaults:\n  lifecycle:\n    keep_alive: true\nresources:\n  skills: []\nprofiles:\n  default:\n    uses:\n      skills: []`;
+    const keepOf = (db: ReturnType<typeof createFullTestDb>, nodeId: string) =>
+      (db.prepare("SELECT keep_alive FROM nodes WHERE id = ?").get(nodeId) as { keep_alive: number }).keep_alive;
+
+    it("stores the resolved value at every creation site: agent defaults, a member override and a terminal's own", async () => {
+      const { db, rigRepo, inst, tmux } = setup({
+        [`${RIG_ROOT}/agents/impl/agent.yaml`]: keptAgentYaml("impl"),
+        [`${RIG_ROOT}/agents/qa/agent.yaml`]: keptAgentYaml("qa"),
+        [`${RIG_ROOT}/agents/plain/agent.yaml`]: agentYaml("plain"),
+      });
+      try {
+        tmux.startServer = vi.fn(async () => {});
+        tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+        const members = [
+          { id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex" as const, cwd: "." },
+          { id: "qa", agentRef: "local:agents/qa", profile: "default", runtime: "codex" as const, cwd: ".", keepAlive: false },
+          { id: "plain", agentRef: "local:agents/plain", profile: "default", runtime: "codex" as const, cwd: "." },
+          { id: "server", agentRef: "builtin:terminal", profile: "none", runtime: "terminal", cwd: ".", keepAlive: true },
+        ];
+        const yaml = RigSpecCodec.serialize(makeRigSpec({ pods: [{ id: "dev", label: "Dev", members, edges: [] }] }));
+        const expected = { "dev.impl": 1, "dev.qa": 0, "dev.plain": 0, "dev.server": 1 };
+
+        const made = await inst.instantiate(yaml, RIG_ROOT);
+        expect(made.ok, JSON.stringify(made)).toBe(true);
+        if (!made.ok) return;
+        const upNodes = rigRepo.getRig(made.result.rigId)!.nodes;
+        expect(Object.fromEntries(upNodes.map((n) => [n.logicalId, keepOf(db, n.id)]))).toEqual(expected);
+
+        // materialize creates the nodes through createMemberNode, before any launch
+        const mat = await inst.materialize(RigSpecCodec.serialize(makeRigSpec({ name: "kept-mat", pods: [{ id: "dev", label: "Dev", members, edges: [] }] })), RIG_ROOT);
+        expect(mat.ok, JSON.stringify(mat)).toBe(true);
+        if (!mat.ok) return;
+        const matNodes = rigRepo.getRig(mat.result.rigId)!.nodes;
+        expect(Object.fromEntries(matNodes.map((n) => [n.logicalId, keepOf(db, n.id)]))).toEqual(expected);
+      } finally {
+        db.close();
+      }
+    });
+
+    it("a re-applied spec writes the newly resolved value; a fresh launch from the recipe keeps the stored one", async () => {
+      const { db, rigRepo, sessionRegistry, inst, tmux } = setup({
+        [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl"),
+      });
+      try {
+        tmux.startServer = vi.fn(async () => {});
+        tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+        const memberBase = { id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex" as const, cwd: "." };
+        const spec = (keepAlive?: boolean) => RigSpecCodec.serialize(makeRigSpec({
+          pods: [{ id: "dev", label: "Dev", members: [{ ...memberBase, ...(keepAlive === undefined ? {} : { keepAlive }) }], edges: [] }],
+        }));
+        const clearOccupancy = (rigId: string) => {
+          for (const s of sessionRegistry.getSessionsForRig(rigId)) {
+            sessionRegistry.markDetached(s.id);
+            sessionRegistry.clearBinding(s.nodeId);
+          }
+        };
+
+        const mat = await inst.materialize(spec(true), RIG_ROOT);
+        expect(mat.ok, JSON.stringify(mat)).toBe(true);
+        if (!mat.ok) return;
+        const rigId = mat.result.rigId;
+        const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+        expect(keepOf(db, nodeId)).toBe(1);
+
+        const launched = await inst.launchMaterialized(spec(true), RIG_ROOT, rigId);
+        expect(launched.ok, JSON.stringify(launched)).toBe(true);
+        expect(keepOf(db, nodeId)).toBe(1);
+
+        clearOccupancy(rigId);
+        const turnedOff = await inst.launchMaterialized(spec(), RIG_ROOT, rigId);
+        expect(turnedOff.ok, JSON.stringify(turnedOff)).toBe(true);
+        expect(keepOf(db, nodeId)).toBe(0);
+
+        rigRepo.setNodeKeepAlive(nodeId, true);
+        clearOccupancy(rigId);
+        await inst.launchPersistedFresh(rigId, nodeId);
+        expect(keepOf(db, nodeId)).toBe(1);
+      } finally {
+        db.close();
+      }
+    });
+
+    it("a first-start retry whose member resolves keep_alive differently isn't refused: it carries the seat's saved value", async () => {
+      const { db, rigRepo, sessionRegistry, inst, codexAdapter, tmux } = setup({
+        [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl"),
+        [`${RIG_ROOT}/agents/worker/agent.yaml`]: agentYaml("worker"),
+      });
+      try {
+        const start = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+        expect(start.ok, JSON.stringify(start)).toBe(true);
+        if (!start.ok) return;
+        const rigId = start.result.rigId;
+        vi.spyOn(codexAdapter, "project").mockResolvedValueOnce({ projected: [], skipped: [],
+          failed: [{ effectiveId: "fixture", error: "EACCES: projection ancestor" }] });
+        const memberRaw = { id: "worker", agent_ref: "local:agents/worker", profile: "default", runtime: "codex", cwd: ".", keep_alive: true };
+        expect(await inst.addMemberToPod(rigId, "dev", memberRaw, RIG_ROOT)).toMatchObject({ ok: true, result: { node: { status: "failed" } } });
+        const worker = rigRepo.getRig(rigId)!.nodes.find((n) => n.logicalId === "dev.worker")!;
+        expect(keepOf(db, worker.id)).toBe(1);
+        const session = sessionRegistry.getSessionsForRig(rigId).find((s) => s.nodeId === worker.id)!;
+        sessionRegistry.updateStatus(session.id, "exited");
+        sessionRegistry.clearBinding(worker.id);
+        tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+
+        // Without the member's keep_alive, its agent spec resolves it off; the recovery keeps the saved value instead.
+        const { keep_alive: _dropped, ...withoutKeepAlive } = memberRaw;
+        const retried = await inst.retryFirstStart(rigId, worker.id, withoutKeepAlive, RIG_ROOT);
+        expect(retried, JSON.stringify(retried)).toMatchObject({ ok: true, status: "launched" });
+        expect(keepOf(db, worker.id)).toBe(1);
+      } finally {
+        db.close();
+      }
+    });
+
+    it("a re-applied keep_alive: false stays off across export and import; a member that never declares it exports no key", async () => {
+      const { db, rigRepo, sessionRegistry, inst, tmux } = setup({
+        [`${RIG_ROOT}/agents/impl/agent.yaml`]: keptAgentYaml("impl"),
+        [`${RIG_ROOT}/agents/plain/agent.yaml`]: agentYaml("plain"),
+      });
+      try {
+        tmux.startServer = vi.fn(async () => {});
+        tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+        const spec = (name: string, keepAlive?: boolean) => RigSpecCodec.serialize(makeRigSpec({ name, pods: [{ id: "dev", label: "Dev", members: [
+          { id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex" as const, cwd: ".", ...(keepAlive === undefined ? {} : { keepAlive }) },
+          { id: "plain", agentRef: "local:agents/plain", profile: "default", runtime: "codex" as const, cwd: "." },
+        ], edges: [] }] }));
+        const mat = await inst.materialize(spec("kept-rt"), RIG_ROOT);
+        expect(mat.ok, JSON.stringify(mat)).toBe(true);
+        if (!mat.ok) return;
+        const rigId = mat.result.rigId;
+        const impl = rigRepo.getRig(rigId)!.nodes.find((n) => n.logicalId === "dev.impl")!;
+        expect(keepOf(db, impl.id)).toBe(1);
+        // The member turns off what its agent spec turns on, in a spec re-applied after the seat was created.
+        const reapplied = await inst.launchMaterialized(spec("kept-rt", false), RIG_ROOT, rigId);
+        expect(reapplied.ok, JSON.stringify(reapplied)).toBe(true);
+        expect(keepOf(db, impl.id)).toBe(0);
+
+        const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
+        const exported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(rigId) as RigSpec;
+        const members = exported.pods.find((p) => p.id === "dev")!.members;
+        expect(members.find((m) => m.id === "impl")?.keepAlive).toBe(false);
+        expect("keepAlive" in members.find((m) => m.id === "plain")!).toBe(false);
+
+        const imported = await inst.materialize(RigSpecCodec.serialize({ ...exported, name: "kept-rt-imported" }), RIG_ROOT);
+        expect(imported.ok, JSON.stringify(imported)).toBe(true);
+        if (!imported.ok) return;
+        const back = rigRepo.getRig(imported.result.rigId)!.nodes;
+        expect(Object.fromEntries(back.map((n) => [n.logicalId, keepOf(db, n.id)]))).toEqual({ "dev.impl": 0, "dev.plain": 0 });
+
+        // The first start of a materialized seat launches its saved, resolved settings, not a declaration of the member's:
+        // the member that never declared keep_alive still exports without it.
+        const first = await inst.launchFirstMaterializedNode(imported.result.rigId, back.find((n) => n.logicalId === "dev.plain")!.id);
+        expect(first, JSON.stringify(first)).toMatchObject({ ok: true });
+        const reexported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(imported.result.rigId) as RigSpec;
+        expect("keepAlive" in reexported.pods.find((p) => p.id === "dev")!.members.find((m) => m.id === "plain")!).toBe(false);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
   describe("pool block stored on the model node (#3395 Piece 1)", () => {
     const memberBase = { id: "impl", agent_ref: "local:agents/impl", profile: "default", runtime: "codex", cwd: "." };
     const yamlSpec = (pool?: unknown, name = "test-rig") => stringifyYaml({
@@ -2492,8 +3344,8 @@ profiles:
       ...fields,
     } });
 
-    function poolSetup() {
-      const ctx = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+    function poolSetup(extraDeps?: Record<string, unknown>) {
+      const ctx = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") }, undefined, undefined, undefined, undefined, extraDeps);
       ctx.tmux.startServer = vi.fn(async () => {});
       ctx.tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
       const clearOccupancy = (rigId: string) => {
@@ -2503,6 +3355,20 @@ profiles:
         }
       };
       return { ...ctx, clearOccupancy };
+    }
+
+    /** The instantiator with the seat-pool arm the daemon composes: `armSeatPoolOnLaunch` over its own database. */
+    function armedPoolSetup(arming: SeatPoolArming = { armed: true }) {
+      const late: { fn?: (nodeId: string) => string | null } = {};
+      const arm = vi.fn((nodeId: string) => late.fn!(nodeId));
+      const ctx = poolSetup({ seatPoolArm: arm });
+      const jobsRepo = new WatchdogJobsRepository(ctx.db);
+      const reg = { db: ctx.db, rigRepo: ctx.rigRepo, jobsRepo, warn: vi.fn<(message: string) => void>() };
+      late.fn = (nodeId) => armSeatPoolOnLaunch(reg, nodeId, arming);
+      const seatPoolJobs = () => ctx.db.prepare(
+        "SELECT job_id AS jobId, state, target_session AS targetSession FROM watchdog_jobs WHERE policy = 'seat-pool' ORDER BY registered_at, job_id",
+      ).all() as Array<{ jobId: string; state: string; targetSession: string }>;
+      return { ...ctx, arm, jobsRepo, reg, seatPoolJobs };
     }
 
     it("A spec with a valid `pool` block on the model member loads, stays `valid`, and the block is stored on the model node.", async () => {
@@ -2681,6 +3547,130 @@ profiles:
         const relaunched = await inst.launchPersistedFresh(rigId, nodeId);
         expect(relaunched.status, JSON.stringify(relaunched)).toBe("launched");
         expect(rigRepo.getNodePool(nodeId)).toEqual(fullBlock({ max: 7 }));
+      } finally {
+        db.close();
+      }
+    });
+
+    it("A rig launched and then re-applied with a valid `pool` block has one seat-pool job for the model member, refreshed with the re-applied block.", async () => {
+      const { db, rigRepo, inst, clearOccupancy, arm, seatPoolJobs } = armedPoolSetup();
+      try {
+        // `rig up` (import) goes through instantiate: the launch arms the job
+        const up = await inst.instantiate(yamlSpec({ max: 3, min: 1 }), RIG_ROOT);
+        expect(up.ok, JSON.stringify(up)).toBe(true);
+        if (!up.ok) return;
+        const rigId = up.result.rigId;
+        const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+        expect(arm).toHaveBeenCalledWith(nodeId);
+        expect(JSON.stringify(up)).not.toContain("seat pool");
+        const [job] = seatPoolJobs();
+        expect(seatPoolJobs()).toEqual([{ jobId: job!.jobId, state: "active", targetSession: "dev-impl@test-rig" }]);
+
+        clearOccupancy(rigId);
+        const again = await inst.launchMaterialized(yamlSpec({ max: 5, min: 2 }), RIG_ROOT, rigId);
+        expect(again, JSON.stringify(again)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+        expect(JSON.stringify(again)).not.toContain("seat pool");
+        expect(rigRepo.getNodePool(nodeId)).toEqual(fullBlock({ max: 5, min: 2 }));
+        expect(seatPoolJobs()).toEqual([{ jobId: job!.jobId, state: "active", targetSession: "dev-impl@test-rig" }]);
+        const spec = parseWatchdogSpec(new WatchdogJobsRepository(db).getByIdOrThrow(job!.jobId).specYaml);
+        expect(spec.context).toMatchObject({ model_node_id: nodeId, pool: { max: 5, min: 2 } });
+      } finally {
+        db.close();
+      }
+    });
+
+    it("A seat-pool arm that fails on launch is a launch warning and the launch still succeeds; the next re-apply, or daemon start, reconciles the model to one job, with no timer.", async () => {
+      for (const next of ["re-apply", "daemon start"] as const) {
+        const { db, rigRepo, inst, clearOccupancy, jobsRepo, reg, seatPoolJobs } = armedPoolSetup();
+        try {
+          const ensure = vi.spyOn(jobsRepo, "ensureAutoRegistration").mockImplementationOnce(() => {
+            throw new Error("database is locked");
+          });
+          const up = await inst.instantiate(yamlSpec({ max: 3 }), RIG_ROOT);
+          expect(up, JSON.stringify(up)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+          if (!up.ok) return;
+          const rigId = up.result.rigId;
+          const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+          expect(up.result.warnings?.filter((w) => w.includes("seat-pool"))).toEqual(["dev.impl: seat-pool job not ensured: database is locked"]);
+          ensure.mockRestore();
+          // nothing retries on its own: the model stays without a job until the next re-apply or daemon start
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(seatPoolJobs(), next).toEqual([]);
+
+          if (next === "re-apply") {
+            clearOccupancy(rigId);
+            const again = await inst.launchMaterialized(yamlSpec({ max: 3 }), RIG_ROOT, rigId);
+            expect(again, JSON.stringify(again)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+            expect(JSON.stringify(again)).not.toContain("seat-pool");
+          } else {
+            expect(reconcileSeatPoolsAtStartup(reg)).toEqual([expect.objectContaining({ nodeId, outcome: "registered", replaced: "none" })]);
+          }
+          expect(seatPoolJobs(), next).toHaveLength(1);
+          const [job] = seatPoolJobs();
+
+          // daemon start afterwards keeps the same one job
+          expect(reconcileSeatPoolsAtStartup(reg)).toEqual([expect.objectContaining({ nodeId, outcome: "active", job: expect.objectContaining({ jobId: job!.jobId }) })]);
+          expect(seatPoolJobs()).toEqual([job]);
+          expect(reg.warn).not.toHaveBeenCalled();
+        } finally {
+          db.close();
+        }
+      }
+    });
+
+    it("A seat-pool arm whose read of the rig's nodes fails is one launch warning, no node is armed, and the launch and the re-apply still return their result.", async () => {
+      const { db, rigRepo, inst, clearOccupancy, arm, seatPoolJobs } = armedPoolSetup();
+      try {
+        // only the read the seat-pool arm makes fails; every other read of the rig goes through
+        const getRig = rigRepo.getRig.bind(rigRepo);
+        const read = vi.spyOn(rigRepo, "getRig").mockImplementation((id: string) => {
+          if (new Error().stack?.includes("armSeatPools")) throw new Error("database is locked");
+          return getRig(id);
+        });
+        const up = await inst.instantiate(yamlSpec({ max: 3 }), RIG_ROOT);
+        expect(up, JSON.stringify(up)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+        if (!up.ok) return;
+        const rigId = up.result.rigId;
+        const warning = `rig ${rigId}: seat-pool jobs not ensured: database is locked`;
+        expect(up.result.warnings?.filter((w) => w.includes("seat-pool"))).toEqual([warning]);
+
+        clearOccupancy(rigId);
+        const again = await inst.launchMaterialized(yamlSpec({ max: 3 }), RIG_ROOT, rigId);
+        expect(again, JSON.stringify(again)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+        if (!again.ok) return;
+        expect(again.result.warnings?.filter((w) => w.includes("seat-pool"))).toEqual([warning]);
+        expect(arm).not.toHaveBeenCalled();
+        expect(seatPoolJobs()).toEqual([]);
+        read.mockRestore();
+      } finally {
+        db.close();
+      }
+    });
+
+    it("A spec with no `pool` block loads as today, with no seat-pool job, no slot rows and no advisory.", async () => {
+      const { db, rigRepo, inst, clearOccupancy, arm, reg, seatPoolJobs } = armedPoolSetup();
+      try {
+        const up = await inst.instantiate(yamlSpec(), RIG_ROOT);
+        expect(up, JSON.stringify(up)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+        if (!up.ok) return;
+        const rigId = up.result.rigId;
+        const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+        expect(rigRepo.getNodePool(nodeId)).toBeUndefined();
+
+        clearOccupancy(rigId);
+        const again = await inst.launchMaterialized(yamlSpec(), RIG_ROOT, rigId);
+        expect(again, JSON.stringify(again)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+
+        // the armed arm ran for the node and found nothing to do
+        expect(arm.mock.calls.map(([id]) => id)).toEqual([nodeId, nodeId]);
+        expect(arm.mock.results.map((r) => r.value)).toEqual([null, null]);
+        for (const outcome of [up, again]) {
+          expect(JSON.stringify(outcome)).not.toMatch(/pool/i);
+        }
+        expect(reconcileSeatPoolsAtStartup(reg)).toEqual([]);
+        expect(reg.warn).not.toHaveBeenCalled();
+        expect(seatPoolJobs()).toEqual([]);
+        expect((db.prepare("SELECT COUNT(*) AS n FROM seat_pool_slots").get() as { n: number }).n).toBe(0);
       } finally {
         db.close();
       }

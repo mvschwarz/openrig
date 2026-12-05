@@ -15,7 +15,7 @@
 import { SlackRecovery, ownedRecoveryChannels } from "./slack-recovery.js";
 import { channelStateDigest } from "../channel-operations.js";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { buildInProcessWire, type GatewayWire, type SubsystemDeliverFn } from "../gateway-subsystem.js";
 import { DispatchBuffer } from "../dispatch-buffer.js";
@@ -25,7 +25,7 @@ import { effectiveInboundDestination, inboundDestinationNote, loadConfig } from 
 import { resolveDefaultReceiver } from "../../default-receiver.js";
 import { resolveSecret } from "./secrets.js";
 import { SeenStore, DeadLetterStore, InboundReceiptStore, slackMicros } from "./state-store.js";
-import { makeQueuePorts } from "./queue-access.js";
+import { askContentKey, makeQueuePorts } from "./queue-access.js";
 import { SlackOutboundDriver, OUTBOUND_OP, type OutboundPostPayload } from "./outbound-driver.js";
 import { SlackAskSettlement } from "./settled-asks.js";
 import { SlackNoticeContentDedup } from "./notice-content-dedup.js";
@@ -33,12 +33,15 @@ import { abortableSleep, POSSIBLY_POSTED_CLASS, subsystemSlackDeliver } from "./
 import { InboundRouter, SLACK_THREAD_ROOT_TAG, handleEnvelope, type SocketEnvelope, type SlackEvent, type SlackBlockActions, type InboundFilePort, type InboundFileResult, type StoredInboundFile, type FailedInboundFile } from "./inbound.js";
 import { makeInboundSenderResolver, type RegistrySurface } from "./inbound-admission.js";
 import { ThreadSeatMap, formatPostedStamp } from "./thread-seat-map.js";
-import { makeThreadRouteResolver } from "./thread-routing.js";
+import { makeThreadReader, makeThreadRouteResolver } from "./thread-routing.js";
 import { resolveInboundChannelDestination, resolveOutboundChannel, unsupportedChannelMapFields } from "./channel-map.js";
 import { resolveRigRepresentative } from "../../queue-owner.js";
 import { recoveryTag } from "../../queue-recovery.js";
 import { getSelfHostId } from "../../hosts/fanout-contract.js";
 import { SettingsStore, type ResolvedSetting } from "../../user-settings/settings-store.js";
+import { hostname as osHostname } from "node:os";
+import { machineName } from "../../hosts/machine-name.js";
+import { RigRepository } from "../../rig-repository.js";
 import { envelopeChannel, forwardChannelProblems, makeEnvelopeForwarder } from "./forwarding.js";
 import type { HostRegistryLoadResult } from "../../hosts/hosts-registry-reader.js";
 import { startSocketInbound, type SocketInboundHandle, type WsLike } from "./socket-inbound.js";
@@ -95,6 +98,8 @@ export interface SlackWireOpts {
   inboundRetryIntervalMs?: number;
   inboundMaxConnects?: number;
   registry?: RegistrySurface;
+  /** The daemon's shared roots, which a scoped writer's evidence is attached from (only those its grant names). */
+  filesAllowlist?: () => import("../../files/path-safety.js").AllowlistRoot[];
   /** `typedReply`: a typed thread reply, whose words a decision parked on its person stores as its answer; a click's return never does.
    *  `identityPrincipal`: the replying person's registered entity id, which a direct ask's close records. */
   resolveHumanReply?: (input: { qitemId: string; actorSession: string; decision: string; messageTs?: string; typedReply?: boolean; identityPrincipal?: string }) => Promise<"resolved" | "resolved-uncertain" | "already-resolved" | "not-applicable">;
@@ -218,6 +223,31 @@ function pendingPrimaryReceipt(home: string, qitemId: string, notificationKey: s
  * so messages sharing a timestamp across channels cannot overwrite each other. The resolved path
  * is verified to stay inside `mediaDir` before any write.
  */
+function writeInboundFile(file: string, bytes: Uint8Array): void {
+  const temp = path.join(path.dirname(file), `.slack-inbound-${randomUUID()}.tmp`);
+  const fd = fs.openSync(temp, "wx", 0o600);
+  try {
+    try { fs.writeFileSync(fd, bytes); } finally { fs.closeSync(fd); }
+    fs.renameSync(temp, file);
+  } catch (error) {
+    try { fs.unlinkSync(temp); } catch { /* preserve the publication error */ }
+    throw error;
+  }
+}
+
+function committedInboundFileSize(file: string, expectedRecord: string): number | undefined {
+  try {
+    const record = fs.readFileSync(`${file}.provenance.json`, "utf8");
+    if (record !== expectedRecord) throw new Error("saved attachment has different provenance");
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile()) throw new Error("saved attachment is not a regular file");
+    return stat.size;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 /** R1 F1 — the anchored Slack-host verdict now lives in slack-api.ts and is
  *  enforced inside `downloadPrivateFile`; the transfer-path check below keeps
  *  the per-file "missing or non-Slack url_private" failure honest before the
@@ -228,48 +258,60 @@ export function makeInboundFilePort(opts: {
   fetchImpl?: FetchImpl;
   mkdirp?: (dir: string) => void;
   writeFile?: (p: string, bytes: Uint8Array) => void;
+  committedFileSize?: (file: string, expectedRecord: string) => number | undefined;
   log?: (msg: string) => void;
   maxBytes?: number;
 }): InboundFilePort {
   const log = opts.log ?? (() => {});
   const mkdirp = opts.mkdirp ?? ((dir: string) => { fs.mkdirSync(dir, { recursive: true }); });
-  const writeFile = opts.writeFile ?? ((p: string, bytes: Uint8Array) => { fs.writeFileSync(p, bytes); });
+  const writeFile = opts.writeFile ?? writeInboundFile;
+  const committedFileSize = opts.committedFileSize ?? committedInboundFileSize;
   return {
-    async transfer(files: unknown[], eventTs: string, eventChannel?: string): Promise<InboundFileResult> {
+    async transfer(files, origin): Promise<InboundFileResult> {
       const stored: StoredInboundFile[] = [];
       const failed: FailedInboundFile[] = [];
+      const { channelId, messageTs, authorId } = origin;
       mkdirp(opts.mediaDir);
       for (let i = 0; i < files.length; i++) {
         const meta = (files[i] ?? {}) as { id?: string; name?: string; mimetype?: string; url_private?: string };
         const name = String(meta.name ?? meta.id ?? `file-${i + 1}`);
         const url = meta.url_private;
-        // R1 F1: ANCHORED host check — URL-parsed hostname, exact `slack.com`
-        // or a dot-suffix subdomain. A substring/regex match admits lookalike
-        // domains (evilslack.com) and would send the Bearer token to them.
-        if (!url || !isSlackHost(url)) {
-          failed.push({ name, error: "missing or non-Slack url_private" });
-          continue;
-        }
-        const dl = await downloadPrivateFile(url, opts.token, opts.fetchImpl ?? fetch, 30_000, opts.maxBytes);
-        if (!dl.ok) {
-          log(`inbound file transfer FAILED name=${name} ts=${eventTs}: ${dl.error}`);
-          failed.push({ name, error: dl.error });
-          continue;
-        }
         const safeBase = path.basename(name).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80) || `file-${i + 1}`;
-        const identity = createHash("sha256").update(JSON.stringify([eventChannel ?? "-", eventTs, meta.id ?? null])).digest("hex").slice(0, 20);
-        const localPath = path.join(opts.mediaDir, `${eventTs.replace(/[^0-9.]/g, "")}-${identity}-${i + 1}-${safeBase}`);
+        const fileId = typeof meta.id === "string" ? meta.id : null;
+        const ordinal = i + 1;
+        const identity = createHash("sha256").update(JSON.stringify([channelId, messageTs, fileId])).digest("hex").slice(0, 20);
+        const localPath = path.join(opts.mediaDir, `${messageTs.replace(/[^0-9.]/g, "")}-${identity}-${ordinal}-${safeBase}`);
         if (!path.resolve(localPath).startsWith(path.resolve(opts.mediaDir) + path.sep)) {
           failed.push({ name, error: "unsafe path refused" });
           continue;
         }
+        const record = `${JSON.stringify({ version: 1, channelId, messageTs, authorId, fileId, ordinal })}\n`;
         try {
-          writeFile(localPath, dl.bytes);
+          const size = committedFileSize(localPath, record);
+          if (size !== undefined) {
+            stored.push({ name, localPath, mimetype: meta.mimetype, bytes: size });
+            continue;
+          }
+          if (typeof url !== "string" || !isSlackHost(url)) {
+            failed.push({ name, error: "missing or non-Slack url_private" });
+            continue;
+          }
+          const dl = await downloadPrivateFile(url, opts.token, opts.fetchImpl ?? fetch, 30_000, opts.maxBytes);
+          if (!dl.ok) {
+            log(`inbound file transfer FAILED name=${name} ts=${messageTs}: ${dl.error}`);
+            failed.push({ name, error: dl.error });
+            continue;
+          }
+          const committedWhileDownloading = committedFileSize(localPath, record);
+          if (committedWhileDownloading === undefined) {
+            writeFile(localPath, dl.bytes);
+            // Readers require this record and the matching media. Publish in that order on every path.
+            writeFile(`${localPath}.provenance.json`, Buffer.from(record));
+          }
+          stored.push({ name, localPath, mimetype: meta.mimetype, bytes: committedWhileDownloading ?? dl.bytes.byteLength });
         } catch (e) {
-          failed.push({ name, error: `local write failed: ${(e as Error).message}` });
-          continue;
+          failed.push({ name, error: `local write failed: ${e instanceof Error ? e.message : String(e)}` });
         }
-        stored.push({ name, localPath, mimetype: meta.mimetype, bytes: dl.bytes.byteLength });
       }
       return { stored, failed };
     },
@@ -304,12 +346,12 @@ function deadLetterBacklogFields(
   return { deadLetterBacklog: records, deadLetterBacklogState: "ok" };
 }
 
-/** The chosen host.name is display-only, including reserved-looking names. Only
- *  an unconfigured default or empty name falls back to the durable self-host id. */
-export function selfMachineLabel(displayName: Pick<ResolvedSetting, "value" | "source"> | null | undefined, selfId: string | null): string | null {
-  const name = displayName?.source !== "default" && typeof displayName?.value === "string" ? displayName.value.trim() : "";
-  if (name) return name;
-  return selfId;
+/** The chosen host.name is display-only, including reserved-looking names. Without one, the machine's hostname or its
+ *  one rig names it (machine-name.ts, the rule every machine label follows); only when none applies does the label fall
+ *  back to the durable self-host id. */
+export function selfMachineLabel(displayName: Pick<ResolvedSetting, "value" | "source"> | null | undefined, selfId: string | null,
+  machine: { hostname?: string | null; rigNames?: readonly string[] } = {}): string | null {
+  return machineName({ setting: displayName ?? null, hostname: machine.hostname, rigNames: machine.rigNames }) ?? selfId;
 }
 
 /** Build the production Slack gateway wire from config + secrets. Never throws on a missing
@@ -336,11 +378,20 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   const machineLabel = selfMachineLabel(
     (() => { try { return new SettingsStore().resolveOne("host.name"); } catch { return null; } })(),
     machineId,
+    {
+      hostname: (() => { try { return osHostname(); } catch { return null; } })(),
+      rigNames: (() => { try { return new RigRepository(opts.queueRepo.db).listUnarchivedRigNames(); } catch { return []; } })(),
+    },
   );
   const receiver = (() => { try { return resolveDefaultReceiver(opts.queueRepo.db); } catch { return null; } })();
   const inbound = effectiveInboundDestination(cfg, receiver?.session ?? null);
   const inboundNote = inboundDestinationNote(inbound, receiver);
   if (inbound.from === "default") log(`slack inbound: ${inboundNote}`);
+  // Where a person's top-level message in a channel goes (its `inbound` seat or its rig's representative), and so who reads a
+  // reply in a thread OpenRig's machinery posted there (thread-routing.ts).
+  const resolveChannelReader = (channel: string | undefined) =>
+    resolveInboundChannelDestination(cfg, channel, (rig) => resolveRigRepresentative(opts.queueRepo.db, rig));
+  const threadReader = makeThreadReader({ unroutedDestination: inbound.destination, resolveChannelDestination: resolveChannelReader });
   const inboundRouting = { fallback: "local", destination: inbound.destination, destinationFrom: inbound.from, ...(inboundNote ? { destinationNote: inboundNote } : {}) };
   const dead = new DeadLetterStore<SlackEvent>(path.join(stateDir(opts.home), "slack-inbound-deadletter.jsonl"));
   const deadActions = new DeadLetterStore<SlackBlockActions>(path.join(stateDir(opts.home), "slack-inbound-action-deadletter.jsonl"));
@@ -555,6 +606,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   // #96 — where a replyTo update posts. Walks back through earlier threaded updates (which
   // open no root of their own) to the item that owns the root.
   const MAX_REPLY_TO_CHAIN = REPLY_TO_CHAIN_LIMIT;
+  // The root's seat answers in its own thread, and so does the seat its replies reach: for a root OpenRig's machinery
+  // posted, that is the channel's reader, so the seat that got the person's reply can answer there.
+  const ownsRoot = (root: { seat: string; channel: string }, sender: string): boolean =>
+    root.seat === sender || threadReader(root.seat, root.channel) === sender;
   const deriveReplyToChoice = (p: OutboundPostPayload, channel: string): ReplyToChoice => {
     let item = p.replyTo ? opts.queueRepo.getById(p.replyTo) : null;
     for (let depth = 0; item && depth < MAX_REPLY_TO_CHAIN; depth++) {
@@ -565,7 +620,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         // Who the root belongs to is checked before where it is, so a reply that isn't the root's
         // says so even when it also posts in another channel.
         if (root.human !== (p.destinationSession ?? "")) return { kind: "fallback", reason: "root-other-human", threadTs: root.threadTs };
-        if (root.seat !== (p.sourceSession ?? "")) return { kind: "fallback", reason: "root-other-seat", threadTs: root.threadTs };
+        if (!ownsRoot(root, p.sourceSession ?? "")) return { kind: "fallback", reason: "root-other-seat", threadTs: root.threadTs };
         if (root.channel !== channel) return { kind: "fallback", reason: "root-other-channel", threadTs: root.threadTs };
         return { kind: "thread", threadTs: root.threadTs };
       }
@@ -578,7 +633,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         if (root) {
           if (root.state === "closed") return { kind: "fallback", reason: "root-closed", threadTs: root.threadTs };
           if (root.human !== (p.destinationSession ?? "")) return { kind: "fallback", reason: "root-other-human", threadTs: root.threadTs };
-          if (root.seat !== (p.sourceSession ?? "")) return { kind: "fallback", reason: "root-other-seat", threadTs: root.threadTs };
+          if (!ownsRoot(root, p.sourceSession ?? "")) return { kind: "fallback", reason: "root-other-seat", threadTs: root.threadTs };
           if (root.channel !== channel) return { kind: "fallback", reason: "root-other-channel", threadTs: root.threadTs };
           return { kind: "thread", threadTs: root.threadTs };
         }
@@ -672,6 +727,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         machineFallback: machineId ?? undefined,
         fetchImpl: opts.fetchImpl,
         stopSignal: runCtl.signal,
+        ...(opts.filesAllowlist ? { filesAllowlist: opts.filesAllowlist } : {}),
         delivered,
         attempted,
         outboundSeen,
@@ -828,7 +884,8 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
           opts.queueRepo.update({
             qitemId: p.qitemId,
             actorSession: "daemon@kernel",
-            ...(p.humanIntent === "update" ? { state: "done" as const, closureReason: "no-follow-on" } : {}),
+            // A closed notice's row is already closed by its sender; its post only records the delivery.
+            ...(p.humanIntent === "update" && !p.closedNotice ? { state: "done" as const, closureReason: "no-follow-on" } : {}),
             transitionNote: [
               "slack-owner-notification-posted",
               `notification_key=${key}`,
@@ -836,6 +893,8 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
               `kind=${p.ownerNotificationKind ?? "unclassified"}`,
               `message_ts=${messageTs}`,
               `thread_ts=${threadTs ?? messageTs}`,
+              // #4400: what was asked, so a later re-entry can be recognized as the same question.
+              `content=${askContentKey(p)}`,
             ].join(" "),
           });
         },
@@ -1434,8 +1493,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         map: threadMap,
         unroutedDestination: inbound.destination,
         // A person's top-level message in a channel the map routes: its `inbound` seat or its rig's representative.
-        resolveChannelDestination: (channel) =>
-          resolveInboundChannelDestination(cfg, channel, (rig) => resolveRigRepresentative(opts.queueRepo.db, rig)),
+        resolveChannelDestination: resolveChannelReader,
         log,
       }),
       // A person's top-level message is its answer's root, marked as theirs, and stamped on their row

@@ -144,6 +144,17 @@ describe("live visual regressions", () => {
     expect(screen.contentTargets).toHaveLength(0);
   });
 
+  it.each([80, 160])("keeps the filename in a source row when the basename alone exceeds the path budget at %i columns", cols => {
+    const snap = demoSnapshot();
+    const filename = "release-verification-for-the-cross-host-integration-environment.yaml";
+    snap.specs = [{ kind: "rig", name: "release", sourcePath: `/work/specs/${filename}`, sourceType: "user_file" }];
+    const view = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    view.dispatch({ type: "drill", resource: "spec", name: "release" });
+    view.dispatch({ type: "tab", tab: "configuration" });
+    const screen = renderScreen(view.get(), snap, { cols, rows: 34 });
+    expect(screen.lines.map(line => line.trim()).join("")).toContain(`…/${filename}`);
+  });
+
   it("renders the locked rig-spec structure with clickable agent refs", () => {
     const base = demoSnapshot();
     const snap: FleetSnapshot = {
@@ -250,6 +261,27 @@ describe("live visual regressions", () => {
     const output = renderScreen(view.get(), snap, { cols: 140, rows: 34 }).lines.join("\n");
     expect(output).toContain("/ filter agents…");
     expect(output).toMatch(/\d+ seats · \d+ working · \d+ need attention · \d+ open rows/);
+  });
+
+  it("names each kept-down seat and its reason on the rig page, not as needing attention (#3395)", () => {
+    const snap = demoSnapshot();
+    const rig = snap.hosts.flatMap((host) => host.rigs).find((r) => r.name === "openrig-build")!;
+    const [first, second] = rig.pods.flatMap((pod) => pod.agents);
+    const view = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    view.dispatch({ type: "drill", resource: "rig", name: "openrig-build" });
+    const attentionOf = (text: string) => Number(/(\d+) need attention/.exec(text)?.[1]);
+    const before = attentionOf(renderScreen(view.get(), snap, { cols: 160, rows: 60 }).lines.join("\n"));
+    Object.assign(first!, { status: "kept-down", keptDown: "drained pool agent, not started", live: false, needsAttention: false });
+    Object.assign(second!, { status: "kept-down", keptDown: "stopped before its first start, not started. Start it with: rig launch openrig-build x", live: false, needsAttention: false });
+    const output = renderScreen(view.get(), snap, { cols: 160, rows: 60 }).lines.join("\n");
+    expect(output).toContain("kept down");
+    expect(output).toContain("kept down: drained pool agent, not started");
+    expect(output).toContain("kept down: stopped before its first start, not started. Start it with: rig launch openrig-build x");
+    expect(attentionOf(output)).toBeLessThanOrEqual(before);
+    // A narrow terminal wraps the reason onto further rows instead of cutting it off.
+    const narrow = renderScreen(view.get(), snap, { cols: 72, rows: 200 }).lines;
+    expect(narrow.some((line) => line.includes("launch openrig-build x"))).toBe(true);
+    expect(narrow.filter((line) => line.includes("kept down:")).every((line) => !line.trimEnd().endsWith("…"))).toBe(true);
   });
 
   it("renders agent runtime/resources and makes each used-by rig a real reverse link", () => {
