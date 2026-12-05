@@ -67,6 +67,13 @@ export function carriesDownSeatResumeSources(kind: string): boolean {
   return kind === "auto-periodic" || kind === "fresh-launch" || kind === "handover";
 }
 
+/** Snapshots taken at an event: a fresh launch, a handover commit, a runtime switch or a provider switch. Each is a whole rig
+ *  snapshot, so they're kept by kind as periodic ones are, or a busy team's database grows with every launch. */
+export const EVENT_SNAPSHOT_KINDS: ReadonlySet<string> = new Set(["fresh-launch", "handover", "runtime-switch", "provider-switch"]);
+/** The newest of each event kind kept per rig: a restore takes the newest usable snapshot, and the rest stay for an explicit
+ *  choice. The same as the periodic default (`snapshots.periodic.retention_keep`). */
+export const EVENT_SNAPSHOT_KEEP = 10;
+
 export class SnapshotRepository {
   readonly db: Database.Database;
 
@@ -315,6 +322,25 @@ export class SnapshotRepository {
         SELECT id FROM snapshots WHERE rig_id = ? AND kind = ?
         ORDER BY created_at DESC, rowid DESC LIMIT ?
       )`).run(rigId, kind, rigId, kind, effectiveKeep).changes;
+  }
+
+  /** Kind-scoped retention that never removes the kind's newest restore-usable snapshot: the newest `keepCount` rows of the
+   *  kind stay, and so does that one when every kept row is unusable. Other kinds and other rigs are never touched. Rows are
+   *  read one at a time, only until a usable one is found. Returns how many were deleted. */
+  pruneSnapshotsByKindKeepingUsable(rigId: string, kind: string, keepCount: number): number {
+    const effectiveKeep = Math.max(1, keepCount);
+    const ids = (this.db.prepare("SELECT id FROM snapshots WHERE rig_id = ? AND kind = ? ORDER BY created_at DESC, rowid DESC")
+      .all(rigId, kind) as Array<{ id: string }>).map((row) => row.id);
+    if (ids.length <= effectiveKeep) return 0;
+    const keep = new Set(ids.slice(0, effectiveKeep));
+    const usable = (id: string) => { const row = this.rowById(id); return !!row && this.restoreUsableRow(row) !== null; };
+    if (!ids.slice(0, effectiveKeep).some(usable)) {
+      const older = ids.slice(effectiveKeep).find(usable);
+      if (older) keep.add(older);
+    }
+    const doomed = ids.filter((id) => !keep.has(id));
+    return doomed.length === 0 ? 0
+      : this.db.prepare("DELETE FROM snapshots WHERE id IN (SELECT value FROM json_each(?))").run(JSON.stringify(doomed)).changes;
   }
 
   private rowById(id: string): SnapshotRow | undefined {
