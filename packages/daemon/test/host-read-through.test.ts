@@ -175,7 +175,7 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
   });
 });
 
-// Root's decision qitem-20261204202528-c7470ac2: a paired seat's history reads cross the edge, and the raw record keeps
+// A paired seat's history reads cross the edge, and the raw record keeps
 // its terminal guard at this entry, because this edge runs before the route table and its own guard.
 describe("hostReadThrough — a paired seat's earlier conversations", () => {
   const record = "/api/sessions/orch-lead@factory-fleet/generation-record-session?nodeId=n1&session=s1";

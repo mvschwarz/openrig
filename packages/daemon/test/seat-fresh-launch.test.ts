@@ -1858,7 +1858,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     });
   });
 
-  // ARCH-C-F1 R1: a recap held (never typed) when the turn before it was refused is kept for `rig seat continue`.
+  // A recap held (never typed) when the turn before it was refused is kept for `rig seat continue`.
   describe("an earlier session's recap held by a refused start, through rig seat continue", () => {
     let claudeHome: string;
     let savedClaudeHome: string | undefined;

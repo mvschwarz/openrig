@@ -2630,7 +2630,7 @@ describe("StartupOrchestrator", () => {
       expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "unconfirmed" });
     });
 
-    // ARCH-C-F1: the recap is a startup input like any other, so a refused turn holds it or leaves it staged, the start reads
+    // The recap is a startup input like any other, so a refused turn holds it or leaves it staged, the start reads
     // as owed rather than ready, and "consumed" comes only from the recap's own send. Real Claude readiness reads the frames.
     describe("on Claude, through the same refusal accounting as every startup input", () => {
       let claudeHome: string;

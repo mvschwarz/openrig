@@ -114,7 +114,7 @@ export function nativeSessionsForNode(db: Database.Database, nodeId: string,
         continuity: r.continuity ?? null, recap: recaps.get(r.id)! })),
       ...(restarts.get(i) ?? []),
     ].sort((a, b) => launchAt(a).localeCompare(launchAt(b)));
-    const record = last.resume_token && (runtime === "claude-code" || runtime === "codex")
+    const record = last.resume_token?.trim() && (runtime === "claude-code" || runtime === "codex")
       ? recordOf(runtime, last.resume_token, first.created_at) : null;
     return {
       id: first.id, startedAt: first.created_at, endedAt: live ? null : last.ended_at ?? null, current: live && last.id === newestRow?.id,
@@ -130,12 +130,27 @@ export function nativeSessionsForNode(db: Database.Database, nodeId: string,
  *  no native id is never merged. Each group keeps its rows in start order. */
 function foldNativeSessions(rows: Row[]): Array<{ rows: Row[]; keys: Set<string>; runtime: string | null }> {
   const groups: Array<{ rows: Row[]; keys: Set<string>; runtime: string | null }> = [];
+  const order = new Map(rows.map((r, i) => [r.id, i]));
   for (const row of rows) {
     const runtime = runtimeOfRow(row.resume_type, row.agent_app);
-    const group = row.resume_token === null ? undefined : groups.find((g) => g.runtime === runtime
-      && (g.keys.has(row.resume_token!) || (row.resume_rotated_from !== null && g.keys.has(row.resume_rotated_from))));
-    if (group) { group.rows.push(row); group.keys.add(row.resume_token!); }
-    else groups.push({ rows: [row], keys: new Set(row.resume_token !== null ? [row.resume_token] : []), runtime });
+    const nativeId = row.resume_token?.trim() ? row.resume_token : null;
+    const rotatedFrom = row.resume_rotated_from?.trim() ? row.resume_rotated_from : null;
+    const matching = nativeId === null ? [] : groups.filter(g => g.runtime === runtime
+      && (g.keys.has(nativeId) || (rotatedFrom !== null && g.keys.has(rotatedFrom))));
+    const group = matching[0];
+    if (group) {
+      // A later rotation can connect conversations whose rows were first recorded separately. Keep their earliest
+      // entry id, all launches in order, and every proven identity in one group.
+      for (const other of matching.slice(1)) {
+        group.rows.push(...other.rows);
+        for (const key of other.keys) group.keys.add(key);
+        groups.splice(groups.indexOf(other), 1);
+      }
+      group.rows.push(row);
+      group.rows.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
+      group.keys.add(nativeId!);
+      if (rotatedFrom !== null) group.keys.add(rotatedFrom);
+    } else groups.push({ rows: [row], keys: new Set(nativeId === null ? [] : [nativeId, ...(rotatedFrom ? [rotatedFrom] : [])]), runtime });
   }
   return groups;
 }
@@ -150,7 +165,7 @@ function listedRecap(row: Row, startedAt: string,
   recordOf: (runtime: "claude-code" | "codex", nativeId: string, startedAt: string) => string | "absent" | "unknown"): ListedRecap {
   if (row.recap !== "unconfirmed" && row.recap !== "accepted") return row.recap ?? "unknown";
   const runtime = runtimeOfRow(row.resume_type, row.agent_app);
-  if (!row.resume_token || (runtime !== "claude-code" && runtime !== "codex")) return row.recap;
+  if (!row.resume_token?.trim() || (runtime !== "claude-code" && runtime !== "codex")) return row.recap;
   const record = recordOf(runtime, row.resume_token, startedAt);
   return record !== "absent" && record !== "unknown" && userMessageInRecordStart(record, FRESH_RECAP_HEADER) ? "seen_in_record" : row.recap;
 }
@@ -188,11 +203,25 @@ function restartsInPlace(db: Database.Database, nodeId: string, rows: Row[], gro
       .all(nodeId) as typeof events;
   } catch { return found; }
   for (const event of events) {
-    const row = rows.filter((r) => r.created_at <= event.created_at).pop();
-    if (!row) continue;
-    let outcome = "unknown";
-    try { const parsed = JSON.parse(event.payload) as { outcome?: unknown }; if (typeof parsed.outcome === "string") outcome = parsed.outcome; } catch { /* kept as unknown */ }
-    const i = byRow.get(row.id)!;
+    let payload: { outcome?: unknown; sessionId?: unknown; runtime?: unknown; conversationId?: unknown } = {};
+    try { const value = JSON.parse(event.payload); if (value && typeof value === "object") payload = value; } catch { /* legacy event: use only an unambiguous time match */ }
+    let i: number | undefined;
+    if (typeof payload.sessionId === "string") {
+      i = byRow.get(payload.sessionId);
+    } else if (payload.runtime === "claude-code" && typeof payload.conversationId === "string" && payload.conversationId.trim()) {
+      const at = groups.findIndex(g => g.rows.some(r => runtimeOfRow(r.resume_type, r.agent_app) === "claude-code"
+        && (r.resume_token === payload.conversationId || r.resume_rotated_from === payload.conversationId)));
+      if (at >= 0) i = at;
+    } else {
+      const before = rows.filter(r => r.created_at <= event.created_at);
+      const latest = before.at(-1);
+      // SQLite timestamps have second resolution. Two conversations starting in that second cannot be distinguished
+      // by time alone; an older event without its session identity must not be assigned to either by guesswork.
+      const possible = new Set(before.filter(r => r.created_at === latest?.created_at).map(r => byRow.get(r.id)!));
+      if (possible.size === 1) i = possible.values().next().value;
+    }
+    if (i === undefined) continue;
+    const outcome = typeof payload.outcome === "string" ? payload.outcome : "unknown";
     found.set(i, [...(found.get(i) ?? []), { kind: "restart_in_place", at: event.created_at, outcome }]);
   }
   return found;
@@ -268,6 +297,6 @@ export function nativeSessionRecord(db: Database.Database, nodeId: string, entry
   if (!group) return null;
   const last = group.rows[group.rows.length - 1]!;
   const runtime = runtimeOfRow(last.resume_type, last.agent_app);
-  if (!last.resume_token || (runtime !== "claude-code" && runtime !== "codex")) return { nativeId: last.resume_token, runtime, record: null };
+  if (!last.resume_token?.trim() || (runtime !== "claude-code" && runtime !== "codex")) return { nativeId: last.resume_token?.trim() || null, runtime, record: null };
   return { nativeId: last.resume_token, runtime, record: seatNativeRecord(db, nodeId, runtime, last.resume_token, opts) };
 }

@@ -203,6 +203,11 @@ describe("native session history", () => {
       .toEqual([["pi", null], [null, null], ["claude-code", false], ["claude-code", true]]);
   });
 
+  it("reads a whitespace-only token as no native id: whether its record is there can't be told, never gone", () => {
+    start("node-1", { token: "  ", status: "running" });
+    expect(page().sessions.map((e) => e.readable)).toEqual([null]);
+  });
+
   it("pages: ten newest first, then older ones by cursor, so nothing past ten disappears", () => {
     const ids: string[] = [];
     for (let i = 0; i < 12; i++) ids.push(start("node-1", { token: `conv-${i}`, status: i === 11 ? "running" : "superseded" }));

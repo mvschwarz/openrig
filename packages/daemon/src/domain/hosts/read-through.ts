@@ -87,7 +87,7 @@ export const READ_THROUGH_ALLOWLIST = [
   // Talk: a paired seat's answer is its terminal transcript, read on its own machine (the read `rig transcript --host`
   // already makes). Only the tail: the grep sibling stays local.
   "/api/transcripts/:session/tail",
-  // A paired seat's earlier conversations (Root, qitem-20261204202528-c7470ac2): its native sessions, and one earlier
+  // A paired seat's earlier conversations: its native sessions, and one earlier
   // session's raw record. The record is terminal-class, so the forwarding entry keeps its terminal guard (below).
   "/api/rigs/:rigId/nodes/:logicalId/native-sessions",
   "/api/sessions/:sessionName/generation-record-session",
