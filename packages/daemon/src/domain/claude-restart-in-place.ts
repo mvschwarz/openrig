@@ -23,7 +23,7 @@ import { readClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, samePath, versionOfRunningFile, type ClaudeLaunchRecord } from "./claude-launch-record.js";
-import { composeClaudeRestartArguments, type OwnedSettingOutcome, type OwnedSettingSelection } from "./claude-restart-compose.js";
+import { composeClaudeRestartArguments, isHookBridgeHook, type OwnedSettingOutcome, type OwnedSettingSelection } from "./claude-restart-compose.js";
 import {
   defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, latestRestartStartedSeq, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory,
   type InPlaceRestartTmux, type ProcessFacts,
@@ -1129,7 +1129,14 @@ function isClaudeLauncher(row: NativeProcessRow): boolean {
 function emittedSetting(argv: string[], name: string): boolean | null {
   const values = argv.flatMap((arg, at) => arg === "--settings" ? [argv[at + 1] ?? ""] : arg.startsWith("--settings=") ? [arg.slice("--settings=".length)] : []);
   if (values.some((value) => !value.trimStart().startsWith("{"))) return null;
-  return name === "hook_bridge" ? argv.join("\n").includes("claude-hook-bridge.cjs") : null;
+  if (name !== "hook_bridge") return null;
+  return values.some(value => {
+    try {
+      const events = JSON.parse(value)?.hooks;
+      return events && Object.values(events).some(groups => Array.isArray(groups)
+        && groups.some(group => Array.isArray(group?.hooks) && group.hooks.some(isHookBridgeHook)));
+    } catch { return false; }
+  });
 }
 
 export function defaultClaudeRestartIo(db: BetterSqlite3.Database): ClaudeRestartIo {

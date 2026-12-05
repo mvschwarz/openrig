@@ -1,7 +1,9 @@
+import { readPlatformEnv } from "./lib/codex-auth.js";
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
+import { resolveWindowsProviderCommand } from "@openrig/daemon/windows-launch";
 
 export interface WakeRunResult {
   stdout: string;
@@ -64,6 +66,13 @@ export function buildWakeCommand(runtime: "claude" | "codex", token: string, que
  *  exited (back-to-cold) — we never retain a handle. */
 export const defaultWakeRunner: WakeRunner = (cmd, args, opts) =>
   new Promise((resolve) => {
+    let launch = { command: cmd, prefix: [] as string[] };
+    try {
+      if (cmd === "codex" || cmd === "claude") launch = resolveWindowsProviderCommand(cmd, process.env);
+    } catch (error) {
+      resolve({ stdout: "", stderr: (error as Error).message, code: null, timedOut: false });
+      return;
+    }
     // A bounded native resume does not act as the calling managed runner.
     // Scrub a copy so the parent retains its authority and legacy hooks still work.
     const env = { ...process.env };
@@ -71,7 +80,7 @@ export const defaultWakeRunner: WakeRunner = (cmd, args, opts) =>
       delete env.OPENRIG_RUN_ID;
       delete env.OPENRIG_ACTIVITY_HOOK_TOKEN;
     }
-    const child = execFile(cmd, args, { env, timeout: opts.timeoutMs, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile(launch.command, [...launch.prefix, ...args], { env, timeout: opts.timeoutMs, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       const e = err as (NodeJS.ErrnoException & { killed?: boolean; signal?: string }) | null;
       // Node marks the child killed when it stopped it: at this timeout, or when output passed maxBuffer. A child that
       // catches the stop can exit with any code (Claude Code exits 143), and one that exits 0 gives no error at all, so
@@ -92,7 +101,7 @@ export const defaultWakeRunner: WakeRunner = (cmd, args, opts) =>
 /** Default file locator for the size advisory: scan <Claude home>/projects/<cwd>/<token>.jsonl, where the Claude home is
  *  CLAUDE_CONFIG_DIR when this shell sets it, as it is for the wake's own `claude`, else ~/.claude. */
 export function defaultWakeFileLocator(token: string): { path: string; sizeBytes: number } | null {
-  const root = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
+  const root = join(readPlatformEnv(process.env, "CLAUDE_CONFIG_DIR") || join(homedir(), ".claude"), "projects");
   if (!existsSync(root)) return null;
   try {
     for (const d of readdirSync(root, { withFileTypes: true })) {

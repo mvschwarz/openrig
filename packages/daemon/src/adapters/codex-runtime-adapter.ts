@@ -1,3 +1,4 @@
+import { readNamedSessionCommand } from "./session-pane-lookup.js";
 import { codexEnvelopeArgs } from "../domain/codex-rebuild-permissions.js";
 import { codexMemberLaunch, observeCodexEnvelope, readProfileFingerprint, runningSeatPermissions, withSeatGitDirs, type CodexMemberPermissions, type CodexProfileObservation, type ProfileFingerprint } from "../domain/codex-member-permissions.js";
 import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemDecision, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
@@ -6,6 +7,8 @@ import nodePath from "node:path";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
+import { resolveCodexCommand } from "../domain/windows-provider-command.js";
+import { prepareWindowsJobProcess } from "../domain/windows-job-process.js";
 import { createRequire } from "node:module";
 import os from "node:os";
 import { isDeepStrictEqual } from "node:util";
@@ -46,6 +49,7 @@ import { excludeNewGeneratedFiles } from "../domain/generated-file-hygiene.js";
 import { codexQueueStateRoot, codexTeamWorkspaceArg, type PrepareCodexSeatFolder, type PrepareCodexTeamWorkspace } from "../domain/codex-team-workspace.js";
 import { shellQuote } from "./shell-quote.js";
 import { readOwnedCodexRecord, writeOwnedCodexRecord } from "../domain/codex-owned-plugin-trust.js";
+import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/resource-directory-name.js";
 import { execRuntimeProbe } from "./runtime-probe-exec.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
@@ -61,14 +65,26 @@ export interface CodexSeatRecord { nodeId: string; tmuxSession: string | null }
 /** Runs Codex's own CLI with the daemon's CODEX_HOME; tests inject a recorder. */
 export type CodexCliRunner = (args: string[], env: NodeJS.ProcessEnv) => Promise<{ status: number | null; stdout: string; stderr: string }>;
 
-const defaultCodexCli: CodexCliRunner = (args, env) => new Promise((resolve) => {
-  execFile("codex", args, { env, timeout: 120_000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
-    const status = error ? (typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : null) : 0;
-    // A spawn failure (ENOENT, EACCES) has no exit code and empty output: keep its message as the reason.
-    const err = String(stderr ?? "");
-    resolve({ status, stdout: String(stdout ?? ""), stderr: err.trim() || !error ? err : error.message });
-  });
-});
+export const defaultCodexCli: CodexCliRunner = async (args, env) => {
+  let selected: ReturnType<typeof resolveCodexCommand>;
+  let job: ReturnType<typeof prepareWindowsJobProcess> | undefined;
+  try {
+    selected = resolveCodexCommand(env);
+    if (process.platform === "win32") job = prepareWindowsJobProcess(selected.command, [...selected.prefix, ...args], { env });
+  } catch (error) { return { status: null, stdout: "", stderr: (error as Error).message }; }
+  try {
+    return await new Promise((resolve) => {
+      execFile(job?.file ?? selected.command, job?.args ?? [...selected.prefix, ...args],
+        { env, ...job?.options, windowsHide: true, timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
+          ...(job ? { killSignal: "SIGKILL" as const } : {}) }, (error, stdout, stderr) => {
+          const status = error ? (typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : null) : 0;
+          // A spawn failure has no exit code: keep its message as the reason.
+          const err = String(stderr ?? "");
+          resolve({ status, stdout: String(stdout ?? ""), stderr: err.trim() || !error ? err : error.message });
+        });
+    });
+  } finally { job?.dispose(); }
+};
 
 // Codex's hook trust recipe (the key and hash Codex records for a trusted hook), kept in one script.
 const codexHookTrust = createRequire(import.meta.url)("../../assets/plugins/openrig-core/hooks/scripts/codex-hook-trust.cjs") as {
@@ -77,8 +93,9 @@ const codexHookTrust = createRequire(import.meta.url)("../../assets/plugins/open
 };
 
 import { listNativeProcesses, listNativeProcessesOrThrow, observeCodexPaneProcess, observeCodexForkProcess, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow } from "../domain/native-process-lineage.js";
+import { codexPluginContentHash, shippedCodexPluginContentHash, planOwnedCodexContentApproval, readOwnedCodexApproval, recordOwnedCodexApproval, type OwnedApproval } from "../domain/codex-owned-plugin-trust.js";
+import { platformPluginFile } from "../domain/windows-claude-plugin-hooks.js";
 import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "../domain/seat-skill-storage.js";
-import { codexPluginContentHash, planOwnedCodexContentApproval, readOwnedCodexApproval, recordOwnedCodexApproval, type OwnedApproval } from "../domain/codex-owned-plugin-trust.js";
 import { findTomlTable, opensTomlTable, parseTomlRoot, tomlArrayTableHeaderPath, tomlDefines, tomlTableHeaderPath } from "../domain/toml-tables.js";
 import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
 
@@ -557,13 +574,18 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     collect(nodePath.join(shipped, "hooks"));
     ownFiles.push(".codex-plugin/plugin.json");
     const matchesShipped = (dir: string) => ownFiles.every(relative => {
-      try { return fs.readFileSync(nodePath.join(dir, relative)).equals(fs.readFileSync(nodePath.join(shipped, relative))); }
+      try {
+        const source = fs.readFileSync(nodePath.join(shipped, relative));
+        const expected = process.platform === "win32" && ["hooks/claude.json", "hooks/codex.json"].includes(relative.replaceAll("\\", "/"))
+          ? Buffer.from(platformPluginFile("openrig-core", relative, source.toString("utf8"))) : source;
+        return fs.readFileSync(nodePath.join(dir, relative)).equals(expected);
+      }
       catch { return false; }
     });
     if (!matchesShipped(pluginDir)) return report("skipped", "vendored hook files differ from this daemon's shipped plugin; existing choices are left alone");
     // Installation retains the hook-file predicate; any approval requires the complete shipped tree.
     const matchesShippedTree = (dir: string) => {
-      try { return codexPluginContentHash(dir, true) === codexPluginContentHash(shipped, true); }
+      try { return codexPluginContentHash(dir, true) === shippedCodexPluginContentHash(shipped, true); }
       catch { return false; }
     };
 
@@ -709,7 +731,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       this.fs.mkdirp(nodePath.dirname(manifestPath));
       this.fs.writeFile(manifestPath, manifest);
     }
-    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome, ...(this.launchPath ? { PATH: this.launchPath } : {}) };
+    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome, ...(this.launchPath !== undefined ? { PATH: this.launchPath } : {}) };
     // Codex's own install writes the config too. Only what it wrote under OpenRig's marketplace and plugin is OpenRig's change:
     // another Codex session using this home may write the file meanwhile.
     const installConfig = this.resolveCodexConfigPath(home);
@@ -1349,8 +1371,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const results: InstalledResource[] = [];
     const skillsDir = binding.seatSkillsRoot ?? nodePath.join(binding.cwd, ".agents", "skills");
     if (this.fs.exists(skillsDir) && this.fs.listFiles) {
-      for (const file of this.fs.listFiles(skillsDir)) {
-        results.push({ effectiveId: file, category: "skill", installedPath: nodePath.join(skillsDir, file) });
+      for (const file of new Set(this.fs.listFiles(skillsDir).map(file => file.split(/[\\/]/)[0]!))) {
+        results.push({ effectiveId: resourceIdFromDirectoryName(file), category: "skill", installedPath: nodePath.join(skillsDir, file) });
       }
     }
     return results;
@@ -1538,7 +1560,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // id would be read as the id when the fork is verified. -C names the seat's directory, as on a fresh launch and a
       // resume: without it, a parent recorded in another directory makes Codex ask which one to use.
       const cmd = `codex${daemonArg}${postureArg}${networkArg}${loginShellArg}${modelArg}${effortArg} fork${queueStateDirArg} ${shellQuote(parentId)} -C ${shellQuote(binding.cwd)}${gitDirArg}${seatFolderArg}`;
-      const textResult = await this.tmux.sendShellCommand(binding.tmuxSession, await this.seatCommand(binding, cmd));
+      const staged = await this.seatCommand(binding, cmd);
+      if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Codex launch preparation; no native command was sent.", recovery: "attention_required" };
+      const textResult = opts.beforeNativeDispatch
+        ? await this.tmux.sendShellCommand(binding.tmuxSession, staged, () => { if (!opts.beforeNativeDispatch!()) throw new Error("Selected history changed before Codex input"); })
+        : await this.tmux.sendShellCommand(binding.tmuxSession, staged);
       if (!textResult.ok) {
         return { ok: false, error: `Failed to send launch command: ${textResult.message}` };
       }
@@ -1564,6 +1590,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           forkIdentityPending: true,
         };
       }
+      const composer = await this.tmux.prepareWindowsCodexComposer?.(binding.tmuxSession!);
+      if (composer && !composer.ok) return { ok: false, error: composer.message };
       return { ok: true, resumeToken: threadId, resumeType: "codex_id", appliedLaunch, ...policyNotice };
     }
 
@@ -1591,6 +1619,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (opts.resumeToken) {
       const verification = await this.verifyResumeLaunch(binding.tmuxSession, updatePrompt, { resumeToken: opts.resumeToken, ...this.ownHomeOpt(binding) });
       if (!verification.ok) return verification;
+      const composer = await this.tmux.prepareWindowsCodexComposer?.(binding.tmuxSession!);
+      if (composer && !composer.ok) return { ok: false, error: composer.message };
       return { ok: true, resumeToken: opts.resumeToken, resumeType: "codex_id", appliedLaunch, ...policyNotice,
         ...(verification.resumedProcess ? { resumedProcess: verification.resumedProcess } : {}) };
     }
@@ -1598,6 +1628,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const threadId = await this.captureFreshThreadId(binding, updatePrompt);
     if (updatePrompt.failure) return updatePrompt.failure;
     if (threadId) {
+      const composer = await this.tmux.prepareWindowsCodexComposer?.(binding.tmuxSession!);
+      if (composer && !composer.ok) return { ok: false, error: composer.message };
       return { ok: true, resumeToken: threadId, resumeType: "codex_id", appliedLaunch, ...policyNotice };
     }
 
@@ -1894,7 +1926,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // In a poll's pass, this agent's listings come from the pass: shared with the other agents checked in it, and
     // still two distinct observations for each proof.
     const listProcesses = options?.observationPass ? options.observationPass.lister(this.listProcessesShared, this.listProcesses) : this.listProcesses;
-    const paneCommand = await this.tmux.getPaneCommand(binding.tmuxSession);
+    const paneCommand = await readNamedSessionCommand(this.tmux, binding.tmuxSession);
     const paneContent = await this.captureProbeScreen(binding.tmuxSession);
     let probe = assessNativeResumeProbe({
       runtime: "codex",
@@ -1906,7 +1938,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const process = await verifyCodexPaneProcess({ target: binding.tmuxSession, tmux: this.tmux as { getPanePid(target: string): Promise<number | null> },
         listProcesses: listProcesses as never });
       if (process) {
-        const currentPaneCommand = await this.tmux.getPaneCommand(binding.tmuxSession);
+        const currentPaneCommand = await readNamedSessionCommand(this.tmux, binding.tmuxSession);
         const currentPaneContent = await this.captureProbeScreen(binding.tmuxSession);
         probe = assessNativeResumeProbe({ runtime: "codex", paneCommand: currentPaneCommand,
           paneContent: currentPaneContent, codexProcessVerified: true });
@@ -2172,11 +2204,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   private resolveTargetDir(entry: ProjectionEntry, cwd: string, seatSkillsRoot?: string): string | null {
     switch (entry.category) {
-      case "skill": return nodePath.join(seatSkillsRoot ?? nodePath.join(cwd, ".agents", "skills"), entry.effectiveId);
+      case "skill": return resourceDirectoryPath(seatSkillsRoot ?? nodePath.join(cwd, ".agents", "skills"), entry.effectiveId);
       case "guidance": return null; // handled via merge
       case "subagent": return nodePath.join(cwd, ".agents"); // .agents/{id}.yaml per preserved contract
-      case "plugin": return nodePath.join(cwd, ".codex", "plugins", entry.effectiveId);
-      case "runtime_resource": return nodePath.join(cwd, ".agents", "extensions", entry.effectiveId);
+      case "plugin": return resourceDirectoryPath(nodePath.join(cwd, ".codex", "plugins"), entry.effectiveId);
+      case "runtime_resource": return resourceDirectoryPath(nodePath.join(cwd, ".agents", "extensions"), entry.effectiveId);
       default: return null;
     }
   }
@@ -2713,7 +2745,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   }
 
   private launchCommand(command: string, home: string | undefined = this.codexHome): string {
-    const env = [this.launchPath ? `PATH=${shellQuote(this.launchPath)}` : "", home ? `CODEX_HOME=${shellQuote(home)}` : ""].filter(Boolean);
+    const env = [this.launchPath !== undefined ? `PATH=${shellQuote(this.launchPath)}` : "", home ? `CODEX_HOME=${shellQuote(home)}` : ""].filter(Boolean);
     return env.length ? `env ${env.join(" ")} ${command}` : command;
   }
 }
@@ -3751,7 +3783,9 @@ async function defaultProfilePreflight(profile: string, selected: { cwd?: string
   const { verifyCodexProfileLoads } = await import("../domain/codex-profile-preflight.js");
   const execFn = (cmd: string) => execRuntimeProbe("codex.runtime.profile_preflight", cmd, {
     cwd: selected.cwd,
-    ...(selected.codexHome ? { env: { ...process.env, CODEX_HOME: selected.codexHome, ...(selected.launchPath ? { PATH: selected.launchPath } : {}) } } : {}),
+    ...(selected.codexHome || selected.launchPath !== undefined
+      ? { env: { ...process.env, ...(selected.codexHome ? { CODEX_HOME: selected.codexHome } : {}), ...(selected.launchPath !== undefined ? { PATH: selected.launchPath } : {}) } }
+      : {}),
   });
   return verifyCodexProfileLoads(profile, execFn, undefined, selected.codexHome, selected.cwd);
 }

@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 // Slice 13: an opted-in Claude seat's launch adds the hook bridge's hooks to its one --settings value, beside the
 // hooks already there, and a seat that didn't opt in launches byte-identical. The identity proof that reads --settings
 // back from `ps` still finds the session.
@@ -20,9 +22,9 @@ describe("the hook bridge's launch hooks (slice 13)", () => {
     expect(hooks?.PreToolUse).toHaveLength(1); // the team-permission hook is kept
     for (const event of ["SessionStart", "Stop"]) {
       expect(hooks?.[event]).toEqual([{ hooks: [expect.objectContaining({ type: "command", asyncRewake: true, timeout: HOOK_BRIDGE_TIMEOUT_SECONDS,
-        command: expect.stringMatching(/claude-hook-bridge\.cjs'? '?waiter'?$/) })] }]);
+        command: managedClaudeNodeCommand(process.execPath, fileURLToPath(new URL("../assets/claude-hook-bridge.cjs", import.meta.url)), "waiter") })] }]);
     }
-    expect(hooks?.UserPromptSubmit?.[0]?.hooks[0]).toMatchObject({ type: "command", timeout: 5, command: expect.stringMatching(/turn'?$/) });
+    expect(hooks?.UserPromptSubmit?.[0]?.hooks[0]).toMatchObject({ type: "command", timeout: 5, command: managedClaudeNodeCommand(process.execPath, fileURLToPath(new URL("../assets/claude-hook-bridge.cjs", import.meta.url)), "turn") });
     expect(hooks?.UserPromptSubmit?.[0]?.hooks[0]).not.toHaveProperty("asyncRewake");
     expect(HOOK_BRIDGE_TIMEOUT_SECONDS).toBeGreaterThan(3600);
   });
@@ -32,7 +34,7 @@ describe("the hook bridge's launch hooks (slice 13)", () => {
   it("adds the same asyncRewake waiter at StopFailure, the boundary Claude Code sends instead of Stop on an API error", () => {
     const { hooks } = settingsOf(operationalLaunchArgs("claude-code", { kernelAuthority: true, managedCompaction: false, hookBridge: true }));
     expect(hooks?.StopFailure).toEqual([{ hooks: [expect.objectContaining({ type: "command", asyncRewake: true, timeout: HOOK_BRIDGE_TIMEOUT_SECONDS,
-      command: expect.stringMatching(/claude-hook-bridge\.cjs'? '?waiter'?$/) })] }]);
+      command: managedClaudeNodeCommand(process.execPath, fileURLToPath(new URL("../assets/claude-hook-bridge.cjs", import.meta.url)), "waiter") })] }]);
     expect(hooks?.StopFailure).toEqual(hooks?.Stop);
   });
 

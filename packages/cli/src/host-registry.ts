@@ -1,4 +1,6 @@
-import { existsSync, lstatSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, writeFileSync, renameSync, mkdirSync, unlinkSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { createPrivateTextFile } from "./lib/private-text-file.js";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { getDefaultOpenRigPath } from "./openrig-compat.js";
@@ -83,6 +85,9 @@ export interface SshHostEntry {
   queue_pull?: true;
   /** #3269: the receiver name this side pulls as on that host (default: this host's self id). Needs queue_pull. */
   queue_pull_as?: string;
+  remoteShell?: "posix" | "powershell";
+  /** Absolute remote JavaScript entry, required for native PowerShell rig calls. */
+  rigPath?: string;
   notes?: string;
 }
 
@@ -351,6 +356,10 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
           };
         }
       }
+      const remoteShell = entry["remoteShell"], rigPath = entry["rigPath"];
+      if (remoteShell !== undefined && remoteShell !== "posix" && remoteShell !== "powershell") return { ok: false, error: `${prefix}.remoteShell: expected posix or powershell` };
+      if (rigPath !== undefined && (typeof rigPath !== "string" || !/^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+[\\/])/.test(rigPath) || /[\x00-\x1f]/.test(rigPath) || !/\.(?:cjs|mjs|js)$/i.test(rigPath))) return { ok: false, error: `${prefix}.rigPath: expected an absolute Windows JavaScript entry` };
+      if (remoteShell === "powershell" && rigPath === undefined) return { ok: false, error: `${prefix}.rigPath: required for powershell remote execution` };
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -360,6 +369,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(queuePull === true ? { queue_pull: true as const } : {}),
         ...(queuePullAs !== undefined ? { queue_pull_as: queuePullAs as string } : {}),
+        ...(remoteShell !== undefined ? { remoteShell } : {}),
+        ...(rigPath !== undefined ? { rigPath: rigPath as string } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     } else if (transport === "http") {
@@ -501,9 +512,19 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 
   try {
     mkdirSync(dirname(path), { recursive: true });
-    const tmp = join(dirname(path), `.hosts.yaml.tmp-${process.pid}`);
-    writeFileSync(tmp, yaml().stringify({ hosts: allRegistryEntries(validated.registry) }), { mode: 0o600 });
-    renameSync(tmp, path);
+    const tmp = join(dirname(path), `.hosts.yaml.tmp-${process.pid}${process.platform === "win32" ? `-${randomUUID()}` : ""}`);
+    let created = false;
+    try {
+      const content = yaml().stringify({ hosts: allRegistryEntries(validated.registry) });
+      if (process.platform === "win32") createPrivateTextFile(tmp, content);
+      else writeFileSync(tmp, content, { mode: 0o600 });
+      created = true;
+      renameSync(tmp, path);
+    } finally {
+      if (process.platform === "win32" && created) {
+        try { unlinkSync(tmp); } catch { /* published, or retain owned private staging on cleanup failure */ }
+      }
+    }
   } catch (err) {
     return { ok: false, error: `failed to write host registry at ${path}: ${(err as Error).message}` };
   }
@@ -534,13 +555,13 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
 const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull", readonly string[]> = {
-  ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
+  ssh: ["target", "user", "remoteShell", "rigPath", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
   http: ["url", "notes", "queue_delivery"],
   pull: ["notes"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"]);
+const CLEARABLE_FIELDS = new Set(["user", "remoteShell", "rigPath", "notes", "queue_delivery", "queue_pull", "queue_pull_as"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }

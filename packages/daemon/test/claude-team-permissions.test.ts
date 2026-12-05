@@ -1,16 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, copyFileSync, rmSync, readFileSync, existsSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, copyFileSync, rmSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
-import { shellQuote } from "../src/adapters/shell-quote.js";
+import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
+import { fixtureCommand } from "./helpers/node-command-fixture.js";
 
 const asset = fileURLToPath(new URL("../assets/claude-team-permissions.cjs", import.meta.url));
 const { decide, teamPolicy, isReceivingAgent } = createRequire(import.meta.url)(asset);
 const policy = { allow: TEAM_CLAUDE_ALLOW, ask: TEAM_CLAUDE_ASK };
+function runHook(command: string, options: { input: string; encoding: "utf8"; env?: NodeJS.ProcessEnv }) {
+  return process.platform === "win32" ? spawnSync(process.env.ComSpec!, ["/d", "/c", command], options)
+    : spawnSync("/bin/sh", ["-c", command], options);
+}
 vi.mock("node:fs", async importOriginal => {
   const original = await importOriginal<typeof import("node:fs")>();
   return { ...original, existsSync: vi.fn(original.existsSync) };
@@ -35,7 +40,7 @@ describe("Claude kernel inspection permissions", () => {
   ])("allows a routine inspection command: %s", command => {
     const settings = JSON.parse(operationalLaunchArgs("claude-code", { kernelAuthority: true })[1]);
     const hook = settings.hooks.PreToolUse[0].hooks[0];
-    const result = spawnSync("/bin/sh", ["-c", hook.command], {
+    const result = runHook(hook.command, {
       input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, permission_mode: "acceptEdits" }), encoding: "utf8",
     });
     expect(result.status, result.stderr).toBe(0);
@@ -48,7 +53,7 @@ describe("Claude kernel inspection permissions", () => {
     const settings = JSON.parse(operationalLaunchArgs("claude-code", kind === "kernel"
       ? { kernelAuthority: true } : { teamPermissionDefault: true })[1]);
     const hook = settings.hooks.PreToolUse[0].hooks[0];
-    expect(hook.command).toBe([process.execPath, asset, kind].map(shellQuote).join(" "));
+    expect(hook.command).toBe(managedClaudeNodeCommand(process.execPath, asset, kind));
     const legacy = Buffer.from(JSON.stringify(kind === "kernel"
       ? { allow: ["Bash(rig:*)"], ask: [] } : { allow: ["Bash(rig:*)"], ask: ["Bash(rig down:*)"] })).toString("base64");
     for (const [command, expected] of [["rig down demo", kind === "kernel" ? "allow" : "ask"],
@@ -203,7 +208,7 @@ describe("Claude team command permissions", () => {
     const hook = settings.hooks.PreToolUse[0].hooks[0];
     expect(hook).toMatchObject({ type: "command", timeout: 5 });
     for (const [command, expected] of [["rig down --help", "allow"], ["/opt/tools/rig down example", "ask"]]) {
-      const result = spawnSync("/bin/sh", ["-c", hook.command], {
+      const result = runHook(hook.command, {
         input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, permission_mode: "acceptEdits" }), encoding: "utf8",
       });
       expect(result.status, result.stderr).toBe(0);
@@ -213,7 +218,7 @@ describe("Claude team command permissions", () => {
       expect(JSON.parse(result.stdout).hookSpecificOutput.updatedInput).toBeUndefined();
     }
     for (const input of ["invalid", JSON.stringify({ tool_name: "Read" }), JSON.stringify({ tool_name: "Bash", tool_input: { command: "npm install" } })]) {
-      const result = spawnSync("/bin/sh", ["-c", hook.command], { input, encoding: "utf8" });
+      const result = runHook(hook.command, { input, encoding: "utf8" });
       expect(result.status).toBe(0); expect(result.stdout).toBe("");
     }
   });
@@ -261,15 +266,13 @@ describe("Claude team command permissions", () => {
     it("the launched team hook asks or allows decide-permission by the seat's own rig config", () => {
       const dir = mkdtempSync(join(tmpdir(), "receiving-agent-"));
       try {
-        const rig = join(dir, "rig");
-        writeFileSync(rig, `#!/bin/sh\n[ "$*" = "config get agents.operator_session --json" ] || exit 2\nprintf '{"value":"%s"}' "$STUB_OPERATOR"\n`);
-        chmodSync(rig, 0o755);
+        fixtureCommand(join(dir, "rig"), 'if (process.argv.slice(2).join(" ") !== "config get agents.operator_session --json") process.exit(2); console.log(JSON.stringify({ value: process.env.STUB_OPERATOR }));');
         const settings = JSON.parse(operationalLaunchArgs("claude-code", { teamPermissionDefault: true })[1]);
         const hook = settings.hooks.PreToolUse[0].hooks[0];
         const run = (operator: string, session: string | undefined, command = decidePermission) => {
-          const result = spawnSync("/bin/sh", ["-c", hook.command], {
+          const result = runHook(hook.command, {
             input: JSON.stringify({ tool_name: "Bash", tool_input: { command } }), encoding: "utf8",
-            env: { PATH: `${dir}:${process.env.PATH}`, STUB_OPERATOR: operator, ...(session ? { OPENRIG_SESSION_NAME: session } : {}) },
+            env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}`, STUB_OPERATOR: operator, ...(session ? { OPENRIG_SESSION_NAME: session } : {}) },
           });
           expect(result.status, result.stderr).toBe(0);
           return JSON.parse(result.stdout).hookSpecificOutput.permissionDecision;
@@ -289,7 +292,7 @@ describe("Claude team command permissions", () => {
       const copy = join(dir, "hook.cjs"); copyFileSync(asset, copy);
       if (kind !== "legacy") copyFileSync(new URL("../assets/claude-permission-policies.cjs", import.meta.url), join(dir, "claude-permission-policies.cjs"));
       const argument = kind === "legacy" ? Buffer.from(JSON.stringify({ allow: ["Bash(rig:*)"], ask: ["Bash(rig down:*)"] })).toString("base64") : kind;
-      const result = spawnSync("/bin/sh", ["-c", [process.execPath, copy, argument].map(shellQuote).join(" ")], {
+      const result = runHook(managedClaudeNodeCommand(process.execPath, copy, argument), {
         input: JSON.stringify({ tool_name: "Bash", tool_input: { command: "rig down --help" } }), encoding: "utf8",
       });
       expect(result.status, result.stderr).toBe(0);
