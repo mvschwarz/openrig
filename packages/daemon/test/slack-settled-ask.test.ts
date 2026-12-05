@@ -14,6 +14,7 @@ import { MissionControlActionLog } from "../src/domain/mission-control/mission-c
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { DEFAULT_CONFIG, saveConfig } from "../src/domain/gateway/slack/config.js";
 import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
+import { REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
 
 const human = "person@external";
 const registry = { ok: true as const, entities: [{ entityId: "person", class: "human" as const,
@@ -693,5 +694,66 @@ describe("posted asks follow settlement outside Slack", () => {
     expect(repo.getById(item.qitemId)?.closureReason).toBe("superseded");
     expect(messages[0]!.text).toContain("The later work replaced this ask.");
     expect(postCount).toBe(1);
+  });
+
+  describe("a cross-host handoff's delivery record on a settled ask", () => {
+    async function canceledByAPerson() {
+      const item = await postAsk();
+      repo.update({ qitemId: item.qitemId, actorSession: human, state: "canceled", transitionNote: "Not needed any more." });
+      await vi.waitFor(() => expect(updates).toHaveLength(1));
+      expect(messages[0]!.text).toMatch(/^Canceled · .* by person@external · Not needed any more\./);
+      return item;
+    }
+    const addRecord = (qitemId: string) => {
+      const source = repo.getById(qitemId)!;
+      const record = repo.recordKeptHandoff({ source, fromSession: human, toSession: "_ops-agent@rig-b", successorId: "qitem-remote-1", hostId: "vps-b", receiver: "", boundary: 0 });
+      expect(record).not.toBeNull();
+      expect(repo.listTransitions(qitemId).at(-1)!.transitionNote).toContain("cross-host-handoff-kept ");
+    };
+
+    it("keeps the person who canceled it as the closer, with their note, and doesn't edit the card again", async () => {
+      const item = await canceledByAPerson();
+      const settled = messages[0]!.text;
+      addRecord(item.qitemId);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(messages[0]!.text).toBe(settled);
+      expect(updates).toHaveLength(1);
+      expect(String(messages[0]!.text)).not.toContain("cross-host-handoff-kept");
+      expect(String(messages[0]!.text)).not.toContain(REPLY_TO_CHOICE_ACTOR);
+    });
+
+    it("and so does a card recovered after a restart", async () => {
+      const item = await canceledByAPerson();
+      const settled = messages[0]!.text;
+      wire.stop();
+      addRecord(item.qitemId);
+      start();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(messages[0]!.text).toBe(settled);
+      expect(updates).toHaveLength(1);
+      expect(postCount).toBe(1);
+    });
+
+    it("a card that was waiting for its first edit when the record arrived names the person, not the record", async () => {
+      const item = await postAsk();
+      wire.stop();
+      repo.update({ qitemId: item.qitemId, actorSession: human, state: "canceled", transitionNote: "Not needed any more." });
+      addRecord(item.qitemId);
+      start();
+      await vi.waitFor(() => expect(updates).toHaveLength(1));
+      expect(messages[0]!.text).toMatch(/^Canceled · .* by person@external · Not needed any more\./);
+      expect(String(messages[0]!.text)).not.toContain(REPLY_TO_CHOICE_ACTOR);
+      expect(String(messages[0]!.text)).not.toContain("cross-host-handoff-kept");
+    });
+
+    it("a note a caller writes in the record's form under the daemon's name is still the closer's note", async () => {
+      const item = await postAsk();
+      wire.stop();
+      repo.update({ qitemId: item.qitemId, actorSession: human, state: "canceled", transitionNote: "Not needed any more." });
+      repo.update({ qitemId: item.qitemId, actorSession: REPLY_TO_CHOICE_ACTOR, identityProvenance: "claimed:v1", transitionNote: 'cross-host-handoff-kept {"toSession":"_ops-agent@rig-b","hostId":"vps-b","successor":"qitem-remote-1","after":0}' });
+      start();
+      await vi.waitFor(() => expect(updates).toHaveLength(1));
+      expect(messages[0]!.text).toContain(`by ${REPLY_TO_CHOICE_ACTOR}`);
+    });
   });
 });

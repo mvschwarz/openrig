@@ -120,6 +120,8 @@ import { nativeAskPastWindow, nativePermissionHook, nativeWindowEndedNote, plain
 import { isHostPairingAsk } from "./hosts/pairing-ask.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { renderRelayedAnswers, type DirectAnswer, type RelayJournal, type RelayAnswerWrite, type RelayedAnswerReceipt, type ReturnedRelayAnswer } from "./relayed-answers.js";
+import { keptDestination, keptDestinationLabel, keptHandoffNote, keptHandoffRecordOf, keptSuccessorFields, sameKeptDestination } from "./queue-erasure.js";
+import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
 import { parseReplyToChoice, parseArrivalThread, parseReplyToThreadMissing, formatReplyToChoice, describeReplyToFallback, REPLY_TO_CHOICE_ACTOR, type ReplyToChoice } from "./reply-to-choice.js";
 import { classifyDestination, recordsNoWakeRoute, type DestinationClass } from "./gateway/destination-resolver.js";
 import { join } from "node:path";
@@ -186,6 +188,23 @@ function appendClosingResolution(previous: string | null, outcome: string | unde
 export function isTerminalState(state: string): boolean {
   return (TERMINAL_QUEUE_STATES as readonly string[]).includes(state);
 }
+
+/** #4345: the states a cross-host handoff keeps when the source was set to one while the forward was out. */
+export const HANDOFF_KEPT_STATES = ["canceled", "failed", "denied"] as const satisfies readonly QueueState[];
+export function isHandoffKeptState(state: string): state is (typeof HANDOFF_KEPT_STATES)[number] {
+  return (HANDOFF_KEPT_STATES as readonly string[]).includes(state);
+}
+
+/** The notice the seat holding a source gets when a cross-host handoff delivered a successor and the source kept its state: only what the
+ *  record holds (the destination, the host and the successor id) and the source's id and state. */
+function keptHandoffNoticeBody(qitemId: string, state: string, record: Pick<KeptHandoffRecord, "toSession" | "hostId" | "successorId">): string {
+  return `A handoff of ${qitemId} to ${keptDestinationLabel(record.toSession)} on ${record.hostId} delivered ${record.successorId} there, but ${qitemId} read ${state} when this was checked and was not closed as a handoff: the work is not marked as moved. Check whether ${record.successorId} on ${record.hostId} is still wanted.`;
+}
+
+/** What a cross-host handoff that left its source in a kept state recorded: where it sent the work, on which host, the id the receiver
+ *  returned, whether a redirect of the source had come after the forward began (`late`), and the receiver's identity (see `KeptHandoffFields`).
+ *  The fields are separate, so a destination shaped like a queue id is never read as a successor. */
+export interface KeptHandoffRecord { transitionId: number; toSession: string; hostId: string; successorId: string; late: boolean; receiver: string }
 
 /** 0.5.1-53 — the ACTIVE (still-progressing) states. A blocker is "live" iff active; any other
  *  state (done/handed-off/canceled/denied/failed) means the block will never lift. This is DISTINCT
@@ -277,6 +296,10 @@ function joinWakeBodies(members: readonly OutboxEntry[]): string {
 
 /** The actor on the transition routeToFallback writes; the row's own history is how a later reroute finds the line it wrote. */
 const FALLBACK_ACTOR = "system:queue-fallback";
+/** A transition that is an explicit redirect of a source: the reroute's own actor, with no identity provenance (a caller's request carries one). */
+function isQueueRedirect(t: { actorSession: string; identityProvenance?: string | null }): boolean {
+  return t.actorSession === FALLBACK_ACTOR && t.identityProvenance === null;
+}
 
 type QueueNote = { actorSession: string; ts: string; transitionNote: string };
 
@@ -1645,11 +1668,31 @@ export class QueueRepository {
     transport.configureHeldRetryAdmission?.(sessionName => !this.draftHeldPaused(sessionName));
   }
 
+  /** A handoff's notice that a scrub blanked while it waited (the scrub clears every copy's text) is written again before it is sent, from
+   *  the record alone: the destination, the host and the successor id, which the scrub keeps. A notice that isn't current is left blank. */
+  private restoreScrubbedKeptNotice(outboxId: string): void {
+    if (!outboxId.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX)) return;
+    const entry = this.outbox?.getById(outboxId);
+    if (!entry || entry.body !== "" || !entry.auditPointer || !this.currentWakeIntent(entry)) return;
+    const row = this.getById(entry.auditPointer);
+    const id = Number(outboxId.slice(CLAIM_OVERRIDDEN_WAKE_PREFIX.length));
+    const record = row && this.keptHandoffRecords(row).find((r) => r.transitionId === id);
+    if (!row || !record) return;
+    const body = wrapPaneEnvelope(entry.senderSession, entry.destinationSession, keptHandoffNoticeBody(row.qitemId, row.state, record),
+      { stampISO: new Date().toISOString(), genUuid: this.resolveOccupantGeneration?.(entry.senderSession) ?? undefined, replyToQitem: row.qitemId, ...this.senderReach(entry.senderSession) });
+    this.db.prepare("UPDATE outbox_entries SET body = ? WHERE outbox_id = ? AND body = ''").run(body, outboxId);
+  }
+
   private currentWakeIntent(entry: QueueWakeFacts): boolean {
     const row = entry.auditPointer ? this.db.prepare("SELECT state, destination_session FROM queue_items WHERE qitem_id=?").get(entry.auditPointer) as { state: string; destination_session: string } | undefined : undefined;
     // That notice stays current while the row stays closed by the close that made it; every other wake, while its row
     // waits on its destination. A reopen and another close end it: its text names the earlier successor.
     if (entry.outboxId.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX)) {
+      if (row !== undefined && row.destination_session === entry.destinationSession && isHandoffKeptState(row.state)) {
+        // #4345: the notice for a source that kept its canceled, failed or denied state stays current while its record is the source's.
+        const id = Number(entry.outboxId.slice(CLAIM_OVERRIDDEN_WAKE_PREFIX.length));
+        return this.keptHandoffRecords({ qitemId: entry.auditPointer!, state: row.state }).some((r) => r.transitionId === id);
+      }
       if (row === undefined || !isTerminalState(row.state) || row.destination_session !== entry.destinationSession) return false;
       const closed = TERMINAL_QUEUE_STATES.map(() => "?").join(",");
       const close = this.db.prepare(`SELECT transition_id FROM (
@@ -2189,6 +2232,7 @@ export class QueueRepository {
       return current;
     };
     const group = this.db.transaction(() => {
+      this.restoreScrubbedKeptNotice(outboxId);
       const candidate = this.outbox!.getById(outboxId);
       if (!candidate || !["pending", "failed", "indeterminate"].includes(candidate.deliveryState) || !actionable(candidate)) return [];
       if (!claim(candidate)) return [];
@@ -4557,6 +4601,160 @@ export class QueueRepository {
       closed: this.getByIdOrThrow(source.qitemId),
       created: this.getByIdOrThrow(newId),
     };
+  }
+
+  /**
+   * #4345: the story of a source that kept its canceled, failed or denied state: the newest run of that state, or, for a source another
+   * handoff has since closed (handed off or done), the run of that state the close came from and the closed run after it. Its `all` is
+   * every delivery a cross-host handoff recorded in that story, oldest first, and its `records` are the ones that still count for a retry.
+   * Each is a transition with no change of state, written under the daemon's own actor (the rule the reply-to-choice note keeps: an agent
+   * can append any note), whose note is the fixed prefix and the record's fields as JSON, exactly as `keptHandoffNote` builds it; it has no
+   * closure reason or target, so no reader takes it for a close or for a state change. A record counts while it stands: a reopen or a new
+   * run of the state ends the story, and an explicit redirect of the source (a fallback reroute, which keeps the state and names a new
+   * holder) ends every record before it, and a record written `late` (a redirect had come after its forward began) never counts. The
+   * history keeps them all, and a report names them all. Only the order of the source's own transitions decides this, never a number a
+   * record carries, so a transfer that renumbers them changes nothing. A scrub keeps a record's note (queue-erasure.ts), so a record
+   * survives it, and the redirect is found by the reroute's own actor and no identity provenance, which a scrub leaves.
+   * `startId` is the first transition of the kept run.
+   */
+  keptStory(qitemId: string): { state: string; startId: number; records: KeptHandoffRecord[]; all: KeptHandoffRecord[] } | null {
+    const runs = this.transitionLog.newestRuns(qitemId, 2);
+    const newest = runs[0];
+    if (!newest) return null;
+    let kept = newest;
+    let closed: QueueTransition[] = [];
+    if (!isHandoffKeptState(newest[0]!.state)) {
+      const previous = runs[1];
+      if (!(newest[0]!.state === "handed-off" || newest[0]!.state === "done") || !previous || !isHandoffKeptState(previous[0]!.state)) return null;
+      kept = previous;
+      closed = newest;
+    }
+    let records: KeptHandoffRecord[] = [];
+    const all: KeptHandoffRecord[] = [];
+    for (const t of [...[...kept].reverse(), ...[...closed].reverse()]) {
+      if (isQueueRedirect(t)) { records = []; continue; }
+      const fields = keptHandoffRecordOf(t);
+      if (!fields) continue;
+      const record = { transitionId: t.transitionId, toSession: fields.toSession, hostId: fields.hostId, successorId: fields.successor, late: fields.late, receiver: fields.receiver };
+      all.push(record);
+      if (!fields.late) records.push(record);
+    }
+    return { state: kept[0]!.state, startId: kept[kept.length - 1]!.transitionId, records, all };
+  }
+
+  /** #4345: what cross-host handoffs delivered for a source that is in a kept state now and still counts for a retry, oldest first (see `keptStory`). */
+  keptHandoffRecords(source: Pick<QueueItem, "qitemId" | "state">): KeptHandoffRecord[] {
+    if (!isHandoffKeptState(source.state)) return [];
+    const story = this.keptStory(source.qitemId);
+    return story && story.state === source.state ? story.records : [];
+  }
+
+  /** #4345: every delivery recorded in the kept run of a source in a kept state, including those a redirect ended, for a report (see `keptStory`). */
+  keptHandoffHistory(source: Pick<QueueItem, "qitemId" | "state">): KeptHandoffRecord[] {
+    if (!isHandoffKeptState(source.state)) return [];
+    const story = this.keptStory(source.qitemId);
+    return story && story.state === source.state ? story.all : [];
+  }
+
+  /** Whether the source was redirected inside its kept run after `boundary` (one of its transitions): a record whose forward began at that
+   *  boundary is written `late` if so. A redirect from before the run began (a pending row rerouted, then canceled while the forward was out)
+   *  ended nothing the run holds. `runStart` is the first transition of the kept run. */
+  private redirectedAfter(qitemId: string, boundary: number, runStart: number): boolean {
+    const from = Math.max(boundary, runStart);
+    return this.listTransitions(qitemId).some((t) => t.transitionId > from && isQueueRedirect(t));
+  }
+
+  /**
+   * Records what a cross-host handoff delivered for a source that kept its state, and tells the seat that holds the source. The first
+   * record of a destination is never replaced: a second successor for it, or a successor for another destination, is another
+   * record. `boundary` is the source's newest transition before the forward began; a record is `late` when the source was redirected after
+   * it. Nothing is written for fields a record can't carry, or for what the source already records exactly. A record that is late is kept in
+   * the history and doesn't count (`keptStory`), so it is no notice either. Returns the record when one was written, else null.
+   */
+  recordKeptHandoff(input: { source: QueueItem; fromSession: string; toSession: string; successorId: string; hostId: string; receiver: string; boundary: number; identityProvenance?: string | null }): KeptHandoffRecord | null {
+    const { source } = input;
+    if (!isHandoffKeptState(source.state)) return null;
+    // The id and host as a record holds them (a digest for one a scrub wouldn't keep, so the delivery is still a record), and the
+    // destination as a scrub leaves it when the source is already scrubbed: the raw name is never written to a scrubbed row or its notice.
+    const held = keptSuccessorFields(input.successorId, input.hostId);
+    if (keptHandoffNote({ toSession: input.toSession || "", hostId: held.hostId, successor: held.successor, late: false, receiver: input.receiver }) === null) return null;
+    let wake: string | null = null;
+    let record: KeptHandoffRecord | null = null;
+    this.db.transaction(() => {
+      const fresh = this.getById(source.qitemId) ?? source;
+      const toSession = fresh.contentErasedAt ? keptDestination(input.toSession) : input.toSession;
+      if (this.keptHandoffHistory(source).some((r) => sameKeptDestination(r.toSession, toSession) && r.hostId === held.hostId && r.successorId === held.successor && r.receiver === input.receiver)) return;
+      const runStart = this.transitionLog.currentStateRunStart(source.qitemId, source.state) ?? 0;
+      const late = this.redirectedAfter(source.qitemId, input.boundary, runStart);
+      const recordNote = keptHandoffNote({ toSession, hostId: held.hostId, successor: held.successor, late, receiver: input.receiver });
+      if (recordNote === null) return;
+      const note = this.transitionLog.append({
+        qitemId: source.qitemId, state: source.state, actorSession: REPLY_TO_CHOICE_ACTOR,
+        transitionNote: recordNote,
+      });
+      record = { transitionId: note.transitionId, toSession, hostId: held.hostId, successorId: held.successor, late, receiver: input.receiver };
+      // The seat that holds the row learns what the handoff left on the other host, by the notice a handoff already sends the holder
+      // of a row it overrides, in words that don't say the work moved.
+      if (source.destinationSession !== input.fromSession && this.keptHandoffRecords(source).some((r) => r.transitionId === note.transitionId)) {
+        try {
+          wake = this.recordWakeIntent({
+            outboxId: `${CLAIM_OVERRIDDEN_WAKE_PREFIX}${note.transitionId}`,
+            auditPointer: source.qitemId,
+            qitemId: source.qitemId,
+            fromSession: input.fromSession,
+            toSession: source.destinationSession,
+            identityProvenance: sideEffectProvenance(input.identityProvenance),
+            bareBody: keptHandoffNoticeBody(source.qitemId, source.state, record),
+            tags: [WAKE_TRIGGER_OPENRIG_TAG],
+          });
+        } catch (err) {
+          // As a handoff's own wake: a full held-message quota doesn't undo what the handoff already did.
+          if ((err as { code?: string }).code !== "retained_quota_full") throw err;
+          this.recordNudgeAttempt(source.qitemId, `${WAKE_NOT_RETAINED}${(err as Error).message}`);
+        }
+      }
+    })();
+    if (wake) this.deliverWakeIntentAfterCommit(wake);
+    return record;
+  }
+
+  /**
+   * #4345: a successor a handoff delivered after another handoff had already closed the source (a forward that began before the source
+   * was set to its kept state, or one an older receiver answered twice). When the kept run the close came from was begun after this
+   * forward did, or already holds a record, the successor is written as a record too, with the source's own state (a note, as every
+   * record is; the close stays as it is), so every delivered id is in the history. Returns the story as it stands (`records`: every
+   * delivery in it), `recorded` saying whether this call wrote the record, or null when there is no such story (an ordinary refused close,
+   * as on main, writes nothing).
+   */
+  recordDeliveryAfterClose(input: { qitemId: string; toSession: string; hostId: string; successorId: string; receiver: string; boundary: number }):
+    { recorded: boolean; state: string; records: KeptHandoffRecord[] } | null {
+    const source = this.getById(input.qitemId);
+    const story = this.keptStory(input.qitemId);
+    if (!source || !story || !(story.startId > input.boundary || story.all.length > 0)) return null;
+    const held = keptSuccessorFields(input.successorId, input.hostId);
+    const toSession = source.contentErasedAt ? keptDestination(input.toSession) : input.toSession;
+    const note = keptHandoffNote({ toSession, hostId: held.hostId, successor: held.successor, late: this.redirectedAfter(input.qitemId, input.boundary, story.startId), receiver: input.receiver });
+    const heldAlready = story.all.some((r) => sameKeptDestination(r.toSession, toSession) && r.hostId === held.hostId && r.successorId === held.successor && r.receiver === input.receiver);
+    if (note === null || heldAlready) return { recorded: heldAlready, state: story.state, records: story.all };
+    this.transitionLog.append({ qitemId: input.qitemId, state: source.state, actorSession: REPLY_TO_CHOICE_ACTOR, transitionNote: note });
+    return { recorded: true, state: story.state, records: this.keptStory(input.qitemId)?.all ?? story.all };
+  }
+
+  /** #4345: the source's newest transition, taken by a cross-host handoff before it sends. Held by the request only. */
+  newestTransitionId(qitemId: string): number {
+    return this.transitionLog.lastTransitionId(qitemId) ?? 0;
+  }
+
+  /**
+   * #4345: the source, when it was set to canceled, failed or denied while a cross-host handoff's forward was out, or null: its
+   * current state is one of those and a transition after `boundary` set it. A reopen, a claim or any other change is not this: the
+   * close overwrites it as before.
+   */
+  sourceSetToKeptStateAfter(qitemId: string, boundary: number): QueueItem | null {
+    const now = this.getById(qitemId);
+    if (!now || !isHandoffKeptState(now.state)) return null;
+    const setBy = this.transitionLog.currentStateRunStart(qitemId, now.state);
+    return setBy !== null && setBy > boundary ? now : null;
   }
 
   /**

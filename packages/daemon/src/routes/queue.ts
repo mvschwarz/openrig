@@ -14,7 +14,7 @@ import type {
   QueueState,
 } from "../domain/queue-repository.js";
 import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
-import type { QueueItem, QueueCreateInput } from "../domain/queue-repository.js";
+import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { NO_TIMED_BACKSTOP } from "../domain/queue-waiting.js";
 import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.js";
 import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, MINTED_BY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient, fromLocalCaller } from "./require-sender-identity.js";
@@ -56,7 +56,7 @@ import { catalogRigClaims, inferCatalogProject, ProjectReadError, readProjectCat
 import { physicalSessionName } from "../domain/session-registry.js";
 import type { WhoamiService } from "../domain/whoami-service.js";
 import type Database from "better-sqlite3";
-import { EraseRefusal, eraseQueue, QUEUE_ROW_RECORD, STAGED_PULL_STATE, type EraseAction, type EraseRecord, type EraseScope, type HostClass } from "../domain/queue-erasure.js";
+import { EraseRefusal, eraseQueue, QUEUE_ROW_RECORD, STAGED_PULL_STATE, keptDestinationLabel, keptSuccessorFields, sameKeptDestination, type EraseAction, type EraseRecord, type EraseScope, type HostClass } from "../domain/queue-erasure.js";
 import { HumanModeService } from "../domain/gateway/human-operating-modes.js";
 import { HUMAN_ALERT_TAG } from "../domain/gateway/human-registry.js";
 import type { HumanQuestion } from "../domain/human-questions.js";
@@ -284,6 +284,15 @@ function cutListPage<T>(c: Context, limit: number, rows: T[]): T[] {
   c.header(LIST_LIMIT_HEADER, String(limit));
   c.header(LIST_TRUNCATED_HEADER, truncated ? "1" : "0");
   return truncated ? rows.slice(0, limit) : rows;
+}
+
+/** #4345: the advisories that say what earlier handoffs of a source delivered while it kept a canceled, failed or denied state, which a
+ *  handoff to another destination reports with its own result. */
+function earlierHandoffAdvisories(qitemId: string, records: readonly KeptHandoffRecord[], state: string): Array<Record<string, unknown>> {
+  return [...new Map(records.map((r) => [r.transitionId, r])).values()].map((r) => ({
+    code: "earlier_handoff_not_completed", toSession: r.toSession, hostId: r.hostId, successor: r.successorId,
+    message: `An earlier handoff of ${qitemId} to ${keptDestinationLabel(r.toSession)} on ${r.hostId} delivered the successor ${r.successorId} there. ${qitemId} read ${state} when this was checked and was not closed as handed off. Check on ${r.hostId} whether that successor is still wanted.`,
+  }));
 }
 
 export function queueRoutes(): Hono {
@@ -663,6 +672,58 @@ export function queueRoutes(): Hono {
     return { ...view, staged: true, delivery: "pull", ...(withPayload ? { payload } : {}) };
   }
 
+  /** The registry and the learned bindings are read once for a cross-host handoff request: the host the request is compared with, the host it
+   *  is sent to and the receiver a record is written for are the same entry, even if the registry file is replaced meanwhile. */
+  type HandoffRequestContext = { get: (key: string) => unknown; json: (body: unknown, status?: number) => Response; req: { header: (name: string) => string | undefined } };
+  const oneRegistryRead = new WeakMap<object, HandoffRequestContext>();
+  function withOneRegistryRead(c: HandoffRequestContext): HandoffRequestContext {
+    const had = oneRegistryRead.get(c);
+    if (had) return had;
+    const registryLoader = (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ?? loadHostRegistry;
+    const bindingsLoader = (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ?? loadLearnedHostBindings;
+    let registry: ReturnType<typeof loadHostRegistry> | undefined;
+    let bindings: ReturnType<typeof loadLearnedHostBindings> | undefined;
+    const once: HandoffRequestContext = {
+      get: (key) => key === "hostRegistryLoader" ? () => (registry ??= registryLoader())
+        : key === "hostBindingsLoader" ? () => (bindings ??= bindingsLoader()) : c.get(key),
+      json: (body, status) => c.json(body, status),
+      req: c.req,
+    };
+    oneRegistryRead.set(c, once);
+    return once;
+  }
+
+  /** One reading of the host registry and this daemon's learned bindings, for a handoff request that compares hosts: names a host token the
+   *  way a handoff resolves it (its alias, a declared host id or a learned self id). `entryId` is the registry entry's own id; `receiver` is the
+   *  receiver's identity as a delivery record keeps it: `self:<id>` for the id the receiver reported (the registry's declared id, which outranks a learned binding as in resolveHost, or a learned binding that still matches its
+   *  entry), else `entry:<id>` for the entry that was resolved, else "". A token this host's own id names is this
+   *  daemon (`self:`). Null when the token names nothing. */
+  function hostResolver(c: { get: (key: string) => unknown }): (token: string) => { entryId: string; receiver: string } | null {
+    let loaded: { registry: Extract<ReturnType<typeof loadHostRegistry>, { ok: true }>["registry"]; bindings: ReturnType<typeof eligibleQueueBindings> } | null | undefined;
+    const load = () => {
+      if (loaded !== undefined) return loaded;
+      const registryLoader =
+        (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ?? loadHostRegistry;
+      const reg = registryLoader();
+      if (!reg.ok) return (loaded = null);
+      const bindingsLoader =
+        (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ?? loadLearnedHostBindings;
+      return (loaded = { registry: reg.registry, bindings: eligibleQueueBindings(reg.registry, bindingsLoader()) });
+    };
+    const identity = (kind: "self" | "entry", id: string | undefined): string => (id !== undefined && /^[A-Za-z0-9._-]{1,200}$/.test(id) ? `${kind}:${id}` : "");
+    return (token) => {
+      // This daemon's own id names this daemon, before any registry entry: a handoff to it is delivered in-process, and an entry that
+      // happens to carry the same name or declare another id is not who answers.
+      const self = getSelfHostId();
+      if (self && token === self) return { entryId: self, receiver: identity("self", self) };
+      const l = load();
+      const resolved = l ? resolveHost(l.registry, token, l.bindings) : null;
+      if (!resolved?.ok) return null;
+      const entry = resolved.host;
+      return { entryId: entry.id, receiver: identity("self", entry.hostId ?? l!.bindings[entry.id]?.hostId) || identity("entry", entry.id) };
+    };
+  }
+
   async function forwardQueueWrite(
     c: {
       get: (key: string) => unknown;
@@ -807,7 +868,7 @@ export function queueRoutes(): Hono {
     createSuccessor: (forwardBody: Record<string, unknown>) => Promise<{ ok: true; payload: unknown } | { ok: false; response: Response }> =
       (forwardBody) => {
         const selfId = getSelfHostId();
-        return forwardQueueWrite(c, hostId, "/api/queue/create", forwardBody, true, selfId ? { [MINTED_BY_HEADER]: selfId } : {});
+        return forwardQueueWrite(withOneRegistryRead(c), hostId, "/api/queue/create", forwardBody, true, selfId ? { [MINTED_BY_HEADER]: selfId } : {});
       },
     delivery: "forwarded" | "in-process" = "forwarded",
   ): Promise<Response> {
@@ -834,13 +895,73 @@ export function queueRoutes(): Hono {
       : closureTarget;
 
     // (1) Pre-flight the re-drive state BEFORE any forward.
+    // #4345: what earlier handoffs of this source delivered while it kept a canceled, failed or denied state (see the repository). A
+    // retry to the same destination and host is answered from that record, with nothing sent again: the source keeps its state. A
+    // handoff to another destination is a handoff like any other, and its answer says what the earlier one delivered.
+    // Which receiver a record's delivery went to is compared by the id the receiver reported or its registry entry declares (`self:<id>`, kept
+    // in the record), never by the name this request gave the host, which a rename or a reassignment changes. Two equal ids are the same
+    // receiver, two different ids are two receivers. An entry's own id proves nothing about the receiver behind it (a rename of the entry, or
+    // a new address under the same name, changes who answers), and a record with no identity has none to compare: both are "unknown". For an
+    // unknown receiver the retry is sent, recorded and reported with every id, and the source keeps its state: it is never credited with a
+    // delivery that can't be shown to be the same receiver's, and a delivery it can't tell apart is never closed over.
+    const handoffContext = withOneRegistryRead(c);
+    const receiverNow = hostResolver(handoffContext)(hostId);
+    const compareRecord = (r: KeptHandoffRecord): "same" | "different" | "unknown" => {
+      if (!sameKeptDestination(r.toSession, body.toSession)) return "different";
+      if (!r.receiver.startsWith("self:") || !receiverNow?.receiver.startsWith("self:")) return "unknown";
+      return r.receiver === receiverNow.receiver ? "same" : "different";
+    };
+    const sameDestination = (r: KeptHandoffRecord) => compareRecord(r) === "same";
+    const relatedDestination = (r: KeptHandoffRecord) => compareRecord(r) !== "different";
+    // Every delivery the kept run recorded, including those a redirect ended: a failed, unconfirmed or refused answer reports them too.
+    const keptHistory = sourceTerminal ? [] : repo.keptHandoffHistory(source);
+    const keptRecords = sourceTerminal ? [] : repo.keptHandoffRecords(source);
+    const earlierDeliveries = (records: readonly KeptHandoffRecord[], state: string, except: (r: KeptHandoffRecord) => boolean) =>
+      earlierHandoffAdvisories(qitemId, records.filter((r) => !except(r)), state);
+    const keptAnswer = (kept: QueueItem, successorId: string, extra: Array<Record<string, unknown>>, created?: unknown, replayed = false) => {
+      const message = `qitem ${qitemId} was changed to ${kept.state} after a forward of this handoff toward ${body.toSession} had begun, so it stays ${kept.state} and was not closed as handed off. This isn't a finished handoff and not a failed create to retry. The target reported successor ${successorId}. This handoff did not roll it back. Check its current state on ${hostId}.${replayed ? " Nothing was sent again: this is the outcome recorded for that handoff." : ""}`;
+      return c.json({ error: "cross_host_handoff_partial", outcome: "partial", message, keptState: kept.state, successor: successorId, hostId, source: kept,
+        ...(created !== undefined && !kept.contentErasedAt ? { created } : {}), advisories: [{ code: "handoff_source_state_kept", message }, ...extra] }, 409);
+    };
+    const sameDestinationKept = keptRecords.filter(sameDestination);
+    // A source that was in a kept state with a delivery this request can't tell apart from its own when the request began: the run it was in.
+    const keptRunAtStart = keptRecords.some(relatedDestination) ? repo.transitionLog.currentStateRunStart(source.qitemId, source.state) : null;
+    /** What was recorded when an answer is built, not when the request began: a forward that was out meanwhile may have recorded its own. */
+    const recordedNow = (): { records: KeptHandoffRecord[]; state: string } => {
+      // The story of the row as it is now, closed or not: another handoff may have closed it while this forward was out, and what an
+      // earlier forward delivered is still in its history.
+      const story = repo.keptStory(source.qitemId);
+      if (story) return { records: story.all, state: story.state };
+      const now = repo.getById(source.qitemId);
+      return { records: [], state: now?.state ?? source.state };
+    };
+    /** A failed or unconfirmed forward keeps its own result, and still reports every delivery recorded by now. */
+    const withEarlierDeliveries = async (response: Response): Promise<Response> => {
+      const delivered = recordedNow();
+      const earlier = earlierDeliveries(delivered.records, delivered.state, () => false);
+      if (earlier.length === 0) return response;
+      const original = await response.clone().json().catch(() => null) as Record<string, unknown> | null;
+      if (!original || typeof original !== "object" || Array.isArray(original)) return response;
+      const existing = Array.isArray(original.advisories) ? original.advisories as unknown[] : [];
+      return c.json({ ...original, advisories: [...existing, ...earlier] }, response.status as 502);
+    };
+    if (sameDestinationKept.length > 0) {
+      const [first, ...others] = sameDestinationKept;
+      return keptAnswer(source, first!.successorId, [
+        ...(others.length > 0 ? [{ code: "successor_possible_duplicate", message: `${hostId} delivered handoffs of ${qitemId} to ${body.toSession} as more than one successor: ${sameDestinationKept.map((r) => r.successorId).join(", ")}. They may be the same work: check them on ${hostId}.` }] : []),
+        // Every other delivery in the history: those a redirect ended, and those of a receiver that couldn't be compared.
+        ...earlierDeliveries(keptHistory, source.state, (r) => sameDestinationKept.some((k) => k.transitionId === r.transitionId))], undefined, true);
+    }
     if (sourceTerminal && source.closureTarget !== closeTarget) {
+      const closedStory = repo.keptStory(source.qitemId);
+      const earlierAtClose = closedStory ? earlierDeliveries(closedStory.all, closedStory.state, () => false) : [];
       return c.json(
         {
           error: "cross_host_close_conflict",
           message: `qitem ${qitemId} is already closed toward ${source.closureTarget ?? "<no closure_target>"} — this re-drive names ${closureTarget}; surfacing the conflict, never overwriting`,
           existingClosureTarget: source.closureTarget,
           attemptedClosureTarget: closureTarget,
+          ...(earlierAtClose.length > 0 ? { advisories: earlierAtClose } : {}),
         },
         409,
       );
@@ -878,15 +999,25 @@ export function queueRoutes(): Hono {
 
     // (3) Successor-create FIRST — origin-owns-the-record; failure leaves the
     // source untouched (never-drop).
+    // #4345: the source's newest transition, taken before the send and held by this request only. A re-drive of a closed source
+    // has none: it is as on main.
+    const boundary = sourceTerminal ? undefined : repo.newestTransitionId(source.qitemId);
     const fwd = await createSuccessor(forwardBody);
-    if (!fwd.ok) return fwd.response;
+    if (!fwd.ok) return withEarlierDeliveries(fwd.response);
     // #3269: the successor is the item the target answered with, which can be under its own id there. An answer that
     // doesn't name it can't close the source toward anything: the source stays open, and the outcome is unknown.
     if (!(isObjectRecord(fwd.payload) && typeof fwd.payload.qitemId === "string" && fwd.payload.qitemId)) {
-      return c.json({ error: "cross_host_successor_unconfirmed", outcome: "indeterminate",
-        message: `${hostId} accepted the successor create but its answer doesn't name the successor, so qitem ${qitemId} stays open. Check the successor on ${hostId} by its chain of record, then close this row toward it.` }, 502);
+      return withEarlierDeliveries(c.json({ error: "cross_host_successor_unconfirmed", outcome: "indeterminate",
+        message: `${hostId} accepted the successor create but its answer doesn't name the successor, so qitem ${qitemId} stays open. Check the successor on ${hostId} by its chain of record, then close this row toward it.` }, 502));
     }
     const answeredId = fwd.payload.qitemId;
+    // A record holds the id and host as the history keeps them (a digest for a form a scrub wouldn't keep). A delivery is a host and a
+    // successor together: two receivers can each hand out the same local id, so an id alone never says it is this delivery.
+    const heldAnswer = keptSuccessorFields(answeredId, hostId);
+    // A record is this delivery only when its destination, host, receiver identity and successor are all this answer's: an entry reassigned to
+    // another daemon names the same host and can hand out the same derived id, and that is another receiver's delivery.
+    const isThisDelivery = (r: KeptHandoffRecord) => sameKeptDestination(r.toSession, body.toSession) && r.hostId === heldAnswer.hostId
+      && r.successorId === heldAnswer.successor && r.receiver === (receiverNow?.receiver ?? "");
     const answeredTarget = closeTarget === legacyClosureTarget ? closeTarget : `${answeredId}@${hostId}`;
 
     // #3269: the target's report that this successor may duplicate another (a forward it couldn't match to an earlier one)
@@ -895,14 +1026,44 @@ export function queueRoutes(): Hono {
     const duplicate = createdAdvisories.find((a) => a?.code === "possible_duplicate" && typeof a.message === "string");
     let duplicateAdvisory: { code: string; message: string } | null = duplicate ? { code: "successor_possible_duplicate", message: `${hostId} reports that the successor ${answeredId} may duplicate other work there: ${String(duplicate.message)} Check ${hostId} for an earlier successor of ${qitemId}.` } : null;
 
+    // #4345: a source set to canceled, failed or denied while the forward was out keeps that state: it is not closed. This isn't a
+    // finished handoff and not a failed create (nothing here rolls the successor back or cancels it): a 409 that says so, with an
+    // advisory the CLI prints, so a person can act. What the answer delivered is recorded on the source, and the seat that holds it is
+    // told. A second successor for this destination, and any earlier delivery for another one, are reported with it, never replacing
+    // a record. A source that kept its state through another forward of this destination that was answered first is the same.
+    const keptNow = repo.getById(source.qitemId);
+    const movedNow = boundary === undefined ? null : repo.sourceSetToKeptStateAfter(source.qitemId, boundary);
+    // A source that is in a kept state now, with a record for this destination that this request can't tell apart from its own host, keeps
+    // its state: this delivery is recorded beside it, never a close over the cancel. That holds when the request began in this kept run (a
+    // redirect during the forward ended the record, not the state) and when another forward's record is there now.
+    const sameRunAsAtStart = keptRunAtStart !== null && !!keptNow && keptNow.state === source.state
+      && repo.transitionLog.currentStateRunStart(source.qitemId, keptNow.state) === keptRunAtStart;
+    const keptAtAnswer = movedNow ?? (sameRunAsAtStart ? keptNow : null) ?? (keptNow && repo.keptHandoffRecords(keptNow).some(relatedDestination) ? keptNow : null);
+    if (keptAtAnswer) {
+      repo.recordKeptHandoff({ source: keptAtAnswer, fromSession: body.fromSession, toSession: body.toSession, successorId: answeredId, hostId, receiver: receiverNow?.receiver ?? "", boundary: boundary ?? 0, identityProvenance: body.identityProvenance ?? null });
+      const records = repo.keptHandoffHistory(keptAtAnswer);
+      const otherSuccessors = records.filter((r) => sameDestination(r) && !isThisDelivery(r)).map((r) => r.successorId);
+      const scrubbed = !!keptAtAnswer.contentErasedAt;
+      return keptAnswer(keptAtAnswer, answeredId, [
+        ...(routeNotCarried && !scrubbed ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : []),
+        ...(duplicateAdvisory && !scrubbed ? [duplicateAdvisory] : []),
+        ...(otherSuccessors.length > 0 ? [{ code: "successor_possible_duplicate", message: `${hostId} delivered this handoff of ${qitemId} as another successor, ${answeredId}; it had already delivered ${otherSuccessors.join(", ")} for ${body.toSession}. They may be the same work: check them on ${hostId}.` }] : []),
+        // Every other delivery, of a receiver that is not the same one, under its own host: the answer's own successor is already named.
+        ...earlierDeliveries(records, keptAtAnswer.state, (r) => isThisDelivery(r) || sameDestination(r))], fwd.payload);
+    }
+
     // (4) Source-close SECOND, as on main: the repository close absorbs a close toward this answer's target, refuses a close
     // toward another (409), and otherwise closes, so a change made to the source while the forward was out is overwritten,
-    // as on main (a design that keeps such changes is a follow-up). The read and the close run with nothing awaited between
-    // them; the close commits in its own transaction, with the custody note, and publishes its events after that commit.
+    // as on main. The read and the close run with nothing awaited between them; the close commits in its own transaction,
+    // with the custody note, and publishes its events after that commit.
     let closed: { item: QueueItem; absorbed: boolean };
     let earlierTarget: string | null = null;
+    // What earlier handoffs delivered while the source kept its state, read just before the close (an earlier forward can be answered
+    // after this handoff began), with the state they were kept in.
+    let deliveredBefore: { records: KeptHandoffRecord[]; state: string } = { records: [], state: source.state };
     try {
       const now = repo.getById(source.qitemId);
+      if (now) deliveredBefore = { records: repo.keptHandoffHistory(now), state: now.state };
       // Still this handoff's close: done or handed off, by a handoff to this destination, toward the earlier successor (a row
       // reopened or closed another way keeps its old closure target, but isn't that close).
       const stillThisClose = !!now && (now.state === "done" || now.state === "handed-off") && now.closureReason === "handed_off_to"
@@ -942,9 +1103,19 @@ export function queueRoutes(): Hono {
     } catch (err) {
       // The successor was made before the close was refused (another attempt closed this row first): name it.
       if (err instanceof QueueRepositoryError && err.code === "cross_host_close_conflict") {
-        return c.json({ error: err.code, message: `${err.message}. This attempt's successor on ${hostId} is ${answeredId}, which this row doesn't record; check it there.`,
+        // Another handoff closed the source first. When the source kept a canceled, failed or denied state this forward was out for, or
+        // an earlier handoff left a record there, this answer's successor is a delivery too: it is written to the history beside the others,
+        // and the answer names every other id.
+        const story = boundary === undefined ? null : repo.recordDeliveryAfterClose({ qitemId: source.qitemId, toSession: body.toSession, hostId, successorId: answeredId, receiver: receiverNow?.receiver ?? "", boundary });
+        const sameAsAnswer = isThisDelivery;
+        const otherSame = story ? story.records.filter((r) => sameDestination(r) && !sameAsAnswer(r)).map((r) => r.successorId) : [];
+        const keptDuplicate = otherSame.length > 0 ? { code: "successor_possible_duplicate",
+          message: `${hostId} delivered this handoff of ${qitemId} to ${body.toSession} as another successor, ${answeredId}; it had already delivered ${otherSame.join(", ")} for that destination. They may be the same work: check them on ${hostId}.` } : null;
+        const earlier = story ? earlierDeliveries(story.records, story.state, (r) => sameAsAnswer(r) || sameDestination(r)) : [];
+        const noted = story?.records.some(sameAsAnswer) === true;
+        return c.json({ error: err.code, message: `${err.message}. This attempt's successor on ${hostId} is ${answeredId}, ${noted ? "recorded in this row's history" : "which this row doesn't record; check it there"}.`,
           existingClosureTarget: err.meta?.existingClosureTarget ?? null, attemptedClosureTarget: answeredTarget,
-          created: fwd.payload, ...(duplicateAdvisory ? { advisories: [duplicateAdvisory] } : {}) }, 409);
+          created: fwd.payload, ...(duplicateAdvisory || keptDuplicate || earlier.length > 0 ? { advisories: [duplicateAdvisory, keptDuplicate, ...earlier].filter(Boolean) } : {}) }, 409);
       }
       return errorResponse(c, err);
     }
@@ -983,7 +1154,8 @@ export function queueRoutes(): Hono {
     }) : null;
     const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []),
       ...(routeNotCarried ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : []),
-      ...(duplicateAdvisory ? [duplicateAdvisory] : [])];
+      ...(duplicateAdvisory ? [duplicateAdvisory] : []),
+      ...earlierDeliveries(deliveredBefore.records, deliveredBefore.state, () => false)];
     return c.json({ closed: closed.item, created: fwd.payload,
       ...(advisories.length ? { advisories } : {}),
       ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
@@ -2146,6 +2318,7 @@ export function queueRoutes(): Hono {
       return crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody, createSuccessorInProcess(c), "in-process");
     }
 
+    const keptBefore = (() => { const row = getRepo(c).getById(qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
     try {
       const result = await getRepo(c).handoff({
         qitemId,
@@ -2173,7 +2346,7 @@ export function queueRoutes(): Hono {
           tagSource: body.tags == null ? "inherited" : "explicit",
         })
         : null;
-      const advisories = [destination, scope].filter(Boolean);
+      const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
       return c.json({ ...result, ...(advisories.length > 0 ? { advisories } : {}),
         ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
     } catch (err) {
@@ -2249,6 +2422,7 @@ export function queueRoutes(): Hono {
       return crossHostHandoff(c, qitemId, body.hostId, "done", crossHostBody, createSuccessorInProcess(c), "in-process");
     }
 
+    const keptBefore = (() => { const row = getRepo(c).getById(qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
     try {
       const result = await getRepo(c).handoffAndComplete({
         qitemId,
@@ -2277,7 +2451,7 @@ export function queueRoutes(): Hono {
           tagSource: body.tags == null ? "inherited" : "explicit",
         })
         : null;
-      const advisories = [destination, scope].filter(Boolean);
+      const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
       return c.json({ ...result, ...(advisories.length > 0 ? { advisories } : {}),
         ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
     } catch (err) {
