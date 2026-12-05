@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { validateHostRegistry, type HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { addHostEntry } from "../src/domain/hosts/hosts-registry-writer.js";
 import {
-  ReverseChannelHub, peerPath, dialRedialDelayMs, registerReverseChannelRoute, reverseChannelContext, runReverseChannelDialer,
+  ReverseChannelHub, peerPath, dialRedialDelayMs, registerReverseChannelRoute, reverseChannelContext, runReverseChannelDialer, reverseHostUrl,
   type DialerEvent,
 } from "../src/domain/hosts/reverse-channel.js";
 
@@ -27,7 +27,9 @@ import {
 // holds it in its reverse entry's bearer, the machine presents it on the upgrade, and the home's requests carry it to the machine's routes.
 const PEER_LOCAL_TOKEN = "peer-own-daemon-token-not-a-secret";
 const LINK_TOKEN = PEER_LOCAL_TOKEN;
-process.env.MINI_LINK_TOKEN = LINK_TOKEN;   // the home resolves its entry's bearer from its own environment, as for an http host
+process.env.MINI_LINK_TOKEN = LINK_TOKEN;
+/** A PNG's signature plus bytes that aren't valid UTF-8: decoding them as text would change them. */
+const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00, 0xc3]);   // the home resolves its entry's bearer from its own environment, as for an http host
 const servers: ServerType[] = [];
 const listen = (app: Hono, inject: (s: ServerType) => void) => new Promise<number>((resolve) => {
   const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, (info) => resolve(info.port));
@@ -58,6 +60,7 @@ async function peerDaemon(): Promise<number> {
   app.get("/api/queue/list", (c) => c.json({ rows: [{ qitemId: "q1", destinationSession: c.req.query("destinationSession") }] }, 200,
     { "X-OpenRig-Limit": c.req.query("limit") ?? "", "X-OpenRig-Truncated": "true" }));
   app.get("/api/admin-only", (c) => c.json({ secret: "should never cross" }));
+  app.get("/api/files/asset", () => new Response(PNG_BYTES, { headers: { "content-type": "image/png" } }));
   app.post("/api/transport/send", async (c) => {
     if (holdSend) await holdSend;
     const body = await c.req.json() as { session: string };
@@ -139,7 +142,7 @@ afterEach(async () => {
   holdSend = null; holdRead = null; refuseDials = false;
   await stopDialer().catch(() => {});
   // The home never dialed the peer: the only outbound call it may make is to the ordinary http host.
-  expect(homeDialsOut.filter((u) => !u.startsWith("http://vps.test"))).toEqual([]);
+  expect(homeDialsOut.filter((u) => new URL(u).host !== "vps.test:7433")).toEqual([]);
   homeDialsOut.length = 0; peerCalls.length = 0;
 });
 
@@ -175,6 +178,17 @@ describe("reverse channel: what rides it", () => {
     // The host envelope was stripped; the machine's daemon saw the pairing token (its own operator token), as from a paired http home.
     expect(peerCalls.map((c) => c.path)).toEqual(["/api/ps", "/api/queue/list?destinationSession=dev%40lab&limit=1"]);
     expect(peerCalls.every((c) => c.authorization === `Bearer ${PEER_LOCAL_TOKEN}`)).toBe(true);
+  });
+
+  it("an answer's bytes cross unchanged: an image (not UTF-8) arrives byte for byte, and JSON still arrives as text", async () => {
+    startDialer();
+    await until(() => hub.isConnected("mini"));
+    const via = hub.fetchVia(undefined);
+    const image = await via(`${reverseHostUrl("mini")}/api/files/asset?root=r&path=a.png`, { headers: { authorization: `Bearer ${LINK_TOKEN}` } });
+    expect(image.headers.get("content-type")).toBe("image/png");
+    expect(Buffer.from(await image.arrayBuffer()).equals(PNG_BYTES)).toBe(true);
+    const ps = await via(`${reverseHostUrl("mini")}/api/ps`, { headers: { authorization: `Bearer ${LINK_TOKEN}` } });
+    expect(await ps.json()).toEqual([{ rigId: "peer-rig", name: "peer-rig", nodeCount: 2 }]);
   });
 
   it("an ordinary http host in the same registry still goes out through the ordinary fetch, unchanged", async () => {

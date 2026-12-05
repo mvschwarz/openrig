@@ -82,6 +82,13 @@ export async function runRemoteHttpOp(
       return { ok: false, failedStep, error: redirectNotFollowed(res.status) };
     }
     if (failedStep !== "none") {
+      // A machine that dials in is reached through this machine's own daemon relay, which answers 504 outcome_unknown when the
+      // channel dropped with the request in flight: the request may have arrived, so it's unconfirmed, exactly as a thrown error
+      // after sending is on the direct path (read the seat before sending again).
+      if (res.status === 504 && (res.data as { error?: unknown } | null)?.error === "outcome_unknown") {
+        const sender = await carriedSender(client);
+        return { ok: false, failedStep, error: `HTTP ${res.status}`, data: res.data, outcomeUnknown: true, ...(sender ? { sender } : {}) };
+      }
       // Carry the origin response body on failures too (additive): the
       // remote route's own error text is the honest detail a caller
       // surfaces beside the step class.

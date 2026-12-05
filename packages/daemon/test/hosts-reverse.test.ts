@@ -23,8 +23,10 @@ function machine(hub: ReverseChannelHub, id: string): { wire: ChannelWire; chann
       const f = JSON.parse(data) as { t: string; id: string; method: string; path: string; headers: Record<string, string> };
       if (f.t !== "req") return;
       seen.push({ method: f.method, path: f.path, authorization: f.headers.authorization });
+      if (f.path === "/api/transport/send?drop=1") { queueMicrotask(() => channel.drop()); return; }   // the channel drops mid-request
       const body = f.path === "/api/info" ? { name: "Mini in the office" } : { echoed: f.path };
-      queueMicrotask(() => channel.onFrame(JSON.stringify({ t: "res", id: f.id, status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(body) })));
+      const markers = f.path.startsWith("/api/queue/list") ? { "x-openrig-limit": "2", "x-openrig-truncated": "true" } : {};
+      queueMicrotask(() => channel.onFrame(JSON.stringify({ t: "res", id: f.id, status: 200, headers: { "content-type": "application/json", ...markers }, body: JSON.stringify(body) })));
     },
     close() { wire.readyState = 3; },
   };
@@ -45,6 +47,10 @@ beforeAll(() => {
   writeFileSync(join(home, "secrets", "host-mini.token"), `${PAIRING_TOKEN}\n`, { mode: 0o600 });
   writeFileSync(join(home, "secrets", "host-other.token"), "other-token\n", { mode: 0o600 });
   writeFileSync(join(home, "my-own.token"), "a file someone pointed an entry at\n", { mode: 0o600 });
+  // Pairing wrote these two, and left its marker beside each. host-handpath.token sits at the pairing path, but a person put it there.
+  writeFileSync(join(home, "secrets", "host-mini.token.paired"), "");
+  writeFileSync(join(home, "secrets", "host-other.token.paired"), "");
+  writeFileSync(join(home, "secrets", "host-handpath.token"), "written by hand\n", { mode: 0o600 });
 });
 afterAll(() => { rmSync(home, { recursive: true, force: true }); if (prevHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = prevHome; });
 
@@ -62,6 +68,10 @@ function registry() {
     "    transport: http",
     "    url: http://127.0.0.1:1",
     `    bearer_file: ${join(home, "secrets", "host-other.token")}`,
+    "  - id: handpath",
+    "    transport: http",
+    "    url: http://127.0.0.1:1",
+    `    bearer_file: ${join(home, "secrets", "host-handpath.token")}`,
     "",
   ].join("\n"));
 }
@@ -92,11 +102,18 @@ describe("a machine that dials in, on /api/hosts", () => {
     machine(hub, "mini");
     const r = await a.request("/api/hosts/mini/via/api/queue/list?limit=2", { headers: { authorization: "Bearer home-own-ignored" } });
     expect(r.status).toBe(200);
+    expect(r.headers.get("x-openrig-limit")).toBe("2");
+    expect(r.headers.get("x-openrig-truncated")).toBe("true");
     expect(await r.json()).toEqual({ echoed: "/api/queue/list?limit=2" });
     expect(seen.at(-1)).toEqual({ method: "GET", path: "/api/queue/list?limit=2", authorization: `Bearer ${PAIRING_TOKEN}` });
     const post = await a.request("/api/hosts/mini/via/api/transport/send", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
     expect(post.status).toBe(200);
     expect(seen.at(-1)).toMatchObject({ method: "POST", path: "/api/transport/send" });
+    // Dropped with the request in flight: the outcome is unknown (the CLI reads this as unconfirmed), never "unreachable".
+    const dropped = await a.request("/api/hosts/mini/via/api/transport/send?drop=1", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    expect(dropped.status).toBe(504);
+    expect(await dropped.json()).toMatchObject({ error: "outcome_unknown" });
+    machine(hub, "mini");
     expect((await a.request("/api/hosts/other/via/api/ps")).status).toBe(404);
     expect((await app(null).request("/api/hosts/mini/via/api/ps")).status).toBe(503);
     hub.detach("mini");
@@ -112,6 +129,7 @@ describe("a machine that dials in, on /api/hosts", () => {
     expect(hub.isConnected("mini")).toBe(false);
     expect(hub.status("mini")).toEqual({ state: "never-connected" });
     expect(existsSync(join(home, "secrets", "host-mini.token"))).toBe(false);
+    expect(existsSync(join(home, "secrets", "host-mini.token.paired"))).toBe(false);
     // An http host paired the ordinary way: its pairing file goes too, so re-pairing it starts clean as well.
     expect(await (await app(hub).request("/api/hosts/remove", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "other" }) })).json())
       .toMatchObject({ ok: true, tokenFileRemoved: true });
@@ -121,5 +139,10 @@ describe("a machine that dials in, on /api/hosts", () => {
     expect(byhand).toMatchObject({ ok: true });
     expect(byhand).not.toHaveProperty("tokenFileRemoved");
     expect(existsSync(join(home, "my-own.token"))).toBe(true);
+    // At the pairing path but written by hand (no marker, as the reference's own example): theirs too, so it stays.
+    const handpath = await (await app(hub).request("/api/hosts/remove", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "handpath" }) })).json();
+    expect(handpath).toMatchObject({ ok: true });
+    expect(handpath).not.toHaveProperty("tokenFileRemoved");
+    expect(existsSync(join(home, "secrets", "host-handpath.token"))).toBe(true);
   });
 });

@@ -677,3 +677,16 @@ describe("runRemoteHttpOp — anonymous (URL-only) host omits Authorization", ()
     expect(client._calls.length).toBe(0);
   });
 });
+
+describe("a machine that dials in: the relay's dropped-in-flight answer", () => {
+  it("reads 504 outcome_unknown from this daemon's relay as unconfirmed, and any other 504 as a plain failure", async () => {
+    const hosts = mockRegistry([{ id: "mini", transport: "http", url: "http://127.0.0.1:7433/api/hosts/mini/via" }]);
+    const dropped = mockClient({ "/api/queue/create": { status: 504, data: { error: "outcome_unknown", message: "dropped in flight" } } });
+    const r = await runRemoteHttpOp("mini", "POST", "/api/queue/create", { x: 1 }, { clientFactory: () => dropped, hostRegistryLoader: hosts }, {});
+    expect(r).toMatchObject({ ok: false, outcomeUnknown: true, error: "HTTP 504" });
+    const gateway = mockClient({ "/api/queue/create": { status: 504, data: { error: "gateway_timeout" } } });
+    const g = await runRemoteHttpOp("mini", "POST", "/api/queue/create", { x: 1 }, { clientFactory: () => gateway, hostRegistryLoader: hosts }, {});
+    expect(g).toMatchObject({ ok: false, error: "HTTP 504" });
+    expect((g as { outcomeUnknown?: true }).outcomeUnknown).toBeUndefined();
+  });
+});
