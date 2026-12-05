@@ -1240,7 +1240,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat set-startup-text <seat>` | — | `--inspect`<br>`--clear-override`<br>`--override-index <index>`<br>`--layer <layer>` (`rig`, `pod`, `member`, `context`)<br>`--recipe-index <index>`<br>`--context-index <index>`<br>`--text-file <path>`<br>`--expected-revision <revision>`<br>`--json` |
 | `rig seat launch <seat>` | — | `--fresh` **required**<br>`--reason <text>`<br>`--plan`<br>`--stop`<br>`--operator <address>`<br>`--json` |
 | `rig seat restart <seat>` | — | `--keep-conversation` **required**<br>`--reason <text>`<br>`--plan`<br>`--verify`<br>`--restart-anyway`<br>`--expect-account <text>`<br>`--operator <address>`<br>`--host <id>`<br>`--json` |
-| `rig seat restart` (fleet: no seat) | — | `--keep-conversation` **required**<br>`--rig <rig>` (repeatable) or `--all-rigs`<br>`--runtime claude-code`<br>`--wait-for-idle <seconds>`<br>`--apply <digest>` with `--reason <text>`<br>`--detach`<br>`--follow <handle>`<br>`--cancel [handle]`<br>`--operator <address>`<br>`--json` |
+| `rig seat restart` (fleet: no seat) | — | `--keep-conversation` **required**<br>`--rig <rig>` (repeatable) or `--all-rigs`<br>`--runtime claude-code`<br>`--wait-for-idle <seconds>`<br>`--apply <digest>` with `--reason <text>`<br>`--detach`<br>`--follow <handle>`<br>`--cancel <handle>`<br>`--operator <address>`<br>`--json` |
 | `rig seat continue <seat>` | — | `--json` |
 | `rig seat stop <seat>` | — | `--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat clean <seat>` | — | `--reason <text>` **required**<br>`--operator <address>`<br>`--json` |

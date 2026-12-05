@@ -2,11 +2,14 @@
 // daemon side is packages/daemon/test/claude-fleet-restart.test.ts.
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { Command } from "commander";
+import { createRequire } from "node:module";
 import { seatCommand } from "../src/commands/seat.js";
 import { runFleetRestart } from "../src/commands/seat-fleet-restart.js";
 import { DaemonTimeoutError, type DaemonClient } from "../src/client.js";
 import { STATE_FILE, type DaemonState, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+
+const require = createRequire(import.meta.url);
 
 function lifecycleDeps(): LifecycleDeps {
   return {
@@ -149,11 +152,30 @@ describe("rig seat restart, fleet form (#3766)", () => {
     expect(exitCode).toBe(1);
   });
 
-  it("cancel posts the handle, or none for the running run", async () => {
+  it("cancel posts the run it names", async () => {
     const d = daemon({ "/api/seat/restart-fleet-cancel": [{ status: 200, data: { ok: true, run: { handle: "fleet-1", message: "Cancel requested." } } }] });
     await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "--cancel", "fleet-1", "--keep-conversation"]));
-    await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", "--cancel", "--keep-conversation"]));
-    expect(d.calls.map((c) => c.body)).toEqual([{ handle: "fleet-1" }, {}]);
+    expect(d.calls.map((c) => c.body)).toEqual([{ handle: "fleet-1" }]);
+  });
+
+  // The team permission hook allows a lifecycle command carrying its read flag, giving each option it doesn't list a
+  // value. So `--plan` beside an apply or a cancel reads to the hook as a preview: the fleet form must not act on it.
+  it("a command the permission hook allows as a --plan preview never applies or cancels", async () => {
+    const { decide } = require("../../daemon/assets/claude-team-permissions.cjs");
+    const p = require("../../daemon/assets/claude-permission-policies.cjs");
+    const policy = { allow: p.TEAM_CLAUDE_ALLOW, ask: p.TEAM_CLAUDE_ASK };
+    const d = daemon({});
+    for (const args of [
+      ["--rig", "alpha", "--keep-conversation", "--apply", "abc123def456", "--reason", "r", "--plan"],
+      ["--all-rigs", "--keep-conversation", "--plan", "--apply", "abc123def456", "--reason", "r"],
+      ["--cancel", "fleet-1", "--keep-conversation", "--plan"],
+    ]) {
+      expect(decide(["rig", "seat", "restart", ...args].join(" "), policy), args.join(" ")).toBe("allow");
+      const out = await capture(() => command(d.deps).parseAsync(["node", "rig", "seat", "restart", ...args]));
+      expect(out, args.join(" ")).toMatchObject({ exitCode: 1 });
+      expect(out.err).toContain("--plan only previews");
+    }
+    expect(d.calls).toEqual([]);
   });
 
   it("refuses a seat together with a rig selection, no selection at all, and an apply without a reason", async () => {

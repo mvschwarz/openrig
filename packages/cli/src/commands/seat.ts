@@ -1978,7 +1978,7 @@ Examples:
     .option("--apply <digest>", "Fleet form: run exactly the plan with this digest, one seat at a time, then follow the run")
     .option("--detach", "Fleet form, with --apply: return the run's handle without following it")
     .option("--follow <handle>", "Fleet form: follow a run this daemon holds (Ctrl-C ends the following, not the run)")
-    .option("--cancel [handle]", "Fleet form: start no further seat in the run (default: the one running); a restart under way finishes")
+    .option("--cancel <handle>", "Fleet form: start no further seat in this run (the plan lists the runs this daemon holds); a restart under way finishes")
     .option("--json", "JSON output for agents")
     .description("Restart one Codex or Claude Code seat in place, on its own conversation; or, with --rig/--all-rigs, this daemon's Claude Code seats, one at a time")
     .addHelpText("after", `
@@ -2056,6 +2056,7 @@ Fleet form (Claude Code seats on this machine's daemon, #3766): with --rig <rig>
 would restart (with its reasons and versions), nothing to change, not running,
 refused (its single-seat refusal) or not included (the seat running this command,
 with its own single-seat command). Nothing is stopped; the plan ends with a digest.
+--plan may be given to the plan; beside --apply or --cancel it is refused.
   --apply <digest> --reason <text>
              runs exactly that plan: the daemon returns a run handle at once and
              this command follows it, printing each seat's result as it lands.
@@ -2069,7 +2070,7 @@ with its own single-seat command). Nothing is stopped; the plan ends with a dige
              over the others until the one deadline; each seat's pane is read once
              more under its lease before anything stops. Without it, activity is
              shown and not refused, as for one seat.
-  --follow <handle>, --cancel [<handle>]
+  --follow <handle>, --cancel <handle>
              follow a run again, or start no further seat (a restart under way
              finishes). Ctrl-C ends only the following.
 The run lives in the daemon's memory: results of seats that weren't restarted and

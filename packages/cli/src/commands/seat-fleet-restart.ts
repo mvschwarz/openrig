@@ -11,7 +11,9 @@ export interface FleetCliOptions {
   runtime?: string;
   waitForIdle?: string;
   apply?: string;
-  cancel?: string | boolean;
+  cancel?: string;
+  /** The read-only preview flag. The permission hook allows a command carrying it, so it never acts here. */
+  plan?: boolean;
   follow?: string;
   detach?: boolean;
   reason?: string;
@@ -58,6 +60,9 @@ function selection(opts: FleetCliOptions, caller: string | null): Json {
 export async function runFleetRestart(opts: FleetCliOptions, ctx: FleetCliContext): Promise<void> {
   const modes = [opts.apply !== undefined, opts.cancel !== undefined, opts.follow !== undefined].filter(Boolean).length;
   if (modes > 1) return fail(opts, { ok: false, code: "invalid_options", message: "--apply, --cancel and --follow are separate steps; pass one." });
+  if (opts.plan && (opts.apply !== undefined || opts.cancel !== undefined)) {
+    return fail(opts, { ok: false, code: "invalid_options", message: "--plan only previews; --apply and --cancel act. Pass one." });
+  }
   if (opts.waitForIdle !== undefined && !/^[1-9]\d*$/.test(opts.waitForIdle)) {
     return fail(opts, { ok: false, code: "invalid_wait", message: "--wait-for-idle takes a whole number of seconds above 0." });
   }
@@ -132,8 +137,7 @@ async function apply(opts: FleetCliOptions, ctx: FleetCliContext): Promise<void>
 }
 
 async function cancel(opts: FleetCliOptions, ctx: FleetCliContext): Promise<void> {
-  const handle = typeof opts.cancel === "string" ? opts.cancel : null;
-  const res = await ctx.client.post<Json>("/api/seat/restart-fleet-cancel", handle ? { handle } : {});
+  const res = await ctx.client.post<Json>("/api/seat/restart-fleet-cancel", { handle: opts.cancel });
   if (res.status >= 400) return fail(opts, res.data, res.status >= 500 ? 2 : 1);
   if (opts.json) { console.log(JSON.stringify(res.data, null, 2)); return; }
   const run = res.data["run"] as Json;

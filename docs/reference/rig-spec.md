@@ -1267,7 +1267,9 @@ rig seat restart --cancel <handle> --keep-conversation
   seats confirmed idle. It passes over busy seats and returns to them until one deadline for the whole run. Each
   seat's pane is read once more under its lease before anything stops. Text typed after that reading isn't seen.
   Seats never seen idle are reported as not restarted. Without it, activity is shown, not refused, as for one seat.
-- **`--cancel [<handle>]`** starts no further seat. A restart already under way finishes.
+- **`--cancel <handle>`** starts no further seat in that run. A restart already under way finishes.
+- **`--plan`** may be given to the plan form. Beside `--apply` or `--cancel` it is refused, so a command that reads
+  as a preview never acts.
 
 The run lives in the daemon's memory. After a daemon restart, `--follow <handle>` rebuilds what the seats' journals
 show: the seats it restarted. The results of seats it didn't restart, and the live progress, don't survive the
