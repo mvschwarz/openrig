@@ -1390,7 +1390,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           seat = chosen;
         }
         const run = () => handler(rest, ctx) as Promise<TextResult>;
-        const result = seat !== undefined && seat !== own ? await actingAsSeat(seat, run) : await run();
+        const result = seat !== undefined && seat !== own ? await actingAsSeat(seat, own, run) : await run();
         const said = as !== undefined ? `Acted as ${seat}.`
           : `Acted as ${own ?? "no seat"}, this connection's own seat. To act as another of its seats (${others(own).join(", ")}), call rig_join and pass its handle as as.`;
         return { ...result, content: [...result.content, { type: "text" as const, text: said }],
@@ -1413,8 +1413,14 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const message = `${seat} isn't one of this connection's seats: choose one of ${seatChoices.join(", ")}.`;
           return errorResult(JSON.stringify({ ok: false, error: message }), "seat_not_offered", message, { seats: seatChoices });
         }
-        const data = { seat: seat.trim(), handle: issueHandle(seat.trim()), seats: seatChoices, ownSeat: own ?? null };
-        const said = `Pass as: "${data.handle}" on every later call in this conversation to act as ${data.seat}.`;
+        // Whether the seat is one of this daemon's, as rig_team finds seats. A credential's further seats aren't checked when
+        // it connects, so a misspelled one is said here, once, rather than refused: work sent as or to it reaches nobody.
+        const found = await nodeOf(seat.trim()).catch(() => "unknown" as const);
+        const seatHere = found === "unknown" ? null : found !== null;
+        const data = { seat: seat.trim(), handle: issueHandle(seat.trim()), seats: seatChoices, ownSeat: own ?? null, seatHere };
+        const said = `Pass as: "${data.handle}" on every later call in this conversation to act as ${data.seat}.`
+          + (seatHere === false ? ` Note: ${data.seat} isn't a seat on this OpenRig, so work sent to it reaches nobody until it exists; check the seat's spelling in this connection's configuration.`
+            : seatHere === null ? ` Whether ${data.seat} is a seat on this OpenRig couldn't be read.` : "");
         return { content: [{ type: "text" as const, text: JSON.stringify(data) }, { type: "text" as const, text: said }], structuredContent: data };
       },
     );

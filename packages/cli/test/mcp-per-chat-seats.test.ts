@@ -16,7 +16,7 @@ import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
-import { DaemonClient } from "../src/client.js";
+import { actingAsSeat, DaemonClient } from "../src/client.js";
 import { createMcpServer } from "../src/mcp-server.js";
 import { addGrant, readGrants } from "../src/mcp-http.js";
 
@@ -162,6 +162,25 @@ describe("per-chat seats on one MCP connection", () => {
     expect((db.prepare("SELECT COUNT(*) AS n FROM queue_items").get() as { n: number }).n).toBe(before);
     const unknown = await app.call("rig_join", { seat: LEAD });
     expect(unknown).toMatchObject({ isError: true, structured: { code: "seat_not_offered", seats: [CODE, REVIEW] } });
+  });
+
+  it("a joined seat replaces only the connection's own seat: a client built for a person keeps the person", async () => {
+    process.env.OPENRIG_SESSION_NAME = CODE;
+    const own = new DaemonClient(url, { sessionName: CODE });
+    const env = new DaemonClient(url);
+    const person = new DaemonClient(url, { sessionName: "ada@external" });
+    const stamped = async () => Promise.all([own, env, person].map(async (client) => (await client.senderIdentity()).session));
+    expect(await actingAsSeat(REVIEW, CODE, stamped)).toEqual([REVIEW, REVIEW, "ada@external"]);
+    // Outside the call, each client stamps what it was built with again.
+    expect(await stamped()).toEqual([CODE, CODE, "ada@external"]);
+  });
+
+  it("joining a seat this OpenRig doesn't have still gives the handle, and says the seat isn't here", async () => {
+    const app = await connect(CODE, ["revew@team"]);
+    const joined = await app.call("rig_join", { seat: "revew@team" });
+    expect(joined.isError).toBe(false);
+    expect(joined.data).toMatchObject({ seat: "revew@team", seatHere: false });
+    expect(joined.lines[0]).toContain("revew@team isn't a seat on this OpenRig");
   });
 
   it("a token-file grant can name further seats, kept trimmed and without its own seat", async () => {

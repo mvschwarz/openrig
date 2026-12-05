@@ -59,17 +59,19 @@ export function senderIdentityHeaders(
 }
 
 /** The seat one MCP tool call acts as, when a connection whose credential names several seats chose one other than its
- *  own (rig_join's handle). Every client stamps it in place of the seat it was built with, for that call only. */
-const actingSeat = new AsyncLocalStorage<string>();
+ *  own (rig_join's handle), and the connection's own seat it stands in for. For that call only, a client that acts for the
+ *  connection (no seat of its own, or built for the connection's own seat) stamps the chosen seat instead. A client built
+ *  for another session, such as the person a grant names, keeps that session: a person's answer stays the person's. */
+const actingSeat = new AsyncLocalStorage<{ seat: string; insteadOf: string | undefined }>();
 
-/** Run `fn` with every daemon request it makes stamped as `seat`'s. */
-export function actingAsSeat<T>(seat: string, fn: () => T): T {
-  return actingSeat.run(seat, fn);
+/** Run `fn` with the daemon requests it makes for the connection's own seat (`insteadOf`) stamped as `seat`'s. */
+export function actingAsSeat<T>(seat: string, insteadOf: string | undefined, fn: () => T): T {
+  return actingSeat.run({ seat, insteadOf }, fn);
 }
 
 /** The seat the current call acts as, when one was chosen for it. */
 export function currentActingSeat(): string | undefined {
-  return actingSeat.getStore();
+  return actingSeat.getStore()?.seat;
 }
 
 /** Construct registered remote clients with the origin derived from this instance's durable store, and the seat that made
@@ -273,13 +275,15 @@ export class DaemonClient {
     finally { clearTimeout(timer); controller.abort(); }
   }
 
-  /** The seat this request is stamped with: the one the current call chose, else the one this client was built for. */
+  /** The seat this request is stamped with: the one the current call chose, when this client acts for the connection's own
+   *  seat (or has no seat of its own and stamps the process's); else the one this client was built for. */
   private session(): string | undefined {
-    return currentActingSeat() ?? this.sessionName;
+    const acting = actingSeat.getStore();
+    return acting && (this.sessionName === undefined || this.sessionName === acting.insteadOf) ? acting.seat : this.sessionName;
   }
 
   private identityFor(): Promise<Record<string, string>> {
-    const key = currentActingSeat() ?? "";
+    const key = this.session() === this.sessionName ? "" : this.session() ?? "";
     let identity = this.identities.get(key);
     if (!identity) {
       identity = this.identityHeaders();
