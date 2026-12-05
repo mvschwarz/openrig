@@ -136,15 +136,28 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
     relaunch.setTokenRef(nodeId, checked.ref);
     const report = reportFor(next.conversation);
     report.loginChanged = true;
+    const conversation = next.conversation ?? "(not recorded in the snapshot)";
+    const checkStatus = checked.instead ? "After a turn with a tool call, its /status shows the token it uses (CLAUDE_CODE_OAUTH_TOKEN), not the stored login."
+      : "Check its /status after a turn with a tool call.";
+    if (next.noPod && next.via !== "snapshot") {
+      // A seat with no pod: its plain launch is a node launch, which starts only the terminal, and only a named snapshot goes
+      // through restore, which then neither follows the seat's current conversation nor carries the periodic one. No launch
+      // resumes this conversation, so none is offered as if it did; the reference is saved for the seat's next Claude start.
+      const plain = `rig launch ${rigName} ${logicalId}`;
+      report.next = `This seat has no pod, so \`${plain}\` starts only its terminal: it doesn't start Claude or resume conversation `
+        + `${conversation}. \`${plain} --snapshot-id ${next.snapshotId}\` restores that snapshot, which doesn't resume this conversation either. `
+        + `The seat's next Claude start uses ${uses}. ${checkStatus}`;
+      return { outcome: "succeeded", seat: report,
+        message: `${input.seat} isn't running, so nothing was relaunched. Its next Claude start uses ${uses}, but it has no pod, so ${plain} `
+          + `starts only its terminal and won't resume conversation ${conversation}.` };
+    }
     // Only a resume of the snapshot's own conversation names it. The periodic carry and following the seat's current
     // conversation both need the plain launch: naming the snapshot turns them off.
     const launch = `rig launch ${rigName} ${logicalId}${next.via === "snapshot" ? ` --snapshot-id ${next.snapshotId}` : ""}`;
     const how = next.via === "periodic-carry" ? ` (it selects the latest usable snapshot, ${next.snapshotId} now, and resumes through its periodic carry)`
       : next.via === "current-conversation" ? ` (it selects the latest usable snapshot, ${next.snapshotId} now, which predates this seat's current conversation, and follows that conversation)`
       : "";
-    report.next = `${launch} resumes conversation ${next.conversation ?? "(not recorded in the snapshot)"} with ${uses}${how}. `
-      + (checked.instead ? "After a turn with a tool call, its /status shows the token it uses (CLAUDE_CODE_OAUTH_TOKEN), not the stored login."
-        : "Check its /status after a turn with a tool call.");
+    report.next = `${launch} resumes conversation ${conversation} with ${uses}${how}. ${checkStatus}`;
     return { outcome: "succeeded", seat: report,
       message: `${input.seat} isn't running, so nothing was relaunched. Its next launch uses ${uses}: ${launch}.` };
   }
