@@ -896,6 +896,26 @@ export function nativeProcessContradicts(rows: NativeProcessRow[], panePid: numb
     || rejected.kind === "rotation_process_mismatch";
 }
 
+/** Positive process replacement from an existing readable sample, even when its
+ * conversation proof fails. Missing fields or a merely idle shell prove no change. */
+export function nativeProcessIdentityChanged(previous: NativeProcessObservation, rows: NativeProcessRow[], panePid: number,
+  runtime: NativeRuntime, selectedExecutable?: string, scriptLaunch?: boolean): boolean {
+  if (panePid !== previous.panePid) return true;
+  if (new Set(rows.map(row => row.pid)).size !== rows.length) return false;
+  const root = rows.find(row => row.pid === panePid);
+  if (previous.paneStartedAt && root?.startedAt && previous.paneStartedAt !== root.startedAt) return true;
+  const prior = rows.find(row => row.pid === previous.process.pid);
+  if (previous.process.startedAt && prior?.startedAt && previous.process.startedAt !== prior.startedAt) return true;
+  // A still-present foreground process with unreadable proof may hide a parent
+  // that the generic selector no longer recognises. Do not promote its child.
+  if (prior && prior.state !== "Z" && (!root?.tpgid || prior.pgid === undefined || prior.pgid === root.tpgid)) return false;
+  const candidates = runtime === "claude-code" ? nativeProcessCandidates(rows, panePid, runtime, selectedExecutable, scriptLaunch) : [];
+  const current = runtime === "codex"
+    ? selectNativeProcess(rows, panePid, undefined, false, "codex", undefined, undefined, undefined, true)
+    : candidates.length === 1 ? candidates[0]! : null;
+  return current !== null && current.process.pid !== previous.process.pid;
+}
+
 async function observeNativePaneProcess(input: {
   target: string;
   tmux: { getPanePid(target: string): Promise<number | null> };

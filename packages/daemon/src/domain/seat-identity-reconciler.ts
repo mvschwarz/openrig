@@ -4,7 +4,7 @@ import { readProcessTableCensus } from "./process-table.js";
 import { recordedProcessStillRunning } from "./reconciler.js";
 import { nodeSessionConfirmedMissing } from "./node-inventory.js";
 import { ActivityGrantStore, hasActivityGrantsTable } from "./activity-grants.js";
-import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, nativeProcessContradicts, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
+import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { claudeResumeRotation } from "./session-registry.js";
 import { SessionRegistry } from "./session-registry.js";
@@ -446,15 +446,12 @@ export class SeatIdentityReconciler {
           ...(seat.runtime === "codex" ? { requireArgv: true } : {}),
           listProcesses: () => snapshot ??= this.listProcesses(),
         });
-        let contradicted = false;
-        const pid = panePids.get(seat.tmux_pane!);
-        if (!proof && pid && snapshot) {
-          try {
-            contradicted = nativeProcessContradicts(await snapshot, pid, seat.runtime === "codex" ? "codex" : "claude-code",
-              seat.resume_token, claudeResumeRotation(seat));
-          } catch { /* A failed process read supplies no contrary evidence. */ }
-        }
-        return { proof: proof && { ...proof, observedAt: this.now().toISOString() }, contradicted };
+        const rows = snapshot ? await Promise.resolve(snapshot).catch(() => null) : null;
+        const pid = panePids.get(seat.tmux_pane!) ?? null;
+        const contradicted = !proof && pid !== null && rows !== null
+          && nativeProcessContradicts(rows, pid, seat.runtime === "codex" ? "codex" : "claude-code",
+            seat.resume_token, claudeResumeRotation(seat));
+        return { proof: proof && { ...proof, observedAt: this.now().toISOString() }, contradicted, rows, panePid: pid };
       }));
     };
     const firstPanes = panes;
@@ -479,7 +476,9 @@ export class SeatIdentityReconciler {
       const later = second[index]?.proof;
       nativeProofs.set(seat.node_id, earlier && later && earlier.fingerprint === later.fingerprint ? later : null);
       // A changed process or pane is contrary evidence; a changed label or unread sample is only unproved.
-      if ((first[index]?.contradicted && second[index]?.contradicted) || (earlier && later && (earlier.panePid !== later.panePid
+      const rejectedChange = earlier && !later && second[index]?.rows && second[index]?.panePid !== null
+        && nativeProcessIdentityChanged(earlier, second[index]!.rows!, second[index]!.panePid!, seat.runtime === "codex" ? "codex" : "claude-code");
+      if (rejectedChange || (first[index]?.contradicted && second[index]?.contradicted) || (earlier && later && (earlier.panePid !== later.panePid
         || earlier.paneStartedAt !== later.paneStartedAt || earlier.process.pid !== later.process.pid
         || earlier.process.startedAt !== later.process.startedAt))) contradictedNative.add(seat.node_id);
     });

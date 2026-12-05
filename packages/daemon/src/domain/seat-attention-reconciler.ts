@@ -9,7 +9,7 @@ import type { AgentActivity, SeatIdentityVerdict } from "./types.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { classifyPaneRuntimeMatch, tmuxUnavailableIdentity } from "./seat-identity-reconciler.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
-import { nativeProcessContradicts, explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses, listNativeProcessesOrThrow } from "./native-process-lineage.js";
+import { nativeProcessIdentityChanged, nativeProcessContradicts, explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses, listNativeProcessesOrThrow } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
@@ -241,6 +241,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
   let processReadFailure: string | undefined;
   const processSamples: NativeProcessRow[][] = [];
   let nativeIdentityChanged = false;
+  let observedNativePanePid: number | null = null;
   // Keep the existing verifier's two observations, including the positive
   // process change its null result would otherwise hide.
   const verifyObservedNative = async (observe: () => ReturnType<typeof observeCodexPaneProcess>) => {
@@ -249,6 +250,9 @@ export async function rebindAndVerifyPaneIdentity(input: {
     const second = await observe();
     if (second && (first.panePid !== second.panePid || first.paneStartedAt !== second.paneStartedAt
       || first.process.pid !== second.process.pid || first.process.startedAt !== second.process.startedAt)) nativeIdentityChanged = true;
+    if (!second && processSamples.length >= 2 && observedNativePanePid !== null
+      && nativeProcessIdentityChanged(first, processSamples[processSamples.length - 1]!, observedNativePanePid,
+        input.runtime === "codex" ? "codex" : "claude-code", input.launchedExecutable?.path, input.launchedExecutable?.isScript)) nativeIdentityChanged = true;
     return second?.fingerprint === first.fingerprint ? second : null;
   };
   const listProcesses = async () => {
@@ -269,6 +273,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
   const observationTmux = {
     getPanePid: async (target: string) => {
       const observedPid = await input.tmux.getPanePid(target);
+      observedNativePanePid = observedPid;
       if (observedPid === null) nativePidUnreadable = true;
       return observedPid;
     },
@@ -572,7 +577,8 @@ export class SeatAttentionReconciler {
 
     const startupClassActive = session.startupStatus === "attention_required" || session.startupStatus === "failed";
     const derivedOutcome = this.getDerivedAttentionOutcome(session);
-    const identityClassActive = this.getActiveIdentityVerdict(session, sessionName, startupClassActive);
+    const identityClassActive = this.getActiveIdentityVerdict(session, sessionName,
+      startupClassActive || derivedOutcome?.source === "restore.subset_completed");
 
     // The latest runtime hook still says the seat waits on a person (an approval, a picker, an elicitation) and nothing
     // newer was recorded. A prompt declined or answered with no hook after it reads that way for good, and sends stay
@@ -970,15 +976,15 @@ export class SeatAttentionReconciler {
     sessionStatus: string;
     bindingPane: string | null;
     runtime: string | null;
-  }, sessionName: string, needsStartupProof = false): SeatIdentityVerdict | null {
+  }, sessionName: string, needsIdentityProof = false): SeatIdentityVerdict | null {
     if (!this.deps.db || session.sessionStatus !== "running") return null;
     const verdict = new SeatIdentityStore(this.deps.db).getForNode(session.nodeId);
     if (!verdict) return null;
     if (verdict.sessionName !== sessionName) return null;
     if (verdict.evidence.registeredPane !== session.bindingPane) return null;
-    // Uncertainty creates no attention on a ready seat. When startup already
-    // needs proof, changing its stored verdict must not skip that same gate.
-    const ambiguousNative = needsStartupProof && (session.runtime === "codex" || session.runtime === "claude-code")
+    // Uncertainty creates no attention on a ready seat. Existing startup or
+    // subset-restore attention must keep the same identity proof route.
+    const ambiguousNative = needsIdentityProof && (session.runtime === "codex" || session.runtime === "claude-code")
       && verdict.verdict === "unconfirmed" && verdict.reason === "process_identity_ambiguous";
     return verdict.verdict === "mismatch" || verdict.verdict === "pane_missing" || ambiguousNative ? verdict : null;
   }

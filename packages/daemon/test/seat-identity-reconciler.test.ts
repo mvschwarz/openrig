@@ -312,6 +312,24 @@ describe("A3 Claude shell sampling", () => {
     expect(f.verdict()?.verdict).toBe("unconfirmed");
   });
 
+  it.each(["steady", "pid", "start", "unreadable", "idle"])("R2 retains a rotated Claude's %s identity evidence", async mode => {
+    const f = fixture("sh", "claude-code");
+    f.db.prepare(`UPDATE sessions SET resume_token = 'rotated-token', resume_provenance = 'hook',
+      resume_rotated_from = 'saved-token', resume_rotated_process = ?, resume_launch_process = ?`)
+      .run(JSON.stringify({ pid: 11, startedAt: "start" }), JSON.stringify({ token: "saved-token", pid: 11, startedAt: "start" }));
+    let reads = 0;
+    f.listProcesses.mockImplementation(async () => {
+      if (++reads !== 2 || mode === "steady") return f.rows();
+      if (mode === "unreadable") throw new Error("second census unavailable");
+      if (mode === "idle") return [{ ...f.rows()[0]!, pgid: 10, tpgid: 10 }];
+      return f.rows().map(row => row.pid === 11 ? { ...row,
+        ...(mode === "pid" ? { pid: 12 } : { startedAt: "replacement-start" }) } : row);
+    });
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe(mode === "steady" ? "verified" : mode === "pid" || mode === "start" ? "mismatch" : "unconfirmed");
+    expect(f.listProcesses).toHaveBeenCalledTimes(2);
+  });
+
   it("leaves Codex sampling and command count unchanged", async () => {
     const f = fixture("codex", "codex");
     await f.rec.reconcileAll();
