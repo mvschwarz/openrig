@@ -60,7 +60,7 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
         const target = reach.ok ? reach : reach.open!;
         let socket: ClientSocket;
         try {
-          socket = openClientSocket(wantsGeometry ? `${target.socketUrl}?geometry=1` : target.socketUrl,
+          socket = (deps.openSocket ?? openClientSocket)(wantsGeometry ? `${target.socketUrl}?geometry=1` : target.socketUrl,
             target.token ? { Authorization: `Bearer ${target.token}` } : {});
         } catch {
           console.warn(`[terminal] ${session} on ${hostId}: invalid-entry. The terminal socket for that machine couldn't be opened from its registry entry.`);
@@ -165,6 +165,7 @@ export function registerTerminalWs(
           loadRegistry: c.get("hostRegistryLoader") as RemoteTerminalDeps["loadRegistry"],
           fetchImpl: c.get("remoteFetchImpl") as typeof fetch | undefined,
           openTimeoutMs: opts.remoteOpenTimeoutMs,
+          openSocket: c.get("remoteSocketImpl") as RemoteTerminalDeps["openSocket"],
         });
       }
       let broker: TerminalSessionBroker | null = null;
