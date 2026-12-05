@@ -13,7 +13,7 @@ import { runAttemptDial, type AttemptDialResult } from "./reverse-attempt.js";
 export interface DialHomeConfig { homeUrl: string; hostId: string; pairedAt: string }
 export type DialHomeState =
   | { state: "off" }
-  | { state: "linking"; homeUrl: string; code: string | null; since: string }
+  | { state: "linking"; homeUrl: string; code: string | null; since: string; attempt: string }
   | { state: "connecting"; homeUrl: string; hostId: string; since: string }
   | { state: "connected"; homeUrl: string; hostId: string; since: string }
   | { state: "waiting"; homeUrl: string; hostId: string; nextDialAt: string; failures: number }
@@ -38,7 +38,7 @@ export interface HomeDialerDeps {
 export class HomeDialer {
   private running: AbortController | null = null;
   private current: DialHomeState = { state: "off" };
-  private lastLink: { outcome: string; at: string } | null = null;
+  private lastLink: { outcome: string; at: string; attempt: string } | null = null;
   private socket: WebSocket | null = null;
   constructor(private readonly deps: HomeDialerDeps) {}
   private now() { return (this.deps.now ?? Date.now)(); }
@@ -52,7 +52,7 @@ export class HomeDialer {
     } catch { return null; }
   }
 
-  status(): DialHomeState & { lastLink?: { outcome: string; at: string }; bufferedBytes?: number } {
+  status(): DialHomeState & { lastLink?: { outcome: string; at: string; attempt: string }; bufferedBytes?: number } {
     // What the channel holds that the home hasn't taken yet (the socket's own send buffer): the measure of a link slower than this
     // machine's answers.
     const buffered = this.current.state === "connected" && this.socket ? this.socket.bufferedAmount : undefined;
@@ -84,7 +84,7 @@ export class HomeDialer {
   }
 
   stop(): void {
-    if (this.current.state === "linking") this.lastLink = { outcome: "closed", at: this.iso() };
+    if (this.current.state === "linking") this.lastLink = { outcome: "closed", at: this.iso(), attempt: this.current.attempt };
     this.running?.abort();
     this.running = null;
     this.socket = null;
@@ -110,7 +110,7 @@ export class HomeDialer {
     this.stop();
     const ac = new AbortController();
     this.running = ac;
-    this.current = { state: "linking", homeUrl, code: null, since: this.iso() };
+    this.current = { state: "linking", homeUrl, code: null, since: this.iso(), attempt };
     return (async () => {
       try {
         const result = await (this.deps.attemptDial ?? runAttemptDial)({ homeUrl, attempt, localUrl, signal: ac.signal,
@@ -122,7 +122,7 @@ export class HomeDialer {
           writeFileSync(tmp, `${JSON.stringify({ homeUrl, hostId: result.hostId, pairedAt: this.iso() } satisfies DialHomeConfig, null, 2)}\n`, { mode: 0o600 });
           renameSync(tmp, this.file());
         }
-        this.lastLink = { outcome: result.outcome, at: this.iso() };
+        this.lastLink = { outcome: result.outcome, at: this.iso(), attempt };
         this.running = null;
         this.current = { state: "off" };
         this.start(); // A refused attempt leaves an earlier saved link as it was.
@@ -130,7 +130,7 @@ export class HomeDialer {
       } catch (error) {
         if (this.running !== ac || ac.signal.aborted) return { outcome: "closed" };
         this.running = null;
-        this.lastLink = { outcome: "failed", at: this.iso() };
+        this.lastLink = { outcome: "failed", at: this.iso(), attempt };
         this.current = { state: "off" };
         this.start();
         throw error;

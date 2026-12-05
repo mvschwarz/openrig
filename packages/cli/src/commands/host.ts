@@ -1090,7 +1090,7 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean }) => {
       type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
-        lastLink?: { outcome: string; at: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean };
+        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean };
       const client = new DaemonClient();
       const say = (st: State): string => {
         switch (st.state) {
@@ -1116,8 +1116,7 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
           return;
         }
         if (!opts.attempt) { console.error("Give the link attempt's ID from the home machine: rig host dial-home <address> --attempt <id>"); process.exitCode = 1; return; }
-        // Only an outcome recorded after this command started is this link's (an earlier link's 'approved' must never be read as ours).
-        const startedAt = new Date().toISOString();
+        // The attempt identifies this link; client and daemon clocks need not agree.
         const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim() }, { headers: operatorAuthHeaders(opts.bearer) });
         if (started.status === 401) { console.error("Operator authentication failed (HTTP 401). Use this daemon's operator bearer token via OPENRIG_AUTH_BEARER_TOKEN or --bearer <token>."); process.exitCode = 1; return; }
         if (started.status !== 202) { console.error(started.data?.message ?? started.data?.error ?? `HTTP ${started.status}`); process.exitCode = 1; return; }
@@ -1130,7 +1129,7 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
           if (st.state === "linking") {
             if (st.code && st.code !== shownCode && !opts.json) { shownCode = st.code; console.log(say(st)); }
           } else {
-            const outcome = st.lastLink && st.lastLink.at >= startedAt ? st.lastLink.outcome : "unknown";
+            const outcome = st.lastLink?.attempt === opts.attempt.trim() ? st.lastLink.outcome : "unknown";
             if (opts.json) console.log(JSON.stringify(st));
             else if (outcome === "approved") console.log(`Approved. ${say(st)}`);
             else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."

@@ -507,7 +507,7 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
     let ws: WebSocket;
     try {
       ws = openSocket(`${wsBase}/api/reverse-channel/${encodeURIComponent(opts.hostId)}`, { Authorization: `Bearer ${opts.token}` });
-    } catch { resolve(false); return; }
+    } catch { clearInterval(drain); resolve(false); return; }
     const send = (frame: Frame): boolean => {
       if (ended || ws.readyState !== ws.OPEN) return false;
       try { ws.send(JSON.stringify(frame)); return true; } catch { return false; }
