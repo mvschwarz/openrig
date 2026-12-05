@@ -15,8 +15,10 @@ export function yamlObject(file: string): Record<string, any> {
 function readCatalogRows(catalogPath: string): Array<{ id: string; root: string; rigs?: unknown }> | null {
   if (!fs.existsSync(catalogPath)) return null;
   const entries = yamlObject(catalogPath).projects;
-  if (!Array.isArray(entries) || entries.some(e => !e || typeof e.id !== "string" || !e.id || typeof e.root !== "string" || !e.root))
-    throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath} projects must each declare non-empty string id and root values`);
+  if (!Array.isArray(entries) || entries.some(e => !e || typeof e.id !== "string" || typeof e.root !== "string"))
+    throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath} projects must each declare string id and root values`);
+  if (entries.some(e => !e.id || !e.root))
+    throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath} project id and root values must not be empty`);
   const ids = entries.map(e => e.id);
   const duplicate = ids.find((id, i) => ids.indexOf(id) !== i);
   if (duplicate) throw new ProjectReadError("project_identity_ambiguous", `project id '${duplicate}' names multiple roots in ${catalogPath}`);
