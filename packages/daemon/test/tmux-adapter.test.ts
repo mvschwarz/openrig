@@ -1661,10 +1661,17 @@ describe("TmuxAdapter", () => {
       ]);
     });
 
-    it("createSession removes a caller's removeEnv name, and restarts the fresh pane only when tmux's global environment has it", async () => {
+    // A client's update-environment can put the name in the new session only, so the fresh pane restarts either way.
+    it("createSession removes a caller's removeEnv name and restarts the fresh pane, also when tmux's global environment lacks it", async () => {
       const without = execWithGlobal("PATH=/usr/bin\n");
       await adapterFor(without).createSession("s", undefined, undefined, { removeEnv: ["CLAUDE_CODE_PLUGIN_DIRS"] });
-      expect(without.mock.calls.map((c) => c[0]).slice(2)).toEqual(["tmux set-environment -t =s -r CLAUDE_CODE_PLUGIN_DIRS"]);
+      expect(without.mock.calls.map((c) => c[0]).slice(2)).toEqual([
+        "tmux set-environment -t =s -r CLAUDE_CODE_PLUGIN_DIRS",
+        "tmux respawn-pane -k -t %9",
+      ]);
+      const none = execWithGlobal("PATH=/usr/bin\n");
+      await adapterFor(none).createSession("s");
+      expect(none.mock.calls.map((c) => c[0]).slice(2)).toEqual([]);
       const withIt = execWithGlobal("CLAUDE_CODE_PLUGIN_DIRS=/plugins\n");
       await adapterFor(withIt).createSession("s", undefined, undefined, { removeEnv: ["CLAUDE_CODE_PLUGIN_DIRS"] });
       expect(withIt.mock.calls.map((c) => c[0]).slice(2)).toEqual([

@@ -2371,13 +2371,14 @@ export class TmuxAdapter {
     const inherited = await this.globalEnvironment();
     const keys = parentSessionEnvKeys(inherited).filter((key) => !keep.includes(key));
     // The caller's names (#3245: CLAUDE_CODE_PLUGIN_DIRS for a Claude seat with launch.claude_sideload off) are removed
-    // whether tmux holds them globally or in this session from an earlier launch's -e.
+    // whether tmux holds them globally or only in this session (an earlier launch's -e, a client's update-environment).
     const named = remove.filter((key) => !keep.includes(key) && !keys.includes(key));
     for (const key of [...keys, ...named]) {
       const argv = ["tmux", "set-environment", "-t", sessionTarget, "-r", key];
       await this.run(argv, posixJoinArgv(argv));
     }
-    return keys.length > 0 || named.some((key) => key in inherited);
+    // A named removal restarts the fresh pane even when the global environment lacks it: the session may hold it.
+    return keys.length > 0 || named.length > 0;
   }
 
   /**
