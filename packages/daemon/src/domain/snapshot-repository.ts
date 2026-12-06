@@ -73,6 +73,8 @@ export const EVENT_SNAPSHOT_KINDS: ReadonlySet<string> = new Set(["fresh-launch"
 /** The newest of each event kind kept per rig: a restore takes the newest usable snapshot, and the rest stay for an explicit
  *  choice. The same as the periodic default (`snapshots.periodic.retention_keep`). */
 export const EVENT_SNAPSHOT_KEEP = 10;
+/** The periodic captures, which the periodic scheduler prunes by its own retention without asking what a comeback needs. */
+const PERIODIC_KIND: ReadonlySet<string> = new Set(["auto-periodic"]);
 
 /** Snapshot ids each database has already found not restore-usable. A saved snapshot's data is never rewritten, and
  *  whether it parses and passes the structural check depends only on that data, so the answer can't change: the
@@ -184,7 +186,9 @@ export class SnapshotRepository {
    * qualifies or a conflict stopped the search), the conflict, how many were read, and the first condition each one
    * that did not qualify failed.
    */
-  selectComebackSnapshot(rigId: string, nodeId: string, logicalId: string): ComebackSnapshotSelection {
+  selectComebackSnapshot(rigId: string, nodeId: string, logicalId: string,
+    /** Passes over rows of these kinds as if they were gone: what a comeback would pick once they're pruned. */
+    opts: { skipKinds?: ReadonlySet<string> } = {}): ComebackSnapshotSelection {
     const ids = this.db
       .prepare("SELECT id FROM snapshots WHERE rig_id = ? ORDER BY created_at DESC, rowid DESC")
       .all(rigId) as Array<{ id: string }>;
@@ -192,7 +196,7 @@ export class SnapshotRepository {
     let read = 0;
     for (const { id } of ids) {
       const row = this.rowById(id);
-      if (!row) continue;
+      if (!row || opts.skipKinds?.has(row.kind)) continue;
       read++;
       let data: SnapshotData;
       try {
@@ -367,6 +371,10 @@ export class SnapshotRepository {
    * - A pool comeback (selectComebackSnapshot) picks, for each node, the newest snapshot of any kind that holds it with
    *   exactly one running occupant, and stops at a capture whose recorded occupants conflict. Whatever it stops at for a
    *   node a doomed snapshot holds is kept, so deleting the rest changes no node's choice.
+   * - Periodic captures go by their own retention, which doesn't ask what comeback needs. While a node's choice is a
+   *   periodic capture, what comeback would pick without the periodic ones is kept too, so it's still there when the
+   *   periodic one ages out.
+   * - A node that's been removed (`rig remove`) has no pool slot left to ask for its comeback, so it keeps nothing.
    */
   private snapshotsStillNeeded(rigId: string, doomed: readonly string[]): Set<string> | null {
     const doomedIds = new Set(doomed);
@@ -393,10 +401,19 @@ export class SnapshotRepository {
           nodes.set(`${node.id}\u0000${node.logicalId}`, { nodeId: node.id, logicalId: node.logicalId });
         }
       }
-      for (const { nodeId, logicalId } of nodes.values()) {
-        const selection = this.selectComebackSnapshot(rigId, nodeId, logicalId);
+      const nodeExists = this.db.prepare("SELECT 1 FROM nodes WHERE id = ?");
+      /** The snapshot comeback stops at for this selection, kept when it's doomed; returned for its kind. */
+      const keepStop = (selection: ComebackSnapshotSelection): string | undefined => {
         const stop = selection.chosen?.id ?? selection.conflict?.snapshotId;
         if (stop !== undefined && doomedIds.has(stop)) needed.add(stop);
+        return stop;
+      };
+      for (const { nodeId, logicalId } of nodes.values()) {
+        if (!nodeExists.get(nodeId)) continue;
+        const stop = keepStop(this.selectComebackSnapshot(rigId, nodeId, logicalId));
+        if (stop !== undefined && PERIODIC_KIND.has(this.rowById(stop)?.kind ?? "")) {
+          keepStop(this.selectComebackSnapshot(rigId, nodeId, logicalId, { skipKinds: PERIODIC_KIND }));
+        }
       }
     } catch {
       return null;

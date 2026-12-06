@@ -142,6 +142,44 @@ describe("event snapshots are kept by kind", () => {
       expect(idsOf(rigId, "runtime-switch")).toHaveLength(10);
     });
 
+    // Periodic captures go by the periodic scheduler's own retention, which doesn't ask what comeback needs. While comeback's
+    // choice for a node is a periodic capture, the event capture it would fall back to stays, through both retentions.
+    it("keeps the event capture comeback falls back to while its choice is a periodic capture that can age out", () => {
+      const registry = new SessionRegistry(db);
+      const node = new RigRepository(db).getRig(rigId)!.nodes[0]!;
+      const session = registry.registerSession(node.id, "worker@r01");
+      registry.updateStatus(session.id, "running");
+      const event = capture.captureSnapshot(rigId, "fresh-launch");
+      const periodic = capture.captureSnapshot(rigId, "auto-periodic");
+      expect(repo.selectComebackSnapshot(rigId, node.id, node.logicalId).chosen?.id).toBe(periodic.id);
+      registry.updateStatus(session.id, "exited");
+      // Ten fresh launches (each capture prunes its kind), then ten periodic captures pruned as the periodic scheduler does.
+      for (let i = 0; i < 10; i++) capture.captureSnapshot(rigId, "fresh-launch");
+      expect(idsOf(rigId, "fresh-launch")).toContain(event.id);
+      for (let i = 0; i < 10; i++) {
+        capture.captureSnapshot(rigId, "auto-periodic");
+        repo.pruneSnapshotsByKind(rigId, "auto-periodic", 10);
+      }
+      expect(idsOf(rigId, "auto-periodic")).not.toContain(periodic.id);
+      expect(repo.selectComebackSnapshot(rigId, node.id, node.logicalId).chosen?.id).toBe(event.id);
+    });
+
+    it("keeps no comeback source for a node that's been removed", () => {
+      const rigRepo = new RigRepository(db);
+      const registry = new SessionRegistry(db);
+      const removed = rigRepo.addNode(rigId, "gone", { role: "worker", runtime: "codex" });
+      const session = registry.registerSession(removed.id, "gone@r01");
+      registry.updateStatus(session.id, "running");
+      const s0 = capture.captureSnapshot(rigId, "runtime-switch");
+      registry.updateStatus(session.id, "exited");
+      for (let i = 0; i < 10; i++) capture.captureSnapshot(rigId, "runtime-switch");
+      expect(idsOf(rigId, "runtime-switch")).toContain(s0.id); // still this node's comeback source
+      rigRepo.deleteNode(removed.id);
+      capture.captureSnapshot(rigId, "runtime-switch");
+      expect(idsOf(rigId, "runtime-switch")).not.toContain(s0.id);
+      expect(idsOf(rigId, "runtime-switch")).toHaveLength(10);
+    });
+
     it("a prune that fails never costs the capture", () => {
       const original = repo.pruneSnapshotsByKindKeepingUsable.bind(repo);
       repo.pruneSnapshotsByKindKeepingUsable = () => { throw new Error("prune failed (test)"); };
