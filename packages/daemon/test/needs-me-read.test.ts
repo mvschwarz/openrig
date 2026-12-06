@@ -2,10 +2,7 @@
 // returned to it, read by their links rather than by searching answer text. Real SQLite (all migrations), the real queue,
 // the Mission Control answer path, the queue's single-row read and the attention read. Nothing native.
 import { afterEach, describe, expect, it } from "vitest";
-import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
@@ -15,6 +12,7 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { attentionRoutes } from "../src/routes/attention.js";
 import type { AttentionRead } from "../src/attention-surface.js";
 import { teamOperationsCapabilities } from "../src/domain/team-operations.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = "human-test@external", ASKER = "requester@test-rig";
 const registry = { ok: true as const, entities: [{ entityId: "human-test", class: "human" as const, displayName: "human-test",
@@ -28,7 +26,7 @@ const closes: Array<() => void> = [];
 afterEach(() => { for (const close of closes.splice(0)) close(); });
 
 function fixture() {
-  const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
+  const db = cloneAllMigrationsTestDb(); const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry,
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
   const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });

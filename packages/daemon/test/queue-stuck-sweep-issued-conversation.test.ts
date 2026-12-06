@@ -9,14 +9,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { issuedReturnAddress } from "../src/domain/return-route.js";
 import { conversationKeyTag } from "../src/conversation-key-surface.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG, unclaimedBacklogTag } from "../src/domain/queue-stuck-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SEAT = "dev-build@starter";
 /** A client on this machine, as the CLI and the stdio MCP server reach the daemon. */
@@ -29,8 +28,7 @@ describe("stuck sweep: a task at a conversation address OpenRig issued", () => {
   let typed: string[];
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     typed = [];

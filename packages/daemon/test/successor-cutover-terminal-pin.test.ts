@@ -4,9 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
@@ -15,6 +12,7 @@ import { SuccessorSessionLauncher } from "../src/domain/successor-session-launch
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #3901: a handover's cutover holds the retiree's signals to the terminal (tmux session and server) its pane was resolved
 // in. On a real tmux server, with the real adapter, delivery guard and process table: a later terminal read that comes
@@ -57,8 +55,7 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
       await hooks.after?.(argv, tmux);
       return out;
     }, server);
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
     const guard = new SeatDeliveryGuard(db, (target) => resolveGuardTarget(db, target));
     guard.recoverActivation();

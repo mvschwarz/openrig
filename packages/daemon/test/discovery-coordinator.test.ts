@@ -1,7 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { DiscoveryCoordinator } from "../src/domain/discovery-coordinator.js";
 import { ClaimService } from "../src/domain/claim-service.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -11,7 +9,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import type { TmuxDiscoveryScanner, ScannedPane, ScanResult } from "../src/domain/tmux-discovery-scanner.js";
 import type { SessionFingerprinter, FingerprintResult } from "../src/domain/session-fingerprinter.js";
 import type { SessionEnricher, EnrichmentResult } from "../src/domain/session-enricher.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 function makePane(overrides?: Partial<ScannedPane>): ScannedPane {
@@ -46,8 +44,7 @@ describe("DiscoveryCoordinator", () => {
   let db: Database.Database;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
   });
 
   afterEach(() => { db.close(); });

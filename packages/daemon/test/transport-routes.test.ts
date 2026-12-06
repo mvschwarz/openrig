@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
 import { bindingsSessionsSchema } from "../src/db/migrations/002_bindings_sessions.js";
@@ -25,10 +24,10 @@ import { transportRoutes } from "../src/routes/transport.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { createFullTestDb } from "./helpers/test-app.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
 import { RunnerChannel } from "../src/domain/runner-channel.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function setupDb(): Database.Database {
   return createFullTestDb();
@@ -91,7 +90,7 @@ describe("transport routes", () => {
   it.each(["claude-code", "codex", "cursor", "hermes", "openclaw", "openclaw-gateway", "pi-tui", "terminal", "stub", "agy"])(
     "%s stays typed by default and cannot acquire native operations without an actual capable run", async runtime => {
       // The curated transport fixture excludes native outbox migrations; exercise the production schema here.
-      db.close(); db = createDb(); migrate(db, ALL_MIGRATIONS);
+      db.close(); db = createAllMigrationsTestDb();
       rigRepo = new RigRepository(db); sessionRegistry = new SessionRegistry(db);
       const rig = rigRepo.createRig("matrix"), node = rigRepo.addNode(rig.id, "worker", { runtime });
       sessionRegistry.registerSession(node.id, "worker@matrix");

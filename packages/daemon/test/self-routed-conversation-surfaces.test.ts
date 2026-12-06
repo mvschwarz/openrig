@@ -6,8 +6,6 @@
 // read as they did.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { createDaemon } from "../src/startup.js";
@@ -16,6 +14,7 @@ import { addHumanFragment, humansDir } from "../src/domain/gateway/human-registr
 import { OPENRIG_HOME } from "../src/openrig-compat.js";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const CONVERSATION = "desktop@client3";
 
@@ -123,8 +122,7 @@ describe("what still reads as before", () => {
   let db: Database.Database;
   let repo: QueueRepository;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     // A bound seat, so an address with no binding classifies as it does on a daemon (an empty topology fails open).
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-lead', 'lead')").run();

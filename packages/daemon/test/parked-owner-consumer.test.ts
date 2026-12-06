@@ -7,25 +7,7 @@ import { ulid } from "ulid";
 // OPR.0.5.6.24 F-14 + R2 repair — the parked-owner consumer contract.
 // Current reminders do not depend on old attempt notes. Positive prompt refusal
 // and failure history remains available to the real wake-or-escalate ladder.
-import {
-  makeParkedOwnerConsumerPolicy,
-  makeRigAnchor,
-  RESERVE_PREFIX,
-  CLOSE_PREFIX,
-  DELIVERED_PREFIX,
-  ESCALATED_PREFIX,
-  REFUSED_PREFIX,
-  FAILED_PREFIX,
-  openPromptRefusals,
-  currentParkedOwnerNoInputFailure,
-  NUDGE_FAIL_PREFIX,
-  PARKED_OWNER_POLICY_NAME,
-  parkedOwnerSpecYaml,
-  intervalWords,
-  type ParkedOwnerConsumerDeps,
-  type ParkedSeatDiagnosisView,
-  type RowTransitionView,
-} from "../src/domain/policies/parked-owner-consumer.js";
+import { makeParkedOwnerConsumerPolicy, makeRigAnchor, RESERVE_PREFIX, CLOSE_PREFIX, DELIVERED_PREFIX, ESCALATED_PREFIX, REFUSED_PREFIX, FAILED_PREFIX, openPromptRefusals, currentParkedOwnerNoInputFailure, NUDGE_FAIL_PREFIX, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml, intervalWords, type ParkedOwnerConsumerDeps, type ParkedSeatDiagnosisView, type RowTransitionView } from "../src/domain/policies/parked-owner-consumer.js";
 import type { WatchdogHistoryEntry } from "../src/domain/watchdog-history-log.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
 import { migrate } from "../src/db/migrate.js";
@@ -40,6 +22,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { pruneWatchdogHistory } from "../src/domain/queue-retention.js";
 import { queueRecoveryOwnedAmong, queueRecoveryOwnsWake, RECOVERY_INDEX_MIN_ROWS } from "../src/domain/queue-wake-ladder.js";
 import { RECOVERY_INDEX_SQL, recoveryTag } from "../src/domain/queue-recovery.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const RIG = "test-rig";
 const SEAT = `dev-planner@${RIG}`;
@@ -526,8 +509,7 @@ describe("parked-owner-consumer — R2 integration hard checks (OPR.0.5.6.24)", 
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true } as never);
   });
   afterEach(() => db.close());
@@ -1219,8 +1201,7 @@ describe("a wake escalation about the seat's own prompt is not that seat's work"
   const NOW = Date.parse("2026-11-16T23:30:00.000Z");
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true } as never);
   });
   afterEach(() => db.close());
@@ -1325,8 +1306,7 @@ describe("queueRecoveryOwnedAmong answers the per-row recovery custody check", (
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true } as never);
   });
   afterEach(() => db.close());

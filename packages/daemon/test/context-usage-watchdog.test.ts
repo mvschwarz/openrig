@@ -28,6 +28,7 @@ import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
 import { watchdogRoutes } from "../src/routes/watchdog.js";
 import { resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("context-usage-threshold watchdog", () => {
   let db: Database.Database;
@@ -868,8 +869,7 @@ describe("context-usage-threshold watchdog on a name two seat generations share"
   let db: Database.Database;
   let tmp: string;
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tmp = join(tmpdir(), `context-watchdog-ambiguous-${Date.now()}-${Math.random()}`);
     mkdirSync(tmp, { recursive: true });
   });

@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -16,18 +15,9 @@ import { isTmuxBoundSession, wireTerminalReachability } from "../src/domain/term
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { recoveryTag } from "../src/domain/queue-recovery.js";
 import * as stuckSweep from "../src/domain/queue-stuck-sweep.js";
-import {
-  BACKLOG_FOLDED_TAG,
-  createStuckSweepStatus,
-  runStuckSweep,
-  STUCK_SWEEP_FINDING_TAG,
-  STUCK_SWEEP_YIELD_EVERY_ROWS,
-  unclaimedBacklogTag,
-  UNROUTABLE_NOTICE_PREFIX,
-  UNROUTABLE_NOTICE_SEPARATOR,
-  unroutableNoticeTag,
-} from "../src/domain/queue-stuck-sweep.js";
+import { BACKLOG_FOLDED_TAG, createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG, STUCK_SWEEP_YIELD_EVERY_ROWS, unclaimedBacklogTag, UNROUTABLE_NOTICE_PREFIX, UNROUTABLE_NOTICE_SEPARATOR, unroutableNoticeTag } from "../src/domain/queue-stuck-sweep.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("stuck sweep: create-once unreachable notices (#514)", () => {
   let db: Database.Database;
@@ -136,8 +126,7 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
   const isOpen = (row: QueueItem): boolean => row.state === "pending" || row.state === "in-progress" || row.state === "blocked";
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     seq = 0;
     nudgesSent = [];
