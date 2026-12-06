@@ -106,7 +106,9 @@ const CODEX_MODEL_FIELD = /^[A-Za-z][A-Za-z0-9._:/@-]*[._:/@-]\d[A-Za-z0-9._:/@-
 // chatwidget/status_surfaces.rs): an optional capitalized display word after the id, one of its effort labels
 // (status_controls.rs; ReasoningEffort::as_str), then an optional tier, as in "GPT-6.1 Sol medium fast". Only that
 // shape takes more than one word, so short prose after a model id ("GPT-6.1 is not ready") is not a footer.
-const CODEX_RENDERED_SUFFIX = "(?: [A-Z][A-Za-z0-9]*)? (?:default|none|minimal|low|medium|high|xhigh|max|ultra|persistent)(?: [A-Za-z][\\w-]*)?";
+const CODEX_EFFORT = "(?:default|none|minimal|low|medium|high|xhigh|max|ultra|persistent)";
+const CODEX_DAYBREAK_FIELD = new RegExp(`^Daybreak Blue ${CODEX_EFFORT}$`);
+const CODEX_RENDERED_SUFFIX = `(?: [A-Z][A-Za-z0-9]*)? ${CODEX_EFFORT}(?: [A-Za-z][\\w-]*)?`;
 const CODEX_RENDERED_GPT_FIELD = new RegExp(`^[Gg][Pp][Tt]-\\d[\\w.-]*${CODEX_RENDERED_SUFFIX}$`);
 const CODEX_RENDERED_MODEL_FIELD = new RegExp(`^[A-Za-z][A-Za-z0-9._:/@-]*[._:/@-]\\d[A-Za-z0-9._:/@-]*${CODEX_RENDERED_SUFFIX}(?:\\s+⚠ \\d+ warnings?)?$`);
 
@@ -580,7 +582,8 @@ export function assessNativeResumeProbe(
     const currentTrustPrompt = looksLikeCurrentCodexTrustPrompt(paneContent);
     const legacyTrustPrompt = looksLikeCodexTrustPrompt(paneContent);
     const dismissedLegacyTrustPrompt = paneContent.includes("OpenAI Codex (v")
-      || input.codexProcessVerified === true && hasCodexCustomModelFooterAfterComposer(paneContent);
+      || legacyTrustPrompt && input.codexProcessVerified === true
+        && hasCodexCustomModelFooterAfterComposer(paneContent.slice(lastLegacyTrustOptionRow(paneContent)));
     if (!currentTrustPrompt && (!legacyTrustPrompt || dismissedLegacyTrustPrompt)
       && looksLikeCodexTui(paneContent, input.codexProcessVerified === true)) {
       return {
@@ -1176,12 +1179,19 @@ function looksLikeCodexTrustPrompt(paneContent: string): boolean {
     && paneContent.includes("Yes, continue");
 }
 
+/** Where the last legacy trust option row (`› 1. Yes, continue`) starts, or 0 when none is drawn. A draft that merely
+ *  repeats the option text is not the option row, so the composer marker above it stays in view. */
+function lastLegacyTrustOptionRow(paneContent: string): number {
+  const rows = [...paneContent.matchAll(/^[ \t]*(?:[›»][ \t]*)?(?:\d+\.[ \t]+)?Yes, continue\b/gm)];
+  return rows.at(-1)?.index ?? 0;
+}
+
 function isCodexModelFooterLine(line: string): boolean {
   // Preserve the existing default-footer shape, including multiple modifiers.
   if (/^\s{2,}gpt-[^\n]+ · [^\n]+$/.test(line)) return true;
   const fields = line.trim().split(" · ");
   return /^[ \t]{2,}\S/.test(line) && fields.length > 1
-    && fields.some((field) => CODEX_MODEL_FIELD.test(field) || CODEX_RENDERED_MODEL_FIELD.test(field));
+    && fields.some((field) => CODEX_MODEL_FIELD.test(field) || CODEX_RENDERED_MODEL_FIELD.test(field) || CODEX_DAYBREAK_FIELD.test(field));
 }
 
 function isCodexGptModelFooterLine(line: string): boolean {

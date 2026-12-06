@@ -189,6 +189,86 @@ describe("detectCodexLimitBanner", () => {
     expect(detectCodexLimitBanner(pane)).toMatchObject({ resetText: "4:14 AM" });
   });
 
+  it("matches a 3-line wrapped banner whose reset date breaks across lines 2 and 3", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Visit https://chatgpt.com/",
+      "settings/usage to purchase more credits or try again at Dec",
+      "10th, 2026 9:14 AM.",
+      "",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+  });
+
+  it("matches a wrapped banner where 'try again' and 'at ...' split across a newline", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Visit",
+      "https://chatgpt.com/settings/usage to purchase more credits or try again",
+      "at Dec 10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+  });
+
+  it("does not take newer output as the continuation of an unterminated reset", () => {
+    // The reset sentence lacks its period, so the next row might wrap it, but that row is a reply, not a date.
+    const pane = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      "Done, I continued and finished the remaining work.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toBeNull();
+  });
+
+  it("still joins a wrapped time continuation after an unterminated reset row", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at Dec",
+      "10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({ resetText: "Dec 10th, 2026 9:14 AM" });
+  });
+
+  it("rejects short uppercase replies and pathological token runs after an unterminated reset", () => {
+    const okReply = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      "OK.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(okReply)).toBeNull();
+
+    // Must stay linear-time (no regex backtracking) on repeated meridiem tokens with an invalid suffix.
+    const started = performance.now();
+    const pathological = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      `${"AM ".repeat(30)}?`,
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pathological)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+
+  it("does not consume unrelated pre-reset reply lines before a later 'try again'", () => {
+    const pane = [
+      "■ You've hit your usage limit.",
+      "Some reply",
+      "try again",
+      "at 5 PM.",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toBeNull();
+  });
+
   it("ignores a one-line banner whose next line is newer output", () => {
     // The banner line already carries its reset text, so the next line is
     // newer output, not a wrapped continuation.
