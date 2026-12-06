@@ -319,6 +319,15 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       expect(stderr.join("\n")).toContain(`Note: This host already held ${ID} for other work, so this item arrived as ${MOVED}.`);
       expect(JSON.parse(stdout.join("\n"))).toMatchObject({ qitemId: MOVED, senderQitemId: ID, persisted: true, delivery: { outcome: "verified" } });
     });
+
+    it("a create that couldn't be checked against an older row under this host's id prints that as a note", async () => {
+      const message = `The row ${ID} here was recorded under this host's id before this host told a seat's own create from one relayed under its id, so this create couldn't be checked against it. The usual rule for this host's id applied.`;
+      const { error } = await run("dev@rig-b", [{ status: 201, data: { ...ROW, advisories: [{ code: "push_origin_unchecked", message }] } }], {
+        [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
+      });
+      expect(error).toBeNull();
+      expect(stderr.join("\n")).toContain(`Note: ${message}`);
+    });
   });
 
   // #3269 (advisor-lead, round 3): without the sender the daemon recorded, nothing is confirmed by equal fields.

@@ -786,6 +786,102 @@ describe("one item across push and pull: identity is the sending daemon and its 
   const advisoryCodes = async (res: Response) => ((await res.json()) as { advisories?: Array<{ code: string }> }).advisories?.map((a) => a.code) ?? [];
   const outcome = async (res: Response) => (await res.json()) as { outcome: string; localQitemId?: string; possibleDuplicateOf?: string[]; message?: string; configFinding?: { code: string; message: string } };
 
+  // #4345 item 10: a relay that names this host's own id (host-laptop), beside a seat's proven local create here.
+  describe("a relayed create under this host's own id", () => {
+    type Created = { qitemId: string; body: string; senderQitemId?: string; advisories?: Array<{ code: string; message: string }> };
+    const relayed = (id: string, body = "relayed work") => push(id, { body }, "host-laptop");
+    const local = (id: string, body = "local work") => localCreate(id, { "X-OpenRig-Session": "orch@rig-a" }, { body });
+    const codes = (out: Created) => out.advisories?.map((a) => a.code) ?? [];
+
+    it("the relay's own retry finds the row it pushed: no second row", async () => {
+      const id = "qitem-self-relay-retry";
+      expect((await relayed(id)).status).toBe(201);
+      const retry = await relayed(id);
+      expect(retry.status).toBe(201);
+      const out = (await retry.json()) as Created;
+      expect(out).toMatchObject({ qitemId: id, body: "relayed work" });
+      expect(codes(out)).not.toContain("qitem_id_reassigned");
+      expect(rows()).toBe(1);
+    });
+
+    it("a seat's row under the id: the relay arrives under a new id, and each side's retry finds its own row", async () => {
+      const id = "qitem-self-local-then-relay";
+      expect((await local(id)).status).toBe(201);
+      const pushed = await relayed(id);
+      expect(pushed.status).toBe(201);
+      const theirs = (await pushed.json()) as Created;
+      expect(theirs).toMatchObject({ body: "relayed work", senderQitemId: id });
+      expect(theirs.qitemId).not.toBe(id);
+      expect(((await (await relayed(id)).json()) as Created)).toMatchObject({ qitemId: theirs.qitemId, body: "relayed work" });
+      expect(((await (await local(id)).json()) as Created)).toMatchObject({ qitemId: id, body: "local work" });
+      expect(rows()).toBe(2);
+    });
+
+    it("a seat's create after the relay's row keeps today's rule", async () => {
+      const id = "qitem-self-relay-then-local";
+      expect((await relayed(id)).status).toBe(201);
+      const res = await local(id);
+      // Today's rule for a seat's create under this host's id: the ordinary retry rule against the row under the id.
+      expect(res.status).toBe(409);
+      expect(laptop.repo.getById(id)?.body).toBe("relayed work");
+      expect(rows()).toBe(1);
+    });
+
+    it("a seat's create moved to a new id behind another sender's row is never taken for a relay's row", async () => {
+      const id = "qitem-self-behind-other";
+      expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const mine = (await (await local(id)).json()) as Created;
+      expect(mine).toMatchObject({ body: "local work", senderQitemId: id });
+      const res = await relayed(mine.qitemId);
+      expect(res.status).toBe(201);
+      const theirs = (await res.json()) as Created;
+      expect(theirs.qitemId).not.toBe(mine.qitemId);
+      expect(laptop.repo.getById(mine.qitemId)?.body).toBe("local work");
+      expect(rows()).toBe(3);
+    });
+
+    // Databases from before this change: a seat's create moved behind another sender's row recorded a payload digest, and a
+    // relay's retry was moved to a new id with a receipt. Neither changes meaning after the upgrade.
+    it("before the upgrade, a seat's moved create recorded a payload digest: a relay naming its id still isn't matched to it", async () => {
+      const id = "qitem-self-old-moved-seat";
+      expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const mine = (await (await local(id)).json()) as Created;
+      laptop.db.prepare("UPDATE queue_item_origins SET digest = 'sha256:recorded-by-an-earlier-build' WHERE qitem_id = ?").run(mine.qitemId);
+      const theirs = (await (await relayed(mine.qitemId)).json()) as Created;
+      expect(theirs.qitemId).not.toBe(mine.qitemId);
+      expect(laptop.repo.getById(mine.qitemId)?.body).toBe("local work");
+      expect(rows()).toBe(3);
+    });
+
+    it("before the upgrade, a relay's retry moved to a new id with a receipt: the next retry still finds that row", async () => {
+      const id = "qitem-self-old-relay-receipt";
+      expect((await relayed(id)).status).toBe(201);
+      // An earlier build moved the identical retry to a new id: replay that with the origin's digest withheld, then put it back.
+      const digest = (laptop.db.prepare("SELECT digest FROM queue_item_origins WHERE qitem_id = ?").get(id) as { digest: string }).digest;
+      laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+      const moved = (await (await relayed(id)).json()) as Created;
+      expect(moved.qitemId).not.toBe(id);
+      laptop.db.prepare("UPDATE queue_item_origins SET digest = ? WHERE qitem_id = ?").run(digest, id);
+      const retry = (await (await relayed(id)).json()) as Created;
+      expect(retry.qitemId).toBe(moved.qitemId);
+      expect(rows()).toBe(2);
+    });
+
+    // A row whose origin was recorded without a digest (an older build's, carried over by migration): the relay's create
+    // keeps today's rule, with no new refusal, and the answer says the match couldn't be checked.
+    it("an older row with no origin digest: the relay's create arrives under a new id, as today, and says the match couldn't be checked", async () => {
+      const id = "qitem-self-unknown";
+      expect((await relayed(id)).status).toBe(201);
+      laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+      const res = await relayed(id);
+      expect(res.status).toBe(201);
+      const out = (await res.json()) as Created;
+      expect(out.qitemId).not.toBe(id);
+      expect(codes(out)).toContain("push_origin_unchecked");
+      expect(rows()).toBe(2);
+    });
+  });
+
   describe("the same sender, in either order", () => {
     it.each([
       ["the entry that declares that host", "dell"],

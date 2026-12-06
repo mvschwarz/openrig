@@ -2108,8 +2108,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           for (const advisory of advisories) {
             if (status < 400 && advisory.code === "shared_channel_correspondence" && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
             // #3269: the item is held under another id than this create's on the receiving daemon, or may duplicate other work;
-            // #4345: or may match an item from a host whose id changed (information only).
-            if (status < 400 && (advisory.code === "qitem_id_reassigned" || advisory.code === "possible_duplicate" || advisory.code === "possible_match")
+            // #4345: or may match an item from a host whose id changed (information only), or couldn't be checked against an older
+            // row under this host's id.
+            if (status < 400 && (advisory.code === "qitem_id_reassigned" || advisory.code === "possible_duplicate" || advisory.code === "possible_match"
+              || advisory.code === "push_origin_unchecked")
               && typeof advisory.message === "string") {
               console.error(`Note: ${advisory.message}`);
             }
