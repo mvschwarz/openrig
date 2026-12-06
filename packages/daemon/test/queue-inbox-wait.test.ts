@@ -74,6 +74,24 @@ describe("waiting for new work addressed to a seat", () => {
     await create(SEAT, "after the cancel");
   });
 
+  it("an answer to this seat's own ask comes back as new work: its row blocked on the ask returns when the ask closes", async () => {
+    const mine = await create(SEAT, "my work");
+    repo.claim({ qitemId: mine.qitemId, destinationSession: SEAT });
+    const ask = await repo.create({ sourceSession: SEAT, destinationSession: "reviewer@team", body: "Is this right?",
+      summary: "Is this right?", nudge: false });
+    await repo.update({ qitemId: mine.qitemId, actorSession: SEAT, state: "blocked", blockedOn: ask.qitemId } as never);
+    const { cursor, items } = await wait(null, 0);
+    expect(items).toEqual([]);
+    const started = Date.now();
+    setTimeout(() => {
+      repo.claim({ qitemId: ask.qitemId, destinationSession: "reviewer@team" });
+      void repo.update({ qitemId: ask.qitemId, actorSession: "reviewer@team", state: "done", closureReason: "no-follow-on" } as never);
+    }, 50);
+    const result = await wait(cursor, 5);
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(result.items.map((item) => [item.qitemId, item.summary])).toEqual([[mine.qitemId, "my work"]]);
+  });
+
   describe("GET /api/queue/wait", () => {
     const app = () => {
       const hono = new Hono();
