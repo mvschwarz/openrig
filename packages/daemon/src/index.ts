@@ -497,8 +497,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       if (!monitorsStarted) {
         monitorsStarted = true;
         contextMonitor.start();
-        // Recovered queue notifications are seat deliveries: they run once listening, never before readiness.
-        wakeRecovery.start();
+        // Recovered queue notifications are seat deliveries: they start once ready. Windows also waits for its control
+        // publication (started below after the listeners), so the bind callback starts them on POSIX only.
+        if (process.platform !== "win32") wakeRecovery.start();
         // PL-004 Phase C: start watchdog scheduler. Joins the supervision
         // tree post-bind so the HTTP surface is ready before the first
         // tick (matches contextMonitor pattern).
@@ -622,6 +623,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   process.on("SIGTERM", () => shutdown("SIGTERM"));
   if (process.platform === "win32") closeWindowsControl = await startWindowsDaemonControl(OPENRIG_HOME, requestId => shutdown("Windows control", requestId));
   lifecycleReady = true;
+  if (process.platform === "win32") wakeRecovery.start();
 
   // Backward-compatible single-server return (callers that just need a
   // handle reference; multi-bind shutdown is wired via signal handlers).
