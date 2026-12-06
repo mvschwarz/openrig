@@ -2083,12 +2083,21 @@ describe("MCP host routing", () => {
     };
     const args = { host: "unipc", qitemId: "qitem-remote-wait" };
     expect((await run(local, options, "rig_queue_show", { ...args, waitSeconds: 70 })).structuredContent).toMatchObject({ item: { state: "done" } });
+    expect(getRemote.mock.calls.filter(([path]) => path === settingsPath)).toHaveLength(1);
     getRemote.mockClear();
     const refused = await run(local, options, "rig_queue_show", { ...args, waitSeconds: 71 });
     expect(refused.isError).toBe(true);
     expect(refused.content).toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("70") })]));
-    expect(getRemote.mock.calls.every(([path]) => path === settingsPath)).toBe(true);
+    expect(getRemote.mock.calls.map(([path]) => path)).toEqual([settingsPath]);
     expect(local.get).not.toHaveBeenCalled();
+  });
+
+  it("returns a daemon connection error when reading the queue wait ceiling fails", async () => {
+    const get = vi.fn(async (_path: string) => { throw new DaemonConnectionError("The fixture daemon is unreachable"); });
+    const result = await run(mockClient({ get }), {}, "rig_queue_show", { qitemId: "qitem-daemon-down", waitSeconds: 55 });
+    expect(result).toMatchObject({ isError: true,
+      structuredContent: { code: "daemon_unreachable", message: "The fixture daemon is unreachable" } });
+    expect(get.mock.calls).toEqual([["/api/config/daemon.queue_wait_max_seconds"]]);
   });
 
   it("an ssh host says MCP reaches http hosts only", async () => {

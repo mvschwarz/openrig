@@ -2301,19 +2301,6 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         qitemId: z.string().describe("The qitemId returned by rig_queue_create (or any queue item)"),
         waitSeconds: z.number().int().min(0).optional().describe(`Wait at most this many seconds while this item is pending or in-progress, up to the serving daemon's ${QUEUE_WAIT_MAX_SECONDS_KEY} (default ${DEFAULT_QUEUE_WAIT_MAX_SECONDS}). Omitted or 0 reads immediately. Other states return immediately; no successor is followed. At the bound, waited names a timeout, not completion.`),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
-      }).superRefine(async ({ host, waitSeconds }, ctx) => {
-        // All waits up to the default remain valid. For longer waits, the selected daemon
-        // is the source of truth for the ceiling.
-        if (waitSeconds === undefined || waitSeconds <= DEFAULT_QUEUE_WAIT_MAX_SECONDS) return;
-        const target = hostTarget(host);
-        if ("content" in target) return; // The handler reports the host refusal.
-        const settings = await hostGet(target, `/api/config/${QUEUE_WAIT_MAX_SECONDS_KEY}`,
-          options.requestSignal ? { signal: options.requestSignal } : undefined);
-        const configured = settings.status === 200 ? structured(settings.data).value : undefined;
-        const ceiling = isQueueWaitCeiling(configured) ? configured : DEFAULT_QUEUE_WAIT_MAX_SECONDS;
-        if (waitSeconds > ceiling) {
-          ctx.addIssue({ code: "custom", path: ["waitSeconds"], message: `waitSeconds must be an integer from 0 to ${ceiling}` });
-        }
       }),
     },
     async ({ qitemId, host, waitSeconds }, ctx) => {
@@ -2333,6 +2320,17 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       try {
         const target = hostTarget(host);
         if ("content" in target) return target;
+        // Keep the schema synchronous. Only the selected daemon can confirm a ceiling above the built-in default.
+        if (waitSeconds !== undefined && waitSeconds > DEFAULT_QUEUE_WAIT_MAX_SECONDS) {
+          const settings = await hostGet(target, `/api/config/${QUEUE_WAIT_MAX_SECONDS_KEY}`,
+            options.requestSignal ? { signal: options.requestSignal } : undefined);
+          const configured = settings.status === 200 ? structured(settings.data).value : undefined;
+          const ceiling = isQueueWaitCeiling(configured) ? configured : DEFAULT_QUEUE_WAIT_MAX_SECONDS;
+          if (waitSeconds > ceiling) {
+            const message = `waitSeconds must be an integer from 0 to ${ceiling}`;
+            return errorResult(message, "invalid_wait_seconds", message);
+          }
+        }
         const id = encodeURIComponent(qitemId);
         let item = await hostGet(target, `/api/queue/${id}`);
         if (item.status >= 400) return mapResult(item);
@@ -2372,7 +2370,6 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
             timeoutMs: waitSeconds * 1000 + QUEUE_WAIT_REQUEST_MARGIN_MS,
             signal,
           });
-          if (item.status === 400 && structured(item.data).error === "invalid_wait_seconds") return mapResult(item);
           if (item.status >= 400) return withFollowUpOnError(mapResult(item));
           if (scope && !scope.item(item.data)) return outOfScope(`Item ${qitemId}`);
           const { waited: marker, ...row } = structured(item.data);

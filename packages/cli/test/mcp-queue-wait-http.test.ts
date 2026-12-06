@@ -290,6 +290,23 @@ describe("bounded rig_queue_show over HTTP", () => {
     expect(await lateStatus(id)).toMatchObject({ state: followUp === "recorded" ? "waiting-for-answer" : "waiting" });
   });
 
+  it("records the opted-in follow-up when the daemon lowers the ceiling before the wait", async () => {
+    const id = "qitem-late-raised-ceiling";
+    const store = new SettingsStore(path.join(home, "config.json"));
+    store.set("daemon.queue_wait_max_seconds", "65");
+    await lateQuestion(id);
+    interceptDaemon = async request => {
+      const url = new URL(request.url);
+      if (url.pathname === `/api/queue/${id}` && url.searchParams.has("waitSeconds")) {
+        store.set("daemon.queue_wait_max_seconds", "50");
+      }
+    };
+
+    expect(await show(id, 55)).toMatchObject({ isError: true,
+      structuredContent: { code: "invalid_wait_seconds", status: 400, followUp: "recorded" } });
+    expect(await lateStatus(id)).toMatchObject({ state: "waiting-for-answer", followUpId: expect.any(String) });
+  });
+
   it("recovers a timed-out wait after reopening the daemon database and gives the gateway one stable update", async () => {
     const id = "qitem-late-restart";
     const deliveryId = await lateQuestion(id);
