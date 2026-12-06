@@ -955,6 +955,7 @@ it("an empty seat list counts as a registration's only when that daemon says it'
       "http://other.test": says([], "host-b"),
       "http://same.test": says([], "host-c"),
       "http://silent.test": says([], null),
+      "http://unpinned.test": says([], null),
       "http://alias.test": says([], SELF),
       "http://idle.test": says([{ id: "rig-e", name: "e", nodes: [] }], "host-e"),
     }),
@@ -962,20 +963,23 @@ it("an empty seat list counts as a registration's only when that daemon says it'
       { id: "other", hostId: "host-a", transport: "http", url: "http://other.test" },
       { id: "same", hostId: "host-c", transport: "http", url: "http://same.test" },
       { id: "silent", hostId: "host-d", transport: "http", url: "http://silent.test" },
+      { id: "unpinned", transport: "http", url: "http://unpinned.test" },
       { id: "alias", transport: "http", url: "http://alias.test" },
       { id: "idle", hostId: "host-e", transport: "http", url: "http://idle.test" },
     ] }),
   }));
   if (!built.ok) throw new Error("not built");
-  // Registered as host-a, it answers as host-b; host-d can't say which machine it is; the alias is this daemon.
+  // Registered as host-a, it answers as host-b; host-d can't say which machine it is, and neither can the entry with no
+  // hostId; the alias is this daemon.
   expect(built.snapshot.origins.map((o) => [o.origin, o.registration, o.complete, o.why, o.rigs?.length ?? null])).toEqual([
     [SELF, null, true, null, 1],
     ["host-a", "other", false, "partial_read", null],
     ["host-c", "same", true, null, 0],
     ["host-d", "silent", false, "partial_read", null],
+    [null, "unpinned", false, "partial_read", null],
     ["host-e", "idle", true, null, 1],
   ]);
-  expect(built.snapshot.coverage).toEqual({ expected: 5, sent: 5, complete: 3 });
+  expect(built.snapshot.coverage).toEqual({ expected: 6, sent: 6, complete: 3 });
 });
 
 /** A registry whose one pull receiver puts the shared snapshot just under the byte cap: less under it than the final

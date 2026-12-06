@@ -304,7 +304,7 @@ export async function buildFleetInventory(deps: FleetInventoryReadDeps): Promise
         return { ...base, read: "ok", complete: false, why: "partial_read", observedAt: now() };
       }
       // An empty list from an address that can't say which machine it is isn't this registration's verified empty list.
-      if (host.hostId && empty && !identity) return { ...base, read: "ok", complete: false, why: "partial_read", observedAt: now() };
+      if (empty && !identity) return { ...base, read: "ok", complete: false, why: "partial_read", observedAt: now() };
       return { ...base, origin: host.hostId ?? identity, read: found.read, complete: found.complete, why: found.why,
         observedAt: now(), ...(found.rigs ? { rigs: found.rigs } : {}) };
     });
