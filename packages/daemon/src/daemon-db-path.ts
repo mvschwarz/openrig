@@ -141,15 +141,21 @@ export async function daemonDatabaseWarnings(dbPath: string, home: string, selec
           unknown = `${listener} ${(error as { name?: unknown }).name === "TimeoutError" ? "didn't answer within 500 ms" : "didn't answer"}`;
           continue;
         }
-        if (!response.ok) continue;
-        let health: { pid?: unknown };
-        try {
-          health = await response.json() as { pid?: unknown };
-        } catch (error) {
-          unknown = `${listener} ${(error as { name?: unknown }).name === "TimeoutError" ? "didn't finish answering within 500 ms" : "gave an answer that couldn't be read"}`;
-          continue;
+        let identifies: boolean;
+        if (response.ok) {
+          let health: { pid?: unknown };
+          try {
+            health = await response.json() as { pid?: unknown };
+          } catch (error) {
+            unknown = `${listener} ${(error as { name?: unknown }).name === "TimeoutError" ? "didn't finish answering within 500 ms" : "gave an answer that couldn't be read"}`;
+            continue;
+          }
+          identifies = health?.pid === pid;
+        } else {
+          // A daemon still starting answers 503 with its own pid. That identifies the holder; it doesn't make it ready.
+          identifies = await response.json().then((body) => { const starting = body as { pid?: unknown; status?: unknown }; return starting?.status === "starting" && starting.pid === pid; }, () => false);
         }
-        if (health?.pid !== pid) continue;
+        if (!identifies) continue;
         return { confirmed: `At startup: Another live daemon (pid ${pid}) had database ${db} open. Matching record ${recordPath}, modified ${modifiedAt}: recorded home ${resolveForContainment(candidate)} (current home unconfirmed). This daemon's OPENRIG_HOME is ${resolvedHome}.` };
       } catch { /* A stale or unreadable record is not a live-daemon claim. */ }
     }
