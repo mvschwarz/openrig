@@ -5,7 +5,8 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
 <!-- Moved verbatim from SKILL.md (main 261ff94a, lines 126-145, 146-217) when the skill was distilled into principles. "Step N" means SKILL.md's step N; "above" and "below" mean the same section as it stood there. -->
 
 - **Check first:** `rig --version`. If it prints a version, run `rig doctor`; when its `rig_login_shell` row warns, give
-  the person its Fix. Then go on to SKILL.md step 2; the plugin is offered after its handover (below).
+  the person its Fix. Then go on to SKILL.md step 2; the plugin is offered after its handover (below), except in Codex, where it
+  comes earlier, with the config writes.
 - **What it needs:** macOS or Linux, Node.js 22 or 24, tmux, and Claude Code or Codex signed in. Check only what's
   missing: `node --version`, `tmux -V`, `claude auth status` or `codex login status`.
 - **A check that needs the network** (`gh auth status`, a registry or other fetch) can fail falsely in a sandbox without
@@ -31,7 +32,9 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   after the handover, if no question from the operator is waiting then (SKILL.md step 2), in a message of its own: not
   in a list of optional extras, and not together with joining, registering or the operator's questions.** If a
   question you've already put to the person is open then, wait for their reply and relay it; then make the offer your
-  very next message, alone, ahead of any seat prompts that came in meanwhile, which you relay right after it. Never ask it before that handover, or in the same dialog as any other choice. A message that lists several choices,
+  very next message, alone, ahead of any seat prompts that came in meanwhile, which you relay right after it. Outside Codex, never ask it before that handover. In Codex it comes earlier, with the shared config writes before
+  Codex seats start, and at this point only if that moment passed without it (**Codex** below). Never ask it in the
+  same dialog as any other choice. A message that lists several choices,
   numbered or not, counts as one dialog, so the offer is the only choice in its message. If your app asks with a choice
   dialog, give it a dialog of its own and list installing it first, since a dialog marks its first option; the person
   can still say no.

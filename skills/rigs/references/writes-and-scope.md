@@ -43,8 +43,10 @@ then loses it.
 
 **When you are Codex, name the optional openrig plugin in that same message.** It's a separate choice, not one of the
 team's writes. Say:
-- what it adds: the team's questions and its result come into this conversation by themselves. Without it, nothing
-  wakes you between turns, so a question the team sends while they're away waits until they next write;
+- what it adds: the team's questions and its result come into this conversation. With a Codex whose `codex queue` has
+  `--resume` (0.171.0 does), they come in by themselves; an older Codex, such as 0.162.1, still holds them until
+  their next message here, so offer the upgrade with it. Without the plugin, nothing wakes you between turns, so a
+  question the team sends while they're away waits until they next write;
 - what it writes, in the same file: the `openrig-app` marketplace and the `openrig@openrig-app` entry (`enabled = true`),
   plus a copy of the plugin under `plugins/cache` in that Codex home. When Codex next starts this conversation, it asks
   them to trust the plugin's two hooks. It isn't the team's `openrig-core@openrig`;
@@ -56,8 +58,8 @@ this conversation?" A yes to the launch, to the team's writes or to `openrig-cor
 clearly answers it ("yes to both", "and the plugin too") counts, with no second confirmation. A bare "yes", or one that
 answers only the launch, doesn't: go on with the launch they approved, and ask about the plugin once more, alone, in
 your next message. Keep a no or a condition as they said it. If the config already has `[plugins."openrig@openrig-app"]`
-with `enabled = false`, it's off by their own choice: say so, and don't run the install, since `codex plugin add` turns
-it back on. Never add it without their answer, on a team or headless launch included. This placement is for Codex only:
+with `enabled = false`, it's off by their own choice: say so, and don't run the install unless they now ask for it.
+Before you run it then, say that `codex plugin add` turns that entry back on. Never add it without their answer, on a team or headless launch included. This placement is for Codex only:
 in Claude Code, the offer stays at its point in SKILL.md step 2.
 
 **Asked first, or kept inside: two different answers.** "Ask before you touch anything outside my project" is an
