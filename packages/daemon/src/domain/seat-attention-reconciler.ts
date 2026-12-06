@@ -38,11 +38,16 @@ function storedRotation(db: Database.Database, nodeId: string, expectedToken: st
   } catch { return null; }
 }
 
-/** The node's current stored conversation, as `storedRotation` reads it. */
-function storedResumeToken(db: Database.Database, nodeId: string): string | null {
+/** The node's current stored Codex conversation and the rotation recorded with it, read from one row. `null` when the node
+ *  has no stored conversation (no row, or a NULL token: an empty string is a stored value and a record); `"unreadable"`
+ *  when the row cannot be read. */
+function storedCodexRecord(db: Database.Database, nodeId: string): { token: string; rotation: ClaudeResumeRotation | null } | null | "unreadable" {
   try {
-    return (db.prepare("SELECT resume_token FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId) as { resume_token: string | null } | undefined)?.resume_token ?? null;
-  } catch { return null; }
+    const row = db.prepare(
+      `SELECT ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1`,
+    ).get(nodeId) as Parameters<typeof claudeResumeRotation>[0] | undefined;
+    return row && row.resume_token !== null && row.resume_token !== undefined ? { token: row.resume_token, rotation: codexResumeRotation(row) } : null;
+  } catch { return "unreadable"; }
 }
 
 /** Data from a pane, a process or the seat's record is printed with control characters replaced, so it cannot move the
@@ -169,6 +174,14 @@ export async function rebindAndVerifyPaneIdentity(input: {
   /** Selected-history restore fences its exact launched binding after awaited observations. */
   assertCurrent?: () => boolean;
 }): Promise<PaneIdentityReconcileResult> {
+  // The ordinary Codex check proves a process against the stored conversation the caller read. The stored record is read
+  // here, before the check waits on anything, so that what the check started from, and the rotation its proof uses, are
+  // fixed before any await: a /clear, an operator's token write or a new session row during the waits below is then a
+  // change from this record. `undefined`: a caller without an expected token (it skips both record reads), an exact-resume
+  // caller (which passes its own token and rotation) or a runtime other than Codex; the final comparison does not apply to
+  // those. Otherwise the record, `null` (no stored conversation), or `"unreadable"`.
+  const entryRecord = input.runtime === "codex" && !input.requireExactResumeLineage && input.expectedResumeToken
+    ? storedCodexRecord(input.db, input.nodeId) : undefined;
   const now = () => (input.now ?? (() => new Date()))().toISOString();
   let observedAt: string;
   const identityStore = new SeatIdentityStore(input.db);
@@ -304,8 +317,11 @@ export async function rebindAndVerifyPaneIdentity(input: {
     // A shell/Node label describes the wrapper, not the native occupant.
     runtimeMatch = "match";
     // The ordinary check accepts the stored Codex rotation, as the send guard does; an exact-resume caller passes its own.
+    // The ordinary check's rotation is the one read at entry and nothing read later: an empty or unreadable entry
+    // supplies none.
     const sampledRotation = !expectedResumeToken ? null
-      : input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken, "codex");
+      : input.requireExactResumeLineage ? input.resumeRotation ?? null
+      : entryRecord && entryRecord !== "unreadable" && entryRecord.token === expectedResumeToken ? entryRecord.rotation : null;
     const native = await verifyObservedNative(() => observeCodexPaneProcess({ target: pane.id, tmux: observationTmux,
       listProcesses, expectedToken: expectedResumeToken,
       requireResume: input.requireExactResumeLineage === true, requireArgv: true, rotation: sampledRotation }));
@@ -315,13 +331,15 @@ export async function rebindAndVerifyPaneIdentity(input: {
     // The proof rests on `expectedResumeToken` (the stored conversation the caller read) and on `sampledRotation`. A /clear
     // that moved the stored conversation or its rotation away from those, before or during the awaits, leaves a proof of a
     // record the seat no longer holds: publish nothing, as the periodic sweep drops a verdict it can no longer vouch for. The
-    // next check reads the new record. An exact-resume caller's token and rotation are its own, not the stored ones, and a
-    // seat with no stored conversation has no record to move.
-    const storedNow = !input.requireExactResumeLineage && expectedResumeToken ? storedResumeToken(input.db, input.nodeId) : null;
-    if (storedNow !== null && expectedResumeToken
-      && (storedNow !== expectedResumeToken
-        || JSON.stringify(storedRotation(input.db, input.nodeId, expectedResumeToken, "codex")) !== JSON.stringify(sampledRotation))) {
-      return { ok: false, reason: "tmux_unavailable", detail: "The seat's recorded conversation changed while the identity check ran; the check was dropped and nothing was published." };
+    // next check reads the new record. The check fails closed. With an expected token it publishes only when the record
+    // can be read again and its token and rotation are the ones the proof used, whatever the entry read found (a record, no
+    // record, or a failure). A caller without an expected token skips both record reads. An exact-resume caller's token
+    // and rotation are its own, not the stored ones.
+    if (entryRecord !== undefined) {
+      const stored = storedCodexRecord(input.db, input.nodeId);
+      const moved = stored === "unreadable" ? true
+        : stored === null || stored.token !== expectedResumeToken || JSON.stringify(stored.rotation) !== JSON.stringify(sampledRotation);
+      if (moved) return { ok: false, reason: "tmux_unavailable", detail: "The seat's recorded conversation changed while the identity check ran; the check was dropped and nothing was published." };
     }
     nativeIdentityChanged ||= !current.sameProcess;
     if (native?.panePid === pid && current.sameProcess) { lineageMatch = native.process; paneStartedAt = native.paneStartedAt; }

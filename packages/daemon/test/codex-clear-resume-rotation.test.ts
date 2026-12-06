@@ -3,7 +3,7 @@
 // daemon read, before the `/clear`, as the one running T1 (its process table, not an id the hook carries), and refuses
 // otherwise. Order follows the report: resume, `/clear`, the first send, then the sends after it.
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -51,6 +51,8 @@ function hookRows(parentPid: number): NativeProcessRow[] {
 function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; afterPaste?: () => Promise<unknown>; beforeKeys?: (call: number) => Promise<unknown>; beforePaste?: () => Promise<unknown>; boxShowsText?: boolean; staged?: boolean;
   /** An adapter without the delivery guard throws a caller callback's refusal instead of returning it. */ unguarded?: boolean;
   /** Runs on every pane listing (the call number, from 1), before it answers: where a test lands a /clear between a check's awaits. */ listPanesGate?: (call: number) => Promise<unknown>;
+  /** Runs on every pane PID read (the call number, from 1), before it answers. */ panePidGate?: (call: number) => Promise<unknown>;
+  /** Runs on every pane foreground-command read (the call number, from 1), before it answers. */ paneCommandGate?: (call: number) => Promise<unknown>;
   /** Keep the rows in this SQLite file instead of memory, so a test can close the handle and reopen the file. */ file?: string } = {}) {
   const db = opts.file ? createDb(opts.file) : createFullTestDb();
   if (opts.file) migrate(db, migrationsForFullTestDb);
@@ -81,12 +83,12 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
     keyWrites();
     return { ok: true as const };
   });
-  let paneListings = 0;
+  let paneListings = 0, panePidReads = 0, paneCommandReads = 0;
   const tmux = {
     hasSession: async () => true, probeSession: async () => ({ state: "present" as const }), sendText, sendKeys,
-    capturePaneContent: async () => (opts.boxShowsText && pasted ? "• Previous turn\n\n› next task\n\n  gpt-5.5 xhigh fast · ~/project\n  ? for shortcuts" : "idle prompt\n❯ "), getPanePid: async () => 1135,
+    capturePaneContent: async () => (opts.boxShowsText && pasted ? "• Previous turn\n\n› next task\n\n  gpt-5.5 xhigh fast · ~/project\n  ? for shortcuts" : "idle prompt\n❯ "), getPanePid: async () => { panePidReads += 1; await opts.panePidGate?.(panePidReads); return 1135; },
     listPanes: async () => { paneListings += 1; await opts.listPanesGate?.(paneListings); return [{ id: "%1" }]; },
-    getPaneCommand: async () => "bash",
+    getPaneCommand: async () => { paneCommandReads += 1; await opts.paneCommandGate?.(paneCommandReads); return "bash"; },
     lastClientActivity: async () => null,
   } as unknown as TmuxAdapter;
   const listProcesses = vi.fn(async () => rows());
@@ -129,6 +131,8 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
   const identity = (expectedResumeToken?: string) => rebindAndVerifyPaneIdentity({ db, sessionRegistry: registry, tmux, nodeId: node.id, sessionName: NAME, runtime: "codex",
     expectedResumeToken: expectedResumeToken ?? (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string }).resume_token,
     listProcesses });
+  /** The same check from a caller that holds no token for the seat. */
+  const tokenless = () => rebindAndVerifyPaneIdentity({ db, sessionRegistry: registry, tmux, nodeId: node.id, sessionName: NAME, runtime: "codex", listProcesses });
   /** What the check published: every verdict row, as stored. */
   const verdicts = () => JSON.stringify(db.prepare("SELECT * FROM seat_identity_verdicts").all());
   /** An exact-resume caller (a restart in place): its own token, no stored rotation read. */
@@ -146,7 +150,9 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
       stored: () => next.prepare("SELECT resume_token, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?").get(session.id) as
         { resume_token: string; resume_rotated_from: string | null; resume_rotated_process: string | null } };
   };
-  return { db, hook, resumeHook, resumed, send, transport, stored, sendText, sendKeys, keyWrites, listProcesses, adopt, relaunch, launchAnchor, identity, verdicts, exactIdentity, reopen };
+  /** A newer session row for the same seat, with no stored conversation: a fresh launch or handover. */
+  const newSessionRow = () => registry.registerSession(node.id, NAME);
+  return { db, hook, resumeHook, resumed, newSessionRow, tokenless, send, transport, stored, sendText, sendKeys, keyWrites, listProcesses, adopt, relaunch, launchAnchor, identity, verdicts, exactIdentity, reopen };
 }
 
 describe("a resumed Codex seat after /clear (#3484)", () => {
@@ -662,6 +668,236 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
         expect(result).toMatchObject(dropped);
         expect(verdicts()).toBe(before);
       } finally { db.close(); }
+    });
+
+    /** Makes the check's reads of the seat's stored conversation and rotation throw until the returned function is called. */
+    const failStoredReads = (db: { prepare: (sql: string) => unknown }, times = Infinity) => {
+      const real = db.prepare.bind(db);
+      let left = times;
+      db.prepare = ((sql: string) => { if (left > 0 && /resume_rotated_from[^]*FROM sessions WHERE node_id/.test(sql)) { left -= 1; throw new Error("injected read failure"); } return real(sql); }) as typeof db.prepare;
+      return () => { db.prepare = real as typeof db.prepare; };
+    };
+
+    // The starting record is read before the check's first await; each change below lands in one of the check's waits.
+    const restores: Array<() => void> = [];
+    afterEach(() => { while (restores.length) restores.pop()!(); });
+    const waits = ["the first pane listing", "the pane PID read", "the pane foreground command read", "the second pane listing"] as const;
+    const changes = {
+      "a NULL token": (t: { db: { prepare: (sql: string) => { run: () => unknown } } }) => { t.db.prepare("UPDATE sessions SET resume_token = NULL").run(); },
+      "an empty token": (t: { db: { prepare: (sql: string) => { run: () => unknown } } }) => { t.db.prepare("UPDATE sessions SET resume_token = ''").run(); },
+      // The record's row is not there when the check reads it again (every other read of the seat is left alone).
+      "a missing row": (t: { db: { prepare: (sql: string) => unknown } }) => {
+        const real = t.db.prepare.bind(t.db);
+        t.db.prepare = ((sql: string) => (/resume_rotated_from[^]*FROM sessions WHERE node_id/.test(sql) ? { get: () => undefined } : real(sql))) as typeof t.db.prepare;
+        restores.push(() => { t.db.prepare = real as typeof t.db.prepare; });
+      },
+      "a newer row with no token": (t: { newSessionRow: () => unknown }) => { t.newSessionRow(); },
+      // On a seat whose conversation was rotated by /clear: the same token on the operator's word, so the rotation stops standing.
+      "an operator's same-token write on a rotated seat": (t: { db: { prepare: (sql: string) => { get: () => unknown } } }) => {
+        const sessionId = (t.db.prepare("SELECT id FROM sessions").get() as { id: string }).id;
+        new SessionRegistry(t.db as never).updateResumeToken(sessionId, "codex_id", T2, "operator");
+      },
+    } as const;
+    for (const [changeName, change] of Object.entries(changes)) {
+      for (const [index, wait] of waits.entries()) {
+        it(`publishes no verdict when ${changeName} lands in ${wait}`, async () => {
+          const rows = [...paneRows(), ...hookRows(1205)];
+          // Counts the check's own waits from the moment the test arms it; the reads the first, unraced check made do not count.
+          let armed = false;
+          const seen = { list: 0, pid: 0, command: 0 };
+          let tools: ReturnType<typeof setup> | undefined;
+          const land = async (kind: number, call: number) => { if (kind === index && call === (kind === 3 ? 2 : 1)) await (change as (t: unknown) => unknown)(tools); };
+          tools = setup(() => rows, {
+            listPanesGate: async () => { if (!armed) return; seen.list += 1; await land(seen.list === 1 ? 0 : 3, seen.list === 1 ? 1 : seen.list); },
+            panePidGate: async () => { if (!armed) return; seen.pid += 1; await land(1, seen.pid); },
+            paneCommandGate: async () => { if (!armed) return; seen.command += 1; await land(2, seen.command); },
+          });
+          const rotated = changeName.includes("rotated seat");
+          try {
+            if (rotated) { tools.resumed(); await tools.hook(T2); }
+            expect(await tools.identity()).toMatchObject({ ok: true, nativeProcess: { pid: 1205 } });
+            const before = tools.verdicts();
+            armed = true;
+            const result = await tools.identity(rotated ? T2 : T1);
+            expect(result).toMatchObject(dropped);
+            expect(tools.verdicts()).toBe(before);
+          } finally { tools.db.close(); }
+        });
+      }
+    }
+
+    it("publishes no verdict when the stored conversation cannot be read again after the second pane listing", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      let during: (call: number) => Promise<unknown> = async () => {};
+      const { db, identity, verdicts } = setup(() => rows, { listPanesGate: (call) => during(call) });
+      let restore = () => {};
+      try {
+        expect(await identity()).toMatchObject({ ok: true, nativeProcess: { pid: 1205 } });
+        const before = verdicts();
+        during = lands(2, async () => { restore = failStoredReads(db); });
+        const result = await identity(T1);
+        restore();
+        expect(result).toMatchObject(dropped);
+        expect(verdicts()).toBe(before);
+      } finally { restore(); db.close(); }
+    });
+
+    it("publishes no verdict when the starting read fails and the record had moved before it could be read again", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      const { db, hook, identity, stored, verdicts } = setup(() => rows);
+      let restore = () => {};
+      try {
+        expect(await identity()).toMatchObject({ ok: true });
+        const before = verdicts();
+        await hook(T2);
+        expect(stored()).toMatchObject({ resume_token: T2 });
+        restore = failStoredReads(db, 1);
+        const result = await identity(T1);
+        restore();
+        expect(result).toMatchObject(dropped);
+        expect(verdicts()).toBe(before);
+      } finally { restore(); db.close(); }
+    });
+
+    // A check that started with no stored conversation, the caller having passed a token: the seat's latest row has no token
+    // at the start (a newer launch, or the token cleared), and one lands during the check.
+    for (const [index, wait] of waits.entries()) {
+      for (const [landed, token] of [["a different token", T2], ["a token that is not the caller's and not a rotation", "019aaaaa-0000-7000-8000-000000000002"]] as const) {
+        it(`publishes no verdict when ${landed} lands on a row that had none, in ${wait}`, async () => {
+          const rows = [...paneRows(), ...hookRows(1205)];
+          let armed = false;
+          const seen = { list: 0, pid: 0, command: 0 };
+          let tools: ReturnType<typeof setup> | undefined;
+          const land = async (kind: number, call: number) => {
+            if (kind === index && call === (kind === 3 ? 2 : 1)) tools!.db.prepare("UPDATE sessions SET resume_token = ?, resume_type = 'codex_id'").run(token);
+          };
+          tools = setup(() => rows, {
+            stored: null,
+            listPanesGate: async () => { if (!armed) return; seen.list += 1; await land(seen.list === 1 ? 0 : 3, seen.list === 1 ? 1 : seen.list); },
+            panePidGate: async () => { if (!armed) return; seen.pid += 1; await land(1, seen.pid); },
+            paneCommandGate: async () => { if (!armed) return; seen.command += 1; await land(2, seen.command); },
+          });
+          try {
+            const before = tools.verdicts();
+            armed = true;
+            const result = await tools.identity(T1);
+            expect(result).toMatchObject(dropped);
+            expect(tools.verdicts()).toBe(before);
+          } finally { tools.db.close(); }
+        });
+      }
+    }
+
+    it("still publishes when the caller's own token lands on a row that had none, during the check (as the published head did)", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      let during: (call: number) => Promise<unknown> = async () => {};
+      const { db, identity } = setup(() => rows, { stored: null, listPanesGate: (call) => during(call) });
+      try {
+        during = lands(2, async () => { db.prepare("UPDATE sessions SET resume_token = ?, resume_type = 'codex_id'").run(T1); });
+        expect(await identity(T1)).toMatchObject({ ok: true });
+      } finally { db.close(); }
+    });
+
+    it("still publishes when the stored token differs from the caller's at the start and becomes the caller's during the check (as the published head did)", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      let during: (call: number) => Promise<unknown> = async () => {};
+      const { db, identity } = setup(() => rows, { stored: T2, listPanesGate: (call) => during(call) });
+      try {
+        during = lands(2, async () => { db.prepare("UPDATE sessions SET resume_token = ?, resume_type = 'codex_id'").run(T1); });
+        expect(await identity(T1)).toMatchObject({ ok: true });
+      } finally { db.close(); }
+    });
+
+    it("discards a check whose caller passed a token when no stored conversation is found at the start or at the end", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      const { db, identity, verdicts } = setup(() => rows, { stored: null });
+      try {
+        const before = verdicts();
+        expect(await identity(T1)).toMatchObject(dropped);
+        expect(verdicts()).toBe(before);
+      } finally { db.close(); }
+    });
+
+    // The ordinary check's rotation is the one read at the start. A rotation that lands on an empty row during the check
+    // does not authorize a process that names the earlier conversation, whether it stays or goes.
+    for (const [index, wait] of waits.entries()) {
+      for (const afterwards of ["stays", "is gone again"] as const) {
+        it(`publishes no verdict for a process naming the earlier conversation when a rotation lands in ${wait} on a row that had none and ${afterwards}`, async () => {
+          const rows = [...paneRows(), ...hookRows(1205)];
+          let armed = false;
+          const seen = { list: 0, pid: 0, command: 0 };
+          let tools: ReturnType<typeof setup> | undefined;
+          const rotation = JSON.stringify({ pid: 1205, startedAt: STARTED });
+          const land = async (kind: number, call: number) => {
+            if (kind === index && call === (kind === 3 ? 2 : 1)) tools!.db.prepare("UPDATE sessions SET resume_token = ?, resume_type = 'codex_id', resume_provenance = 'hook', resume_rotated_from = ?, resume_rotated_process = ?").run(T2, T1, rotation);
+            if (afterwards === "is gone again" && kind === 3 && call === 2) tools!.db.prepare("UPDATE sessions SET resume_token = NULL, resume_provenance = NULL, resume_rotated_from = NULL, resume_rotated_process = NULL").run();
+          };
+          tools = setup(() => rows, {
+            stored: null,
+            listPanesGate: async () => { if (!armed) return; seen.list += 1; await land(seen.list === 1 ? 0 : 3, seen.list === 1 ? 1 : seen.list); },
+            panePidGate: async () => { if (!armed) return; seen.pid += 1; await land(1, seen.pid); },
+            paneCommandGate: async () => { if (!armed) return; seen.command += 1; await land(2, seen.command); },
+          });
+          try {
+            const before = tools.verdicts();
+            armed = true;
+            const result = await tools.identity(T2);
+            expect(result).toMatchObject(dropped);
+            expect(tools.verdicts()).toBe(before);
+          } finally { tools.db.close(); }
+        });
+      }
+    }
+
+    it("discards a check when a stored empty string stands in for the token throughout (the published head rejected it)", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      const { db, identity, verdicts } = setup(() => rows, { stored: null });
+      try {
+        db.prepare("UPDATE sessions SET resume_token = ''").run();
+        const before = verdicts();
+        expect(await identity(T1)).toMatchObject(dropped);
+        expect(verdicts()).toBe(before);
+      } finally { db.close(); }
+    });
+
+    // A caller with no token reads no record, as on the published head: the stored conversation it started from may change
+    // or go during the check and the check still publishes.
+    for (const [landed, sql] of [["a different token", "UPDATE sessions SET resume_token = '" + T2 + "'"], ["a NULL token", "UPDATE sessions SET resume_token = NULL"]] as const) {
+      it(`leaves a caller with no token as it was when a stored token becomes ${landed} during the check`, async () => {
+        const rows = [...paneRows([]), ...hookRows(1205)];
+        let during: (call: number) => Promise<unknown> = async () => {};
+        const { db, tokenless, verdicts } = setup(() => rows, { listPanesGate: (call) => during(call) });
+        try {
+          during = lands(2, async () => { db.prepare(sql).run(); });
+          expect(await tokenless()).toMatchObject({ ok: true });
+          expect(verdicts()).toContain("verified");
+        } finally { db.close(); }
+      });
+    }
+
+    it("leaves a caller with no token as it was when a token lands on a row that had none during the check", async () => {
+      const rows = [...paneRows([]), ...hookRows(1205)];
+      let during: (call: number) => Promise<unknown> = async () => {};
+      const { db, tokenless } = setup(() => rows, { stored: null, listPanesGate: (call) => during(call) });
+      try {
+        during = lands(2, async () => { db.prepare("UPDATE sessions SET resume_token = ?, resume_type = 'codex_id'").run(T2); });
+        expect((await tokenless()).ok).toBe(true);
+      } finally { db.close(); }
+    });
+
+    it("discards a check that started without a stored conversation when the record cannot be read at the end", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      let during: (call: number) => Promise<unknown> = async () => {};
+      const { db, identity, verdicts } = setup(() => rows, { stored: null, listPanesGate: (call) => during(call) });
+      let restore = () => {};
+      try {
+        const before = verdicts();
+        during = lands(2, async () => { restore = failStoredReads(db); });
+        const result = await identity(T1);
+        restore();
+        expect(result).toMatchObject(dropped);
+        expect(verdicts()).toBe(before);
+      } finally { restore(); db.close(); }
     });
 
     it("leaves an exact-resume caller's check as it was when the stored conversation moves meanwhile", async () => {
