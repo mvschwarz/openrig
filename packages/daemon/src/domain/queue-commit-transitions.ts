@@ -17,6 +17,15 @@ interface TransitionMatch {
   actorSession: string | null;
   identityProvenance: string | null;
   transitionNote: string | null;
+  originHostId: string | null;
+  originMintedAt: string | null;
+  originTransitionId: number | null;
+}
+
+/** Member addresses carry their rig after the first @, with an optional host after the second. */
+function participantRig(column: "source_session" | "destination_session"): string {
+  const rigAndHost = `substr(${column}, instr(${column}, '@') + 1)`;
+  return `instr(${column}, '@') > 1 AND substr(${rigAndHost}, 1, instr(${rigAndHost} || '@', '@') - 1) = @rig`;
 }
 
 /** Read one snapshot. Request text is diagnostic only. A note on any matching
@@ -44,8 +53,8 @@ export function listCommitTransitions(db: Database.Database, scope: QueueCommitS
           OR instr(coalesce(resolution, ''), @commit) > 0 AS names_commit
       FROM queue_items
       WHERE target_repo = @targetRepo
-        AND substr(source_session, -length(@suffix)) = @suffix
-        AND substr(destination_session, -length(@suffix)) = @suffix
+        AND ${participantRig("source_session")}
+        AND ${participantRig("destination_session")}
         AND EXISTS (
           SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN
             CASE WHEN json_type(tags) = 'array' THEN tags ELSE '[]' END ELSE '[]' END)
@@ -59,19 +68,28 @@ export function listCommitTransitions(db: Database.Database, scope: QueueCommitS
     SELECT q.qitem_id AS qitemId, q.source_session AS sourceSession,
       q.destination_session AS destinationSession, q.names_commit AS namesCommit,
       t.transition_id AS transitionId, t.actor_session AS actorSession,
-      t.identity_provenance AS identityProvenance, t.transition_note AS transitionNote
+      t.identity_provenance AS identityProvenance, t.transition_note AS transitionNote,
+      origin.origin_host_id AS originHostId, origin.origin_minted_at AS originMintedAt,
+      origin.origin_transition_id AS originTransitionId
     FROM scoped q LEFT JOIN matches t ON t.qitem_id = q.qitem_id
+    LEFT JOIN queue_transfer_transition_origins origin ON origin.transition_id = t.transition_id
     WHERE q.names_commit OR t.transition_id IS NOT NULL
     ORDER BY q.qitem_id, t.transition_id
     LIMIT @fetch
   `;
-  const bindings = { ...scope, suffix: `@${scope.rig}`, fetch: limit + 1 };
+  const bindings = { ...scope, fetch: limit + 1 };
   const rows = runSyncSite("queue.commit_transitions", () =>
     db.prepare<[typeof bindings], TransitionMatch>(sql).all(bindings));
   return {
     ...scope,
     limit,
     truncated: rows.length > limit,
-    matches: rows.slice(0, limit).map(row => ({ ...row, namesCommit: row.namesCommit === 1 })),
+    matches: rows.slice(0, limit).map(({ originHostId, originMintedAt, originTransitionId, ...row }) => ({
+      ...row,
+      namesCommit: row.namesCommit === 1,
+      ...(originHostId !== null && originMintedAt !== null && originTransitionId !== null
+        ? { importedFrom: { hostId: originHostId, mintedAt: originMintedAt, transitionId: originTransitionId } }
+        : {}),
+    })),
   };
 }

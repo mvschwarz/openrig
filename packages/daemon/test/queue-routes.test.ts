@@ -18,6 +18,8 @@ import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
 import { queueTransitionsArchiveSchema } from "../src/db/migrations/054_queue_transitions_archive.js";
 import { archiveIdentityProvenanceSchema } from "../src/db/migrations/082_archive_identity_provenance.js";
+import { missionControlActionsSchema } from "../src/db/migrations/037_mission_control_actions.js";
+import { queueTransferActivationSchema } from "../src/db/migrations/191_queue_transfer_activation.js";
 import { watchdogJobsSchema } from "../src/db/migrations/031_watchdog_jobs.js";
 import { inboxEntriesSchema } from "../src/db/migrations/026_inbox_entries.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
@@ -85,6 +87,8 @@ describe("queue routes", () => {
       queueItemSummarySchema,
       i3IdentityProvenanceSchema, // P21 §4 era-stamp column on the queue-spine stores (last: needs all 4 tables)
       archiveIdentityProvenanceSchema, // the archive carries the same column, which retention requires
+      missionControlActionsSchema,
+      queueTransferActivationSchema,
     ]);
     createWakeContractTable(db);
     bus = new EventBus(db);
@@ -124,12 +128,26 @@ describe("queue routes", () => {
         (transition_id, qitem_id, ts, state, transition_note, actor_session, identity_provenance, archived_at)
         VALUES (9000, 'archived-fail', '2026-12-06', 'done', ?, 'former@team', 'transport:v1', '2026-12-07')`)
         .run(note("FAIL", "\\u0061" + "a".repeat(39)));
+      db.exec(`INSERT INTO queue_transfer_ledger (
+        record_id, side, kind, transfer_id, archive_digest, origin_host_id, origin_minted_at,
+        destination_host_id, authorization_digest, mapping_digest, actor, recorded_at
+      ) VALUES ('activation', 'destination', 'activated', 'transfer', 'archive', 'origin', '2026-12-01',
+        'local', 'authorization', 'mapping', 'operator', '2026-12-06');
+      INSERT INTO queue_transfer_transition_origins
+        (transition_id, record_id, origin_transition_id, origin_host_id, origin_minted_at)
+        VALUES (9000, 'activation', 42, 'origin', '2026-12-01');`);
       add.run("not-a-match", "writer@other", "reviewer@other", '["review"]', commit, "app");
       live.run("not-a-match", note("FAIL"), "reviewer@other", "transport:v1");
       add.run("outside-author", "writer@other", "reviewer@team", '["review"]', commit, "app");
       live.run("outside-author", note("FAIL"), "reviewer@team", "transport:v1");
       add.run("outside-reviewer", "writer@team", "reviewer@other", '["review"]', commit, "app");
       live.run("outside-reviewer", note("FAIL"), "reviewer@other", "transport:v1");
+      add.run("other-rig-source", "writer@other@team", "reviewer@team", '["review"]', commit, "app");
+      live.run("other-rig-source", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("other-rig-destination", "writer@team", "reviewer@other@team", '["review"]', commit, "app");
+      live.run("other-rig-destination", note("FAIL"), "reviewer@other@team", "transport:v1");
+      add.run("host-qualified", "writer@team@remote", "reviewer@team@remote", '["review"]', commit, "app");
+      live.run("host-qualified", note("PASS"), "reviewer@team@remote", "transport:v1");
       add.run("other-repo", "writer@team", "reviewer@team", '["review"]', commit, "other");
       live.run("other-repo", note("FAIL"), "reviewer@team", "transport:v1");
       add.run("wrong-tag", "writer@team", "reviewer@team", '["review-extra"]', commit, "app");
@@ -144,14 +162,20 @@ describe("queue routes", () => {
     expect(full.status).toBe(200);
     const response = await full.json();
     expect(response).toMatchObject({ rig: "team", targetRepo: "app", tag: "review", commit, truncated: false });
-    expect(response.matches).toHaveLength(3);
+    expect(response.matches.map((match: { qitemId: string }) => match.qitemId)).toEqual([
+      "archived-fail", "host-qualified", "names-only", "review-pass",
+    ]);
     expect(response.matches).toEqual(expect.arrayContaining([
       expect.objectContaining({ qitemId: "review-pass", namesCommit: true, transitionNote: note("PASS") }),
       expect.objectContaining({ qitemId: "archived-fail", namesCommit: false, transitionId: 9000,
-        transitionNote: note("FAIL", "\\u0061" + "a".repeat(39)) }),
+        transitionNote: note("FAIL", "\\u0061" + "a".repeat(39)), identityProvenance: "transport:v1",
+        importedFrom: { hostId: "origin", mintedAt: "2026-12-01", transitionId: 42 } }),
+      expect.objectContaining({ qitemId: "host-qualified", actorSession: "reviewer@team@remote",
+        transitionNote: note("PASS") }),
       expect.objectContaining({ qitemId: "names-only", namesCommit: true, transitionNote: null }),
     ]));
-    const exact = await (await app.request(query + "&limit=3")).json();
+    expect(response.matches.at(-1)).not.toHaveProperty("importedFrom");
+    const exact = await (await app.request(query + "&limit=4")).json();
     expect(exact.truncated).toBe(false);
     expect(exact.matches).toEqual(response.matches);
     const truncated = await (await app.request(query + "&limit=2")).json();
