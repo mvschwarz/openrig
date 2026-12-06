@@ -882,7 +882,7 @@ export class RestoreOrchestrator {
     if (!await proven()) return false;
     const killed = await this.tmuxAdapter.killSession(shell.name, async () => {
       if (!await proven()) throw new Error("Codex startup shell changed before keep-alive could retire it");
-    });
+    }, { onlyPane: shell.pane });
     if (!killed.ok) return false;
     if (current()?.id === sessionId) this.sessionRegistry.updateStatus(sessionId, "detached");
     guard.rebindLifecycle(nodeId);

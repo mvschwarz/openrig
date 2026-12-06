@@ -1035,7 +1035,7 @@ describe("KeepAliveSupervisor (#2940)", () => {
     },
   );
 
-  it.skipIf(!nativeTmux).each(["single window", "second window", "second window before stop"] as const)(
+  it.skipIf(!nativeTmux).each(["single window", "second window", "second window before stop", "second window at kill", "split pane at kill"] as const)(
     "retires a staged Codex bootstrap timeout only when no other tmux window has a pane (%s)", async (kind) => {
     db.exec(outboxEntriesSchema.sql);
     db.exec(seatDeliveryGuardSchema.sql);
@@ -1043,7 +1043,11 @@ describe("KeepAliveSupervisor (#2940)", () => {
     const socket = join(root, "tmux");
     const name = "dev-driver@r01";
     const native = (...args: string[]) => execFileSync("tmux", ["-S", socket, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-    const tmux = new TmuxAdapter(execCommand, undefined, execArgvCommand, ["-S", socket]);
+    let beforeKill: (() => Promise<void>) | undefined;
+    const tmux = new TmuxAdapter(execCommand, undefined, async argv => {
+      if (argv.some(arg => arg.startsWith("kill-session -t "))) await beforeKill?.();
+      return execArgvCommand(argv);
+    }, ["-S", socket]);
     tmux.deliveryGuard = new SeatDeliveryGuard(db, target => resolveGuardTarget(db, target));
     try {
       native("-f", "/dev/null", "new-session", "-d", "-x", "50", "-y", "16", "-s", name, "-c", root,
@@ -1062,7 +1066,8 @@ describe("KeepAliveSupervisor (#2940)", () => {
       const { orchestrator } = realOrchestrator(async () => ({ ok: false }), { tmux });
       let neighbour: { pane: string; process: string } | undefined;
       const addNeighbour = async () => {
-        const pane = native("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", `${name}:`, "exec /bin/sleep 60").trim();
+        const command = kind === "split pane at kill" ? "split-window" : "new-window";
+        const pane = native(command, "-d", "-P", "-F", "#{pane_id}", "-t", `${name}:`, "exec /bin/sleep 60").trim();
         const readProcess = () => native("display-message", "-p", "-t", pane, "#{pane_pid}:#{pane_current_command}").trim();
         await vi.waitFor(() => expect(readProcess()).toMatch(/^\d+:sleep$/));
         neighbour = { pane, process: readProcess() };
@@ -1070,11 +1075,12 @@ describe("KeepAliveSupervisor (#2940)", () => {
       if (kind === "second window") await addNeighbour();
       if (kind === "second window before stop") {
         const stop = tmux.killSession.bind(tmux);
-        vi.spyOn(tmux, "killSession").mockImplementation(async (target, beforeEffect) => {
+        vi.spyOn(tmux, "killSession").mockImplementation(async (target, beforeEffect, options) => {
           await addNeighbour();
-          return stop(target, beforeEffect);
+          return stop(target, beforeEffect, options);
         });
       }
+      if (kind === "second window at kill" || kind === "split pane at kill") beforeKill = addNeighbour;
       const retired = await orchestrator.retireFailedCodexStartup(rigId, nodeId, fallenId, () => true);
       if (kind === "single window") {
         expect(retired).toBe(true);
