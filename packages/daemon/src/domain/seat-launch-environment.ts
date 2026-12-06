@@ -199,15 +199,22 @@ async function readSeatSessionIdentity(tmux: Pick<TmuxAdapter, "getSessionEnv">,
   return { identity };
 }
 
+/** What one read of a seat's tmux session found for its token step: the session doesn't name the seat (`problem`), or it
+ *  couldn't be checked now (`unchecked`); null when it names the seat. */
+export type ClaudeTokenStepSessionRead = { problem: string } | { unchecked: true } | null;
+
 /** What one read of `session` finds when it would make a classic Claude launch leave the seat's token step out: the session
  *  doesn't name the seat. `command` makes the same check, and a kept-pane relaunch doesn't change the session's environment,
  *  so this can be read before anything is stopped; it's an observation at this read, and the launch checks again. Null when
- *  the session names the seat, and when it can't be read now (a later read may succeed). */
-export async function claudeTokenStepSessionProblem(tmux: Pick<TmuxAdapter, "getSessionEnv">, session: string, nodeId: string): Promise<string | null> {
+ *  the session names the seat. `unchecked` when it can't be read now (no tmux adapter, or the read failed), so the
+ *  relaunch's own launch decides; a later read may succeed. */
+export async function claudeTokenStepSessionProblem(tmux: Pick<TmuxAdapter, "getSessionEnv"> | undefined, session: string, nodeId: string):
+  Promise<ClaudeTokenStepSessionRead> {
+  if (!tmux) return { unchecked: true };
   try {
     const read = await readSeatSessionIdentity(tmux, session, nodeId);
-    return "problem" in read ? read.problem : null;
-  } catch { return null; }
+    return "problem" in read ? { problem: read.problem } : null;
+  } catch { return { unchecked: true }; }
 }
 
 export class SeatLaunchEnvironment {

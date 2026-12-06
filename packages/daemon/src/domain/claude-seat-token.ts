@@ -102,6 +102,14 @@ export function claudeSeatTokenStepForecastNotice(ref: ClaudeSeatTokenRef, probl
     + "otherwise receive, which may be another account. The launch checks again and reports what it did; a switch doesn't stop for this.";
 }
 
+/** What a switch says when it couldn't read the seat's tmux session before the relaunch: whether the token step applies is
+ *  left to the relaunch's launch, which checks and reports it. Worded like the forecast notice, with nothing read from the session. */
+export function claudeSeatTokenStepUncheckedNotice(ref: ClaudeSeatTokenRef): string {
+  return `This seat's Claude subscription token (${ref.label}): its tmux session couldn't be checked before the relaunch, so it isn't `
+    + "known yet whether the relaunch's launch can apply the token step. The launch checks and reports what it did; a switch doesn't "
+    + "stop for this.";
+}
+
 /** Why the token step fell back as Claude started: the file couldn't be read, or held nothing once its trailing newlines
  *  were dropped (the shell's command substitution drops them). */
 export function claudeSeatTokenStartProblem(ref: ClaudeSeatTokenRef): string {

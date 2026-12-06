@@ -1,5 +1,5 @@
 import { shellQuote } from "../../adapters/shell-quote.js";
-import { claudeSeatTokenFileProblem, claudeSeatTokenRefProblem, claudeSeatTokenStepForecastNotice, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown, type ClaudeSeatTokenRef } from "../claude-seat-token.js";
+import { claudeSeatTokenFileProblem, claudeSeatTokenRefProblem, claudeSeatTokenStepForecastNotice, claudeSeatTokenStepUncheckedNotice, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown, type ClaudeSeatTokenRef } from "../claude-seat-token.js";
 import type { ClaudeSwitchView, PrecheckReason, PrecheckResult } from "./provider-types.js";
 import type { ClaudeCredentialPrecedence, ClaudeSeatRelaunch, ProviderPrecheckInput, ProviderSwitchInput, ProviderSwitchResult, SeatSwitchReport } from "./provider-service.js";
 
@@ -45,10 +45,10 @@ export async function checkClaudeSeat(input: ProviderPrecheckInput, seat: Claude
   // A running seat is relaunched in its own pane, whose tmux session the relaunch reads for the seat's identity before it
   // stages the token step. The takeover doesn't change that session, so a missing or other seat's identity can be seen now,
   // before the seat's process is ended. It's what this read found, reported only: the switch goes ahead, and the launch
-  // checks again and reports what its token step did.
+  // checks again and reports what its token step did. A session that couldn't be read now is said too, so it doesn't read as fine.
   if (seat.running && ref && ref.kind !== "api-key" && tokenStepProblem) {
-    const problem = await tokenStepProblem(input.seat, seat.nodeId);
-    if (problem) claude.warnings = [claudeSeatTokenStepForecastNotice(ref, problem)];
+    const read = await tokenStepProblem(input.seat, seat.nodeId);
+    if (read) claude.warnings = ["problem" in read ? claudeSeatTokenStepForecastNotice(ref, read.problem) : claudeSeatTokenStepUncheckedNotice(ref)];
   }
   if (found.conflicts.length) {
     return refuse("credential_outranks_token", "Claude Code would use these instead, so nothing changed: "

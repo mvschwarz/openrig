@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { ProviderServiceImpl } from "../src/domain/provider/provider-service-impl.js";
-import { claudeSeatTokenFallbackNotice, claudeSeatTokenStepForecastNotice, claudeSeatTokenUnknownNotice, type ClaudeSeatTokenRef } from "../src/domain/claude-seat-token.js";
+import { claudeSeatTokenFallbackNotice, claudeSeatTokenStepForecastNotice, claudeSeatTokenStepUncheckedNotice, claudeSeatTokenUnknownNotice, type ClaudeSeatTokenRef } from "../src/domain/claude-seat-token.js";
 import type { CredentialPrecedence } from "../src/domain/claude-credential-precedence.js";
 import type { ClaudeSeatRelaunch } from "../src/domain/provider/provider-service.js";
 
@@ -46,7 +46,7 @@ function harness(opts: {
   // seat's effort read before the relaunch implies).
   selected?: { effort: string | null; source: "kept" | "seat_choice" | "saved" } | null;
   // Why the seat's pane session can't take its token step (null: it can); unset leaves the check unwired.
-  tokenStepProblem?: string | null;
+  tokenStepProblem?: string | null | { unchecked: true };
 } = {}) {
   const calls: string[] = [];
   let ref: ClaudeSeatTokenRef | null = opts.ref ?? null;
@@ -77,7 +77,8 @@ function harness(opts: {
     },
     ...(opts.effort === undefined ? {} : { effortChange: async (nodeId: string, pane: string) => { calls.push(`effort ${nodeId} ${pane}`); return opts.effort!; } }),
     ...(opts.tokenStepProblem === undefined ? {} : { tokenStepProblem: async (seat: string, nodeId: string) => {
-      calls.push(`token step ${seat} ${nodeId}`); return opts.tokenStepProblem!; } }),
+      calls.push(`token step ${seat} ${nodeId}`);
+      return typeof opts.tokenStepProblem === "string" ? { problem: opts.tokenStepProblem } : opts.tokenStepProblem!; } }),
     relaunchInPane: async (rigId, logicalId, snapshotId, o) => {
       calls.push(`relaunch ${rigId} ${logicalId} ${snapshotId} with ${ref ? ref.label : "no reference"}${o?.effort ? ` keeping effort ${o.effort}` : ""}`);
       const done = typeof opts.relaunch === "function" ? await opts.relaunch() : opts.relaunch ?? RESUMED;
@@ -489,6 +490,22 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     const h = harness({ tokenStepProblem: NO_IDENTITY, relaunch: { ok: true, status: "resumed", warnings: [fellBack] } });
     const r = await h.svc.switchAccount(to("work", file), h.seatRestart, h.claudeSeat);
     expect(r).toMatchObject({ outcome: "rebind_in_progress", seat: { tokenApplied: false, warnings: [fellBack] } });
+  });
+
+  it("a pane session that couldn't be checked is said at precheck, the switch still relaunches, and a resumed relaunch's report replaces it", async () => {
+    const file = tokenFile();
+    const unchecked = claudeSeatTokenStepUncheckedNotice({ label: "work", tokenFile: file });
+    const pre = harness({ tokenStepProblem: { unchecked: true } });
+    expect(await pre.svc.precheck({ seat: SEAT, toAccount: "work", tokenFile: file }, pre.seatRestart, pre.claudeSeat)).toMatchObject({
+      safe: true, claude: { label: "work", warnings: [unchecked] } });
+    expect(pre.ref()).toBeNull();
+    const kept = harness({ tokenStepProblem: { unchecked: true }, relaunch: { ok: false, effect: "unknown", code: "failed", message: "The pane couldn't be respawned." } });
+    expect(await kept.svc.switchAccount(to("work", file), kept.seatRestart, kept.claudeSeat))
+      .toMatchObject({ outcome: "unknown", seat: { loginChanged: true, warnings: [unchecked] } });
+    expect(kept.calls.filter((call) => call.startsWith("relaunch"))).toHaveLength(1);
+    const resumed = harness({ tokenStepProblem: { unchecked: true }, relaunch: { ok: true, status: "resumed", warnings: [] } });
+    expect(await resumed.svc.switchAccount(to("work", file), resumed.seatRestart, resumed.claudeSeat))
+      .toMatchObject({ outcome: "rebind_in_progress", seat: { tokenApplied: true, warnings: [] } });
   });
 
   it("reads no pane session for a seat that isn't relaunched now, an API key or the stored login, and says nothing when the session names the seat", async () => {

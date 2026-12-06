@@ -202,8 +202,8 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
       return guard ? guard.lifecycle([nodeId], fn) : fn();
     },
     tokenStepProblem: async (seat, nodeId) => {
+      // No tmux adapter reads as unchecked: the relaunch's own launch decides.
       const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
-      if (!tmux) return null;
       // The session the relaunch's launch reads: the seat's bound one, which is its own name.
       const bound = rigRepo.db.prepare("SELECT tmux_session FROM bindings WHERE node_id = ?").get(nodeId) as { tmux_session: string | null } | undefined;
       return claudeTokenStepSessionProblem(tmux, bound?.tmux_session ?? seat, nodeId);
