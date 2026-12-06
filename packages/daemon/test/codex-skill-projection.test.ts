@@ -18,15 +18,15 @@ const editedText = "# Operator edit\nKeep this local change.\n";
 // Execute the production planning block without constructing an instantiator,
 // opening a database or launching a seat. Unlike a copied resolver, this also
 // catches a wiring change that sends the wrong plan to the adapter.
-const instantiator = fs.readFileSync(new URL("../src/domain/rigspec-instantiator.ts", import.meta.url), "utf8");
-const start = instantiator.indexOf("    const planResult = planProjection({");
+const instantiator = fs.readFileSync(new URL("../src/domain/rigspec-instantiator.ts", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+const start = instantiator.indexOf("    try {\n      planResult = planProjection({");
 const end = instantiator.indexOf("    const resolvedFiles = this.buildResolvedStartupFiles(", start);
 if (start < 0 || end < start) throw new Error("Production projection planning block not found");
 const buildPlan = new Function(
   "planProjection", "claudeConflictTargetPath", "projectionConflictWarnings", "nodePath", "resourceDirectoryPath",
   "input", "configResult", "resolveResult", "projectionManifest", "launchResult", "canonicalSessionName", "adapter",
   "keptSkillWarnings", "earlyRejections", "claudeSkillTargetRoot", "codexSkillTargetRoot",
-  instantiator.slice(start, end) + "\nreturn planResult.plan;",
+  "let planResult;\n" + instantiator.slice(start, end) + "\nreturn planResult.plan;",
 );
 
 function fixture(target: "absent" | "identical" | "edited", runtime = "codex", force = false) {

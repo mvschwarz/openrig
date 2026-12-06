@@ -221,7 +221,7 @@ describe.skipIf(process.platform === "win32")("tmux argv and legacy shell string
   it("every run() call site hands tmux the same arguments on both paths", async () => {
     const calls = await driveEveryMethod();
     // Sites under a native-Windows guard (psmux terminal or win32 startup) cannot run on POSIX; the psmux suites cover them.
-    const nativeOnly = new Set([1850, 2058, 2091, 2094, 2130, 3234]);
+    const nativeOnly = new Set([1850, 2058, 2091, 2094, 2130, 3238]);
     expect([...new Set(calls.map((c) => c.site))].sort((x, y) => x - y)).toEqual(runSites().filter((site) => !nativeOnly.has(site)));
     const words = await shellWords(calls.map((c) => c.legacy));
     expect(words).toHaveLength(calls.length);
