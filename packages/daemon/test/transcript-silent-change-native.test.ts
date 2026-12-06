@@ -53,11 +53,11 @@ interface Seat {
   sweeps: Array<{ at: number; end: number; obs: string | null }>;
   // every rotation tick that ran (one still capturing is not a tick), with the transcript as the previous tick left it
   // calls: 1000-line captures started so far; lastCapture: rotation's own record of its last healthy capture
-  ticks: Array<{ at: number; file: string | null; failed: number; health: TranscriptIngestHealth; calls: number; lastCapture: number }>;
+  ticks: Array<{ at: number; file: string | null; failed: number; health: TranscriptIngestHealth; calls: number; lastCapture: number; captureEnd: number }>;
   done: () => Promise<void>;
 }
 
-async function seat(name: string, opts: { history: number; screen: string; listingDelayS?: number; rotationResultDelayMs?: number }): Promise<Seat> {
+async function seat(name: string, opts: { history: number; screen: string; listingDelayS?: number; rotationResultDelayMs?: number; noActivityHints?: boolean; fixedRotationOptions?: boolean }): Promise<Seat> {
   const socket = `silent-${name.replace(/\W/g, "")}-${process.pid}`;
   const root = mkdtempSync(join(tmpdir(), `silent-${name.replace(/\W/g, "")}-`));
   writeFileSync(join(root, "tmux.conf"), `set -g history-limit ${opts.history}\n`);
@@ -84,6 +84,7 @@ async function seat(name: string, opts: { history: number; screen: string; listi
       return out;
     } finally { if (listing) listings.live -= 1; }
   });
+  if (opts.noActivityHints) Object.defineProperty(adapter, "readAllSessionWindowActivity", { value: undefined });
   await run("new-session", "-d", "-s", name, "-x", "100", "-y", "20", "sh", "-c", `${opts.screen}; exec sleep 100000`);
   await wait(800);
   const db = createFullTestDb();
@@ -104,9 +105,9 @@ async function seat(name: string, opts: { history: number; screen: string; listi
   };
   const ropts = { lines: 1000, pollIntervalMs: 2000 };
   // A tick resolves its options right after its overlap guard, before it reads anything.
-  startTranscriptRotation(adapter, name, file, ropts, () => {
+  startTranscriptRotation(adapter, name, file, ropts, opts.fixedRotationOptions ? undefined : () => {
     ticks.push({ at: Date.now(), file: read(file), failed: rotationCalls.failed, health: store.getIngestHealth("r", name),
-      calls: rotationCalls.all, lastCapture: rotation.getLastCaptureAt(name) ?? 0 });
+      calls: rotationCalls.all, lastCapture: rotation.getLastCaptureAt(name) ?? 0, captureEnd: lastEnd.rotation });
     return ropts;
   });
   svc.start(db, 1000);
@@ -148,7 +149,7 @@ async function measure(s: Seat, label: string, act: () => Promise<unknown>) {
   const atT0 = { calls: s.rotationCalls.all, lastCapture: rotation.getLastCaptureAt(s.name) ?? 0 };
   const after = await truth(s);
   const [tick, sweep] = await Promise.all([nth(s.ticks, t0, TRANSCRIPT_TICKS), nth(s.sweeps, t0, 2)]);
-  const h = s.store.getIngestHealth("r", s.name), obs = s.svc.getStructuralActivity(s.name);
+  const obs = s.svc.getStructuralActivity(s.name);
   // What a miss looked like, for the failure message: which transcript the judged tick read, the rotation's failed
   // captures since the change, and how far apart the counted ticks started (a loaded host stretches them).
   const counted = s.ticks.filter((x) => x.at >= t0).slice(0, TRANSCRIPT_TICKS);
@@ -165,7 +166,7 @@ async function measure(s: Seat, label: string, act: () => Promise<unknown>) {
     transcriptAtTick: tick ? tick.file === after.full : null, verdictAtSweep: sweep ? sweep.obs === after.verdict : null,
     transcriptTicks: stepsUntil(s.ticks, t0, (x) => x.file === after.full), verdictSweeps: stepsUntil(s.sweeps, t0, (x) => x.obs === after.verdict),
     tickMs: tick && tick.at - t0, sweepMs: sweep && sweep.end - t0,
-    capturedAhead: Number(Boolean(h.lastCapturedAt && Date.parse(h.lastCapturedAt) > s.lastEnd.rotation + 500))
+    capturedAhead: Number(s.ticks.some((x) => x.lastCapture > 0 && x.lastCapture > x.captureEnd + 500))
       + Number(Boolean(obs && Date.parse(obs.observedAt) > s.lastEnd.structural + 500)) };
   record(row);
   return row;
@@ -205,6 +206,16 @@ const seats: Seat[] = [];
 afterAll(async () => { for (const s of seats) await s.done(); });
 
 describe.skipIf(!nativeAvailable).concurrent("silent text changes on an idle seat", () => {
+  it("keeps ingest live while consecutive successful rotation results are delayed", async () => {
+    const s = await seat("slow-health-s@r", { history: 2000, screen: PROMPT, rotationResultDelayMs: 4500, noActivityHints: true, fixedRotationOptions: true });
+    seats.push(s);
+    while (!s.lastEnd.rotation) await wait(50);
+    const firstRead = s.lastEnd.rotation;
+    while (Date.now() < firstRead + 10_200) await wait(50);
+    expect(s.rotationCalls.all).toBeGreaterThanOrEqual(2);
+    expect(s.store.getIngestHealth("r", s.name).state).toBe("live");
+  }, WAIT_MS + 40_000);
+
   it("does not timestamp a delayed rotation result after the real capture", async () => {
     const s = await seat("delayed-s@r", { history: 2000, screen: PROMPT, rotationResultDelayMs: 700 });
     seats.push(s);
