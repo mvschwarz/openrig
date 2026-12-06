@@ -209,13 +209,14 @@ function poolRows(spec: Pick<SeatPoolPlanSpec, "dispatchTag">, state: Pick<SeatP
 /**
  * #4502: the rows to the model the pool is about to move, inside its dispatch window: the pool's by its tag matching,
  * waiting less than `dispatch_after_s` plus `evaluationSeconds` (the job's next scheduled evaluation), and within what
- * the pool can take: its free agents, the agents being added under `max`, and its room under `max` while it can add
- * (`canAdd`), the oldest of its rows first. Under `drain` none is. Pure, as the plan; the caller reads the pool only
- * while it can dispatch at all.
+ * the pool can take, the oldest of its rows first: its free agents, the agents being added under `max` with no open row
+ * or held message of their own, and its room under `max` while it can add (`canAdd`). That room takes a row only when
+ * the cooldown after `lastStepAt` ends before the row's wait does: free agents and agents being added count during the
+ * cooldown. Under `drain` none is. Pure, as the plan; the caller reads the pool only while it can dispatch at all.
  */
 export function seatPoolDispatchWindow(
   spec: SeatPoolPlanSpec,
-  state: Pick<SeatPoolPlanState, "modelSession" | "agents" | "pending">,
+  state: Pick<SeatPoolPlanState, "modelSession" | "agents" | "pending" | "lastStepAt">,
   evaluationSeconds: number,
   canAdd: boolean,
   nowMs: number,
@@ -223,12 +224,18 @@ export function seatPoolDispatchWindow(
   const window = new Set<string>();
   if (spec.drain) return window;
   const aboveMax = seatPoolAboveMax(spec, state.agents);
-  const capacity = state.agents.filter((agent) => canReceive(spec, aboveMax, agent)).length
-    + state.agents.filter((agent) => agent.phase === "adding" && !aboveMax.has(agent.slotNumber)).length
-    + (canAdd ? seatPoolRoom(spec, state.agents) : 0);
-  for (const row of poolRows(spec, state).slice(0, capacity)) {
-    if (row.destination !== state.modelSession || !Number.isFinite(Date.parse(row.waitingSince))) continue;
-    if (!elapsed(row.waitingSince, spec.dispatchAfterSeconds + evaluationSeconds, nowMs)) window.add(row.qitemId);
+  const ready = state.agents.filter((agent) => canReceive(spec, aboveMax, agent)).length
+    + state.agents.filter((agent) => agent.phase === "adding" && agent.openRows === 0 && agent.heldCount === 0
+      && !aboveMax.has(agent.slotNumber)).length;
+  const capacity = ready + (canAdd ? seatPoolRoom(spec, state.agents) : 0);
+  // As the plan reads it: the cooldown runs from the latest step, and an unreadable time starts none.
+  const lastStepMs = state.lastStepAt === null ? Number.NaN : Date.parse(state.lastStepAt);
+  const addFromMs = Number.isFinite(lastStepMs) ? lastStepMs + spec.cooldownSeconds * 1000 : Number.NEGATIVE_INFINITY;
+  for (const [index, row] of poolRows(spec, state).slice(0, capacity).entries()) {
+    const waitingSinceMs = Date.parse(row.waitingSince);
+    if (row.destination !== state.modelSession || !Number.isFinite(waitingSinceMs)) continue;
+    const windowEndMs = waitingSinceMs + (spec.dispatchAfterSeconds + evaluationSeconds) * 1000;
+    if (nowMs < windowEndMs && (index < ready || addFromMs < windowEndMs)) window.add(row.qitemId);
   }
   return window;
 }

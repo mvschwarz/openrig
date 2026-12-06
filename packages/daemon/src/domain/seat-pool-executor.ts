@@ -527,7 +527,8 @@ export type SeatPoolDispatchWindowReads = SeatPoolStateReads & {
  * `intervalSeconds`, as its next scheduled evaluation). Only a pool that can dispatch counts: an active job whose model
  * is found, with a stored block and its rig not held by `rig.stopped`. A pool whose block was removed drains, and one
  * whose block can't be read holds: neither has a window. Its room under `max` counts only while it can add: no add
- * refusal from the model member and no failed add holding new numbers.
+ * refusal from the model member and no failed add holding new numbers. The latest drain step is read as the cycle reads
+ * it, so the room counts for a row only when the cooldown ends before that row's wait does.
  */
 export function readSeatPoolDispatchWindow(deps: SeatPoolDispatchWindowReads, sessionName: string, qitemIds: readonly string[]): Set<string> {
   const inWindow = new Set<string>();
@@ -541,7 +542,7 @@ export function readSeatPoolDispatchWindow(deps: SeatPoolDispatchWindowReads, se
     if (block.block !== "stored" || readSeatPoolHold(deps.db, found.rigId).stoppedSeq !== null) continue;
     if (block.spec.drain) continue;
     const slots = deps.slots.forModel(found.modelNodeId);
-    const read = readSeatPoolState(deps, found.model, slots);
+    const read = { ...readSeatPoolState(deps, found.model, slots), lastStepAt: lastDrainStep(slots) };
     const cadence = job.scanIntervalSeconds ?? job.intervalSeconds;
     const canAdd = addRefusal(deps, found.rigId, found.modelNodeId) === null && !slots.some(confirmedFailedAdd);
     for (const qitemId of seatPoolDispatchWindow(block.spec, read, cadence, canAdd, deps.now().getTime())) {

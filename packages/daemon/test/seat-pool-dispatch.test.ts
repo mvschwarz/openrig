@@ -1169,4 +1169,63 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
       w.db.close();
     }
   });
+
+  it("An agent being added that its own open row or held message occupies won't take the row: with max reached, the row reminds.", async () => {
+    // A comeback stays `adding` with its own row still assigned to it; once it runs, that row keeps it from receiving.
+    for (const occupy of ["own row", "held message"] as const) {
+      const w = poolWorld();
+      try {
+        const m = w.model({ ...SPEC, max: 1 });
+        const s1 = w.agent(m, 1, "adding", null);
+        w.jobFor(m);
+        const q = await w.row(m.session);
+        at(w, q, 10);
+        // empty, the agent being added still takes the row
+        expect(await remind(w, m), occupy).toEqual(LEFT_OUT(m));
+
+        if (occupy === "own row") await w.row(s1.session);
+        else w.holdMessage(s1, "held-for-s1");
+        expect(await remind(w, m), occupy).toMatchObject({ action: "send", named: [q] });
+      } finally {
+        w.db.close();
+      }
+    }
+  });
+
+  it("Room under max counts only when the cooldown lets an add happen before the row's wait ends; a free agent counts during the cooldown.", async () => {
+    // dispatch_after_s 60, the job's 60 s interval and a 600 s cooldown: a row 90 s old waits until it is 120 s old.
+    const cooling = async (drainedAfterRowSeconds: number) => {
+      const w = poolWorld();
+      const m = w.model({ ...SPEC, max: 2, cooldownSeconds: 600 });
+      const s1 = w.agent(m, 1, "drained", null);
+      const s2 = w.agent(m, 2, "live");
+      w.idle(s2);
+      const job = w.jobFor(m);
+      expect(job.scanIntervalSeconds ?? job.intervalSeconds).toBe(60);
+      const q = await w.row(m.session);
+      const drainedAt = new Date(Date.parse(w.queue.getById(q)!.tsCreated) + drainedAfterRowSeconds * 1000).toISOString();
+      w.db.prepare("UPDATE seat_pool_slots SET phase_changed_at = ? WHERE node_id = ?").run(drainedAt, s1.nodeId);
+      at(w, q, 90);
+      return { w, m, s2, q };
+    };
+
+    // the only slot drained 30 s ago: the cooldown ends 570 s from now, long after the row's wait
+    const late = await cooling(60);
+    try {
+      expect(await remind(late.w, late.m)).toEqual(LEFT_OUT(late.m));
+      late.w.working(late.s2);
+      expect(await remind(late.w, late.m)).toMatchObject({ action: "send", named: [late.q] });
+    } finally {
+      late.w.db.close();
+    }
+
+    // drained 590 s ago: the cooldown ends 10 s from now, before the row's wait does, so the room counts
+    const early = await cooling(-500);
+    try {
+      early.w.working(early.s2);
+      expect(await remind(early.w, early.m)).toEqual(LEFT_OUT(early.m));
+    } finally {
+      early.w.db.close();
+    }
+  });
 });
