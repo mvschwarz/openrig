@@ -4,13 +4,13 @@
 // request on the machine (/api/hosts/pair-decision). The token leaves the machine only on the first decided read of
 // /api/hosts/pair-request/:id, as today, and only those two pairing paths cross an attempt connection.
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Context, Hono, Next } from "hono";
 import { constantTimeEqual } from "../../middleware/auth-bearer-token.js";
-import { recordPairedToken, removePairedToken } from "./paired-token.js";
+import { pairedMarkerOf, pairedTokenFileOf, recordPairedToken } from "./paired-token.js";
 import { addHostEntry, replaceReversePairingCredential } from "./hosts-registry-writer.js";
-import { allRegistryEntries, loadHostRegistry, defaultHostRegistryPath, isReverseEntry } from "./hosts-registry-reader.js";
+import { allRegistryEntries, loadHostRegistry, defaultHostRegistryPath, isReverseEntry, RESERVED_HOST_IDS } from "./hosts-registry-reader.js";
 import type { ChannelWire, ReverseChannelHub } from "./reverse-channel.js";
 import { getOpenRigHome } from "../../openrig-compat.js";
 
@@ -31,15 +31,21 @@ export class ReverseAttempts {
   private now() { return (this.deps.now ?? Date.now)(); }
   private note(a: Attempt, what: string) { a.events.push({ at: new Date(this.now()).toISOString(), what }); }
   private home() { return (this.deps.home ?? getOpenRigHome)(); }
+  private tokenFile(hostId: string) { return join(this.home(), "secrets", `host-${hostId}.token`); }
+  /** A file at pairing's path that pairing didn't write (no marker naming its bytes): a person's, never overwritten. */
+  private foreignFile(hostId: string) { const f = this.tokenFile(hostId); return existsSync(f) && !pairedTokenFileOf({ id: hostId, bearer_file: f }, this.home()); }
 
   /** A new attempt for `hostId`: a fresh id, or one a machine that dials in already holds (pairing it again). */
   create(hostId: string, requester: string): Attempt {
-    if (!HOST_ID.test(hostId) || hostId === "local") throw new Error("a host id the registry takes (letters, digits, '.', '_', '-'; not 'local')");
+    if (!HOST_ID.test(hostId)) throw new Error("a host id the registry takes (letters, digits, '.', '_', '-')");
+    // The registry's reserved ids, refused here rather than after the person approved (the entry write would refuse them then).
+    if (RESERVED_HOST_IDS.has(hostId)) throw new Error(`'${hostId}' is a reserved host id (${[...RESERVED_HOST_IDS].sort().join(", ")}); choose another`);
     // Link attempts hold their own channels under 'attempt-<id>' in the same hub, so a machine's id can't start that way.
     if (hostId.startsWith("attempt-")) throw new Error("an id starting with 'attempt-' is kept for link attempts; choose another");
     const loaded = loadHostRegistry((this.deps.registryPath ?? defaultHostRegistryPath)());
     const taken = loaded.ok ? allRegistryEntries(loaded.registry).find((e) => e.id === hostId) : undefined;
     if (taken && !isReverseEntry(taken)) throw new Error(`'${hostId}' is already another machine's id here; choose another`);
+    if (!taken && this.foreignFile(hostId)) throw new Error(`a credential file pairing didn't write already exists at ${this.tokenFile(hostId)}; remove it or choose another id`);
     const id = randomBytes(16).toString("base64url");
     const a: Attempt = { id, hostId, requester: requester.slice(0, 128) || "another OpenRig machine", createdAt: this.now(), used: false, status: "waiting-for-machine", events: [] };
     this.note(a, taken ? "attempt created (pairing a machine that dials in again)" : "attempt created");
@@ -105,39 +111,43 @@ export class ReverseAttempts {
   }
 
   /** The token file and the reverse entry, as /pair/:id stores an http host's. A first pairing creates the file exclusively; pairing a
-   *  machine that dials in again replaces its file (written beside it, then renamed over), and only now, after its person approved. */
+   *  machine that dials in again replaces its file (written beside it, then renamed over), and only now, after its person approved. The
+   *  file, its ownership marker and the entry change together: any step that fails puts the previous file and marker back (none, for a
+   *  first pairing), so a failed attempt leaves the previous grant working and nothing half-written. A file at pairing's path that
+   *  pairing didn't write (a person's) is never overwritten. */
   private store(a: Attempt, token: string): void {
-    const dir = join(this.home(), "secrets"), file = join(dir, `host-${a.hostId}.token`);
+    const fail = (why: string) => { a.status = "failed"; a.why = why; this.note(a, why); };
+    const dir = join(this.home(), "secrets"), file = this.tokenFile(a.hostId), marker = pairedMarkerOf(file);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const registryPath = (this.deps.registryPath ?? defaultHostRegistryPath)();
     const loaded = loadHostRegistry(registryPath);
     const existing = loaded.ok ? allRegistryEntries(loaded.registry).find((e) => e.id === a.hostId) : undefined;
-    if (existing && !isReverseEntry(existing)) { a.status = "failed"; a.why = `'${a.hostId}' became another machine's id while waiting`; this.note(a, `entry refused: ${a.why}`); return; }
-    if (existing || existsSync(file)) {
-      const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-      writeFileSync(tmp, `${token}\n`, { mode: 0o600, flag: "wx" });
-      renameSync(tmp, file);
-      // The new grant is pairing's file now: its marker names these bytes, so Forget retires it (paired-token.ts). The old grant is
-      // already replaced, so a marker that can't be written is noted, never undone: Forget then leaves the file, the safe side.
-      try { recordPairedToken(file); } catch (err) { this.note(a, `the token file's ownership marker wasn't written (${(err as Error).message}); Forget will leave it`); }
-      if (existing) {
-        const changed = replaceReversePairingCredential(a.hostId, file, registryPath);
-        if (!changed.ok) { a.status = "failed"; a.why = changed.error; this.note(a, `entry refused: ${changed.error}`); return; }
-      } else {
-        const added = addHostEntry({ id: a.hostId, transport: "reverse", bearer_file: file, notes: `paired over an attempt connection ${new Date(this.now()).toISOString().slice(0, 10)}` }, registryPath);
-        if (!added.ok) { a.status = "failed"; a.why = added.error; this.note(a, `entry refused: ${added.error}`); return; }
-      }
-      a.status = "approved"; this.note(a, "token file replaced; the machine dials in with its new grant");
-      return;
-    }
-    writeFileSync(file, `${token}\n`, { mode: 0o600, flag: "wx" });
-    // Ownership, recorded as part of pairing (as /pair/:id does): without the marker the pairing isn't finished, and its own file goes.
-    try { recordPairedToken(file); } catch (err) {
-      rmSync(file, { force: true }); a.status = "failed"; a.why = `the token file's ownership marker couldn't be written: ${(err as Error).message}`; this.note(a, a.why); return;
-    }
-    const added = addHostEntry({ id: a.hostId, transport: "reverse", bearer_file: file, notes: `paired over an attempt connection ${new Date(this.now()).toISOString().slice(0, 10)}` }, registryPath);
-    if (!added.ok) { removePairedToken(file); a.status = "failed"; a.why = added.error; this.note(a, `entry refused: ${added.error}`); return; }
-    a.status = "approved"; this.note(a, "token file and reverse entry written");
+    if (existing && !isReverseEntry(existing)) return fail(`'${a.hostId}' became another machine's id while waiting`);
+    if (!existing && this.foreignFile(a.hostId)) return fail(`a credential file pairing didn't write appeared at ${file} while waiting; nothing was replaced`);
+    let before: Buffer | null = null, beforeMarker: Buffer | null = null;
+    try { before = existsSync(file) ? readFileSync(file) : null; beforeMarker = existsSync(marker) ? readFileSync(marker) : null; }
+    catch (err) { return fail(`the previous token file couldn't be read, so nothing was replaced: ${(err as Error).message}`); }
+    const restore = () => {
+      try {
+        if (before) { const t = `${file}.${randomBytes(4).toString("hex")}.restore`; writeFileSync(t, before, { mode: 0o600, flag: "wx" }); renameSync(t, file); }
+        else rmSync(file, { force: true });
+        if (beforeMarker) writeFileSync(marker, beforeMarker, { mode: 0o600 }); else rmSync(marker, { force: true });
+      } catch (err) { this.note(a, `the previous token file couldn't be put back (${(err as Error).message})`); }
+    };
+    try {
+      if (before) {
+        const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
+        try { writeFileSync(tmp, `${token}\n`, { mode: 0o600, flag: "wx" }); renameSync(tmp, file); }
+        catch (err) { rmSync(tmp, { force: true }); throw err; }   // the rename is atomic: the previous file is unchanged
+      } else writeFileSync(file, `${token}\n`, { mode: 0o600, flag: "wx" });
+    } catch (err) { return fail(`the token file couldn't be written: ${(err as Error).message}`); }
+    // Ownership, recorded as part of pairing (as /pair/:id does): without the marker the pairing isn't finished.
+    try { recordPairedToken(file); } catch (err) { restore(); return fail(`the token file's ownership marker couldn't be written: ${(err as Error).message}`); }
+    const changed = existing ? replaceReversePairingCredential(a.hostId, file, registryPath)
+      : addHostEntry({ id: a.hostId, transport: "reverse", bearer_file: file, notes: `paired over an attempt connection ${new Date(this.now()).toISOString().slice(0, 10)}` }, registryPath);
+    if (!changed.ok) { restore(); a.status = "failed"; a.why = changed.error; this.note(a, `entry refused: ${changed.error}`); return; }
+    a.status = "approved";
+    this.note(a, existing ? "token file replaced; the machine dials in with its new grant" : "token file and reverse entry written");
   }
 }
 
@@ -190,7 +200,7 @@ export interface AttemptDialResult { outcome: string; hostId?: string; code?: st
 
 /** Dials an attempt and serves the home's pair client from this machine's own daemon; resolves with the outcome (and, approved, the
  *  machine's id at the home). `onCode` hears the pairing code the person approves on this machine. */
-export function runAttemptDial(opts: { homeUrl: string; attempt: string; localUrl: string; signal?: AbortSignal; onEvent?: (e: string) => void; onCode?: (code: string) => void }): Promise<AttemptDialResult> {
+export function runAttemptDial(opts: { homeUrl: string; attempt: string; localUrl: string; signal?: AbortSignal; onEvent?: (e: string) => void; onCode?: (code: string) => void; deadlineMs?: number }): Promise<AttemptDialResult> {
   return new Promise((resolve) => {
     let ws: WebSocket;
     const result: AttemptDialResult = { outcome: "closed" };
@@ -198,10 +208,21 @@ export function runAttemptDial(opts: { homeUrl: string; attempt: string; localUr
       ws = new (WebSocket as unknown as new (u: string, i: object) => WebSocket)(`${opts.homeUrl.replace(/\/$/, "").replace(/^http/, "ws")}/api/reverse-channel/attempt/${encodeURIComponent(opts.attempt)}`, {});
     } catch { resolve({ outcome: "failed" }); return; }
     const send = (f: object) => { try { ws.send(JSON.stringify(f)); } catch { /* gone */ } };
+    // The home's word alone never links this machine: it's approved only when this machine's own daemon answered "approved" for the
+    // pairing request this attempt made (the answer passes through here). Otherwise the home could say approved with no approval on this
+    // machine, and this machine would start dialing it with its operator token.
+    let pairId: string | null = null, approvedHere = false;
+    // A home that goes silent never closes the socket: the attempt can't outlive its time at the home, so it ends here then too.
+    const deadline = setTimeout(() => { if (result.outcome === "closed") result.outcome = "expired"; opts.onEvent?.("the attempt's time ran out"); try { ws.close(); } catch { /* closing */ } resolve(result); }, opts.deadlineMs ?? ATTEMPT_TTL_MS + 30_000);
+    (deadline as { unref?: () => void }).unref?.();
     ws.onmessage = async (e) => {
       let f: Record<string, unknown>; try { f = JSON.parse(String(e.data)); } catch { return; }
       if (f.t === "ping") return send({ t: "pong" });
-      if (f.t === "attempt-done") { result.outcome = String(f.status); if (typeof f.hostId === "string") result.hostId = f.hostId; opts.onEvent?.(`attempt done: ${result.outcome}`); return; }
+      if (f.t === "attempt-done") {
+        const said = String(f.status);
+        if (said === "approved" && !approvedHere) { result.outcome = "failed"; delete result.hostId; opts.onEvent?.("the home said approved, but this machine didn't approve a pairing request in this attempt; nothing is saved"); return; }
+        result.outcome = said; if (said === "approved" && typeof f.hostId === "string") result.hostId = f.hostId; opts.onEvent?.(`attempt done: ${result.outcome}`); return;
+      }
       if (f.t !== "req") return;
       const method = String(f.method ?? "GET").toUpperCase(), path = String(f.path ?? "");
       if (!attemptAllows(method, path)) { opts.onEvent?.(`refused ${method} ${path}`); return send({ t: "res", id: f.id, status: 403, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "attempt_path_not_allowed" }) }); }
@@ -209,12 +230,15 @@ export function runAttemptDial(opts: { homeUrl: string; attempt: string; localUr
       try {
         const r = await fetch(`${opts.localUrl.replace(/\/$/, "")}${path}`, { method, headers: { "content-type": "application/json" }, ...(typeof f.body === "string" ? { body: f.body } : {}) });
         const body = await r.text();
-        if (method === "POST") { try { const code = (JSON.parse(body) as { code?: unknown }).code; if (typeof code === "string") { result.code = code; opts.onCode?.(code); } } catch { /* not JSON */ } }
+        if (method === "POST") { try { const j = JSON.parse(body) as { code?: unknown; pairId?: unknown }; if (typeof j.pairId === "string") { pairId = j.pairId; approvedHere = false; } if (typeof j.code === "string") { result.code = j.code; opts.onCode?.(j.code); } } catch { /* not JSON */ } }
+        if (method === "GET" && pairId && r.status === 200 && new URL(path, "http://machine.invalid").pathname === `/api/hosts/pair-request/${pairId}`) {
+          try { if ((JSON.parse(body) as { status?: unknown }).status === "approved") approvedHere = true; } catch { /* not JSON: not an approval */ }
+        }
         send({ t: "res", id: f.id, status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json" }, body });
       } catch { send({ t: "res-err", id: f.id, neverConnected: true }); }
     };
-    ws.onclose = () => resolve(result);
-    ws.onerror = () => resolve(result);
+    ws.onclose = () => { clearTimeout(deadline); resolve(result); };
+    ws.onerror = () => { clearTimeout(deadline); resolve(result); };
     opts.signal?.addEventListener("abort", () => { try { ws.close(); } catch { /* closing */ } }, { once: true });
   });
 }

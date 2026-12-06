@@ -25,7 +25,7 @@ import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
+import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
 import { headersFileOpenToOthers, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
@@ -1053,6 +1053,14 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         process.exitCode = 1;
         return;
       }
+      // The file's ownership marker, as the daemon's pairing writes it: without it, rig host remove leaves the file behind and pairing
+      // this id again refuses. A marker that can't be written undoes this pairing's own file, so nothing half-paired stays.
+      try { recordPairingTokenFile(tokenPath); } catch (err) {
+        rmSync(tokenPath, { force: true });
+        console.error(`pairing approved, but its token file's ownership marker couldn't be written (${(err as Error).message}). The token file (created by this request) was removed, so nothing persisted; pair again.`);
+        process.exitCode = 1;
+        return;
+      }
       const added = addHostEntry({
         id,
         transport: "http",
@@ -1062,6 +1070,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       });
       if (!added.ok) {
         rmSync(tokenPath, { force: true });
+        rmSync(`${tokenPath}.paired`, { force: true });
         console.error(`pairing approved but the registry write failed: ${added.error}. The token file (created by this request) was removed — nothing persisted.`);
         process.exitCode = 1;
         return;
@@ -1096,11 +1105,11 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean }) => {
       type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
-        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean };
+        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number };
       const client = new DaemonClient();
       const say = (st: State): string => {
         switch (st.state) {
-          case "connected": return `Linked to ${st.homeUrl} as '${st.hostId}': connected since ${st.since}.`;
+          case "connected": return `Linked to ${st.homeUrl} as '${st.hostId}': connected since ${st.since}.${st.bufferedBytes ? ` ${st.bufferedBytes} bytes are waiting to be sent.` : ""}`;
           case "connecting": return `Linked to ${st.homeUrl} as '${st.hostId}': connecting.`;
           case "waiting": return `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
           case "refused": return `The home machine (${st.homeUrl}) refused this machine's last dial (HTTP 401). If this machine was forgotten there or its operator token changed, link it again with a new attempt made on the home machine.`;

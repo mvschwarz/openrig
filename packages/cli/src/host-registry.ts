@@ -1,6 +1,6 @@
 import { readHostHeaders } from "@openrig/daemon/host-headers";
 import { existsSync, lstatSync, readFileSync, writeFileSync, renameSync, mkdirSync, rmSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { getDefaultOpenRigPath, getOpenRigHome } from "./openrig-compat.js";
@@ -725,6 +725,15 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
   const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
   if (writeError) return { ok: false, error: writeError };
   return { ok: true, path, entry, previous };
+}
+
+/** Record that `rig host pair` wrote this token file as it is now: its marker (<file>.paired) names the sha256 of its bytes, the
+ *  daemon's rule (paired-token.ts), so removing the host deletes the file and pairing it again starts clean. Throws when it can't be
+ *  written. */
+export function recordPairingTokenFile(tokenFile: string): void {
+  const marker = `${tokenFile}.paired`, tmp = `${marker}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, `${createHash("sha256").update(readFileSync(tokenFile)).digest("hex")}\n`, { mode: 0o600, flag: "wx" });
+  try { renameSync(tmp, marker); } catch (err) { rmSync(tmp, { force: true }); throw err; }
 }
 
 /** Remove ONE entry — only the registry entry; nothing else is touched. */
