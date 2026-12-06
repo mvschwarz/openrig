@@ -342,6 +342,8 @@ import { ProjectionManifestStore } from "./projection-manifest-store.js";
 import { StartupOrchestrator } from "./startup-orchestrator.js";
 import { NativePermissionStore } from "./native-permission-store.js";
 import { PodRepository } from "./pod-repository.js";
+import { ProviderAccountAssignmentsRepository } from "./provider/provider-account-assignments.js";
+import { ProviderAccountRefsRepository, type AccountRef } from "./provider/provider-account-refs.js";
 import type { RigSpec as PodRigSpec, RigSpecPod, RigSpecPodMember, SkillResource, StartupAction, StartupFile } from "./types.js";
 import type { RuntimeAdapter, NodeBinding, ResolvedStartupFile } from "./runtime-adapter.js";
 import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
@@ -621,7 +623,7 @@ export class PodRigInstantiator {
     // persistence CORE (createPod + create-node + edges + events, in one tx)
     // takes the already-parsed+validated spec so `expand` and the `add_member`
     // converge op compose it WITHOUT fabricating a synthetic rig spec.
-    return this.materializeValidatedSpec(rigSpec, rigRoot, preflight.warnings, opts);
+    return this.materializeValidatedSpec(rigSpec, rigRoot, preflight.warnings, { ...opts, materializeOnly: true });
   }
 
   /**
@@ -681,6 +683,34 @@ export class PodRigInstantiator {
     return this.materializeValidatedSpec(rigSpec, rigRoot, warnings, opts);
   }
 
+  /** A Claude seat added to a rig with a Claude account assignment starts on that account, not the default login: its
+   * first launch may already be handing it work. A token the member names itself wins, and so does a config dir its own
+   * `env:` names (an absolute CLAUDE_CONFIG_DIR is its own account, which the plan keeps as a seat override). Sets the
+   * token on each such member and returns the account it took, for recordStartedOnAccount. */
+  private takeRigClaudeAccount(rigId: string, rigSpec: PodRigSpec): Map<RigSpecPodMember, AccountRef> {
+    const taken = new Map<RigSpecPodMember, AccountRef>();
+    const members = rigSpec.pods.flatMap((pod) => pod.members).filter((member) => member.runtime === "claude-code" && member.claudeTokenRef === undefined
+      && !(member.env?.CLAUDE_CONFIG_DIR && nodePath.isAbsolute(member.env.CLAUDE_CONFIG_DIR)));
+    if (members.length === 0) return taken;
+    const assigned = new ProviderAccountAssignmentsRepository(this.db).intent(rigId, "claude");
+    const account = assigned ? new ProviderAccountRefsRepository(this.db).get("claude", assigned.label) : null;
+    if (!account?.file) return taken;
+    for (const member of members) {
+      member.claudeTokenRef = { label: account.label, tokenFile: account.file, ...(account.kind === "claude_api_key_file" ? { kind: "api-key" as const } : {}) };
+      taken.set(member, account);
+    }
+    return taken;
+  }
+
+  /** A seat that took its token from the rig's assignment is recorded as an apply records a seat it put on the account:
+   * the plan then reads it as following the assignment, and a later assignment to another account moves it too. */
+  private recordStartedOnAccount(rigId: string, nodeId: string, seat: string, account: AccountRef): void {
+    new ProviderAccountAssignmentsRepository(this.db).saveResult({ rigId, provider: "claude", nodeId, seat, label: account.label, kind: "unchanged",
+      detail: `started on ${account.label}`, recovery: null, activity: "unknown", at: new Date().toISOString(),
+      applied: { file: account.file, fileKind: account.kind === "claude_api_key_file" ? "api-key" : "token", codexHome: null, codexLogin: null,
+        account: { kind: account.kind, file: account.file, codexHome: null, login: null } } });
+  }
+
   /**
    * materialize CORE (OPR.0.3.3.24): the persistence body of materialize, taking
    * an already-parsed + validated + preflighted PodRigSpec. Creates pods +
@@ -702,6 +732,8 @@ export class PodRigInstantiator {
       /** S9: ordinary member growth targets this already-persisted pod. */
       existingPodNamespace?: string;
       recordCreated?: RecordCreated;
+      /** No session follows (`rig adopt` binds sessions already running on their own login). */
+      materializeOnly?: boolean;
     },
   ): Promise<MaterializeOutcome> {
     const persistedEvents: Array<ReturnType<EventBus["persistWithinTransaction"]>> = [];
@@ -717,6 +749,10 @@ export class PodRigInstantiator {
       }, rigSpec.name);
       if (!nameGuard.ok) return nameGuard;
     }
+
+    // Seats added to an existing rig (rig add, expand, grow) start on the rig's Claude account assignment. A
+    // materialize-only add (rig adopt) binds a process already running on whatever login it has, so it takes none.
+    const assignedAccounts = opts?.targetRigId && !opts.materializeOnly ? this.takeRigClaudeAccount(opts.targetRigId, rigSpec) : new Map<RigSpecPodMember, AccountRef>();
 
     try {
       let materializedRigId = opts?.targetRigId ?? "";
@@ -823,6 +859,8 @@ export class PodRigInstantiator {
             });
             opts?.recordCreated?.(materializedRigId, node.id);
             logicalIdToNodeId.set(qualifiedId, node.id);
+            const assignedAccount = assignedAccounts.get(member);
+            if (assignedAccount) this.recordStartedOnAccount(materializedRigId, node.id, deriveCanonicalSessionName(pod.id, member.id, currentRig.rig.name), assignedAccount);
             // Seam B R2: restart-stable provenance persists AT MATERIALIZE (a
             // materialized-but-never-launched seat must still restore its posture).
             // R2 HIGH-1: expansion into an EXISTING rig materializes through a SYNTHETIC
