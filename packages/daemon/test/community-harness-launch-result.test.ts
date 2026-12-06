@@ -56,7 +56,9 @@ describe("a community harness whose launcher reports its conversation", () => {
   ] as const)("still starts, with its identity unavailable and the reason named, when %s", async (_case, record, reason) => {
     const { app } = seat(record as never);
     const result = await app.launchHarness(binding, { name: "w@r" });
-    expect(result).toEqual({ ok: true, warnings: [expect.stringContaining(reason)] });
+    // Only a record not yet written may still come later (#4551): its attempt's file is kept for the seat.
+    expect(result).toEqual({ ok: true, warnings: [expect.stringContaining(reason)],
+      ...(record === undefined ? { launchResultFile: expect.stringMatching(/\.json$/) } : {}) });
     expect(result).toMatchObject({ warnings: [expect.stringContaining(`community harness "synth": its launch identity is unavailable`)] });
   });
 

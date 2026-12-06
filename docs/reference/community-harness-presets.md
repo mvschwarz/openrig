@@ -105,6 +105,11 @@ The seat still starts, with its identity **unavailable** and the reason named, w
 
 None of these means the conversation is gone.
 
+A record that wasn't written within the wait can still come later, for example from a harness that names its
+conversation only at its first prompt. The session keeps that attempt's path, and the refresh before a snapshot or a
+`rig down` reads a late record with the same checks, filling the seat's conversation only while it has none. A launch
+that replaced the seat's agent has its own attempt, so the earlier agent's record is never read for it.
+
 A reported id doesn't make the harness resumable on its own. Without `resume: true`, nothing resumes it: a restore
 stops and asks, as it did before (re-run it with `--fresh <seat>` only if you want a new conversation), and elsewhere a
 resume says it's unsupported, and a new conversation starts only where the caller allows a fresh start.
