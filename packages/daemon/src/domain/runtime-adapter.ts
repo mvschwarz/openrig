@@ -186,6 +186,11 @@ export type HarnessLaunchResult = {
   | { ok: false; error: string; recovery?: HarnessLaunchRecovery; evidence?: string; missingConversation?: true;
     /** With `recovery: "attention_required"`: the launch notes of the launch kept for attention, which still runs. */
     warnings?: string[];
+    /** With `recovery: "attention_required"`: the conversation identity the launch captured before it failed (a fresh or
+     *  forked thread whose composer could not be verified). The live conversation keeps running, so its identity is
+     *  recorded for resume and inspection. */
+    resumeToken?: string;
+    resumeType?: string;
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
     /** The native resume probe's code for the startup gate that stopped the launch (for example `hook_trust_gate`),
      *  when one did. Reporting only: it changes no recovery decision. */

@@ -679,7 +679,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const configPath = this.resolveCodexConfigPath(home);
       const before = this.fs.readFile(configPath);
       let content = before;
-      const hookManifest = JSON.parse(fs.readFileSync(nodePath.join(shipped, "hooks/codex.json"), "utf8"));
+      // The projected manifest is the one Codex loads on Windows, so its declarations are the ones granted.
+      const hookManifest = JSON.parse(platformPluginFile("openrig-core", "hooks/codex.json", fs.readFileSync(nodePath.join(shipped, "hooks/codex.json"), "utf8")));
       // P1: an event whose OpenRig activity hook the person turned off gets its plugin relay trusted and off.
       const off = this.openRigActivityEventsOff(configPath) ?? new Set<string>();
       const mirrors: Record<string, string> = {};
@@ -1606,7 +1607,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         };
       }
       const composer = await this.tmux.prepareWindowsCodexComposer?.(binding.tmuxSession!);
-      if (composer && !composer.ok) return { ok: false, error: composer.message };
+      if (composer && !composer.ok) return { ok: false, error: composer.message, recovery: "attention_required", resumeToken: threadId, resumeType: "codex_id" };
       return { ok: true, resumeToken: threadId, resumeType: "codex_id", appliedLaunch, ...policyNotice };
     }
 
@@ -1635,7 +1636,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const verification = await this.verifyResumeLaunch(binding.tmuxSession, updatePrompt, { resumeToken: opts.resumeToken, ...this.ownHomeOpt(binding) });
       if (!verification.ok) return verification;
       const composer = await this.tmux.prepareWindowsCodexComposer?.(binding.tmuxSession!);
-      if (composer && !composer.ok) return { ok: false, error: composer.message };
+      if (composer && !composer.ok) return { ok: false, error: composer.message, recovery: "attention_required", resumeToken: opts.resumeToken, resumeType: "codex_id" };
       return { ok: true, resumeToken: opts.resumeToken, resumeType: "codex_id", appliedLaunch, ...policyNotice,
         ...(verification.resumedProcess ? { resumedProcess: verification.resumedProcess } : {}) };
     }
@@ -1644,7 +1645,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (updatePrompt.failure) return updatePrompt.failure;
     if (threadId) {
       const composer = await this.tmux.prepareWindowsCodexComposer?.(binding.tmuxSession!);
-      if (composer && !composer.ok) return { ok: false, error: composer.message };
+      if (composer && !composer.ok) return { ok: false, error: composer.message, recovery: "attention_required", resumeToken: threadId, resumeType: "codex_id" };
       return { ok: true, resumeToken: threadId, resumeType: "codex_id", appliedLaunch, ...policyNotice };
     }
 
