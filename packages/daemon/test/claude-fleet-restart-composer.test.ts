@@ -11,6 +11,7 @@ import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { fleetDeps } from "../src/routes/seat.js";
 
 const RULE = "─".repeat(80);
 const ACCEPT_EDITS = "  ⏵⏵ accept edits on (shift+tab to cycle)";
@@ -23,6 +24,9 @@ describe("the fleet's composer check under the lease (#3766 fleet)", () => {
   let transport: SessionTransport;
   let plain = "";
   let styled: string | null = null;
+  let activity: AgentActivityStore;
+  /** What the route reads from its context: the real transport and repositories. */
+  let context: Record<string, unknown>;
 
   beforeEach(() => {
     db = createFullTestDb();
@@ -36,8 +40,9 @@ describe("the fleet's composer check under the lease (#3766 fleet)", () => {
       capturePaneContent: async (_target: string, _lines: number, opts?: { escapeSequences?: boolean }) => opts?.escapeSequences ? styled ?? plain : plain,
       getPaneCommand: async () => null, getPanePid: async () => null,
     } as unknown as TmuxAdapter;
-    transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus,
-      agentActivityStore: new AgentActivityStore({ db, eventBus }) });
+    activity = new AgentActivityStore({ db, eventBus });
+    transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus, agentActivityStore: activity });
+    context = { rigRepo, sessionRegistry, eventBus, sessionTransport: transport };
     plain = ""; styled = null;
   });
   afterEach(() => db.close());
@@ -80,6 +85,24 @@ describe("the fleet's composer check under the lease (#3766 fleet)", () => {
     expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: false });
     plain = framed("❯ ");
     expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ empty: true, detail: "the input box reads empty" });
+  });
+
+  // PR #4488 review, round 5 (4816367521): a short reply streaming with Claude's status row hidden, above an empty box. On
+  // the pane alone this is the same screen as a finished reply, so it reads idle. What reads it busy is the running hook:
+  // the UserPromptSubmit hook is synchronous and is recorded before the prompt reaches the model, so before any reply row.
+  // The route's readiness under the lease is run here as it is, with the real classifier: no reading is mocked.
+  it("a reply streaming with its status hidden above an empty box: busy with the prompt's running hook; the pane alone reads idle", async () => {
+    plain = ["❯ check the build", "", "● The build is", "", RULE, "❯ ", RULE, ACCEPT_EDITS, ""].join("\n");
+    const readiness = fleetDeps({ get: (key: never) => context[key as string] }).readiness!;
+    // No hook: the pane alone can't tell this reply from a finished one (the limit, pinned).
+    expect(await transport.waitUntilIdle("worker@my-rig", 2_000, undefined, { singleObservation: true, readinessFromPaneOnly: true }))
+      .toMatchObject({ ok: true });
+    expect(await readiness("worker@my-rig", { paneOnly: true })).toEqual({ state: "idle", detail: "idle" });
+    // The prompt's UserPromptSubmit hook, recorded as the relay records it before Claude sends the prompt on.
+    activity.recordHookEvent({ runtime: "claude-code", sessionName: "worker@my-rig", hookEvent: "UserPromptSubmit",
+      occurredAt: new Date().toISOString() });
+    expect(await readiness("worker@my-rig", { paneOnly: true })).toMatchObject({ state: "running" });
+    expect(await readiness("worker@my-rig", { paneOnly: false })).toMatchObject({ state: "running" });
   });
 
   it("a box partly typed over a suggestion, no box, or no capture: not empty", async () => {
