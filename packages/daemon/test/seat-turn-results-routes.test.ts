@@ -223,7 +223,17 @@ it("counts consecutive failed turns separately but sends them as one failure epi
   expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
     state: "failed", counts: { failed: 2 }, history: { sampled: 2 },
   } }] } });
-});
+  });
+
+  it("ends the episode at a success only usage saw, between two live failures", async () => {
+    const { usage, post, notices } = fixture();
+    expect((await post(1, "error", "first-run", "2099-12-03T08:00:00.000Z", "live-first")).status).toBe(200);
+    expect(notices()).toHaveLength(1);
+    // The turn between the two failures succeeded, but only Pi's usage entry saw it.
+    expect((await usage("usage-stop", "2099-12-03T08:00:05.000Z", "stop")).status).toBe(200);
+    expect((await post(2, "error", "first-run", "2099-12-03T08:00:10.000Z", "live-second")).status).toBe(200);
+    expect(notices()).toHaveLength(2);
+  });
 
 it("ends a failure episode at a success: error, error, stop, error gives 3 counts and 2 notices", async () => {
   const { usage, post, health, notices } = fixture();

@@ -66,6 +66,20 @@ function episodeKeyOfRow(ordered: Row[], index: number, nodeId: string, generati
   return rowEpisodeKey(row, nodeId, generation);
 }
 
+/** Whether Pi's usage entries already show a successful turn after the last live report: a success
+ * seen only by usage ends the episode exactly like a live one, so the next live failure must open a
+ * fresh key instead of continuing the stored one across it. The read makes the same call for a
+ * success that arrives after the later failure was already stored.
+ */
+function usageSuccessSince(db: Database.Database, nodeId: string, generation: string, after: string): boolean {
+  if (!hasPiUsageEntriesTable(db)) return false;
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'sessions'").get()) return false;
+  return Boolean(db.prepare(`SELECT 1 FROM pi_usage_entries WHERE node_id = ? AND occupant_generation = ?
+    AND origin = 'own' AND kind = 'assistant'
+    AND seat_session = (SELECT session_name FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1)
+    AND entry_timestamp > ? AND stop_reason = 'stop' LIMIT 1`).get(nodeId, generation, nodeId, after));
+}
+
 export function recordTurnResult(db: Database.Database, report: Report): void {
   const { nodeId, generation, sequence: reporterSequence, source, at, marker, reporterId = "", entryId } = report;
   db.transaction(() => {
@@ -80,12 +94,16 @@ export function recordTurnResult(db: Database.Database, report: Report): void {
       WHERE node_id = ? AND generation = ? AND reporter_id = ?`).get(nodeId, generation, reporterId))) return;
     // Keep episode keys monotonic across reporters, including ones from before the migration.
     const sequence = Math.max((previous?.sequence ?? 0) + 1, reporterSequence);
-    // One episode ends only at a successful turn: a failure continues the open episode — consecutive failed
-    //  turns are one notice, whichever source observed them — and an entry id keys it by the turn's real
-    //  identity. A row with no id keeps the sequence-based continuation it always had.
+    // One episode ends only at a successful turn, whichever source observed it — consecutive failed
+    //  turns are one notice — and an entry id keys it by the turn's real identity. A success Pi's
+    //  usage entries saw but no live report carried also ends the run's episode, so a failure after
+    //  it opens a fresh key instead of continuing the stored one across that success. A row with
+    //  no id keeps the sequence-based continuation it always had.
     const episode = outcome === "succeeded" ? null
       : outcome === "failed"
-        ? previous?.episode ?? (entryId ? episodeKey(nodeId, generation, entryId) : sequence)
+        ? previous?.episode != null && !usageSuccessSince(db, nodeId, generation, previous.at)
+          ? previous.episode
+          : entryId ? episodeKey(nodeId, generation, entryId) : sequence
         : previous?.episode ?? null;
     db.prepare(`INSERT INTO seat_turn_results (node_id, generation, sequence, source, observed_at, marker, episode,
       reporter_id, reporter_sequence, entry_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -142,10 +160,14 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
   }
   rows = rows.filter(row => !row.entryId || keptByEntry.get(row.entryId) === row);
   let episode: number | null = null;
+  // A success from EITHER source ends the episode: a live failure stored before a usage-only
+  //  success was visible still carries the old key (recordTurnResult never saw the success), so
+  //  the first failure AFTER a success opens a fresh key instead of restoring it.
+  let afterSuccess = false;
   const ordered = [...rows].reverse();
   for (const [i, row] of ordered.entries()) {
     const outcome = classifyStopReason(row.marker);
-    if (outcome === "succeeded") episode = null;
+    if (outcome === "succeeded") { episode = null; afterSuccess = true; }
     // One failure EPISODE ends at a successful turn: every failed turn in the run — each counted
     //  separately, whichever source observed it — shares ONE key, so consecutive failures send one
     //  notice and the live report and a usage reconcile converge on the same key. The key is the
@@ -154,7 +176,13 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
     //  window evicting the run's first failure cannot re-key the episode. A usage-only row has
     //  nothing stored: it joins the open live episode of its run, so its arrival cannot move the
     //  key either; a run no live row ever reported keys off the usage row's own identity.
-    else if (outcome === "failed") episode ??= episodeKeyOfRow(ordered, i, nodeId, generation);
+    else if (outcome === "failed") {
+      const stored = episodeKeyOfRow(ordered, i, nodeId, generation);
+      // The fresh key after a success is the one recordTurnResult WOULD have stored had it seen
+      //  the success: this row's own entry id, else its sequence.
+      episode = afterSuccess ? (row.entryId ? episodeKey(nodeId, generation ?? "", row.entryId) : row.sequence) : episode ?? stored;
+      afterSuccess = false;
+    }
     else if (row.episode !== null && row === rows.at(-1)) episode = row.episode;
   }
   rows = rows.slice(0, LIMIT);

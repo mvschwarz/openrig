@@ -217,4 +217,40 @@ describe("recent turn results", () => {
     expect(after.episode).toBe(before.episode);
     expect(after).toMatchObject({ state: "failed", counts: { failed: 2 }, history: { sampled: 2 } });
   });
+
+  it("ends the episode at a usage-only success between two live failures", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    db.exec("CREATE TABLE sessions (id TEXT, node_id TEXT, session_name TEXT)");
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 1, source: "pi-rpc",
+      at: "2026-12-03T08:00:00.000Z", marker: "error", entryId: "live-first" });
+    const before = readTurnResults(db, "node", "first");
+    expect(before.episode).not.toBeNull();
+    // The turn between the two failures succeeded, but only Pi's usage entry saw it: the live
+    //  reporter never carried a success, so the stored episode would otherwise run across it.
+    usageEntry(db, "usage-stop", "2026-12-03T08:00:05.000Z", "stop");
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 2, source: "pi-rpc",
+      at: "2026-12-03T08:00:10.000Z", marker: "error", entryId: "live-second" });
+    const after = readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z");
+    expect(after).toMatchObject({ state: "failed", counts: { failed: 2, succeeded: 1 }, history: { sampled: 3 } });
+    expect(after.episode).not.toBe(before.episode);
+  });
+
+  it("ends the episode at a usage-only success that arrives after the later live failure", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    db.exec("CREATE TABLE sessions (id TEXT, node_id TEXT, session_name TEXT)");
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 1, source: "pi-rpc",
+      at: "2026-12-03T08:00:00.000Z", marker: "error", entryId: "live-first" });
+    // Production order: the later failure is stored before Pi's usage entry for the turn between
+    //  them lands. The stored episode still runs across the success; the read must end it.
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 2, source: "pi-rpc",
+      at: "2026-12-03T08:00:10.000Z", marker: "error", entryId: "live-second" });
+    const run = readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z");
+    expect(run.episode).not.toBeNull();
+    usageEntry(db, "usage-stop", "2026-12-03T08:00:05.000Z", "stop");
+    const after = readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z");
+    expect(after).toMatchObject({ state: "failed", counts: { failed: 2, succeeded: 1 }, history: { sampled: 3 } });
+    expect(after.episode).not.toBe(run.episode);
+  });
 });
