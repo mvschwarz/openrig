@@ -211,6 +211,13 @@ question can answer, and act, as if it still held the seat. Two rules close it:
   handover)`), so rows the packet lists as claimed come back unclaimed: the successor
   claims again the ones it continues. A claim with no generation recorded, such as one
   made before generation stamps were added, isn't released and stays in progress.
+- **Re-register the wakes the handover stopped.** It also stops the armed watchdog jobs the
+  retiring generation registered to wake this seat, so a stale reminder doesn't fire into the
+  successor's context. A stopped job stays stopped: the successor checks its active jobs
+  (`rig watchdog list --full`), then registers again the ones it still needs. Which jobs
+  stop, how to choose among the stopped ones, and how to register again a job that requires
+  another are in the "Across a restart or handover" section of
+  `docs/reference/keeping-a-watch.md` (installed: `$OPENRIG_HOME/reference/keeping-a-watch.md`).
 - **Verify identity across surfaces.** Canonical binding, provider history,
   process environment, queue identity and attached clients must agree. Correct a
   staged identity residue through the supported cutover/reconciliation path;
