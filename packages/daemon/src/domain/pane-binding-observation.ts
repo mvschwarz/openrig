@@ -10,13 +10,14 @@ export type PaneBindingObservation =
       detail: string;
     };
 
-/** Observe the sole pane of one tmux session without mutating either tmux or DB. */
+/** Observe the sole pane in the selected window or, with allWindows, the whole session. */
 export async function observeSolePane(
   tmux: Pick<TmuxAdapter, "listPanes">,
   sessionName: string,
+  options?: { allWindows?: boolean },
 ): Promise<PaneBindingObservation> {
   try {
-    const panes = await tmux.listPanes(sessionName);
+    const panes = options?.allWindows ? await tmux.listPanes(sessionName, true) : await tmux.listPanes(sessionName);
     if (panes.length === 1) return { ok: true, pane: panes[0]!.id };
     if (panes.length === 0) {
       return {

@@ -871,7 +871,8 @@ export class RestoreOrchestrator {
         && !stopBeforeStart(this.db, nodeId) && this.tmuxAdapter.stagedLaunchTypedLine(shell.name) === typedLine;
     };
     const proven = async () => {
-      const pane = await observeSolePane(this.tmuxAdapter, shell.name);
+      // The stop ends the whole session, so no other window may contain a pane.
+      const pane = await observeSolePane(this.tmuxAdapter, shell.name, { allWindows: true });
       if (!pane.ok || pane.pane !== shell.pane || this.tmuxAdapter.stagedLaunchUnread(shell.name)) return false;
       const screen = await this.tmuxAdapter.capturePaneContent(shell.pane, 20, { joinWrappedLines: true });
       const output = screen && outputAfterStagedLaunch(screen, typedLine);

@@ -1035,7 +1035,8 @@ describe("KeepAliveSupervisor (#2940)", () => {
     },
   );
 
-  it.skipIf(!nativeTmux)("retires a staged Codex bootstrap timeout through the real guarded tmux adapter", async () => {
+  it.skipIf(!nativeTmux).each(["single window", "second window", "second window before stop"] as const)(
+    "retires a staged Codex bootstrap timeout only when no other tmux window has a pane (%s)", async (kind) => {
     db.exec(outboxEntriesSchema.sql);
     db.exec(seatDeliveryGuardSchema.sql);
     const root = mkdtempSync(join(tmpdir(), "ka-"));
@@ -1059,9 +1060,33 @@ describe("KeepAliveSupervisor (#2940)", () => {
       sessionRegistry.updateStartupStatus(fallenId, "attention_required");
       eventBus.emit({ type: "node.startup_failed", rigId, nodeId, sessionId: fallenId, stage: "harness_launch", error: "Resume was unproven" });
       const { orchestrator } = realOrchestrator(async () => ({ ok: false }), { tmux });
-      expect(await orchestrator.retireFailedCodexStartup(rigId, nodeId, fallenId, () => true)).toBe(true);
-      expect(await tmux.hasSession(name)).toBe(false);
-      expect(latestStatus()).toBe("detached");
+      let neighbour: { pane: string; process: string } | undefined;
+      const addNeighbour = async () => {
+        const pane = native("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", `${name}:`, "exec /bin/sleep 60").trim();
+        const readProcess = () => native("display-message", "-p", "-t", pane, "#{pane_pid}:#{pane_current_command}").trim();
+        await vi.waitFor(() => expect(readProcess()).toMatch(/^\d+:sleep$/));
+        neighbour = { pane, process: readProcess() };
+      };
+      if (kind === "second window") await addNeighbour();
+      if (kind === "second window before stop") {
+        const stop = tmux.killSession.bind(tmux);
+        vi.spyOn(tmux, "killSession").mockImplementation(async (target, beforeEffect) => {
+          await addNeighbour();
+          return stop(target, beforeEffect);
+        });
+      }
+      const retired = await orchestrator.retireFailedCodexStartup(rigId, nodeId, fallenId, () => true);
+      if (kind === "single window") {
+        expect(retired).toBe(true);
+        expect(await tmux.hasSession(name)).toBe(false);
+        expect(latestStatus()).toBe("detached");
+      } else {
+        expect(retired).toBe(false);
+        if (!neighbour) throw new Error("The fixture did not start the neighbouring job");
+        expect(native("display-message", "-p", "-t", neighbour.pane, "#{pane_pid}:#{pane_current_command}").trim())
+          .toBe(neighbour.process);
+        expect(latestStatus()).toBe("running");
+      }
     } finally {
       try { native("kill-server"); } catch { /* The sole fixture pane may already be gone. */ }
       rmSync(root, { recursive: true, force: true });
