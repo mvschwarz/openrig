@@ -245,6 +245,21 @@ it("ends a failure episode at a success: error, error, stop, error gives 3 count
   } }] } });
 });
 
+it("sends one notice for a failure run longer than the display window", async () => {
+  const { post, health, notices } = fixture();
+  // The reviewer's repro at the notice level: 35 consecutive failures, each with its own entry id.
+  //  The 32-row display window evicts the run's first failures; the stored episode the read carries
+  //  must keep keying the SAME pending notice, so the whole run still owes exactly one.
+  const stamp = (i: number) => new Date(Date.parse("2099-12-03T08:00:00.000Z") + i * 1000).toISOString();
+  for (let i = 1; i <= 35; i++) {
+    expect((await post(i, "error", "first-run", stamp(i), `entry-${i}`)).status).toBe(200);
+  }
+  expect(notices()).toHaveLength(1);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "failed", counts: { failed: 32 }, history: { sampled: 32, limit: 32 },
+  } }] } });
+});
+
 it("shows that no notice was sent when no escalation owner is declared", async () => {
   const { post, health, notices } = fixture(false);
   expect((await post(1, "error")).status).toBe(200);

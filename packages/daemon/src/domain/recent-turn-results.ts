@@ -44,6 +44,28 @@ function rowEpisodeKey(row: Row, nodeId: string, generation: string | null): num
   return row.entryId ? episodeKey(nodeId, generation ?? "", row.entryId) : row.episode ?? row.sequence;
 }
 
+/**
+ * The episode key one failed row of the window carries. Live rows carry the episode recordTurnResult
+ * stored — a failure continues the episode the run's first failure opened, so every row of the run holds
+ * the SAME key — and the read reuses it instead of recomputing a key from whichever rows the window still
+ * shows: evicting the run's first failure leaves the key unchanged. A row with nothing stored (a legacy
+ * live row, or a usage-only one, which has no live path) falls back to its own identity.
+ */
+function episodeKeyOfRow(ordered: Row[], index: number, nodeId: string, generation: string | null): number {
+  const row = ordered[index];
+  if (row.source !== "pi-usage") return row.episode ?? rowEpisodeKey(row, nodeId, generation);
+  // A usage-only failure joins the open live episode of its run: the stored episode of the next live row
+  //  before any success — the run is the same one, so a usage row stamped before the run's first live
+  //  failure ADOPTS that key instead of moving it. A run no live row in the window ever reported keys
+  //  off the usage row's own entry id (the hash the live path would store for that turn), else its row id.
+  for (let j = index + 1; j < ordered.length; j++) {
+    const next = ordered[j];
+    if (classifyStopReason(next.marker) === "succeeded") break;
+    if (next.source !== "pi-usage" && next.episode !== null) return next.episode;
+  }
+  return rowEpisodeKey(row, nodeId, generation);
+}
+
 export function recordTurnResult(db: Database.Database, report: Report): void {
   const { nodeId, generation, sequence: reporterSequence, source, at, marker, reporterId = "", entryId } = report;
   db.transaction(() => {
@@ -120,14 +142,19 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
   }
   rows = rows.filter(row => !row.entryId || keptByEntry.get(row.entryId) === row);
   let episode: number | null = null;
-  for (const row of [...rows].reverse()) {
+  const ordered = [...rows].reverse();
+  for (const [i, row] of ordered.entries()) {
     const outcome = classifyStopReason(row.marker);
     if (outcome === "succeeded") episode = null;
     // One failure EPISODE ends at a successful turn: every failed turn in the run — each counted
-    //  separately, whichever source observed it — shares the FIRST failure's key, so consecutive failures
-    //  send one notice and the live report and a usage reconcile converge on the same key. A turn with no
-    //  id keeps the stored episode a retry chain shares (the sequence-based key it always had).
-    else if (outcome === "failed") episode ??= rowEpisodeKey(row, nodeId, generation);
+    //  separately, whichever source observed it — shares ONE key, so consecutive failures send one
+    //  notice and the live report and a usage reconcile converge on the same key. The key is the
+    //  episode recordTurnResult already STORED on the live rows (every failure of the run continues
+    //  the episode its first failure opened), carried as-is: it names the whole run, so the 32-row
+    //  window evicting the run's first failure cannot re-key the episode. A usage-only row has
+    //  nothing stored: it joins the open live episode of its run, so its arrival cannot move the
+    //  key either; a run no live row ever reported keys off the usage row's own identity.
+    else if (outcome === "failed") episode ??= episodeKeyOfRow(ordered, i, nodeId, generation);
     else if (row.episode !== null && row === rows.at(-1)) episode = row.episode;
   }
   rows = rows.slice(0, LIMIT);

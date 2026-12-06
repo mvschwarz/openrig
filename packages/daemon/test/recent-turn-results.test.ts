@@ -169,4 +169,52 @@ describe("recent turn results", () => {
     expect(reopened).toMatchObject({ state: "failed", counts: { failed: 4, succeeded: 1 }, history: { sampled: 5 } });
     expect(reopened.episode).not.toBe(run.episode);
   });
+
+  it("keeps one episode key for a failure run longer than the display window, with entry ids", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    // The reviewer's repro: 35 consecutive failures, each with its own entry id. The stored rows keep
+    //  ONE episode; the read must keep it too, instead of re-keying as the 32-row window evicts the
+    //  run's first failures (four different keys before the fix).
+    const stamp = (i: number) => new Date(Date.parse(at) + i * 1000).toISOString();
+    const episodes = new Set<number | null>();
+    for (let i = 1; i <= 35; i++) {
+      recordTurnResult(db, { nodeId: "node", generation: "first", sequence: i, source: "pi-rpc",
+        at: stamp(i), marker: "error", entryId: `entry-${i}` });
+      episodes.add(readTurnResults(db, "node", "first").episode);
+    }
+    expect(episodes.size).toBe(1);
+    expect(readTurnResults(db, "node", "first")).toMatchObject({
+      state: "failed", counts: { failed: 32 }, history: { sampled: 32, limit: 32 },
+    });
+  });
+
+  it("keeps one episode key for a failure run longer than the display window, without entry ids", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    const stamp = (i: number) => new Date(Date.parse(at) + i * 1000).toISOString();
+    const episodes = new Set<number | null>();
+    for (let i = 1; i <= 35; i++) {
+      recordTurnResult(db, { nodeId: "node", generation: "first", sequence: i, source: "pi-rpc",
+        at: stamp(i), marker: "error" });
+      episodes.add(readTurnResults(db, "node", "first").episode);
+    }
+    expect(episodes.size).toBe(1);
+  });
+
+  it("does not let a usage-only failure stamped before the run move the episode key", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    db.exec("CREATE TABLE sessions (id TEXT, node_id TEXT, session_name TEXT); INSERT INTO sessions VALUES ('1', 'node', 'seat')");
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 1, source: "pi-rpc",
+      at: "2026-12-03T08:00:05.000Z", marker: "error", entryId: "live-first" });
+    const before = readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z");
+    expect(before.episode).not.toBeNull();
+    // A usage-only row for a DIFFERENT turn, stamped before the run's first live failure: it joins the
+    //  open live episode instead of re-keying it, and both turns still count separately.
+    usageEntry(db, "usage-earlier", "2026-12-03T08:00:00.000Z", "error");
+    const after = readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z");
+    expect(after.episode).toBe(before.episode);
+    expect(after).toMatchObject({ state: "failed", counts: { failed: 2 }, history: { sampled: 2 } });
+  });
 });
