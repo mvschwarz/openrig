@@ -1341,6 +1341,39 @@ describe("RestoreOrchestrator", () => {
       expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining([resumes]));
     });
 
+    it.each([
+      { rotatedFrom: "before-clear", resumes: "after-clear" },
+      { rotatedFrom: null, resumes: "before-clear" },
+    ])("follows the same Codex session's recorded first-/clear rotation, and only that (rotated from $rotatedFrom) (#3484)", async ({ rotatedFrom, resumes }) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "codex" }],
+        edges: [], resumeType: "codex_id", resumeToken: "before-clear" });
+      snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const row = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(original.data.nodes[0]!.id) as { id: string };
+      sessionRegistry.updateResumeToken(row.id, "codex_id", "after-clear");
+      db.prepare("UPDATE sessions SET resume_rotated_from = ? WHERE id = ?").run(rotatedFrom, row.id);
+      sessionRegistry.markIntentionallyStopped(row.id);
+      const codex = mockCodexResume();
+      await createOrchestrator({ tmux: mockTmux(), codex, listProcesses: nativeLineage("codex", resumes) })
+        .launchSingleNode(original.rigId, "worker");
+      expect(vi.mocked(codex.resume).mock.calls[0]).toEqual(expect.arrayContaining([resumes]));
+    });
+
+    it("restores an explicitly selected historical snapshot's Codex conversation, not the one after a /clear (#3484)", async () => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "codex" }],
+        edges: [], resumeType: "codex_id", resumeToken: "before-clear" });
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const row = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(original.data.nodes[0]!.id) as { id: string };
+      sessionRegistry.updateResumeToken(row.id, "codex_id", "after-clear");
+      db.prepare("UPDATE sessions SET resume_rotated_from = ? WHERE id = ?").run("before-clear", row.id);
+      sessionRegistry.markIntentionallyStopped(row.id);
+      const codex = mockCodexResume();
+      await createOrchestrator({ tmux: mockTmux(), codex, listProcesses: nativeLineage("codex", "before-clear") })
+        .launchSingleNode(original.rigId, "worker", { snapshotId: periodic.id });
+      expect(vi.mocked(codex.resume).mock.calls).toHaveLength(1);
+      expect(vi.mocked(codex.resume).mock.calls[0]).toEqual(expect.arrayContaining(["before-clear"]));
+      expect(vi.mocked(codex.resume).mock.calls.flat()).not.toContain("after-clear");
+    });
+
     it.each(["fresh", "handover"] as const)("follows a %s successor whose own snapshot wasn't taken", async (kind) => {
       const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
         edges: [], resumeType: "claude_id", resumeToken: "predecessor" });
