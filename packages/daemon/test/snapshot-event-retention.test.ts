@@ -64,6 +64,27 @@ describe("event snapshots are kept by kind", () => {
     expect(repo.findLatestRestoreUsable("rig-1")?.id).toBe(ids[2]);
   });
 
+  // #4509 F2: a live pool attempt launches from the snapshot its basis names, so the prune keeps it until the attempt settles.
+  it("keeps a snapshot a live pool attempt names, until the attempt settles; an unreadable basis keeps everything", () => {
+    const rigRepo = new RigRepository(db);
+    const rig = rigRepo.createRig("pool-rig");
+    const model = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "codex" });
+    const ids = seed(rig.id, "runtime-switch", 12);
+    const slot = (state: string, basis: string) => db.prepare(
+      `INSERT OR REPLACE INTO seat_pool_slots (slot_id, model_node_id, slot_number, phase, phase_changed_at, attempt_id, attempt_kind,
+         attempt_state, attempt_basis, created_at) VALUES ('slot-1', ?, 1, 'adding', '2026-12-05 00:00:00', 'att-1', 'comeback', ?, ?, '2026-12-05 00:00:00')`,
+    ).run(model.id, state, basis);
+    slot("issued", "{");
+    expect(repo.pruneSnapshotsByKindKeepingUsable(rig.id, "runtime-switch", 10)).toBe(0);
+    slot("issued", JSON.stringify({ snapshotId: ids[0] }));
+    expect(repo.pruneSnapshotsByKindKeepingUsable(rig.id, "runtime-switch", 10)).toBe(1);
+    expect(repo.selectRestoreUsable(rig.id, ids[0]!)).toMatchObject({ ok: true });
+    expect(repo.selectRestoreUsable(rig.id, ids[1]!)).toMatchObject({ ok: false, code: "snapshot_not_found" });
+    slot("settled", JSON.stringify({ snapshotId: ids[0] }));
+    expect(repo.pruneSnapshotsByKindKeepingUsable(rig.id, "runtime-switch", 10)).toBe(1);
+    expect(repo.selectRestoreUsable(rig.id, ids[0]!)).toMatchObject({ ok: false, code: "snapshot_not_found" });
+  });
+
   it("an explicit choice of a pruned snapshot says it's gone; a kept one still restores", () => {
     const ids = seed("rig-1", "runtime-switch", 12);
     repo.pruneSnapshotsByKindKeepingUsable("rig-1", "runtime-switch", 10);
@@ -95,6 +116,30 @@ describe("event snapshots are kept by kind", () => {
       for (let i = 0; i < 12; i++) capture.captureSnapshot(rigId, "auto-periodic");
       expect(idsOf(rigId, "manual")).toHaveLength(12);
       expect(idsOf(rigId, "auto-periodic")).toHaveLength(12); // the periodic scheduler prunes these, not capture
+    });
+
+    // #4509 F1: a comeback picks the newest snapshot that holds the node with one running occupant. Ten later captures with
+    // the node present but its occupant gone are still restore-usable, and the prune keeps the one comeback still needs.
+    it("keeps the snapshot a pool comeback would pick when later captures have no running occupant", () => {
+      const registry = new SessionRegistry(db);
+      const node = new RigRepository(db).getRig(rigId)!.nodes[0]!;
+      const session = registry.registerSession(node.id, "worker@r01");
+      registry.updateStatus(session.id, "running");
+      const s0 = capture.captureSnapshot(rigId, "runtime-switch");
+      expect(repo.selectComebackSnapshot(rigId, node.id, node.logicalId).chosen?.id).toBe(s0.id);
+      registry.updateStatus(session.id, "exited");
+      for (let i = 0; i < 10; i++) capture.captureSnapshot(rigId, "runtime-switch");
+      const kept = idsOf(rigId, "runtime-switch");
+      expect(kept).toHaveLength(11);
+      expect(kept).toContain(s0.id);
+      expect(repo.selectComebackSnapshot(rigId, node.id, node.logicalId).chosen?.id).toBe(s0.id);
+      // Once a later capture holds a running occupant, comeback picks that one, and the next prune lets S0 go.
+      const next = registry.registerSession(node.id, "worker@r01");
+      registry.updateStatus(next.id, "running");
+      const s11 = capture.captureSnapshot(rigId, "runtime-switch");
+      expect(repo.selectComebackSnapshot(rigId, node.id, node.logicalId).chosen?.id).toBe(s11.id);
+      expect(idsOf(rigId, "runtime-switch")).not.toContain(s0.id);
+      expect(idsOf(rigId, "runtime-switch")).toHaveLength(10);
     });
 
     it("a prune that fails never costs the capture", () => {
