@@ -67,6 +67,13 @@ export function carriesDownSeatResumeSources(kind: string): boolean {
   return kind === "auto-periodic" || kind === "fresh-launch" || kind === "handover";
 }
 
+/** Snapshots taken at an event: a fresh launch, a handover commit, a runtime switch or a provider switch. Each is a whole rig
+ *  snapshot, so they're kept by kind as periodic ones are, or a busy team's database grows with every launch. */
+export const EVENT_SNAPSHOT_KINDS: ReadonlySet<string> = new Set(["fresh-launch", "handover", "runtime-switch", "provider-switch"]);
+/** The newest of each event kind kept per rig: a restore takes the newest usable snapshot, and the rest stay for an explicit
+ *  choice. The same as the periodic default (`snapshots.periodic.retention_keep`). */
+export const EVENT_SNAPSHOT_KEEP = 10;
+
 /** Snapshot ids each database has already found not restore-usable. A saved snapshot's data is never rewritten, and
  *  whether it parses and passes the structural check depends only on that data, so the answer can't change: the
  *  newest-first search skips these instead of reading and decoding them again on every call. */
@@ -327,6 +334,74 @@ export class SnapshotRepository {
         SELECT id FROM snapshots WHERE rig_id = ? AND kind = ?
         ORDER BY created_at DESC, rowid DESC LIMIT ?
       )`).run(rigId, kind, rigId, kind, effectiveKeep).changes;
+  }
+
+  /** Kind-scoped retention that never removes the kind's newest restore-usable snapshot: the newest `keepCount` rows of the
+   *  kind stay, and so does that one when every kept row is unusable. It also keeps what a consumer can still pick
+   *  (snapshotsStillNeeded): a pool comeback's source for each node, and any snapshot a live pool attempt names. When that
+   *  can't be told, it deletes nothing. Other kinds and other rigs are never touched. Returns how many were deleted. */
+  pruneSnapshotsByKindKeepingUsable(rigId: string, kind: string, keepCount: number): number {
+    const effectiveKeep = Math.max(1, keepCount);
+    const ids = (this.db.prepare("SELECT id FROM snapshots WHERE rig_id = ? AND kind = ? ORDER BY created_at DESC, rowid DESC")
+      .all(rigId, kind) as Array<{ id: string }>).map((row) => row.id);
+    if (ids.length <= effectiveKeep) return 0;
+    const keep = new Set(ids.slice(0, effectiveKeep));
+    const usable = (id: string) => { const row = this.rowById(id); return !!row && this.restoreUsableRow(row) !== null; };
+    if (!ids.slice(0, effectiveKeep).some(usable)) {
+      const older = ids.slice(effectiveKeep).find(usable);
+      if (older) keep.add(older);
+    }
+    const doomed = ids.filter((id) => !keep.has(id));
+    if (doomed.length === 0) return 0;
+    const needed = this.snapshotsStillNeeded(rigId, doomed);
+    if (needed === null) return 0;
+    const deletable = doomed.filter((id) => !needed.has(id));
+    return deletable.length === 0 ? 0
+      : this.db.prepare("DELETE FROM snapshots WHERE id IN (SELECT value FROM json_each(?))").run(JSON.stringify(deletable)).changes;
+  }
+
+  /**
+   * #4509: of the snapshots a prune would delete, the ones a consumer can still pick, or null when that can't be told
+   * (an unreadable attempt basis, a read that fails), so the caller keeps everything.
+   * - A live pool attempt (`reserved` or `issued`) launches from the snapshot its basis names.
+   * - A pool comeback (selectComebackSnapshot) picks, for each node, the newest snapshot of any kind that holds it with
+   *   exactly one running occupant, and stops at a capture whose recorded occupants conflict. Whatever it stops at for a
+   *   node a doomed snapshot holds is kept, so deleting the rest changes no node's choice.
+   */
+  private snapshotsStillNeeded(rigId: string, doomed: readonly string[]): Set<string> | null {
+    const doomedIds = new Set(doomed);
+    const needed = new Set<string>();
+    try {
+      const hasSlots = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'seat_pool_slots'").get() !== undefined;
+      if (hasSlots) {
+        const bases = this.db.prepare(
+          "SELECT attempt_basis FROM seat_pool_slots WHERE attempt_state IN ('reserved', 'issued') AND attempt_basis IS NOT NULL",
+        ).all() as Array<{ attempt_basis: string }>;
+        for (const { attempt_basis } of bases) {
+          const basis = JSON.parse(attempt_basis) as { snapshotId?: unknown } | null;
+          if (basis && typeof basis.snapshotId === "string" && doomedIds.has(basis.snapshotId)) needed.add(basis.snapshotId);
+        }
+      }
+      const nodes = new Map<string, { nodeId: string; logicalId: string }>();
+      for (const id of doomed) {
+        const row = this.rowById(id);
+        if (!row) continue;
+        let data: SnapshotData;
+        try { data = decodeStoredSnapshotData(row.data); } catch { continue; } // unreadable: comeback never picks it
+        if (!isRestoreUsableSnapshotData(data)) continue;
+        for (const node of resolveSnapshotRestoreTopology(data).intendedNodes) {
+          nodes.set(`${node.id}\u0000${node.logicalId}`, { nodeId: node.id, logicalId: node.logicalId });
+        }
+      }
+      for (const { nodeId, logicalId } of nodes.values()) {
+        const selection = this.selectComebackSnapshot(rigId, nodeId, logicalId);
+        const stop = selection.chosen?.id ?? selection.conflict?.snapshotId;
+        if (stop !== undefined && doomedIds.has(stop)) needed.add(stop);
+      }
+    } catch {
+      return null;
+    }
+    return needed;
   }
 
   private rowById(id: string): SnapshotRow | undefined {
