@@ -8,7 +8,7 @@ import { quietCustodyBackstop, quietHoldCustody } from "./quiet-hold-custody.js"
 import type Database from "better-sqlite3";
 import { cooperativeReadFile, readRowsCooperatively } from "./execution-candidate-reader.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:os";
 import type { EventBus, NotifyRegister } from "./event-bus.js";
 import { loadHumanRegistry, registeredPeople, resolveRegisteredHumanAddress, slackSubscriptionFor, withHumanAlertTag, type HumanFragment, type LoadResult } from "./gateway/human-registry.js";
@@ -943,9 +943,9 @@ export class QueueRepositoryError extends Error {
  *  that does not preallocate. */
 export function newQitemId(): string {
   const ts = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
-  const hex = Math.floor(Math.random() * 0xffffffff)
-    .toString(16)
-    .padStart(8, "0");
+  // The suffix is the row's identity, and a gate packet's id is preallocated before its row exists:
+  // mint it from a CSPRNG so a caller cannot guess or squat the next id. Same 8-hex shape as before.
+  const hex = randomBytes(4).toString("hex");
   return `qitem-${ts}-${hex}`;
 }
 
