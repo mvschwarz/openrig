@@ -2315,6 +2315,31 @@ describe("cross-host source close records the sender's provenance", () => {
           expect(records(entryOnly.origin)).toEqual([expect.objectContaining({ receiver: entryLabel("vps-b", "http://vps-b:7433") })]);
         });
 
+        // A declared id is checked by the registry (letters, digits, dot, dash, underscore) but has no length limit; a learned id has neither rule.
+        it.each([["a declared id of 201 characters", "x".repeat(201), "declared"], ["a learned id with a space", "host remote", "learned"]] as const)("%s is kept as a digest of the whole id: the retry is the recorded partial, nothing is forwarded", async (_label, hostId, source) => {
+          if (source === "learned") learnedBindings = { version: 1, bindings: { "vps-b": { hostId, observedUrl: "http://vps-b:7433" } } };
+          const registry = source === "declared" ? renamable(hostId) : renamable();
+          const { remote, origin, forwards, first } = await partialOnce({ oldTarget: true, registry });
+          expect(records(origin)).toEqual([expect.objectContaining({ receiver: `selfhash:${createHash("sha256").update(hostId).digest("hex")}` })]);
+          const sent = forwards();
+          const res = await handoff(origin, { ...MINE, body: "carried again" });
+          expect(res.status).toBe(409);
+          expect(await res.json()).toMatchObject({ error: "cross_host_handoff_partial", successor: first.successor });
+          expect(forwards()).toBe(sent);
+          expect(remoteRowCount(remote)).toBe(1);
+        });
+
+        it("a plain declared id that spells another id's digest is another receiver: the retry is forwarded", async () => {
+          const longId = "x".repeat(201);
+          const registry = renamable(longId);
+          const { origin, forwards } = await partialOnce({ oldTarget: true, registry });
+          // The entry now declares, as a plain id, the very text of the first receiver's digest.
+          rename(registry, "vps-b", createHash("sha256").update(longId).digest("hex"));
+          const sent = forwards();
+          await handoff(origin, { ...MINE, body: "carried again" });
+          expect(forwards()).toBe(sent + 1);
+        });
+
         it("the receiver's id declared: a rename changes nothing. The retry is the recorded partial, nothing is forwarded, one successor", async () => {
           const registry = renamable("host-remote");
           const { remote, origin, forwards, first } = await partialOnce({ oldTarget: true, registry });
@@ -2675,6 +2700,91 @@ describe("cross-host source close records the sender's provenance", () => {
           expect(earlier!.message).toContain("two receivers may each hold a successor");
         });
 
+        it("a late answer from the first receiver, after a handoff through the repointed entry closed the canceled row toward the same id, is recorded and warned about", async () => {
+          setSelfHostId("host-origin");
+          const receiverA = fullSchemaHarness(), receiverB = fullSchemaHarness();
+          const registry: HostRegistry = { hosts: [{ id: "vps-b", transport: "http", url: "http://vps-b:7433", bearer_env: "MH3B" }, REGISTRY.hosts[1]!] };
+          let afterCommit = async () => {};
+          const origin = fullSchemaHarness((async (url, init) => {
+            const target = new URL(String(url));
+            const receiver = target.hostname === "vps-b" ? receiverA : receiverB;
+            setSelfHostId("host-remote");
+            let response: Response;
+            try {
+              response = await receiver.app.request(target.pathname, init);
+            } finally {
+              setSelfHostId("host-origin");
+            }
+            await afterCommit();
+            return response;
+          }) as typeof fetch, registry);
+          await seedSource(origin.repo);
+          // While A's answer is out: the source is canceled, the entry is pointed at B, and a handoff through it closes the row.
+          let second: Response | undefined;
+          afterCommit = async () => {
+            afterCommit = async () => {};
+            setState(origin, "canceled");
+            registry.hosts[0] = { ...registry.hosts[0]!, url: "http://vps-c:7433" } as HostRegistry["hosts"][number];
+            second = await handoff(origin);
+          };
+
+          const first = await handoff(origin);
+
+          expect(second!.status).toBe(201);
+          expect(first.status).toBe(201);
+          const out = await first.json() as { created: { qitemId: string }; advisories?: Advisory[] };
+          expect([remoteRowCount(receiverA), remoteRowCount(receiverB)]).toEqual([1, 1]);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "handed-off" });
+          // The row is closed, so the record is read from its history: A's delivery, under A's address.
+          expect(recordTransitions(origin).map((t) => JSON.parse(t.transitionNote!.slice("cross-host-handoff-kept ".length))))
+            .toEqual([expect.objectContaining({ successor: out.created.qitemId, receiver: entryLabel("vps-b", "http://vps-b:7433") })]);
+          const warning = out.advisories?.find((a) => a.code === "successor_possible_duplicate");
+          expect(warning?.message).toContain("two receivers may each hold a successor");
+        });
+
+        it("the late answer's warning also names a delivery recorded for another seat in the same kept run", async () => {
+          setSelfHostId("host-origin");
+          const receiverA = fullSchemaHarness(), receiverB = fullSchemaHarness();
+          const registry: HostRegistry = { hosts: [{ id: "vps-b", transport: "http", url: "http://vps-b:7433", bearer_env: "MH3B" }, REGISTRY.hosts[1]!] };
+          const afterCommit: Array<() => Promise<void> | void> = [];
+          const origin = fullSchemaHarness((async (url, init) => {
+            const target = new URL(String(url));
+            const receiver = target.hostname === "vps-b" ? receiverA : receiverB;
+            setSelfHostId("host-remote");
+            let response: Response;
+            try {
+              response = await receiver.app.request(target.pathname, init);
+            } finally {
+              setSelfHostId("host-origin");
+            }
+            await afterCommit.shift()?.();
+            return response;
+          }) as typeof fetch, registry);
+          await seedSource(origin.repo);
+          let other: Response | undefined, second: Response | undefined;
+          // While A's answer is out: a handoff to another seat is canceled during its own forward (a record for that seat), then the entry
+          // is pointed at B and a handoff through it closes the row toward A's id.
+          afterCommit.push(async () => {
+            other = await handoff(origin, { ...MINE, toSession: "ops@rig-b" });
+            registry.hosts[0] = { ...registry.hosts[0]!, url: "http://vps-c:7433" } as HostRegistry["hosts"][number];
+            second = await handoff(origin);
+          });
+          afterCommit.push(() => { setState(origin, "canceled"); });
+
+          const first = await handoff(origin);
+
+          expect([other!.status, second!.status, first.status]).toEqual([409, 201, 201]);
+          const otherOut = await other!.json() as PartialAnswer;
+          const out = await first.json() as { created: { qitemId: string }; advisories?: Advisory[] };
+          expect(out.advisories?.map((a) => a.code)).toEqual(expect.arrayContaining(["successor_possible_duplicate", "earlier_handoff_not_completed"]));
+          expect(out.advisories?.find((a) => a.code === "earlier_handoff_not_completed")).toMatchObject({ successor: otherOut.successor, toSession: "ops@rig-b" });
+          // The row is closed now, and no state is claimed for a delivery its own transition doesn't show.
+          const otherAdvisory = out.advisories!.find((a) => a.code === "earlier_handoff_not_completed")!;
+          expect(otherAdvisory.message).toContain("qitem-source-1 is closed as handed-off now, and that delivery is recorded in its history.");
+          expect(otherAdvisory.message).not.toContain("read canceled");
+          expect(out.advisories?.some((a) => a.code === "earlier_handoff_not_completed" && a.successor === out.created.qitemId)).toBe(false);
+        });
+
         it("a single successor id a scrub wouldn't keep is held as a digest and is not reported as a duplicate of itself", async () => {
           let label: string | undefined;
           const { origin } = hosts(false, { answerAs: () => label, beforeAnswer: async () => { setState(origin, "canceled"); await scrub(origin); } });
@@ -2720,11 +2830,41 @@ describe("cross-host source close records the sender's provenance", () => {
           h.origin.repo.attachOutbox(new OutboxHandler(h.origin.db));
           await seedSource(h.origin.repo);
           onAnswer = async () => { setState(h.origin, "canceled"); await scrub(h.origin); };
-          const res = await handoff(h.origin, { ...MINE, ...to });
+          // Sent by a seat that doesn't hold the source, so the holder gets a notice.
+          const res = await handoff(h.origin, { ...MINE, ...to, fromSession: "orch@rig-a" });
           expect(res.status).toBe(409);
           expect(JSON.stringify(h.origin.repo.listTransitions("qitem-source-1"))).not.toContain("flatseat");
-          expect(JSON.stringify(holderNotices(h.origin))).not.toContain("flatseat");
+          expect(holderNotices(h.origin)).toEqual([expect.objectContaining({ destination: "worker@rig-a" })]);
+          expect(holderNotices(h.origin)[0]!.body).not.toContain("flatseat");
           expect(records(h.origin)).toEqual([expect.objectContaining({ toSession: expect.stringMatching(/^sha256:/) })]);
+        });
+
+        it("a failure to stage the holder's notice leaves the delivery recorded, and a retry doesn't close over the cancel", async () => {
+          let onAnswer = () => {};
+          const h = hosts(false, { beforeAnswer: () => onAnswer() });
+          // The notice's insert succeeds and the staging fails after it: only the savepoint removes the inserted notice.
+          const outbox = new OutboxHandler(h.origin.db);
+          const insert = outbox.record.bind(outbox);
+          outbox.record = ((entry: Parameters<OutboxHandler["record"]>[0]) => {
+            const written = insert(entry);
+            if (entry.outboxId.startsWith("wake-intent-claim-overridden-")) throw new Error("injected notice failure");
+            return written;
+          }) as OutboxHandler["record"];
+          h.origin.repo.attachOutbox(outbox);
+          await seedSource(h.origin.repo);
+          onAnswer = () => { setState(h.origin, "canceled"); onAnswer = () => {}; };
+          const res = await handoff(h.origin, { ...MINE, fromSession: "orch@rig-a" });
+
+          expect(res.status).toBe(409);
+          const out = await res.json() as PartialAnswer;
+          expect(out).toMatchObject({ error: "cross_host_handoff_partial", keptState: "canceled" });
+          expect(records(h.origin)).toEqual([expect.objectContaining({ successorId: out.successor })]);
+          expect(holderNotices(h.origin)).toEqual([]);
+          expect(h.origin.repo.getById("qitem-source-1")!.lastNudgeResult).toContain("injected notice failure");
+          const retry = await handoff(h.origin, { ...MINE, fromSession: "orch@rig-a" });
+          expect(retry.status).toBe(409);
+          expect(await retry.json()).toMatchObject({ error: "cross_host_handoff_partial", successor: out.successor });
+          expect(h.origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureTarget: null, handedOffTo: null });
         });
       });
 
@@ -2893,6 +3033,140 @@ describe("cross-host source close records the sender's provenance", () => {
         });
       });
 
+      describe("a holder's notice already claimed for sending when its row changes", () => {
+        /** A transport whose first send is admitted (its notificationCurrent check), then waits until the test releases it, then writes. At the
+         *  write every input route calls beforeWrite; the guarded route also checks the notification again (`recheckAtWrite`). */
+        const pausedTransport = (origin: { repo: QueueRepository; db: Database.Database }, opts: { recheckAtWrite?: boolean; holdOnRefusal?: boolean; pauseAfterWrite?: boolean } = {}) => {
+          const sent: string[] = [];
+          let release = () => {};
+          let calls = 0;
+          const refused = (error: string) => ({ ok: false, sent: false, inputPhase: "not_reached" as const, reason: "draft_wake_superseded", error });
+          origin.repo.attachTransport({ send: async (_session: string, text: string, sendOpts?: { notificationCurrent?: () => boolean; beforeWrite?: () => void }) => {
+            calls++;
+            if (sendOpts?.notificationCurrent?.() === false) return refused("not current at admission");
+            if (calls === 1 && !opts.pauseAfterWrite) await new Promise<void>((resolve) => { release = resolve; });
+            if (opts.recheckAtWrite && sendOpts?.notificationCurrent?.() === false) return refused("not current at the write");
+            try { sendOpts?.beforeWrite?.(); } catch (error) {
+              if (!opts.holdOnRefusal) return refused((error as Error).message);
+              // As draft-aware delivery does with a write it refused: the message is held (retained), and the answer says so.
+              origin.db.prepare("UPDATE outbox_entries SET delivery_state = 'retained' WHERE delivery_state = 'sending'").run();
+              return { ok: true, sent: false, verified: false, outcome: "retained", reason: "draft_wake_superseded", error: (error as Error).message };
+            }
+            sent.push(text);
+            // Typed; the receipt waits (a paste's settle, or verification) until the test releases it.
+            if (calls === 1 && opts.pauseAfterWrite) await new Promise<void>((resolve) => { release = resolve; });
+            return { ok: true, verified: true, sent: true, inputPhase: "written" as const };
+          } } as never);
+          return { sent, calls: () => calls, release: () => release() };
+        };
+        const deliveryState = (origin: { db: Database.Database }, outboxId: string) =>
+          (origin.db.prepare("SELECT delivery_state FROM outbox_entries WHERE outbox_id = ?").get(outboxId) as { delivery_state: string }).delivery_state;
+
+        it("a scrub while the send waits for the seat: the old text isn't sent, and the next pass sends it from the record without the scrubbed name", async () => {
+          const { origin, first } = await partialOnce({ to: { fromSession: "orch@rig-a", toSession: "flatseat" } });
+          const [notice] = holderNotices(origin);
+          // The notice is staged with the destination's name, before the scrub.
+          expect(notice!.body).toContain("flatseat");
+          const transport = pausedTransport(origin);
+          origin.repo.deliverWakeIntentsAfterCommit([notice!.outboxId]);
+          await vi.waitFor(() => expect(transport.calls()).toBe(1));
+          await scrub(origin);
+          // Another pass while the first send still holds the notice: it must leave the scrub's blank for that send to find.
+          origin.repo.deliverWakeIntentsAfterCommit([notice!.outboxId]);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          expect((origin.db.prepare("SELECT body FROM outbox_entries WHERE outbox_id = ?").get(notice!.outboxId) as { body: string }).body).toBe("");
+          transport.release();
+          // Refused before any input and put back as it was, for the next pass to write again from the record.
+          await vi.waitFor(() => expect(deliveryState(origin, notice!.outboxId)).toBe("pending"));
+          expect(transport.sent).toEqual([]);
+
+          origin.repo.deliverWakeIntentsAfterCommit([notice!.outboxId]);
+
+          await vi.waitFor(() => expect(transport.sent).toHaveLength(1));
+          expect(transport.sent[0]).toContain(first.successor);
+          expect(transport.sent[0]).not.toContain("flatseat");
+        });
+
+        it("a scrub after the notice was typed, before its receipt: the receipt is kept and the notice isn't typed again", async () => {
+          const { origin } = await partialOnce({ to: { fromSession: "orch@rig-a", toSession: "flatseat" } });
+          const [notice] = holderNotices(origin);
+          const transport = pausedTransport(origin, { pauseAfterWrite: true });
+          origin.repo.deliverWakeIntentsAfterCommit([notice!.outboxId]);
+          await vi.waitFor(() => expect(transport.sent).toHaveLength(1));
+          await scrub(origin);
+          transport.release();
+
+          await vi.waitFor(() => expect(deliveryState(origin, notice!.outboxId)).toBe("delivered"));
+          origin.repo.deliverWakeIntentsAfterCommit([notice!.outboxId]);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          expect(transport.sent).toHaveLength(1);
+        });
+
+        it("a notice whose entry an erasure deleted while its send waited isn't written", async () => {
+          const { origin } = await partialOnce({ to: { fromSession: "orch@rig-a", toSession: "flatseat" } });
+          const [notice] = holderNotices(origin);
+          const transport = pausedTransport(origin);
+          origin.repo.deliverWakeIntentsAfterCommit([notice!.outboxId]);
+          await vi.waitFor(() => expect(transport.calls()).toBe(1));
+          // As an erasure that deletes the row removes its own outbox copy.
+          origin.db.prepare("DELETE FROM outbox_entries WHERE outbox_id = ?").run(notice!.outboxId);
+          transport.release();
+
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          expect(transport.sent).toEqual([]);
+        });
+
+        it("a scrub while draft-aware delivery holds the send: the held notice goes back and the next pass sends it from the record", async () => {
+          const { origin, first } = await partialOnce({ to: { fromSession: "orch@rig-a", toSession: "flatseat" } });
+          const [notice] = holderNotices(origin);
+          expect(notice!.body).toContain("flatseat");
+          const transport = pausedTransport(origin, { holdOnRefusal: true });
+          origin.repo.deliverWakeIntentsAfterCommit([notice!.outboxId]);
+          await vi.waitFor(() => expect(transport.calls()).toBe(1));
+          await scrub(origin);
+          transport.release();
+          await vi.waitFor(() => expect(deliveryState(origin, notice!.outboxId)).toBe("pending"));
+          expect(transport.sent).toEqual([]);
+
+          origin.repo.deliverWakeIntentsAfterCommit([notice!.outboxId]);
+
+          await vi.waitFor(() => expect(transport.sent).toHaveLength(1));
+          expect(transport.sent[0]).toContain(first.successor);
+          expect(transport.sent[0]).not.toContain("flatseat");
+        });
+
+        it("a reopen while the send waits: the old notice settles its own entry and doesn't replace the reopened row's newer wake result", async () => {
+          const { origin } = await partialOnce({ to: { fromSession: "orch@rig-a" } });
+          const [notice] = holderNotices(origin);
+          const transport = pausedTransport(origin, { recheckAtWrite: true });
+          origin.repo.deliverWakeIntentsAfterCommit([notice!.outboxId]);
+          await vi.waitFor(() => expect(transport.calls()).toBe(1));
+          reopen(origin);
+          // The reopened row's own wake result, which the old notice must not replace.
+          origin.db.prepare("UPDATE queue_items SET last_nudge_result = 'verified:reopened-wake' WHERE qitem_id = 'qitem-source-1'").run();
+          transport.release();
+
+          // Settled on its own entry: refused before any input, as a notice that is no longer current is.
+          await vi.waitFor(() => expect(deliveryState(origin, notice!.outboxId)).toBe("failed"));
+          expect(origin.repo.getById("qitem-source-1")!.lastNudgeResult).toBe("verified:reopened-wake");
+          expect(transport.sent).toEqual([]);
+        });
+
+        it("the guarded write's check refuses a notice a scrub blanked", async () => {
+          const { origin } = await partialOnce({ to: { fromSession: "orch@rig-a" } });
+          const [notice] = holderNotices(origin);
+          let applicable: (entries: Array<{ outboxId: string; auditPointer: string | null; destinationSession: string }>) => boolean = () => true;
+          origin.repo.attachTransport({ send: async () => ({ ok: true, verified: true, sent: true, inputPhase: "written" as const }),
+            configureGuardedWakes: (check: typeof applicable) => { applicable = check; } } as never);
+          const facts = [{ outboxId: notice!.outboxId, auditPointer: "qitem-source-1", destinationSession: notice!.destination }];
+          expect(applicable(facts)).toBe(true);
+
+          await scrub(origin);
+
+          expect(applicable(facts)).toBe(false);
+        });
+      });
+
       describe("readers that list state changes: a record is a note", () => {
         it("after a scrub the recent-activity list still shows one cancellation, and a caller's note that only starts like a record is not skipped", async () => {
           const { origin } = await partialOnce();
@@ -3019,6 +3293,28 @@ describe("#2631 a claim made while a cross-host handoff is forwarded", () => {
     expect((await handoff).status).toBe(201);
     return claimed;
   }
+
+  it("a scrub of the closed source blanks its claim-override notice before it is sent: the notice is retired, never typed and not picked up again", async () => {
+    const h = origin();
+    await seedSource(h.repo);
+    // Sent by the row's own source, so the notice is the row's copy and a scrub blanks it.
+    const handoff = post(h.app, "/api/queue/qitem-source-1/handoff", { ...RELAY, fromSession: "orch@rig-a" });
+    await h.forwarding;
+    h.repo.claim({ qitemId: "qitem-source-1", destinationSession: "worker@rig-a" });
+    h.release();
+    expect((await handoff).status).toBe(201);
+    const [wake] = h.db.prepare("SELECT outbox_id AS id, body FROM outbox_entries WHERE outbox_id LIKE 'wake-intent-claim-overridden-%'").all() as Array<{ id: string; body: string }>;
+    expect(wake!.body).toContain("your claim is superseded");
+    await eraseQueue(h.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-source-1", action: "scrub" }] }, apply: true, nowIso: "2026-12-03T00:00:00.000Z" });
+    expect((h.db.prepare("SELECT body FROM outbox_entries WHERE outbox_id = ?").get(wake!.id) as { body: string }).body).toBe("");
+    const sent = recordingTransport();
+    h.repo.attachTransport(sent.transport);
+
+    h.repo.deliverWakeIntentsAfterCommit([wake!.id]);
+
+    await vi.waitFor(() => expect((h.db.prepare("SELECT delivery_state AS state FROM outbox_entries WHERE outbox_id = ?").get(wake!.id) as { state: string }).state).toBe("retired"));
+    expect(sent.sends).toEqual([]);
+  });
 
   it("the close still happens, records the overridden claim, and wakes the claimer with the successor", async () => {
     const sent = recordingTransport();

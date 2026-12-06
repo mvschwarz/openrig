@@ -184,8 +184,10 @@ export class DraftAwareDelivery {
             }
             this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?").run(JSON.stringify({ ...receipt, result }), id);
           }
-          // Settled as held: only now does it take its sender's place (#2430); a delivered attempt never absorbs held ones.
-          if (state === "retained") for (const id of receipt.ids) this.outbox.coalesceSettled(id, receipt.ids);
+          // Settled as held: only now does it take its sender's place (#2430); a delivered attempt never absorbs held ones. A queue wake
+          // refused as no longer applicable (draft_wake_superseded: a closed row, a scrubbed notice) takes no place: it neither absorbs the
+          // sender's other held messages nor is absorbed by them, since the queue settles it again on its own (#4419).
+          if (state === "retained" && result.reason !== "draft_wake_superseded") for (const id of receipt.ids) this.outbox.coalesceSettled(id, receipt.ids);
         })();
       } catch { recorded = false; }
     }

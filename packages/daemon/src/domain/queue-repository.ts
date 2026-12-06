@@ -150,6 +150,7 @@ import { slackMicros } from "./gateway/slack/state-store.js";
 import { askBackRoute, RUNNER_CLOSE_WAITS, terminalAnswerMeaning } from "./receiver-context.js";
 import { runSyncSite, runSyncSiteWhenSlow } from "./sync-site-wrap.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { DeliveryGuardError } from "./seat-delivery-guard.js";
 
 /** A direct ask's answer row ID: from the ask, or from the ask and the park episode its answer belongs to. */
 /** The row holding a person's typed answer to an ask: one per ask, or per parked episode (`<ask>:<transitionId>`). */
@@ -1661,7 +1662,8 @@ export class QueueRepository {
     transport.configureGuardedWakes?.(entries => entries.every(entry => {
       const row = entry.auditPointer ? this.getById(entry.auditPointer) : null;
       if (!row || this.transferFence(row.qitemId) || row.destinationSession !== entry.destinationSession) return false;
-      return entry.outboxId.startsWith(WAKE_INTENT_PREFIX) ? this.currentWakeIntent(entry) : isBlockerLive(row.state);
+      return entry.outboxId.startsWith(WAKE_INTENT_PREFIX) ? this.currentWakeIntent(entry) && !this.keptNoticeScrubbedSinceClaim(entry.outboxId)
+        : isBlockerLive(row.state);
     }), qitemId => !!this.transferFence(qitemId));
     // A retry the bridge already has was admitted by its pass, so only a drain or a restore holds it now, as the bridge's
     // own waiter would; the pass's own admission (draft-aware mode too) is in deliverDraftHeldMessagesOnIdle.
@@ -1673,7 +1675,8 @@ export class QueueRepository {
   private restoreScrubbedKeptNotice(outboxId: string): void {
     if (!outboxId.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX)) return;
     const entry = this.outbox?.getById(outboxId);
-    if (!entry || entry.body !== "" || !entry.auditPointer || !this.currentWakeIntent(entry)) return;
+    // Not while another delivery holds it: that delivery's final check must still find the blank the scrub left and refuse its old text.
+    if (!entry || entry.body !== "" || entry.deliveryState === "sending" || !entry.auditPointer || !this.currentWakeIntent(entry)) return;
     const row = this.getById(entry.auditPointer);
     const id = Number(outboxId.slice(CLAIM_OVERRIDDEN_WAKE_PREFIX.length));
     const record = row && this.keptHandoffRecords(row).find((r) => r.transitionId === id);
@@ -1681,6 +1684,30 @@ export class QueueRepository {
     const body = wrapPaneEnvelope(entry.senderSession, entry.destinationSession, keptHandoffNoticeBody(row.qitemId, row.state, record),
       { stampISO: new Date().toISOString(), genUuid: this.resolveOccupantGeneration?.(entry.senderSession) ?? undefined, replyToQitem: row.qitemId, ...this.senderReach(entry.senderSession) });
     this.db.prepare("UPDATE outbox_entries SET body = ? WHERE outbox_id = ? AND body = ''").run(body, outboxId);
+  }
+
+  /** #4419: a handoff's notice to the holder that a scrub blanked after a delivery claimed it. The text that delivery holds may name what the
+   *  scrub removed, so it isn't sent; the entry goes back, and the next pass writes it again from the record (restoreScrubbedKeptNotice). */
+  private keptNoticeScrubbedSinceClaim(outboxId: string): boolean {
+    if (!outboxId.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX)) return false;
+    // An entry an erasure deleted since the claim is refused too: the text the delivery holds is no longer the record's to send.
+    const entry = this.outbox?.getById(outboxId);
+    return !entry || entry.body === "";
+  }
+
+  /** #4419: a holder's notice a scrub blanked that no record can write again (an ordinary close's notice, or one that is no longer current) is
+   *  retired, so its old text is never sent and a drain doesn't pick it up again. True when it was retired. */
+  private retireUnrebuildableNotice(outboxId: string): boolean {
+    if (!outboxId.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX)) return false;
+    const entry = this.outbox?.getById(outboxId);
+    if (!entry || entry.body !== "" || !["pending", "failed", "indeterminate"].includes(entry.deliveryState)) return false;
+    const row = entry.auditPointer ? this.getById(entry.auditPointer) : null;
+    const id = Number(outboxId.slice(CLAIM_OVERRIDDEN_WAKE_PREFIX.length));
+    if (row && this.currentWakeIntent(entry) && this.keptHandoffRecords(row).some((r) => r.transitionId === id)) return false;
+    this.db.prepare(`UPDATE outbox_entries SET delivery_state = 'retired', retired_at = ?, retired_by = ?, retirement_reason = ?
+      WHERE outbox_id = ? AND delivery_state = ?`)
+      .run(new Date().toISOString(), FALLBACK_ACTOR, "a scrub removed this notice's text, and no record can write it again", outboxId, entry.deliveryState);
+    return true;
   }
 
   private currentWakeIntent(entry: QueueWakeFacts): boolean {
@@ -1724,6 +1751,9 @@ export class QueueRepository {
    *  a send for the seat the row left does not overwrite what the move recorded (a wake that was not retained, for one).
    *  A row that was never rerouted keeps today's bookkeeping. */
   private wakeOutcomeStale(entry: Pick<OutboxEntry, "outboxId" | "auditPointer" | "destinationSession">): boolean {
+    // A holder's notice stops being current when its row is reopened or closed another way (no reroute needed): its completion settles its
+    // own entry and never replaces the row's newer wake result (#4419).
+    if (entry.outboxId.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX)) return !this.currentWakeIntent(entry);
     if (!entry.auditPointer || !this.wasRerouted(entry.auditPointer)) return false;
     const row = this.db.prepare("SELECT destination_session FROM queue_items WHERE qitem_id = ?")
       .get(entry.auditPointer) as { destination_session: string } | undefined;
@@ -2233,6 +2263,7 @@ export class QueueRepository {
     };
     const group = this.db.transaction(() => {
       this.restoreScrubbedKeptNotice(outboxId);
+      if (this.retireUnrebuildableNotice(outboxId)) return [];
       const candidate = this.outbox!.getById(outboxId);
       if (!candidate || !["pending", "failed", "indeterminate"].includes(candidate.deliveryState) || !actionable(candidate)) return [];
       if (!claim(candidate)) return [];
@@ -2297,7 +2328,8 @@ export class QueueRepository {
     // Splitting members by level is the recheck's job; a single member has no peer to split from and already
     // carries its own source. The send's notificationCurrent checks its fence and intent after waiting for the seat.
     const recheckMembers: NonNullable<import("./session-transport.js").SendOpts["recheckMembers"]> | undefined = group.length < 2 ? undefined : (holds, held) => {
-      const current = (entry: OutboxEntry) => entry.auditPointer && !this.transferFence(entry.auditPointer) && this.currentWakeIntent(entry);
+      const current = (entry: OutboxEntry) => entry.auditPointer && !this.transferFence(entry.auditPointer) && this.currentWakeIntent(entry)
+        && !this.keptNoticeScrubbedSinceClaim(entry.outboxId);
       // Without the lead, let surviving members retry under their own admission instead of borrowing the lead's.
       const keep = !current(intent) ? [] : group.filter((entry, i) => {
         if (i === 0) return true;
@@ -2329,6 +2361,18 @@ export class QueueRepository {
         this.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ? AND delivery_state = 'sending'")
           .run(entry.deliveryState, entry.outboxId);
       }
+      return "skipped";
+    }
+    // A holder's notice a scrub blanked while it waited, when the send's own result shows nothing was written (refused before input, or
+    // held by draft-aware delivery): it goes back as it was and leaves the draft holds, to be written again from the record on the next
+    // pass. A send that wrote or may have written keeps its result, so a typed notice is never typed again (#4419).
+    if (group.length === 1 && (outcome.preInputFailure === true || outcome.classified === "retained") && this.keptNoticeScrubbedSinceClaim(intent.outboxId)
+      && ["sending", "retained"].includes(this.outbox.getById(intent.outboxId)?.deliveryState ?? "")) {
+      this.db.transaction(() => {
+        this.outbox!.withdrawDraftHeld(intent.outboxId);
+        this.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ? AND delivery_state IN ('sending', 'retained')")
+          .run(intent.deliveryState, intent.outboxId);
+      })();
       return "skipped";
     }
     // A bridged wake isn't confirmed, so the pass counts it as unconfirmed; its row is the bridge's to settle.
@@ -3084,11 +3128,20 @@ export class QueueRepository {
     try {
       const admission = this.wakeAdmission(qitemId, trigger);
       const intentId = committedOutboxIds?.[0];
+      // A holder's notice is checked once more at the write itself (every input route calls beforeWrite there): a scrub that blanked it after
+      // the claim keeps its old text out of the pane, wherever the send waited (#4419).
+      const noticeIds = (committedOutboxIds ?? []).filter((id) => id.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX));
       const res = await this.transport!.send(destinationSession, text, { verify: true, stampISO, actorSession: sourceSession, committedOutboxIds,
+        ...(noticeIds.length > 0 ? { beforeWrite: () => {
+          if (noticeIds.some((id) => this.keptNoticeScrubbedSinceClaim(id))) {
+            throw new DeliveryGuardError("draft_wake_superseded", "A scrub blanked this holder notice after it was claimed; its old text was not written.");
+          }
+        } } : {}),
         deliveryId: committedOutboxIds ? undefined : deliveryId, auditPointer: qitemId, queueWake: true,
         ...(trigger === "openrig" ? { openrigNotice: true as const } : {}), ...(admission.urgentBy ? { urgent: { by: admission.urgentBy } } : {}),
         ...(recheckMembers ? { recheckMembers } : { notificationCurrent: () => !this.transferFence(qitemId)
-          && (intentId === undefined || this.currentWakeIntent({ outboxId: intentId, auditPointer: qitemId, destinationSession })) }),
+          && (intentId === undefined || (this.currentWakeIntent({ outboxId: intentId, auditPointer: qitemId, destinationSession })
+            && !this.keptNoticeScrubbedSinceClaim(intentId))) }),
         ...(explicit ? { drainExempt: true as const } : {}) });
       // OPR.0.3.2.21.FR-4(c) — wording rename: the prior literal
       // "sent-unverified" read as a failure even in the common case
@@ -4696,21 +4749,24 @@ export class QueueRepository {
       // The seat that holds the row learns what the handoff left on the other host, by the notice a handoff already sends the holder
       // of a row it overrides, in words that don't say the work moved.
       if (source.destinationSession !== input.fromSession && this.keptHandoffRecords(source).some((r) => r.transitionId === note.transitionId)) {
+        const noticeBody = keptHandoffNoticeBody(source.qitemId, source.state, record);
         try {
-          wake = this.recordWakeIntent({
+          // In a savepoint, as create stages its wake: a failure to stage the notice rolls back the notice only, never the delivery
+          // record, since the successor already exists on the other host.
+          wake = this.db.transaction(() => this.recordWakeIntent({
             outboxId: `${CLAIM_OVERRIDDEN_WAKE_PREFIX}${note.transitionId}`,
             auditPointer: source.qitemId,
             qitemId: source.qitemId,
             fromSession: input.fromSession,
             toSession: source.destinationSession,
             identityProvenance: sideEffectProvenance(input.identityProvenance),
-            bareBody: keptHandoffNoticeBody(source.qitemId, source.state, record),
+            bareBody: noticeBody,
             tags: [WAKE_TRIGGER_OPENRIG_TAG],
-          });
+          }))();
         } catch (err) {
-          // As a handoff's own wake: a full held-message quota doesn't undo what the handoff already did.
-          if ((err as { code?: string }).code !== "retained_quota_full") throw err;
-          this.recordNudgeAttempt(source.qitemId, `${WAKE_NOT_RETAINED}${(err as Error).message}`);
+          // As a handoff's own wake: a full held-message quota, or any other failure to stage the notice, doesn't undo what the handoff
+          // already did. The failure is noted on the row.
+          this.recordNudgeAttempt(source.qitemId, `${WAKE_NOT_RETAINED}${err instanceof Error ? err.message : String(err)}`);
         }
       }
     })();

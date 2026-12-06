@@ -15,6 +15,7 @@ import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { DEFAULT_CONFIG, saveConfig } from "../src/domain/gateway/slack/config.js";
 import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
 import { REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
+import { keptHandoffNote } from "../src/domain/queue-erasure.js";
 
 const human = "person@external";
 const registry = { ok: true as const, entities: [{ entityId: "person", class: "human" as const,
@@ -750,10 +751,13 @@ describe("posted asks follow settlement outside Slack", () => {
       const item = await postAsk();
       wire.stop();
       repo.update({ qitemId: item.qitemId, actorSession: human, state: "canceled", transitionNote: "Not needed any more." });
-      repo.update({ qitemId: item.qitemId, actorSession: REPLY_TO_CHOICE_ACTOR, identityProvenance: "claimed:v1", transitionNote: 'cross-host-handoff-kept {"toSession":"_ops-agent@rig-b","hostId":"vps-b","successor":"qitem-remote-1","after":0}' });
+      // A note the daemon would write for a record, but with a caller's provenance: only that makes it not a record.
+      const note = keptHandoffNote({ toSession: "_ops-agent@rig-b", hostId: "vps-b", successor: "qitem-remote-1", late: false, receiver: "self:host-remote" })!;
+      repo.update({ qitemId: item.qitemId, actorSession: REPLY_TO_CHOICE_ACTOR, identityProvenance: "claimed:v1", transitionNote: note });
       start();
       await vi.waitFor(() => expect(updates).toHaveLength(1));
       expect(messages[0]!.text).toContain(`by ${REPLY_TO_CHOICE_ACTOR}`);
+      expect(messages[0]!.text).toContain(note);
     });
   });
 });

@@ -87,8 +87,12 @@ describe("a scrubbed reply with a reply-link note in its history, carried to ano
       .map((row) => Object.values(row as object))).toEqual(kept);
     const exported = carry().rows[0]!.transitions;
     expect(exported.map((t) => [t.actorSession, t.transitionNote])).toEqual(expect.arrayContaining(kept));
-    if (table === "queue_transitions") expect(closes()).toEqual(["closer@old"]);
-    else expect(destination.prepare("SELECT actor_session, transition_note FROM queue_transitions_archive WHERE qitem_id = 'qitem-reply' ORDER BY transition_id").all()
+    if (table === "queue_transitions") {
+      // Both notes are stored at the destination (the activation's own line aside), so the view's one close isn't a lost note.
+      expect(destination.prepare("SELECT actor_session, transition_note FROM queue_transitions WHERE qitem_id = 'qitem-reply' AND actor_session != 'operator' ORDER BY transition_id").all()
+        .map((row) => Object.values(row as object))).toEqual(kept);
+      expect(closes()).toEqual(["closer@old"]);
+    } else expect(destination.prepare("SELECT actor_session, transition_note FROM queue_transitions_archive WHERE qitem_id = 'qitem-reply' ORDER BY transition_id").all()
       .map((row) => Object.values(row as object))).toEqual(kept);
   });
 
