@@ -130,6 +130,14 @@ export function parseTurnResult(body: Record<string, unknown>, source: Report["s
 }
 
 export function readTurnResults(db: Database.Database, nodeId: string, generation: string | null, piBootAt?: string) {
+  return projectTurnResults(db, nodeId, generation, piBootAt).projection;
+}
+
+/** The projection plus the per-episode ledger the notice path reconstructs owed notices from: one
+ *  entry per failure EPISODE the window shows — ended by a later success or still open — keyed and
+ *  timed by the episode's FIRST failure, so a notice whose write failed stays recoverable even after
+ *  the episode has ended. */
+export function projectTurnResults(db: Database.Database, nodeId: string, generation: string | null, piBootAt?: string) {
   let rows: Row[] = [];
   if (generation) {
     rows = db.prepare(`SELECT sequence, source, observed_at AS at, marker, episode, entry_id AS entryId
@@ -176,6 +184,7 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
   //  the first failure AFTER a success opens a fresh key instead of restoring it.
   let afterSuccess = false;
   const ordered = [...rows].reverse();
+  const failureEpisodes: Array<{ episode: number; at: string }> = [];
   for (const [i, row] of ordered.entries()) {
     const outcome = classifyStopReason(row.marker);
     if (outcome === "succeeded") { episode = null; afterSuccess = true; }
@@ -191,7 +200,9 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
       const stored = episodeKeyOfRow(ordered, i, nodeId, generation);
       // The fresh key after a success is the one recordTurnResult WOULD have stored had it seen
       //  the success: this row's own entry id, else its sequence.
-      episode = afterSuccess ? (row.entryId ? episodeKey(nodeId, generation ?? "", row.entryId) : row.sequence) : episode ?? stored;
+      const key: number = afterSuccess ? (row.entryId ? episodeKey(nodeId, generation ?? "", row.entryId) : row.sequence) : (episode ?? stored);
+      if (episode !== key) failureEpisodes.push({ episode: key, at: row.at });
+      episode = key;
       afterSuccess = false;
     }
     else if (row.episode !== null && row === rows.at(-1)) episode = row.episode;
@@ -205,7 +216,7 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
   const latest = attempts[0];
   const counts = { failed: 0, succeeded: 0, stopped: 0 };
   for (const { outcome } of attempts) counts[outcome === "retrying" ? "failed" : outcome]++;
-  return {
+  const projection = {
     state: latest?.outcome ?? "no-sample" as const,
     source: latest?.source ?? null,
     observedAt: latest?.at ?? null,
@@ -215,6 +226,7 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
     attempts,
     failureNotices: readFailureNotices(db, nodeId),
   };
+  return { projection, failureEpisodes };
 }
 
 /** The projection `rig ps` and `rig health` render for one seat. */

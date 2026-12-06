@@ -259,6 +259,32 @@ it("counts consecutive failed turns separately but sends them as one failure epi
     expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: { state: "failed" } }] } });
   });
 
+  it("reconstructs a notice whose write failed, after a later success, without a second notice", async () => {
+    const { queue, owner, post, health, notices } = fixture();
+    // The pending-notice write fails right after the failure row is stored: the report is still
+    //  acknowledged, and nothing durable says the episode owes a notice.
+    const realPrepare = db.prepare.bind(db);
+    let failInsert = true;
+    vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+      if (failInsert && sql.includes("INSERT OR IGNORE INTO seat_turn_failure_notices_pending")) {
+        failInsert = false;
+        throw new Error("database is locked");
+      }
+      return realPrepare(sql);
+    });
+    expect((await post(1, "error", "first-run", "2099-12-03T08:00:00.000Z", "write-failed")).status).toBe(200);
+    expect(notices()).toEqual([]);
+    // The next turn succeeds before the sweep can recover anything: the stored failure remains,
+    //  and the missed notice must still be reconstructable — exactly once for the episode.
+    expect((await post(2, "stop", "first-run", "2099-12-03T08:00:10.000Z", "recovered")).status).toBe(200);
+    expect(notices()).toEqual([{ destination_session: owner }]);
+    expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+      state: "succeeded", failureNotices: { owed: 0 },
+    } }] } });
+    await runStuckSweep({ db, queueRepo: queue });
+    expect(notices()).toHaveLength(1);
+  });
+
 it("ends a failure episode at a success: error, error, stop, error gives 3 counts and 2 notices", async () => {
   const { usage, post, health, notices } = fixture();
   // A different entry id per turn, the same id in both reports of one turn (the real event shape).

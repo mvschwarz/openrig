@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { resolveEscalationOwnerOfNode, type EscalationOwner } from "./escalation-owner.js";
-import { currentTurnResultsWindow, readTurnResults } from "./recent-turn-results.js";
+import { currentTurnResultsWindow, projectTurnResults } from "./recent-turn-results.js";
 import type { QueueRepository } from "./queue-repository.js";
 
 type PendingEpisode = { readonly generation: string; readonly sequence: number; readonly at: string };
@@ -28,22 +28,35 @@ function hasPendingTable(db: QueueRepository["db"]): boolean {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'seat_turn_failure_notices_pending'").get());
 }
 
+/** The queue item one failure episode's notice takes: keyed on (node, generation, episode), so the
+ *  delivered notice itself is the idempotency record a later reconstruction checks. */
+export function turnFailureQitemId(nodeId: string, generation: string, episode: number): string {
+  const key = createHash("sha256").update(JSON.stringify([nodeId, generation, episode])).digest("hex").slice(0, 24);
+  return `qitem-seat-turn-failure-${key}`;
+}
+
 /**
  * Store one pending obligation per failure episode, read from the SAME projection `rig ps` /
  * `rig health` display. The episode is the merged one: whichever of the live report or the Pi
  * usage entry witnessed the first failure keys it, a live retry is not a final failure, and a
  * repeated read of the same episode keeps the one row. Delivery may later fail; the row stays.
+ * Every episode the window still shows is re-recorded — ended ones too — because a notice whose
+ * write failed after the failure row was stored must stay recoverable behind a later success;
+ * reconstruction is idempotent: the pending row and the delivered qitem are both keyed on the
+ * episode, so an episode never owes a second notice.
  */
 export function recordFailureObligation(db: QueueRepository["db"], seat: Seat): void {
   if (!hasPendingTable(db)) return;
   const window = currentTurnResultsWindow(db, seat.nodeId, seat.runtime ?? null);
   if (!window.generation) return;
-  const results = readTurnResults(db, seat.nodeId, window.generation, window.bootAt ?? undefined);
-  if (results.state !== "failed" || results.episode === null) return;
-  const at = results.attempts.find(attempt => attempt.outcome === "failed")?.at ?? results.observedAt
-    ?? new Date().toISOString();
-  db.prepare(`INSERT OR IGNORE INTO seat_turn_failure_notices_pending (node_id, generation, sequence, observed_at)
-    VALUES (?, ?, ?, ?)`).run(seat.nodeId, window.generation, results.episode, at);
+  const { failureEpisodes } = projectTurnResults(db, seat.nodeId, window.generation, window.bootAt ?? undefined);
+  const delivered = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'queue_items'").get()
+    ? db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?") : null;
+  for (const { episode, at } of failureEpisodes) {
+    if (delivered?.get(turnFailureQitemId(seat.nodeId, window.generation, episode))) continue;
+    db.prepare(`INSERT OR IGNORE INTO seat_turn_failure_notices_pending (node_id, generation, sequence, observed_at)
+      VALUES (?, ?, ?, ?)`).run(seat.nodeId, window.generation, episode, at);
+  }
 }
 
 /** Delivery is driven by the report paths and the queue's existing periodic sweep: retry every owed
@@ -95,8 +108,7 @@ export async function reconcilePendingTurnFailureNoticesForSeats(db: QueueReposi
 async function noticeTurnFailure(queue: QueueRepository, seat: Seat,
   episode: PendingEpisode): Promise<NoticeReason | "sent"> {
   const { nodeId, sessionName } = seat;
-  const key = createHash("sha256").update(JSON.stringify([nodeId, episode.generation, episode.sequence])).digest("hex").slice(0, 24);
-  const qitemId = `qitem-seat-turn-failure-${key}`;
+  const qitemId = turnFailureQitemId(nodeId, episode.generation, episode.sequence);
   if (queue.getById(qitemId)) return "sent";
   const route = resolveEscalationOwnerOfNode(queue.db, nodeId, sessionName, destination => queue.acceptsDestination(destination));
   if (!route.owner || route.owner === sessionName) return noticeReasonForOutcome(route, sessionName);
