@@ -177,6 +177,19 @@ All of them are server-sent events (`text/event-stream`):
   `queue.handed_off`, `queue.claimed`, `queue.unclaimed`, `qitem.fallback_routed`, `qitem.closure_overdue`,
   `inbox.absorbed` and `inbox.denied`.
 
+## Queue transition notes for a commit
+
+`GET /api/queue/commit-transitions` takes `rig`, `targetRepo`, an exact queue `tag`, and a full lowercase Git
+`commit` hash. The optional `limit` is 1–10000 and defaults to 100. The response echoes this scope and limit
+alongside `matches` and `truncated`. A reader making a decision from the result must require `truncated: false`.
+
+The read uses one local database snapshot and includes closed rows and archived transitions. Both row participants
+must belong to the named rig. A transition match contains the row ID and participants, the transition ID, note,
+actor and provenance. It includes possible mentions by the row's destination seat with recorded
+`transport:v1` provenance. The consumer still interprets the note and decides whether it grants anything.
+`namesCommit` records whether the request, summary or resolution literally mentions the commit. A row that
+only names the commit has null transition fields. The test for a mention is applied before the result limit.
+
 ## Recorded lineage for a queue row
 
 `GET /api/queue/<qitemId>/lineage` uses the same read authority as the ordinary queue-row read. It needs no app request and makes no changes. It returns `rootId`, `nodes`, `edges`, `scope: "this-daemon"`, `status` (`available`, `partial` or `unknown`), `partial`, `partialReasons`, `unresolved`, and `limits`.

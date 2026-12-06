@@ -101,6 +101,71 @@ describe("queue routes", () => {
     temporaryWorkspace = undefined;
   });
 
+  it("finds candidate transition notes across live and archived review history before applying the limit", async () => {
+    const commit = "a".repeat(40);
+    const add = db.prepare(`INSERT INTO queue_items
+      (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, tags, body, target_repo)
+      VALUES (?, '2020-01-01', '2020-01-01', ?, ?, 'done', 'routine', ?, ?, ?)`);
+    const note = (verdict: string, candidate = commit) =>
+      `{"schema":"aether.review/v1","commit":"${candidate}","verdict":"${verdict}"}`;
+    const live = db.prepare(`INSERT INTO queue_transitions
+      (qitem_id, ts, state, transition_note, actor_session, identity_provenance)
+      VALUES (?, '2026-12-06', 'done', ?, ?, ?)`);
+    db.transaction(() => {
+      for (let i = 0; i < 4_101; i++) {
+        const id = `other-${i}`;
+        add.run(id, "writer@team", "reviewer@team", '["review"]', "Old unrelated review", "app");
+        live.run(id, note("PASS", "b".repeat(40)), "reviewer@team", "transport:v1");
+      }
+      add.run("review-pass", "writer@team", "reviewer@team", '["review"]', commit, "app");
+      live.run("review-pass", note("PASS"), "reviewer@team", "transport:v1");
+      add.run("archived-fail", "writer@team", "former@team", '["review"]', "Reused prose row", "app");
+      db.prepare(`INSERT INTO queue_transitions_archive
+        (transition_id, qitem_id, ts, state, transition_note, actor_session, identity_provenance, archived_at)
+        VALUES (9000, 'archived-fail', '2026-12-06', 'done', ?, 'former@team', 'transport:v1', '2026-12-07')`)
+        .run(note("FAIL", "\\u0061" + "a".repeat(39)));
+      add.run("not-a-match", "writer@other", "reviewer@other", '["review"]', commit, "app");
+      live.run("not-a-match", note("FAIL"), "reviewer@other", "transport:v1");
+      add.run("outside-author", "writer@other", "reviewer@team", '["review"]', commit, "app");
+      live.run("outside-author", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("outside-reviewer", "writer@team", "reviewer@other", '["review"]', commit, "app");
+      live.run("outside-reviewer", note("FAIL"), "reviewer@other", "transport:v1");
+      add.run("other-repo", "writer@team", "reviewer@team", '["review"]', commit, "other");
+      live.run("other-repo", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("wrong-tag", "writer@team", "reviewer@team", '["review-extra"]', commit, "app");
+      live.run("wrong-tag", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("names-only", "writer@team", "reviewer@team", '["review"]', commit, "app");
+      live.run("names-only", note("FAIL"), "reviewer@team", null);
+      live.run("names-only", note("FAIL"), "writer@team", "transport:v1");
+    })();
+
+    const query = `/api/queue/commit-transitions?rig=team&targetRepo=app&tag=review&commit=${commit}`;
+    const full = await app.request(query);
+    expect(full.status).toBe(200);
+    const response = await full.json();
+    expect(response).toMatchObject({ rig: "team", targetRepo: "app", tag: "review", commit, truncated: false });
+    expect(response.matches).toHaveLength(3);
+    expect(response.matches).toEqual(expect.arrayContaining([
+      expect.objectContaining({ qitemId: "review-pass", namesCommit: true, transitionNote: note("PASS") }),
+      expect.objectContaining({ qitemId: "archived-fail", namesCommit: false, transitionId: 9000,
+        transitionNote: note("FAIL", "\\u0061" + "a".repeat(39)) }),
+      expect.objectContaining({ qitemId: "names-only", namesCommit: true, transitionNote: null }),
+    ]));
+    const exact = await (await app.request(query + "&limit=3")).json();
+    expect(exact.truncated).toBe(false);
+    expect(exact.matches).toEqual(response.matches);
+    const truncated = await (await app.request(query + "&limit=2")).json();
+    expect(truncated.truncated).toBe(true);
+    expect(truncated.matches).toHaveLength(2);
+    expect((await app.request(query + "&limit=-1")).status).toBe(400);
+    expect((await app.request("/api/queue/commit-transitions?rig=team")).status).toBe(400);
+    for (const malformed of [commit.slice(1), commit.toUpperCase(), "z".repeat(40)]) {
+      const invalid = await app.request(query.replace(commit, malformed));
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ error: "invalid_commit_transition_scope" });
+    }
+  });
+
   it("creates a blocked queue row and timer through one create request without an immediate nudge", async () => {
     const response = await app.request("/api/queue/create", {
       method: "POST",
