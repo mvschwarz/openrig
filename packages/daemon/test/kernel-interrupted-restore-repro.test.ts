@@ -10,11 +10,19 @@ import { createTestApp } from "./helpers/test-app.js";
 
 const advisor = "advisor-agent@kernel";
 
-async function snapshotAtInterruption() {
-  const first = await heldRestore({ at: "create", sibling: true, heldSeat: advisor });
+async function snapshotAtInterruption({ afterLaunchFailure = false } = {}) {
+  const first = await heldRestore({ at: "create", sibling: true,
+    ...(afterLaunchFailure ? { heldSeat: name, launchFails: advisor } : { heldSeat: advisor }) });
   try {
-    // The restore is held before tmux creates its first replacement. Copy only durable state.
+    // The restore is held before tmux creates a replacement. Copy only durable state.
     expect(first.live.size).toBe(0);
+    if (afterLaunchFailure) {
+      const restored = first.sessionRegistry.getSessionsForRig(first.rig.id).find(session => session.sessionName === advisor);
+      if (!restored) throw new Error("The failed seat no longer has its original session");
+      expect(restored.status).toBe("detached");
+      expect(first.sessionRegistry.getBindingForNode(restored.nodeId)?.tmuxSession).toBe(advisor);
+      expect(first.restoresCompleted()).toBe(0);
+    }
     return { image: first.db.serialize(), rigId: first.rig.id, snapshotId: first.snapshot.id };
   } finally {
     try {
@@ -39,6 +47,25 @@ async function snapshotAfterExplicitStop() {
 }
 
 type SavedKernel = Awaited<ReturnType<typeof snapshotAtInterruption>>;
+async function stopWhileTerminalIsUnreadable(saved: SavedKernel): Promise<SavedKernel> {
+  const db = new Database(saved.image);
+  const { tmux, live } = kernelRuntimeFixture();
+  live.clear();
+  tmux.probeSession = vi.fn(async () => ({ state: "transport_unavailable", cause: "fixture unavailable" }));
+  const app = createTestApp(db, { tmux });
+  try {
+    const response = await app.app.request("/api/down", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rigId: saved.rigId }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ alreadyStopped: true });
+    expect(db.prepare("SELECT DISTINCT intentionally_stopped FROM sessions").all()).toEqual([{ intentionally_stopped: 0 }]);
+    return { ...saved, image: db.serialize() };
+  } finally {
+    db.close();
+  }
+}
+
 async function observeNextBoot({ image, rigId, snapshotId }: SavedKernel, change?:
   "stop-request" | "release" | "replacement" | "present" | "unknown" | "legacy" | "interrupt-again") {
   const db = new Database(image);
@@ -141,6 +168,21 @@ describe("a second daemon start after kernel recovery is interrupted", () => {
     ]));
     expect(result.state).toBe("skipped");
     expect(result.restore).not.toHaveBeenCalled();
+  });
+
+  it("keeps the kernel down when a stop during tmux transport loss followed the interrupted restore", async () => {
+    const stopped = await stopWhileTerminalIsUnreadable(await snapshotAtInterruption());
+    const result = await observeNextBoot(stopped);
+    expect(result.state).toBe("skipped");
+    expect(result.restore).not.toHaveBeenCalled();
+    expect(result.live).toEqual([]);
+  });
+
+  it("retries both seats after one launch was compensated and the next was interrupted", async () => {
+    const result = await observeNextBoot(await snapshotAtInterruption({ afterLaunchFailure: true }));
+    expect(result.state).toBe("booting");
+    expect(result.outcome).toEqual({ errors: [] });
+    expect(result.live.toSorted()).toEqual([advisor, name]);
   });
 
   it.each(["stop-request", "release", "replacement", "present", "unknown", "legacy"] as const)(

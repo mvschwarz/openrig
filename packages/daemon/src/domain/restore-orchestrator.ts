@@ -1833,11 +1833,12 @@ export class RestoreOrchestrator {
       return { nodeId, logicalId: node.logicalId, status: "failed", error: "The daemon is shutting down; the seat wasn't relaunched.", notStarted: true };
     }
     const kernelSeat = opts?.kernelSeat?.seat.nodeId === seatNodeId ? opts.kernelSeat : undefined;
-    if (kernelSeat && !kernelSeat.seat.cleared) {
+    const kernelClear = kernelSeat && !kernelSeat.seat.cleared ? kernelSeat : undefined;
+    if (kernelClear) {
       this.eventBus.withNotifyEnvelope(register => {
         this.clearStaleState(seatNodeId, rigId);
         register(this.eventBus.persistWithinTransaction({
-          type: "restore.kernel_seat_cleared", rigId, nodeId: seatNodeId, attemptId: kernelSeat.attemptId,
+          type: "restore.kernel_seat_cleared", rigId, nodeId: seatNodeId, attemptId: kernelClear.attemptId,
         }));
       });
     } else {
@@ -1994,9 +1995,19 @@ export class RestoreOrchestrator {
     // Preserve the snapshot's selected plugins and record the committed session before launch continues.
     const savedStartup = data.nodeStartupContext?.[nodeId];
     const onSessionLaunched = opts?.onSessionLaunched;
+    const compensateLaunch = () => {
+      if (!kernelClear) return this.restoreNodeState(seatNodeId, priorState);
+      // A restart must see both the prior seat state and the reversal of this attempt's clear.
+      this.eventBus.withNotifyEnvelope(register => {
+        this.restoreNodeState(seatNodeId, priorState);
+        register(this.eventBus.persistWithinTransaction({
+          type: "restore.kernel_seat_compensated", rigId, nodeId: seatNodeId, attemptId: kernelClear.attemptId,
+        }));
+      });
+    };
     // Asked again after the skills' preparation, just before dispatch; the stale state cleared above is put back.
     if (opts?.beforeDispatch && !opts.beforeDispatch()) {
-      this.restoreNodeState(seatNodeId, priorState);
+      compensateLaunch();
       return { nodeId, logicalId: node.logicalId, status: "failed", error: "The daemon is shutting down; the seat wasn't relaunched.", notStarted: true };
     }
     // And again just before the native dispatch, after the shell exists: a false answer there dispatches nothing.
@@ -2022,7 +2033,7 @@ export class RestoreOrchestrator {
     if (!launchResult.ok) {
       // Launch failed — restore prior state (compensating action)
       const compensate = !selectedHistory || (launchResult.code !== "selection_changed_after_creation" && selectedHistory.beforeRegistration());
-      if (compensate) this.restoreNodeState(seatNodeId, priorState);
+      if (compensate) compensateLaunch();
       // Known compensation needs a failure that left no terminal: one before its creation, or tmux reporting none was
       // created. An unconfirmed creation, a failed write or a later failure isn't known to have left nothing.
       const compensated = compensate && NO_TERMINAL_LAUNCH_CODES.has(launchResult.code);

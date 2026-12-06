@@ -235,6 +235,7 @@ export type RigEvent =
   | { type: "snapshot.created"; rigId: string; snapshotId: string; kind: string }
   | { type: "restore.started"; rigId: string; snapshotId: string; snapshotSelection?: RestoreSnapshotSelection; intendedRoster?: Array<{ nodeId: string; logicalId: string }>; excludedNodes?: RestoreExcludedNode[]; kernelRecovery?: import("./kernel-restore-recovery.js").KernelRestoreWitness }
   | { type: "restore.kernel_seat_cleared"; rigId: string; nodeId: string; attemptId: number }
+  | { type: "restore.kernel_seat_compensated"; rigId: string; nodeId: string; attemptId: number }
   | { type: "restore.completed"; rigId: string; snapshotId: string; result: RestoreResult }
   | { type: "restore.subset_completed"; rigId: string; snapshotId: string; result: RestoreResult }
   | { type: "node.held"; rigId: string; nodeId: string; logicalId: string; reason: string }

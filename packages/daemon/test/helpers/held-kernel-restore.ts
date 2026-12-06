@@ -16,7 +16,7 @@ export const name = "operator-agent@kernel";
 export const token = "00000000-0000-4000-8000-000000001078";
 export const corrected = "00000000-0000-4000-8000-000000001079";
 
-export function kernelRuntimeFixture(opts?: { at: "create" | "launch"; heldSeat?: string; launchFails?: boolean }) {
+export function kernelRuntimeFixture(opts?: { at: "create" | "launch"; heldSeat?: string; launchFails?: boolean | string }) {
   const heldSeat = opts?.heldSeat ?? name;
   const live = new Set([name]);
   let entered!: () => void, release!: () => void;
@@ -33,7 +33,7 @@ export function kernelRuntimeFixture(opts?: { at: "create" | "launch"; heldSeat?
     capturePaneContent: vi.fn(async () => "Claude Code\n❯ accept edits on"),
     createSession: vi.fn(async (n: string) => {
       if (opts?.at === "create" && n === heldSeat) { entered(); await gate; }
-      if (opts?.launchFails) return { ok: false, error: "fixture launch refused" };
+      if (opts?.launchFails === true || opts?.launchFails === n) return { ok: false, error: "fixture launch refused" };
       live.add(n);
       return { ok: true };
     }),
@@ -64,7 +64,7 @@ export function kernelRuntimeFixture(opts?: { at: "create" | "launch"; heldSeat?
 }
 
 /** A lost kernel whose automatic restore is held before tmux creates a session, or during runtime launch. */
-export async function heldRestore(opts: { at: "create" | "launch"; heldSeat?: string; launchFails?: boolean; sibling?: boolean; nonInterruptive?: boolean; automaticReject?: boolean }) {
+export async function heldRestore(opts: NonNullable<Parameters<typeof kernelRuntimeFixture>[0]> & { sibling?: boolean; nonInterruptive?: boolean; automaticReject?: boolean }) {
   const db = createFullTestDb();
   // Including the seat delivery guard's tables, which the full test database leaves out.
   migrate(db, ALL_MIGRATIONS);

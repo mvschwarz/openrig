@@ -19,7 +19,7 @@ const kernelSchema = z.object({
   retryOf: z.number().int().positive().optional(),
 }).strict();
 const startedSchema = z.object({ snapshotId: z.string().min(1), kernelRecovery: kernelSchema });
-const clearedSchema = z.object({ type: z.literal("restore.kernel_seat_cleared"), rigId: z.string(),
+const progressSchema = z.object({ type: z.enum(["restore.kernel_seat_cleared", "restore.kernel_seat_compensated"]), rigId: z.string(),
   nodeId: z.string().min(1), attemptId: z.number().int().positive() }).strict();
 
 export type KernelRestoreSeat = z.infer<typeof seatSchema>;
@@ -68,27 +68,33 @@ function readInterruptedKernelRestore(db: Database.Database, rigs: RigRepository
   const kernels = rigs.findUnarchivedRigsByName("kernel");
   if (!rig || kernels.length !== 1 || kernels[0]?.id !== rigId) return null;
   const latest = db.prepare(`SELECT seq, type, payload FROM events WHERE rig_id = ?
-    AND type IN ('restore.started', 'restore.completed', 'restore.subset_completed') ORDER BY seq DESC LIMIT 1`)
+    AND type IN ('restore.started', 'restore.completed', 'restore.subset_completed', 'rig.stopped') ORDER BY seq DESC LIMIT 1`)
     .get(rigId) as { seq: number; type: string; payload: string } | undefined;
   if (latest?.type !== "restore.started") return null;
   const started = startedSchema.safeParse(JSON.parse(latest.payload));
   if (!started.success) return null;
   const { snapshotId, kernelRecovery } = started.data;
-  const clearedRows = db.prepare(`SELECT payload FROM events WHERE rig_id = ? AND seq > ?
-    AND type = 'restore.kernel_seat_cleared'`).all(rigId, latest.seq) as Array<{ payload: string }>;
-  const cleared = new Set<string>();
-  for (const row of clearedRows) {
-    const event = clearedSchema.safeParse(JSON.parse(row.payload));
-    if (!event.success || event.data.rigId !== rigId || event.data.attemptId !== latest.seq
-      || cleared.has(event.data.nodeId)) return null;
-    cleared.add(event.data.nodeId);
+  const progressRows = db.prepare(`SELECT payload FROM events WHERE rig_id = ? AND seq > ?
+    AND type IN ('restore.kernel_seat_cleared', 'restore.kernel_seat_compensated') ORDER BY seq`)
+    .all(rigId, latest.seq) as Array<{ payload: string }>;
+  const progress = new Map<string, boolean>();
+  for (const row of progressRows) {
+    const event = progressSchema.safeParse(JSON.parse(row.payload));
+    if (!event.success || event.data.rigId !== rigId || event.data.attemptId !== latest.seq) return null;
+    const { type, nodeId } = event.data;
+    const cleared = type === "restore.kernel_seat_cleared";
+    // One clear per seat in an attempt, followed at most by its compensation.
+    if (cleared ? progress.has(nodeId) : progress.get(nodeId) !== true) return null;
+    progress.set(nodeId, cleared);
   }
+  if (kernelRecovery.seats.some(seat => seat.cleared && progress.has(seat.nodeId))) return null;
   const seats = kernelRecovery.seats.map(seat => {
-    const clearedThisAttempt = cleared.delete(seat.nodeId);
-    return { ...seat, cleared: seat.cleared || clearedThisAttempt };
+    const clearedThisAttempt = progress.get(seat.nodeId);
+    progress.delete(seat.nodeId);
+    return { ...seat, cleared: clearedThisAttempt ?? seat.cleared };
   });
   const nodeIds = new Set(seats.map(seat => seat.nodeId));
-  if (cleared.size || seats.length !== rig.nodes.length || nodeIds.size !== seats.length
+  if (progress.size || seats.length !== rig.nodes.length || nodeIds.size !== seats.length
     || rig.nodes.some(node => !nodeIds.has(node.id)) || !matchesSeats(db, sessions, seats)) return null;
   return { attemptId: latest.seq, snapshotId, seats };
 }
