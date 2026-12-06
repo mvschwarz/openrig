@@ -9,6 +9,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import type { GuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #4490: a seat's optional wake window. Off is today's delivery: one wake per queue row, as it arrives. On, the first
@@ -31,6 +32,9 @@ describe("a seat's queue wake window", () => {
   let outbox: OutboxHandler;
   let activity: ActivityValue | null;
   let waitingOnInput: number;
+  // The seat's live recipient (node, session, occupant, pane), when a test sets one: a wake records it when written, and
+  // the send refuses as the session transport does when a member's recorded recipient isn't the live one.
+  let live: GuardTarget | null;
 
   const build = () => {
     const r = new QueueRepository(db, new EventBus(db), {
@@ -38,8 +42,16 @@ describe("a seat's queue wake window", () => {
       transport: {
         send: async (session: string, text: string, opts?: { committedOutboxIds?: string[] }) => {
           sends.push({ session, text, outboxIds: [...(opts?.committedOutboxIds ?? [])] });
+          for (const id of opts?.committedOutboxIds ?? []) {
+            const recorded = outbox.getById(id)?.guardBinding;
+            if (live && recorded && JSON.stringify(recorded) !== JSON.stringify(live)) {
+              return { ok: false, sessionName: session, sent: false, reason: "guard_target_changed",
+                error: "Committed wake recipient identity changed; no input written." } as never;
+            }
+          }
           return reply as never;
         },
+        deliveryTarget: () => live,
       },
     });
     outbox = new OutboxHandler(db);
@@ -64,6 +76,7 @@ describe("a seat's queue wake window", () => {
     sends = [];
     activity = "idle-at-prompt";
     waitingOnInput = 0;
+    live = null;
     repo = build();
   });
   afterEach(() => {
@@ -308,5 +321,76 @@ describe("a seat's queue wake window", () => {
     await restarted.drainPendingWakeIntents();
     expect(sends.flatMap((s) => s.outboxIds).sort()).toEqual([`wake-intent-${a}`, `wake-intent-${b}`].sort());
     for (const id of [a, b]) expect(restarted.getById(id)!.lastNudgeResult).toBe("verified");
+  });
+
+  it("a seat relaunched or handed over while a window is open: the new occupant's row is never sent with the old occupant's", async () => {
+    windowSeconds(3);
+    const nodeId = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'writer'").get() as { id: string }).id;
+    live = { nodeId, session: SEAT, occupant: "occupant-1", pane: "%1" };
+    const a = await row("a");
+    // The seat gets a new occupant (a fresh launch or a handover) before the window closes.
+    live = { nodeId, session: SEAT, occupant: "occupant-2", pane: "%1" };
+    const b = await row("b");
+    expect(sends).toEqual([]);
+    await advance(3000);
+    // The new occupant's row is woken on its own and lands; the old occupant's row keeps its own refusal.
+    expect(repo.getById(b)!.lastNudgeResult).toBe("verified");
+    expect(wakeOf(b).state).toBe("delivered");
+    expect(sends.find((s) => s.outboxIds.includes(`wake-intent-${b}`))!.outboxIds).toEqual([`wake-intent-${b}`]);
+    expect(repo.getById(a)!.lastNudgeResult).toBe("failed:Committed wake recipient identity changed; no input written.");
+    expect(wakeOf(a).state).toBe("failed");
+  });
+
+  it("a recovery pass while a window is open leaves its rows to the window's one wake", async () => {
+    windowSeconds(3);
+    const a = await row("a");
+    const b = await row("b");
+    await repo.drainPendingWakeIntents();
+    expect(sends).toEqual([]);
+    await advance(3000);
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`, `wake-intent-${b}`]]);
+  });
+
+  it("turned off while a window is open: a new row is woken at once, and the open window still closes on time", async () => {
+    windowSeconds(3);
+    windowSeconds(3, OTHER); // another seat keeps its window, so the daemon still has one set
+    const a = await row("a");
+    db.prepare("UPDATE seat_wake_window SET window_ms = 0 WHERE node_id = (SELECT id FROM nodes WHERE logical_id = 'writer')").run();
+    const b = await row("b");
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${b}`]]);
+    await advance(3000);
+    expect(sends.at(-1)!.outboxIds).toEqual([`wake-intent-${a}`]);
+  });
+
+  it("a window holds at most 20 rows: the 21st opens the next window", async () => {
+    windowSeconds(3);
+    const ids: string[] = [];
+    for (let i = 0; i < 21; i++) ids.push(await row(`r${i}`));
+    expect(sends).toEqual([]);
+    await advance(3000);
+    expect(sends.map((s) => s.outboxIds)).toEqual([ids.slice(0, 20).map((id) => `wake-intent-${id}`), [`wake-intent-${ids[20]}`]]);
+  });
+
+  it("a row a registered person creates for the seat through the queue route is woken at once, outside the window", async () => {
+    windowSeconds(3);
+    const a = await row("a");
+    const fromPerson = await row("from a person", { sourceSession: PERSON });
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${fromPerson}`]]);
+    await advance(3000);
+    expect(sends.at(-1)!.outboxIds).toEqual([`wake-intent-${a}`]);
+  });
+
+  it("a daemon stopping cancels the open window's send: its rows stay pending for the next start", async () => {
+    windowSeconds(3);
+    const a = await row("a");
+    repo.stopWakeWindows();
+    await advance(3000);
+    expect(sends).toEqual([]);
+    expect(wakeOf(a).state).toBe("pending");
+    const restarted = build();
+    expect(restarted.reconcileAbandonedWakeIntents()).toBe(0);
+    await restarted.drainPendingWakeIntents();
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`]]);
+    expect(restarted.getById(a)!.lastNudgeResult).toBe("verified");
   });
 });

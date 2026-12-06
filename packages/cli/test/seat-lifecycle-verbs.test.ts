@@ -1045,7 +1045,7 @@ it("set-wake-window posts whole seconds and the reason, refuses others locally, 
     { path: "/api/seat/wake-window/dev%40rig", body: undefined },
   ]);
   calls.length = 0;
-  for (const seconds of ["61", "1.5", "three"]) {
+  for (const seconds of ["21", "1.5", "three"]) {
     const result = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", seconds, "--reason", "no"], { from: "user" }));
     expect(result.exitCode).toBe(1);
   }

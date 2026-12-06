@@ -567,7 +567,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       // Nothing is written to sessions: seats that survive stay as they are.
       ["keep-alive", () => deps.keepAliveSupervisor?.stop()],
       // While transport still works: let the delivery in flight finish; the rest wait for the next start.
-      ["wake-recovery", () => wakeRecovery.stop()],
+      // An open queue wake window's timer is cancelled too: its rows stay pending for the next start's recovery (#4490).
+      ["wake-recovery", () => { deps.queueRepo?.stopWakeWindows(); return wakeRecovery.stop(); }],
       ["terminal-following", () => deps.terminalService?.stop()],
       ["rex-status", () => deps.rexStatusRelay?.stop()],
       ["timers", () => {

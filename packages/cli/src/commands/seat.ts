@@ -794,20 +794,22 @@ Examples:
       await guardRequest("GET", `/api/hook-bridge/seat/${encodeURIComponent(seat)}`, undefined, opts.json);
     });
   cmd.command("set-wake-window").argument("<seat>")
-    .requiredOption("--seconds <n>", "how long the first routine queue wake waits for others to share it, 1 to 60; 0 turns it off")
+    .requiredOption("--seconds <n>", "how long the first routine queue wake waits for others to share it, 1 to 20; 0 turns it off")
     .requiredOption("--reason <text>").option("--json").description("Set or turn off a seat's queue wake window (off by default)")
     .addHelpText("after", `
 Off (the default), each queue row's wake goes as the row arrives. On, when a routine queue row that an agent creates or
 hands off (rig queue create, rig queue handoff) arrives for this seat while it is observed idle at its prompt, its wake
 waits this many seconds; the routine rows that arrive for the seat in
-that time share the one wake, and the wait is never extended. The rows themselves are recorded at once, as always.
+that time share the one wake (up to 20 rows; the next opens another window), and the wait is never extended. The rows
+themselves are recorded at once, as always. Turned off, the open window takes no more rows and still closes on time.
 
 Urgent and critical rows skip the wait and are woken at once; the open window keeps its other rows. Direct sends,
-explicit notifications, a person's answers, OpenRig's own rows and notices, watchdog timers and permission prompts never
-wait. The wake goes through
+explicit notifications, a registered person's rows and answers, OpenRig's own rows and notices, watchdog timers and
+permission prompts never wait. The wake goes through
 the usual queue delivery, typed or through the hook bridge, with the typing and draft guards unchanged; a row claimed,
-closed or moved while it waited is left out of the wake. If the daemon stops with a window open, its rows are woken at
-the next start, like any wake not yet delivered. From a terminal with no seat identity, the change is recorded as
+closed or moved while it waited is left out of the wake, and a row for a new occupant of the seat (relaunched or handed
+over while the window was open) never shares a wake with the previous occupant's rows. If the daemon stops with a window
+open, its rows are woken at the next start, like any wake not yet delivered. From a terminal with no seat identity, the change is recorded as
 unattributed.
 
 Examples:
@@ -816,7 +818,7 @@ Examples:
   rig seat wake-window dev-impl@my-rig
 `)
     .action(async (seat: string, opts: { seconds: string; reason: string; json?: boolean }) => {
-      if (!/^\d+$/.test(opts.seconds) || Number(opts.seconds) > 60) { console.error("Choose --seconds from 0 (off) to 60."); process.exitCode = 1; return; }
+      if (!/^\d+$/.test(opts.seconds) || Number(opts.seconds) > 20) { console.error("Choose --seconds from 0 (off) to 20."); process.exitCode = 1; return; }
       await guardRequest("POST", `/api/seat/wake-window/${encodeURIComponent(seat)}`, { seconds: Number(opts.seconds), reason: opts.reason }, opts.json);
     });
   cmd.command("wake-window").argument("<seat>").option("--json")

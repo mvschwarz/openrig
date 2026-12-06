@@ -7,7 +7,7 @@ export const seatWakeWindowSchema: Migration = {
   sql: `
     CREATE TABLE seat_wake_window (
       node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
-      window_ms INTEGER NOT NULL CHECK (window_ms BETWEEN 0 AND 60000),
+      window_ms INTEGER NOT NULL CHECK (window_ms BETWEEN 0 AND 20000),
       actor TEXT NOT NULL,
       reason TEXT NOT NULL,
       changed_at TEXT NOT NULL

@@ -54,7 +54,7 @@ describe("a seat's wake window setting", () => {
   });
 
   it.each([
-    [{ seconds: 61, reason: "too long" }, "invalid_wake_window"],
+    [{ seconds: 21, reason: "too long" }, "invalid_wake_window"],
     [{ seconds: 1.5, reason: "not whole" }, "invalid_wake_window"],
     [{ seconds: -1, reason: "negative" }, "invalid_wake_window"],
     [{ seconds: 3, reason: " " }, "wake_window_reason_required"],

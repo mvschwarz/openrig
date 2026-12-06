@@ -3,7 +3,12 @@
 // the meantime share its one wake. QueueRepository applies it; this module only reads and records the setting.
 import type Database from "better-sqlite3";
 
-export const WAKE_WINDOW_MAX_SECONDS = 60;
+/** Under the 30 s that `rig queue create/handoff --verify` waits for a wake's receipt, so a verified create to an idle
+ *  seat with a window still sees its wake land. */
+export const WAKE_WINDOW_MAX_SECONDS = 20;
+/** The most rows one window holds; the next routine row opens a new window, so a large burst is several wakes of a
+ *  readable size rather than one oversized paste. */
+export const WAKE_WINDOW_MAX_MEMBERS = 20;
 
 export class WakeWindowError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
@@ -44,7 +49,7 @@ export function readWakeWindow(db: Database.Database, nodeId: string): WakeWindo
 }
 
 /** Sets the seat's window in whole seconds, 1 to WAKE_WINDOW_MAX_SECONDS, or 0 to turn it off. A window already open
- *  for the seat keeps the length it opened with. */
+ *  for the seat keeps the length it opened with; once the window is turned off, no new row joins it. */
 export function setWakeWindow(db: Database.Database, nodeId: string, seconds: number, actor: string, reason: string, now = new Date()): WakeWindowSetting {
   if (!Number.isInteger(seconds) || seconds < 0 || seconds > WAKE_WINDOW_MAX_SECONDS) {
     throw new WakeWindowError("invalid_wake_window", `seconds must be a whole number from 0 (off) to ${WAKE_WINDOW_MAX_SECONDS}.`);

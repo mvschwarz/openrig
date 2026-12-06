@@ -474,20 +474,28 @@ rig seat set-wake-window dev-impl@my-rig --seconds 0 --reason "back to one wake 
 ```
 
 - When a routine queue row that an agent creates or hands off (`rig queue create`, `rig queue handoff`) arrives for a
-  seat with a window set, and the seat is observed idle at its prompt, its wake waits for the window (1 to 60 seconds). The routine rows that arrive for the seat in that time
-  join the same wake. The window is fixed: a row that arrives in it never extends it. A seat that is busy, waiting on
-  input or whose activity can't be read is woken at once, as with the window off.
+  seat with a window set, and the seat is observed idle at its prompt, its wake waits for the window (1 to 20 seconds).
+  The routine rows that arrive for the seat in that time join the same wake, up to 20 rows; the next row opens another
+  window. The window is fixed: a row that arrives in it never extends it. A seat that is busy, waiting on input or whose
+  activity can't be read is woken at once, as with the window off.
 - Rows are recorded at once. Only the wake waits; `rig queue` shows a waiting row as pending, with no wake result yet.
+  `rig queue create --verify` and `rig queue handoff --verify` wait up to 30 seconds for the wake's receipt, which is
+  why the window is at most 20 seconds: a verified row to a seat with a window still reports its wake.
+- Turning the window off (`--seconds 0`) stops new rows from joining at once; a window already open still closes at its
+  time. If the seat is relaunched or handed over while a window is open, the new occupant's rows are woken apart from
+  the previous occupant's when the window closes: a wake is only ever shared by rows for the same occupant.
 - An urgent or critical row skips the wait and is woken at once, on its own. An open window keeps its other rows and its
-  close time. Direct sends, explicit notifications, a person's answers, OpenRig's own rows and notices (and any row its
-  own components create or hand on), watchdog reminders and permission prompts never wait.
+  close time. Direct sends, explicit notifications, rows from a registered person (their answers through Mission
+  Control or the gateway, or a `rig queue create` with a person as the source), OpenRig's own rows and notices (and any
+  row its own components create or hand on), watchdog reminders and permission prompts never wait.
 - When the window closes, its rows go through the usual queue delivery as one combined wake (the same one a returned
   result and its resume share): typed, or through the hook bridge, with the typing guard's levels and the draft-aware
   check unchanged. A row claimed, closed or moved while it waited is left out. A row the seat's level holds differently
   from the first row is delivered on its own.
 - Each row records its own wake result, as before: an uncertain or unconfirmed wake is recorded as uncertain, never as
   delivered, and keeps its existing recovery. The window itself lives only in the daemon's memory: if the daemon stops
-  with a window open, its rows are woken at the next start, like any wake not yet delivered.
+  with a window open, its rows are woken at the next start, like any wake not yet delivered; a recovery pass while the
+  daemon runs leaves a waiting row to its window.
 
 ## Input evidence and outcomes
 
