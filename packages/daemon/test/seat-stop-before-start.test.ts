@@ -171,11 +171,12 @@ describe("a stop recorded before a seat's first start", () => {
     // No snapshot yet (a failed first rig up, or before the first periodic one): the refusal names the step that works.
     const refused = await post(`/api/rigs/${rigId()}/nodes/dev.b/launch`, {});
     expect(refused.status).toBe(404);
+    // The commands name the rig by its id, never ambiguous, since two rigs may share a name; the prose keeps the name.
     expect(refused.body).toMatchObject({ ok: false, code: "no_usable_snapshot",
-      message: "Rig team has no usable snapshot, so dev.b can't be launched from one yet. Take one with: rig snapshot team, then run rig launch team dev.b again." });
+      message: `Rig team has no usable snapshot, so dev.b can't be launched from one yet. Take one with: rig snapshot ${rigId()}, then run rig launch ${rigId()} dev.b again.` });
     expect(launches).toEqual([]);
 
-    // The snapshot `rig snapshot team` takes, then the same launch starts the seat.
+    // The snapshot `rig snapshot <rig id>` takes, then the same launch starts the seat.
     expect((await post(`/api/rigs/${rigId()}/snapshots`, {})).status).toBeLessThan(300);
     const started = await post(`/api/rigs/${rigId()}/nodes/dev.b/launch`, {});
     expect(started.status, JSON.stringify(started.body)).toBe(201);

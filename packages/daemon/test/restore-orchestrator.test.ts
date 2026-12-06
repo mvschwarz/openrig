@@ -1217,8 +1217,10 @@ describe("RestoreOrchestrator", () => {
       const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "worker");
       expect(result.launched?.[0]?.status).toBe("awaiting-decision");
       expect(result.launched?.[0]?.error).toMatch(/current session/);
-      // The stopped session can't record its id any more, so only the deliberate fresh start is advised.
-      expect(result.launched?.[0]?.error).toContain("That session isn't running, so its id won't be recorded now; to start only this seat, start it fresh deliberately:");
+      // The stopped session isn't expected to record its id, so only the deliberate fresh start is advised. A write already on
+      // its way may still land, so the advice doesn't promise it won't, and says a relaunch then resumes it.
+      expect(result.launched?.[0]?.error).toContain("That session isn't running, so its id isn't expected to be recorded (if one already on its way is, launching again resumes that conversation); to start only this seat, start it fresh deliberately:");
+      expect(result.launched?.[0]?.error).not.toContain("won't be recorded");
       expect(result.launched?.[0]?.error).not.toContain("once the id is recorded");
       expect(claude.resume).not.toHaveBeenCalled();
       // A session still running can record it, so waiting for the id stays advised beside the fresh start.
