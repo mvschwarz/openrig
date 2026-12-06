@@ -235,6 +235,19 @@ it("counts consecutive failed turns separately but sends them as one failure epi
     expect(notices()).toHaveLength(2);
   });
 
+  it("keeps one reporter's own report order across the usage merge, even on a backwards clock", async () => {
+    const { post, health, notices } = fixture();
+    // The reporter's second turn succeeded but its clock ran backwards; the usage merge used to
+    //  re-sort live rows by timestamp, flipping the two and showing the later success as a failure.
+    expect((await post(1, "error", "first-run", "2099-12-03T08:00:05.000Z", "late-fail")).status).toBe(200);
+    expect(notices()).toHaveLength(1);
+    expect((await post(2, "stop", "first-run", "2099-12-03T08:00:00.000Z", "early-stop")).status).toBe(200);
+    expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+      state: "succeeded", episode: null, counts: { failed: 1, succeeded: 1 },
+    } }] } });
+    expect(notices()).toHaveLength(1);
+  });
+
 it("ends a failure episode at a success: error, error, stop, error gives 3 counts and 2 notices", async () => {
   const { usage, post, health, notices } = fixture();
   // A different entry id per turn, the same id in both reports of one turn (the real event shape).

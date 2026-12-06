@@ -253,4 +253,19 @@ describe("recent turn results", () => {
     expect(after).toMatchObject({ state: "failed", counts: { failed: 2, succeeded: 1 }, history: { sampled: 3 } });
     expect(after.episode).not.toBe(run.episode);
   });
+
+  it("keeps one reporter's own order across the usage merge when its clock runs backwards", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    db.exec("CREATE TABLE sessions (id TEXT, node_id TEXT, session_name TEXT)");
+    // The reporter's second turn succeeded, but its clock ran backwards: a timestamp re-sort would
+    //  flip the two and show the later success as a failure. The reporter's sequence order wins.
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 1, source: "pi-rpc",
+      at: "2026-12-03T08:00:05.000Z", marker: "error", entryId: "backwards-fail" });
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 2, source: "pi-rpc",
+      at: "2026-12-03T08:00:00.000Z", marker: "stop", entryId: "backwards-stop" });
+    expect(readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z")).toMatchObject({
+      state: "succeeded", episode: null, counts: { failed: 1, succeeded: 1 }, history: { sampled: 2 },
+    });
+  });
 });

@@ -142,7 +142,18 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
         AND seat_session = (SELECT session_name FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1)
         AND entry_timestamp > strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND stop_reason IN ('stop', 'error', 'length', 'aborted')
         ORDER BY entry_timestamp DESC, id DESC LIMIT ?`).all(nodeId, generation, nodeId, piBootAt, LIMIT) as Row[];
-      const ordered = [...rows, ...usage].sort((a, b) => b.at.localeCompare(a.at));
+      // Interleave the two sources by timestamp, but never re-sort within one source: the live rows
+      //  keep the reporter's own sequence order (a reporter whose clock runs backwards must not have
+      //  its turns flipped — its later success would read as a failure), and the usage rows keep
+      //  Pi's entry order. This runs even when the usage query returns no rows.
+      const ordered: Row[] = [];
+      let next = 0, nextUsage = 0;
+      while (next < rows.length || nextUsage < usage.length) {
+        const liveAt = next < rows.length ? rows[next]!.at : null;
+        const usageAt = nextUsage < usage.length ? usage[nextUsage]!.at : null;
+        const takeLive = usageAt === null || (liveAt !== null && liveAt.localeCompare(usageAt) >= 0);
+        ordered.push(takeLive ? rows[next++]! : usage[nextUsage++]!);
+      }
       // An assistant error alone cannot settle a retry. The native reporter can.
       rows = ordered.filter((row, i) => row.source !== "pi-usage" || row.marker !== "error"
         || (ordered.slice(i + 1).find(r => r.source !== "pi-usage" || r.marker === "stop")?.marker !== "retry"
