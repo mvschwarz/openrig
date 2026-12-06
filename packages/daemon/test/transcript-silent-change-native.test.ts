@@ -57,7 +57,7 @@ interface Seat {
   done: () => Promise<void>;
 }
 
-async function seat(name: string, opts: { history: number; screen: string; listingDelayS?: number }): Promise<Seat> {
+async function seat(name: string, opts: { history: number; screen: string; listingDelayS?: number; rotationResultDelayMs?: number }): Promise<Seat> {
   const socket = `silent-${name.replace(/\W/g, "")}-${process.pid}`;
   const root = mkdtempSync(join(tmpdir(), `silent-${name.replace(/\W/g, "")}-`));
   writeFileSync(join(root, "tmux.conf"), `set -g history-limit ${opts.history}\n`);
@@ -80,6 +80,7 @@ async function seat(name: string, opts: { history: number; screen: string; listi
         ? (await exec("sh", ["-c", `sleep ${opts.listingDelayS}; exec "$0" "$@"`, TMUX, ...base, ...args], { timeout: 30_000 })).stdout
         : await run(...args).catch((err) => { if (capture && args.includes("-1000")) rotationCalls.failed += 1; throw err; });
       if (capture) lastEnd[args.includes("-1000") ? "rotation" : "structural"] = Date.now();
+      if (capture && args.includes("-1000") && opts.rotationResultDelayMs) await wait(opts.rotationResultDelayMs);
       return out;
     } finally { if (listing) listings.live -= 1; }
   });
@@ -204,6 +205,16 @@ const seats: Seat[] = [];
 afterAll(async () => { for (const s of seats) await s.done(); });
 
 describe.skipIf(!nativeAvailable).concurrent("silent text changes on an idle seat", () => {
+  it("does not timestamp a delayed rotation result after the real capture", async () => {
+    const s = await seat("delayed-s@r", { history: 2000, screen: PROMPT, rotationResultDelayMs: 700 });
+    seats.push(s);
+    const swap = CASES.find((c) => c.label === "swap-pane with a same-size pane")!;
+    const r = await measure(s, "delayed rotation result", () => swap.op(s));
+    expect(r.transcriptAtTick).toBe(true);
+    expect(r.verdictAtSweep).toBe(true);
+    expect(r.capturedAhead, "capture times ahead of the last real capture").toBe(0);
+  }, WAIT_MS + 40_000);
+
   CASES.forEach((c, i) => {
     it(c.label, async () => {
       const s = await seat(`c${i}-s@r`, { history: c.history, screen: c.screen });
