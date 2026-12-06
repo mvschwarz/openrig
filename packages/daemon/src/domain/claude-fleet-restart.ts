@@ -162,7 +162,7 @@ function singleSeatCommand(seat: string): string {
 
 /** A seat whose name now names another seat too, or none: the CLI names a seat only by name, so no command reaches it. */
 const NAME_SHARED_STEP = "No single-seat command reaches this seat now: its name names another seat too (or none). rig ps --nodes shows "
-  + "the seats; once its name names it alone, restart it with rig seat restart <seat> --keep-conversation.";
+  + "the seats; once its name names it alone, restart it with rig seat restart <seat> --keep-conversation --reason <text>.";
 
 /** What to do about a seat the run didn't restart: its own single-seat command, or why there is none. */
 function recoveryFor(row: FleetPlanRow, code?: string): { step?: string; command?: string } {
@@ -230,7 +230,7 @@ export async function planFleet(deps: FleetDeps, request: FleetPlanRequest): Pro
   if (request.runtime && request.runtime !== FLEET_RUNTIME) {
     return { ok: false, code: "runtime_not_supported",
       message: `The fleet restart supports Claude Code seats only; ${request.runtime} seats were not restarted or checked.`,
-      guidance: "Restart other seats one at a time (rig seat restart <seat>)." };
+      guidance: "Restart other seats one at a time (rig seat restart <seat> --keep-conversation --reason <text>)." };
   }
   const wait = validateWait(request.waitForIdle);
   if (wait) return wait;

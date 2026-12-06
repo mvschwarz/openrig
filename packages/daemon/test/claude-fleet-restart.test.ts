@@ -177,7 +177,9 @@ describe("fleet restart (#3766)", () => {
     db = createFullTestDb();
     rig("alpha", [["a.claude", "claude-code"]]);
     seats.set("a-claude@alpha", { fingerprint: "fa", applies: true });
-    expect(await planFleet(deps(), { rigs: ["alpha"], runtime: "codex" })).toMatchObject({ ok: false, code: "runtime_not_supported" });
+    expect(await planFleet(deps(), { rigs: ["alpha"], runtime: "codex" })).toMatchObject({ ok: false, code: "runtime_not_supported",
+      // Round 5 (4816369524): a command the CLI would run as shown, with the --keep-conversation and --reason it requires.
+      guidance: expect.stringContaining("rig seat restart <seat> --keep-conversation --reason <text>") });
     expect(await planFleet(deps(), { rigs: ["nope"] })).toMatchObject({ ok: false, code: "unknown_rig" });
     expect(await planFleet(deps(), { rigs: ["alpha"], runtime: "claude-code" })).toMatchObject({ ok: true });
   });
@@ -575,6 +577,7 @@ describe("fleet restart (#3766)", () => {
     const a = run!.results.find((r) => r.seat === "a-claude@alpha")!;
     expect(a.kind).toBe("refused");
     expect(a.recovery).toEqual({ step: expect.stringMatching(/No single-seat command reaches this seat/) });
+    expect(a.recovery!.step).toContain("restart it with rig seat restart <seat> --keep-conversation --reason <text>.");
   });
 
   // PR #4488 review, round 4 (4813864334): the suggested apply names the rigs the plan selected by id, in order, so a name
