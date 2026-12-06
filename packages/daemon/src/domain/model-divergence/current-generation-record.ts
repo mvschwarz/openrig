@@ -13,6 +13,7 @@ import { isShellForeground } from "../shell-classifier.js";
 import { commandNamesClaude } from "../native-process-lineage.js";
 import { parseWindowsCommandLine } from "../../adapters/windows-argv.js";
 import { windowsManagedRunnerParent } from "../windows-cmd-bridge.js";
+import { recognizedWindowsClaudeScript } from "../windows-provider-command.js";
 
 export interface ProcessRow {
   platform?: "win32";
@@ -176,6 +177,13 @@ function nativeExecutableIs(row: ProcessRow, name: string): boolean {
   return basename(executable.replaceAll("\\", "/")).toLowerCase() === `${name}.exe`;
 }
 
+/** A Windows Claude process: its native `claude.exe`, or Node running the npm package's entry script. The script is
+ *  recognised as native-process-lineage recognises it (the package's own manifest and entry), never as any Node script. */
+function windowsClaudeProcess(row: ProcessRow): boolean {
+  if (nativeExecutableIs(row, "claude")) return true;
+  return nativeExecutableIs(row, "node") && recognizedWindowsClaudeScript(parseWindowsCommandLine(row.command)[1] ?? "") !== null;
+}
+
 function commandBasenameIs(name: string): (command: string, row: ProcessRow) => boolean {
   return (command, row) => row.platform === "win32" ? nativeExecutableIs(row, name) : command.trim().split(/\s+/).filter(Boolean).some((token) => {
     const unquoted = token.replace(/^['"]|['"]$/g, "");
@@ -213,7 +221,7 @@ export async function paneClaudeSessionIdArgument(
   const panePid = await deps.getPanePid(sessionTarget);
   if (!panePid) return { ok: false, reason: `no live pane pid for ${sessionTarget}` };
   const processes = await deps.listProcesses();
-  const claudePids = findDescendants(processes, panePid, (command, row) => row.platform === "win32" ? nativeExecutableIs(row, "claude") : commandNamesClaude(command));
+  const claudePids = findDescendants(processes, panePid, (command, row) => row.platform === "win32" ? windowsClaudeProcess(row) : commandNamesClaude(command));
   if (claudePids.length === 0) return { ok: false, reason: `no claude process under the live pane of ${sessionTarget}` };
   const ids = new Set<string>();
   for (const pid of claudePids) {
@@ -277,7 +285,7 @@ export async function resolveIdentityVerifiedClaudeRecord(
   }
 
   const processes = await deps.listProcesses();
-  const claudePids = findDescendants(processes, panePid, (command, row) => row.platform === "win32" ? nativeExecutableIs(row, "claude") : commandNamesClaude(command));
+  const claudePids = findDescendants(processes, panePid, (command, row) => row.platform === "win32" ? windowsClaudeProcess(row) : commandNamesClaude(command));
   if (claudePids.length === 0) {
     return { ok: false, reason: `no claude process under verified pane ${binding.tmuxPane}` };
   }
