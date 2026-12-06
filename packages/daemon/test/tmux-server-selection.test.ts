@@ -12,7 +12,8 @@ const PINNED_MARKER = "openrig-tmux-pinned-v1\n";
 // its TMPDIR exactly (OPENRIG_TEST_KEEP_TMPDIR=1, as in the shared hermetic setup) or /tmp is not writable.
 // Resolved like the setup's TMPDIR: on macOS /tmp is a symlink to /private/tmp, and the selector reads paths canonically.
 function makeFixtureRoot(): string {
-  const underTmpdir = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t")));
+  // On Windows the selector reads the physical spelling (realpathSync.native), e.g. C:\Windows\Temp for TEMP=C:\Windows\TEMP.
+  const underTmpdir = () => (process.platform === "win32" ? fs.realpathSync.native : fs.realpathSync)(fs.mkdtempSync(path.join(os.tmpdir(), "t")));
   if (process.platform === "win32" || process.env.OPENRIG_TEST_KEEP_TMPDIR === "1") return underTmpdir();
   try { return fs.realpathSync(fs.mkdtempSync("/tmp/ors-")); }
   catch { return underTmpdir(); }

@@ -38,10 +38,8 @@ export const PARENT_SESSION_ENV_KEYS = [
 export function parentSessionEnvKeys(env: Readonly<Record<string, string | undefined>>, platform: NodeJS.Platform = process.platform): string[] {
   const keys: string[] = [...PARENT_SESSION_ENV_KEYS];
   if (readPlatformEnv(env, "CLAUDECODE", platform)) keys.push("CLAUDE_EFFORT");
-  if (platform === "win32") {
-    const names = new Set(keys);
-    return Object.keys(env).filter(key => names.has(key.toUpperCase()));
-  }
+  // Windows names are case-insensitive: every spelling of a listed name, in the list's order.
+  if (platform === "win32") return keys.flatMap(name => Object.keys(env).filter(key => key.toUpperCase() === name));
   return keys.filter((key) => key in env);
 }
 
