@@ -2990,8 +2990,11 @@ describe("RestoreOrchestrator", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.result.nodes[0]?.status).toBe("attention_required");
+    // Missing proof (no native process, a background or unrelated one, no start time) is unconfirmed; positive contrary
+    // evidence (another conversation, a changed process or pane) is mismatch. Either way restore keeps attention.
+    const missingProof = ["bare", "background", "unrelated", "missing-metadata"].includes(failure);
     expect(db.prepare("SELECT verdict FROM seat_identity_verdicts WHERE node_id = ?").get(result.result.nodes[0]!.nodeId))
-      .toEqual({ verdict: failure === "process-error" ? "tmux_unavailable" : "mismatch" });
+      .toEqual({ verdict: failure === "process-error" ? "tmux_unavailable" : missingProof ? "unconfirmed" : "mismatch" });
     expect(tmux.sendKeys).not.toHaveBeenCalled();
   });
 
@@ -3106,6 +3109,7 @@ describe("RestoreOrchestrator", () => {
       resumeToken,
     });
     const tmux = { ...mockTmux(), getPaneCommand: vi.fn(async () => "node") } as unknown as TmuxAdapter;
+    // The argv resumes another conversation: positive contrary evidence, so mismatch with that reason.
     const codexArgv = ["codex", "-p", "resume", "resume", "--add-dir", "/tmp/openrig-state", "different-thread", "resume", resumeToken];
     const codexCommand = codexArgv.join(" ");
     const result = await createOrchestrator({
@@ -3124,7 +3128,7 @@ describe("RestoreOrchestrator", () => {
     expect(db.prepare("SELECT verdict, reason, observed_pid, observed_command FROM seat_identity_verdicts WHERE node_id = ?")
       .get(result.result.nodes[0]!.nodeId)).toEqual({
         verdict: "mismatch",
-        reason: "process_identity_ambiguous",
+        reason: "process_identity_mismatch",
         observed_pid: 1234,
         observed_command: "node",
       });
@@ -3151,9 +3155,10 @@ describe("RestoreOrchestrator", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.result.nodes[0]!.status).toBe("attention_required");
+    // No argv: the command text alone can't prove which conversation runs, so unconfirmed (restore keeps attention).
     expect(db.prepare("SELECT verdict, reason, observed_pid, observed_command FROM seat_identity_verdicts WHERE node_id = ?")
       .get(result.result.nodes[0]!.nodeId)).toEqual({
-        verdict: "mismatch",
+        verdict: "unconfirmed",
         reason: "process_identity_ambiguous",
         observed_pid: 1234,
         observed_command: "node",
@@ -3207,7 +3212,7 @@ describe("RestoreOrchestrator", () => {
       } else {
         expect(result.result.nodes[0]!.error).toContain("did not pass the process check for runtime 'claude-code'");
         expect(result.result.nodes[0]!.error).toContain("could not be found in the process listing");
-        expect(verdict).toEqual({ verdict: "mismatch", reason: "process_identity_ambiguous" });
+        expect(verdict).toEqual({ verdict: "unconfirmed", reason: "process_identity_ambiguous" });
       }
     },
   );
@@ -4080,7 +4085,9 @@ describe("RestoreOrchestrator", () => {
     } else {
       expect(result.result.nodes[0]?.status).toBe("attention_required");
       const identityOnly = mode === "no usable screen" || mode === "trust gate";
-      expect(verdict.verdict).toBe(identityOnly ? "verified" : "mismatch");
+      // Another conversation or a reused PID contradicts the seat; the other failures only leave it unproved.
+      const contradicted = mode === "wrong token" || mode === "native PID reused" || mode === "pane PID reused";
+      expect(verdict.verdict).toBe(identityOnly ? "verified" : contradicted ? "mismatch" : "unconfirmed");
       if (identityOnly || mode === "shell only") {
         // An attempted UUID may be retained without certifying conversation
         // readiness. Periodic identity must not clear this startup failure.
