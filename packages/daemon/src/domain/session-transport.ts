@@ -3712,7 +3712,8 @@ export class SessionTransport {
     const rotationAdmitted = runtime === "codex" && sessionMeta.rotation !== null;
     const rechecksBinding = runtime === "claude-code" || rotationAdmitted;
     // The adapter awaits its pane and input checks before it writes, so a check made before the call can be stale by the
-    // key. For a rotation-admitted send the binding is read once more in the adapter's last synchronous step before Enter.
+    // write. For a rotation-admitted send the binding is read once more in the adapter's last synchronous step before the
+    // paste and before each Enter.
     const beforeEnter = rotationAdmitted ? () => {
       if (bindingChanged()) throw new DeliveryGuardError("recipient_binding_changed", "the recipient's binding changed");
     } : undefined;
@@ -4031,6 +4032,7 @@ export class SessionTransport {
           () => this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => {
             if (checkOriginal) beforeOriginalInput();
             beforeKey?.();
+            beforeEnter?.();
             enterIssued = true;
           }, checkOriginal ? { beforeKeys: checkOriginal } : undefined),
           (result) => result.ok ? "ok" : "failed",
@@ -4038,6 +4040,7 @@ export class SessionTransport {
       } catch (error) {
         // Unguarded, the adapter's pre-key check throws instead of returning a result; no key was sent.
         if (!enterIssued && error instanceof DeliveryGuardError && error.code === CALLER_CANCELLED && cancel?.aborted) return callerCancelled(sessionName);
+        if (!enterIssued && error instanceof DeliveryGuardError && error.code === "recipient_binding_changed") return changedRecipient();
         if (enterIssued && error && typeof error === "object") Object.assign(error, { inputAttempted: true });
         throw error;
       }
@@ -4407,7 +4410,7 @@ export class SessionTransport {
     // A held message's retry reads its admission again at the adapter's last step before the paste, as it did under the
     // lease: a drain, restore or mode change that began during the awaited steps since then keeps it held, nothing pasted.
     const retry = opts?.retryAdmission;
-    const beforePaste = cancel || retry ? () => {
+    const beforePaste = cancel || retry || beforeEnter ? () => {
       opts?.beforeWrite?.();
       if (retry) {
         let admitted = false;
@@ -4415,6 +4418,7 @@ export class SessionTransport {
         if (!admitted) throw new DeliveryGuardError(HELD_RETRY_NOT_ADMITTED, "The held message's retry is no longer admitted (delivery mode, drain or restore changed while it waited); nothing was pasted.");
       }
       if (cancel?.aborted) throw new DeliveryGuardError(CALLER_CANCELLED, "caller cancelled before the paste");
+      beforeEnter?.();
     } : opts?.beforeWrite;
     const preserveInput = opts?.preserveInput ? async () => {
       const readBox = async () => runtime === "claude-code" || runtime === "codex"
@@ -4477,6 +4481,7 @@ export class SessionTransport {
     if (!textResult.ok && textResult.code === CALLER_CANCELLED && cancel?.aborted) {
       return observe({ ...cancelledSend(), ...(waitMode ? waitEvidence : {}) });
     }
+    if (!textResult.ok && textResult.code === "recipient_binding_changed") return observe({ ...changedRecipient(), ...(waitMode ? waitEvidence : {}) });
     if (!textResult.ok) {
       // A draft refusal is the guard holding the write before any input; it is not an attempted write.
       const policyRefusal = typeof textResult.code === "string" && (textResult.code.startsWith("expected_identity_") || textResult.code.startsWith("draft_") || textResult.code.startsWith("override_input_") || textResult.code === "managed_compaction_pending"
@@ -4566,7 +4571,10 @@ export class SessionTransport {
           if (checkOriginal) return this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => { beforeOriginalInput(); beforeEnter?.(); enterIssued = true; }, { beforeKeys: checkOriginal });
           opts?.beforeWrite?.(); enterIssued = true;
           return opts?.beforeWrite || beforeEnter
-            ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => { opts?.beforeWrite?.(); beforeEnter?.(); }) : this.tmuxAdapter.sendKeys(sessionName, ["Enter"]);
+            ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => {
+              opts?.beforeWrite?.();
+              try { beforeEnter?.(); } catch (error) { enterIssued = false; throw error; }
+            }) : this.tmuxAdapter.sendKeys(sessionName, ["Enter"]);
         },
         (result) => result.ok ? "ok" : "failed",
       );
@@ -4589,6 +4597,8 @@ export class SessionTransport {
       }
     } catch (error) {
       promptSubmit?.stop();
+      // An adapter without the delivery guard throws the refusal instead of returning it; no key was sent.
+      if (!enterIssued && error instanceof DeliveryGuardError && error.code === "recipient_binding_changed") return observe(changedRecipient(true));
       if (error && typeof error === "object") Object.assign(error, { inputWritten: true, enterAttempted: enterIssued });
       throw error;
     }
@@ -5060,7 +5070,7 @@ export class SessionTransport {
       const rows = await (this.listProcesses ?? listNativeProcesses)();
       const why = explainNativeRejection(rows, panePid, "codex", resumeToken, false, rotation);
       if (why.kind !== "other_conversation" && why.kind !== "rotation_process_mismatch") return "";
-      return ` The Codex process in the pane was started to resume a different conversation than the one recorded for the seat, and OpenRig has no record that this same process moved to the recorded one (for example, after a \`/clear\` that process never reported). To send again, replace the process: \`rig seat launch ${sessionName} --fresh --stop --reason <why>\` starts a blank conversation in its place.`;
+      return ` The Codex process in the pane was started to resume a different conversation than the one recorded for the seat, and OpenRig has no record that this same process moved to the recorded one (for example, after a \`/clear\` that process never reported). To send again, replace the process. If you have a usable snapshot for the conversation you want, stop the seat (\`rig seat stop ${sessionName} --reason <why>\`) and use \`rig launch <rig> <seat> --snapshot-id <id>\` to resume from that snapshot. To start a blank conversation instead, use \`rig seat launch ${sessionName} --fresh --stop --reason <why>\`.`;
     } catch { return ""; }
   }
 

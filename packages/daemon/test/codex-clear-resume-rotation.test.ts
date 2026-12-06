@@ -42,7 +42,8 @@ function hookRows(parentPid: number): NativeProcessRow[] {
   ];
 }
 
-function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; afterPaste?: () => Promise<unknown>; beforeKeys?: (call: number) => Promise<unknown>; boxShowsText?: boolean } = {}) {
+function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; afterPaste?: () => Promise<unknown>; beforeKeys?: (call: number) => Promise<unknown>; beforePaste?: () => Promise<unknown>; boxShowsText?: boolean; staged?: boolean;
+  /** An adapter without the delivery guard throws a caller callback's refusal instead of returning it. */ unguarded?: boolean } = {}) {
   const db = createFullTestDb();
   const rigRepo = new RigRepository(db), registry = new SessionRegistry(db), eventBus = new EventBus(db);
   const rig = rigRepo.createRig("my-rig");
@@ -52,17 +53,22 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
   registry.updateBinding(node.id, { tmuxSession: NAME, tmuxPane: "%1" });
   if (opts.stored !== null) registry.updateResumeToken(session.id, "codex_id", opts.stored ?? T1, "adoption");
   const generation = registry.currentOccupantTenure(node.id)!.generationUuid;
-  let pasted = false;
-  const sendText = vi.fn(async () => { await opts.afterPaste?.(); pasted = true; return { ok: true as const }; });
+  let pasted = opts.staged === true;
+  const refusal = (error: unknown) => {
+    if (error instanceof DeliveryGuardError && !opts.unguarded) return { ok: false as const, code: error.code, message: error.message };
+    throw error;
+  };
+  const sendText = vi.fn(async (_target: string, _text: string, beforeInput?: () => void) => {
+    await opts.beforePaste?.();
+    try { beforeInput?.(); } catch (error) { return refusal(error); }
+    await opts.afterPaste?.(); pasted = true; return { ok: true as const };
+  });
   /** Enter keys that reached the pane: the adapter awaits its pane and input checks (`beforeKeys`), then runs the caller's
    *  last synchronous callback, which can refuse, then writes. */
   const keyWrites = vi.fn();
   const sendKeys = vi.fn(async (_target: string, _keys: string[], beforeInput?: () => void) => {
     await opts.beforeKeys?.(sendKeys.mock.calls.length);
-    try { beforeInput?.(); } catch (error) {
-      if (error instanceof DeliveryGuardError) return { ok: false as const, code: error.code, message: error.message };
-      throw error;
-    }
+    try { beforeInput?.(); } catch (error) { return refusal(error); }
     keyWrites();
     return { ok: true as const };
   });
@@ -112,7 +118,7 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
   const identity = () => rebindAndVerifyPaneIdentity({ db, sessionRegistry: registry, tmux, nodeId: node.id, sessionName: NAME, runtime: "codex",
     expectedResumeToken: (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string }).resume_token,
     listProcesses });
-  return { db, hook, resumeHook, resumed, send, stored, sendText, sendKeys, keyWrites, listProcesses, adopt, relaunch, launchAnchor, identity };
+  return { db, hook, resumeHook, resumed, send, transport, stored, sendText, sendKeys, keyWrites, listProcesses, adopt, relaunch, launchAnchor, identity };
 }
 
 describe("a resumed Codex seat after /clear (#3484)", () => {
@@ -147,6 +153,7 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
       const result = await send();
       expect(result).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
       expect((result as { error: string }).error).toContain("rig seat launch dev-check@my-rig --fresh --stop");
+      expect((result as { error: string }).error).toContain("rig launch <rig> <seat> --snapshot-id <id>");
       expect(sendText).toHaveBeenCalledTimes(1);
     } finally { db.close(); }
   });
@@ -198,6 +205,50 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
       expect(result).toMatchObject({ ok: true });
       expect((result as { warning?: string }).warning ?? "").toContain("still in its input box");
       expect(keyWrites).toHaveBeenCalledTimes(1);
+    } finally { db.close(); }
+  });
+
+  it("pastes nothing when a second /clear lands while the adapter checks the pane before the paste", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    let during: () => Promise<unknown> = async () => {};
+    const { db, hook, resumed, send, sendText, keyWrites } = setup(() => rows, { beforePaste: () => during() });
+    try {
+      resumed();
+      await hook(T2);
+      during = () => hook(T3);
+      const result = await send();
+      expect(result).toMatchObject({ ok: false, sent: false, reason: "target_runtime_conflict" });
+      expect(sendText).toHaveBeenCalledTimes(1);
+      await expect(sendText.mock.results[0]?.value).resolves.toMatchObject({ ok: false });
+      expect(keyWrites).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("does not submit a message already staged when a second /clear lands before the key", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    let during: () => Promise<unknown> = async () => {};
+    const { db, hook, resumed, transport, keyWrites } = setup(() => rows, { beforeKeys: () => during(), boxShowsText: true, staged: true });
+    try {
+      resumed();
+      await hook(T2);
+      during = () => hook(T3);
+      const result = await transport.send(NAME, "", { submitOnly: true, expectedStagedText: "next task" });
+      expect(result).toMatchObject({ ok: false });
+      expect(keyWrites).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("reports the text as pasted, not submitted, when an adapter without the guard throws the refusal at the key", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    let during: () => Promise<unknown> = async () => {};
+    const { db, hook, resumed, send, keyWrites } = setup(() => rows, { beforeKeys: () => during(), unguarded: true });
+    try {
+      resumed();
+      await hook(T2);
+      during = () => hook(T3);
+      const result = await send();
+      expect(result).toMatchObject({ ok: false, sent: true, reason: "target_runtime_conflict" });
+      expect(keyWrites).not.toHaveBeenCalled();
     } finally { db.close(); }
   });
 
@@ -288,6 +339,7 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
       expect(result).toMatchObject({ ok: false, sent: false, reason: "target_runtime_unverified" });
       expect((result as { error: string }).error).toContain("started to resume a different conversation");
       expect((result as { error: string }).error).toContain("rig seat launch dev-check@my-rig --fresh --stop");
+      expect((result as { error: string }).error).toContain("rig launch <rig> <seat> --snapshot-id <id>");
       expect(sendText).not.toHaveBeenCalled();
     } finally { db.close(); }
   });
