@@ -47,9 +47,11 @@ describe("bounded rig_queue_show over HTTP", () => {
   let interceptDaemon: ((request: Request) => Promise<Response | undefined>) | undefined;
   const savedHome = process.env.OPENRIG_HOME;
   const savedDb = process.env.OPENRIG_DB;
+  const savedQueueWaitMaxSeconds = process.env.OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS;
   const savedSelf = getSelfHostId();
 
   beforeEach(async () => {
+    delete process.env.OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS;
     home = fs.mkdtempSync(path.join(os.tmpdir(), "queue-wait-"));
     process.env.OPENRIG_HOME = home;
     dbPath = path.join(home, "queue.sqlite");
@@ -114,6 +116,8 @@ describe("bounded rig_queue_show over HTTP", () => {
     fs.rmSync(home, { recursive: true, force: true });
     if (savedHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = savedHome;
     if (savedDb === undefined) delete process.env.OPENRIG_DB; else process.env.OPENRIG_DB = savedDb;
+    if (savedQueueWaitMaxSeconds === undefined) delete process.env.OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS;
+    else process.env.OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS = savedQueueWaitMaxSeconds;
     setSelfHostId(savedSelf);
   });
 
