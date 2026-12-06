@@ -74,6 +74,11 @@ export const EVENT_SNAPSHOT_KINDS: ReadonlySet<string> = new Set(["fresh-launch"
  *  choice. The same as the periodic default (`snapshots.periodic.retention_keep`). */
 export const EVENT_SNAPSHOT_KEEP = 10;
 
+/** Snapshot ids each database has already found not restore-usable. A saved snapshot's data is never rewritten, and
+ *  whether it parses and passes the structural check depends only on that data, so the answer can't change: the
+ *  newest-first search skips these instead of reading and decoding them again on every call. */
+const notRestoreUsable = new WeakMap<Database.Database, Set<string>>();
+
 export class SnapshotRepository {
   readonly db: Database.Database;
 
@@ -143,16 +148,23 @@ export class SnapshotRepository {
       )
       .all(rigId) as Array<{ id: string }>;
 
+    let known = notRestoreUsable.get(this.db);
+    if (!known) notRestoreUsable.set(this.db, known = new Set());
     for (const { id } of ids) {
+      if (known.has(id)) continue;
       const row = this.rowById(id);
       if (!row) continue;
       let data: SnapshotData;
       try {
         data = decodeStoredSnapshotData(row.data);
-      } catch {
+      } catch (err) {
+        if (err instanceof SyntaxError) known.add(id);
         continue;
       }
-      if (!isRestoreUsableSnapshotData(data)) continue;
+      if (!isRestoreUsableSnapshotData(data)) {
+        known.add(id);
+        continue;
+      }
       completeOccupantResumeIds(this.db, data);
       return { id: row.id, rigId: row.rig_id, kind: row.kind, status: row.status, data, createdAt: row.created_at };
     }

@@ -400,8 +400,9 @@ export function queueRoutes(): Hono {
       message: "The rigs skill you're following for this person (in your skills list, or the file you read it from) makes its optional openrig plugin offer here (its step 2). If this app "
         + "doesn't already have the plugin and you haven't offered it in this conversation, ask them once no other question to them "
         + "is still open (relay any that is, and wait for the reply, first), in a message of its own, before relaying anything new; "
-        + "in Codex, ask in your reply and end your turn. After a yes, until it's installed or they say not now, end each message to "
-        + "them with its install command.",
+        + "in Codex, where asking ends your turn, relay anything new first in the same reply and ask last, as its own question "
+        + "(a bare yes to that reply isn't a yes to the plugin: ask once more, alone). After a yes, until it's installed or they say "
+        + "not now, end each message to them with its install command.",
     };
   }
   /** What OpenRig changed in a Codex config that no person's conversation has heard yet (CodexConfigChanges): the
@@ -1789,10 +1790,11 @@ export function queueRoutes(): Hono {
         if (state === STAGED_PULL_STATE) return STAGED_PULL_STATE;
         return state !== undefined || (entry as { batch?: unknown }).batch !== undefined ? QUEUE_ROW_RECORD : undefined;
       };
-      type Listed = { qitemId: unknown; action: unknown; batch?: unknown; record?: EraseRecord | null; originHostId?: unknown };
+      type Listed = { qitemId: unknown; action: unknown; batch?: unknown; record?: EraseRecord | null; originHostId?: unknown; markerKind?: unknown };
       const entries = listed.map((entry): Listed | null => typeof entry === "string" ? { qitemId: entry, action: fallback as EraseAction }
         : entry && typeof entry === "object" ? { qitemId: (entry as { qitemId?: unknown }).qitemId, action: (entry as { action?: unknown }).action ?? fallback,
-          batch: (entry as { batch?: unknown }).batch, record: recordOf(entry), originHostId: (entry as { originHostId?: unknown }).originHostId }
+          batch: (entry as { batch?: unknown }).batch, record: recordOf(entry), originHostId: (entry as { originHostId?: unknown }).originHostId,
+          markerKind: (entry as { markerKind?: unknown }).markerKind }
         : null);
       if (listed.length === 0 || entries.some((entry) => !entry || typeof entry.qitemId !== "string" || entry.qitemId.length === 0
         || entry.qitemId.trim() !== entry.qitemId || (entry.batch !== undefined && typeof entry.batch !== "string"))) {
@@ -1803,11 +1805,16 @@ export function queueRoutes(): Hono {
       if (entries.some((entry) => entry!.originHostId !== undefined && entry!.originHostId !== null && (typeof entry!.originHostId !== "string" || entry!.originHostId.length === 0))) {
         return refuse("erase_entry_invalid", "originHostId must be a host id or null.");
       }
+      const isMarkerKind = (value: unknown): value is EraseRecord => value === QUEUE_ROW_RECORD || value === STAGED_PULL_STATE;
       scope = { kind: "ids", entries: entries.map((entry) => ({ qitemId: entry!.qitemId as string, action: entry!.action as EraseAction,
         ...(typeof entry!.batch === "string" ? { batch: entry!.batch } : {}),
         ...(entry!.record ? { record: entry!.record } : {}),
         // Only a ledger line (it has a batch) carries a marker origin (#3269); a line from before origins reads as null.
-        ...(typeof entry!.batch === "string" ? { originHostId: typeof entry!.originHostId === "string" ? entry!.originHostId : null } : {}) })),
+        ...(typeof entry!.batch === "string" ? { originHostId: typeof entry!.originHostId === "string" ? entry!.originHostId : null } : {}),
+        // A ledger line's marker kind (#4345). A missing or unrecognized kind replays as unknown.
+        ...(typeof entry!.batch === "string" ? {
+          markerKind: isMarkerKind(entry!.markerKind) ? entry!.markerKind : null,
+        } : {}) })),
         ...(commits.length > 0 ? { commits } : {}) };
     } else {
       const days = (key: string): number => {

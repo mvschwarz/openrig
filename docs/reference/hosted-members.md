@@ -33,7 +33,8 @@ Assistants that run on your machine can reach OpenRig's MCP server locally. Many
   - `rig_queue_list` with `owned` lists its rows;
   - `rig_queue_claim` takes one;
   - `rig_queue_update` closes it done with the answer in `resolution`, or `rig_queue_handoff` hands it on to a seat in its rig.
-- **It can send work too:** `rig_queue_create` to its rig's seats.
+- **It can send work too:** `rig_queue_create` to its rig's seats. [Requests through OpenRig's MCP tools](mcp-requests.md)
+  says how to keep one request as one item, follow it, and read the errors.
 - **Its rows outlive the conversation.** A new conversation with the same grant reaches the same work.
 - **`rig_whoami`** answers the seat its grant names, though the member has no session.
 

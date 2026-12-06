@@ -447,7 +447,8 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     const current = sessionRegistry.getSessionsForRig(seat.rig.id).find(s => s.status === "running")!;
     expect(current.id).not.toBe(seat.session!.id);
     expect(current.startupStatus).toBe(valid ? "ready" : "attention_required");
-    expect(new SeatIdentityStore(db).getForNode(seat.node.id)?.verdict).toBe(valid ? "verified" : "mismatch");
+    // No executable path is missing proof (unconfirmed); another session id is contrary evidence (mismatch).
+    expect(new SeatIdentityStore(db).getForNode(seat.node.id)?.verdict).toBe(valid ? "verified" : mode === "missing path" ? "unconfirmed" : "mismatch");
     expect(alive.has(seat.sessionName)).toBe(true);
   });
 

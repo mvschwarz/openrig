@@ -143,6 +143,9 @@ describe("native session history", () => {
     ].join("\n") + "\n");
     // An assistant line that quotes the header is not the recap arriving.
     fs.writeFileSync(path.join(dir, "conv-quoted.jsonl"), JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: header }] } }) + "\n");
+    fs.appendFileSync(path.join(dir, "conv-quoted.jsonl"), JSON.stringify({
+      type: "user", message: { role: "user", content: [{ type: "tool_result", content: header }] },
+    }) + "\n");
     const codexDir = path.join(home, "codex", "sessions", "2026", "12", "04");
     fs.mkdirSync(codexDir, { recursive: true });
     fs.writeFileSync(path.join(codexDir, "rollout-2026-12-04T10-00-00-thread-seen.jsonl"), [

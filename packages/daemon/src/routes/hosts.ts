@@ -47,13 +47,16 @@
 
 import { Hono } from "hono";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { randomUUID, randomInt } from "node:crypto";
 import { connect } from "node:net";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import { addHostEntry, updateHostEntry, removeHostEntry } from "../domain/hosts/hosts-registry-writer.js";
 import { allRegistryEntries, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
+import { pairedMarkerOf, pairedTokenFileOf, recordPairedToken, removePairedToken } from "../domain/hosts/paired-token.js";
+import { reverseHostUrl, type ReverseChannelHub, type ReverseHostStatus } from "../domain/hosts/reverse-channel.js";
+import { resolveBearer } from "../domain/hosts/remote-daemon-http.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { UNATTRIBUTED_ACTOR, type QueueItem, type QueueRepository } from "../domain/queue-repository.js";
 import { askBackRoute } from "../domain/receiver-context.js";
@@ -181,7 +184,9 @@ function deriveHostId(url: URL): string {
   return raw.replace(/^-+|-+$/g, "") || "paired-host";
 }
 
-export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult }): Hono {
+/** The pairing token file this daemon wrote for a host (`secrets/host-<id>.token`), when an entry's bearer_file is exactly that file.
+ *  Forget deletes only this file, never a credential file a person pointed an entry at by hand. */
+export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult; reverseHub?: ReverseChannelHub | null }): Hono {
   const router = new Hono();
   const bearerToken = opts?.bearerToken ?? null;
   const issued = new Map<string, IssuedPair>();
@@ -196,6 +201,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
   router.use("/pair", requireAuth);
   router.use("/pair/:pairId", requireAuth);
   router.use("/pair-decision", requireAuth);
+  router.use("/:hostId/via/*", requireAuth);
 
   function getRepo(c: { get: (key: string) => unknown }): QueueRepository {
     return c.get("queueRepo" as never) as QueueRepository;
@@ -366,9 +372,9 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
 
   /** The name that machine gives itself (its own GET /api/info), or null: an ssh entry, no answer, or an older daemon
    *  that sends none. This daemon never names another machine itself, so an unknown name stays unknown. */
-  async function remoteMachineName(host: HostEntry, timeoutMs = 1500): Promise<string | null> {
+  async function remoteMachineName(host: HostEntry, timeoutMs = 1500, fetchImpl?: typeof fetch): Promise<string | null> {
     if (host.transport !== "http") return null;
-    const res = await remoteJsonRequest(host, "/api/info", { method: "GET", timeoutMs });
+    const res = await remoteJsonRequest(host, "/api/info", { method: "GET", timeoutMs, ...(fetchImpl ? { fetchImpl } : {}) });
     const name = res.ok ? (res.payload as { name?: unknown } | null)?.name : undefined;
     return typeof name === "string" && name.trim() ? name.trim() : null;
   }
@@ -394,13 +400,23 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       Promise.all(loaded.registry.hosts.map((h) => remoteTerminalReach(h.id, TERMINAL_CHECK_SESSION, { loadRegistry: () => loaded, timeoutMs: 1500 }))),
       Promise.all(loaded.registry.hosts.map((h) => remoteMachineName(h).catch(() => null))),
     ]);
+    // Machines that dial in (transport: reverse): never called, so never probed. Their status is the channel's, and their name is
+    // read over it while it's up. Without a hub (OPENRIG_REVERSE_CHANNEL off), they're listed as unavailable here.
+    const hub = opts?.reverseHub ?? null;
+    const reverse = await Promise.all((loaded.registry.reverseHosts ?? []).map(async (r) => {
+      const link: ReverseHostStatus | { state: "unavailable" } = hub ? hub.status(r.id) : { state: "unavailable" };
+      const name = link.state === "connected" && hub
+        ? await remoteMachineName({ id: r.id, transport: "http", url: reverseHostUrl(r.id), ...(r.bearer_file ? { bearer_file: r.bearer_file } : {}), ...(r.bearer_env ? { bearer_env: r.bearer_env } : {}) }, 1500, hub.fetchVia(undefined)).catch(() => null)
+        : null;
+      return { ...r, name, selected: r.id === selected, status: link.state === "connected" ? "reachable" : "unreachable", link, terminal: link.state === "connected" };
+    }));
     return c.json({
       ownName,
       selected,
-      hosts: loaded.registry.hosts.map((h, i) => {
+      hosts: [...loaded.registry.hosts.map((h, i) => {
         const terminal = terminals[i]!;
         return { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }) };
-      }),
+      }), ...reverse],
     });
   });
 
@@ -730,7 +746,53 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     if (!res.ok) {
       return c.json({ error: "invalid_host_entry", message: res.error }, 400);
     }
-    return c.json({ ok: true, entry: res.entry, path: res.path, wasSelected: id.trim() === selectedHost(c) });
+    // Forget, finished: a machine that dials in loses its live channel at once (its next dial is refused, the entry being gone), and
+    // the token file pairing wrote for this id goes too, so pairing the same machine again starts clean (pairing creates that file
+    // exclusively). Only that file, and only while it still holds the bytes pairing wrote (paired-token.ts): a credential file someone
+    // pointed an entry at by hand, or put at that path in place of pairing's, is theirs, and stays.
+    opts?.reverseHub?.forget(id.trim());
+    const tokenFile = pairedTokenFileOf(res.entry as { id: string; bearer_file?: string }, getOpenRigHome());
+    let tokenFileRemoved = false;
+    if (tokenFile) { try { removePairedToken(tokenFile); tokenFileRemoved = true; } catch { /* reported below */ } }
+    return c.json({ ok: true, entry: res.entry, path: res.path, wasSelected: id.trim() === selectedHost(c), ...(tokenFile ? { tokenFileRemoved } : {}) });
+  });
+
+  // A machine that dials in, for this daemon's own clients (the CLI's --host verbs): `<method> /api/hosts/<id>/via/<path>` is sent over
+  // that machine's channel as `<method> <path>`, with the entry's pairing token, exactly as this daemon's own remote paths send it.
+  // Behind this daemon's own write bearer. Only for reverse entries: an http host is called directly, as today.
+  router.all("/:hostId/via/*", async (c) => {
+    const hub = opts?.reverseHub ?? null;
+    const hostId = c.req.param("hostId");
+    const loaded = loadHostRegistry(defaultHostRegistryPath());
+    const entry = loaded.ok ? loaded.registry.reverseHosts?.find((r) => r.id === hostId) : undefined;
+    if (!entry) return c.json({ error: "not_a_reverse_host", message: `'${hostId}' isn't a machine that dials this daemon` }, 404);
+    if (!hub) return c.json({ error: "reverse_channel_unavailable", message: "this daemon doesn't serve reverse channels" }, 503);
+    const bearer = resolveBearer({ id: entry.id, transport: "http", url: reverseHostUrl(entry.id), ...(entry.bearer_file ? { bearer_file: entry.bearer_file } : {}), ...(entry.bearer_env ? { bearer_env: entry.bearer_env } : {}) }, {});
+    if (!bearer.ok) return c.json({ error: "bearer", message: bearer.detail }, 500);
+    const url = new URL(c.req.url);
+    const marker = `/${encodeURIComponent(hostId)}/via`;
+    const at = url.pathname.indexOf(marker);
+    const path = `${url.pathname.slice(at + marker.length)}${url.search}`;
+    const headers: Record<string, string> = { ...(bearer.token ? { authorization: `Bearer ${bearer.token}` } : {}) };
+    for (const name of ["content-type", "x-openrig-session"]) { const v = c.req.header(name); if (v) headers[name] = v; }
+    const method = c.req.method.toUpperCase();
+    const body = method === "GET" || method === "HEAD" ? undefined : await c.req.text();
+    try {
+      const r = await hub.fetchVia(undefined)(`${reverseHostUrl(entry.id)}${path}`, { method, headers, signal: c.req.raw.signal, ...(body !== undefined ? { body } : {}) });
+      // The headers the machine passed (its answer allowlist): the content type and the queue's page markers, so a --limit read still
+      // says when more rows matched.
+      const answer: Record<string, string> = { "content-type": r.headers.get("content-type") ?? "application/json" };
+      for (const name of ["x-openrig-limit", "x-openrig-truncated"]) { const v = r.headers.get(name); if (v !== null) answer[name] = v; }
+      return new Response(r.body, { status: r.status, headers: answer });
+    } catch (err) {
+      const code = (err as { cause?: { code?: string } }).cause?.code;
+      // The same honesty and the same convention as remote talk's (remote-talk.ts): never sent reads as unreachable (502); dropped in
+      // flight, or no usable answer after it may have arrived, is 202 unconfirmed, and the caller reads the seat before sending again.
+      return code === "ECONNREFUSED"
+        ? c.json({ error: "unreachable", message: `${hostId} has no channel connected to this daemon` }, 502)
+        : c.json({ ok: false, outcome: "unconfirmed", error: (err as Error).message,
+          guidance: "The request may have reached that machine; its outcome is unconfirmed. Read the result there before sending it again." }, 202);
+    }
   });
 
   router.post("/pair", async (c) => {
@@ -885,6 +947,13 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       }
       return c.json({ error: "pair_token_write_failed", message: (err as Error).message }, 500);
     }
+    // Ownership, recorded as part of pairing: Forget removes this token file only while its marker says pairing created it. Without the
+    // marker the pairing isn't finished: the token this attempt created (exclusively, above) goes, and nothing is added.
+    try { recordPairedToken(tokenPath); } catch (err) {
+      rmSync(tokenPath, { force: true });
+      clientPairs.delete(c.req.param("pairId"));
+      return c.json({ error: "pair_token_write_failed", message: `the pairing's ownership marker couldn't be written: ${(err as Error).message}` }, 500);
+    }
     const added = addHostEntry({
       id: rec.hostId,
       transport: "http",
@@ -893,7 +962,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       notes: `paired ${new Date().toISOString().slice(0, 10)}`,
     });
     if (!added.ok) {
-      rmSync(tokenPath, { force: true });
+      rmSync(tokenPath, { force: true }); rmSync(pairedMarkerOf(tokenPath), { force: true });
       clientPairs.delete(c.req.param("pairId"));
       return c.json({ error: "invalid_host_entry", message: added.error }, 400);
     }
