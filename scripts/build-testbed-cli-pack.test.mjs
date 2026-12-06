@@ -35,7 +35,9 @@ const DAEMON_SURFACES = [
 function assertReleaseGuidance(version, note) {
   const [heading, intro = ""] = note.trim().split(/\n\s*\n/, 2);
   assert.equal(heading, `# What changed in OpenRig ${version}`, 'packaged whats-new heading is stale');
-  const named = new RegExp(`OpenRig ${version.replace(/[.]/g, "\\.")}(?![0-9])`);
+  // A longer version that starts with this one (0.7.30, 0.7.3.1, 0.7.3-rc.1, 0.7.3+build) is another version.
+  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const named = new RegExp(`OpenRig ${escaped}(?![0-9]|\\.[0-9]|[-+][-0-9A-Za-z])`);
   assert.match(intro, named, 'packaged whats-new introduction is stale');
 }
 
@@ -46,8 +48,11 @@ test("whats-new names its package version, and rejects stale heading or introduc
   assertReleaseGuidance('0.7.0', `${note} This note is also for an agent on an install that was just upgraded to 0.7.0.`);
   assert.throws(() => assertReleaseGuidance('0.7.0', note.replace('OpenRig 0.7.0', 'OpenRig 0.6.12')), /heading is stale/);
   assert.throws(() => assertReleaseGuidance('0.7.0', note.replace('\n\nOpenRig 0.7.0', '\n\nOpenRig 0.6.12')), /introduction is stale/);
-  // A longer version that starts with this one is another version.
-  assert.throws(() => assertReleaseGuidance('0.7.3', '# What changed in OpenRig 0.7.3\n\nOpenRig 0.7.30 is a patch.'), /introduction is stale/);
+  // A longer version that starts with this one is another version, and a version ending a sentence is still named.
+  for (const other of ['0.7.30', '0.7.3.1', '0.7.3-rc.1', '0.7.3+build.5', '0.7.3--rc', '0.7.3+-build']) {
+    assert.throws(() => assertReleaseGuidance('0.7.3', `# What changed in OpenRig 0.7.3\n\nOpenRig ${other} is a patch.`), /introduction is stale/);
+  }
+  assertReleaseGuidance('0.7.3', '# What changed in OpenRig 0.7.3\n\nThis is OpenRig 0.7.3.');
   assert.throws(() => assertReleaseGuidance('0.7.0', '# What changed in OpenRig 0.7.0'), /introduction is stale/);
 });
 
