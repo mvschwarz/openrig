@@ -9,7 +9,7 @@ import { realDeps } from "./daemon.js";
 import { enumArg, positiveIntArg } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
-import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote, shellWord } from "../cross-host-executor.js";
 import { filePullCursorStore, formatQueuePullReport, runQueuePull, type PullCursorStore, type QueuePullDeps } from "../queue-pull.js";
 import { hostRequestHeaders, loadHostRegistry, resolveHost, resolvePullReceiver } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
@@ -1993,6 +1993,9 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
               case "destination_status":
                 console.error(`Destination status: ${advisory.message}`);
                 break;
+              case "destination_reachability":
+                console.error(`Reachability: ${advisory.message}`);
+                break;
               case "scope_check_skipped":
                 console.error(`Note: ${advisory.message}`);
                 break;
@@ -2837,6 +2840,72 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
         const res = await client.get<unknown>(`/api/queue/whoami?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
         if (!opts.json && res.status < 400) printCurrentWorkChoice(res.data);
+      });
+    });
+
+  cmd
+    .command("wait")
+    .description("Wait for new work addressed to this seat, print it, and exit (a background task's exit wakes its session)")
+    .option("--seat <session>", "Seat whose new work to wait for (defaults to OPENRIG_SESSION_NAME)")
+    .option("--since <cursor>", "The cursor an earlier wait printed: only rows that changed after it count as new")
+    .option("--timeout <seconds>", "Stop after this many seconds and say nothing new arrived (default: wait until work arrives)")
+    .option("--json", "JSON output for agents")
+    .addHelpText("after", `
+New work is a pending row addressed to the seat. With no --since, work already waiting is printed at once.
+The wait only listens: it claims nothing. Claim what you take with rig queue claim <qitemId>.
+Run it again with the printed cursor (--since) to wait for the next work, so a row is never printed twice.
+An answer to a request you sent comes back the same way: block your own row on it (rig queue update <your row>
+--state blocked --blocked-on <request id>), and when the request closes your row is pending again and the wait prints it.
+Run as a background task, an open wait is a running command: Claude Desktop asks before quitting while one runs, and
+Cancel is its default. Give --timeout so a wait nobody needs any more ends by itself.
+Examples:
+  rig queue wait                          # wait until work for this seat arrives
+  rig queue wait --since 568700 --timeout 600 --json`)
+    .action(async (opts: { seat?: string; since?: string; timeout?: string; json?: boolean }) => {
+      const seat = resolveCurrentSession(opts.seat, "seat");
+      if (!seat) return;
+      let since: number | null = null;
+      if (opts.since !== undefined) {
+        since = Number(opts.since);
+        if (!Number.isSafeInteger(since) || since < 0) { console.error("--since takes the cursor an earlier wait printed (a whole number)"); process.exitCode = 1; return; }
+      }
+      let timeoutMs = Infinity;
+      if (opts.timeout !== undefined) {
+        const seconds = Number(opts.timeout);
+        if (!Number.isFinite(seconds) || seconds < 0) { console.error("--timeout takes a number of seconds, 0 or more"); process.exitCode = 1; return; }
+        timeoutMs = seconds * 1000;
+      }
+      const deadline = Date.now() + timeoutMs;
+      const deps = getDeps();
+      await withClient(deps, async (client) => {
+        // One daemon wait is at most 45 seconds; the cursor carries across calls, so nothing is missed or printed twice.
+        for (;;) {
+          const left = deadline - Date.now();
+          const waitSeconds = Math.max(0, Math.min(45, Math.ceil(left / 1000)));
+          const params = new URLSearchParams({ seat, waitSeconds: String(waitSeconds), ...(since !== null ? { since: String(since) } : {}) });
+          const res = await client.get<{ items?: Array<{ qitemId: string; sourceSession: string; summary: string | null }>; cursor?: number; error?: string; message?: string }>(
+            `/api/queue/wait?${params.toString()}`, { timeoutMs: (waitSeconds + 15) * 1000 });
+          if (res.status >= 400 || !res.data || typeof res.data.cursor !== "number") {
+            printResult(opts.json ?? false, res.data, res.status);
+            if (res.status < 400) process.exitCode = 1;
+            return;
+          }
+          const { items = [], cursor } = res.data;
+          since = cursor;
+          if (items.length > 0 || Date.now() >= deadline) {
+            // A seat named with --seat is named again, so the next wait watches the same seat whatever the environment says.
+            const next = `rig queue wait${opts.seat !== undefined ? ` --seat ${shellWord(seat)}` : ""} --since ${cursor}`;
+            // A claim takes its claimant from OPENRIG_SESSION_NAME, so a seat named with --seat is named there.
+            const claim = `${opts.seat !== undefined ? `OPENRIG_SESSION_NAME=${shellWord(seat)} ` : ""}rig queue claim <qitemId>`;
+            if (opts.json) console.log(JSON.stringify({ seat, items, cursor, outcome: items.length ? "work" : "timeout" }, null, 2));
+            else if (items.length) {
+              console.log(`New work for ${seat}:`);
+              for (const item of items) console.log(`  ${item.qitemId}  from ${item.sourceSession}${item.summary ? `  ${item.summary}` : ""}`);
+              console.log(`Claim what you take: ${claim}. Next wait: ${next}`);
+            } else console.log(`Nothing new for ${seat}. Next wait: ${next}`);
+            return;
+          }
+        }
       });
     });
 

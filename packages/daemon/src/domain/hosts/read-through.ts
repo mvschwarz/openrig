@@ -109,6 +109,8 @@ export const READ_THROUGH_EXCLUDED = [
   "/api/queue/recent-transitions",
   "/api/queue/watch",
   "/api/queue/sse",
+  // A seat's own inbox wait: a long poll on its own machine, and its check-in counts only for the seat reading itself.
+  "/api/queue/wait",
 ] as const;
 
 /** Origin response headers a forwarded read keeps: the queue list's page marker (the limit applied, and whether more

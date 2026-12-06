@@ -45,8 +45,10 @@ describe("a self-routed conversation in the create receipt and destination statu
       const ask = await post("/api/queue/create", { destinationSession: CONVERSATION, body: "Which name should the file use?",
         summary: "a question", nudge: false }, "dev-build@client3");
       const asked = await ask.json() as { advisories?: Array<Record<string, unknown>> };
+      // Beside it, whether the conversation is listening now (an open wait): it isn't, and no wake reaches a conversation.
       expect(asked.advisories).toEqual([{ code: "destination_status", status: "conversation", destinationSession: CONVERSATION,
-        availableDestinations: [], message: `${selfRoutedConversationTeaching(CONVERSATION)} A direct send can't reach a conversation; send work there as a queue item.` }]);
+        availableDestinations: [], message: `${selfRoutedConversationTeaching(CONVERSATION)} A direct send can't reach a conversation; send work there as a queue item.` },
+      expect.objectContaining({ code: "destination_reachability", destinationSession: CONVERSATION, listening: false, wakeReceiver: "none" })]);
       expect(JSON.stringify(asked)).not.toMatch(/No live seat|Fix the address|register the human/);
 
       // A direct send is recorded, not delivered, with the same status.

@@ -142,6 +142,22 @@ describe("stuck sweep: a task at a conversation address OpenRig issued", () => {
     expect(repo.getById(notice!.qitemId)!.state).toBe("done");
   });
 
+  it("its notice says whether the conversation read its own queue within the threshold, without saying it read the rows", async () => {
+    const address = await handOver("qitem-goal-1");
+    await ask(address, 61);
+    await sweep();
+    expect(findings()[0]!.body).toContain("queue reads: no read of its own queue is recorded here\n");
+    // Not "listening", which a create's receipt uses for a read within the last 2 minutes.
+    expect(findings()[0]!.body).not.toContain("listening:");
+    // A wait or a list of its own inbox: the conversation is reading its queue. Only a claim says it took a row.
+    repo.recordInboxCheckIn(address);
+    await sweep();
+    const [notice, ...more] = findings();
+    expect(more).toEqual([]);
+    expect(repo.getById(notice!.qitemId)!.body).toContain("queue reads: it read its own queue within the last 60 min\n");
+    expect(repo.getById(notice!.qitemId)!.body).toContain("OpenRig can't tell whether the conversation has read them: only a claim shows it picked one up");
+  });
+
   it("a task the conversation claimed and hasn't moved goes to the seat that sent it, without telling it to fix the address", async () => {
     const address = await handOver("qitem-goal-1");
     const task = await ask(address);

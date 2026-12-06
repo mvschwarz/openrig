@@ -33,8 +33,9 @@ import { resolveOperatorSeat, resolveRecoveryAgentSeat, resolveSessionNodeId } f
 import { nodeExecutorStoppedReason } from "./node-inventory.js";
 import { isBoundTerminalSeat } from "./terminal-seat.js";
 import { unclaimedReminderRecipient } from "./parked-owner-escalation.js";
+import { LISTENING_GRACE_MS } from "./queue-inbox-wait.js";
 import type Database from "better-sqlite3";
-import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, matchesRecordedHandoffTarget, QueueRepositoryError, type QueueItem, type QueueRepository } from "./queue-repository.js";
+import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { recordsNoWakeRoute } from "./gateway/destination-resolver.js";
 import { stalledPickupFinding } from "./queue-pickup.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
@@ -1111,9 +1112,18 @@ function polledBacklogText(member: string, rows: BacklogRow[], thresholdMinutes:
  *  conversation's reads, so it says only what OpenRig knows: nobody has claimed these rows. Built from the rows' fixed facts. */
 /** `attached`: a seat joined with `rig attach` as an external CLI, which reads its queue from the outside program it runs in.
  *  `named`: a conversation under the name its person gave it, which named itself as its work's return route. */
-function conversationBacklogText(address: string, rows: BacklogRow[], thresholdMinutes: number, kind: "conversation" | "attached" | "named" = "conversation"): { summary: string; body: string } {
+function conversationBacklogText(address: string, rows: BacklogRow[], thresholdMinutes: number, kind: "conversation" | "attached" | "named",
+  checkIn: InboxCheckIn, now: Date): { summary: string; body: string } {
   const { sorted, listed, count } = backlogListing(rows);
   const attached = kind === "attached";
+  // Its reads of its own queue (a wait, or a list of its inbox). As the polled notice does, it says whether one fell within
+  // the threshold rather than its time, so a read rewrites the notice only when it changes that. It isn't labelled
+  // "listening", which a create's receipt uses for a read within the last 2 minutes. Reading its queue is not reading these
+  // rows: only a claim shows it picked one up.
+  const queueReads = checkIn.state === "unknown" ? "unknown (the record of its queue reads is unavailable)"
+    : checkIn.state === "never" ? "no read of its own queue is recorded here"
+      : now.getTime() - Date.parse(checkIn.at) <= thresholdMinutes * 60_000
+        ? `it read its own queue within the last ${thresholdMinutes} min` : `no read of its own queue since ${checkIn.at}`;
   return {
     summary: backlogTitle(`${address}'s work`, rows.length),
     body:
@@ -1126,6 +1136,7 @@ function conversationBacklogText(address: string, rows: BacklogRow[], thresholdM
           `to it, and it picks up work when it reads its own queue)\n`
         : `conversation: ${address} (an address OpenRig issued to a person's own conversation, not a seat: no wake is sent to it, ` +
           `and it picks up work when it reads its own queue)\n`) +
+      `queue reads: ${queueReads}\n` +
       `unclaimed: ${count} (the threshold is ${thresholdMinutes} min)\n` +
       `${listed.join("\n")}\n` +
       `why: nobody has claimed these rows, and OpenRig can't tell whether ${attached ? "that program" : "the conversation"} has read them: only a claim shows ` +
@@ -1408,6 +1419,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       return polls;
     };
     const polledRow = (row: QueueItem): boolean => recordsNoWakeRoute(row.lastNudgeResult) && pollsForWork(row.destinationSession);
+    const listeningNow = (session: string): boolean => {
+      const checkIn = deps.queueRepo.lastInboxCheckIn(session);
+      return checkIn.state === "seen" && now.getTime() - Date.parse(checkIn.at) <= LISTENING_GRACE_MS;
+    };
     /** `row` comes from findUndelivered (it carries the delivery verdict). Call it after any wake retry the row needs. */
     const undeliveredCandidate = (row: QueueItem, recordSuppression: boolean): Candidate | null => {
       if (isSweepExempt(row)) return null;
@@ -1418,6 +1433,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (!humanNotice && row.claimedAt) return null;
       if (!humanNotice && deps.queueRepo.isLocalHumanDecisionWithoutGateway(row)) return null;
       if (!humanNotice && polledRow(row)) return null;
+      // A seat that's listening can hear its work though no wake reaches it: it read its own queue within the listening
+      // grace (an open `rig queue wait` or MCP wait records that, as a list of its inbox does). So its failed wake isn't a
+      // delivery problem, and no couldn't-wake finding goes to a seat that's waiting for work. One that stops listening is
+      // checked again on a later pass.
+      if (!humanNotice && listeningNow(row.destinationSession)) return null;
       const notification = humanNotice ? deps.queueRepo.transitionLog.latestOwnerNotificationForQitem(row.qitemId) : null;
       const resolutionNotice = notification?.ownerNotificationKind === "human-decision-resolved";
       // Match the notification source in slack/queue-access.ts, not the agent wake's escalator.
@@ -1465,14 +1485,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
 
     // The A1 net — created-with-destination rows carrying real obligations, unclaimed past
     // the config-keyed age. Parks (state=blocked) legitimately wait and never appear here;
-    // failed-nudge rows already surfaced in half 2; laddered rows are S01's.
+    // failed-nudge rows already surfaced in half 2, except at a listening seat; laddered rows are S01's.
     const cutoff = new Date(now.getTime() - ageMinutes * 60_000).toISOString();
     const unclaimedCandidate = (qitemId: string, recordSuppression: boolean): Candidate | null => {
       const row = indexed(() => deps.queueRepo.getById(qitemId, { waiting: false }));
       if (!row || isSweepExempt(row)) return null;
-      // The query's own predicate, on the row as it is now.
-      if (row.state !== "pending" || row.claimedAt || !row.destinationSession || row.tsCreated > cutoff
-        || startsWithCI(row.lastNudgeResult, "failed:")) return null;
+      // The query's own predicate, on the row as it is now. A failed wake is the couldn't-wake finding's, except at a seat
+      // that's listening, which gets none (undeliveredCandidate): listening isn't a pickup, so that row stays in this net.
+      if (row.state !== "pending" || row.claimedAt || !row.destinationSession || row.tsCreated > cutoff) return null;
+      if (startsWithCI(row.lastNudgeResult, "failed:")
+        && (isHumanNotice(row) || polledRow(row) || !listeningNow(row.destinationSession))) return null;
       if (deps.queueRepo.isLocalHumanDecisionWithoutGateway(row)) return null;
       const actionableAt = pendingSince(deps.db, row.qitemId) ?? row.tsCreated;
       if (actionableAt > cutoff) return null;
@@ -1738,8 +1760,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           WHERE state = 'pending'
             AND claimed_at IS NULL
             AND destination_session IS NOT NULL AND destination_session != ''
-            AND ts_created <= ?
-            AND (last_nudge_result IS NULL OR last_nudge_result NOT LIKE 'failed:%')`,
+            AND ts_created <= ?`,
       )
       .all(cutoff) as Array<{ qitem_id: string }>) {
       if (dueToYield()) await yieldLoop();
@@ -2489,11 +2510,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const backlogText = (standsFor: BacklogRow[]) => parent
         ? parentBacklogText(seat, parent, standsFor, ageMinutes, parentNow(seat) === parent)
         : polled && deps.queueRepo.isIssuedConversation(seat)
-          ? conversationBacklogText(seat, standsFor, ageMinutes)
+          ? conversationBacklogText(seat, standsFor, ageMinutes, "conversation", deps.queueRepo.lastInboxCheckIn(seat), now)
           : polled && deps.queueRepo.isSelfRoutedConversation(seat)
-            ? conversationBacklogText(seat, standsFor, ageMinutes, "named")
+            ? conversationBacklogText(seat, standsFor, ageMinutes, "named", deps.queueRepo.lastInboxCheckIn(seat), now)
           : polled && deps.queueRepo.isExternalCliSeat(seat)
-            ? conversationBacklogText(seat, standsFor, ageMinutes, "attached")
+            ? conversationBacklogText(seat, standsFor, ageMinutes, "attached", deps.queueRepo.lastInboxCheckIn(seat), now)
           : polled
             ? polledBacklogText(seat, standsFor, ageMinutes, deps.queueRepo.hostedMemberCheckIn(seat, now), now)
             : unclaimedBacklogText(seat, standsFor, ageMinutes, node);
