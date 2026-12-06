@@ -3395,8 +3395,7 @@ describe("#3635 maxRowsPerPass pass bounding", () => {
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, {
       validateRig: () => true,
