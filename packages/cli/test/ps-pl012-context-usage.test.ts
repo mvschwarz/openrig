@@ -152,6 +152,40 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     return prog;
   }
 
+  it.each(["fresh", "stale", "missing", "collector"] as const)("shows launch status with %s samples in human and JSON nodes", async state => {
+    const decision = { decision: "kept_custom", layer: "local", collectorAdded: false };
+    const node = nodeAt("wrapper", state === "missing" ? null : 42, state !== "stale");
+    nodesByRig["rig-1"] = [{ ...node, ...(state === "collector" ? {} : { statusLineDecision: decision }) }];
+    const human = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]); });
+    const status = human.logs.filter(line => line.startsWith("Status line ("));
+    if (state === "collector") expect(status).toEqual([]);
+    else {
+      const sample = state === "fresh" ? `samples arriving (fresh as of ${node.contextUsage.sampledAt})`
+        : state === "stale" ? `latest sample stale as of ${node.contextUsage.sampledAt}` : "no samples yet";
+      expect(status).toEqual([`Status line (demo-wrapper): kept custom line (local); collector not added; ${sample}`]);
+      expect(status.join("")).not.toContain("off");
+    }
+    for (const full of [false, true]) {
+      const json = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", ...(full ? ["--full"] : [])]); });
+      const body = JSON.parse(json.logs.join(""));
+      const entries = Array.isArray(body) ? body : body.entries;
+      if (state === "collector") expect(entries[0]).not.toHaveProperty("statusLineDecision");
+      else {
+        expect(entries[0].statusLineDecision).toEqual(decision);
+        expect(entries[0].contextUsage).toMatchObject({ sampledAt: node.contextUsage.sampledAt, fresh: node.contextUsage.fresh });
+      }
+    }
+  });
+
+  it("allows explicit statusLineDecision field selection", async () => {
+    const decision = { decision: "kept_custom", collectorAdded: false };
+    nodesByRig["rig-1"] = [{ ...nodeAt("wrapper", null), statusLineDecision: decision }];
+    const json = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", "--fields", "statusLineDecision,contextUsage"]); });
+    const body = JSON.parse(json.logs.join(""));
+    const entries = Array.isArray(body) ? body : body.entries;
+    expect(entries[0]).toMatchObject({ statusLineDecision: decision, contextUsage: { sampledAt: null } });
+  });
+
   it("displays configured budget beside raw usage while filters still use raw usage", async () => {
     nodesByRig["rig-1"] = [{ ...nodeAt("budget", 15), contextUsage: {
       ...nodeAt("budget", 15).contextUsage, source: "claude_statusline_json",

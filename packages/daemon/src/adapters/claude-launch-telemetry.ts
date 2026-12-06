@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { StatusLineDecision } from "../domain/types.js";
 import path from "node:path";
 import { projectRootForLocalSettings } from "../domain/claude-credential-precedence.js";
 import { isLaunchCollectorCommand, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
@@ -18,12 +19,13 @@ export type ClaudeLaunchTelemetry = (input: {
   executable?: string;
   activitySelected?: boolean;
   warnings: string[];
+  onStatusLineDecision?: (decision: StatusLineDecision | null) => void;
   /** #3766: leave the project's shared settings as they are (an in-place restart, whose running Claude may still read them). */
   keepProjectSettings?: boolean;
 }) => Promise<string[]>;
 
 type Settings = Record<string, unknown>;
-type SettingsLayer = { file: string; settings: Settings };
+type SettingsLayer = { file: string; name: NonNullable<StatusLineDecision["layer"]>; settings: Settings };
 export type ClaudeLocalSettingsCleanup = { file: string; apply: () => void };
 function asObject(value: unknown): Settings | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Settings : undefined;
@@ -47,23 +49,23 @@ function settingsLayers(args: string[], cwd: string, configDir: string, warnings
     else if (arg.startsWith("--setting-sources=")) sources = arg.slice("--setting-sources=".length);
   }
   const enabled = sources.split(",");
-  const files = [
-    ...(enabled.includes("user") ? [path.join(configDir, "settings.json")] : []),
-    ...(enabled.includes("project") ? [path.join(cwd, ".claude", "settings.json")] : []),
+  const files: Array<{ file: string; name: SettingsLayer["name"] }> = [
+    ...(enabled.includes("user") ? [{ file: path.join(configDir, "settings.json"), name: "user" as const }] : []),
+    ...(enabled.includes("project") ? [{ file: path.join(cwd, ".claude", "settings.json"), name: "project" as const }] : []),
   ];
   let localRootUnreadable = false;
   if (enabled.includes("local")) {
-    files.push(path.join(cwd, ".claude", "settings.local.json"));
+    files.push({ file: path.join(cwd, ".claude", "settings.local.json"), name: "local" });
     try {
       const localRoot = projectRootForLocalSettings(cwd);
-      if (localRoot && localRoot !== cwd) files.push(path.join(localRoot, ".claude", "settings.local.json"));
+      if (localRoot && localRoot !== cwd) files.push({ file: path.join(localRoot, ".claude", "settings.local.json"), name: "local" });
     } catch {
       localRootUnreadable = true;
     }
   }
-  const layers = files.map(file => {
+  const layers = files.map(({ file, name }) => {
     const settings = readSettings(file);
-    return settings && { file, settings };
+    return settings && { file, name, settings };
   });
   if (localRootUnreadable) {
     warnings.push("OpenRig could not read the Claude project root and left the status line to Claude.");
@@ -105,6 +107,7 @@ type LaunchMaterial = ClaudeSettingsSeat & {
   events: readonly ActivityRelayEvent[] | undefined;
   throttleSeconds: number | null;
   prepareLocalCleanup?: () => ClaudeLocalSettingsCleanup | undefined;
+  onStatusLineDecision?: (decision: StatusLineDecision | null) => void;
 };
 
 function settingsPath(file: string): string {
@@ -120,6 +123,7 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
   const layersReadable = !layerSettings.includes(undefined);
   const node = durableNodeExecutable();
   let customLineKept = false;
+  let decision: StatusLineDecision | null = null;
   let cleanup: ClaudeLocalSettingsCleanup | undefined;
   return composeClaudeLaunchSettings(args, material, material.cwd, warnings, (settings, requirePrivateFile) => {
     const result = { ...settings };
@@ -171,6 +175,10 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
         else delete result.statusLine;
       }
       customLineKept = !!customLine && (layersReadable || customLine === statusLine);
+      if (customLineKept) {
+        const layer = layers.find(layer => asObject(layer?.settings.statusLine) === customLine)?.name;
+        decision = { decision: "kept_custom", ...(layer ? { layer } : {}), collectorAdded: false };
+      }
     }
     return result;
   }, () => {
@@ -178,6 +186,7 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
       if (material.throttleSeconds !== null) warnings.push("OpenRig kept the configured Claude status line and skipped its context collector throttle.");
       else if (material.collector) warnings.push("OpenRig kept your configured Claude status line and did not add its context collector. If your status line does not already collect OpenRig samples, see the wrapper: https://github.com/mvschwarz/openrig/blob/main/docs/reference/claude-status-line.md#feed-both-commands-the-same-input");
     }
+    material.onStatusLineDecision?.(decision);
     cleanup?.apply();
   });
 }

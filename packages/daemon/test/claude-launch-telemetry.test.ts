@@ -27,7 +27,8 @@ function fixture() {
   const cwd = path.join(root, "project"), configDir = path.join(root, "user"), openrigHome = path.join(root, "state");
   fs.mkdirSync(path.join(cwd, ".claude"), { recursive: true });
   fs.mkdirSync(configDir);
-  const material = { cwd, configDir, openrigHome, session: "test@rig", collector: contextCollectorPath(openrigHome),
+  const onStatusLineDecision = vi.fn();
+  const material = { cwd, configDir, openrigHome, onStatusLineDecision, session: "test@rig", collector: contextCollectorPath(openrigHome),
     relay: claudeActivityRelayPath(openrigHome), events: [{ event: "SessionStart", timeout: 5 }], throttleSeconds: null };
   const warnings: string[] = [];
   const local = path.join(cwd, ".claude", "settings.local.json");
@@ -50,6 +51,7 @@ describe("Claude seat launch telemetry", () => {
       hooks: { ...prior.hooks, SessionStart: [...prior.hooks.SessionStart, { hooks: [{ type: "command", command: expect.stringContaining(f.relay) }] }] } });
     expect(fs.existsSync(f.local)).toBe(false);
     expect(f.warnings).toEqual([]);
+    expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith(null);
   });
 
   it.each(["user", "project", "local", "flag"] as const)("keeps a %s status line while preparing selected activity hooks", layer => {
@@ -62,6 +64,9 @@ describe("Claude seat launch telemetry", () => {
     expect(result.statusLine).toEqual(layer === "flag" ? renderer.statusLine : undefined);
     expect(result.hooks).toHaveProperty("SessionStart");
     expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE]);
+    expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith({
+      decision: "kept_custom", ...(layer === "flag" ? {} : { layer }), collectorAdded: false,
+    });
     if (filename) expect(fs.readFileSync(filename, "utf8")).toBe(JSON.stringify(renderer));
   });
 
@@ -93,6 +98,9 @@ describe("Claude seat launch telemetry", () => {
     const args = winner === "launch" ? ["--settings", JSON.stringify({ statusLine: launch })] : [];
     const settings = f.read(withClaudeLaunchTelemetry(args, { ...f.material, throttleSeconds: 17 }, f.warnings));
     expect(settings.statusLine).toEqual({ user, project, launch }[winner]);
+    expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith({
+      decision: "kept_custom", ...(winner === "launch" ? {} : { layer: winner }), collectorAdded: false,
+    });
     expect(fs.readFileSync(f.local, "utf8")).toBe(retained);
     expect(f.warnings).toEqual([expect.stringContaining("skipped its context collector throttle")]);
   });
@@ -378,6 +386,27 @@ describe("Claude seat launch telemetry", () => {
     expect(command).toContain("'--resume' 'same'");
     expect(command).not.toContain("private revision");
     expect(fs.readFileSync(source, "utf8")).toBe(edited);
+  });
+
+  it.each(["fresh", "fork", "restore"] as const)("carries the kept-line decision through the %s launch result", async kind => {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.configDir, "settings.json"), JSON.stringify({ statusLine: { type: "command", command: "echo custom" } }));
+    const tmux = { sendText: async () => ({ ok: true as const }), sendKeys: async () => ({ ok: true as const }),
+      getPaneCommand: async () => "claude", getPanePid: async () => null,
+      capturePaneContent: async () => `Claude Code v2.1.310\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)` } as unknown as TmuxAdapter;
+    const launchTelemetry: import("../src/adapters/claude-launch-telemetry.js").ClaudeLaunchTelemetry = async input =>
+      withClaudeLaunchTelemetry(input.args, { ...f.material, onStatusLineDecision: input.onStatusLineDecision }, input.warnings);
+    const result = kind === "restore"
+      ? await new ClaudeResumeAdapter(tmux, { openrigHome: f.openrigHome, launchTelemetry, maxWaitMs: 1, sleep: async () => {} })
+        .resume(f.session, "claude_id", "previous", f.cwd, undefined, undefined, undefined, "node")
+      : await new ClaudeCodeAdapter({ tmux, stateDir: f.openrigHome, launchTelemetry,
+        fsOps: { readFile: file => fs.readFileSync(file, "utf8"), writeFile: fs.writeFileSync, copyFile: fs.copyFileSync,
+          exists: fs.existsSync, mkdirp: dir => { fs.mkdirSync(dir, { recursive: true }); } } })
+        .launchHarness({ id: "bind", nodeId: "node", cwd: f.cwd, tmuxSession: f.session }, { name: f.session,
+          ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) });
+    expect(result).toMatchObject({ ok: true, appliedLaunch: { statusLineDecision: {
+      decision: "kept_custom", layer: "user", collectorAdded: false,
+    } }, warnings: [CUSTOM_STATUS_LINE_NOTICE] });
   });
 
   it.each(["fresh", "fork"] as const)("sends managed telemetry through the %s launch entry point without project settings writes", async kind => {

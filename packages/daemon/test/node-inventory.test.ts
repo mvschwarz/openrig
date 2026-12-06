@@ -11,7 +11,10 @@ import { getNodeInventory, getNodeInventoryForAllRigs, getNodeDetail, getNodeInv
 import { setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { ContextUsage } from "../src/domain/types.js";
-import type { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
+import { observeClaudePermission } from "../src/domain/permission-drift.js";
+import { FRESHNESS_THRESHOLD_MS, ContextUsageStore } from "../src/domain/context-usage-store.js";
 
 function seedPodAwareRig(db: Database.Database, opts?: { rigName?: string }) {
   const rigName = opts?.rigName ?? "test-rig";
@@ -97,6 +100,32 @@ describe("Node Inventory Projection", () => {
 
   afterEach(() => {
     db.close();
+  });
+
+  it.each(["fresh", "stale", "missing", "collector"] as const)("projects the launch decision beside %s context samples", state => {
+    seedPodAwareRig(db);
+    seedSession(db, "node-1", "dev-impl@test-rig");
+    const registry = new SessionRegistry(db);
+    registry.mintOccupantTenure("node-1", "initial");
+    const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
+    const decision = { decision: "kept_custom", layer: "project", collectorAdded: false } as const;
+    expect(new AppliedLaunchObservationStore(db).recordGeneration(generation, {
+      ...observeClaudePermission(""), ...(state === "collector" ? {} : { statusLineDecision: decision }),
+    })).toBe(true);
+    const context = new ContextUsageStore(db, { stateDir: "/unused" });
+    const sampledAt = new Date(Date.now() - (state === "stale" ? FRESHNESS_THRESHOLD_MS : 1000)).toISOString();
+    if (state !== "missing") context.persist("node-1", context.normalizeSample({
+      session_id: "conversation", session_name: "dev-impl@test-rig", sampled_at: sampledAt,
+      context_window: { used_percentage: 42, remaining_percentage: 58, context_window_size: 200000 },
+    }));
+    const entry = getNodeInventoryWithContext(db, "rig-1", context).find(n => n.nodeId === "node-1")!;
+    if (state === "collector") expect(entry).not.toHaveProperty("statusLineDecision");
+    else expect(entry.statusLineDecision).toEqual(decision);
+    expect(entry.contextUsage).toMatchObject({
+      fresh: state === "fresh" || state === "collector", sampledAt: state === "missing" ? null : sampledAt,
+    });
+    expect(getNodeInventoryForAllRigs(db).get("rig-1")!.find(n => n.nodeId === "node-1")?.statusLineDecision)
+      .toEqual(state === "collector" ? undefined : decision);
   });
 
   it("projects only a configured Claude account label, preserving unknowns", () => {

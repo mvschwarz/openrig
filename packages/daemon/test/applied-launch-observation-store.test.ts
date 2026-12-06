@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import Database from "better-sqlite3";
 import type { Database as DatabaseType } from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -34,6 +37,33 @@ describe("AppliedLaunchObservationStore", () => {
       value: "acceptEdits",
     });
     expect(registry.currentOccupantTenure("node-1")).toEqual(tenure);
+  });
+
+  it("persists the latest status line decision across a reopened DB and replaces it on relaunch", async () => {
+    registry.registerSession("node-1", "dev-impl@r1");
+    const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
+    const permission = observeClaudePermission("--permission-mode acceptEdits");
+    const decision = { decision: "kept_custom", layer: "user", collectorAdded: false } as const;
+    expect(store.recordGeneration(generation, { ...permission, statusLineDecision: decision })).toBe(true);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "launch-decision-"));
+    try {
+      const file = path.join(root, "restarted.sqlite");
+      await db.backup(file);
+      const reopened = new Database(file);
+      try {
+        const restored = new AppliedLaunchObservationStore(reopened);
+        expect(restored.readCurrent("node-1")?.statusLineDecision).toEqual(decision);
+        expect(restored.readCurrentObservations().get("node-1")?.statusLineDecision).toEqual(decision);
+        expect(restored.recordGeneration(generation, { ...permission, statusLineDecision: { ...decision, layer: "local" } })).toBe(true);
+        expect(restored.readCurrent("node-1")?.statusLineDecision?.layer).toBe("local");
+        expect(reopened.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 1 });
+        expect(restored.recordGeneration(generation, permission)).toBe(true);
+        expect(restored.readCurrent("node-1")).not.toHaveProperty("statusLineDecision");
+        expect(reopened.prepare("SELECT status_line_decision_json FROM applied_launch_observations").get()).toEqual({ status_line_decision_json: null });
+      } finally { reopened.close(); }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    registry.mintOccupantTenure("node-1", "fresh");
+    expect(store.readCurrent("node-1")).toBeNull();
   });
 
   it("never inherits a predecessor observation after a new occupant generation is minted", () => {

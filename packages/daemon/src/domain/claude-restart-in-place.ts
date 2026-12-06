@@ -1,3 +1,6 @@
+import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
+import { observeClaudePermission } from "./permission-drift.js";
+import type { StatusLineDecision } from "./types.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
@@ -47,7 +50,7 @@ import {
 export interface InPlaceClaudeLauncher {
   restartSelections(nodeId: string, executable: string, opts?: { preview?: boolean }): Promise<OwnedSettingSelection>;
   buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }>;
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: StatusLineDecision | null } | { ok: false; error: string }>;
   sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
   verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
 }
@@ -457,6 +460,12 @@ export class ClaudeInPlaceRestart {
       };
     }
     progress.stage = "identity check";
+    // Preparation did not record a launch. Replace its status line choice now, keeping the permission observation.
+    if (generation && built.statusLineDecision !== undefined) {
+      const observations = new AppliedLaunchObservationStore(this.deps.db);
+      const prior = observations.readCurrent(target.seat.nodeId) ?? observeClaudePermission("");
+      observations.recordGeneration(generation, { ...prior, statusLineDecision: built.statusLineDecision ?? undefined });
+    }
     const verified = await this.verifyReplacement(target, report, launched.launchedProcess ?? null, observed.launchRecord);
     if (verified.outcome !== "restarted" || !held) return held ? { ...verified, paneHeld: held } : verified;
     progress.stage = "restoring remain-on-exit";

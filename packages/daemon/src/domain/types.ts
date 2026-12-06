@@ -1028,6 +1028,7 @@ export interface NodeInventoryEntry {
   needsInputEvidence?: import("./activity-taxonomy.js").ArbitratedSeatState["needsInputEvidence"];
   agentActivity?: AgentActivity;
   contextUsage?: ContextUsage;
+  statusLineDecision?: StatusLineDecision;
   /** Health of the daemon-owned transcript capture for this seat. */
   transcriptIngest?: import("./transcript-store.js").TranscriptIngestHealth & {
     runtime: string | null;
@@ -1913,6 +1914,13 @@ export interface ConfiguredContextBudget {
   tokens: number;
   usedPercentage: number | null;
   source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+}
+
+/** The launch preserved a renderer; its wrapper may still supply context samples. */
+export interface StatusLineDecision {
+  decision: "kept_custom";
+  layer?: "user" | "project" | "local";
+  collectorAdded: false;
 }
 
 export interface ContextUsage {
