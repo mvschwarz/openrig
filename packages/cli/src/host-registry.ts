@@ -1,7 +1,8 @@
 import { readHostHeaders } from "@openrig/daemon/host-headers";
-import { existsSync, lstatSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, writeFileSync, renameSync, mkdirSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { getDefaultOpenRigPath, getOpenRigHome } from "./openrig-compat.js";
 import { VIRTUAL_DOMAIN_TOKENS } from "./session-name.js";
 import type { FailedStep } from "./cross-host-types.js";
@@ -727,6 +728,22 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
 }
 
 /** Remove ONE entry — only the registry entry; nothing else is touched. */
+/** The token file `rig host pair` wrote for a removed entry (secrets/host-<id>.token under this OpenRig home, and only when it is that
+ *  entry's own bearer_file), deleted so pairing the same machine again starts clean. The daemon's remove follows the same rule. Any
+ *  other credential file stays. Returns null when the entry names no such file. */
+export function removePairingTokenFile(entry: { id: string; bearer_file?: string }, home: string = getOpenRigHome()): { path: string; removed: boolean } | null {
+  if (typeof entry.bearer_file !== "string") return null;
+  const own = join(home, "secrets", `host-${entry.id}.token`);
+  // The daemon's rule (paired-token.ts): pairing's marker names the sha256 of the bytes it wrote, and only a file that still holds
+  // them is pairing's. A file written by hand at that path, or put there in place of pairing's, stays.
+  if (resolve(entry.bearer_file) !== resolve(own)) return null;
+  try {
+    const recorded = readFileSync(`${own}.paired`, "utf8").trim();
+    if (!/^[0-9a-f]{64}$/.test(recorded) || createHash("sha256").update(readFileSync(own)).digest("hex") !== recorded) return null;
+  } catch { return null; }
+  try { rmSync(own, { force: true }); rmSync(`${own}.paired`, { force: true }); return { path: own, removed: true }; } catch { return { path: own, removed: false }; }
+}
+
 export function removeHostEntry(id: string, path: string = defaultHostRegistryPath()): RemoveHostResult {
   const loaded = loadExistingForWrite(path);
   if (!loaded.ok) return loaded;

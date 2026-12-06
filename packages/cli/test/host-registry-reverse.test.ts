@@ -68,16 +68,17 @@ describe("the CLI registry twin: reverse entries", () => {
   it("lists a machine that dials in, in JSON and as text, without probing it", async () => {
     const home = mkdtempSync(join(tmpdir(), "reverse-list-")); dirs.push(home); process.env.OPENRIG_HOME = home;
     writeFileSync(join(home, "hosts.yaml"), "hosts:\n  - id: mini\n    transport: reverse\n    bearer_file: /h/secrets/host-mini.token\n");
+    process.env.OPENRIG_URL = "http://127.0.0.1:9";   // no daemon answers: the channel's state reads "unknown"
     const out = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
       const run = async (...argv: string[]) => { const p = new Command(); p.addCommand(hostCommand()); await p.parseAsync(["node", "rig", "host", "list", ...argv]); };
       await run("--json");
-      expect(JSON.parse(String(out.mock.calls[0]?.[0]))).toEqual([expect.objectContaining({ id: "mini", transport: "reverse", status: "reverse", hostId: null })]);
+      expect(JSON.parse(String(out.mock.calls[0]?.[0]))).toEqual([expect.objectContaining({ id: "mini", transport: "reverse", status: "unknown", hostId: null })]);
       out.mockClear();
       await run();
       const text = out.mock.calls.map((c) => String(c[0])).join("\n");
       expect(text).not.toContain("No hosts registered");
-      expect(text).toMatch(/mini\s.*reverse\s.*\(dials in\)\s.*file:\/h\/secrets\//);
+      expect(text).toMatch(/mini\s.*reverse\s.*\(dials in\)\s.*unknown\s.*file:\/h\/secrets\//);
     } finally { out.mockRestore(); }
   });
 
