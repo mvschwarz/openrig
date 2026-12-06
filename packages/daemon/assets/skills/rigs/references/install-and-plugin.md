@@ -142,7 +142,7 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
       an `openrig` folder rather than `openrig-codex`, say first that Codex reads that folder's root `plugin.json` and
       runs no hooks from it (the plugin's README says so for Codex 0.171), so the team's questions won't come in by
       themselves. To keep theirs, run only `codex plugin add openrig@openrig-app`; kept from an `openrig` folder, check
-      at each turn and don't say the hooks will run. To use this install's folder, run `codex plugin marketplace remove
+      at each turn, don't say the hooks will run, and skip the resume step below, which would activate nothing. To use this install's folder, run `codex plugin marketplace remove
       openrig-app` (it leaves the plugin's entry in place), then both commands again.
     - **Versions:** these commands and `codex resume <id>` behave the same in Codex 0.162.1, 0.171.0 and 0.174.0.
 
@@ -155,8 +155,8 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     A Codex whose `codex queue` has no `--resume` (0.162.1, say) gets the team's tasks only at the chat's next turn, and
     the hooks say so once in the chat: then tell the person the team's questions wait until they next write here, and
     offer the upgrade (Codex 0.171.0 starts the turn by itself).
-    Offer the step that keeps this conversation, as its own short request soon after the install: before the handover if
-    it hasn't happened yet, since the team's first questions follow it. They exit Codex, run `codex resume <id>` with this
+    Unless they kept an `openrig` folder (above), offer the step that keeps this conversation, as its own short request
+    soon after the install: before the handover if it hasn't happened yet, since the team's first questions follow it. They exit Codex, run `codex resume <id>` with this
     conversation's id, and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
     `--last` can pick a newer session. The hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at
     `OPENRIG_RIG_BIN`, on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or
