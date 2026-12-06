@@ -307,7 +307,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
       const result = res.data as TeardownResult;
       // Cleanup also keeps recorded saved copies whose sources changed or cannot be read.
       if (result.keptSkills && result.keptSkills.length > 0) {
-        console.log(`Kept ${result.keptSkills.length} team skill file(s) in the seats' own storage at shutdown. Copies with changed or unreadable sources can be kept too.`);
+        console.log(`Kept ${result.keptSkills.length} team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):`);
         for (const file of result.keptSkills) console.log(`  ${file}`);
       }
       if (result.keptGuidance && result.keptGuidance.length > 0) {

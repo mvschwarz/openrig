@@ -329,7 +329,7 @@ describe("Down CLI", () => {
     expect(exitCode).toBeUndefined();
   });
 
-  it("names retained skill files and includes changed sources among the possible reasons", async () => {
+  it("names retained skill files and gives all three possible reasons on one line", async () => {
     const file = "/work/seat/skills/house-style/SKILL.md";
     responseOverride = {
       status: 200,
@@ -340,10 +340,8 @@ describe("Down CLI", () => {
       },
     };
     const { logs } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "down", "rig-1"]));
+    expect(logs).toContain("Kept 1 team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):");
     expect(logs).toContain(`  ${file}`);
-    expect(logs.join("\n")).toContain("at shutdown");
-    expect(logs.join("\n")).toContain("changed or unreadable sources");
-    expect(logs.join("\n")).not.toContain("edited, or not recorded as OpenRig's");
   });
 
   it("names each edited OpenRig guidance block it kept", async () => {
