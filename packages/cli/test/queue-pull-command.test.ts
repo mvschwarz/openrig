@@ -412,7 +412,7 @@ describe("rig queue create answered with a staged row", () => {
       "For destination host 'laptop', replace <destination-daemon-url> with its registered daemon URL and run: " +
       "OPENRIG_URL='<destination-daemon-url>' rig queue show 'qitem-req-1' --full --json."],
   ])("the request-ID recovery hint, when this CLI's registry %s", async (_label, hostRegistryLoader, reconcile) => {
-    const { deps } = makeDeps({
+    const { deps, calls } = makeDeps({
       post: () => ({ status: 502, data: { error: "destination_unconfirmed", outcome: "indeterminate" } }),
     }, { hostRegistryLoader });
 
@@ -421,9 +421,11 @@ describe("rig queue create answered with a staged row", () => {
     expect(JSON.parse(stdout.join("\n"))).toMatchObject({
       qitemId: "qitem-req-1",
       outcome: "indeterminate",
-      recovery: `${reconcile} If retrying, repeat the same create with --id 'qitem-req-1' and unchanged source, destination, body and options. ` +
+      recovery: `${reconcile} The receiving daemon may not be able to match a retry to this create, so a retry may deliver it again: ` +
+        "check that host first, then retry with the same --id 'qitem-req-1' only if it isn't there. Keep the source, destination, body and options unchanged. " +
         "A missing row does not rule out a pending commit; retrying without this ID creates new work.",
     });
+    expect(calls.filter((call) => call.path === "/api/queue/create")).toHaveLength(1);
     expect(process.exitCode).toBe(2);
   });
 

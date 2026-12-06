@@ -88,6 +88,8 @@ describe("forwarded queue response outcomes reach the CLI", () => {
       expect(response.recovery).toContain("destination host 'edge'");
       expect(response.recovery).toContain(`OPENRIG_URL='<destination-daemon-url>' rig queue show '${id}' --full --json`);
       expect(stderr).not.toContain("OPENRIG_URL='<destination-daemon-url>'");
+      expect(stderr).toContain("check that host first");
+      expect(response.recovery).toContain(`check that host first, then retry with the same --id '${id}' only if it isn't there`);
       expect(stderr).toContain("INDETERMINATE");
       expect(stderr).toContain("reconcile by ID before any retry");
       expect(process.exitCode).toBe(2);

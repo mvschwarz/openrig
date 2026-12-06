@@ -897,17 +897,27 @@ function createReceiptReader(deps: QueueDeps, client: DaemonClient, hostId: stri
   };
 }
 
+type UnconfirmedCreate = { row: null; note: string; mayDeliverAgain: boolean };
+type CreateReadBack = UnconfirmedCreate | { row: Record<string, unknown>; note: string; remoteConfirmed?: boolean };
+
+function checkFirstCreateRetry(qitemId: string): string {
+  return `The receiving daemon may not be able to match a retry to this create, so a retry may deliver it again: check that host first, then retry with the same --id ${shellQuote(qitemId)} only if it isn't there.`;
+}
+
 /** A create whose answer didn't arrive, or arrived unreadable, may still have committed. It is read back once, and is
  *  reported as committed only on positive proof for this exact write (#3269): the daemon that holds it names it as the
  *  item of the sender it recorded for this write, and every create field it stores unchanged equals what this create
  *  sent. Anything else leaves the outcome unknown, with the retry by the same id; this never sends the create again. */
-async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: string | undefined, qitemId: string, sent: SentCreate): Promise<{ row: Record<string, unknown> | null; note: string; remoteConfirmed?: boolean }> {
+async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: string | undefined, qitemId: string, sent: SentCreate): Promise<CreateReadBack> {
   const remote = remoteHostOf(hostId);
   const where = remote ? ` on host '${remote}'` : "";
   let mayDeliverAgain = false;
-  const unknown = (why: string) => ({ row: null, note: `${why} The outcome is still unknown. ${mayDeliverAgain
-    ? `The receiving daemon may not be able to match a retry to this create, so a retry may deliver it again: check that host first, then retry with the same --id ${shellQuote(qitemId)} only if it isn't there.`
-    : `Retry with the same --id ${shellQuote(qitemId)}.`}` });
+  const unconfirmed = (note: string, includePlainRetry = false): UnconfirmedCreate => {
+    const advice = mayDeliverAgain ? checkFirstCreateRetry(qitemId)
+      : includePlainRetry ? `Retry with the same --id ${shellQuote(qitemId)}.` : "";
+    return { row: null, mayDeliverAgain, note: advice ? `${note} ${advice}` : note };
+  };
+  const unknown = (why: string) => unconfirmed(`${why} The outcome is still unknown.`, true);
   const target = await queueReadTarget(deps, client, hostId);
   if ("error" in target) {
     // No read-back, so nothing shows whether a retry would be matched there: the advice follows what's known about the sender
@@ -952,7 +962,10 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
       if (!(err instanceof DaemonResponseError)) throw err;
       // Only the plain-text 404 a daemon from before the route answers says the route is missing. An unreadable answer
       // (a lost or damaged body) says nothing.
-      if (err.status === 404 && /^\s*404 Not Found\s*$/.test(err.bodySnippet)) return legacyReadBack(target, qitemId, where, sent, client, unknown);
+      if (err.status === 404 && /^\s*404 Not Found\s*$/.test(err.bodySnippet)) {
+        const legacy = await legacyReadBack(target, qitemId, where, sent, client);
+        return legacy.mismatch ? unconfirmed(legacy.note) : unknown(legacy.note);
+      }
       return unknown(`Reading this sender's row for ${qitemId}${where} back gave an unreadable answer (HTTP ${err.status}).`);
     }
     const answer = own.data as { error?: unknown; rowUnderId?: unknown; localQitemId?: unknown; qitemId?: unknown; senderQitemId?: unknown } | undefined;
@@ -976,7 +989,7 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
       const differs = notThisCreate(row, sent, await storedSourceOf(client, sent), true) ?? differingField(row, sent);
       if (differs === "unread") return unknown(`This sender's row for ${qitemId}${where} is ${localId}, but this CLI couldn't read this daemon's host id to tell whether its source is this create's.`);
       if (differs) {
-        return { row: null, note: `This sender's row for ${qitemId}${where} is ${localId}, but it isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.` };
+        return unconfirmed(`This sender's row for ${qitemId}${where} is ${localId}, but it isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.`);
       }
       // As a create's own answer: the sender's id is named only when the item is under another id there.
       const { senderQitemId: _sentAs, ...unmoved } = row;
@@ -984,7 +997,7 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
         remoteConfirmed: target.remoteConfirmed };
     }
     if (typeof answer?.localQitemId === "string") {
-      return { row: null, note: `This sender's item ${qitemId} arrived${where} as ${answer.localQitemId}, which is no longer there (erased or moved); nothing was made again. Don't retry it as new work.` };
+      return unconfirmed(`This sender's item ${qitemId} arrived${where} as ${answer.localQitemId}, which is no longer there (erased or moved); nothing was made again. Don't retry it as new work.`);
     }
     const heldBy = answer?.rowUnderId;
     // The receiver says the row under this id has no recorded sender (a request relayed by a proxy, for one): a retry isn't
@@ -1002,17 +1015,17 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
 /** A daemon from before the by-sender route (#3269): its read by id can't show which sender a row is from, so it never
  *  confirms the create. A row that matches is named, for a person to check; the outcome stays unknown. */
 async function legacyReadBack(target: { reader: Pick<DaemonClient, "get">; options: { timeoutMs: number; headers?: Record<string, string> } },
-  qitemId: string, where: string, sent: SentCreate, client: DaemonClient, unknown: (why: string) => { row: null; note: string }): Promise<{ row: null; note: string }> {
+  qitemId: string, where: string, sent: SentCreate, client: DaemonClient): Promise<{ note: string; mismatch?: true }> {
   const res = await target.reader.get<Record<string, unknown>>(`/api/queue/${encodeURIComponent(qitemId)}`, target.options);
   const prefix = `The daemon${where} is from before this version, so a row can't be read back as this sender's.`;
   if (res.status === 200 && res.data?.qitemId === qitemId) {
     const differs = notThisCreate(res.data, sent, await storedSourceOf(client, sent));
-    if (differs === "unread") return unknown(`${prefix} Row ${qitemId} exists; this CLI couldn't read this daemon's host id to compare its source.`);
-    if (differs) return { row: null, note: `${prefix} Row ${qitemId} exists but isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.` };
-    return unknown(`${prefix} Row ${qitemId} there matches this create's destination, source and body; check it before retrying.`);
+    if (differs === "unread") return { note: `${prefix} Row ${qitemId} exists; this CLI couldn't read this daemon's host id to compare its source.` };
+    if (differs) return { note: `${prefix} Row ${qitemId} exists but isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.`, mismatch: true };
+    return { note: `${prefix} Row ${qitemId} there matches this create's destination, source and body; check it before retrying.` };
   }
-  if (res.status === 404) return unknown(`${prefix} No row ${qitemId} yet (read back once by its ID); it may still commit.`);
-  return unknown(`${prefix} Reading row ${qitemId} back answered ${res.status}.`);
+  if (res.status === 404) return { note: `${prefix} No row ${qitemId} yet (read back once by its ID); it may still commit.` };
+  return { note: `${prefix} Reading row ${qitemId} back answered ${res.status}.` };
 }
 
 /** The first create field this write sent that the daemon stores unchanged and that differs on the row (#3269), or null.
@@ -1964,8 +1977,12 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         // #3269: a receiving daemon that can't identify this create's sender can't match a retry to it, and delivers each
         // one as its own item.
         const unknownSender = typeof client.senderIdentity === "function" && (await client.senderIdentity().catch(() => ({ originUnknown: false }))).originUnknown;
-        const recovery = `${reconcile} If retrying, repeat the same create with --id ${shellQuote(qitemId)} and unchanged source, destination, body and options. A missing row does not rule out a pending commit; retrying without this ID creates new work.` +
-          (unknownSender ? " This create's sender is marked unknown, so the receiving daemon can't match a retry to it and may deliver it again: check before you retry." : "");
+        const recovery = (mayDeliverAgain = unknownSender) => {
+          const retry = mayDeliverAgain
+            ? `${checkFirstCreateRetry(qitemId)} Keep the source, destination, body and options unchanged.`
+            : `If retrying, repeat the same create with --id ${shellQuote(qitemId)} and unchanged source, destination, body and options.`;
+          return `${reconcile} ${retry} A missing row does not rule out a pending commit; retrying without this ID creates new work.`;
+        };
         // Keep the ID available if the caller interrupts the wait. Save the
         // detailed recovery directions for an outcome that is still unknown.
         console.error(`Queue create request ID: ${qitemId} (not proof of persistence). Check the result before retrying with this ID.`);
@@ -2160,18 +2177,16 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           if (res instanceof DaemonConnectionError) res.writeOutcome = "unknown";
           // No answer in time, a lost connection, or a response lost or unreadable after its headers: the create may have
           // committed, so read it back once by its ID.
-          if (res instanceof DaemonTimeoutError || res instanceof DaemonConnectionError || res instanceof DaemonResponseError) {
+          if (res instanceof DaemonConnectionError || res instanceof DaemonResponseError) {
             const late = await readBackCreate(deps, client, hostResolved.hostId, qitemId, sent);
             console.error(late.note);
             if (late.row) {
               await finish(late.row, 200, late.remoteConfirmed ? "remote" : "neutral");
               return;
             }
-          }
-          if (res instanceof DaemonConnectionError || res instanceof DaemonResponseError) {
             // Keep the shared typed error/exit path, including --json, while
             // supplying the identity missing from an unreadable/late response.
-            res.message += ` ${recovery}`;
+            res.message += ` ${recovery(late.mayDeliverAgain)}`;
           }
           throw res;
         }
@@ -2185,12 +2200,12 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             return;
           }
           // Preserve that failure and expose the same recovery ID.
-          printResult(opts.json ?? false, { ...res.data, qitemId, recovery }, res.status);
+          printResult(opts.json ?? false, { ...res.data, qitemId, recovery: recovery(late.mayDeliverAgain) }, res.status);
           return;
         }
         const refusal = res.status >= 400 ? provenCreateRefusal(res.status, res.data) : null;
         if (refusal) console.error(`No row was created: ${refusal}`);
-        else if (res.status >= 500) console.error(`Queue create outcome is unknown. ${recovery}`);
+        else if (res.status >= 500) console.error(`Queue create outcome is unknown. ${recovery()}`);
         const hint = hostSubstitutionHint(res.status, res.data, opts.destination, opts.host, hostResolved, `, keeping --id ${shellQuote(qitemId)}`);
         if (hint) console.error(hint);
         await finish(res.data, res.status);
