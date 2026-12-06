@@ -761,9 +761,11 @@ export class SessionRegistry {
       const launched = (this.db.prepare("SELECT resume_launch_token FROM sessions WHERE id = ?").get(sessionId) as
         { resume_launch_token: string | null } | undefined)?.resume_launch_token?.trim() || null;
       const written = this.updateResumeToken(sessionId, type, token, "hook");
-      const rotate = (from: string, process: ClaudeLaunchedProcess) => this.db
+      // `by` marks a re-anchor (a later move inside the launched process): the row holds a new conversation, so the native
+      // session list doesn't fold it into the launch's (native-session-history.ts). The proof reads only pid and start time.
+      const rotate = (from: string, process: ClaudeLaunchedProcess, by?: string) => this.db
         .prepare("UPDATE sessions SET resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ?")
-        .run(from, JSON.stringify({ pid: process.pid, startedAt: process.startedAt }), sessionId);
+        .run(from, JSON.stringify({ pid: process.pid, startedAt: process.startedAt, ...(by ? { by } : {}) }), sessionId);
       if (launched && evidence.currentGeneration) {
         this.db.prepare("UPDATE sessions SET resume_launch_token = NULL WHERE id = ?").run(sessionId);
         if (written && evidence.source === "resume" && evidence.resumeLaunch?.trim() === launched
@@ -773,7 +775,7 @@ export class SessionRegistry {
           { resume_launch_process: string | null } | undefined)?.resume_launch_process);
         const from = typeof launch?.token === "string" ? launch.token.trim() : "";
         if (launch && from && from !== token.trim() && launch.pid === evidence.launchedProcess.pid
-          && launch.startedAt === evidence.launchedProcess.startedAt) rotate(from, evidence.launchedProcess);
+          && launch.startedAt === evidence.launchedProcess.startedAt) rotate(from, evidence.launchedProcess, evidence.source?.trim() || "later-hook");
       }
       return written;
     })();

@@ -295,8 +295,10 @@ describe("a resumed conversation that changed its id, with the hook's evidence (
     "%s: the launched process moved its conversation, so send verifies the seat", async mode => {
       const { result, calls, stored, observed, strict, rotation } = await sendAfterHook(mode);
       expect(stored.resume_token).toBe(mode === "resume-clear-resume" ? rotated : third);
-      expect(rotation).toMatchObject({ resume_rotated_from: original,
-        resume_rotated_process: JSON.stringify({ pid: 102, startedAt: "Sat Oct  3 01:00:00 2026" }) });
+      expect(rotation).toMatchObject({ resume_rotated_from: original });
+      // The launched process, marked as a re-anchor by the hook's source, so the native session list keeps it apart.
+      expect(JSON.parse(String(rotation?.resume_rotated_process))).toEqual({ pid: 102, startedAt: "Sat Oct  3 01:00:00 2026",
+        by: mode === "resume-clear-resume" ? "resume" : "clear" });
       expect(observed.state).toBe("verified");
       expect(strict).not.toBeNull();
       expect(result.ok).toBe(true);
