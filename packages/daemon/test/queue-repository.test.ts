@@ -334,6 +334,18 @@ describe("QueueRepository", () => {
     }
   });
 
+  it.each(["", "   "])("a blank blocker (%j) is refused and nothing is written", async (blank) => {
+    const item = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "gated work" });
+    try {
+      repo.update({ qitemId: item.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: blank });
+      throw new Error("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(QueueRepositoryError);
+      expect((err as QueueRepositoryError).code).toBe("invalid_blocked_on");
+    }
+    expect(repo.getById(item.qitemId)!.state).not.toBe("blocked");
+  });
+
   // 0.5.1-53 Atom 2a — supersession-cancel is an ADMITTED FORM. A row corrected by cancel-and-replace
   // must record that it was SUPERSEDED (reason=superseded + target=successor), not read as abandoned.
   // Today the closure-coherence whitelist admits reason/target only on done / park-record / handoff-close,

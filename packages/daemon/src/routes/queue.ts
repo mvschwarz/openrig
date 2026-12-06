@@ -569,6 +569,7 @@ export function queueRoutes(): Hono {
         // tests pin their exit code 2 (queue-update-metadata-reject-cli.test.ts).
         : err.code === "closure_fields_not_admitted" ? 400
         : err.code === "blocked_on_not_admitted" ? 400
+        : err.code === "invalid_blocked_on" ? 400
         : err.code === "wake_not_admitted" ? 400
         : err.code === "wake_ambiguous" ? 400
         : err.code === "wake_after_invalid" ? 400

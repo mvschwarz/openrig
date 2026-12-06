@@ -5459,6 +5459,15 @@ export class QueueRepository {
       );
     }
 
+    // A blank blocker names nothing, so nothing can ever lift it (/create refuses it the same way).
+    if (input.state === "blocked" && typeof input.blockedOn === "string" && input.blockedOn.trim().length === 0) {
+      throw new QueueRepositoryError(
+        "invalid_blocked_on",
+        "blockedOn must not be blank.",
+        { field: "blockedOn" },
+      );
+    }
+
     // 0.5.1-53 Atom 1b(ii) + 1a — blocker validation at the park moment. Non-human blocker kinds:
     //   qitem-ref ("qitem-…")        → must EXIST and be LIVE (1b-ii); a ghost or dead blocker never lifts.
     //   typed gate (fold:/auth:/…)   → first-class (1a), but a bare prefix with no gate body is malformed
