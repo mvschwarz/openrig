@@ -197,7 +197,8 @@ async function readOrigin(get: (path: string, remainingMs: number) => Promise<Da
   for (const entry of list) {
     const rig = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
     if (!rig || typeof rig.id !== "string" || Date.now() >= until) { complete = false; break; }
-    const nodes = await read(`/api/rigs/${encodeURIComponent(rig.id)}/nodes`);
+    // model=false: the account gets no model observation, so the read doesn't sample panes and model records for one.
+    const nodes = await read(`/api/rigs/${encodeURIComponent(rig.id)}/nodes?model=false`);
     if (!nodes.ok || nodes.status !== 200 || !Array.isArray(nodes.body)) { complete = false; break; }
     const seats: InventorySeat[] = [];
     for (const row of nodes.body) {
@@ -222,6 +223,18 @@ function remoteGet(host: HttpHostEntry, deps: FleetInventoryReadDeps): (path: st
     if (res.kind === "http") return { ok: true, status: res.status ?? 0, body: res.payload };
     return { ok: false, read: "unreachable" };
   };
+}
+
+/** The machine a daemon says it is (its /healthz `selfHostId`), or null when that can't be read in time or isn't said. */
+async function healthzIdentity(get: (path: string, remainingMs: number) => Promise<DaemonReply>, remainingMs: number): Promise<string | null> {
+  if (remainingMs <= 0) return null;
+  try {
+    const reply = await get("/healthz", remainingMs);
+    const body = reply.ok && reply.status === 200 && reply.body && typeof reply.body === "object" ? reply.body as Record<string, unknown> : null;
+    return body ? text(body.selfHostId) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Over a cap, origins lose their rigs from the end (the primary last), each then `complete: false`, `why: over_cap`. */
@@ -277,14 +290,22 @@ export async function buildFleetInventory(deps: FleetInventoryReadDeps): Promise
       if (host.transport !== "http") {
         return { ...base, read: "unsupported-transport", complete: false, why: "unsupported_transport", observedAt: now() };
       }
-      const found = await readOrigin(remoteGet(host, deps), budget, undefined, true);
-      // An alias of this daemon (no hostId, but its seats say they're ours) is the primary, already listed.
-      if (!host.hostId && found.hostSelfId === self) return null;
+      const started = Date.now();
+      const get = remoteGet(host, deps);
+      const found = await readOrigin(get, budget, undefined, true);
+      // A list read whole with no seats names no machine: the daemon says which it is (/healthz) before that empty list
+      // counts as this registration's, within the same origin budget.
+      const empty = found.complete && found.hostSelfId === null && (found.rigs ?? []).every((rig) => rig.seats.length === 0);
+      const identity = empty ? await healthzIdentity(get, budget - (Date.now() - started)) : found.hostSelfId;
+      // An alias of this daemon (no hostId, but it says it's this daemon) is the primary, already listed.
+      if (!host.hostId && identity === self) return null;
       // The address now answers as another machine: its seats aren't this registration's, so nothing of them counts.
-      if (host.hostId && found.hostSelfId && found.hostSelfId !== host.hostId) {
+      if (host.hostId && identity && identity !== host.hostId) {
         return { ...base, read: "ok", complete: false, why: "partial_read", observedAt: now() };
       }
-      return { ...base, origin: host.hostId ?? found.hostSelfId, read: found.read, complete: found.complete, why: found.why,
+      // An empty list from an address that can't say which machine it is isn't this registration's verified empty list.
+      if (host.hostId && empty && !identity) return { ...base, read: "ok", complete: false, why: "partial_read", observedAt: now() };
+      return { ...base, origin: host.hostId ?? identity, read: found.read, complete: found.complete, why: found.why,
         observedAt: now(), ...(found.rigs ? { rigs: found.rigs } : {}) };
     });
   }
@@ -454,8 +475,6 @@ export class FleetInventoryExporter {
       } else {
         this.lastRound = { at: at.toISOString() };
       }
-      const sent = built?.ok ? { origins: built.snapshot.coverage.sent, complete: built.snapshot.coverage.complete, expected: built.snapshot.coverage.expected,
-        seats: built.seats, bytes: built.bytes } : null;
       for (const plan of plans) {
         if (this.stopRequested) break;
         const { installation } = plan;
@@ -467,8 +486,13 @@ export class FleetInventoryExporter {
         const refreshMs = this.refreshMs(installation);
         if (plan.mode === "chosen" || plan.mode === "own") {
           if (!built?.ok) { this.settle(installation, at, { state: "unavailable", reason: built?.ok === false ? built.why : null, sharing }, refreshMs); continue; }
-          // Each destination's own copy: participants only for seats bound through that enrollment (ADDENDUM-2).
-          await this.send(installation, { ...snapshotFor(built.snapshot, built.enrollments, installation), sharing: plan.mode }, sent, sharing, plan.why);
+          // Each destination's own copy: participants only for seats bound through that enrollment (ADDENDUM-2). The caps
+          // hold for that final body, `sharing` included, and status reports what was sent.
+          const fitted = withinCaps({ ...snapshotFor(built.snapshot, built.enrollments, installation), sharing: plan.mode });
+          if (fitted.bytes > INVENTORY_CAPS.bytes) { this.settle(installation, at, { state: "unavailable", reason: "too_large", sharing }, refreshMs); continue; }
+          const sent = { origins: fitted.snapshot.coverage.sent, complete: fitted.snapshot.coverage.complete, expected: fitted.snapshot.coverage.expected,
+            seats: fitted.seats, bytes: fitted.bytes };
+          await this.send(installation, fitted.snapshot, sent, sharing, plan.why);
         } else if (plan.mode === "off") {
           // Asked once, until the account confirms it holds none; a change of choice or a restart asks again.
           if (this.entry(installation).offConfirmed) { this.settle(installation, at, { state: "not_shared", reason: plan.why, sharing }, refreshMs); continue; }
@@ -516,6 +540,9 @@ export class FleetInventoryExporter {
     sharing: InventoryInstallationStatus["sharing"], why: string | null): Promise<void> {
     const sentAt = this.now().toISOString();
     const refreshMs = this.refreshMs(installation);
+    // A copy is going out, and its answer can be lost after the account stored it: until the account says again that it
+    // holds none, a later opt-out is sent, not skipped as confirmed.
+    if (snapshot.sharing !== "off") this.entry(installation).offConfirmed = false;
     let answer: { status: number; body: unknown; retryAfterSeconds: number | null };
     try {
       answer = await this.deps.installations.putInventory(installation, snapshot);
@@ -600,7 +627,8 @@ export class FleetInventoryExporter {
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.round().catch((error) => this.deps.log?.(`fleet inventory round failed: ${(error as Error).message}`))
-        .finally(() => this.schedule(this.opts.tickMs ?? TICK_MS));
+        // A wake that came in during the round runs next, not a tick later.
+        .finally(() => this.schedule(this.kicked.size > 0 || this.fresh.size > 0 ? 0 : (this.opts.tickMs ?? TICK_MS)));
     }, ms);
     this.timer.unref?.();
   }

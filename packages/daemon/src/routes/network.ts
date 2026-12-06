@@ -3,7 +3,7 @@ import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
 import { networkClosedElsewhere } from "../domain/network/network-connector.js";
-import { NetworkInstallationStore, type AccountFetch } from "../domain/network/network-installations.js";
+import { NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, originateNetworkRequest } from "../domain/network/network-requests.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
@@ -99,7 +99,11 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       // A new or replaced enrollment gets the fleet inventory soon, not at the next refresh.
       (c.get("fleetInventory" as never) as { kick(installation: string): void } | undefined)?.kick(result.id);
       return c.json(result, 201);
-    } catch (error) { return refused(c, error); }
+    } catch (error) {
+      // A replace whose code renewed another enrollment kept that one's new key, so its export resumes with it.
+      if (error instanceof RenewedElsewhere) (c.get("fleetInventory" as never) as { kick(installation: string): void } | undefined)?.kick(error.renewed);
+      return refused(c, error);
+    }
   });
 
   // The person's choice about sharing this machine's fleet inventory with one network: on, off, or auto (only on a network

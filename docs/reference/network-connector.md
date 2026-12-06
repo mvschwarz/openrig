@@ -90,12 +90,12 @@ rig network sharing <network>         # show the current choice
 
 - The choice is per network. It stays with the enrollment until you change it or unenroll; a replaced enrollment keeps
   it only when the new code is for the same network.
-- Turning sharing off, or a network the account no longer counts as yours, asks the account to delete what it holds for
-  this machine. That request carries no inventory. `rig network status` says "the account holds none of it" once the
-  account confirms.
+- Turning sharing off asks the account to delete what it holds for this machine. So does a network the account no
+  longer counts as yours, with the default choice (`auto`); with `on`, ownership isn't checked and it stays shared. That
+  request carries no inventory. `rig network status` says "the account holds none of it" once the account confirms.
 - The account checks too: it keeps a copy sent as your own network's only while it counts that network as yours.
-- `rig network status` shows, under each enrollment, whether the inventory is shared and why (you chose it, or it's your
-  own network), or why it isn't.
+- `rig network status` shows, under each enrollment, your current choice, then what the account last did with the
+  inventory: accepted, and sent as your choice or as your own network, or why it isn't shared.
 
 ### Enroll again after a lost key or a removed installation
 

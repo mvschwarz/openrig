@@ -75,7 +75,8 @@ const notSharedWhy = (s: InventoryStatus): string => {
 
 /** The person's sharing choice for an enrollment's fleet inventory, and how to change it. */
 export function sharingLine(i: Pick<Installation, "id" | "network" | "inventorySharing">): string {
-  const ref = i.network?.handle ?? i.id;
+  // The enrollment id: two enrollments can share a handle, and then a command naming it would be refused as ambiguous.
+  const ref = i.id;
   if (i.inventorySharing === "on") return `Fleet inventory: shared with this network, so its account page shows this machine's registered machines, rigs and seats. To stop: rig network sharing ${ref} off.`;
   if (i.inventorySharing === "off") return `Fleet inventory: not shared with this network, as you chose. To share it: rig network sharing ${ref} on.`;
   return `Fleet inventory: not shared unless you choose to, except on a network you own while your account has this machine registered as your own computer. To share it with this network: rig network sharing ${ref} on.`;
@@ -88,7 +89,7 @@ export function inventoryLine(s: InventoryStatus | undefined): string {
   const what = s.sent ? `${s.sent.origins} of ${s.sent.expected} machines (${s.sent.complete} read whole), ${s.sent.seats} seats` : "";
   switch (s.state) {
     case "pending": return "\n  fleet inventory: not sent yet";
-    case "accepted": return `\n  fleet inventory: accepted ${s.lastAcceptedAt}${s.sharing?.mode === "own" ? " (your own network)" : s.sharing?.mode === "chosen" ? " (you chose to share it)" : ""}, ${what}${next}`;
+    case "accepted": return `\n  fleet inventory: accepted ${s.lastAcceptedAt}${s.sharing?.mode === "own" ? " (sent as your own network)" : s.sharing?.mode === "chosen" ? " (sent because you chose to share it)" : ""}, ${what}${next}`;
     case "not_sent": return `\n  fleet inventory: not shared${notSharedWhy(s)}${next}`;
     case "not_shared": return `\n  fleet inventory: not shared, and the account holds none of it${notSharedWhy(s)}${next}`;
     case "older": return `\n  fleet inventory: the account already had a newer one${next}`;
@@ -199,7 +200,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .option("--allow-http", "Accept a plain-http site: the installation key and tokens cross the network unencrypted")
     .option("--replace", "Replace this daemon's enrollment at the site, once the account accepts the new code (after a lost key or a removed installation)")
     .option("--network <network>", "With --replace, when this daemon is enrolled in several networks at the site: the one to replace (its handle, id or label)")
-    .option("--share-inventory", "Share this machine's fleet inventory (its registered machines, rigs and seats) with the network's account page. Without it, it's shared only on a network you own")
+    .option("--share-inventory", "Share this machine's fleet inventory (its registered machines, rigs and seats) with the network's account page. Without it, a new enrollment shares it only on a network you own, and a replacement for the same network keeps the current choice")
     .option("--json", "Print JSON")
     .action(async (codeArgument: string | undefined, opts: { site: string; codeFile?: string; codeStdin?: boolean; allowHttp?: boolean; replace?: boolean; network?: string; shareInventory?: boolean; json?: boolean }) => {
       if (opts.network !== undefined && !opts.replace) {
@@ -302,7 +303,8 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         const bindings = (d.bindings ?? []) as Binding[];
         const installations = (d.installations ?? []) as Installation[];
         const inventory = ((d.inventory as { installations?: InventoryStatus[] } | null | undefined)?.installations ?? []);
-        const withInventory = (i: Installation) => `${enrolled(i)}${inventoryLine(inventory.find((s) => s.installation === i.id))}`;
+        // The choice as it is now, then what the account last did, which can predate a change.
+        const withInventory = (i: Installation) => `${enrolled(i)}\n  ${sharingLine(i)}${inventoryLine(inventory.find((s) => s.installation === i.id))}`;
         return [...installations.map(withInventory), ...(bindings.length ? bindings.map(line) : ["No seats are connected to a hub."])].join("\n");
       });
     });

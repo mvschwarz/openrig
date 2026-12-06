@@ -55,7 +55,7 @@ function routes(rigs: Rigs, opts: { fail?: string; summaryStatus?: number } = {}
       return opts.summaryStatus ? { status: opts.summaryStatus, body: { error: "boom" } }
         : { status: 200, body: rigs.map((r) => ({ id: r.id, name: r.name, lifecycleState: "running", nodeCount: r.nodes.length })) };
     }
-    const m = path.match(/^\/api\/rigs\/([^/]+)\/nodes$/);
+    const m = path.match(/^\/api\/rigs\/([^/?]+)\/nodes(?:\?[^/]*)?$/);
     const rig = m ? rigs.find((r) => r.id === decodeURIComponent(m[1]!)) : undefined;
     if (!rig) return { status: 404, body: { error: "not found" } };
     if (rig.id === opts.fail) return { status: 500, body: { error: "inventory failed" } };
@@ -921,4 +921,195 @@ it("an enrollment made before the sharing column existed reads as no choice afte
     expect(new NetworkInstallationStore(upgraded, home, { selfHostId: () => SELF }).list()).toMatchObject([{ id: "neti-0123456789abcdef0123", inventorySharing: null }]);
     expect(() => upgraded.prepare("UPDATE network_installations SET inventory_sharing = 'maybe'").run()).toThrow(/CHECK/);
   } finally { upgraded.close(); }
+});
+
+// CodeRabbit on #4394 at c7c8513f and f762f77c.
+
+it("reads each rig's seats with ?model=false, since the account gets no model observation", async () => {
+  const local: string[] = [];
+  const remotePaths: string[] = [];
+  const mine = routes([{ id: "rig-a", name: "lab", nodes: [nodeRow("rig-a", 1)] }]);
+  const box2 = remote({ "http://box2.test": routes([{ id: "rig-b", name: "b", nodes: [nodeRow("rig-b", 1, { hostSelfId: "host-box2" })] }]) });
+  const built = await buildFleetInventory(readDeps({
+    readLocal: async (path) => { local.push(path); return mine(path); },
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      remotePaths.push(url.pathname + url.search);
+      return box2(input, init);
+    }) as typeof fetch,
+    loadRegistry: () => registry({ hosts: [{ id: "box2", hostId: "host-box2", transport: "http", url: "http://box2.test" }] }),
+  }));
+  if (!built.ok) throw new Error("not built");
+  expect(local).toEqual(["/api/rigs/summary", "/api/rigs/rig-a/nodes?model=false"]);
+  expect(remotePaths).toEqual(["/api/rigs/summary", "/api/rigs/rig-b/nodes?model=false"]);
+  expect(built.snapshot.origins.map((o) => o.complete)).toEqual([true, true]);
+});
+
+it("an empty seat list counts as a registration's only when that daemon says it's that machine", async () => {
+  const says = (rigs: Rigs, self: string | null) => {
+    const base = routes(rigs);
+    return async (path: string) => path === "/healthz" ? { status: 200, body: { status: "ok", ...(self ? { selfHostId: self } : {}) } } : base(path);
+  };
+  const built = await buildFleetInventory(readDeps({
+    fetchImpl: remote({
+      "http://other.test": says([], "host-b"),
+      "http://same.test": says([], "host-c"),
+      "http://silent.test": says([], null),
+      "http://alias.test": says([], SELF),
+      "http://idle.test": says([{ id: "rig-e", name: "e", nodes: [] }], "host-e"),
+    }),
+    loadRegistry: () => registry({ hosts: [
+      { id: "other", hostId: "host-a", transport: "http", url: "http://other.test" },
+      { id: "same", hostId: "host-c", transport: "http", url: "http://same.test" },
+      { id: "silent", hostId: "host-d", transport: "http", url: "http://silent.test" },
+      { id: "alias", transport: "http", url: "http://alias.test" },
+      { id: "idle", hostId: "host-e", transport: "http", url: "http://idle.test" },
+    ] }),
+  }));
+  if (!built.ok) throw new Error("not built");
+  // Registered as host-a, it answers as host-b; host-d can't say which machine it is; the alias is this daemon.
+  expect(built.snapshot.origins.map((o) => [o.origin, o.registration, o.complete, o.why, o.rigs?.length ?? null])).toEqual([
+    [SELF, null, true, null, 1],
+    ["host-a", "other", false, "partial_read", null],
+    ["host-c", "same", true, null, 0],
+    ["host-d", "silent", false, "partial_read", null],
+    ["host-e", "idle", true, null, 1],
+  ]);
+  expect(built.snapshot.coverage).toEqual({ expected: 5, sent: 5, complete: 3 });
+});
+
+/** A registry whose one pull receiver puts the shared snapshot just under the byte cap: less under it than the final
+ *  copy's `,"sharing":"own"` (16 bytes) adds. The receiver's id appears twice in the snapshot. */
+async function justUnderCap(readLocal: FleetInventoryReadDeps["readLocal"]) {
+  let pad = 1000;
+  const reg = () => registry({ pullReceivers: [{ id: "p".repeat(pad) }] });
+  const first = await buildFleetInventory(readDeps({ readLocal, loadRegistry: reg }));
+  if (!first.ok) throw new Error("not built");
+  pad += Math.floor((INVENTORY_CAPS.bytes - 8 - first.bytes) / 2);
+  const built = await buildFleetInventory(readDeps({ readLocal, loadRegistry: reg }));
+  if (!built.ok) throw new Error("not built");
+  expect(INVENTORY_CAPS.bytes - built.bytes).toBeGreaterThan(0);
+  expect(INVENTORY_CAPS.bytes - built.bytes).toBeLessThan(16);
+  return reg;
+}
+
+it("the byte cap holds for each destination's final copy, sharing included, and status reports the bytes sent", async () => {
+  const account = new Account();
+  const readLocal = routes([{ id: "rig-a", name: "lab", nodes: [nodeRow("rig-a", 1), nodeRow("rig-a", 2)] }]);
+  const { exp } = await exporter(account, { readLocal, loadRegistry: await justUnderCap(readLocal) });
+  await exp.round();
+  expect(account.puts).toHaveLength(1);
+  const body = account.puts[0]!.body;
+  const bytes = Buffer.byteLength(JSON.stringify(body));
+  expect(bytes).toBeLessThanOrEqual(INVENTORY_CAPS.bytes);
+  expect(body.sharing).toBe("own");
+  // The final copy is fitted the shared one's way: origins lose their rigs from the end, here the primary's.
+  expect(body.origins[0]).toMatchObject({ origin: SELF, complete: false, why: "over_cap" });
+  expect(exp.status().installations[0]!.sent).toMatchObject({ bytes, complete: 0, origins: 2 });
+});
+
+it("a destination whose final copy can't fit under the byte cap isn't sent, and says too_large", async () => {
+  const account = new Account();
+  // No rigs to cut: registrations alone are just under the cap, and the final copy's sharing field takes it over.
+  const readLocal = routes([]);
+  const { exp } = await exporter(account, { readLocal, loadRegistry: await justUnderCap(readLocal) });
+  await exp.round();
+  expect(account.puts).toHaveLength(0);
+  expect(exp.status().installations[0]).toMatchObject({ state: "unavailable", reason: "too_large" });
+});
+
+it("an opt-out the account confirmed is sent again after a copy went out, even one whose answer was lost", async () => {
+  const account = new Account();
+  account.own = false;
+  account.answer = () => ({ status: 200, json: { accepted: false, reason: "not_shared" } });
+  const { exp } = await exporter(account);
+  await exp.round();
+  expect(account.puts.map((p) => p.body.sharing)).toEqual(["off"]);
+  expect(exp.status().installations[0]).toMatchObject({ state: "not_shared" });
+  // The network counts as theirs again: a copy goes out, and its answer is lost after the account may have stored it.
+  account.own = true;
+  account.down = true;
+  clock += 300_001;
+  await exp.round();
+  expect(exp.status().installations[0]).toMatchObject({ state: "unavailable" });
+  // Not theirs again: the account is asked to delete what it holds, not skipped as already confirmed.
+  account.own = false;
+  account.down = false;
+  clock += 300_001;
+  await exp.round();
+  expect(account.puts.map((p) => p.body.sharing)).toEqual(["off", "off"]);
+});
+
+it("a wake during a round runs the next round at once, not a tick later", async () => {
+  const account = new Account();
+  const { store, installation } = await enrolled(account);
+  const gate = latch();
+  let summaries = 0;
+  const exp = new FleetInventoryExporter({ ...readDeps({ readLocal: async (path) => {
+    if (path === "/api/rigs/summary" && ++summaries === 1) await gate.promise;
+    return routes([])(path);
+  } }), installations: store }, { startDelayMs: 0, tickMs: 15_000 });
+  vi.useFakeTimers();
+  exp.start();
+  await vi.waitFor(() => expect(summaries).toBe(1));
+  // The person changes the choice while the first round still reads its machines.
+  exp.kick(installation.id, { fresh: true });
+  gate.release();
+  // vi.waitFor advances the fake clock by its interval, up to its 1 s timeout: well short of the 15 s tick.
+  await vi.waitFor(() => expect(account.puts).toHaveLength(2));
+  expect(summaries).toBe(2);
+  await exp.stop();
+});
+
+it("a replace whose code renewed another enrollment wakes that one's export, which a 401 had stopped", async () => {
+  const account = new Account();
+  account.enrollNetwork = { id: "net-1", handle: "lab", label: "Lab" };
+  const { store, installation: a } = await enrolled(account);
+  account.enrollAs = "inst-2";
+  account.enrollNetwork = { id: "net-2", handle: "other", label: "Other" };
+  const b = await store.enroll(new NetworkBindingStore(db, home), { code: "ec1.second", site: "https://account.example" });
+  const exp = new FleetInventoryExporter({ ...readDeps(), installations: store });
+  account.answer = () => ({ status: 401, json: { reason: "not_enrolled" } });
+  await exp.round();
+  expect(exp.status().installations.map((s) => s.state)).toEqual(["stopped", "stopped"]);
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("rigRepo" as never, new RigRepository(db) as never);
+    c.set("fleetInventory" as never, exp as never);
+    await next();
+  });
+  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000 }));
+  // A code for B's installation, given to replace A: the account renews B, and A isn't replaced.
+  const response = await app.request("/api/network/installations", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code: "ec1.b-again", site: "https://account.example", replace: "lab" }) });
+  expect([response.status, (await response.json() as { error: string }).error]).toEqual([409, "already_enrolled"]);
+  account.answer = () => ({ status: 200, json: ACK });
+  await exp.round();
+  expect(Object.fromEntries(exp.status().installations.map((s) => [s.installation, s.state]))).toEqual({ [a.id]: "stopped", [b.id]: "accepted" });
+});
+
+it("a sharing choice made while a replace waits on the old installation's end stands over --share-inventory", async () => {
+  const account = new Account();
+  account.enrollNetwork = { id: "net-1", handle: "lab", label: "Lab" };
+  let target = "";
+  let interfere = true;
+  let store!: NetworkInstallationStore;
+  const fetch: AccountFetch = async (url, init) => {
+    // The person turns sharing off while the replace asks the account to end the old installation.
+    if (interfere && new URL(url).pathname === "/api/connector/unenroll") { interfere = false; store.setInventorySharing(target, "off"); }
+    return account.fetch(url, init);
+  };
+  store = new NetworkInstallationStore(db, home, { fetch, selfHostId: () => SELF, now, timeoutMs: 1000 });
+  const bindings = new NetworkBindingStore(db, home);
+  target = (await store.enroll(bindings, { code: "ec1.good", site: "https://account.example" })).id;
+  account.enrollAs = "inst-2";
+  const replaced = await store.enroll(bindings, { code: "ec1.same", site: "https://account.example", replace: true, shareInventory: true });
+  expect(replaced.inventorySharing).toBe("off");
+  expect(store.list().find((i) => i.id === target)?.inventorySharing).toBe("off");
+  // Without that change, --share-inventory on a replace or a same-installation renewal turns it on.
+  store.setInventorySharing(target, "auto");
+  account.enrollAs = "inst-3";
+  expect((await store.enroll(new NetworkBindingStore(db, home), { code: "ec1.third", site: "https://account.example", replace: true, shareInventory: true })).inventorySharing).toBe("on");
+  store.setInventorySharing(target, "auto");
+  expect((await store.enroll(new NetworkBindingStore(db, home), { code: "ec1.retry", site: "https://account.example", shareInventory: true })).inventorySharing).toBe("on");
 });

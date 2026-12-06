@@ -209,7 +209,9 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   await cli().parseAsync(["node", "rig", "network", "status"]);
   const status = String(out.mock.calls.at(-1)?.[0]).split("\n");
   expect(status[0]).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-/);
-  expect(status[1]).toMatch(/^netb-[0-9a-f]{20}  dev-impl@lab -> alpha@acct at https:\/\/account\.example\/mcp/);
+  // Under the enrollment, its sharing choice as it is now (CodeRabbit on #4394), then the connection.
+  expect(status[1]).toMatch(/^  Fleet inventory: not shared unless you choose to/);
+  expect(status[2]).toMatch(/^netb-[0-9a-f]{20}  dev-impl@lab -> alpha@acct at https:\/\/account\.example\/mcp/);
   await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
   expect(String(out.mock.calls.at(-1)?.[0])).not.toMatch(/oik1_|bear-alpha/);
 
@@ -270,7 +272,7 @@ it("with two networks: enroll names each, connect takes --network, status names 
 
   await cli().parseAsync(["node", "rig", "network", "status"]);
   const status = last(out).split("\n");
-  expect(status.slice(0, 2).map((l) => l.replace(/\(neti-[0-9a-f]{20}\)/, "(neti)"))).toEqual([
+  expect(status.filter((l) => l.startsWith("Enrolled at")).map((l) => l.replace(/\(neti-[0-9a-f]{20}\)/, "(neti)"))).toEqual([
     "Enrolled at https://account.example/ in Alpha (hhalpha) as installation lab (neti)",
     "Enrolled at https://account.example/ in Beta (hhbeta) as installation lab (neti)",
   ]);
@@ -558,6 +560,9 @@ it("enroll --share-inventory chooses to share, and rig network sharing shows and
   expect(process.exitCode).toBeUndefined();
   expect(posts.at(-1)?.url).toBe(`/api/network/installations/${id}/sharing`);
   expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/not shared with this network, as you chose[\s\S]*asked to delete what it holds for this machine/);
+  // rig network status shows the choice as it is now under the enrollment (CodeRabbit on #4394).
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain(`(${id})\n  Fleet inventory: not shared with this network, as you chose. To share it: rig network sharing ${id} on.`);
   await cli().parseAsync(["node", "rig", "network", "sharing", id, "auto"]);
   expect(String(out.mock.calls.at(-1)?.[0])).toContain("not shared unless you choose to, except on a network you own");
   await cli().parseAsync(["node", "rig", "network", "sharing", id, "maybe"]);
@@ -590,10 +595,10 @@ it("rig network sharing names an enrollment as the daemon does: its id, its netw
   // "beta" is Alpha's handle and Beta's label: the handle wins, as in the daemon.
   await cli().parseAsync(["node", "rig", "network", "sharing", "beta"]);
   expect(process.exitCode).toBeUndefined();
-  expect(String(out.mock.calls.at(-1)?.[0])).toContain("rig network sharing beta on");
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/in Shared \(beta\)[\s\S]*rig network sharing neti-[0-9a-f]{20} on\./);
   await cli().parseAsync(["node", "rig", "network", "sharing", "Shared"]);
   expect(process.exitCode).toBeUndefined();
-  expect(String(out.mock.calls.at(-1)?.[0])).toContain("rig network sharing beta on");
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/in Shared \(beta\)[\s\S]*rig network sharing neti-[0-9a-f]{20} on\./);
   nets["b.1"]!.label = "Shared";
   db.prepare("UPDATE network_installations SET network_label = 'Shared'").run();
   await cli().parseAsync(["node", "rig", "network", "sharing", "Shared"]);

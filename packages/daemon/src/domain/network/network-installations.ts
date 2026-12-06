@@ -99,6 +99,11 @@ export interface UnenrollResult extends NetworkInstallation {
   problems?: string[];
 }
 
+/** A replace whose code renewed a different enrollment here: that one's new key is kept, so the route wakes its export. */
+export class RenewedElsewhere extends NetworkBindingError {
+  constructor(message: string, readonly renewed: string) { super("already_enrolled", message, 409); }
+}
+
 /** The account answered an enroll with already_enrolled, and named the network when it could. */
 class AlreadyEnrolled extends NetworkBindingError {
   constructor(message: string, readonly network: EnrolledNetwork | null) { super("already_enrolled", message, 409); }
@@ -200,15 +205,13 @@ export class NetworkInstallationStore {
    *  its wait counts against the same deadline: a wait that runs out sends no code, and the new key takes the old one's
    *  place only after the account accepted the new code. */
   async enroll(bindings: NetworkBindingStore, input: { code: unknown; site: unknown; allowHttp?: unknown; replace?: unknown; shareInventory?: unknown }): Promise<EnrollResult> {
-    const result = await this.enrollOnce(bindings, input);
-    // The person chose to share this machine's fleet inventory as they enrolled (rig network enroll --share-inventory).
-    // Without that, the enrollment keeps the choice it has: none, for a new one.
-    if (input.shareInventory !== true) return result;
-    this.db.prepare("UPDATE network_installations SET inventory_sharing = 'on' WHERE id = ?").run(result.id);
-    return { ...result, inventorySharing: "on" };
+    // The person chose to share this machine's fleet inventory as they enrolled (rig network enroll --share-inventory). It's
+    // written with the enrollment's own record, so a choice made while a replace still waits on the account stands. Without
+    // it, the enrollment keeps the choice it has: none, for a new one.
+    return this.enrollOnce(bindings, { ...input, share: input.shareInventory === true });
   }
 
-  private async enrollOnce(bindings: NetworkBindingStore, input: { code: unknown; site: unknown; allowHttp?: unknown; replace?: unknown }): Promise<EnrollResult> {
+  private async enrollOnce(bindings: NetworkBindingStore, input: { code: unknown; site: unknown; allowHttp?: unknown; replace?: unknown; share: boolean }): Promise<EnrollResult> {
     const code = typeof input.code === "string" ? input.code.trim() : "";
     if (!code || /\s/.test(code)) throw new NetworkBindingError("invalid_code", "Give the one-time code the account page shows.");
     const site = validSite(input.site, input.allowHttp === true);
@@ -229,12 +232,13 @@ export class NetworkInstallationStore {
           const next = await this.exchange(site, code, instance, until);
           const known = this.list().find((i) => i.site === site && i.installationId === next.installation.id);
           if (known) {
-            const kept = this.keepRetry(known, next.key, next.network);
+            // The choice goes with the enrollment the person named; a renewal of another one keeps that one's choice.
+            const kept = this.keepRetry(known, next.key, next.network, known.id === current.id && input.share);
             if (known.id === current.id) return kept;
-            throw new NetworkBindingError("already_enrolled",
-              `The account renewed ${networkName(known)} (${known.id}); its new key is kept here. ${networkName(current)} (${current.id}) wasn't replaced. Use a code for the network you want to replace.`, 409);
+            throw new RenewedElsewhere(
+              `The account renewed ${networkName(known)} (${known.id}); its new key is kept here. ${networkName(current)} (${current.id}) wasn't replaced. Use a code for the network you want to replace.`, known.id);
           }
-          return this.replace(bindings, current, next, allowHttp, instance, until);
+          return this.replace(bindings, current, next, allowHttp, instance, until, input.share);
         });
       }
       if (named) throw new NetworkBindingError("network_not_found", `This OpenRig has no enrollment at ${site} to replace. Enroll without --replace.`, 404);
@@ -250,12 +254,12 @@ export class NetworkInstallationStore {
       // The account's same-code retry answers with the installation this daemon already holds: its new key takes the place
       // of the one here, so a key the account just gave is never thrown away.
       const known = this.list().find((i) => i.site === site && i.installationId === next.installation.id);
-      if (known) return this.keepRetry(known, next.key, next.network);
+      if (known) return this.keepRetry(known, next.key, next.network, input.share);
       const id = this.opts.newId?.() ?? `neti-${randomBytes(10).toString("hex")}`;
       const cleanup = writePrivateToken(networkInstallationKeyFile(this.home, id), next.key);
       try {
-        this.db.prepare("INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-          .run(id, site, next.installation.id, next.installation.name, allowHttp, (this.opts.now?.() ?? new Date()).toISOString());
+        this.db.prepare("INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at, inventory_sharing) VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .run(id, site, next.installation.id, next.installation.name, allowHttp, (this.opts.now?.() ?? new Date()).toISOString(), input.share ? "on" : null);
       } catch (error) {
         cleanup();
         throw error;
@@ -266,12 +270,13 @@ export class NetworkInstallationStore {
   }
 
   /** Keep a same-installation retry's accepted key, without ending bindings or a different selected enrollment. */
-  private keepRetry(installation: NetworkInstallation, key: string, network: EnrolledNetwork | null): NetworkInstallation {
+  private keepRetry(installation: NetworkInstallation, key: string, network: EnrolledNetwork | null, share = false): NetworkInstallation {
     const file = networkInstallationKeyFile(this.home, installation.id);
     const staged = `${file}.next`;
     rmSync(staged, { force: true });
     writePrivateToken(staged, key);
     renameSync(staged, file);
+    if (share) this.db.prepare("UPDATE network_installations SET inventory_sharing = 'on' WHERE id = ?").run(installation.id);
     this.recordNetwork(installation.id, network && { ...network, explicit: true });
     return this.get(installation.id);
   }
@@ -372,7 +377,7 @@ export class NetworkInstallationStore {
    *  end the old installation, which drops its names there (best effort: a lost or refused key doesn't undo the replace).
    *  The ended bindings are returned with whether that was confirmed, and any cleanup that didn't finish. */
   private async replace(bindings: NetworkBindingStore, old: NetworkInstallation,
-    nextEnroll: { installation: { id: string; name: string | null }; key: string; network: EnrolledNetwork | null }, allowHttp: number, instance: string, until: number): Promise<EnrollResult> {
+    nextEnroll: { installation: { id: string; name: string | null }; key: string; network: EnrolledNetwork | null }, allowHttp: number, instance: string, until: number, share: boolean): Promise<EnrollResult> {
     const next = nextEnroll.installation;
     const key = nextEnroll.key;
     // The new installation's network, unless another active enrollment here holds it; otherwise it's learned later.
@@ -393,9 +398,10 @@ export class NetworkInstallationStore {
       movedNew = true;
       this.db.transaction(() => {
         // The sharing choice was made for the old network: it stays only when the new code is known to be for the same one.
+        // --share-inventory sets it on in this same write.
         const sameNetwork = !!old.network && !!nextEnroll.network && old.network.id === nextEnroll.network.id;
-        this.db.prepare("UPDATE network_installations SET installation_id = ?, name = ?, allow_http = ?, network_id = ?, network_handle = ?, network_label = ?, inventory_sharing = CASE WHEN ? THEN inventory_sharing ELSE NULL END WHERE id = ?")
-          .run(next.id, next.name, allowHttp, network?.id ?? null, network?.handle ?? null, network?.label ?? null, sameNetwork ? 1 : 0, old.id);
+        this.db.prepare("UPDATE network_installations SET installation_id = ?, name = ?, allow_http = ?, network_id = ?, network_handle = ?, network_label = ?, inventory_sharing = CASE WHEN ? THEN 'on' WHEN ? THEN inventory_sharing ELSE NULL END WHERE id = ?")
+          .run(next.id, next.name, allowHttp, network?.id ?? null, network?.handle ?? null, network?.label ?? null, share ? 1 : 0, sameNetwork ? 1 : 0, old.id);
         bindings.markDisconnected(ending.map((b) => b.id), REPLACED_REASON);
       })();
     } catch (error) {
