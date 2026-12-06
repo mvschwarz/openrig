@@ -31,6 +31,20 @@ const VALID_STATUS_LINE = JSON.stringify({
   },
 });
 
+// The collector names its sidecars from OPENRIG_SESSION_NAME when it is set,
+// so a runner inside a managed seat would otherwise redirect every fixture's
+// expected dev-impl@test.json output. Keep the runner's seat out of the
+// tests; tests that need a seat set it explicitly in the spawned env.
+let savedSessionName: string | undefined;
+beforeEach(() => {
+  savedSessionName = process.env.OPENRIG_SESSION_NAME;
+  delete process.env.OPENRIG_SESSION_NAME;
+});
+afterEach(() => {
+  if (savedSessionName === undefined) delete process.env.OPENRIG_SESSION_NAME;
+  else process.env.OPENRIG_SESSION_NAME = savedSessionName;
+});
+
 describe("Claude Status Line Collector Script", () => {
   let tmpDir: string;
   // Resolve relative to this test file, not process.cwd()
