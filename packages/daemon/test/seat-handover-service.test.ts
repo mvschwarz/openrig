@@ -286,14 +286,21 @@ describe("SeatHandoverService", () => {
       expect(await checked.handover({ seatRef, reason, expectOccupant: expected })).toMatchObject({ ok: false, code: "occupant_check_unavailable", noEffect: true });
       noEffects(before);
     });
-    it.each(["handover", "dry-run", "recover"] as const)(
-      "refuses the previous generation after the replacement's tenure write fails (%s)", async mode => {
-        const { node } = seedSeat();
-        const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+    const registrationSecond = "2026-04-24 18:30:00";
+    it.each((["handover", "dry-run", "recover"] as const).flatMap(mode =>
+      (["later", "same-second"] as const).map(timing => ({ mode, timing }))))(
+      "refuses the previous generation after a $timing replacement's tenure write fails ($mode)", async ({ mode, timing }) => {
+        const { node, sessionId } = seedSeat();
+        const tenure = sessionRegistry.currentOccupantTenure(node.id)!;
+        const expected = tenure.generationUuid;
+        db.prepare("UPDATE occupant_tenures SET boot_at = ? WHERE id = ?").run(registrationSecond, tenure.id);
+        db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(registrationSecond, sessionId);
         db.exec(`CREATE TRIGGER fail_replacement_tenure BEFORE INSERT ON occupant_tenures
           BEGIN SELECT RAISE(ABORT, 'occupant tenure write failed'); END`);
-        sessionRegistry.registerClaimedSession(node.id, seatRef, "handover");
-        expect(sessionRegistry.currentOccupantTenure(node.id)?.generationUuid).toBe(expected);
+        const replacement = sessionRegistry.registerClaimedSession(node.id, seatRef, "handover");
+        const replacementTime = timing === "same-second" ? registrationSecond : "2026-04-24 18:30:01";
+        db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(replacementTime, replacement.id);
+        expect(sessionRegistry.currentOccupantTenure(node.id)).toMatchObject({ generationUuid: expected, bootAt: registrationSecond });
         const checked = checkedService().service;
         const before = durableRows();
         const input = { seatRef, reason, expectOccupant: expected };
@@ -303,6 +310,17 @@ describe("SeatHandoverService", () => {
         noEffects(before);
       },
     );
+    it("proceeds when a same-second registration and its own tenure match", async () => {
+      const { node, sessionId } = seedSeat();
+      const tenure = sessionRegistry.currentOccupantTenure(node.id)!;
+      db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(registrationSecond, sessionId);
+      db.prepare("UPDATE occupant_tenures SET boot_at = ? WHERE id = ?").run(registrationSecond, tenure.id);
+      const result = await checkedService().service.handover({
+        seatRef, reason, source: "fresh", expectOccupant: tenure.generationUuid,
+      });
+      expect(result).toMatchObject({ ok: true, result: { mutated: true, source: { mode: "fresh" } } });
+      expect(launchHarness).toHaveBeenCalledOnce();
+    });
     it("refuses when the lifecycle lease cannot be acquired", async () => {
       const { node } = seedSeat();
       const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
