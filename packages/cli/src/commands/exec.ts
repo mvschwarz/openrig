@@ -195,15 +195,27 @@ function publishOnce(target: string, content: unknown): boolean {
   } finally { rmSync(draft, { force: true }); }
 }
 
+/** Whether two paths reach the same file (the same device and inode); false when either can't be read. */
+function sameFile(a: string, b: string): boolean {
+  try {
+    const [x, y] = [statSync(a), statSync(b)];
+    return x.dev === y.dev && x.ino === y.ino;
+  } catch { return false; }
+}
+
 export function readRun(lookupId: string): ExecRun | undefined {
   // The selected filename is the run's identity: it decides which record is read and every path written later, so an
   // alias such as `./exec-ab`, `nested/x` or `../x` keeps its own record and slots. The connector id is the run id the
   // record carries, which is the marker a running connector registered; liveness must match that, not the alias.
-  const runId = canonicalRunId(lookupId, runsDir());
-  if (runId === null) return undefined;
-  const base = readJson(runPath(runId)) as ExecRun | undefined;
+  const selected = canonicalRunId(lookupId, runsDir());
+  if (selected === null) return undefined;
+  const base = readJson(runPath(selected)) as ExecRun | undefined;
   if (!base || typeof base.state !== "string") return undefined;
   const connectorId = typeof base.runId === "string" && base.runId.length > 0 ? base.runId : undefined;
+  // A second name for the same record file (a link `alias.json` → `x.json`) settles under the record's own id, as main
+  // does, so its slots are the ones a connector running as `x` checks and its record write keeps the link a link.
+  const own = connectorId && connectorId !== selected ? canonicalRunId(connectorId, runsDir()) : null;
+  const runId = own !== null && sameFile(runPath(own), runPath(selected)) ? own : selected;
   const withIdentity = (run: ExecRun): ExecRun => (connectorId ? { ...run, runId, connectorId } : { ...run, runId });
   const start = readJson(slotPath(runId, "start")) as StartSlot | undefined;
   if (start?.by === "settled") return withIdentity({ ...base, ...start.ended });

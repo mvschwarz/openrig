@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -524,6 +524,26 @@ describe("rig exec run lookup", () => {
     expect(settled.won).toBe(true);
     expect(existsSync(join(outside, "victim.start.json"))).toBe(true);
     expect(existsSync(join(runs, "victim.start.json"))).toBe(false);
+  });
+
+  it("settles a run looked up through a second name for its record file under the record's own id, and keeps the link", async () => {
+    const home = lookupHome();
+    writeRecord(home, "x", { state: "requested" });
+    const runs = join(home, "acp", "runs");
+    try { symlinkSync(join(runs, "x.json"), join(runs, "alias.json"), "file"); } catch { return; } // Windows without symlink privilege
+    const run = await inHome(home, () => readRun("alias"));
+    expect(run?.runId).toBe("x");
+    expect(run?.connectorId).toBe("x");
+    const settled = await inHome(home, () => settleRun(run!, settledEnd));
+    expect(settled.won).toBe(true);
+    // The slot a connector running as `x` checks, beside its record; none under the alias.
+    expect(existsSync(join(runs, "x.start.json"))).toBe(true);
+    expect(existsSync(join(runs, "alias.start.json"))).toBe(false);
+    expect(existsSync(join(runs, "alias.end.json"))).toBe(false);
+    // The record `x` is settled, and the alias is still a link to it.
+    expect(JSON.parse(readFileSync(join(runs, "x.json"), "utf8")).state).toBe("interrupted");
+    expect(lstatSync(join(runs, "alias.json")).isSymbolicLink()).toBe(true);
+    expect((await inHome(home, () => readRun("x")))?.state).toBe("interrupted");
   });
 
   it("writes the settled run record owner-only, with no temporary file left behind", async () => {
