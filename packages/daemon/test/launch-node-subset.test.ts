@@ -19,9 +19,6 @@ import { NativePermissionStore } from "../src/domain/native-permission-store.js"
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { createFullTestDb } from "./helpers/test-app.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
@@ -29,6 +26,7 @@ import { SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
 import { recordStopBeforeStart } from "../src/domain/seat-stop-before-start.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { CommunityHarnessRuntimeAdapter, withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function makeTmux(overrides?: Partial<Record<string, (...args: unknown[]) => unknown>>) {
   return {
@@ -1248,8 +1246,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     it("the takeover keeps its guarded seat target when another binding retains the same pane id", async () => {
       // The guard's own tables, as a daemon's database has them.
       db.close();
-      const full = createDb();
-      migrate(full, ALL_MIGRATIONS);
+      const full = createAllMigrationsTestDb();
       setup(full);
       const { rigId, nodeIds } = seedPodAwareRig();
       seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
@@ -1310,8 +1307,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     function guarded() {
       // The guard's own tables, as a daemon's database has them.
       db.close();
-      const full = createDb();
-      migrate(full, ALL_MIGRATIONS);
+      const full = createAllMigrationsTestDb();
       setup(full);
       const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name));
       Object.assign(tmux, { deliveryGuard: guard, killSession: vi.fn(async () => ({ ok: true as const })) });
@@ -1454,8 +1450,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
 
     it("a stop recorded while the relaunch waits for the seat's lease wins: the relaunch refuses after taking it", async () => {
       db.close();
-      const full = createDb();
-      migrate(full, ALL_MIGRATIONS);
+      const full = createAllMigrationsTestDb();
       setup(full);
       const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name));
       Object.assign(tmux, { deliveryGuard: guard });
@@ -1480,8 +1475,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
 
     it("a daemon shutdown that begins while the relaunch waits for the seat's lease wins: it refuses with shutting_down", async () => {
       db.close();
-      const full = createDb();
-      migrate(full, ALL_MIGRATIONS);
+      const full = createAllMigrationsTestDb();
       setup(full);
       const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name));
       Object.assign(tmux, { deliveryGuard: guard });

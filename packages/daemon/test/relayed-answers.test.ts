@@ -1,8 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { PROMPT_ALERT_TAG } from "../src/domain/queue-wake-ladder.js";
@@ -16,6 +13,7 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const person = "reader@external", secondPerson = "second-reader@external", asker = "author@rig", relaySeat = "reviewer@rig";
 const registry = { ok: true as const, entities: [
@@ -32,8 +30,7 @@ afterEach(() => { for (const close of closes.splice(0)) close(); vi.useRealTimer
 async function fixture(structured = false, extraQuestion = false, sharedChannel?: string) {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-02-03T04:05:06Z"));
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   closes.push(() => db.close());
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry,

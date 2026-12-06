@@ -19,8 +19,6 @@
 //                          shape across ALL states, never by tag.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository, deriveCrossHostSuccessorId, type QueueItem } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -33,6 +31,7 @@ import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { nodeSessionConfirmedMissing } from "../src/domain/node-inventory.js";
 import { noticeRosterReady, rosterReadyNoticeId } from "../src/domain/roster-ready-notice.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const sweepMod = () => import("../src/domain/queue-stuck-sweep.js");
 
@@ -42,8 +41,7 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, {
       validateRig: () => true,
@@ -2207,8 +2205,7 @@ describe.each(["done", "handed-off"] as const)("#318 seat-target closure without
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), {
       validateRig: () => true,
       loadHumanRegistry: () => ({ ok: true, entities: [] }),
@@ -2695,8 +2692,7 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
   let registryAvailable: boolean;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     registeredHumans = [OWNER, ALPHA, BETA, PLAIN, READER];
     registryAvailable = true;
     repo = new QueueRepository(db, new EventBus(db), {

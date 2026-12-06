@@ -2,14 +2,11 @@
 // full quiet (`hold`) are today's guard; the middle levels decide by the input's source (OpenRig's own, or anyone else's)
 // and whether it's marked urgent. What a level keeps out is held, never refused or lost. Real SQLite (all migrations).
 import { describe, expect, it } from "vitest";
-import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { SeatDeliveryGuard, levelAdmits, type AdmissionInput, type GuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function fixture() {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.prepare("INSERT INTO rigs (id, name) VALUES ('r', 'rig')").run();
   db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES ('agent', 'r', 'dev.impl', 'claude-code'), ('term', 'r', 'ops.shell', 'terminal')").run();
   const targets: Record<string, GuardTarget> = {

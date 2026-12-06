@@ -4,9 +4,6 @@ import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 // ever reads as an answer. No model, Slack or terminal is involved.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -23,6 +20,7 @@ import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { describeDefaultReceiver, permissionDeciderFor } from "../src/domain/default-receiver.js";
 import { createGuestActivityApp, type AppDeps } from "../src/server.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = "mike@external", OTHER_PERSON = "dana@external", SEAT = "dev-runner@perm-rig", INSTALL = "install-token", DECIDER = "lead@perm-rig";
 const person = (id: string) => ({ entityId: id, class: "human" as const, displayName: id, address: `${id}@external`,
@@ -40,8 +38,7 @@ afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 
 function fixture(options: { owner?: string | null; guest?: boolean; realGuest?: boolean; people?: string[]; brokenStream?: boolean; decider?: string | null; deciderOf?: (requester: string) => string | null; receiver?: string | null } = {}) {
   const people = options.people ? { ok: true as const, entities: options.people.map(person) } : registry;
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   cleanups.push(() => db.close());
   const bus = new EventBus(db);
   const rigs = new RigRepository(db);

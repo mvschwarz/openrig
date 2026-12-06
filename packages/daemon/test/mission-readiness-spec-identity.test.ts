@@ -8,11 +8,9 @@ import * as fs from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import YAML from "yaml";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { buildExecutionView } from "../src/domain/execution-view.js";
 import { readMissionReadiness, readSliceReadiness, recordJudgment } from "../src/domain/proof/judgments.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const MISSION = "readiness-probe";
 const GENERATED_SLICE = `schema: openrig.slice/v0alpha1
@@ -78,7 +76,7 @@ describe("#1280 mission readiness resolves a dependency by the slice's generated
   it("the execution view's Q2 answers next_up from that resolved eligibility instead of INDETERMINATE", async () => {
     const p = project([upstream, downstreamOn("OPR.99.0.1.1")]);
     p.accept("01-upstream");
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     try {
       const view = await buildExecutionView({ db, slicesRoot: () => p.missions, buildInfo: { semver: null, commit: null, dirty: null, builtAt: null } }, { mission: MISSION });
       const q2 = view["q2_sequencing"] as Array<{ dir: string; next_up: unknown; next_up_basis: string }>;
@@ -182,7 +180,7 @@ describe("mission readiness says where a slice's dependencies came from", () => 
     const p = project([upstream, { dir: "02-unrecorded", specId: "OPR.99.0.1.2" },
       { dir: "03-advisory", specId: "OPR.99.0.1.3", frontmatterDepends: '["OPR.99.0.1.1"]' },
       { dir: "04-unparsed", specId: "OPR.99.0.1.4", frontmatterDepends: "\n  - OPR.99.0.1.1" }, downstreamOn("OPR.99.0.1.1")]);
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     try {
       const view = await buildExecutionView({ db, slicesRoot: () => p.missions, buildInfo: { semver: null, commit: null, dirty: null, builtAt: null } }, { mission: MISSION });
       const q2 = view["q2_sequencing"] as Array<{ dir: string; next_up_basis: string }>;
