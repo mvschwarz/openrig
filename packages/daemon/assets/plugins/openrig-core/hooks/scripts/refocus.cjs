@@ -689,7 +689,7 @@ function runsForThisSeatsProject(env = process.env) {
   const payload = (configured.failure
     ? [...worldPointer, ...body, "", trace]
     : [
-        `REFOCUS (${why}). Answer briefly, out loud, before your next move:`,
+        `REFOCUS (${why}). Use these checks to guide your next action without reciting the checklist. Report relevant findings, progress or blockers as usual.`,
         "",
         ...worldPointer,
         trace,
