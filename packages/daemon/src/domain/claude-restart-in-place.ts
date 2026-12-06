@@ -333,7 +333,7 @@ export class ClaudeInPlaceRestart {
       if (fence?.state === "pending") result = { ...result, remainingStep: [result.remainingStep, FENCE_PENDING_STEP].filter(Boolean).join(" ") };
     }
     this.persist({
-      type: RESTART_FINISHED, runtime: "claude-code", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
+      type: RESTART_FINISHED, runtime: "claude-code", sessionId: target.sessionId, rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
       outcome: result.outcome as "restarted" | "not_started" | "incomplete" | "native_unknown",
       newPid: result.newProcess?.pid ?? null, newStartedAt: result.newProcess?.startedAt ?? null,
       conversationId: report.conversation.requested, executable: observed.executable, targetVersion: report.versions.target.value,

@@ -10,7 +10,8 @@ import { execFileSync, spawn } from "node:child_process";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
 import { daemonFetch } from "../daemon-transport.js";
 import { personRegistrationOffer } from "../person-registration-offer.js";
-import { daemonListenerBearerWarning, daemonListenerLines } from "../daemon-listener-diagnostics.js";
+import { daemonExposure, daemonListenerBearerWarning, daemonListenerLines, interfacesWhenLocal } from "../daemon-listener-diagnostics.js";
+import { networkInterfaces } from "node:os";
 import { ensureDefaultWorkspace } from "@openrig/daemon/instance-initialization";
 import {
   startDaemon,
@@ -426,6 +427,9 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
           const warning = daemonListenerBearerWarning(status.listeners, status.bearerChecks);
           if (warning) console.log(`  ${warning}`);
+          // This machine's interfaces count only when the daemon read runs here (its state file, or a local OPENRIG_URL).
+          const exposure = daemonExposure(status.listeners, interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces()));
+          if (exposure.status === "warn") console.log(`  Warning: ${exposure.message} Fix: ${exposure.fix}`);
           break;
         case "stopped":
           console.log("Daemon stopped");

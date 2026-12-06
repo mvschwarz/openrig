@@ -892,11 +892,15 @@ Use `env:` for settings only. Credentials belong in the provider's own login or 
 `rig provider switch` resumes a running seat in its existing home and pane. A stopped Claude Code
 seat isn't relaunched: the switch saves the new reference for its next launch, but only when the
 launch it predicts resumes the seat's conversation. That prediction covers the snapshot that
-launch would use and restore's automatic periodic carry. It then prints the launch that resumes:
-`rig launch <rig> <seat> --snapshot-id <id>` for a saved conversation, or a plain
-`rig launch <rig> <seat>` when the resume comes through the periodic carry, which naming a
-snapshot would turn off. Otherwise it refuses and changes nothing. `rig provider precheck` gives
-the same answer.
+launch would use, restore's automatic periodic carry, and a current conversation newer than that
+snapshot, which a plain launch follows. It then prints the launch that resumes:
+`rig launch <rig> <seat> --snapshot-id <id>` when it resumes that snapshot's own conversation, or a
+plain `rig launch <rig> <seat>` when it resumes through the periodic carry or follows the current
+conversation, because naming a snapshot turns both off. A seat that belongs to no pod is the exception: its plain launch
+restores nothing, so only `--snapshot-id` resumes it, and that launch neither follows a newer conversation nor uses the
+periodic carry. For such a seat the switch predicts what naming the selected snapshot resumes, and prints that
+`--snapshot-id` launch. When only the periodic carry would have resumed it, the switch saves the reference for the seat's
+next Claude start and says only that, with no launch. Otherwise it refuses and changes nothing. `rig provider precheck` gives the same answer.
 A materialized Claude Code seat that has never launched has no conversation to resume: the switch
 saves its reference for its first launch, in the same write that checks the seat still has no
 session, records who asked (`node.claude_token_ref_changed`), and prints `rig launch <rig> <seat>`.
@@ -1510,7 +1514,7 @@ members:
     launch_wrapper: ["launcher", "exec", "--profile", "seat-a", "--"]
 ```
 
-- **Scope and literal argv:** Local `pi`, `omp-tui`, `codex`, `claude-code` and supported community-harness members support `launch_wrapper`; legacy flat nodes support it only on `pi`, `codex` and `claude-code`. Other runtimes, including the maintained `openshell-claude` environment path, reject it, including `[]`. Community preset capability and execution requirements are defined in the [runner contract](harness-runner-contract.md#2-declare-it-what-the-preset-says-fixed-at-launch). Each fork uses its target member's own selection. Arguments are literal strings without NUL, CR or LF; spaces, quotes, metacharacters and empty non-executable arguments are preserved.
+- **Scope and literal argv:** Local `pi`, `omp-tui`, `codex`, `claude-code` and supported community-harness members support `launch_wrapper`; legacy flat nodes support it only on `pi`, `omp-tui`, `codex` and `claude-code`. Other runtimes, including the maintained `openshell-claude` environment path, reject it, including `[]`. Community preset capability and execution requirements are defined in the [runner contract](harness-runner-contract.md#2-declare-it-what-the-preset-says-fixed-at-launch). Each fork uses its target member's own selection. Arguments are literal strings without NUL, CR or LF; spaces, quotes, metacharacters and empty non-executable arguments are preserved.
 - **Executable resolution:** `launch_wrapper[0]` must be an absolute path or bare command name. Preflight and launch resolve it using the daemon's launch `PATH` and working directory, before adding the seat's `rig` bin directory. Relative paths containing `/`, aliases and functions are unsupported for the wrapper itself.
 - **Native child and `exec` contract:** The wrapper prefixes the resolved Codex entry, prefixes the resolved Pi child executable inside the host runner, or prefixes the real Claude executable and native arguments. Managed Claude applies it after rebuilding the environment; pinned continuations retain their executable. The wrapper must `exec` its child in place, preserving working directory, environment, signals, exit status and TTY stdio (Claude/Codex) or RPC pipes (Pi). Supervising wrappers are unsupported.
 - **Classic Claude lookup:** Wrapped classic launch supports bash, zsh, sh and dash and requires `command -v claude` to resolve to an executable file. OpenRig doesn't look past an alias or function named `claude`, which may carry your settings: the pane prints `OpenRig: claude is a shell function here, and a launch_wrapper needs claude to be an executable file; no agent started.` (or `shell alias`), and the seat's ready check reports that reason with the remedy. Any other lookup failure prints `launch_wrapper unavailable; no agent started.` To keep custom flags or environment, put them in a `#!` script named `claude` on `PATH`; the wrapper runs that script ([#1477](https://github.com/mvschwarz/openrig/issues/1477)).
@@ -1921,6 +1925,8 @@ model's waiting rows to free pool agents, adds agents and drains idle ones. See 
 Set a member’s `runtime` to `omp-tui` to launch the stock `omp` terminal UI. Keep
 `runtime: omp` for the RPC runner, including its run-bound reporting and optional
 input channel. Each choice has its own state directory and resume-token type.
+`omp-tui` arrived in 0.7.28 and hasn't been tested with OMP itself yet, so try it
+on a test rig first.
 
 The TUI loads OpenRig’s seat extension to report readiness, activity, context usage
 and the exact session file. It acknowledges a managed paste in its composer before

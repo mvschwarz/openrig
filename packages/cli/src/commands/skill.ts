@@ -40,6 +40,8 @@ interface AuditResponse {
   totalFindings: number;
   mirrorDriftError?: string;
   mirrorDriftSkipped?: string;
+  /** Skill files OpenRig's scan couldn't index, with the parser's reason. */
+  rejected?: Array<{ path: string; reason: string }>;
   error?: string;
 }
 
@@ -47,6 +49,8 @@ interface SeatInspection {
   seat: { sessionName: string; runtime: string };
   storage: string | null;
   skills: Array<{ id: string; trigger: string; path: string }>;
+  /** Each SKILL.md in the seat's storage OpenRig couldn't index, as the files are now; absent from an older daemon. */
+  rejected?: Array<{ path: string; reason: string }>;
   catalogDigest: string | null;
   occupant: string | null;
   delivery: { outcome: string; at: string; deliveryId: string } | null;
@@ -216,6 +220,18 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
       console.log(`skill       ${skill.id}: ${skill.trigger}`);
       console.log(`            ${skill.path}`);
     }
+    // A file OpenRig couldn't index is named with the parser's reason, so a seat lacking a skill is never unexplained.
+    const rejected = seat.rejected ?? [];
+    if (seat.storage && seat.skills.length === 0) {
+      console.log(`skills      ${rejected.length ? `none indexed: OpenRig couldn't read ${rejected.length === 1 ? "the skill file" : `any of the ${rejected.length} skill files`} below` : "none in this seat's storage"}`);
+    }
+    for (const file of rejected) {
+      console.log(`not indexed ${file.path}`);
+      console.log(`            ${file.reason}`);
+    }
+    if (rejected.length > 0) {
+      console.log("            OpenRig's view, as the files are now: they're unchanged, and the seat's harness may still load them. Resolve the reported read or front matter error, then run this again.");
+    }
     if (seat.router) {
       const state = seat.router.written ? "" : seat.router.kept === "edited" ? " (kept as it is: it differs from what OpenRig wrote)"
         : seat.router.kept === "linked" ? " (not written: a link on the way into this seat's storage)" : " (not written yet)";
@@ -327,6 +343,17 @@ it. Don't move global skills into a project just to get a record.
         console.log("SHADOWED:");
         for (const s of shadowed) {
           console.log(`  ${s.id} at ${s.path} (${s.sourceKind}) -- shadowed by precedence winner`);
+        }
+        console.log("");
+      }
+
+      // Reported, never counted as a finding: the audit's result and exit code are as before.
+      const rejected = res.data.rejected ?? [];
+      if (rejected.length > 0) {
+        console.log("NOT INDEXED (OpenRig couldn't read these skill files; they're unchanged, and a harness may still load them):");
+        for (const r of rejected) {
+          console.log(`  ${r.path}`);
+          console.log(`    reason: ${r.reason.split("\n")[0]!.trimEnd()}`);
         }
         console.log("");
       }

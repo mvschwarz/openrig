@@ -1388,7 +1388,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     const shown = await asExternal("rig_queue_show", { qitemId: own });
     expect(shown.text).not.toContain("impl@team-a");
     expect(shown.structured.item).toMatchObject({ state: "handed-off", closureReason: "handed_off_to", handedOffTo: null, closureTarget: null,
-      closingTransition: { closureReason: "handed_off_to", closureTarget: null, transitionNote: "handed on (out of scope)" } });
+      closingTransition: { closureReason: "handed_off_to", closureTarget: null, transitionNote: "handed off (out of scope)" } });
     expect(shown.structured.successor).toEqual({ unknown: true, code: "out_of_scope" });
     for (const derived of ["successors", "successorsTruncated", "successorNote"]) expect(shown.structured.item).not.toHaveProperty(derived);
     expect(JSON.stringify((await asExternal("rig_queue_list", { all: true })).structured)).not.toContain("impl@team-a");

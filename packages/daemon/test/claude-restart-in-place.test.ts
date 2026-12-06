@@ -993,7 +993,7 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
     expect(w.sessionRows()).toEqual(rowsBefore);
     expect(w.stored()).toBe(TOKEN);
     expect(w.events().map((e) => [e.type, e.outcome ?? null])).toEqual([["seat.restart_in_place_started", null], ["seat.restart_in_place_finished", "restarted"]]);
-    expect(w.events()[1]).toMatchObject({ runtime: "claude-code", conversationId: TOKEN, newPid: 300, executable: CLAUDE, targetVersion: "2.1.300" });
+    expect(w.events()[1]).toMatchObject({ sessionId: w.session.id, runtime: "claude-code", conversationId: TOKEN, newPid: 300, executable: CLAUDE, targetVersion: "2.1.300" });
   });
 
   it("a Claude that survives TERM and KILL is reported not started, with nothing resumed and its conversation proof kept", async () => {

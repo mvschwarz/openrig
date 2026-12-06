@@ -13,7 +13,7 @@ import { ProjectionManifestStore } from "./projection-manifest-store.js";
 import { isKeptPluginSkill, reconcileSkillLoadout, type SkillLoadout, type SkillRuntime } from "./skill-catalog.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry } from "./builtin-startup-files.js";
-import { ensureSeatSkillPlugin, seatCatalogKeptNote, seatRouterKeptNote, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, writeSeatSkillRouter, type SeatSkillPaths } from "./seat-skill-storage.js";
+import { ensureSeatSkillPlugin, seatCatalogKeptNote, seatRouterKeptNote, seatSkillRejectionNotes, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, writeSeatSkillRouter, type SeatSkillPaths } from "./seat-skill-storage.js";
 import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
 import { selectedCorePluginDir, vendoredCorePluginDir } from "./claude-core-plugin-env.js";
 import { readSeatEffort } from "./seat-effort.js";
@@ -254,6 +254,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
           ? { claudeWithoutPlugin: true, extraSkillsRoots: coreDir ? [nodePath.join(coreDir, "skills")] : [], coreNotLoaded: !!coreDir } : undefined;
         const catalog = writeSeatSkillCatalog(seatSkills, sideloadOff);
         if (catalog.kept) notes.push(seatCatalogKeptNote(catalog));
+        notes.push(...seatSkillRejectionNotes(catalog));
         catalogLinked = catalog.reason === "linked";
         // The router the seat reads as a file lists the same skills, as a start writes it.
         if (sideloadOff) {

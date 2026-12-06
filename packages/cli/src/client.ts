@@ -132,6 +132,25 @@ export function requestMayHaveArrived(err: unknown): boolean {
 }
 
 /**
+ * A remote answer of 202 unconfirmed (ok false, outcome "unconfirmed"): the daemon's convention for a request that may have arrived with
+ * no usable answer (remote talk; the relay for a machine that dials in, when its channel dropped in flight). A remote client throws it
+ * for every caller, so no reader takes it as success or as an empty result; it may have arrived (requestMayHaveArrived is true).
+ */
+export class RemoteOutcomeUnconfirmedError extends Error {
+  readonly outcome = "unconfirmed" as const;
+  readonly data: unknown;
+  constructor(data: { error?: unknown } | null) {
+    super(typeof data?.error === "string" && data.error ? data.error : "the remote outcome is unconfirmed");
+    this.name = "RemoteOutcomeUnconfirmedError";
+    this.data = data;
+  }
+}
+
+/** Whether an answer is a 202 unconfirmed (status and parsed body): the one test every remote reader uses. */
+export const unconfirmedAnswer = (status: number, data: unknown): data is { ok: false; outcome: "unconfirmed"; error?: unknown } =>
+  status === 202 && !!data && typeof data === "object" && (data as { ok?: unknown }).ok === false && (data as { outcome?: unknown }).outcome === "unconfirmed";
+
+/**
  * Bad-response: the daemon replied, but the body could not be read or parsed as JSON
  * (truncated / unparseable / non-JSON — a real symptom under daemon saturation).
  * DISTINCT from a stopped or unreachable daemon: the request WAS delivered and
@@ -171,6 +190,8 @@ interface DaemonRequestOptions {
   signal?: AbortSignal;
   /** Per-call header overrides (e.g., `Authorization: Bearer ...`). */
   headers?: Record<string, string>;
+  /** Absent: fetch's default (follow). "manual": a 3xx comes back as its status, not followed. */
+  redirect?: "follow" | "manual" | "error";
 }
 
 interface DaemonClientOptions {
@@ -451,7 +472,7 @@ export class DaemonClient {
     try {
       const identity = await untilAborted(signal, () => this.identity ??= this.identityHeaders());
       const headers = { ...(init.headers as Record<string, string> ?? {}), ...options?.headers, ...identity };
-      const request = { ...init, headers, signal };
+      const request = { ...init, headers, signal, ...(options?.redirect ? { redirect: options.redirect } : {}) };
       const fetchImpl = budgetMs >= FETCH_HEADERS_TIMEOUT_MS ? this.longFetchImpl : this.fetchImpl;
 
       for (let attempt = 1; ; attempt++) {
@@ -565,11 +586,14 @@ export class DaemonClient {
     // raw SyntaxError bubbling to a cryptic (json) or silent (human) CLI exit.
     // A well-formed non-2xx body still parses and returns {status,data}; 204 has none.
     if (res.status === 204) return { status: res.status, data: undefined as T, headers: res.headers };
+    let data: T;
     try {
-      return { status: res.status, data: JSON.parse(text) as T, headers: res.headers };
+      data = JSON.parse(text) as T;
     } catch {
       throw new DaemonResponseError(res.status, text);
     }
+    if (this.remoteTarget && unconfirmedAnswer(res.status, data)) throw new RemoteOutcomeUnconfirmedError(data);
+    return { status: res.status, data, headers: res.headers };
   }
 
   private async requestText(path: string, init: RequestInit, options?: DaemonRequestOptions): Promise<DaemonResponse<string>> {
@@ -579,6 +603,10 @@ export class DaemonClient {
       headers = response.headers;
       data = await response.text();
     });
+    if (this.remoteTarget && res.status === 202) {
+      let parsed: unknown = null; try { parsed = JSON.parse(data); } catch { /* a text answer */ }
+      if (unconfirmedAnswer(res.status, parsed)) throw new RemoteOutcomeUnconfirmedError(parsed);
+    }
     return { status: res.status, data, headers };
   }
 }
