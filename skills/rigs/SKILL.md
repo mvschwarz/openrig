@@ -46,7 +46,10 @@ handoff first; new rules apply only from the next Codex session. Keep the permis
    only for two hours after each Claude Code turn, and a setting can turn them off. Without the plugin or a running
    wait, nothing tells you the team asked: its questions wait until the person asks you. Don't say you'll notice the
    team's next task unless one of them is on.
-5. Then offer the openrig plugin, unless this app already has it (step 2). It's due once their answers to the
+5. Then offer the openrig plugin, unless this app already has it (step 2). In Codex, ask earlier: with the shared Codex
+   config writes you name before Codex seats first start, as its own question in that message
+   ([references/writes-and-scope.md](references/writes-and-scope.md)). Otherwise (in Codex, only if that moment has
+   passed), it's due once their answers to the
    operator's first questions are relayed or, at your first turn after the handover, if no question from the operator
    is waiting then. Keep your handover message to the handover; the offer comes later, in a message of its own, with no
    other choice in it. If a question you've already put to the person is open when it's due, relay their reply, then
@@ -60,7 +63,7 @@ handoff first; new rules apply only from the next Codex session. Keep the permis
    itself; an older Codex, such as 0.162.1, still holds it until their next message, so offer the upgrade with it. Ask it in your reply and end your turn: not with a question
    tool, and not as the approval of an install command. Because that ends your turn, relay any seat prompts that came in
    meanwhile first, in the same reply, and put the offer last, as its own question: in Codex, that's the one exception
-   to a message of its own, so they don't wait for the person's next message.
+   to a message of its own with no other choice in it, so they don't wait for the person's next message.
 6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3). Bring the team's
    prompts here for the person to answer: never send them to attach to a seat's terminal, and never type raw tmux keys
    into a seat (principle 4).
@@ -97,7 +100,8 @@ has the cases.
    What OpenRig writes, a project-only request, a seat limited to the project, keeping their own login, Codex's
    approvals, and giving the person a path that exists on their side when they run something in their own terminal:
    [references/writes-and-scope.md](references/writes-and-scope.md). Read it before setup or the first start whenever
-   one of those applies, and before Codex seats first start: say what they write in the shared Codex config.
+   one of those applies, and before Codex seats first start: say what they write in the shared Codex config, and, when
+   you're Codex, ask about the optional openrig plugin there as its own question.
 6. **Read OpenRig's state with `rig` commands** (`rig queue`, `rig ps`, `rig whoami`), never by opening its database
    file: that file is OpenRig's own, and its layout changes between versions.
    *Example:* `rig queue show <id> --full`, not a query on `~/.openrig/openrig.sqlite`.
@@ -114,7 +118,8 @@ has the cases.
 - **Install:** `npm install -g @openrig/cli`, then `rig setup --providers codex` (or `claude`, or `both`: the harness
   the person uses). Say first what setup does: it can install tmux or the harness, installs Herdr for the OpenRig view
   unless they decline it (`--no-herdr`), and adds an OpenRig block to `~/.tmux.conf`. It doesn't start the daemon.
-  Leave the openrig plugin out of that list: it's offered after the handover, as a message of its own (step 2).
+  Leave the openrig plugin out of that list: it's offered later (step 2), and in Codex with the config writes you name
+  before Codex seats start.
   Then `rig doctor`, and carry any missing login into the handoff. Read setup's whole output, not just its end: step 2
   here is the path to follow, and setup's manual path has no return route. A global prefix npm can't write to, nvm, a
   check that fails falsely in a sandbox: [references/install-and-plugin.md](references/install-and-plugin.md).
@@ -280,14 +285,16 @@ commands; if the two ever differ, this step is right.
     the offer your very next message: ahead of any seat prompts that arrived meanwhile, which you relay right after it,
     so a steady stream of the team's prompts can't push it out. Make the offer in a message of its own with no other choice in it. Never
     make it an item in a list of things to approve: in a list it reads as one more approval, and the person can't weigh
-    what it adds. In Codex, make it as the fact it answers: nothing wakes you between turns, so a question the team
+    what it adds. In Codex, you've normally asked already, with the shared Codex config writes before Codex seats started
+    ([references/writes-and-scope.md](references/writes-and-scope.md)); make it here only if that moment passed without
+    it. Either way, make it as the fact it answers: nothing wakes you between turns, so a question the team
     sends while they're away waits until they next write. With a Codex whose `codex queue` has `--resume` (0.171.0
     does), the plugin brings it here by itself; an older Codex, such as 0.162.1, still holds it until their next
     message, so offer the upgrade with it. Ask it as a plain
     question in your reply and end your turn, not with a question tool or as
     the approval of an install command. Because that ends your turn, relay any seat prompts that arrived meanwhile
     first, in the same reply, and put the offer last, as its own question: in Codex, that's the one exception to a
-    message of its own, so they don't wait for the person's next message. A bare yes to that reply isn't a yes to the
+    message of its own with no other choice in it, so they don't wait for the person's next message. A bare yes to that reply isn't a yes to the
     plugin: ask it once more, alone. Their answer doesn't hold up the work: the goal is already with the team, and
     the wait keeps running either way. If they chose the operator's pane or to talk later, nothing was handed over
     here: make this offer when they first hand work over through you, not with a task made up to reach it. Tell the
