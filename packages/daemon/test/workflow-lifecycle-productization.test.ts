@@ -3,9 +3,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { buildExecutionView } from "../src/domain/execution-view.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
@@ -14,6 +11,7 @@ import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { runWorkflowBootSweep } from "../src/domain/workflow-boot-sweep.js";
 import { WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS } from "../src/domain/workflow-deadline.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PARALLEL_SPEC = `workflow:
   id: lifecycle-parallel
@@ -138,8 +136,7 @@ describe("S06 lifecycle productization", () => {
   let dir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const bus = new EventBus(db);
     db.prepare(`INSERT INTO rigs (id, name) VALUES ('r-1', 'rig')`).run();
     sentNudges = [];

@@ -26,14 +26,14 @@ use:
 
 ```sh
 # Claude Code
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs --skill rigs --agent claude-code
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.29/skills/rigs --skill rigs --agent claude-code
 # Codex
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs --skill rigs --agent codex
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.29/skills/rigs --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs --skill rigs --agent pi
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.29/skills/rigs --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.26` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.29` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
@@ -52,6 +52,10 @@ You need Node.js 22 or 24 (22 on Apple silicon), tmux, macOS or Linux (WSL2 on W
 signed in. One provider is enough to start.
 
 Already have OpenRig? Use the tag that matches `rig --version`, or upgrade first.
+
+If `rig seat set-runtime --help` lists `omp-tui`, you can tell the agent “Use Oh My Pi’s terminal UI for the reviewer.”
+That selects `runtime: omp-tui` for the reviewer. Other OMP seats use the RPC runner (`runtime: omp`) by default.
+`omp-tui` arrived in 0.7.28 and hasn't been tested with OMP itself yet, so try it on a test rig first.
 
 Prefer to type the commands yourself? [Install it yourself ↓](#install-it-yourself)
 
@@ -81,11 +85,11 @@ Setting up Node.js on Linux, on a Mac where you aren't an administrator, or on W
 
 ### Install it yourself
 
-This runs OpenRig's install script from the `v0.7.26` release. It checks Node.js and npm, installs the latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check, then runs `rig setup --dry-run` and `rig setup`. The first line prints that plan and changes nothing:
+This runs OpenRig's install script from the `v0.7.29` release. It checks Node.js and npm, installs the latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check, then runs `rig setup --dry-run` and `rig setup`. The first line prints that plan and changes nothing:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.26/scripts/install.sh | sh -s -- --dry-run
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.26/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.29/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.29/scripts/install.sh | sh
 ```
 
 If the last step isn't ready, the installer reports `INSTALLED, SETUP NOT COMPLETE` and points to the details from `rig setup` above. Follow that output and any reported Fix, then rerun `rig setup`; the CLI does not need reinstalling. If the only remaining failures are provider sign-ins, sign in to each selected provider as below and continue.
@@ -249,8 +253,14 @@ user's home; changing `OPENRIG_HOME` alone does not isolate provider configurati
 - **Codex:** writes the daemon's `CODEX_HOME/config.toml` (normally
   `~/.codex/config.toml`). With hooks enabled, daemon startup ensures the OpenRig
   activity relay commands and their trust hashes when a Codex seat is already
-  recorded; otherwise the first Codex launch does so. With hooks disabled, startup
-  can remove a stale OpenRig-managed hook block even without a Codex seat. Seat startup adds
+  recorded; otherwise the first Codex launch does so. The commands go in `hooks.json`
+  beside it instead when that file exists, unless your own hooks are only in
+  `config.toml`, and move between the two, keeping your disables and trust, when
+  that changes. Their trust hashes stay in `config.toml` either way, so back up both files. With hooks disabled, startup
+  can remove a stale OpenRig-managed hook block even without a Codex seat. If you
+  turned off one of OpenRig's activity hooks there (`enabled = false`), removing
+  them saves that choice in `.openrig-activity-hook-disables.json` in the same
+  folder, so the hook comes back turned off. Seat startup adds
   `trust_level = "trusted"` for the workspace; selected config resources can
   add MCP settings. Managed launches pass `-c check_for_update_on_startup=false`,
   which writes no config; a recognized update notice that still appears can be
@@ -340,7 +350,7 @@ OpenRig is a multi-agent harness — it manages the system that coding agents fo
 - **Connect** Slack through an app you create in your own workspace; the experimental `rig slack manifest` prints that app's manifest ([setup guide](docs/reference/slack-app-setup.md))
 - **Evolve** running topologies with `rig grow`, `rig shrink`, `rig launch`, `rig remove`
 
-Every terminal seat runs in a tmux session you can attach to, inspect, and work with directly. [Hosted members](docs/reference/hosted-members.md) join through OpenRig's MCP server and have no pane.
+Every terminal seat runs in a tmux session you can attach to, inspect, and work with directly. [Hosted members](docs/reference/hosted-members.md) join through OpenRig's MCP server and have no pane; [requests through its MCP tools](docs/reference/mcp-requests.md) says how to send and follow work that way.
 
 ## Teams
 
@@ -382,7 +392,7 @@ Hono HTTP daemon
 - **CLI**: Commands for both humans and agents to launch teams, inspect state, send messages, track tasks in the queue, and manage context.
 - **TUI**: Topology explorer, table and graph views, seat details, Specs, Projects, Terminals, Feed, and System. Navigate with the keyboard, mouse, or command bar.
 - **MCP**: Tools so agents can manage their own topology (`rig_up`, `rig_ps`, `rig_send`, `rig_chatroom_send`, etc.)
-- **Runtimes**: Native Claude Code and Codex sessions, terminal nodes, and Pi and Oh My Pi via RPC runners.
+- **Runtimes**: Native Claude Code and Codex sessions, terminal nodes, and Pi and Oh My Pi via RPC runners. An Oh My Pi seat can also use its native terminal UI with `runtime: omp-tui`.
 
 ## Terminal UI and Workspaces
 

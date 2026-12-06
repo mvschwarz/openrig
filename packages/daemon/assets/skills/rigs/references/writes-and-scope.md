@@ -8,12 +8,59 @@ Tell the person what you're about to run and why before you run it. Don't instal
 machine without a yes, and don't start a team, including `rig up`, without their yes to what it will start; a yes they
 already gave for that same launch counts, so don't ask twice. Starting OpenRig and a team writes files: Codex hooks and settings in
 `~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
-`~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, activity hooks in
-`.claude/settings.local.json` and a status line there unless the project already has its own, plus the team's skills
-and plugins. Unless a permission policy, a per-seat choice or (for Codex) a named profile applies, the kernel's own
-seats run with an operational default: Codex with `-s danger-full-access -a never`, and Claude Code with its file
+`~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, plus the team's skills
+and plugins; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
+activity hooks and OpenRig's status line in its own launch settings, not the repository, and a status line the person
+already has takes precedence; a Claude session that's already running and joins inside tmux gets OpenRig's status
+line in `.claude/settings.local.json` unless that file already sets another one. Unless a permission policy, a
+per-seat choice or (for Codex) a named profile applies, the kernel's own seats run with an operational default:
+Codex with `-s danger-full-access -a never`, and Claude Code with its file
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
 before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)).
+
+**What Codex seats write in the shared Codex config:** before OpenRig or a team starts Codex seats, name each of these
+in plain words, without pasting the config. They go in the selected Codex config (`CODEX_HOME/config.toml`, default
+`~/.codex/config.toml`), which every Codex session using that home reads, theirs included:
+- OpenRig's team plugin, `openrig-core@openrig`, from its own `openrig` marketplace: enabled there, with trust for its
+  six shipped hooks where no choice of theirs is recorded for them. It's the team's plugin, not the optional openrig
+  plugin offered for their conversation (SKILL.md step 2);
+- OpenRig's four activity hooks (SessionStart, UserPromptSubmit, Stop and PermissionRequest) with their own trust, and
+  Codex's hooks feature turned on (`[features] hooks = true`). If that Codex home already keeps its hooks in `hooks.json`
+  (beside `config.toml`), the four hooks go in `hooks.json` instead, while their trust and the feature stay in
+  `config.toml`: name both files then;
+- each Codex seat's folder, trusted as a Codex workspace;
+- the MCP servers OpenRig's stock agents select, exa (`https://mcp.exa.ai/mcp`) and context7
+  (`https://mcp.context7.com/mcp`): configured there for those sessions to use, which isn't a record of any call to them.
+
+With OpenRig's Codex hooks turned off (`runtime.codex.hooks_enabled` false), the hooks and the team plugin aren't added;
+the workspace trust and the MCP servers still are. A yes that covered these same writes counts. A yes to "plugin and
+hooks" alone didn't cover the workspace trust or the MCP servers: name them before you start, and don't describe that
+yes as covering them. OpenRig's reply to your next `rig queue create` or `rig queue update` from this conversation (a close, note or
+park included) says what it actually changed there: tell them; a handover's reply doesn't carry it.
+No such line isn't evidence that nothing changed: the record is held in the running daemon until the first queue write
+from a conversation takes it (a task it creates, or any update, a note or park included), and a daemon restart before
+then loses it.
+
+**When you are Codex, name the optional openrig plugin in that same message.** It's a separate choice, not one of the
+team's writes. Say:
+- what it adds: the team's questions and its result come into this conversation. With a Codex whose `codex queue` has
+  `--resume` (0.171.0 does), they come in by themselves; an older Codex, such as 0.162.1, still holds them until
+  their next message here, so offer the upgrade with it. Without the plugin, nothing wakes you between turns, so a
+  question the team sends while they're away waits until they next write;
+- what it writes, in the same file: the `openrig-app` marketplace and the `openrig@openrig-app` entry (`enabled = true`),
+  plus a copy of the plugin under `plugins/cache` in that Codex home. When Codex next starts this conversation, it asks
+  them to trust the plugin's two hooks. It isn't the team's `openrig-core@openrig`;
+- that it works here only after one more step: they exit Codex and resume this same conversation
+  ([install-and-plugin.md](install-and-plugin.md)).
+
+Ask it as its own question after what the launch asks, for example "Separately: do you also want the openrig plugin for
+this conversation?" A yes to the launch, to the team's writes or to `openrig-core` isn't a yes to it. A reply that
+clearly answers it ("yes to both", "and the plugin too") counts, with no second confirmation. A bare "yes", or one that
+answers only the launch, doesn't: go on with the launch they approved, and ask about the plugin once more, alone, in
+your next message. Keep a no or a condition as they said it. If the config already has `[plugins."openrig@openrig-app"]`
+with `enabled = false`, it's off by their own choice: say so, and don't run the install unless they now ask for it.
+Before you run it then, say that `codex plugin add` turns that entry back on. Never add it without their answer, on a team or headless launch included. This placement is for Codex only:
+in Claude Code, the offer stays at its point in SKILL.md step 2.
 
 **Asked first, or kept inside: two different answers.** "Ask before you touch anything outside my project" is an
 approval rule: ask for each write outside it, the user-prefix install included ([install-and-plugin.md](install-and-plugin.md)),
@@ -31,6 +78,43 @@ writes. These settings can reach their other sessions using the same Codex home.
 these writes; an explicit project-only request doesn't cover them. If they decline, don't launch that same path or
 remove the writes afterwards as a substitute for consent. Explain that setup has no project-only mode. A git worktree
 or project `.codex/config.toml` doesn't redirect these writes.
+
+**If they choose Codex hooks off:** with the intended `OPENRIG_HOME` selected, run
+`rig config set runtime.codex.hooks_enabled false` before the first daemon start.
+That records the choice for later commands and launches in this instance. A one-command
+`OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED=false` prefix applies only to that process and
+a daemon it starts; a later `rig config get runtime.codex.hooks_enabled` without
+the prefix reads the file or default. Add `--with-source` to see whether that CLI
+process used its environment, the file or the default; it doesn't query the running
+daemon's effective value. Hooks off still leaves the independent writes above.
+
+**If they limit the network or OpenRig's writes, or want the MCP servers off:** keep to the changes they approved.
+Don't edit OpenRig's installed files to change how it behaves: an edit they declined stays declined, and a later edit
+to the same files is that same edit, not a settings change. To keep
+exa and context7 off, Codex's own setting is an entry of theirs with `enabled = false` in the same config. OpenRig
+doesn't change a table of theirs or add its own for that server (with both of theirs there, its managed block holds
+only its BEGIN and END comment lines), and if they remove their entries, the next Codex seat start adds OpenRig's
+again. Write only the settings their purpose needs.
+
+**The optional conversation plugin after a setup they limited:** a limited setup they approved (a Codex config diff with
+no plugin or hook entries, say) is neither a yes to the optional openrig plugin for this conversation nor a no to hearing
+about it. At the offer's point (in Codex, with the writes you name before Codex seats start, above; otherwise SKILL.md
+step 2), make it once, as its own choice, and say:
+- when the team's questions reach them without it: while your wait runs, or when you read the queue in a turn. In Codex
+  nothing wakes you between turns, so a question the team sends while they're away waits until they next write;
+- what it would write, in the actual file. In Codex, `CODEX_HOME/config.toml` (default `~/.codex/config.toml`) gains the
+  `openrig-app` marketplace and the `openrig@openrig-app` entry, and Codex asks them to trust its two hooks. In Claude
+  Code, its install adds it at the scope they pick on Claude Code's screen. It isn't the team's `openrig-core` plugin
+  (above), and turning the team's hooks off doesn't stop these writes.
+
+A yes that already covered these same writes counts. An explicit no to this plugin or these writes stays a no: say once
+what it means for delivery, and don't ask again. If they keep their setup, read the queue in your turns and keep the
+wait, and say what that brings in this app: in Claude Code, the running wait wakes this conversation when a task
+arrives; in Codex, and in any app whose background wait can't wake it, nothing wakes this conversation between turns,
+so a later question waits until they next write; don't enable the plugin, change the team's hooks
+setting, their home or their login, or answer Codex's hook trust for them. If they choose it, use the install and resume
+steps in [install-and-plugin.md](install-and-plugin.md), and report it active separately from a question actually
+arriving through it.
 
 **A seat limited to the project still needs OpenRig:** if the person wants the team's own access limited (for Codex, a
 `filesystem` list in place of the default, not `:minimal` alone), each seat sees only what that list names, and

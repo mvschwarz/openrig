@@ -23,6 +23,7 @@ import {migrate} from '../src/db/migrate.js';
 import {ALL_MIGRATIONS} from '../src/db/all-migrations.js';
 import {reportRestoreDeliveryFailure} from '../src/domain/compaction-restore-notice.js';
 import type {RestoreDeliveryFailure} from '../src/domain/claude-compaction-enforcer.js';
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const seat = 'writer@demo', high = {sessionName: seat, runtime: 'claude-code', usedPercentage: 90};
 const POLL = 30_000;
@@ -385,7 +386,7 @@ it('a cancel after the fallback sequence ends the late-report watch, also across
 
 
 it('a late signal re-owes the same attempt: repeated failure reopens only its system completion, preserving owner closure and sending no wake', async () => {
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   try {
     const queueSend = vi.fn(async () => ({ok: true, verified: true}));
     const queue = new QueueRepository(db, new EventBus(db), {validateRig: () => true, loadHumanRegistry: () => ({ok: true, entities: []}), transport: {send: queueSend}});

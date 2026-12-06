@@ -70,6 +70,7 @@ function rankNodes(agents: GraphNode[], edges: GraphEdge[]): Map<string, number>
   const rank = new Map<string, number>();
   const delegates = edges.filter((e) => e.label === "delegates_to");
   const hasIncoming = new Set(delegates.map((e) => e.target));
+  const hasOutgoing = new Set(delegates.map((e) => e.source));
   const roots = agents.filter((n) => !hasIncoming.has(n.id));
   for (const root of roots) rank.set(root.id, 0);
   // relax delegation depth (fixture-scale graphs; bounded passes)
@@ -91,9 +92,7 @@ function rankNodes(agents: GraphNode[], edges: GraphEdge[]): Map<string, number>
   // themselves, even if the root-default provisionally ranked them 0
   for (const e of edges.filter((x) => x.label === "collaborates_with")) {
     const from = rank.get(e.source);
-    const targetIsDelegate = delegates.some((d) => d.target === e.target);
-    const targetDelegates = delegates.some((d) => d.source === e.target);
-    if (from != null && !targetIsDelegate && !targetDelegates) rank.set(e.target, from + 1);
+    if (from != null && !hasIncoming.has(e.target) && !hasOutgoing.has(e.target)) rank.set(e.target, from + 1);
   }
   for (const n of agents) if (!rank.has(n.id)) rank.set(n.id, 0);
   return rank;
@@ -116,7 +115,9 @@ export function layoutGraph(graph: RigGraph, maxWidth: number, rigName = ""): Gr
   const pods = new Map<string, GraphNode[]>();
   for (const n of agents) {
     const key = (n.parentId && podLabel.get(n.parentId)) ?? n.data.podNamespace ?? "(no pod)";
-    pods.set(key, [...(pods.get(key) ?? []), n]);
+    const members = pods.get(key);
+    if (members) members.push(n);
+    else pods.set(key, [n]);
   }
   const podOrder = [...pods.entries()].sort(([an, a], [bn, b]) => {
     const ar = Math.min(...a.map((n) => rank.get(n.id) ?? 0));

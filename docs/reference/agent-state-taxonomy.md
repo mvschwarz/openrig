@@ -40,6 +40,20 @@ harness's seat can read it with its LIFECYCLE still `running`, because OpenRig c
 Otherwise the field is absent, which claims nothing. It's read from the identity check's stored verdict, so showing it
 reads nothing new.
 
+Beside a `ready` startup, a running Codex seat whose current session asked to resume a conversation that wasn't proven
+serves `conversationUnverified` (`conversation_unverified` in `rig seat status`): `{ since, detail }`. A managed Codex
+resume that can't be proven within its window records startup attention with that text and keeps the session running.
+Once the pane looks ready, the startup reads `ready`, which describes the runtime and its pane, not the conversation. The
+field keeps the startup's text (`detail`) and its UTC time (`since`) until proof recorded after that failure arrives
+through the existing paths: the periodic snapshot refresh finding the requested conversation in Codex's own records for
+the session's current process, or a strict reconcile of the seat's restore. An operator's `rig seat set-resume-token`
+records a token without observing the process, so it doesn't count as that proof, and neither does a continuity outcome
+recorded before the failure. `rig ps --nodes` shows `conversation unverified` as the
+REASON and a `Conversation` line, `rig seat status` shows a `Conversation:` line, and the TUI's agent page shows a
+`conversation` row beside the runtime. It isn't attention: nothing asks a person to act, and the session keeps taking
+work. Otherwise the field is absent, which claims nothing. It's read from the session's own startup record and the
+existing proof stamp, so showing it reads nothing new.
+
 The axes never blend. Reachability is strict; revival optimism is a different field
 (omnigent's strict-liveness split). `unknown` is a first-class honest value — the oracle
 saying it cannot tell. Unknown beats a confident wrong answer.
@@ -184,7 +198,7 @@ time-bounded evidence. Rungs, top down, with each rung's retirement condition:
   a degraded rung goes, with one declared exception: for a pi or omp seat or a community
   harness, sampling is positive-only: a changing pane reads working, and a quiet one never reads idle on its
   own, since the pane can be quiet mid-turn.
-- **pi and omp runner hooks**: OpenRig's runner reads the child's RPC event stream and posts
+- **Pi and OMP RPC runner hooks**: OpenRig's runner reads the child's RPC event stream and posts
   each turn boundary (`agent_start`, `turn_start`, tool calls, `agent_end`; attention). These
   decide working, idle and needs-input. Unlike Claude and Codex hooks, an idle or attention
   boundary holds until the next one instead of expiring after 15 s; a working boundary still
@@ -289,3 +303,5 @@ LIFECYCLE); see the
   the state of that art — subordinates them to hooks wherever hooks cover the lifecycle,
   and marks viewer screens `skip_state_update` because scrollback lies. Pane reading
   stays fallback-tier only.
+
+The optional OMP terminal UI (`omp-tui`) reports lifecycle events through its seat extension. It sends idle and working heartbeats and reports approval prompts while the agent waits for input.

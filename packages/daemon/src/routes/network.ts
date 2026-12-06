@@ -1,3 +1,4 @@
+import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
@@ -9,14 +10,16 @@ import type { QueueRepository } from "../domain/queue-repository.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { conversationIssuedAddress, issuedReturnAddress, isConversationKeyTag } from "../domain/return-route.js";
-import { fromLocalClient, requireSenderIdentity, resolveRecordedIdentity } from "./require-sender-identity.js";
+import { fromLocalClient, requireSenderIdentity } from "./require-sender-identity.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
+import { thisMachineName } from "../domain/hosts/machine-name.js";
+import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 
 /** A local seat's connections to a remote hub (`rig network`). Reads list every binding with its state and last contact,
  *  and the account enrollments; tokens and keys are accepted and never returned. Writes are gated like the hosts routes:
  *  enforced when an operator bearer is configured, passed through on a loopback or tailnet-trusted daemon. */
 export function networkRoutes(opts?: { bearerToken?: string | null; home?: string; accountFetch?: AccountFetch; selfHostId?: () => string | null; accountTimeoutMs?: number;
-  hubConnect?: HubConnect }): Hono {
+  hubConnect?: HubConnect; hostname?: () => string }): Hono {
   const router = new Hono();
   const requireAuth = authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null });
   router.use("/bindings", async (c, next) => (c.req.method === "GET" ? next() : requireAuth(c, next)));
@@ -25,11 +28,17 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   router.use("/bindings/:id/credential", requireAuth);
   router.use("/bindings/:id", async (c, next) => (c.req.method === "GET" ? next() : requireAuth(c, next)));
   router.use("/installations", requireAuth);
+  router.use("/installations/:id/unenroll", requireAuth);
 
   const home = opts?.home ?? OPENRIG_HOME;
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
   const store = (c: Context) => new NetworkBindingStore(db(c), home);
-  const installations = (c: Context) => new NetworkInstallationStore(db(c), home, { fetch: opts?.accountFetch, selfHostId: opts?.selfHostId ?? getSelfHostId, timeoutMs: opts?.accountTimeoutMs });
+  const installations = (c: Context) => new NetworkInstallationStore(db(c), home, { fetch: opts?.accountFetch, selfHostId: opts?.selfHostId ?? getSelfHostId, timeoutMs: opts?.accountTimeoutMs,
+    machineName: () => thisMachineName({
+      setting: () => (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("host.name"),
+      rigNames: () => (c.get("rigRepo" as never) as RigRepository | undefined)?.listUnarchivedRigNames() ?? [],
+      hostname: opts?.hostname,
+    }) });
   const refused = (c: Context, error: unknown) => {
     if (error instanceof NetworkBindingError) return c.json({ error: error.code, message: error.message }, error.status);
     throw error;
@@ -43,17 +52,22 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     const connector = c.get("networkConnector" as never) as { snapshot(): unknown } | undefined;
     // Hub items someone else closed before a binding's result reached them: a conflict the person sees.
     const enrolled = installations(c);
-    const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b) }));
+    const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
+      network: enrolled.networkOf(b) }));
     return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null });
   });
 
-  // With a hub URL and token, bind to that hub directly; with only a participant name, through the enrolled account.
+  // With a hub URL and token, bind to that hub directly; with only a participant name, through an enrolled account
+  // (`network` names which enrollment when there are several).
   router.post("/bindings", async (c) => {
     const body = await json(c);
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
       if (body.hubUrl === undefined && body.token === undefined && body.participantName !== undefined) {
-        return c.json(await installations(c).connect(store(c), { session: body.session, name: body.participantName }), 201);
+        // With the enrollment it went through, as status shows it, so a choice made without a selector is visible.
+        const enrolled = installations(c);
+        const binding = await enrolled.connect(store(c), { session: body.session, name: body.participantName, network: body.network });
+        return c.json({ ...binding, network: enrolled.networkOf(binding) }, 201);
       }
       return c.json(store(c).create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal }), 201);
     } catch (error) { return refused(c, error); }
@@ -79,6 +93,12 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     try {
       return c.json(await installations(c).enroll(store(c), { code: body.code, site: body.site, allowHttp: body.allowHttp, replace: body.replace }), 201);
     } catch (error) { return refused(c, error); }
+  });
+
+  // One enrollment ends: its bindings here first, then its installation at the account. The other enrollments are untouched.
+  router.post("/installations/:id/unenroll", async (c) => {
+    try { return c.json(await installations(c).unenroll(store(c), c.req.param("id"))); }
+    catch (error) { return refused(c, error); }
   });
 
   // The binding ends here first, then a binding made through the account is dropped there, which revokes its name.
@@ -129,7 +149,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const identity = derived.ok ? derived : { ok: true as const, session: issued ?? target.localSession, provenance: "claimed:v1" as const };
       const result = await originateNetworkRequest(deps, target, {
         peer: body.peer, requesterOf: body.requesterOf, requestId: body.requestId, body: body.body, summary: body.summary,
-        caller: { sourceSession: identity.session, ...resolveRecordedIdentity(c, identity), tags,
+        caller: { sourceSession: identity.session, ...resolveQueueWriterIdentity(c, identity), tags,
           ...(issued ? { returnRoute: issued, returnRouteBasis: derived.ok ? "issued" : "issued-actor" } : {}) },
       });
       // Read the stored attribution on retries too: a retry never replaces the first caller or its route.

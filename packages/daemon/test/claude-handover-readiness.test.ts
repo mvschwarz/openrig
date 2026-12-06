@@ -106,7 +106,7 @@ describe("Claude fresh in-place handover readiness", () => {
 
   function tmux(): TmuxAdapter {
     return { hasSession, createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, sendText, sendKeys, capturePaneScreen, getDefaultShell, getPaneCommand,
-      getSessionEnv: async () => undefined } as unknown as TmuxAdapter;
+      getSessionEnv: async () => undefined, setSessionEnv: async () => {}, unsetSessionEnv: async () => {} } as unknown as TmuxAdapter;
   }
 
   function codexAdapter(): RuntimeAdapter {
@@ -204,12 +204,15 @@ describe("Claude fresh in-place handover readiness", () => {
     target.getSessionEnv = async (_name, key) => stageEnv.get(key);
     target.adoptRuntimeSwitchStaging = async ({ stagingSession, pane }) => panes.get(stagingSession) === pane
       ? { ok: true } : { ok: false, message: "fixture staging pane changed" };
-    target.swapRuntimeSwitchPanes = async ({ canonicalSession, stagingSession, canonicalPane, stagedPane }) => {
+    target.swapRuntimeSwitchPanes = async ({ canonicalSession, stagingSession, canonicalPane, stagedPane, restoreClaudeFork }) => {
       expect(panes.get(canonicalSession)).toBe(canonicalPane);
       expect(panes.get(stagingSession)).toBe(stagedPane);
       const forward = paneCounter === 2 && stagedPane === "%2";
       const lost = { ok: false as const, code: "runtime_switch_target_changed", message: "fixture exchange reply lost" };
       if (forward && (mode === "swap-lost-before" || mode === "neighbor-active-before-exchange")) return lost;
+      if (!forward && neighborActive && !restoreClaudeFork) {
+        return { ok: false, code: "runtime_switch_target_changed", message: "fixture reverse exchange refused with an active neighbouring pane" };
+      }
       panes.set(canonicalSession, stagedPane);
       panes.set(stagingSession, canonicalPane);
       if (forward && unreadableMembership) locationUnreadable = true;
@@ -318,8 +321,9 @@ describe("Claude fresh in-place handover readiness", () => {
       if (recordedStage) {
         const recorded = sessionRegistry.findResumeContextByName(seat);
         if (!recorded) throw new Error("No committed fixture fork");
-        if (mode === "interrupted-exchange") panes.set(seat, "%2");
-        panes.set(`openrig-fork-${node.id.toLowerCase()}`, mode === "interrupted-exchange" ? "%1" : "%2");
+        // The exchange moved the panes before the seat binding was committed.
+        panes.set(seat, "%2");
+        panes.set(`openrig-fork-${node.id.toLowerCase()}`, "%1");
         paneCounter = 2;
         stageEnv.set("OPENRIG_HANDOVER_FORK_STAGE", JSON.stringify({
           canonical: seat, predecessorSessionId: recorded.sessionId, predecessorPane: "%1", generation: "fixture-reserved",

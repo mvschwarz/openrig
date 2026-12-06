@@ -122,8 +122,14 @@ describe("fresh in-place readiness requires current launch evidence", () => {
     const opts = { name: "seat", inPlace: true, ...(mode === "resume" ? { resumeToken: token } : {}),
       ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "11111111-1111-4111-8111-111111111111" } } : {}) };
     expect(await fixture().adapter.launchHarness(binding, opts)).not.toHaveProperty("launchedExecutable");
-    expect(await fixture().adapter.launchHarness({ ...binding, claudeExecutable: renamed }, opts))
-      .toMatchObject({ ok: true, launchedExecutable: { path: renamed, isScript: false } });
+    const kept = await fixture().adapter.launchHarness({ ...binding, claudeExecutable: renamed }, opts);
+    expect(kept).toMatchObject({ ok: true, launchedExecutable: { path: renamed, isScript: false } });
+    // #3766: the kept pane's resolved file is no launcher; one carried forward with it is passed on, as given.
+    expect((kept as { launchedExecutable?: Record<string, unknown> }).launchedExecutable).not.toHaveProperty("launcher");
+    expect(await fixture().adapter.launchHarness({ ...binding, claudeExecutable: renamed,
+      claudeLauncher: { path: "/home/u/.local/bin/claude", how: "reconstructed when the pane was kept", reconstructed: true } }, opts))
+      .toMatchObject({ ok: true, launchedExecutable: { path: renamed, launcher: "/home/u/.local/bin/claude",
+        launcherHow: "reconstructed when the pane was kept", launcherReconstructed: true } });
   });
 
   // The configured executable is the path the running Claude was started from, so it can be a `#!` wrapper that keeps

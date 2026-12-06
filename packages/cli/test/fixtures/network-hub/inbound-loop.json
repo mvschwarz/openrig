@@ -1163,7 +1163,8 @@
               "qitemId": "qitem-hub-1",
               "state": "done",
               "closureReason": "no-follow-on",
-              "resolution": "ok"
+              "resolution": "ok",
+              "note": "Closed on the connected OpenRig. It was picked up at 2026-01-01T00:00:01.000Z."
             }
           },
           "jsonrpc": "2.0",

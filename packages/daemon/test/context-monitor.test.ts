@@ -4,8 +4,6 @@ import BetterSqlite3, { type Database } from "better-sqlite3";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
@@ -16,7 +14,7 @@ import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import type { SessionTransport } from "../src/domain/session-transport.js";
 import type { ReadinessResult } from "../src/domain/runtime-adapter.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 describe("ContextMonitor", () => {
@@ -31,8 +29,7 @@ describe("ContextMonitor", () => {
   let codexHomeDir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     tmpDir = join(tmpdir(), `context-monitor-${Date.now()}`);
@@ -204,6 +201,33 @@ describe("ContextMonitor", () => {
     return { send, writeUsage };
   }
 
+  // #4002: from 2.1.336 the status line's percentage is Claude's compaction figure; usage keeps the full window beside it.
+  const compactWindowContext = { context_window_size: 1_000_000, total_input_tokens: 176_845, used_percentage: 69, remaining_percentage: 31 };
+
+  it.each([
+    ["with its token fields", compactWindowContext, 18],
+    ["without total_input_tokens", { ...compactWindowContext, total_input_tokens: undefined }, null],
+    ["without context_window_size", { ...compactWindowContext, context_window_size: undefined }, null],
+  ])("compacts at the threshold of Claude's compaction figure for a 2.1.336 sample %s", async (_label, contextWindow, fullWindow) => {
+    const { node, sessionName } = seedClaudeNode();
+    const send = installRealCompactionEnforcer(60);
+    writeSidecar(sessionName, { ...VALID_SIDECAR, claude_version: "2.1.336", sampled_at: new Date().toISOString(), context_window: contextWindow });
+    await monitor.pollOnce();
+    expect(store.getForNode(node.id, sessionName)).toMatchObject({ usedPercentage: fullWindow, compactionUsedPercentage: 69 });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[1]).toContain("OpenRig automatic compaction preparation is now required");
+  });
+
+  it("gives a held preparation Claude's compaction figure from a stale sample", async () => {
+    const { sessionName } = seedClaudeNode();
+    const drainPendingPreparedCompact = vi.fn(async () => ({ triggered: false as const, reason: "no_pending_stage" as const }));
+    monitor = new ContextMonitor(db, store, undefined,
+      { maybeAutoCompact: vi.fn(), drainPendingPreparedCompact, hasPendingPostCompactStage: () => false } as never);
+    writeSidecar(sessionName, { ...VALID_SIDECAR, claude_version: "2.1.336", sampled_at: new Date(Date.now() - 600_001).toISOString(), context_window: compactWindowContext });
+    await monitor.pollOnce();
+    expect(drainPendingPreparedCompact).toHaveBeenCalledWith(expect.objectContaining({ lastUsedPercentage: 69 }));
+  });
+
   it("prepares then compacts fresh usage, then drains the pending restore on stale usage, one stage per tick", async () => {
     const now = Date.parse("2026-10-02T12:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(now);
@@ -294,6 +318,25 @@ describe("ContextMonitor", () => {
     expect(usage.availability).toBe("known");
     expect(usage.usedPercentage).toBe(67);
     expect(ensureContextCollectorSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(["attention_required", "failed"])("records native OMP usage without promoting an unresolved %s start", async status => {
+    const { node, sessionName } = seedClaudeNode();
+    db.prepare("UPDATE nodes SET runtime = 'omp-tui' WHERE id = ?").run(node.id);
+    const runnerObservations = { getRunnerObservation: vi.fn() };
+    store = new ContextUsageStore(db, { stateDir: tmpDir, codexHomeDir, runnerObservations });
+    db.prepare("UPDATE sessions SET startup_status = ?, resume_type = 'omp_tui_session_file', resume_token = ? WHERE session_name = ?")
+      .run(status, "/expected/conversation.jsonl", sessionName);
+    const checkReady = vi.fn(async () => ({ ready: true }));
+    monitor = new ContextMonitor(db, store, undefined, undefined, { "omp-tui": { checkReady } });
+    writeSidecar(sessionName, { ...VALID_SIDECAR, session_id: "different-conversation", source: "omp_extension", sampled_at: new Date().toISOString() });
+    await monitor.pollOnce();
+    const usage = store.getForNode(node.id, sessionName);
+    expect(usage).toMatchObject({ availability: "known", usedPercentage: 67, source: "omp_extension_json" });
+    expect(store.getForNodes([{ nodeId: node.id, currentSessionName: sessionName }]).get(node.id)).toEqual(usage);
+    expect(runnerObservations.getRunnerObservation).not.toHaveBeenCalled();
+    expect(checkReady).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT startup_status FROM sessions WHERE session_name = ?").get(sessionName)).toEqual({ startup_status: status });
   });
 
   // T2: pollOnce discovers running Codex sessions and persists usage from token_count events

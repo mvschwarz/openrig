@@ -42,10 +42,11 @@ in the case named:
 | `databaseWarnings` | When the daemon opened its database with warnings. |
 | `semver`, `commit`, `dirty`, `builtAt` | On a stamped (released) build; a development run has none. |
 | `selfHostId`, `selfHostIdSource` | After the boot reconcile has set this host's id. |
-| `eventLoop` | When the event-loop monitor runs: `lagMeanMs`, `lagP99Ms`, `utilization` (0 to 1), `lastTickAgeMs` and `healthy`. |
-| `routeTimings` | With `eventLoop`. |
+| `eventLoop` | When the event-loop monitor runs: `lagMeanMs`, `lagP99Ms`, `utilization` (0 to 1), `lastTickAgeMs`, `healthy` and `recent`. `lagMeanMs`, `lagP99Ms` (event-loop delay, in ms) and `utilization` accumulate over the monitor's run, from when the daemon started it; `recent` is the last few minutes (below). `utilization` is event-loop utilization, the share of time the loop was busy, not CPU use. If the monitor is stopped and started again, the utilization baseline resets at the start but the delay histogram isn't reset. `lastTickAgeMs` is the time since the monitor's last tick (it ticks every 250 ms) at the moment of the read, so it grows while the loop is blocked. `healthy` means `lagMeanMs` is under 250 and `lastTickAgeMs` is under 1,000; it doesn't read `recent`. `recent` describes the last 600 seconds from the monitor's own 250 ms ticks, and reading it resets nothing and doesn't change what another poller sees. `windowMs` is 600000; `ageMs` is how long the monitor has run, up to `windowMs`; `warmingUp` is `true` until it has run that long; `observedMs` is how much of the window was seen, from the tick intervals that lie wholly inside it, so it is below `windowMs` after a start or restart. `maxGapMs` is the longest finished interval between ticks that ended inside the window, at its full length (it can exceed `windowMs`), and `recent.utilization` is the busy share over the observed part. Both are `null`, not 0, when there is nothing to report. A block that hasn't ended yet is in neither (`lastTickAgeMs` shows it); it becomes a gap when the loop ticks again. While the loop is blocked `/healthz` can't answer, so `recent` helps only the next poll that gets through. |
+| `routeTimings` | With `eventLoop`, for the routes the recorder names only: `GET /api/ps`, `GET /api/rigs`, `GET /api/rigs/summary`, `GET /api/rigs/:id/graph` and `GET /api/rigs/:id/nodes`. For each, `lastMs` is the duration of the last observed request, and `maxMs` and `count` accumulate since the daemon started. A route with no request yet has no entry. |
 | `slowOperations` | When the slow-operation recorder runs. |
 | `bind` | The bind plan: `mode` (`explicit` or `default`), `hosts` (the addresses bound), `tailscaleDetected`, and `ignoredRoutingHost` when a routing value was ignored. |
+| `listeners` | The daemon's HTTP sockets as bound, each with `address` and `port`. The guest activity listener isn't included. |
 | `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one. |
 | `terminals` | Whether the daemon reaches its tmux server, from what it last observed (healthz doesn't call tmux). `state` is `ok`, `degraded` (a server doesn't answer) or `unknown` (none observed yet, or a server's last reading couldn't be made); each entry of `servers` has `socket`, `state` (`reachable`, `unreachable`, or `unknown` when the return probe couldn't be read: not held, with the loss it was watching in `lastLoss`), `since` (when that state began), `lastCheckedAt`, `transitions`, and in `cause` the tmux diagnostic while unreachable or why the reading is unknown. `status` stays `"ok"`: the daemon is up even when its terminals can't be reached. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
@@ -62,7 +63,8 @@ The daemon reads these two bearer-token settings from its environment at start:
 - **`OPENRIG_AUTH_BEARER_TOKEN`** checks Mission Control's write routes (`POST /api/mission-control/action` and
   `/notifications/test`), the `/api/hosts` writes (`add`, `update`, `remove`, `pair`, `pair-decision`) and `GET /api/hosts/pair/<pairId>`, the `/api/rig-mode`
   binding writes, every `POST /api/queue-transfer` route, the `/api/network` writes (`POST /bindings`,
-  `POST /installations`, `PATCH /bindings/<id>` and `POST /bindings/<id>/credential`, `/disconnect` and `/requests`;
+  `POST /installations`, `POST /installations/<id>/unenroll`, `PATCH /bindings/<id>` and `POST /bindings/<id>/credential`,
+  `/disconnect` and `/requests`;
   `GET /bindings` checks no bearer token), `POST /api/apps/v1/credentials` and `DELETE /api/apps/v1/credentials/<id>`, and
   `POST /api/gateway/slack/forwarded`, a shared Slack app's relay. The other `/api/apps/v1` routes take a Core app
   credential instead; see [Core app](core-app.md). `rig host pair` hands this token to the paired machine, so a daemon
@@ -95,6 +97,18 @@ By default, the daemon binds to loopback and the tailnet address when Tailscale 
 bind (`rig daemon start --host`, the file's `daemon.host` setting or `OPENRIG_BIND_HOST`) can expose it on
 other networks. Startup requires a non-empty operator bearer token for an explicit bind outside loopback and
 tailnet (including hostnames that resolve outside them). Satisfying that startup check does not add bearer checks to other routes.
+
+**Keep the daemon off the internet.** Anyone who can reach a listener can use every route that checks neither token,
+such as `/api/queue`, `/api/files` and `/api/config`. Keep the default binds, and use Tailscale ACLs to decide which
+machines reach the tailnet address. When the daemon listens on a public address, or on `0.0.0.0` or `::` on a machine
+with a public interface address, `rig doctor` (check `daemon_exposure`), `rig daemon status` and the daemon's log at
+startup say so and name the address. The log does the same for the guest activity listener when
+`OPENRIG_GUEST_ACTIVITY_HOST` widens it, because `/healthz` doesn't report that listener. To fix it, run
+`rig config reset daemon.host` (or `rig config set daemon.host 127.0.0.1` for this machine only), unset
+`OPENRIG_BIND_HOST` (or `OPENRIG_GUEST_ACTIVITY_HOST`) where the daemon starts, then restart the daemon. These checks
+read address ranges only. Firewalls, NAT and port forwards aren't visible to them, and a tunnel or reverse proxy
+(cloudflared, Tailscale Serve or Funnel, `ssh -R`) delivers outside traffic from loopback, so a clean result doesn't
+show that the internet can't reach the daemon.
 
 The `/api/transcripts` routes (`GET /api/transcripts/<session>/tail`, `/grep` and `/full`) do not check either
 of these bearer tokens. On the default binds (loopback, and the tailnet address when Tailscale is active),
@@ -139,6 +153,15 @@ A pointer's name or location does not say whose credential it is. The person run
 
 The value behind the pointer is sent as `Authorization: Bearer <token>` on every cross-host read and write, so a pointer and a `url` belong together. Never put a token value in `hosts.yaml`. The registry holds pointers, and a value there would put the secret in plain text in a file the rig reads and may copy.
 
+### Extra request headers for one machine
+
+When a machine's daemon sits behind something that needs its own headers, such as an access gateway's service token, an `http` entry can name **`headers_file`**. Set it with `rig host add --headers-file <path>` or `rig host edit <id> --headers-file <path>`; an empty string clears it.
+- **The file:** one `Name: value` header per line, with blank lines skipped. It can't set `Authorization`, `Host`, `Content-Type`, `Content-Length` or OpenRig's own `X-OpenRig-*` headers, since the request sets those itself.
+- **Reading:** the sending process reads it for each request, as it reads `bearer_file`. A file that's missing, empty or malformed stops the request before anything is sent, and the error names the file and line, never a value.
+- **Where the headers go:** to that entry's `url` only, on registered-host HTTP requests: the daemon's reads, writes and forwards, its terminal relay and the socket's handshake, and the CLI's `--host` commands. Pairing from a pasted URL (`rig host pair <url>`) does not read a registered host's headers file.
+- **Redirects:** with these headers, a redirect isn't followed, because fetch would carry them to the new address. A JSON request reports `redirected (HTTP <n>); not followed`, and a raw read passes the redirect response through as the machine sent it.
+- **Permissions:** keep the file `0600`. `rig host doctor <id>` warns when other users can read it; nothing refuses it.
+
 ## Event streams
 
 All of them are server-sent events (`text/event-stream`):
@@ -150,12 +173,13 @@ All of them are server-sent events (`text/event-stream`):
   `?replay=all`, no `replay`, or any other value sends the whole log first. A `Last-Event-ID` header (what
   `EventSource` sends when it reconnects) sends the events after that id instead, whatever `replay` says.
   Live events that arrive during the replay follow it, without duplicates.
-  When a person clicks an answer on an ask with questions (in Steering, the Feed, Slack or an MCP client), the stream
+  When a person clicks an answer on an ask with questions (in Steering, the Feed, Slack or an MCP client), or answers
+  one of its questions in their own words through the Mission Control answer action, the stream
   carries `queue.answer_recorded`: `{ qitemId, actorSession, questionId, answered, questions, complete, summary }`.
   `complete: false` means the set is still partial: the ask stays open, and its answers haven't gone back yet. The
   event carries ids and counts, not the choice; read the ask for its `humanAnswers`. A click that changes nothing (the
-  same option again) has no event, and neither does a typed reply, which settles the ask through its own
-  `queue.updated`. The event is recorded after the answer: if it can't be recorded, the answer still stands, so a
+  same option again) has no event, and neither does a typed reply that closes the whole ask (a Slack thread reply,
+  `closeAsk`, or words with no question named on a one-question ask), which settles it through its own `queue.updated`. The event is recorded after the answer: if it can't be recorded, the answer still stands, so a
   client that re-reads the ask after a gap still sees it.
   A queue create the daemon refuses leaves `queue.create_refused`: `{ sourceSession, destinationSession, reason, status,
   hostId }`, where `reason` is the response's own error code or text. A send to a destination that doesn't resolve, when
@@ -345,7 +369,8 @@ With `needs-me.read` supported:
   footer. `episode` names the park an answer belongs to, or is null. `recordedIdentity` is the identity provenance
   recorded when the answer row was created. An answer row's own read has `replyTo`, the request it answers. A partial
   set of choices stays on the request's `humanAnswers` until the whole set is returned. A runner's permission request
-  or a host pairing request is answered in place, with no answer row. `answersFrom: "this-daemon"` says where they were
+  or a host pairing request that no receiving agent owns is answered in place, with no answer row. A pairing request a
+  receiving agent owns gets the person's answer back as an ordinary reply to that agent, which then decides. `answersFrom: "this-daemon"` says where they were
   read: an answer another host holds isn't among them, so an empty list isn't proof that nobody answered.
 
 ### A companion app that shows a person what needs them and answers as them
@@ -382,7 +407,7 @@ recorded answer and linked work". The steps below add no route and no promise; e
    `expectedRevision` and an `answer` of `{"kind": "option", "optionId"}` or `{"kind": "typed-reply", "text"}`
    ([Discover, read and answer](core-app.md#discover-read-and-answer)). It goes "through the existing Mission Control
    answer owner".
-   - **What the receipt says happened:** `outcome: recorded` is a partial choice. `outcome: answered` means the existing
+   - **What the receipt says happened:** `outcome: recorded` is a partial answer: a choice or typed text recorded on a request that stays open. `outcome: answered` means the existing
      answer owner accepted the whole answer. Read the receipt's `submission.replyQitemId` first, then its optional
      `message`:
      - **`replyQitemId` names a row, with no `message`:** the answer was returned to the asking agent as that new row,
@@ -535,6 +560,35 @@ Detail reads remain separate; clients need not fetch every body just to label co
   or health, and the loud outcomes stay in `recentHistory`.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.
+- **A seat on another registered machine:** `POST /api/transport/send` and `POST /api/transport/capture` take
+  `host`, an http-registered host id from `hosts.yaml`. The daemon makes the same call `rig send --host` and
+  `rig capture --host` make, to that machine's own route, which decides delivery as it does for its own seats.
+  - **The send** is wrapped with the sender's origin (`member@rig@<this machine>`, from the sender identity, never the
+    body).
+  - **The answer** carries `host`, `session`, `stamp`, `sentLine` (the message's `Sent:` line, for finding it in the
+    seat's transcript) and `outcome`:
+    - the remote's own result under `remote` (`delivered`, or its outcome such as `retained`);
+    - `unconfirmed` (202): no answer after the request may have arrived. It may have been delivered, so read the seat
+      before sending again;
+    - `unavailable` (the machine wasn't reached), `auth-failed`, or `refused` (the machine's own error).
+  - **Refused before any connection:** an unknown host (404) or an ssh-registered one (409), and on a send to another
+    machine `expectedIdentity`, `submitOnly` and `deliveryId` (400).
+  - **The seat's reply:** read `GET /api/transcripts/<session>/tail?host=<id>`, which the read-through passes to that
+    machine.
+  - Without `host`, or with one naming this machine, both routes work as before.
+  - **Its terminal:** the terminal websocket takes `?host=<id>` too (`/api/terminal/<session>?host=<id>`) for a machine
+    registered over http. This daemon presents its registry credential for that machine; the client never connects to
+    the machine or sees the credential. `GET /api/hosts` says for each machine whether a client should offer its
+    terminals from here (`terminal`): it's false only when that machine refused the credential or this daemon's entry or
+    credential for it can't be used. `terminalReason` says why whenever the check couldn't confirm an open, so it can
+    appear beside `true` when the machine didn't answer in time, since an open still tries. A refused open closes with
+    its reason: `4404` unknown host, `4409`
+    registered over ssh only, `4400` an unusable registry entry, `4401` no usable credential here, `4403` the machine
+    refused the credential, `4503` no usable answer (a retry may help). `rig terminal` and the TUI don't open these.
+  - **A reply line it can't route:** a message from another machine ends with a reply command written there. When
+    this machine's registry has no route for it, only that line becomes `↩ No reply route from this machine yet: …`,
+    naming the `rig host add` and `rig host doctor` setup that adds one; the message is delivered as before. It reads
+    configuration only, not whether the other machine is up.
 - **`POST /api/scope/approve`** is what `rig scope slice approve` and `rig scope mission approve` call. The body
   takes `scopeTier` (`slice` or `mission`), `scopePath`, and optionally `approvalScope` (`spec` or `delivery`, the
   default), `missionsRoot`, `onBehalfOf`, `reApprove`, `reason` and `lockedArtifacts`. The approver is the

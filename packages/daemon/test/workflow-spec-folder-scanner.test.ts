@@ -18,7 +18,7 @@ import { workflowSpecsDiagnosticSchema } from "../src/db/migrations/040_workflow
 import { WorkflowSpecCache } from "../src/domain/workflow-spec-cache.js";
 import { scanWorkflowSpecFolder } from "../src/domain/spec-library-workflow-scanner.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const VALID_YAML = `workflow:
   id: folder-test
@@ -458,8 +458,7 @@ describe("scanWorkflowSpecFolder: an older version damaged by the previous diagn
   };
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tick = 0;
     cache = new WorkflowSpecCache(db, () => new Date((base + tick + 1) * 1000));
     folder = mkdtempSync(join(tmpdir(), "wf-folder-legacy-"));

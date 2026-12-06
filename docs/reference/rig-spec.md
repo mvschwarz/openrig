@@ -450,6 +450,17 @@ seat's Git directories, the same ones a plain workspace-write seat gets through
 `--add-dir`, because Codex keeps `.git` read-only inside a writable root unless
 the profile names it. Naming a Git directory yourself, for example as `read`,
 keeps your rule and Codex's protection. Native Codex decides whether the host can enforce the supplied rules.
+
+On Linux with Codex 0.171.0, account for two native sandbox shapes:
+
+- A single-file `write` grant fails because Codex tries to mount protected metadata
+  below that file (for example, `README.md/.git`). Use a folder the person has
+  agreed the seat may write, and put its outputs there; do not expand a file-only
+  restriction without their choice.
+- A `deny` on a missing `.git`, `.agents`, `.codex` or `.aws` directly inside
+  a folder granted `write` conflicts with Codex's own missing-path mask. Create
+  that directory before launch and keep the `deny` rule.
+
 Filesystem approval accepts `never` or `on-request`; the retired `untrusted`
 approval is rejected before the selection is saved.
 
@@ -721,12 +732,12 @@ pods:
 - Names starting `OPENRIG_` are reserved for OpenRig and refused. Empty values are refused, because the launch omits empty variables.
 - **`OPENRIG_SEAT_LAUNCH_DIR`, the seat's launch folder.** Set on every Claude Code and Codex seat OpenRig launches, whether or not it selected a plugin.
   - **Value:** the absolute working directory that launch started the seat in, exactly as given: a `cwd:` resolved against the rig root, `rig up --cwd`, a restore's `--cwd`, or a git worktree's own folder. Never the Git root, a guessed project root or the daemon's directory. Symlinks in it aren't resolved (no realpath), so a tool that compares it with another path should resolve both.
-  - **When it's set:** a fresh launch, a restore, a handover successor and a launch with a permission mode. Each launch sets it again, so a later launch in another folder carries the new one; a seat that is already running gets it at its next launch.
+  - **When it's set:** a fresh launch, a restore, a handover successor and a launch with a permission mode. Each launch sets it again, so a later launch in another folder carries the new one; a seat that is already running gets it at its next launch. The seat's tmux session keeps a copy of the latest launch's value (and of `OPENRIG_SEAT_PROJECT_DIR` and `OPENRIG_NODE`), so a new pane in that session or a Codex restart in place starts with the latest folder, not an earlier one.
   - **Who gets it:** the agent process itself, and so its hooks, shell commands and stdio MCP servers. A child that changes directory keeps it.
   - **What it means:** launch metadata for seat-scoped tools, such as an MCP server that keeps per-seat state. It is not permission to write in that folder, and it is not proof of the current directory. It is not an agent's identity either: several agents can share a launch folder, so key per-agent state on `OPENRIG_SESSION_NAME` and use this value only as the folder.
   - A Claude seat with a permission mode starts Claude in its saved folder, so its value is that folder; a restore's `--cwd` moves only its terminal.
   - Codex passes only a fixed list of variables to the MCP servers it starts, so a Codex seat's MCP server gets it only when its `config.toml` entry names it, as for any other variable: `env_vars = ["OPENRIG_SEAT_LAUNCH_DIR", "OPENRIG_SESSION_NAME"]`. Claude Code's MCP servers and Codex's hooks and shell commands get it without that.
-  - A seat launched without an absolute working directory doesn't get it, because tmux then picks the folder. With `terminal.inherit_tmux_environment` on, such a seat can still inherit a copy an earlier launch left in tmux's environment. A folder removed from under a seat can likewise leave tmux in its fallback folder while the variable still names the folder the launch asked for.
+  - A seat launched without an absolute working directory doesn't get it, because tmux then picks the folder. A handover or kept-pane launch without one also removes the copy from the seat's tmux session. With `terminal.inherit_tmux_environment` on, such a seat can still inherit a value from the tmux server's own environment, if the server was started with one. A folder removed from under a seat can likewise leave tmux in its fallback folder while the variable still names the folder the launch asked for.
   - `OPENRIG_SEAT_PROJECT_DIR` is different: it is set only for a seat that selected the openrig-core plugin, whose hooks check it before they run (see [the refocus channel](refocus-channel.md)).
 - `rig export` writes the rig and member `env:` back out.
 
@@ -799,7 +810,7 @@ When switching into Pi with `--clear-account-home`, OpenRig restores the seat's 
 
 Pi account changes work with or without `launch_wrapper`. The wrapper receives the successor's managed Pi directory;
 it must preserve the selected credentials if you want OpenRig's account choice to apply.
-Use `rig seat set-runtime <seat> --runtime <runtime> --reason "Change provider"` with `pi`, `codex` or `claude-code` for cross-runtime switches.
+Use `rig seat set-runtime <seat> --runtime <runtime> --reason "Change provider"` with `pi`, `codex`, `claude-code`, `omp` or `omp-tui` for cross-runtime switches.
 Those resolve the target's settings afresh rather than keeping the source model or effort;
 see [runtime switching](getting-started.md#move-a-seat-to-the-other-runtime).
 
@@ -881,11 +892,15 @@ Use `env:` for settings only. Credentials belong in the provider's own login or 
 `rig provider switch` resumes a running seat in its existing home and pane. A stopped Claude Code
 seat isn't relaunched: the switch saves the new reference for its next launch, but only when the
 launch it predicts resumes the seat's conversation. That prediction covers the snapshot that
-launch would use and restore's automatic periodic carry. It then prints the launch that resumes:
-`rig launch <rig> <seat> --snapshot-id <id>` for a saved conversation, or a plain
-`rig launch <rig> <seat>` when the resume comes through the periodic carry, which naming a
-snapshot would turn off. Otherwise it refuses and changes nothing. `rig provider precheck` gives
-the same answer.
+launch would use, restore's automatic periodic carry, and a current conversation newer than that
+snapshot, which a plain launch follows. It then prints the launch that resumes:
+`rig launch <rig> <seat> --snapshot-id <id>` when it resumes that snapshot's own conversation, or a
+plain `rig launch <rig> <seat>` when it resumes through the periodic carry or follows the current
+conversation, because naming a snapshot turns both off. A seat that belongs to no pod is the exception: its plain launch
+restores nothing, so only `--snapshot-id` resumes it, and that launch neither follows a newer conversation nor uses the
+periodic carry. For such a seat the switch predicts what naming the selected snapshot resumes, and prints that
+`--snapshot-id` launch. When only the periodic carry would have resumed it, the switch saves the reference for the seat's
+next Claude start and says only that, with no launch. Otherwise it refuses and changes nothing. `rig provider precheck` gives the same answer.
 A materialized Claude Code seat that has never launched has no conversation to resume: the switch
 saves its reference for its first launch, in the same write that checks the seat still has no
 session, records who asked (`node.claude_token_ref_changed`), and prints `rig launch <rig> <seat>`.
@@ -911,7 +926,8 @@ first turn. Check `/status` after a real tool turn to confirm the authentication
 
 For Codex, a saved native API-key login is selected with the existing `--to-account <name>`
 path, exactly like a saved subscription login. Prepare it using native `codex login --with-api-key`
-with the key on stdin, then `CODEX_HOME=<home> rig auth save <name>`; never put a key in argv.
+with the key on stdin, then `rig auth save <name> --codex-home <home>` (with `--host <id>`, on that registered machine over its
+SSH entry; the login stays there); never put a key in argv.
 Use the seat's existing home. Preparing a login replaces that home's active credentials, so do it
 before running seats there, or prepare/import a native auth profile separately. Switches preserve
 an outgoing credential copy and report peers sharing the home. A native keyring or administrator
@@ -1067,6 +1083,157 @@ the login a running session uses.
 - It doesn't assign seats added to the rig later: run the assignment again.
 - A Codex seat moves in place only on Linux and macOS.
 
+### Restarting a Claude Code seat in place
+
+`rig seat restart <seat> --keep-conversation` on a Claude Code seat stops Claude in the seat's own tmux pane and starts
+it again on the same conversation. Run it to pick up a Claude update that has been installed since the seat started,
+or to apply a changed hook bridge. The seat keeps its name, pane, queue rows and occupant; other
+seats keep running. It works on Linux and macOS.
+
+```sh
+rig seat restart dev-a@my-rig --keep-conversation --plan
+rig seat restart dev-a@my-rig --keep-conversation --reason "pick up Claude 2.1.301"
+rig seat restart dev-a@my-rig --keep-conversation --verify
+```
+
+**The plan.** Every restart starts from a plan. `--plan` prints it and changes nothing. A run prints it too, then sends
+its fingerprint. Under the seat's lifecycle lease the daemon reads the seat again and compares it with that plan. If
+the process, pane, conversation, the launcher's target file (or an update to it), the auth reference, the permission
+selection, OpenRig's settings or the kept launch choices differ, it answers `plan_changed` with the current plan and
+stops nothing. Ordinary activity doesn't change the fingerprint. A plan reserves nothing. It shows:
+- the pane, its shape (a shell running Claude, or Claude as the pane's own process) and the running process;
+- the conversation to resume;
+- the installation's launcher, the file it selects now and three versions (below);
+- the launch choices it keeps: folder, `CLAUDE_CONFIG_DIR`, the seat's auth reference by name (never a credential),
+  model, effort, permission mode, options and any launch wrapper;
+- OpenRig's own setting it sets or clears (the hook bridge), and saved choices that differ but aren't applied here;
+- activity, child processes, peers and anything it couldn't read.
+
+**Nothing to change, or unknown.** The plan's `change` lists its `reasons` (two known, different versions; the hook bridge
+to set or clear) and what is `unknown`.
+- When both lists are empty, a run returns `nothing_to_change` and stops nothing. `--restart-anyway` restarts anyway.
+- Unknown is never equality: a version that couldn't be established, or a launcher that couldn't be, makes the restart
+  go ahead.
+
+**Three versions, kept apart.**
+- **Running before:** recorded when OpenRig launched this Claude process. It is never read from a file an update may
+  have replaced since. A seat launched before this version of OpenRig, or by a handover or a pod-less restore, has no
+  record, so this reads unknown and the restart goes ahead.
+- **Target:** the version the seat's installation selects now, read from the file its launcher resolves to. "The
+  installation's launcher" is the native installer's `~/.local/bin/claude`, the npm or Homebrew `bin/claude` link, or
+  a custom wrapper: the one this Claude's launch recorded, else reconstructed from its command line and its own `PATH`
+  (never the daemon's), and labelled as a reconstruction. With no record of its launch, `claude` is looked up on that
+  `PATH` first: a classic launch typed it, and a managed launch looked it up on the `PATH` it gave Claude, so a managed
+  seat running since before OpenRig recorded launches still finds its installation's launcher after an update; a kept
+  pane's relaunch carries the same lookup forward. A record that names no launcher (a launch that ran a file it was
+  given) stays unknown and isn't looked up. A wrapper's own choice of Claude is kept. When only the file Claude runs can be found (no
+  launcher), the relaunch runs that same file, and the plan says an update can't be seen.
+  A custom wrapper's `--version` answer is a prediction of the Claude it will select. It's asked in the seat's
+  environment and folder (the running Claude's, as the OS reads them). When the environment can't be read, the
+  wrapper's selection is unknown, so its answer can't make a restart `nothing_to_change`.
+- **Observed after:** what the replacement's own launch recorded. The target's version is credited to it only when the
+  target was unchanged between reading its version and the launch, and the OS names that file for the replacement.
+  Behind a custom wrapper, it's the version of the file the OS names for the replacement, unchanged since it started;
+  otherwise unknown, never the wrapper's prediction.
+
+**What is kept.** The relaunch resumes the exact conversation ID, never `--continue`, a fork or a fresh start. Claude's
+own rotation of the ID is accepted only when the replacement's own first hook recorded it. The running options are
+kept in order, with the config directory, the folder Claude runs in and a launch wrapper. The hook bridge's hooks
+are replaced with this daemon's, at each event a launch puts them (`SessionStart`, `Stop`, `StopFailure` and
+`UserPromptSubmit`). OpenRig's status line and activity hooks go through the step every launch runs on its settings: an
+earlier launch's collector (throttled or plain, from any install's path) is replaced with this install's, throttled as
+the seat selects now, and a status line of the person's own is kept. A changed throttle alone isn't a reason to
+restart; it applies at the seat's next launch, or with `--restart-anyway`. Unlike a fresh launch, the restart leaves the project's shared
+`.claude/settings.local.json` alone, since the running Claude may still read it and the stop can still be refused. An option that can't be carried is named, never dropped silently. It doesn't choose an account,
+model or permission mode: the relaunch uses the seat's current auth reference, shown in the plan by name, as any OpenRig
+launch does. That may differ from the reference the running Claude started with, which isn't recorded. Native prompts
+are left for the person.
+
+**The stop and the hook fence.**
+- Before stopping Claude, OpenRig clears the seat's hook-bridge arm and fences the seat's bridge and identity
+  recorder.
+- It stops only the verified Claude process and its chain (a launcher above it, a Claude a launcher started below it):
+  TERM to Claude, then KILL to any process of the chain still running after a timeout. Each signal is checked when it
+  is sent: the first only while the pane, its terminal (tmux session and server) and every process of the chain are
+  the ones the plan read; each KILL only while its process is still that process (PID and start time). The result's
+  `stop` says whether it was `graceful` or `forced` (KILL). Then it resumes the exact conversation ID once in the same
+  pane (typed into the pane's shell, or by respawning a pane that ran Claude directly), and doesn't retry.
+- Once the replacement's process (PID and start time) is recorded, only hooks from that process arm, poll, ack or
+  record the session's identity. A hook from the old process, arriving late, is refused. Sends stay typed until the
+  new process's waiter arms.
+- A later launch through OpenRig, fresh or resume, moves the fence to that launch.
+
+**Outcomes.** `restarted` and `nothing_to_change` exit 0. The others exit 1 and are never retried. Each gives a
+recovery command where one applies:
+- `not_started`: nothing was stopped and the original still runs, so there's no recovery command: running one beside it
+  would put a second Claude on the conversation. A signal whose check held but whose command then failed may have reached
+  Claude, so it isn't read as nothing stopped: Claude gets the same exit window as after a signal that went (a wait, never
+  another signal), then the chain is read as after any stop that didn't complete, the pane stays held, and nothing more is
+  sent or resumed. A chain still whole after that window is `not_started`.
+- A stop that ended only part of the chain (a launcher gone, the Claude it started still running), or after which the
+  chain still runs while the pane reads gone or can't be read, is `native_unknown`, with no recovery command:
+  `remainingStep` names the processes still running, to stop before resuming.
+- `incomplete`: it exited, but the resume wasn't proven; the pane may be held for recovery. The pane reads gone only when
+  tmux positively reports its session absent; when tmux doesn't answer, the pane is unknown, stays held, and
+  `remainingStep` says to check it before resuming. When the replacement may be
+  running (it waits at a prompt, or is still starting), there's no recovery command: resolve what the pane shows first.
+- `native_unknown`: what happened couldn't be observed. There's no recovery command when the resume started but the
+  process in the pane couldn't be proven to be the replacement, or when the seat wasn't observed after an error or after
+  the stop: look at the pane (`rig capture <seat>`) first.
+
+After `incomplete`, or `native_unknown` before the replacement's process was recorded, the seat stays fenced until
+OpenRig next launches Claude in it: sends are typed and its session identity isn't recorded. The result's
+`remainingStep` says so. Meanwhile each hook-bridge waiter the seat starts asks to arm for at most two minutes, then
+exits.
+
+If the CLI's wait for the reply times out, it reports `restart_outcome_unknown` (exit 1) and never sends the restart
+again. Run `--plan`: it refuses with `restart_in_progress` while the restart is still running, then shows its result
+as `lastRestart`.
+
+**Refusals, with nothing stopped.** A refusal exits 1, or 2 when tmux or the daemon fails (`tmux_probe_failed`,
+`runtime_adapter_missing`).
+- `plan_required`: a run without a plan's fingerprint (from the API; the CLI shows the plan and sends it).
+- `plan_changed`: the seat changed since its plan was shown; the plan now comes with it.
+- `launch_unreadable`: the running launch couldn't be read or mapped. It's never replaced with today's ordinary launch.
+- `relaunch_unavailable`: the relaunch would start in another folder than the one Claude runs in, or the shell a
+  launch wrapper's relaunch runs in can't be determined.
+- `resume_binding_unverified`: no single Claude process in the pane can be tied to the stored conversation.
+- `pane_unverified`, `pane_shape_unknown`: the pane can't be verified, or isn't one of the two shapes.
+- `restart_in_progress`: another restart ran while this request waited, or one started under this daemon and hasn't
+  finished. A restart left unfinished by an earlier daemon doesn't refuse: the plan shows it as `staleRestart` and the
+  restart goes ahead.
+- `tmux_probe_failed`: tmux couldn't be asked about the pane, or its remain-on-exit setting couldn't be read.
+- `permission_selection_refused`: the seat's saved permission selection can't be applied to the relaunch.
+- `runtime_adapter_missing`: this daemon has no Claude runtime adapter that can restart in place.
+- The same seat checks as a Codex seat's restart, such as `claimed_session` for a seat OpenRig didn't launch.
+
+**`--verify`** re-reads the last restart's evidence; it restarts nothing and writes nothing. It shows:
+- whether its replacement still runs in the pane (`unknown` when the process table or the pane's process can't be read);
+- whether the conversation is the requested one or a proven rotation;
+- whether the replacement's arguments carry each setting it composed;
+- the replacement's recorded version.
+
+It exits 0 only when the replacement still runs on a proven conversation. Process startup isn't proof that each
+setting took effect.
+
+**What it doesn't do.**
+- It doesn't install an update, switch an installation or rewrite a custom launcher.
+- It doesn't move an account: that's `rig provider switch`.
+- Whether a Claude started by hand is adopted depends on how far the restart got. After a restart that recorded its
+  replacement, a Claude later started by hand in the pane, once that replacement is gone, is adopted as the seat's
+  launch. After `incomplete`, or `native_unknown` before the replacement was recorded, running the recovery command
+  by hand doesn't lift the fence; relaunching the seat through OpenRig does.
+- It restarts one seat; there's no `--rig` or `--runtime` sequencing.
+- An npm install of Claude Code 2.1.100 or older runs as `node …/cli.js` and isn't recognised as Claude. Native npm
+  installs (about 2.1.120 and later) are.
+- A native install under `$XDG_DATA_HOME/claude/versions/` isn't recognised as Claude unless a managed launch pinned
+  the file it runs. The restart refuses such a seat with `resume_binding_unverified` and stops nothing. A managed seat
+  whose pinned file is there restarts, but its replacement's hooks aren't tied to it: sends stay typed and its session
+  identity isn't recorded until the seat's next OpenRig launch.
+- A seat with no launch record and no readable environment (no `PATH` to look `claude` up on) refuses with
+  `launch_unreadable` once an update (brew, say) has removed the version it runs, until the seat's next OpenRig launch
+  records its launcher.
+
 ### Choosing the Claude instruction file
 
 OpenRig writes its instructions for Claude Code members into managed blocks in
@@ -1132,14 +1299,14 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `codex_config_profile` | string | no | — | Codex-only native profile passed as `-p <name>`; letters, numbers, `_`, `.`, `-`. Separate from the AgentSpec `profile`. With the normal launch mode, this replaces OpenRig's explicit workspace-write sandbox flag. A full-bypass policy instead emits danger-full-access and omits this profile argument. To keep the profile, put full access in the profile itself, or record a workspace-write or read-only `codex_permissions` envelope, which keeps it. |
 | `codex_permissions` | mapping | no | — | Codex-only sandbox and approval envelope, emitted as explicit flags on every managed launch and resume; see [per-member Codex permissions](#per-member-codex-permissions). |
 | `claude_token` | mapping | no | — | Claude-only `{ label, file }`: the seat's own subscription token file, by absolute path, used from its first launch; see "A seat's own subscription token" under [launch environment](#launch-environment). |
-| `runtime` | string | yes | — | Agent runtime. Current supported values: `claude-code`, `codex`, `pi`, `omp`, `terminal`, `stub`. `stub` is a deterministic test harness, not an agent: a Node runner in the seat's tmux pane goes through the normal launch, skill projection, startup-file and readiness path, follows `<cwd>/.openrig/stub/script.json` when present, and calls no model. See "What a stub can and cannot prove" in `docs/as-built/test-layers.md`. |
+| `runtime` | string | yes | — | Agent runtime. Current supported values: `claude-code`, `codex`, `pi`, `omp`, `omp-tui`, `terminal`, `stub`. `stub` is a deterministic test harness, not an agent: a Node runner in the seat's tmux pane goes through the normal launch, skill projection, startup-file and readiness path, follows `<cwd>/.openrig/stub/script.json` when present, and calls no model. See "What a stub can and cannot prove" in `docs/as-built/test-layers.md`. |
 | `cwd` | string | yes | — | Working directory for the agent. `${project:<id>}/relative/path` (or `${project:<id>}` for its root) resolves against that named project in the workspace catalog, in any rig spec. A missing, ambiguous or malformed project reference reports a preflight error; register or correct the project, or supply `--cwd`. Bundles that carry the named project preview its destination and register it before launch ([member working directories in a carried project](rig-bundle.md#member-working-directories-in-a-carried-project)). A relative path resolves against the rig root (the directory containing the rig spec). If that path exists as written, it is used. Otherwise a leading `~` or `~/` expands to the home directory (`~user` does not) and `$VAR` / `${VAR}` expand from the daemon host's environment; a relative result still resolves against the rig root. A reference to an unset variable stays as written, so the cwd is that literal path and works only if it exists. Use `"."` for the rig root itself. Can be overridden at launch time with `rig up --cwd`. A cwd inside the OpenRig installation fails preflight unless `--cwd` is given. Editing this declaration does not update an existing seat; use [`rig seat set-cwd`](agent-startup-guide.md#change-an-existing-seats-working-directory) to save its future launch directory. |
 | `label` | string | no | — | Human-readable member name. Shown in UI when present. |
 | `model` | string | no | — | Model override. Runtime-specific (e.g., `claude-opus-4-6` for Claude Code). |
 | `effort` | string | no | — | Reasoning effort override, trimmed. Claude gets `--effort`, Codex `-c model_reasoning_effort=…`, Pi `--thinking` (see "Pi" below). A non-string value is ignored with an advisory. |
 | `advisor` | string | no | — | Claude-only Advisor model for this seat. Overrides the AgentSpec profile/default; blank or non-string values are ignored with an advisory. |
 | `claude_mcp` | `none` | no | normal loading | Claude members only. Disable MCP server loading for this agent on every launch and resume. Omit the field to keep Claude's normal configuration; see [Claude MCP loading](#claude-mcp-loading-runtime-claude-code). |
-| `launch_wrapper` | string[] | no | — | Local `pi`, `codex`, `claude-code` and community-harness members; runner presets must declare wrapper support. Literal argument prefix applied to the native executable and its arguments on fresh launch, relaunch, rebuild, resume, fork, restore and handover; `[]` explicitly clears a stored wrapper when re-applying an authored spec, while omitting the key leaves an existing seat's stored choice unchanged. See [Launch wrapper](#launch-wrapper-runtime-pi-and-codex). |
+| `launch_wrapper` | string[] | no | — | Local `pi`, `omp-tui`, `codex`, `claude-code` and community-harness members; runner presets must declare wrapper support. Literal argument prefix applied to the native executable and its arguments on fresh launch, relaunch, rebuild, resume, fork, restore and handover; `[]` explicitly clears a stored wrapper when re-applying an authored spec, while omitting the key leaves an existing seat's stored choice unchanged. See [Launch wrapper](#launch-wrapper-runtime-pi-and-codex). |
 | `process_limits` | map | no | — | Linux/systemd hosts only, opt-in for this seat, each key on its own. `{ tasks_max: N }` (an integer from 1 to 4194304) and `{ memory_max: <size> }` (an integer number of bytes, or `<n>K`, `M`, `G` or `T`, base 1024; a whole number of MiB up to 2^53 − 2^20 bytes) put the seat's own processes in a systemd user scope of their own with `TasksMax=N` and `MemoryMax=<bytes>`; both keys together share that one scope. The other seats, the daemon and the terminal server stay outside it. Applies to the seat's new launches; a fresh launch the host can't cap is not started, and a recovery goes ahead with a warning. Any other key (a CPU limit) is refused. `{}` clears the stored limits when re-applying an authored spec, a mapping replaces them whole, and omitting the key leaves them unchanged. Valid on terminal members too. See [Process limits](#process-limits-linuxsystemd). |
 | `statusline_throttle` | integer | no | — | Claude members only, opt-in. Runs OpenRig's context collector from the status line at most once every N seconds (1 to 120); `0` clears a stored throttle when re-applying an authored spec, while omitting the key leaves it unchanged. Also settable with `rig seat set-statusline-throttle`. See [Status line throttle](#status-line-throttle-runtime-claude-code). |
 | `pool` | map | no | — | Makes this member the model of a seat pool: `{ max: N, … }`. Stored, validated, and acted on by the member's `seat-pool` watchdog job ([Seat pools](seat-pools.md)). Anything wrong inside the block is an advisory and the block is not used; the spec stays valid. `{}` clears a stored block when re-applying an authored spec, while omitting the key leaves it unchanged. A daemon from 0.7.18 or earlier refuses a spec with this key. See [Seat pool](#seat-pool-pool). |
@@ -1347,7 +1514,7 @@ members:
     launch_wrapper: ["launcher", "exec", "--profile", "seat-a", "--"]
 ```
 
-- **Scope and literal argv:** Local `pi`, `codex`, `claude-code` and supported community-harness members support `launch_wrapper`; legacy flat nodes support it only on `pi`, `codex` and `claude-code`. Other runtimes, including the maintained `openshell-claude` environment path, reject it, including `[]`. Community preset capability and execution requirements are defined in the [runner contract](harness-runner-contract.md#2-declare-it-what-the-preset-says-fixed-at-launch). Each fork uses its target member's own selection. Arguments are literal strings without NUL, CR or LF; spaces, quotes, metacharacters and empty non-executable arguments are preserved.
+- **Scope and literal argv:** Local `pi`, `omp-tui`, `codex`, `claude-code` and supported community-harness members support `launch_wrapper`; legacy flat nodes support it only on `pi`, `omp-tui`, `codex` and `claude-code`. Other runtimes, including the maintained `openshell-claude` environment path, reject it, including `[]`. Community preset capability and execution requirements are defined in the [runner contract](harness-runner-contract.md#2-declare-it-what-the-preset-says-fixed-at-launch). Each fork uses its target member's own selection. Arguments are literal strings without NUL, CR or LF; spaces, quotes, metacharacters and empty non-executable arguments are preserved.
 - **Executable resolution:** `launch_wrapper[0]` must be an absolute path or bare command name. Preflight and launch resolve it using the daemon's launch `PATH` and working directory, before adding the seat's `rig` bin directory. Relative paths containing `/`, aliases and functions are unsupported for the wrapper itself.
 - **Native child and `exec` contract:** The wrapper prefixes the resolved Codex entry, prefixes the resolved Pi child executable inside the host runner, or prefixes the real Claude executable and native arguments. Managed Claude applies it after rebuilding the environment; pinned continuations retain their executable. The wrapper must `exec` its child in place, preserving working directory, environment, signals, exit status and TTY stdio (Claude/Codex) or RPC pipes (Pi). Supervising wrappers are unsupported.
 - **Classic Claude lookup:** Wrapped classic launch supports bash, zsh, sh and dash and requires `command -v claude` to resolve to an executable file. OpenRig doesn't look past an alias or function named `claude`, which may carry your settings: the pane prints `OpenRig: claude is a shell function here, and a launch_wrapper needs claude to be an executable file; no agent started.` (or `shell alias`), and the seat's ready check reports that reason with the remedy. Any other lookup failure prints `launch_wrapper unavailable; no agent started.` To keep custom flags or environment, put them in a `#!` script named `claude` on `PATH`; the wrapper runs that script ([#1477](https://github.com/mvschwarz/openrig/issues/1477)).
@@ -1749,9 +1916,51 @@ model's waiting rows to free pool agents, adds agents and drains idle ones. See 
 
 - **State:** Each seat uses `$OPENRIG_HOME/state/omp/<seat>/agent` and `sessions/` instead of your default `~/.omp` profile, and runs with that seat directory as `HOME`. OpenRig does not copy OMP credentials. The runner finds the real `omp` binary before switching `HOME`, so a version-manager shim such as mise on the daemon's `PATH` still works.
 - **Credentials:** Provision each seat separately, or put the provider's key variable in `recovery.provider_auth_env_allowlist` (for example `ANTHROPIC_API_KEY` or `MISTRAL_API_KEY`). The allowlist accepts the key variable of every provider in OpenRig's OMP provider map, from `anthropic` through `litellm`. A seat receives a key only when its `model` is written as `provider/id`, such as `anthropic/claude-sonnet-4-5`. Short names such as `opus` pass no key. A provider whose key is scoped to one endpoint also accepts that endpoint's variable: `anthropic`, `openai` and `litellm` each take their `<PROVIDER>_BASE_URL` — `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `LITELLM_BASE_URL`. The allowlist admits each variable on its own, so an endpoint named without its key is admitted too, which suits a keyless local proxy. The launch gate admits these endpoint names for OMP seats; the match against the seat's declared `provider/id` happens at the OMP child, which forwards a matching endpoint already in the runner's environment just as it forwards a key. OMP also reads the launch directory's `.env`, so use a trusted working directory.
-- **Approval posture:** The default floor is `--approval-mode always-ask`. Because the runner is headless, OMP approval requests are cancelled and the seat stays in needing-attention after the turn ends, until the next agent run starts. A `full_bypass` permission policy selects `--approval-mode yolo`.
+- **Approval posture:** The default floor is `--approval-mode always-ask`. Because the runner is headless, OMP approval requests are cancelled and the seat stays in needing-attention after the turn ends, until the next agent run starts. A `full_bypass` permission policy selects `--approval-mode yolo`. When the RPC runner receives no resolved launch posture, it honors the existing `OPENRIG_YOLO` setting.
 - **Model errors:** Errors are printed in the pane. A completed assistant failure with a numeric `errorStatus` of 408, 429, 500, 502, 503, 504, or 529 returns to idle at terminal `agent_end`, allowing an ordinary retry. Until that terminal boundary it stays in needing-attention. Intermediate `agent_end(isTerminal:false)` events do not release attention. A statusless failed retry summary retains that classification only when its attempt matches an announced retry and its final error exactly matches the latest typed transient assistant failure in that attempt. New assistant/turn boundaries invalidate the previous failure; unmatched summaries remain runtime errors. Rejected prompts, auth/configuration failures, exhausted retries without a typed transient status, and untyped errors (including text such as `529 overloaded`) retain attention until the next agent run starts. The runner does not classify diagnostic text. A transient failure does not clear a denied approval or another unresolved runtime failure in the same turn.
 - **Restore:** OMP creates its session file after the first persisted turn. A new seat with no persisted turn has no resume token, so a restore leaves it awaiting a decision. Start it fresh with `rig seat launch <seat> --fresh --reason "<why>"`, the command `rig start` and `rig up --existing` print for that seat. After that file exists, OpenRig restores that exact session file. After recovering a Pi or OMP seat whose full rig restore ended in `attention_required` or `failed`, run `rig seat clear-attention <seat>`. OpenRig records `operator_recovered` only when the pane owns the expected runner and its live RPC child, a fresh `get_state` response matches the stored session file, and the daemon confirms that identity. It sends no prompt. Missing or mismatched evidence keeps attention and names the failed check. Runners started before this recovery capability was installed need a managed relaunch before they can supply that proof. `rig seat launch --fresh` refuses a managed seat whose pane is still running unless you add `--stop`, which ends what is running there; add it only when you mean to replace that session. A pane that holds only a shell after a failed start (the harness never started, or returned to the shell, and the pane is an idle shell now) is replaced without `--stop`.
+
+### Native Oh My Pi terminal UI (`runtime: omp-tui`)
+
+Set a member’s `runtime` to `omp-tui` to launch the stock `omp` terminal UI. Keep
+`runtime: omp` for the RPC runner, including its run-bound reporting and optional
+input channel. Each choice has its own state directory and resume-token type.
+`omp-tui` arrived in 0.7.28 and hasn't been tested with OMP itself yet, so try it
+on a test rig first.
+
+The TUI loads OpenRig’s seat extension to report readiness, activity, context usage
+and the exact session file. It acknowledges a managed paste in its composer before
+OpenRig sends Enter. If the editor expands tabs or converts line endings to LF,
+the send or startup result reports the change. Approval dialogs appear in the pane. By default the native UI
+uses `always-ask`, including on kernel seats. An explicit `full_bypass` policy selects
+`yolo`. The native UI ignores the ambient `OPENRIG_YOLO` setting. The TUI loads selected native OMP extensions and portable skills at launch.
+If OpenRig cannot read the saved native plugin selection, it keeps the file and
+launches the seat with a warning. It omits those plugin roots for that launch.
+
+Both OMP modes pass an explicit seat effort to the child as `--thinking` on
+launch, runtime switch and resume. This previews a switch to RPC. Use
+`--runtime omp-tui` to preview a switch to the native terminal.
+
+```sh
+rig seat set-runtime editor@team --runtime omp --model openrouter/z-ai/glm-5.3 --effort medium --reason "Review OMP settings" --dry-run
+```
+
+At a native OMP approval menu, this Bash or Zsh command sends one audited Down
+key and leaves the menu open. It moves the highlight without pressing Enter.
+The person at the pane can inspect the choice and decide whether to confirm.
+Access to menu navigation gives a peer no authority to approve a request.
+
+```sh
+rig send editor@team $'\e[B' --dangerously-interact --reason "Inspect the next choice"
+```
+
+`rig ps` shows the model in the current RPC occupant's latest successful
+assistant response, or the current native UI's selected model. A fresh UI can
+report its selection before any provider has answered.
+`rig seat history --rig <rig-id> --node-id <node-id>` also lists recorded OMP session identities
+for inspection, including before a compatible snapshot exists. Recorded
+identities describe the seat's registry entries. A captured resume choice is
+listed separately and requires a compatible snapshot.
 
 ### Terminal Nodes
 
@@ -2188,7 +2397,7 @@ spec can pass `rig spec validate` and then fail at preflight or import. Run
 24. Startup action `idempotent` is a required boolean.
 25. Non-idempotent actions must not include `restore` in `applies_on`.
 26. `applies_on` values must be from: `fresh_start`, `restore`.
-27. `launch_wrapper` is valid on `pi`, `codex`, `claude-code` and supported community-harness members (`[]` included); see the [runner contract](harness-runner-contract.md#2-declare-it-what-the-preset-says-fixed-at-launch) for community capability requirements. It must be an array of strings without NUL/CR/LF, and `launch_wrapper[0]` (when non-empty) must be an absolute path or a bare command name on the daemon `PATH`.
+27. `launch_wrapper` is valid on `pi`, `omp-tui`, `codex`, `claude-code` and supported community-harness members (`[]` included); see the [runner contract](harness-runner-contract.md#2-declare-it-what-the-preset-says-fixed-at-launch) for community capability requirements. It must be an array of strings without NUL/CR/LF, and `launch_wrapper[0]` (when non-empty) must be an absolute path or a bare command name on the daemon `PATH`.
 28. What is inside a member's `pool` block is checked as advisories only, never as errors; see [Seat pool](#seat-pool-pool).
 
 ---

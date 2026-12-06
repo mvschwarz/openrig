@@ -92,12 +92,16 @@ it("reports it through a symlink, whose realpath is the frozen executable", asyn
   const { managed, target } = await prepared(`#!/bin/sh\n${printsHelp}`, true);
   expect(managed.executable).toBe(target);
   expect(managed.executableIsScript).toBe(true);
+  // #3766: the launcher is the `claude` found on the PATH, not the file it resolves to.
+  expect(managed.launcher).toBe(path.join(path.dirname(target), "bin", "claude"));
 });
 
 it.each([false, true])("continues with the recorded executable outside daemon PATH and isolated home=%s", async isolated => {
   const { managed, target, resolver, selectedHome } = await prepared(`#!/bin/sh\n${printsHelp}`, false, true, isolated);
   if (isolated) expect(managed.configDir).toBe(selectedHome);
   expect(managed.executable).toBe(target);
+  // #3766: a selected executable (a kept pane's resolved file) is no launcher.
+  expect(managed.launcher).toBeUndefined();
   expect(managed.command(["--resume", "same-conversation"])).toContain(target);
   await expect(resolver.prepare({ nodeId: "node" }, "auto")).rejects.toThrow("unavailable on the intended PATH");
   writeFileSync(target, `#!/bin/sh\n${printsHelp}\n# changed`);

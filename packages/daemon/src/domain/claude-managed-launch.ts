@@ -328,24 +328,47 @@ export class ClaudeManagedLaunch {
     if (CLAUDE_CONFIG_DIR !== undefined) env.CLAUDE_CONFIG_DIR = configDir;
     if (claudeClassicRendererEnvPrefix(this.rendererEnv)) env.CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN = "1";
     let executable: string | undefined;
+    let launcher: string | undefined;
     const candidates = selectedExecutable ? [selectedExecutable] : search.map(dir => path.join(dir, "claude"));
     for (const candidate of candidates) {
       if (!path.isAbsolute(candidate)) continue;
       try { accessSync(candidate, constants.X_OK); if (!statSync(candidate).isFile()) continue; }
       catch { continue; }
-      executable = realpathSync(candidate); break;
+      // #3766: the launcher is the `claude` found on the PATH. A selected executable (a kept pane's running file, already
+      // resolved) is no launcher: its installation's launcher, if known, comes with the launch from elsewhere.
+      executable = realpathSync(candidate); launcher = selectedExecutable ? undefined : candidate; break;
     }
     if (!executable) throw new Error("Claude managed launch executable is unavailable on the intended PATH; no fallback was selected.");
     const identity = (file: string) => {
       const s = statSync(file);
       return [realpathSync(file), s.dev, s.ino, s.mode, s.size, s.mtimeMs, s.ctimeMs];
     };
-    return Object.freeze({ env: Object.freeze(env), configDir, executable, executableIsScript: fileStartsWithShebang(executable),
+    return Object.freeze({ env: Object.freeze(env), configDir, executable, launcher, executableIsScript: fileStartsWithShebang(executable),
       fileIdentity: Object.freeze(identity(executable)), cwdIdentity: Object.freeze(identity(cwd).slice(0, 3)) });
   }
 
+  private async readPermissionModes(cwd: string, context: ReturnType<ClaudeManagedLaunch["context"]>): Promise<string[] | null> {
+    const help = await new Promise<string>((resolve, reject) => {
+      execFile(context.executable, ["--help"], { cwd, env: context.env, encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 },
+        (error, stdout) => error ? reject(new Error("Claude managed capability query failed; no fallback was selected.")) : resolve(stdout));
+    });
+    return parseClaudePermissionModes(help);
+  }
+
+  /** A switch preview can query the successor's capabilities before a staging pane exists. */
+  async runtimeSwitchPermissionModes(nodeId: string, fromRuntime: string, accountHome?: string | null): Promise<string[] | null> {
+    const before = this.target(nodeId, fromRuntime);
+    const cwd = before.cwd!;
+    const context = () => this.context(cwd, nodeId, accountHome === undefined ? this.accountHome(nodeId) : accountHome);
+    const launch = context();
+    const modes = await this.readPermissionModes(cwd, launch);
+    if (JSON.stringify(this.target(nodeId, fromRuntime)) !== JSON.stringify(before)
+      || JSON.stringify(context()) !== JSON.stringify(launch)) return null;
+    return modes;
+  }
+
   async prepare(request: ClaudeLaunchTarget, mode: string): Promise<{
-    assertCurrent: () => void; command: (args: readonly string[], launchEnv?: Readonly<Record<string, string>>) => string; configDir: string; executable: string; executableIsScript: boolean;
+    assertCurrent: () => void; command: (args: readonly string[], launchEnv?: Readonly<Record<string, string>>) => string; configDir: string; executable: string; launcher?: string; executableIsScript: boolean;
     /** Launch notes for the person, such as a seat token that won't apply. */
     warnings: readonly string[];
     /** The seat's own token step, when it has a reference: a resume reads its record once Claude has started. */
@@ -398,12 +421,9 @@ export class ClaudeManagedLaunch {
         throw new Error("Claude managed launch context changed during capability discovery/input; retry explicitly.");
       }
     };
-    const help = await new Promise<string>((resolve, reject) => {
-      execFile(context.executable, ["--help"], { cwd, env: context.env, encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 },
-        (error, stdout) => error ? reject(new Error("Claude managed capability query failed; no fallback was selected.")) : resolve(stdout));
-    });
+    const modes = await this.readPermissionModes(cwd, context);
     assertCurrent();
-    validateNativePermissionSelection("claude-code", mode, parseClaudePermissionModes(help));
+    validateNativePermissionSelection("claude-code", mode, modes);
     const generation = target.generation ?? before.generation;
     // #3328: the launch dir is the absolute folder this command cds into before Claude starts, whatever the pane holds.
     const identity: Record<string, string> = { OPENRIG_NODE_ID: target.nodeId, OPENRIG_RUNTIME: "claude-code",
@@ -453,7 +473,7 @@ export class ClaudeManagedLaunch {
       ...(target.accountHome !== undefined ? { ref: target.accountHome === null ? target.accountToken : target.accountToken ?? null, required: !!target.accountHome } : {}) });
     const tokenStep = token ? `${token.step} && ` : "";
     const warnings = Object.freeze([...(token?.warnings ?? []), ...(token ? await this.tokenPrecedenceWarnings(target.nodeId, token.ref) : [])]);
-    return Object.freeze({ assertCurrent, warnings, ...(token ? { seatToken: token } : {}), configDir: context.configDir, executable: context.executable, executableIsScript: context.executableIsScript, command: (args: readonly string[], launchEnv: Readonly<Record<string, string>> = {}) => {
+    return Object.freeze({ assertCurrent, warnings, ...(token ? { seatToken: token } : {}), configDir: context.configDir, executable: context.executable, ...(context.launcher ? { launcher: context.launcher } : {}), executableIsScript: context.executableIsScript, command: (args: readonly string[], launchEnv: Readonly<Record<string, string>> = {}) => {
       assertCurrent();
       if (token?.ref.kind === "api-key") this.seatTokenLaunch(target.nodeId, { ref: token.ref, accountHome: target.accountHome });
       const launch = Object.entries(launchEnv).filter(([key]) => !credentialKeys.includes(key)).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);

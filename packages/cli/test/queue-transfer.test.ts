@@ -18,9 +18,14 @@ let home: string;
 let endpoint: string;
 let response: { status: number; body: object };
 let requests: { method?: string; path: string; bearer?: string; body: unknown }[];
+let healthStatus: number;
 const server = createServer(async (req, res) => {
   const path = req.url ?? "";
   res.setHeader("content-type", "application/json");
+  if (path === "/healthz" && healthStatus !== 200) {
+    res.writeHead(healthStatus).end(JSON.stringify({ error: "busy" }));
+    return;
+  }
   if (!path.startsWith("/api/queue-transfer/")) {
     res.end(JSON.stringify({ status: "ok", home, pid: process.pid, hostId: "local-host" }));
     return;
@@ -35,6 +40,7 @@ const server = createServer(async (req, res) => {
 beforeEach(async () => {
   home = mkdtempSync(join(tmpdir(), "queue-transfer-cli-"));
   requests = [];
+  healthStatus = 200;
   response = { status: 200, body: { recorded: true } };
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
@@ -109,6 +115,18 @@ it("relinquish uses the registered bearer and saves the unwrapped receipt", asyn
   expect(requests).toEqual([{ method: "POST", path: "/api/queue-transfer/relinquish", bearer: "Bearer test-remote",
     body: { archiveText: "archive bytes", authorization: { operationId: "op" }, actor: "operator", intervention: "paused" } }]);
   expect(JSON.parse(readFileSync(out, "utf8"))).toEqual({ transferId: "one" });
+});
+
+// #3269, maintainer review 7331158220, item 2: transfer sends no sender, so a host id the CLI can't read never stops it.
+it("relinquish --host goes through when the selected daemon's host id can't be read", async () => {
+  file("hosts.yaml", { hosts: [{ id: "source", transport: "http", url: endpoint, bearer_env: "TEST_TRANSFER_TOKEN" }] });
+  healthStatus = 503;
+  response.body = { receipt: { transferId: "one" }, fenced: ["qitem-a"] };
+  const out = join(home, "receipt.json");
+  const result = await run("relinquish", "--host", "source", "--archive", file("archive.json", "archive bytes"),
+    "--authorization", file("auth.json", { operationId: "op" }), "--actor", "operator", "--intervention", "paused", "--out", out);
+  expect(result.status, result.stderr).toBe(0);
+  expect(requests.map((r) => r.path)).toEqual(["/api/queue-transfer/relinquish"]);
 });
 
 it.each(["activate", "reconcile", "replay", "status"])("%s forwards its input and renders the daemon reply", async verb => {

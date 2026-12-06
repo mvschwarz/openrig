@@ -25,10 +25,11 @@ import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { addHostEntry, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, bearerAuthHeaders, type HostEntry, type HttpHostEntry } from "../host-registry.js";
+import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
+import { headersFileOpenToOthers, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
-import { DaemonClient, operatorAuthHeaders } from "../client.js";
+import { DaemonClient, RemoteOutcomeUnconfirmedError, operatorAuthHeaders, unconfirmedAnswer } from "../client.js";
 import { readOwnHostName, readSelectedHost } from "../host-selection.js";
 import { parseFeedHostSubscriptionKey } from "../config-store.js";
 
@@ -56,7 +57,8 @@ export function resolvePairTimeoutMs(raw: string | undefined): number {
 // rig host doctor — stepwise, honest, three-valued (FR-1 + FR-2).
 // ---------------------------------------------------------------------------
 
-export type CheckStatus = "pass" | "fail" | "unknown";
+/** "warn": said, never a failure (it doesn't set the exit code). */
+export type CheckStatus = "pass" | "fail" | "unknown" | "warn";
 
 export interface CheckRow {
   step: string;
@@ -68,7 +70,8 @@ export interface CheckRow {
 
 export interface DoctorDeps {
   run: (host: HostEntry, argv: readonly string[]) => Promise<CrossHostResult>;
-  httpGet: (url: string, headers?: Record<string, string>) => Promise<{ status: number; body: string }>;
+  /** `redirect: "manual"` returns a 3xx as its status, not followed (a host with extra headers). */
+  httpGet: (url: string, headers?: Record<string, string>, redirect?: "manual") => Promise<{ status: number; body: string }>;
   /** OPR.0.4.6.MH1 FR-6: bounded JSON POST for the pair handshake.
    *  Optional so existing DoctorDeps fixtures keep compiling; the pair
    *  verb falls back to plain fetch when absent. */
@@ -84,6 +87,41 @@ export interface DoctorDeps {
   replyRoute?: (hostId: string) => HostEntry | null;
   /** The self-id learned for a registry alias, if any. */
   learnedHostId?: (alias: string) => string | null;
+  /** #4345: how many rows this host still has staged for a pull receiver, null when that can't be read. `host edit` counts
+   *  them when an edit ends pull delivery. Optional like the others: absent reads this home's own daemon. */
+  stagedRowsFor?: (receiver: string) => Promise<number | null>;
+}
+
+/** #4345: the rows still awaiting a pull by `receiver` on this host, from this home's own daemon (never another
+ *  instance's). Null when the daemon can't be read: the caller says so and goes on. The listing is read unfiltered: once
+ *  an edit ends pull delivery, a listing `--for` that entry answers pull_receiver_unknown. */
+const PAGE_LIMIT = 1000;
+export async function stagedRowsFromDaemon(receiver: string, client?: Pick<DaemonClient, "isLocalInstance" | "get">): Promise<number | null> {
+  try {
+    // Built here, so a config the client can't read leaves the count unknown, not the applied edit unreported.
+    client ??= new DaemonClient();
+    if (!(await client.isLocalInstance())) return null;
+    let count = 0;
+    let after: string | undefined;
+    for (let page = 0; page < 100; page++) {
+      const params = new URLSearchParams({ state: "awaiting-pull", limit: String(PAGE_LIMIT) });
+      if (after) params.set("after", after);
+      const res = await client.get<{ items?: Array<{ receiver?: string }>; nextAfter?: string | null }>(`/api/queue/pull/staged?${params.toString()}`);
+      if (res.status !== 200 || !Array.isArray(res.data?.items)) return null;
+      // A row or cursor this can't read leaves the count unknown: a partial total would pass for a complete one, and so would a
+      // full page that names no cursor (the listing always names the last item of a page at its limit), or an empty one.
+      if (res.data.items.some((i) => !i || typeof i !== "object" || typeof i.receiver !== "string")) return null;
+      count += res.data.items.filter((i) => i.receiver === receiver).length;
+      const next = res.data.nextAfter;
+      // The daemon trims the cursor it is given, so one that is blank after trimming reads the first page again.
+      if (typeof next === "string" ? next.trim() === "" : next !== null && next !== undefined) return null;
+      if (next === null || next === undefined) return res.data.items.length >= PAGE_LIMIT ? null : count;
+      after = next.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /** Where `rig send` takes a target ending `@<hostId>`: registry id, then a declared hostId, then the
@@ -141,9 +179,15 @@ function tailscaleRunSshFromPrefs(text: string): boolean | undefined {
 function defaultDoctorDeps(): DoctorDeps {
   return {
     run: (host, argv) => runCrossHostCommand(host, argv),
-    httpGet: async (url, headers) => {
-      const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
-      return { status: res.status, body: await res.text() };
+    httpGet: async (url, headers, redirect) => {
+      const res = await fetch(url, { headers, ...(redirect ? { redirect } : {}), signal: AbortSignal.timeout(10_000) });
+      const body = await res.text();
+      // A 202 unconfirmed (a relay whose channel dropped in flight) is no answer: thrown like the remote client's, never a pass.
+      if (res.status === 202) {
+        let parsed: unknown = null; try { parsed = JSON.parse(body); } catch { /* not JSON */ }
+        if (unconfirmedAnswer(res.status, parsed)) throw new RemoteOutcomeUnconfirmedError(parsed);
+      }
+      return { status: res.status, body };
     },
     httpPost: async (url, body) => {
       const res = await fetch(url, {
@@ -281,8 +325,23 @@ export async function doctorLegs(host: HostEntry, deps: DoctorDeps): Promise<Che
     rows.push({ step: "transport-reachability", status: "fail", detail: bearer.error, fix: "set the bearer env var / file the registry entry points at (pointer names: rig host list)" });
     return rows;
   }
+  const sent = hostRequestHeaders(host as HttpHostEntry);
+  const headersFile = (host as HttpHostEntry).headers_file;
+  if (!sent.ok) {
+    rows.push({ step: "headers-file", status: "fail", detail: sent.error, fix: `make ${headersFile} hold one Name: value line per header, readable by this user` });
+    return rows;
+  }
+  // The file holds credentials; a mode other users can read is said, never refused.
+  if (headersFile && headersFileOpenToOthers(headersFile)) {
+    rows.push({ step: "headers-file", status: "warn", detail: `${headersFile} can be read by other users of this machine`, fix: `chmod 600 ${headersFile}` });
+  }
+  const redirect = sent.extra ? "manual" as const : undefined;
   try {
-    const health = await deps.httpGet(`${(host as HttpHostEntry).url}/healthz`, bearerAuthHeaders(bearer.token));
+    const health = await deps.httpGet(`${(host as HttpHostEntry).url}/healthz`, sent.headers, redirect);
+    if (redirect && health.status >= 300 && health.status < 400) {
+      rows.push({ step: "transport-reachability", status: "fail", detail: `healthz ${redirectNotFollowed(health.status)}`, fix: "the host's extra headers weren't accepted where they were sent (an access gateway redirects to its login page) — check the headers file's values" });
+      return rows;
+    }
     if (health.status === 401 || health.status === 403) {
       rows.push(bearer.token
         ? { step: "transport-reachability", status: "fail", detail: `daemon reachable but rejected the bearer (HTTP ${health.status})`, fix: "registry is reachable but the token is wrong — rotate/set the bearer the entry points at" }
@@ -344,7 +403,7 @@ export async function doctorLegs(host: HostEntry, deps: DoctorDeps): Promise<Che
     fix: "verify via an ssh-transport entry for this host, or on the host directly: rig --version",
   });
   try {
-    const ps = await deps.httpGet(`${(host as HttpHostEntry).url}/api/ps`, bearerAuthHeaders(bearer.token));
+    const ps = await deps.httpGet(`${(host as HttpHostEntry).url}/api/ps`, sent.headers, redirect);
     rows.push(ps.status >= 200 && ps.status < 300
       ? { step: "remote-identity", status: "pass", detail: bearer.token ? "authenticated daemon API answers (/api/ps)" : "daemon API answers (/api/ps; anonymous — no bearer configured)" }
       : { step: "remote-identity", status: "fail", detail: `/api/ps returned HTTP ${ps.status}`, fix: "daemon healthz is up but the API is unhealthy — check remote daemon logs" });
@@ -529,15 +588,29 @@ function renderRows(rows: CheckRow[], json: boolean | undefined): void {
     console.log(JSON.stringify(rows));
     return;
   }
-  const glyph = { pass: "✓", fail: "✗", unknown: "?" } as const;
+  const glyph = { pass: "✓", fail: "✗", unknown: "?", warn: "!" } as const;
   for (const r of rows) {
     console.log(`${glyph[r.status]} ${r.step}: ${r.detail}${r.fix ? `\n    fix: ${r.fix}` : ""}`);
   }
 }
 
-function authPointer(h: HostEntry): string {
+function authPointer(h: HostEntry | ReverseHostEntry): string {
   if (h.transport === "ssh") return "ssh-key";
   return h.bearer_env ? `env:${h.bearer_env}` : h.bearer_file ? `file:${h.bearer_file}` : "—";
+}
+
+/** The entry's kind as list and the write verbs print it: its transport, or `pull` for a pull receiver (#3269). */
+function entryKind(e: RegistryEntry): string {
+  return isPullReceiverEntry(e) ? "pull" : e.transport;
+}
+
+/** The TRANSPORT cell of `rig host ls`: the transport, plus the #3269 queue-by-pull settings when set. */
+function transportCell(h: HostEntry): string {
+  const queue = [
+    ...(h.queue_delivery === "pull" ? ["queue: pull"] : []),
+    ...(h.transport === "ssh" && h.queue_pull ? [`pulls queue${h.queue_pull_as ? ` as ${h.queue_pull_as}` : ""}`] : []),
+  ];
+  return queue.length > 0 ? `${h.transport} (${queue.join(", ")})` : h.transport;
 }
 
 function printHostNextSteps(host: HostEntry): void {
@@ -563,22 +636,44 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .command("add")
     .description("Add a host entry (validated with the registry loader's own rules)")
     .requiredOption("--id <id>", "Unique host id")
-    .requiredOption("--transport <transport>", "ssh or http")
+    .option("--host-id <hostId>", "Declared self id of a pull receiver (with no transport)")
+    .option("--transport <transport>", "ssh or http (required, unless --queue-delivery pull adds a pull receiver)")
     .option("--target <target>", "SSH target (DNS name, ssh-config alias, or IP) — ssh transport")
     .option("--user <user>", "SSH user — ssh transport")
     .option("--url <url>", "Remote daemon base URL — http transport")
     .option("--bearer-env <name>", "Env var NAME holding the bearer token — http transport (optional pointer, never a value; omit both bearer flags for a tokenless daemon). The default scoped launch filters bearer variables named by a readable, parseable hosts.yaml; for a seat that runs cross-host commands, use --bearer-file with a file the sending process can read.")
     .option("--bearer-file <path>", "File PATH holding the bearer token — http transport (optional pointer, never a value; at most one bearer flag)")
+    .option("--headers-file <path>", "File PATH of extra request headers for this host only, one Name: value per line (an access gateway's service token, for example) — http transport. Keep it 0600; its values are sent to this host's URL only, and a redirect isn't followed")
+    .option("--queue-delivery <mode>", "pull: this host's queue rows are staged here for it to pull, never pushed. With no --transport, adds a pull receiver (no address)")
+    .option("--queue-pull", "ssh transport: rig queue pull on this machine pulls the queue rows that host staged for it")
+    .option("--queue-pull-as <name>", "ssh transport, with --queue-pull: the receiver name to pull as on that host (default: this host's self id)")
     .option("--notes <text>", "Free-form operator note")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action((opts: { id: string; transport: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; notes?: string; json?: boolean }) => {
-      const rawEntry: Record<string, unknown> = { id: opts.id, transport: opts.transport };
+    .action((opts: { id: string; hostId?: string; transport?: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
+      // A pull receiver (#3269) has no transport: it is never called. Every other entry still needs one.
+      if (opts.transport === undefined && opts.queueDelivery !== "pull") {
+        console.error("--transport <ssh|http> is required, or pass --queue-delivery pull with no --transport to add a pull receiver");
+        process.exitCode = 1;
+        return;
+      }
+      if (opts.hostId !== undefined && opts.transport !== undefined) {
+        console.error("--host-id is for a pull receiver (pass --queue-delivery pull with no --transport)");
+        process.exitCode = 1;
+        return;
+      }
+      const rawEntry: Record<string, unknown> = { id: opts.id };
+      if (opts.hostId !== undefined) rawEntry["hostId"] = opts.hostId;
+      if (opts.transport !== undefined) rawEntry["transport"] = opts.transport;
       if (opts.target !== undefined) rawEntry["target"] = opts.target;
       if (opts.user !== undefined) rawEntry["user"] = opts.user;
       if (opts.url !== undefined) rawEntry["url"] = opts.url;
       if (opts.bearerEnv !== undefined) rawEntry["bearer_env"] = opts.bearerEnv;
       if (opts.bearerFile !== undefined) rawEntry["bearer_file"] = opts.bearerFile;
+      if (opts.headersFile !== undefined) rawEntry["headers_file"] = opts.headersFile;
+      if (opts.queueDelivery !== undefined) rawEntry["queue_delivery"] = opts.queueDelivery;
+      if (opts.queuePull) rawEntry["queue_pull"] = true;
+      if (opts.queuePullAs !== undefined) rawEntry["queue_pull_as"] = opts.queuePullAs;
       if (opts.notes !== undefined) rawEntry["notes"] = opts.notes;
 
       const res = addHostEntry(rawEntry);
@@ -591,8 +686,13 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         console.log(JSON.stringify({ ok: true, path: res.path, entry: res.entry }));
         return;
       }
+      if (isPullReceiverEntry(res.entry)) {
+        console.log(`Added pull receiver '${res.entry.id}' to ${res.path}`);
+        console.log(`Queue rows for '${res.entry.id}' wait here until that host pulls them (rig queue pull).`);
+        return;
+      }
       console.log(`Added host '${res.entry.id}' (${res.entry.transport}) to ${res.path}`);
-      printHostNextSteps(res.entry);
+      if (!isReverseEntry(res.entry)) printHostNextSteps(res.entry);
     });
 
   cmd
@@ -697,17 +797,29 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .command("edit")
     .description("Edit a host entry (id and transport stay fixed; an empty string clears an optional field)")
     .argument("<id>", "A registered host id")
+    .option("--host-id <hostId>", "Declared self id of a pull receiver (empty string clears the value)")
     .option("--target <target>", "SSH target — ssh transport")
     .option("--user <user>", "SSH user — ssh transport (empty string clears the value)")
     .option("--url <url>", "Remote daemon base URL — http transport")
+    .option("--headers-file <path>", "File PATH of extra request headers for this host only, one Name: value per line — http transport (empty string clears the value)")
+    .option("--queue-delivery <mode>", "pull: stage this host's queue rows here for it to pull (ssh or http transport; empty string clears the value)")
+    .option("--queue-pull", "Pull the queue rows that host stages for this one (ssh transport)")
+    .option("--no-queue-pull", "Stop pulling from that host (clears queue_pull; clear --queue-pull-as with it)")
+    .option("--queue-pull-as <name>", "Receiver name to pull as on that host (ssh transport, with queue_pull; empty string clears the value)")
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action((id: string, opts: { target?: string; user?: string; url?: string; notes?: string; json?: boolean }) => {
+    .action(async (id: string, opts: { hostId?: string; target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
       const changes: Record<string, unknown> = {};
+      if (opts.hostId !== undefined) changes["hostId"] = opts.hostId;
       if (opts.target !== undefined) changes["target"] = opts.target;
       if (opts.user !== undefined) changes["user"] = opts.user;
       if (opts.url !== undefined) changes["url"] = opts.url;
+      if (opts.headersFile !== undefined) changes["headers_file"] = opts.headersFile;
+      if (opts.queueDelivery !== undefined) changes["queue_delivery"] = opts.queueDelivery;
+      // --no-queue-pull clears the key, the way an empty string clears a text field.
+      if (opts.queuePull !== undefined) changes["queue_pull"] = opts.queuePull ? true : "";
+      if (opts.queuePullAs !== undefined) changes["queue_pull_as"] = opts.queuePullAs;
       if (opts.notes !== undefined) changes["notes"] = opts.notes;
 
       const res = updateHostEntry(id.trim(), changes);
@@ -717,13 +829,23 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         return;
       }
       const wasSelected = readSelectedHost() === res.entry.id;
+      // #4345: an edit that ends pull delivery leaves the rows staged for that receiver where they are, and they stop
+      // listing until it is set again. A warning only: the edit has happened, and a failed count read doesn't undo it.
+      const endedPull = (res.previous as HostEntry).queue_delivery === "pull" && (res.entry as HostEntry).queue_delivery !== "pull";
+      const stagedRows = endedPull ? await (doctorDepsOverride?.stagedRowsFor ?? stagedRowsFromDaemon)(res.entry.id) : undefined;
+      const pullWarning = stagedRows === undefined ? undefined
+        : stagedRows === null
+          ? `couldn't check whether rows are still staged for '${res.entry.id}'; any that are stay staged here, and its pull fails until you run: rig host edit ${res.entry.id} --queue-delivery pull`
+          : stagedRows > 0
+            ? `${stagedRows} staged ${stagedRows === 1 ? "row still waits" : "rows still wait"} for '${res.entry.id}' to pull. ${stagedRows === 1 ? "It stays" : "They stay"} staged here, and its pull fails until you run: rig host edit ${res.entry.id} --queue-delivery pull`
+            : undefined;
       if (opts.json) {
-        console.log(JSON.stringify({ ok: true, path: res.path, entry: res.entry, wasSelected }));
+        console.log(JSON.stringify({ ok: true, path: res.path, entry: res.entry, wasSelected, ...(stagedRows === undefined ? {} : { stagedRows }), ...(pullWarning ? { warning: pullWarning } : {}) }));
         return;
       }
-      console.log(`Updated host '${res.entry.id}' (${res.entry.transport}) at ${res.path}`);
+      console.log(`Updated host '${res.entry.id}' (${entryKind(res.entry)}) at ${res.path}`);
       for (const key of Object.keys(changes) as string[]) {
-        const rec = (e: HostEntry) => e as unknown as Record<string, unknown>;
+        const rec = (e: RegistryEntry) => e as unknown as Record<string, unknown>;
         const before = rec(res.previous)[key];
         const after = rec(res.entry)[key];
         if (before !== after) {
@@ -731,6 +853,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         }
       }
       if (wasSelected) console.log(`note: '${res.entry.id}' is the selected host — it was edited in place and the selection still points at it.`);
+      if (pullWarning) console.log(`warning: ${pullWarning}`);
     });
 
   cmd
@@ -751,7 +874,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         console.log(JSON.stringify({ ok: true, path: res.path, entry: res.entry, wasSelected }));
         return;
       }
-      console.log(`Removed host '${res.entry.id}' (${res.entry.transport}) from ${res.path}`);
+      console.log(`Removed host '${res.entry.id}' (${entryKind(res.entry)}) from ${res.path}`);
       if (wasSelected) console.log(`note: '${res.entry.id}' was the selected host — the selection still points at '${res.entry.id}' and was NOT changed. Pick another: rig host select <id>`);
     });
 
@@ -793,7 +916,8 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       const tokenPath = join(secretsDir, `host-${id}.token`);
       {
         const registryPath = defaultHostRegistryPath();
-        let existing: HostEntry[] = [];
+        // #3269: every entry, pull receivers too, so an id a pull receiver holds fails here and not after the approval.
+        let existing: RegistryEntry[] = [];
         if (existsSync(registryPath)) {
           const loaded = loadHostRegistry(registryPath);
           if (!loaded.ok) {
@@ -801,7 +925,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
             process.exitCode = 1;
             return;
           }
-          existing = loaded.registry.hosts;
+          existing = allRegistryEntries(loaded.registry);
         }
         const preflight = validateHostRegistry(
           { hosts: [...existing, { id, transport: "http", url: targetBase, bearer_file: tokenPath }] },
@@ -939,7 +1063,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         return;
       }
       console.log(`Paired. Host '${id}' registered (${targetBase}, bearer_file ${tokenPath}).`);
-      printHostNextSteps(added.entry);
+      if (!isPullReceiverEntry(added.entry) && !isReverseEntry(added.entry)) printHostNextSteps(added.entry);
     });
 
   // The explicit decision on a pairing request made to THIS host: run by the agent that reads the person's answer, or by
@@ -1012,6 +1136,11 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       const statuses = await Promise.all(
         loaded.registry.hosts.map((h) => probeHostStatus(h, probeDeps.tcpProbe)),
       );
+      // #3269: pull receivers list after the transport entries. They have no address, so they are never probed.
+      const pullReceivers = loaded.registry.pullReceivers ?? [];
+      // Machines that dial in list after the transport entries too. They have no address here, so they are never probed: every
+      // --host verb reaches one through this daemon's relay.
+      const reverseHosts = loaded.registry.reverseHosts ?? [];
       if (opts.json) {
         // Entries as validated: bearer fields are NAMES by construction.
         // ADDITIVE ONLY (the shipped bare-array shape is a contract —
@@ -1022,18 +1151,25 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         // "never learned this peer's identity" indistinguishable from a consumer that forgot to
         // look. Emit it explicitly as null so unbound is a value, not an absence. `learnedHostId`
         // (the Source-1 sidecar binding) and `idChanged` (a recorded contradiction) are additive keys.
+        // A pull receiver row reads `transport: "pull"` and `status: "pull"`: no transport, never probed.
         const jsonBindings = loadHostBindings().bindings;
-        console.log(JSON.stringify(loaded.registry.hosts.map((h, i) => ({
+        const rows: Array<{ entry: RegistryEntry; transport: string; status: string }> = [
+          ...loaded.registry.hosts.map((h, i) => ({ entry: h as RegistryEntry, transport: h.transport, status: statuses[i]! })),
+          ...pullReceivers.map((p) => ({ entry: p as RegistryEntry, transport: "pull", status: "pull" })),
+          ...reverseHosts.map((r) => ({ entry: r as RegistryEntry, transport: "reverse", status: "reverse" })),
+        ];
+        console.log(JSON.stringify(rows.map(({ entry: h, transport, status }) => ({
           ...h,
+          transport,
           hostId: h.hostId ?? null,
           learnedHostId: jsonBindings[h.id]?.hostId ?? null,
           idChanged: Boolean(jsonBindings[h.id]?.conflict),
           selected: h.id === selected,
-          status: statuses[i],
+          status,
         }))));
         return;
       }
-      if (loaded.registry.hosts.length === 0) {
+      if (loaded.registry.hosts.length === 0 && pullReceivers.length === 0 && reverseHosts.length === 0) {
         console.log(`No hosts registered in ${registryPath}. Pair one from a single address: rig host pair <url> (advanced/manual path: rig host add --id <id> --transport <ssh|http> ...)`);
         return;
       }
@@ -1048,9 +1184,18 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       }
       const pad = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s.padEnd(n));
       const bindings = loadHostBindings().bindings;
-      console.log(`${pad("", 2)}${pad("ID", 20)} ${pad("HOST-ID", 18)} ${pad("TRANSPORT", 10)} ${pad("TARGET", 30)} ${pad("STATUS", 12)} ${pad("AUTH", 24)} NOTES`);
-      for (let i = 0; i < loaded.registry.hosts.length; i++) {
-        const h = loaded.registry.hosts[i]!;
+      // #3269: the TRANSPORT column widens only when a queue-by-pull setting makes a cell longer, so a
+      // registry without them prints exactly as before.
+      const transportCells = loaded.registry.hosts.map(transportCell);
+      const transportWidth = Math.max(10, ...transportCells.map((c) => c.length + 1));
+      const tableRows = [
+        ...loaded.registry.hosts.map((h, i) => ({ entry: h as RegistryEntry, transport: transportCells[i]!, target: hostDisplayTarget(h), status: statuses[i]!, auth: authPointer(h) })),
+        ...pullReceivers.map((p) => ({ entry: p as RegistryEntry, transport: "pull", target: "-", status: "pull", auth: "-" })),
+        ...reverseHosts.map((r) => ({ entry: r as RegistryEntry, transport: "reverse", target: "(dials in)", status: "reverse", auth: authPointer(r) })),
+      ];
+      console.log(`${pad("", 2)}${pad("ID", 20)} ${pad("HOST-ID", 18)} ${pad("TRANSPORT", transportWidth)} ${pad("TARGET", 30)} ${pad("STATUS", 12)} ${pad("AUTH", 24)} NOTES`);
+      for (const row of tableRows) {
+        const h = row.entry;
         const marker = h.id === selected ? "* " : "  ";
         // "unbound" is the whole point of the column: an operator can SEE which entries have never
         // learned their peer's self-id, instead of finding out when a cross-machine message fails.
@@ -1059,9 +1204,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         const binding = bindings[h.id];
         const effectiveId = h.hostId ?? binding?.hostId ?? "unbound";
         const cell = binding?.conflict ? `${effectiveId} id-changed!` : effectiveId;
-        console.log(`${marker}${pad(h.id, 20)} ${pad(cell, 18)} ${pad(h.transport, 10)} ${pad(hostDisplayTarget(h), 30)} ${pad(statuses[i]!, 12)} ${pad(authPointer(h), 24)} ${h.notes ?? "—"}`);
+        console.log(`${marker}${pad(h.id, 20)} ${pad(cell, 18)} ${pad(row.transport, transportWidth)} ${pad(row.target, 30)} ${pad(row.status, 12)} ${pad(row.auth, 24)} ${h.notes ?? "—"}`);
       }
-      for (const h of loaded.registry.hosts) {
+      for (const { entry: h } of tableRows) {
         const binding = bindings[h.id];
         if (binding?.conflict) console.log(`\n! ${describeBindingConflict(h.id, binding)}`);
       }

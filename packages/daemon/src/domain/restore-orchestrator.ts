@@ -5,7 +5,7 @@ import { automaticRestoreOverrides, type AutomaticSeatReplacement } from "./exis
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 import { leftAttachedReason, restorePermissionSeat } from "./restore-plan-preview.js";
 import { planRestorePermission, type RestorePermissionPreview } from "./permission-account.js";
-import { assessSnapshotCurrentOccupants, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
+import { assessSnapshotCurrentOccupants, followCurrentSeatSession, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
 import { nonInterruptiveNotice, nonInterruptiveSummary } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { effortPrecedence, readSeatEffort, type LaunchEffortSelection } from "./seat-effort.js";
@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { folderPresent, insideMissingFolder } from "./cwd-resolution.js";
-import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, ensureSeatSkillPlugin, followSeatSkills, hasFollowingSeatSkills, hasSeatSkillRecords, rehydrateSeatSkills, seatSkillPaths, seatSkillPathsForNode, seatCatalogKeptNote, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillRehydration, type SeatSkillSelection, writeSeatSkillRouter, seatRouterKeptNote } from "./seat-skill-storage.js";
+import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, ensureSeatSkillPlugin, followSeatSkills, hasFollowingSeatSkills, hasSeatSkillRecords, rehydrateSeatSkills, seatSkillPaths, seatSkillPathsForNode, seatCatalogKeptNote, seatSkillRejectionNotes, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillRehydration, type SeatSkillSelection, writeSeatSkillRouter, seatRouterKeptNote } from "./seat-skill-storage.js";
 import type Database from "better-sqlite3";
 import { NativePermissionStore } from "./native-permission-store.js";
 import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
@@ -23,7 +23,7 @@ import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import { resolvePersistedRestorePosture } from "./permission-policy/persisted-restore-posture.js";
 import { claudeResumeRotation, type SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
-import type { SnapshotRepository } from "./snapshot-repository.js";
+import { carriesDownSeatResumeSources, type SnapshotRepository } from "./snapshot-repository.js";
 import type { SnapshotCapture } from "./snapshot-capture.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
 import { NO_TERMINAL_LAUNCH_CODES, NOTHING_STOPPED_LAUNCH_CODES, type NodeLauncher } from "./node-launcher.js";
@@ -33,11 +33,15 @@ import type { CodexResumeAdapter } from "../adapters/codex-resume.js";
 import { seatRuntimeHome } from "./seat-runtime-home.js";
 import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
 import type { PiResumeAdapter } from "../adapters/pi-resume.js";
+import type { OmpTuiResumeAdapter } from "../adapters/omp-tui-resume.js";
 import type { OmpResumeAdapter } from "../adapters/omp-resume.js";
 import type { TranscriptStore } from "./transcript-store.js";
 import { assessNativeResumeProbe } from "./native-resume-probe.js";
 import { resumeProbeEvidence, type NativeResumeProbeEvidence } from "./native-resume-probe-evidence.js";
-import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyPaneIdleShell, type ClaudeLaunchedProcess } from "./native-process-lineage.js";
+import { isVersionFile, resolveClaudeLauncher } from "./claude-launch-record.js";
+import { readNativeProcessLaunch } from "./native-process-arguments.js";
+import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessRow } from "./native-process-lineage.js";
+import type { NodeBinding } from "./runtime-adapter.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, withContextEntryFloor } from "./builtin-startup-files.js";
 import { absentGuidanceBlocks, applySeatSkillsLineRule, seatGuidance, restoreMissingGuidance, missingGuidanceBlocks, guidanceFileSharedByLink, lstatLinkInfo } from "./restore-guidance.js";
@@ -126,7 +130,8 @@ import { seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { pluginPathsOf } from "./claude-core-plugin-env.js";
 import { seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode, type SeatLaunchAdditions } from "./seat-launch-additions.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
-import { SeatPoolSlotsRepository } from "./seat-pool-slots.js";
+import { readRestorePoolState } from "./seat-pool-slots.js";
+import { stopBeforeStart } from "./seat-stop-before-start.js";
 export { resolveActiveSnapshotSession } from "./active-occupant.js";
 export type { ActiveSnapshotSessionResolution } from "./active-occupant.js";
 
@@ -240,6 +245,8 @@ export function snapshotLaunchOutcome(data: SnapshotData, nodeId: string, runtim
  *  started was stopped (tmux confirmed it) and the seat's prior state was put back. `unconfirmed`: the name of a shell
  *  whose stop tmux didn't confirm, left in place with its session record and binding. */
 type ShutdownRollback = { compensated: boolean; unconfirmed?: string };
+/** A seat's session as it was before a launch changed it, so a launch that doesn't go ahead can put it back exactly. */
+type PriorSession = { id: string; status: string; endedAt: string | null };
 
 export interface NarrowLaunchResult {
   ok: boolean;
@@ -281,9 +288,12 @@ export interface RestoreOrchestratorDeps {
    *  resume without the adapter falls through to the honest no-adapter error. */
   piResume?: PiResumeAdapter;
   ompResume?: OmpResumeAdapter;
+  ompTuiResume?: OmpTuiResumeAdapter;
   transcriptStore?: TranscriptStore;
   serviceOrchestrator?: import("./service-orchestrator.js").ServiceOrchestrator;
   listProcesses?: () => Promise<Array<{ pid: number; ppid: number; command: string }>>;
+  /** The OS's file for each process (default: read from the OS). A process listing doesn't always name it. */
+  readExecutablePaths?: (pids: number[]) => Promise<Map<number, string>>;
   /** The pool's already-issued calls after rig down, before restore takes lifecycle leases. No new stop is issued. */
   awaitSeatPoolSettlements?: (rigId: string) => Promise<void>;
   /** Rebuild a deliberate fresh pod-aware launch from its persisted recipe (in `opts.cwdOverride` when this run has one).
@@ -305,6 +315,8 @@ export interface RestoreOrchestratorDeps {
     error?: string;
     warnings?: string[];
     processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
+    /** #4475: startup's own final seat-catalog scan ran in this launch, so its rejection notes are in `warnings`. */
+    seatCatalogScanned?: true;
   }>;
   /** Return whether a persisted fresh launch can be attempted without discarding the current pane. */
   freshLaunchAvailable?: (rigId: string, nodeId: string) => boolean;
@@ -337,6 +349,13 @@ function checkpointFileName(sessionName: string): string {
   return `.rigged-checkpoint-${sessionName.replace(/[^A-Za-z0-9._@-]/g, "-")}-${digest}.md`;
 }
 
+/** #4475 r2: startup's own final catalog scan ran and named each file once, so the early scan's notes, exactly as added
+ *  to `warnings`, go. When it didn't run, they stand. */
+function dropEarlyCatalogRejections(warnings: string[] | undefined, early: string[] | undefined, scanned: boolean | undefined): void {
+  if (!scanned || !early?.length || !warnings) return;
+  for (const note of early) { const at = warnings.indexOf(note); if (at >= 0) warnings.splice(at, 1); }
+}
+
 export class RestoreOrchestrator {
   readonly db: Database.Database;
   private activeRestores = new Set<string>();
@@ -353,10 +372,12 @@ export class RestoreOrchestrator {
   private claudeResume: ClaudeResumeAdapter;
   private codexResume: CodexResumeAdapter;
   private piResume: PiResumeAdapter | null;
+  private ompTuiResume: OmpTuiResumeAdapter | null;
   private ompResume: OmpResumeAdapter | null;
   private transcriptStore: TranscriptStore | null;
   private serviceOrchestrator: import("./service-orchestrator.js").ServiceOrchestrator | null;
   private listProcesses: (() => Promise<Array<{ pid: number; ppid: number; command: string }>>) | undefined;
+  private readExecutablePaths: (pids: number[]) => Promise<Map<number, string>>;
   private freshLaunch: RestoreOrchestratorDeps["freshLaunch"];
   private freshLaunchAvailable: RestoreOrchestratorDeps["freshLaunchAvailable"];
   private seatSkillSelection: RestoreOrchestratorDeps["seatSkillSelection"];
@@ -403,10 +424,12 @@ export class RestoreOrchestrator {
     this.claudeResume = deps.claudeResume;
     this.codexResume = deps.codexResume;
     this.piResume = deps.piResume ?? null;
+    this.ompTuiResume = deps.ompTuiResume ?? null;
     this.ompResume = deps.ompResume ?? null;
     this.transcriptStore = deps.transcriptStore ?? null;
     this.serviceOrchestrator = deps.serviceOrchestrator ?? null;
     this.listProcesses = deps.listProcesses;
+    this.readExecutablePaths = deps.readExecutablePaths ?? readNativeExecutablePaths;
     this.freshLaunch = deps.freshLaunch;
     this.freshLaunchAvailable = deps.freshLaunchAvailable;
     this.seatSkillSelection = deps.seatSkillSelection;
@@ -537,24 +560,16 @@ export class RestoreOrchestrator {
       // match is by logical id: a snapshot that saved the seat under an earlier node id still keeps it down.
       // The pool read runs on every restore, pool or not: a seat whose read fails is restored as an ordinary seat and named
       // in a warning, so that read alone doesn't fail the restore. Every other read here still fails it.
-      const slots = new SeatPoolSlotsRepository(this.db);
-      const drainedByLogicalId = new Map<string, string>();
-      const poolUnknown: string[] = [];
-      let poolReadError = "";
+      const { drainedByLogicalId, warnings: poolWarnings } = readRestorePoolState(this.db, this.rigRepo.getRig(rigId)?.nodes ?? []);
+      // A seat a person stopped before its first start is kept down the same way, unless this restore names it
+      // with --fresh or replaces it. It's matched by its live node, so a replacement sharing the name isn't kept down.
+      const stoppedBeforeStart = new Map<string, string>();
       for (const current of this.rigRepo.getRig(rigId)?.nodes ?? []) {
-        let drained: boolean;
-        try {
-          drained = slots.isDrainedPoolNode(current.id);
-        } catch (err) {
-          poolUnknown.push(current.logicalId);
-          poolReadError = err instanceof Error ? err.message : String(err);
-          continue;
-        }
-        if (drained) drainedByLogicalId.set(current.logicalId, current.id);
+        if (drainedByLogicalId.has(current.logicalId) || selectedIds.has(current.id) || opts?.freshLogicalIds?.includes(current.logicalId)) continue;
+        if (stopBeforeStart(this.db, current.id)) stoppedBeforeStart.set(current.logicalId, current.id);
       }
-      const poolWarnings = poolUnknown.length === 0 ? [] : [`Restore: the seat pool read failed for ${poolUnknown.join(", ")} `
-        + `(${poolReadError}); restore treats ${poolUnknown.length === 1 ? "it" : "them"} as ordinary seats.`];
-      const drainedLogicalIds = [...drainedByLogicalId.keys()];
+      const keptDownByLogicalId = new Map([...drainedByLogicalId, ...stoppedBeforeStart]);
+      const keptLogicalIds = [...keptDownByLogicalId.keys()];
       const checked = validatePreRestore(snapshot.data, {
         fsOps: opts?.fsOps,
         servicesRecord: this.rigRepo.getServicesRecord(rigId),
@@ -567,17 +582,10 @@ export class RestoreOrchestrator {
         ...(opts?.cwdOverride ? { cwdOverride: opts.cwdOverride } : {}),
         currentStatuses: observed.currentStatuses,
         // A kept-down agent is not among the seats this restore resumes; it is compared as an agent outside it.
-        attachedLogicalIds: [...observed.attachedLogicalIds, ...drainedLogicalIds],
+        attachedLogicalIds: observed.attachedLogicalIds,
+        keptDownLogicalIds: keptLogicalIds,
       });
-      // A seat this restore keeps down doesn't block the restore: its blocker is a caveat, as for any seat restore leaves.
-      const drainedSaved = new Set(snapshot.data.nodes.filter((node) => drainedByLogicalId.has(node.logicalId)).map((node) => node.id));
-      const keptBlocker = (blocker: RestoreValidationBlocker) =>
-        (!!blocker.nodeId && drainedSaved.has(blocker.nodeId)) || (!!blocker.logicalId && drainedByLogicalId.has(blocker.logicalId));
-      const validation = {
-        blockers: checked.blockers.filter((blocker) => !keptBlocker(blocker)),
-        warnings: [...poolWarnings, ...checked.warnings, ...checked.blockers.filter(keptBlocker).map((blocker) =>
-          `${blocker.code}: ${blocker.message} (restore keeps ${blocker.logicalId ?? "this drained pool agent"} down, so this doesn't block a restore)`)],
-      };
+      const validation = { blockers: checked.blockers, warnings: [...poolWarnings, ...checked.warnings] };
       const topology = resolveSnapshotRestoreTopology(snapshot.data);
       // A seat that is still a node of this rig but isn't in the snapshot's intended roster isn't started by this restore:
       // one claimed with rig bind or rig attach after the rig's topology was recorded, or one added or claimed after this
@@ -592,7 +600,7 @@ export class RestoreOrchestrator {
       const narrowedRoster = snapshot.data.topologyRoster?.source === "operator_explicit";
       // A kept-down agent this restore would otherwise name as skipped is kept down the same way.
       const skippedDrained = (excluded: RestoreExcludedNode) =>
-        excluded.reason === "current_seat_not_in_intended_roster" && drainedByLogicalId.get(excluded.logicalId) === excluded.nodeId;
+        excluded.reason === "current_seat_not_in_intended_roster" && keptDownByLogicalId.get(excluded.logicalId) === excluded.nodeId;
       const notIntended: RestoreExcludedNode[] = [
         ...topology.excludedNodes.map((excluded) => !narrowedRoster && liveNodeIds.has(excluded.nodeId)
           ? { ...excluded, reason: "current_seat_not_in_intended_roster" as const } : excluded),
@@ -604,10 +612,11 @@ export class RestoreOrchestrator {
       const planned = this.computeRestorePlan(snapshot.data).filter(entry => !replacements.length || selectedIds.has(entry.node.id));
       const keptDownIds = new Set([
         ...notIntended.filter(skippedDrained).map((excluded) => excluded.nodeId),
-        ...planned.flatMap((entry) => drainedByLogicalId.get(entry.node.logicalId) ?? []),
+        ...planned.flatMap((entry) => keptDownByLogicalId.get(entry.node.logicalId) ?? []),
       ]);
       const keptDown: RestoreKeptDownNode[] = liveNodes.filter((current) => keptDownIds.has(current.id))
-        .map((current) => ({ nodeId: current.id, logicalId: current.logicalId, reason: "drained pool agent, not started" }));
+        .map((current) => ({ nodeId: current.id, logicalId: current.logicalId,
+          reason: stoppedBeforeStart.has(current.logicalId) ? "stopped before its first start, not started" : "drained pool agent, not started" }));
       const withKeptDown = keptDown.length > 0 ? { keptDown } : {};
       const skippedSeats = excludedNodes.filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster");
       // A required startup file that is missing holds only its own seat. That seat isn't launched, because it would start
@@ -621,7 +630,7 @@ export class RestoreOrchestrator {
         const reason = `${blocker.message} ${blocker.remediation}`;
         heldForStartup.set(blocker.nodeId, heldForStartup.has(blocker.nodeId) ? `${heldForStartup.get(blocker.nodeId)} ${reason}` : reason);
       }
-      const planIds = planned.filter(entry => !drainedByLogicalId.has(entry.node.logicalId)).map(entry => entry.node.id);
+      const planIds = planned.filter(entry => !keptDownByLogicalId.has(entry.node.logicalId)).map(entry => entry.node.id);
       const rigWide = validation.blockers.some((blocker) => !SEAT_STARTUP_BLOCKERS.has(blocker.code) || !blocker.nodeId);
       // A selection whose every seat is kept down has nothing to launch: not a validation failure, but a restore that
       // keeps them down (below). A rig-wide blocker still fails it first.
@@ -713,11 +722,11 @@ export class RestoreOrchestrator {
       const restoreWarnings: string[] = [...validation.warnings];
       const heldLogicalIds = snapshot.data.nodes.filter((node) => heldForStartup.has(node.id)).map((node) => node.logicalId);
       restoreWarnings.push(...this.conversationPartners(rigId, snapshot.data, observed, opts?.freshLogicalIds, currentRuntimes,
-        [...heldLogicalIds, ...drainedLogicalIds]));
+        [...heldLogicalIds, ...keptLogicalIds]));
       if (this.rigRepo.getRigNonInterruptive(rigId)) restoreWarnings.push(nonInterruptiveSummary(true));
       else if (opts?.nonInterruptive === false) restoreWarnings.push(nonInterruptiveSummary(false));
       for (const entry of plan) {
-        if (drainedByLogicalId.has(entry.node.logicalId)) continue;
+        if (keptDownByLogicalId.has(entry.node.logicalId)) continue;
         const held = heldForStartup.get(entry.node.id);
         if (held) {
           nodeResults.push({ nodeId: entry.node.id, logicalId: entry.node.logicalId, status: "failed", error: `Not launched: ${held}` });
@@ -734,12 +743,18 @@ export class RestoreOrchestrator {
       for (const skipped of skippedSeats) {
         restoreWarnings.push(`Restore: ${skipped.logicalId} was skipped: it's a seat of this rig but not in this snapshot's intended roster (it was added or claimed after that roster was recorded), so restore didn't start it.`);
       }
-      // Nothing launched because every selected seat is kept down: the rig is as the pool wants it, not a failed restore
-      // (the empty rollup is `failed`).
-      if (nothingToLaunch) {
-        restoreWarnings.push(`Restore: nothing to launch: ${keptDown.map((kept) => kept.logicalId).join(", ")} `
-          + `${keptDown.length === 1 ? "is a drained seat pool agent" : "are drained seat pool agents"}, kept down until the pool brings `
-          + `${keptDown.length === 1 ? "it" : "them"} back.`);
+      const rigName = this.rigRepo.getRig(rigId)?.rig.name ?? snapshot.data.rig.name;
+      for (const kept of keptDown.filter((kept) => stoppedBeforeStart.has(kept.logicalId))) {
+        restoreWarnings.push(`Restore: ${kept.logicalId} was stopped before its first start, so restore didn't start it. `
+          + `Start it with: rig launch ${rigName} ${kept.logicalId}`);
+      }
+      // Nothing launched because every selected seat is kept down: the rig is as the pool or person wants it, not a failed
+      // restore (the empty rollup is `failed`).
+      const drainedKept = keptDown.filter((kept) => !stoppedBeforeStart.has(kept.logicalId));
+      if (nothingToLaunch && drainedKept.length > 0) {
+        restoreWarnings.push(`Restore: nothing to launch: ${drainedKept.map((kept) => kept.logicalId).join(", ")} `
+          + `${drainedKept.length === 1 ? "is a drained seat pool agent" : "are drained seat pool agents"}, kept down until the pool brings `
+          + `${drainedKept.length === 1 ? "it" : "them"} back.`);
       }
       const rolledUp = nothingToLaunch ? "fully_restored" : rollupRestoreRigResult(nodeResults);
       const restoreResult: RestoreResult = {
@@ -926,8 +941,12 @@ export class RestoreOrchestrator {
     const selected = this.snapshotRepo.selectRestoreUsable(rigId, opts.snapshotId);
     if (!selected.ok) return selected;
     const { snapshot, selection: snapshotSelection } = selected;
-    const resumePeriodicCarry = opts.namedAgent === true && snapshot.kind === "auto-periodic"
+    const resumePeriodicCarry = opts.namedAgent === true && carriesDownSeatResumeSources(snapshot.kind)
       && snapshotSelection.mode === "automatic";
+    // An explicit relaunch of a seat returns to its current conversation even when the automatic snapshot predates it.
+    // Cold start keeps its stop for a decision (requireCurrentOccupant); an explicit snapshot or history keeps the choice.
+    const followCurrentSession = opts.namedAgent === true && snapshotSelection.mode === "automatic"
+      && !opts.requireCurrentOccupant && !opts.selectedHistory;
     if (opts.selectedHistory && (opts.snapshotId !== snapshot.id || !opts.selectedHistory.beforeEffect())) {
       return { ok: false, code: "selection_changed", message: "The selected history or seat changed. Refresh the review." };
     }
@@ -1018,7 +1037,7 @@ export class RestoreOrchestrator {
             const runtime = allNodes.find(current => current.id === node.id)?.runtime ?? node.runtime;
             // Launch needs consistent positive evidence: both samples idle with the same fingerprint, and the
             // bound pane still in this session (a recycled pane id could name another session's shell).
-            if (pane && (["claude-code", "codex", "pi", "omp"].includes(runtime ?? "") || communityHarnessOf(session.communityHarness, runtime))
+            if (pane && (["claude-code", "codex", "pi", "omp", "omp-tui"].includes(runtime ?? "") || communityHarnessOf(session.communityHarness, runtime))
               && isShellForeground(await this.tmuxAdapter.getPaneCommand(pane) ?? "")
               && (await this.tmuxAdapter.listPanes(session.sessionName)).some(candidate => candidate.id === pane)
               && (await observeClaudeDelivery({ target: pane, tmux: this.tmuxAdapter, listProcesses: this.listProcesses }, { unknownKeepsIdle: false })).state === "idle_shell"
@@ -1098,7 +1117,7 @@ export class RestoreOrchestrator {
       const planEntry = { node: liveChoice ? { ...node, cwd: liveChoice.cwd, model: liveChoice.model,
         effort: currentEffort?.effective ?? null, effortChoice: currentEffort?.choice ?? null } : node };
       const result = await this.restoreNodeWithCompensation(
-        planEntry, rigId, snapshot.id, snapshot.data, { adapters: opts?.adapters, fsOps: opts?.fsOps, selectedHistory: opts.selectedHistory, resumePeriodicCarry, requireCurrentOccupant: opts.requireCurrentOccupant,
+        planEntry, rigId, snapshot.id, snapshot.data, { adapters: opts?.adapters, fsOps: opts?.fsOps, selectedHistory: opts.selectedHistory, resumePeriodicCarry, followCurrentSession, requireCurrentOccupant: opts.requireCurrentOccupant,
           ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings,
       );
       launched.push(result);
@@ -1189,15 +1208,16 @@ export class RestoreOrchestrator {
     const latest = this.db.prepare(
       "SELECT intentionally_stopped AS flag FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
     ).get(nodeId) as { flag: number } | undefined;
-    if (latest?.flag === 1) return `'${logicalId}' was asked to stop; it wasn't relaunched.`;
+    if (latest?.flag === 1 || stopBeforeStart(this.db, nodeId)) return `'${logicalId}' was asked to stop; it wasn't relaunched.`;
     return null;
   }
 
-  private captureNodeState(nodeId: string, rigId: string): { binding: import("./types.js").Binding | null; sessions: { id: string; status: string }[] } {
+  private captureNodeState(nodeId: string, rigId: string): { binding: import("./types.js").Binding | null; sessions: PriorSession[] } {
     const binding = this.sessionRegistry.getBindingForNode(nodeId);
+    const endedAt = this.db.prepare("SELECT ended_at FROM sessions WHERE id = ?");
     const sessions = this.sessionRegistry.getSessionsForRig(rigId)
       .filter((s) => s.nodeId === nodeId && s.status !== "superseded" && s.status !== "exited")
-      .map((s) => ({ id: s.id, status: s.status }));
+      .map((s) => ({ id: s.id, status: s.status, endedAt: (endedAt.get(s.id) as { ended_at: string | null } | undefined)?.ended_at ?? null }));
     return { binding, sessions };
   }
 
@@ -1290,7 +1310,7 @@ export class RestoreOrchestrator {
     }
   }
 
-  private restoreNodeState(nodeId: string, priorState: { binding: import("./types.js").Binding | null; sessions: { id: string; status: string }[] }): void {
+  private restoreNodeState(nodeId: string, priorState: { binding: import("./types.js").Binding | null; sessions: PriorSession[] }): void {
     // Restore prior binding EXACTLY, not as a partial merge. The launch path
     // may have created a binding for this node (NodeLauncher), and
     // updateBinding alone is an upsert MERGE: a null prior binding would
@@ -1311,9 +1331,12 @@ export class RestoreOrchestrator {
         cmuxSurface: priorState.binding.cmuxSurface ?? undefined,
       });
     }
-    // Restore prior session statuses
+    // Restore prior session statuses, and the end each row had: clearing stale state marked these rows ended, which stamped
+    // ended_at (migration 210), and a row put back as not ended must not keep that stamp or its real end would go unrecorded.
+    const putBackEnd = this.db.prepare("UPDATE sessions SET ended_at = ? WHERE id = ?");
     for (const sess of priorState.sessions) {
       this.sessionRegistry.updateStatus(sess.id, sess.status);
+      putBackEnd.run(sess.endedAt, sess.id);
     }
   }
 
@@ -1501,10 +1524,12 @@ export class RestoreOrchestrator {
     rigId: string,
     snapshotId: string,
     data: SnapshotData,
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean },
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean },
     warnings?: string[],
     preserveStoppedCurrent = false,
   ): Promise<RestoreNodeResult> {
+    // #4475 r2: the early catalog scan's rejection notes, exactly as added to `warnings`.
+    let earlyRejections: string[] = [];
     // `--cwd`: the seat launches, resumes and gets its guidance and checkpoint in the given directory, for this run only.
     if (opts?.cwdOverride) entry = { ...entry, node: { ...entry.node, cwd: opts.cwdOverride } };
     // Compare against the live logical target without changing saved post-launch inputs.
@@ -1578,14 +1603,33 @@ export class RestoreOrchestrator {
           ...notStarted };
       }
     }
-    const carried = opts?.resumePeriodicCarry && !selectedHistory && !freshRequested
+    const snapshotCarry = opts?.resumePeriodicCarry && !selectedHistory && !freshRequested
       && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible"
       && occupantResolution.kind === "none" && liveNode?.id === nodeId
       ? data.periodicResumeSourcesByNode?.[nodeId] : undefined;
-    if (carried && carried.nodeId !== nodeId) {
+    // The seat's current session, when the snapshot's choice (its occupant, else its carried source) predates it.
+    let currentSession: Session | undefined;
+    // A carried source that names another agent is a contradictory record: its own decision below stands.
+    if (opts?.followCurrentSession && !selectedHistory && !freshRequested && liveNode?.id === nodeId
+      && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible" && !(snapshotCarry && snapshotCarry.nodeId !== nodeId)) {
+      const snapshotSource = occupantResolution.kind === "resolved" ? occupantResolution.session
+        : snapshotCarry?.nodeId === nodeId ? snapshotCarry : null;
+      const follow = followCurrentSeatSession(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
+        snapshotSource?.id ?? null, liveNode.runtime ?? node.runtime, snapshotSource?.resumeToken);
+      if (follow.kind === "decide") {
+        return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
+          error: follow.error(node.logicalId, this.freshSeatCommand(rigId, data, node.logicalId)), ...notStarted };
+      }
+      if (follow.kind === "resume") {
+        currentSession = follow.session;
+        warnings?.push(`${node.logicalId}: the selected snapshot predates this seat's current conversation (session ${follow.session.id}), so this launch resumes that conversation, not the snapshot's.`);
+      }
+    }
+    const carried = currentSession ?? snapshotCarry;
+    if (!currentSession && carried && carried.nodeId !== nodeId) {
       return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", error: "The periodic resume source belongs to another agent. No session was started." };
     }
-    if (carried) {
+    if (carried && !currentSession) {
       // The launch lifecycle lease is held here, before any stale-state cleanup
       // or destination registration. Capture-time eligibility can have expired
       // without another tick; never resume a conversation a fresh launch retired.
@@ -1624,7 +1668,7 @@ export class RestoreOrchestrator {
           ...notStarted };
       }
     }
-    const resumeSession = occupantResolution.kind === "resolved" ? occupantResolution.session : carried ?? null;
+    const resumeSession = currentSession ?? (occupantResolution.kind === "resolved" ? occupantResolution.session : carried ?? null);
     if (occupantResolution.kind === "none" && preserveStoppedCurrent && !freshRequested && !carried) {
       return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", error: stoppedSnapshotReason(node.logicalId, data.rig.name) };
     }
@@ -1739,8 +1783,8 @@ export class RestoreOrchestrator {
       return { nodeId, logicalId: node.logicalId, status: "failed", error: `${node.logicalId} has no bound tmux pane to keep, so nothing was stopped.` };
     }
     // Read before takeover ends the process. An unavailable witness keeps normal launch resolution unchanged.
-    const continuation = keptPane && node.runtime === "claude-code" ? await this.claudeContinuationExecutable(keptPane, opts?.keepClaudeLaunch, this.sessionRegistry.getBindingForNode(seatNodeId)?.tmuxSession ?? undefined) : undefined;
-    const claudeExecutable = continuation?.executable, claudeLaunch = continuation?.launch;
+    const continuation = keptPane && node.runtime === "claude-code" ? await this.claudeContinuationExecutable(keptPane, opts?.keepClaudeLaunch, this.sessionRegistry.getBindingForNode(seatNodeId)?.tmuxSession ?? undefined, seatNodeId) : undefined;
+    const claudeExecutable = continuation?.executable, claudeLaunch = continuation?.launch, claudeLauncher = continuation?.launcher;
     if (opts?.keepClaudeLaunch && keptPane && node.runtime === "claude-code") warnings?.push(...(claudeLaunch?.warnings ?? ["Running Claude launch capture unavailable; using ordinary launch settings."]));
 
     // Clear stale state so NodeLauncher doesn't see already_bound. A kept pane keeps its binding through the takeover: the
@@ -1887,6 +1931,10 @@ export class RestoreOrchestrator {
         if (node.runtime === "codex") {
           try {
             const catalog = writeSeatSkillCatalog(seatSkills);
+            // A file the scan can't index is named here, for a restore that never reaches startup's own catalog write
+            // (a legacy resume, an early failure). When that write runs, its notes replace these (#4475 r2).
+            earlyRejections = seatSkillRejectionNotes(catalog).map((note) => `Restore: ${note}`);
+            warnings?.push(...earlyRejections);
             if (catalog.kept) warnings?.push(`Restore: ${seatCatalogKeptNote(catalog)}; the updated catalog was not sent`);
             else if (followsSources) restoredSkillCatalog = catalog.path;
           } catch (error) {
@@ -1969,7 +2017,7 @@ export class RestoreOrchestrator {
     // A fresh replacement refused for a shutdown undoes its own shells, and says how here.
     const shutdownRollback: { outcome?: ShutdownRollback } = {};
     const restored = await this.postLaunchRestore(entry, rigId, data, launchResult.sessionName, launchResult,
-      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), compensation,
+      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation, ...(earlyRejections.length ? { earlyCatalogRejections: earlyRejections } : {}),
         ...(beforeNativeDispatch ? { beforeNativeDispatch, shutdownRollback } : {}) }, warnings, priorState, seatRehydration, resumeSession,
       activityHookGaps, restoredSkillCatalog);
     if (refusedBeforeNative) {
@@ -1996,29 +2044,57 @@ export class RestoreOrchestrator {
       ...(keptPane ? { launchStarted: true as const } : {}),
       // #3253: the provisional shell's notice, unless a replacement retired it and reported its own (the key is set).
       ...(launchResult.processLimits && !("processLimits" in restored) ? { processLimits: launchResult.processLimits } : {}) };
+    if (currentSession) {
+      // The seat's current conversation was launched, not the selected snapshot's: say which, so a reader of the result
+      // (not only its warnings) gets the identity that runs.
+      return { ...checked, sourceSessionId: currentSession.id, resultSessionId: launchResult.session.id,
+        followedCurrentSession: { sessionId: currentSession.id, resumeType: currentSession.resumeType ?? null, nativeId: currentSession.resumeToken ?? null } };
+    }
     return selectedHistory ? { ...checked, sourceSessionId: selectedHistory.historySessionId, resultSessionId: launchResult.session.id,
       ...(compensation.ran ? { compensated: true as const } : {}) } : checked;
   }
 
-  private async claudeContinuationExecutable(pane: string, keepLaunch = false, session?: string): Promise<{ executable: string; launch?: ClaudeContinuationLaunch } | undefined> {
+  private async claudeContinuationExecutable(pane: string, keepLaunch = false, session?: string, nodeId?: string):
+    Promise<{ executable: string; launch?: ClaudeContinuationLaunch; launcher?: NonNullable<NodeBinding["claudeLauncher"]> } | undefined> {
     const native = await verifyClaudePaneRuntime({ target: pane, tmux: this.tmuxAdapter,
       ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
     if (!native) return undefined;
     const argv0 = processArgv(native.process.command)[0];
     const executable = argv0 && isAbsolute(argv0) ? argv0 : native.process.executablePath
-      ?? (await readNativeExecutablePaths([native.process.pid])).get(native.process.pid);
+      ?? (await this.readExecutablePaths([native.process.pid])).get(native.process.pid);
     try {
       if (!executable || !isAbsolute(executable)) return undefined;
       accessSync(executable, constants.X_OK);
       if (!statSync(executable).isFile()) return undefined;
       const selected = realpathSync(executable);
-      if (!keepLaunch) return { executable: selected };
+      const osExecutable = native.process.executablePath ?? (await this.readExecutablePaths([native.process.pid]).catch(() => new Map<number, string>())).get(native.process.pid) ?? null;
+      const launcher = await this.claudeContinuationLauncher(nodeId, native.process, osExecutable);
+      if (!keepLaunch) return { executable: selected, ...(launcher ? { launcher } : {}) };
       const launch = await captureClaudeContinuation(native.process.pid, selected, session ? env => this.tmuxAdapter.differingSessionEnv(session, env) : undefined);
       const current = await verifyClaudePaneRuntime({ target: pane, tmux: this.tmuxAdapter,
         ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
       if (!current || current.process.pid !== native.process.pid || current.process.startedAt !== native.process.startedAt) return undefined;
-      return { executable: selected, launch };
+      return { executable: selected, launch, ...(launcher ? { launcher } : {}) };
     } catch { return undefined; }
+  }
+
+  /** #3766: a kept pane relaunches the running Claude's resolved file, which is no launcher; the installation's launcher is
+   *  carried forward for the relaunch's record, so a later restart still sees an update it selects: the running Claude's
+   *  launch record when it names that process, else a reconstruction from its command line and PATH, labelled as one. */
+  private async claudeContinuationLauncher(nodeId: string | undefined, running: NativeProcessRow, osExecutable: string | null):
+    Promise<NonNullable<NodeBinding["claudeLauncher"]> | undefined> {
+    if (nodeId && running.startedAt) {
+      const record = this.sessionRegistry.claudeLaunchOfProcess(nodeId, { pid: running.pid, startedAt: running.startedAt });
+      // A record with no launcher (or, a backstop, one naming a version file) has none to carry.
+      if (record) return record.launcher && !isVersionFile(record.launcher)
+        ? { path: record.launcher, how: record.launcherHow, reconstructed: record.launcherReconstructed === true } : undefined;
+    }
+    const read = await readNativeProcessLaunch(running.pid).catch(() => null);
+    const launch = read?.argv.length ? read : null;
+    // No record: its launch found `claude` on its PATH (classic or managed), so that lookup comes first, as a restart's does.
+    const found = resolveClaudeLauncher({ argv: launch?.argv ?? processArgv(running.command), env: launch?.env ?? null, cwd: null,
+      executablePath: osExecutable, typed: "claude", lookedUpBy: "either" });
+    return found.launcher ? { path: found.launcher, how: `reconstructed when the pane was kept, from the previous Claude (${found.how})`, reconstructed: true } : undefined;
   }
 
   /** #1530 — the saved startup context has no `claude_activity_hooks` entry.
@@ -2208,7 +2284,7 @@ export class RestoreOrchestrator {
     nodeId: string,
     sessionName: string,
     launchedSessionId: string | undefined,
-    priorState: { binding: import("./types.js").Binding | null; sessions: { id: string; status: string }[] } | undefined,
+    priorState: { binding: import("./types.js").Binding | null; sessions: PriorSession[] } | undefined,
     assertCurrent?: () => boolean,
     keepPane = false,
   ): Promise<{ rolledBack: boolean; terminalStopped: boolean; stopUnconfirmed?: true }> {
@@ -2250,14 +2326,14 @@ export class RestoreOrchestrator {
    *  a failed resume whose blank session was rolled back. Its warnings join the attempt's, and a failure to send it is a
    *  warning too: it never changes or blocks the attempt's own result. Other seats stay in the roll call. */
   private async noticeBareShells(rigId: string, attempt: string, results: RestoreNodeResult[], warnings: string[]): Promise<HarnessNotStartedReport | undefined> {
-    const shells = results.filter((n) => n.stage === "harness_not_started" || n.stage === "resume_rolled_back");
+    const shells = results.filter((n) => n.stage === "harness_not_started" || n.stage === "resume_rolled_back" || n.stage === "harness_rolled_back");
     if (shells.length === 0 || !this.harnessNotStartedNotice) return undefined;
     try {
       // The launcher finds a seat by its logical id in the live rig, so a seat recreated since the snapshot was launched
       // under its live node, while its result keeps the snapshot's node id: the notice reads the node the shell is on.
       const liveNodes = this.rigRepo.getRig(rigId)?.nodes ?? [];
       const seats = shells.map(({ nodeId, logicalId, error, stage }) => ({ nodeId: liveNodes.find((node) => node.logicalId === logicalId)?.id ?? nodeId,
-        logicalId, ...(error ? { cause: error } : {}), ...(stage === "resume_rolled_back" ? { rolledBack: true as const } : {}) }));
+        logicalId, ...(error ? { cause: error } : {}), ...((stage === "resume_rolled_back" || stage === "harness_rolled_back") ? { rolledBack: true as const } : {}) }));
       const report = await this.harnessNotStartedNotice({ rigId, attempt, seats });
       for (const warning of report.warnings ?? []) warnings.push(`Restore: ${warning}`);
       return report;
@@ -2327,13 +2403,15 @@ export class RestoreOrchestrator {
     sessionName: string,
     launchResult?: { ok: true; sessionName: string; session: import("./types.js").Session; binding: import("./types.js").Binding;
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice },
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeLaunch?: ClaudeContinuationLaunch; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeLaunch?: ClaudeContinuationLaunch; claudeLauncher?: NonNullable<NodeBinding["claudeLauncher"]>; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
       onSessionLaunched?: (nodeId: string, sessionId: string) => void;
       /** #2940: set by a fresh replacement refused for a shutdown, which undoes its own shells (the provisional one it
        *  retired and its replacement's), so the caller doesn't stop the retired shell again. */
-      shutdownRollback?: { outcome?: ShutdownRollback } },
+      shutdownRollback?: { outcome?: ShutdownRollback };
+      /** #4475 r2: the early catalog scan's rejection notes, exactly as added to `warnings`. */
+      earlyCatalogRejections?: string[] },
     warnings?: string[],
-    priorState?: { binding: import("./types.js").Binding | null; sessions: { id: string; status: string }[] },
+    priorState?: { binding: import("./types.js").Binding | null; sessions: PriorSession[] },
     seatRehydration?: SeatSkillRehydration,
     resumeSource?: import("./types.js").Session | null,
     /** Collected out-of-band (this method has many return points): activity-hook
@@ -2385,7 +2463,7 @@ export class RestoreOrchestrator {
       ? (sessionId?: string, bindingId?: string) => (!selected || selected.beforeNative(sessionId, bindingId)) && (!nativeAllowed || nativeAllowed())
       : undefined;
     /** Rolls this restore's blank session back; null when it did, else the result the restore reports instead. */
-    const rollbackOwnBlank = async (): Promise<RestoreNodeResult | null> => {
+    const rollbackOwnBlank = async (failure = "Original session unresumable", unconfirmedStage?: RestoreNodeResult["stage"]): Promise<RestoreNodeResult | null> => {
       // The launched session's node: a seat recreated after the snapshot holds its new binding there.
       const { rolledBack, terminalStopped, stopUnconfirmed } = await this.rollbackToZeroSession(
         launchResult?.session.nodeId ?? node.id, sessionName, launchResult?.session.id, priorState,
@@ -2395,8 +2473,8 @@ export class RestoreOrchestrator {
       // Known compensation: tmux confirmed the terminal stopped, and the earlier state was put back.
       if (rolledBack && terminalStopped && priorState && !opts?.keepPane && opts?.compensation) opts.compensation.ran = true;
       if (rolledBack) return null;
-      return stopUnconfirmed ? { nodeId: node.id, logicalId: node.logicalId, status: "attention_required",
-        error: `Original session unresumable, and the blank session this restore launched couldn't be confirmed stopped: it may still be running, so its session record and binding were left in place. Check it with rig capture ${sessionName}, stop it with ${this.stopSeatCommand(rigId, data, node.logicalId)}, then retry the restore.` }
+      return stopUnconfirmed ? { nodeId: node.id, logicalId: node.logicalId, status: "attention_required", ...(unconfirmedStage ? { stage: unconfirmedStage } : {}),
+        error: `${failure}, and the blank session this restore launched couldn't be confirmed stopped: it may still be running, so its session record and binding were left in place. Check it with rig capture ${sessionName}, stop it with ${this.stopSeatCommand(rigId, data, node.logicalId)}, then retry the restore.` }
         : { nodeId: node.id, logicalId: node.logicalId, status: "attention_required",
           error: "The selected terminal or source changed during cleanup. Its current owner was preserved; inspect the partial launch before retrying." };
     };
@@ -2414,9 +2492,15 @@ export class RestoreOrchestrator {
     }
     const session = resumeSource ?? (sessionResolution.kind === "resolved" ? sessionResolution.session : null);
     const checkpoint = data.checkpoints[node.id] ?? null;
+    // A seat the snapshot recorded with no occupant (it was detached at capture, as after a reboot) starts fresh, but
+    // still for the app its newest saved session was launched for (#4047): its harness selection is on that row.
+    const harnessSelection = (session
+      ?? (!selected && sessionResolution.kind === "none"
+        ? data.sessions.filter(row => row.nodeId === node.id).reduce<Session | null>((newest, row) => !newest || row.id > newest.id ? row : newest, null)
+        : null))?.communityHarness;
     // Relaunching a seat that was launched for a community harness keeps that selection on the session registered
     // for it, whether or not the app can start now: never a fallback to a built-in reading.
-    const carriedCommunityHarness = communityHarnessOf(session?.communityHarness, node.runtime);
+    const carriedCommunityHarness = communityHarnessOf(harnessSelection, node.runtime);
     if (carriedCommunityHarness && launchResult?.session?.id) this.sessionRegistry.recordCommunityHarnessSelection(launchResult.session.id, carriedCommunityHarness);
 
     // Check restore policy. OPR.0.3.4.2: a --fresh-listed seat (operation B)
@@ -2527,7 +2611,7 @@ export class RestoreOrchestrator {
     let launchCarriesGuidance = false;
     this.launchGuidanceBlocks.delete(node.id);
     if (resumeRequested && resumeToken && launchResult && isPodAware && startupCtx && !startupCtx.guidanceFile) {
-      launchCarriesGuidance = await this.resumeLaunchCarriesGuidance(seatAdapter(opts?.adapters, startupCtx.runtime, session?.communityHarness),
+      launchCarriesGuidance = await this.resumeLaunchCarriesGuidance(seatAdapter(opts?.adapters, startupCtx.runtime, harnessSelection),
         { ...launchResult.binding, guidanceFile: null, cwd: launchCwd, codexConfigProfile: this.liveCodexProfile(rigId, node, selected?.nodeId) ?? undefined });
     }
     let launchGuidance: import("./runtime-adapter.js").ResolvedStartupFile[] | null = null;
@@ -2683,7 +2767,7 @@ export class RestoreOrchestrator {
       // (e.g. a node-subset launch that did not thread adapters), we CANNOT resume
       // and MUST NOT silently fresh-prime — fail closed to awaiting-decision.
       // Explicit --fresh and non-resume policies stay the only fresh-prime paths.
-      const resumeAdapter = seatAdapter(opts?.adapters, node.runtime, session?.communityHarness);
+      const resumeAdapter = seatAdapter(opts?.adapters, node.runtime, harnessSelection);
       if (!resumeAdapter) {
         { const kept = await rollbackOwnBlank(); if (kept) return kept; }
         return {
@@ -2725,7 +2809,7 @@ export class RestoreOrchestrator {
     // saved guidance passes, as optional startup files (launchGuidance): no action, skill or other resource.
     const replayContained = resumeRequested && !!resumeToken;
     const startupRuntime = startupCtx?.runtime ?? (resumeRequested ? node.runtime : liveRuntime) ?? null;
-    const startupAdapter = seatAdapter(opts?.adapters, startupRuntime, session?.communityHarness);
+    const startupAdapter = seatAdapter(opts?.adapters, startupRuntime, harnessSelection);
     // A seat that only ever resumed or was attached (attach, adopt, reconcile-session, a set resume token) has a resume
     // token but no saved startup context. A resume replays none anyway (replayContained), so restore tries the resume
     // with an empty plan and names the gap, rather than stopping on data the resume doesn't use. Guidance, activity hooks
@@ -2846,6 +2930,8 @@ export class RestoreOrchestrator {
                 onSessionLaunched?.(launchResult.session.nodeId, sessionId);
               } } : {}) });
           if (fresh.warnings?.length) warnings?.push(...fresh.warnings);
+          // The delegated launch ran its own startup, whose final scan's notes are in its warnings.
+          dropEarlyCatalogRejections(warnings, opts?.earlyCatalogRejections, fresh.seatCatalogScanned);
           // The replacement's own outcome, also when it applied the limit (no notice): the retired provisional shell's
           // notice no longer describes the seat (the key is set either way, so the caller doesn't fall back to it).
           const limits = { processLimits: fresh.processLimits };
@@ -2879,13 +2965,22 @@ export class RestoreOrchestrator {
       const error = `Harness not started: ${cause} for ${node.logicalId}.`;
       warnings?.push(`Restore: ${error}`);
       this.markHarnessNotStarted(rigId, launchResult.session.nodeId, launchResult.session.id, error);
+      if (replayCtx && !startupAdapter) {
+        // No harness was dispatched. Reuse the restore's own compensation, including its ownership and stop checks.
+        // An unconfirmed stop still belongs in the owner's notice; an ownership change does not.
+        const kept = await rollbackOwnBlank(error.slice(0, -1), "harness_not_started");
+        if (kept) return kept;
+        return { nodeId: node.id, logicalId: node.logicalId, status: "attention_required",
+          error: `${error} ${opts?.keepPane ? "The provisional session record was retired; the requested terminal was kept." : "The provisional session was rolled back."} Restore the adapter, then retry the launch.`,
+          stage: "harness_rolled_back" };
+      }
       return { nodeId: node.id, logicalId: node.logicalId, status: "attention_required", error, stage: "harness_not_started" };
     }
 
     // Attempt restore-safe startup replay if context available
     if ((data.nodeStartupContext || replayCtx) && opts?.adapters && launchResult) {
       if (replayCtx) {
-        const adapter = seatAdapter(opts.adapters, replayCtx.runtime, session?.communityHarness);
+        const adapter = seatAdapter(opts.adapters, replayCtx.runtime, harnessSelection);
         if (adapter) {
           // Prefilter: check which files/entries still exist
           const existsFn = opts.fsOps?.exists ?? (() => true);
@@ -2963,6 +3058,7 @@ export class RestoreOrchestrator {
             ...(launchGuidance ? { guidanceLaunchInstructions: true as const } : {}),
             ...(data.environmentBindingsByNode?.[node.id] ? { environmentRestore: data.environmentBindingsByNode[node.id] } : {}),
             ...(opts?.claudeExecutable ? { claudeExecutable: opts.claudeExecutable } : {}),
+            ...(opts?.claudeLauncher ? { claudeLauncher: opts.claudeLauncher } : {}),
             ...(opts?.claudeLaunch ? { claudeLaunch: opts.claudeLaunch } : {}),
             cwd: launchCwd,
             codexConfigProfile: this.liveCodexProfile(rigId, node, selected?.nodeId) ?? undefined,
@@ -3010,6 +3106,7 @@ export class RestoreOrchestrator {
               ...(beforeNative ? { beforeNativeLaunch: () => beforeNative(launchResult.session.id, launchResult.binding.id) } : {}),
             });
             warnings?.push(...(startupResult.warnings ?? []));
+            dropEarlyCatalogRejections(warnings, opts?.earlyCatalogRejections, startupResult.seatCatalogScanned);
             // #3039: the blocks the resumed launch actually sent, by the adapter's own record, are the ones the check after the
             // launch doesn't look for in the repository file.
             const carriedIds = new Set((launchGuidance ?? []).map((f) => f.path));
@@ -3327,7 +3424,8 @@ export class RestoreOrchestrator {
     let permissionMode: string | undefined;
     try {
       const runtime = this.claudeResume.canResume(resumeType, resumeToken) ? "claude-code"
-        : this.codexResume.canResume(resumeType, resumeToken) ? "codex" : "pi";
+        : this.codexResume.canResume(resumeType, resumeToken) ? "codex"
+        : this.ompTuiResume?.canResume(resumeType, resumeToken) ? "omp-tui" : this.ompResume?.canResume(resumeType, resumeToken) ? "omp" : "pi";
       const override = new NativePermissionStore(this.db).launchOverride(nodeId, runtime);
       kernelAuthority = override.kernelAuthority === true;
       teamPermissionDefault = override.teamPermissionDefault === true;
@@ -3458,8 +3556,11 @@ export class RestoreOrchestrator {
       }
       return { kind: "failed", message: result.message };
     }
-    if (this.ompResume?.canResume(resumeType, resumeToken)) {
-      const result = await this.ompResume.resume(sessionName, resumeType, resumeToken, cwd, model, resolvedPosture);
+    const ompResume = this.ompTuiResume?.canResume(resumeType, resumeToken) ? this.ompTuiResume : this.ompResume;
+    if (ompResume?.canResume(resumeType, resumeToken)) {
+      const result = ompResume === this.ompTuiResume
+        ? await this.ompTuiResume.resume(sessionName, resumeType, resumeToken, cwd, model, resolvedPosture, effort, launchWrapper)
+        : await ompResume.resume(sessionName, resumeType, resumeToken, cwd, model, resolvedPosture, effort);
       if (result.ok) {
         for (const note of result.warnings ?? []) warnings?.push(`${sessionName}: ${note}`);
         if (result.appliedLaunch && launchGeneration) this.appliedLaunchStore.recordGeneration(launchGeneration, result.appliedLaunch);

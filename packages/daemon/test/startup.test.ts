@@ -246,6 +246,35 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       if (runner === 2) fs.rmSync(preset, { force: true }); fs.rmSync(paths.seatRoot, { recursive: true, force: true }); fs.rmSync(root, { recursive: true, force: true });
     }
   }, 30000);
+  it("selects the native OMP launcher only for an omp-tui member", async () => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    try {
+      const { deps } = daemon;
+      const rig = deps.rigRepo.createRig("omp-mode-selection");
+      const node = deps.rigRepo.addNode(rig.id, "worker", { runtime: "omp-tui", cwd: OPENRIG_HOME });
+      const session = "worker@omp-mode-selection";
+      deps.sessionRegistry.registerSession(node.id, session);
+      const paths = piSeatPaths(path.join(OPENRIG_HOME, "state", "omp-tui"), session);
+      const send = vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_seat, command) => {
+        expect(command).toContain("'--approval-mode' 'always-ask'");
+        expect(command).toContain("openrig-seat.js");
+        expect(command).not.toContain("pi-runner");
+        const { launchId } = JSON.parse(fs.readFileSync(paths.runnerStatePath, "utf8"));
+        const file = path.join(paths.sessionsDir, "session.jsonl");
+        fs.writeFileSync(file, "history");
+        fs.writeFileSync(paths.runnerStatePath, JSON.stringify({ launchId, ready: true, sessionFile: file, updatedAt: "t" }));
+        return { ok: true };
+      });
+      const adapter = deps.runtimeAdapters!["omp-tui"]!;
+      expect(deps.runtimeAdapters!.omp!.runtime).toBe("omp");
+      const binding = { nodeId: node.id, tmuxSession: session, cwd: OPENRIG_HOME } as import("../src/domain/runtime-adapter.js").NodeBinding;
+      expect(await adapter.launchHarness(binding, { name: session })).toMatchObject({ ok: true, resumeType: "omp_tui_session_file" });
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); daemon.deps.seatActivityService?.stop(); daemon.db.close();
+    }
+  });
+
   it("the assembled OMP launch and direct resume issue distinct private builtin0 run grants", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-omp-authority-"));
     const seat = "worker@omp-authority";
@@ -556,7 +585,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
       const migrate = () => {
         const warnings: string[] = [];
-        adapter.removeLegacyLaunchSettings(cwd, node.id, warnings, newer.sessionName);
+        adapter.prepareLegacyLaunchSettingsCleanup(cwd, node.id, warnings, newer.sessionName)?.apply();
         expect(warnings).toEqual([]);
         return JSON.parse(fs.readFileSync(settings, "utf8"));
       };
@@ -713,6 +742,63 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       stat?.mockRestore();
       daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  // #3766: an in-place restart runs the launch's telemetry step while the seat's Claude still runs and the stop can still be
+  // refused, so it leaves the project's shared settings and an old collector alone. An ordinary launch then cleans them.
+  it("a restart's command leaves the project's settings and old collector alone; a launch afterwards cleans them", async () => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-restart-keeps-settings-"));
+    try {
+      const cwd = path.join(root, "repo");
+      const legacy = path.join(cwd, ".openrig", "context-collector.cjs");
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      fs.mkdirSync(path.join(cwd, ".claude"));
+      fs.copyFileSync(path.join(import.meta.dirname, "../assets/claude-statusline-context.cjs"), legacy);
+      const settingsPath = path.join(cwd, ".claude", "settings.local.json");
+      const original = JSON.stringify({ statusLine: { type: "command", command: managedClaudeNodeCommand("node", legacy, "/context") }, env: { KEEP: "yes" } });
+      fs.writeFileSync(settingsPath, original);
+      const rig = deps.rigRepo.createRig("restart-keeps-settings");
+      const node = deps.rigRepo.addNode(rig.id, "solo", { runtime: "claude-code", cwd });
+      const session = `solo@${rig.name}`;
+      const adapter = deps.runtimeAdapters?.["claude-code"];
+      if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
+      const binding = { id: "restart-binding", nodeId: node.id, cwd, tmuxSession: session, updatedAt: "",
+        tmuxPane: null, tmuxWindow: null, cmuxWorkspace: null, cmuxSurface: null };
+      const built = await adapter.buildRestartCommand(binding, { resumeToken: "11111111-1111-4111-8111-111111111111",
+        executable: "claude", args: ["--model", "opus"], configDir: path.join(root, "account") });
+      expect(built).toMatchObject({ ok: true });
+      expect(fs.readFileSync(settingsPath, "utf8")).toBe(original);
+      expect(fs.existsSync(legacy)).toBe(true);
+
+      await expectManagedCollectorLaunch(deps, cwd, node.id, session);
+      expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({ env: { KEEP: "yes" } });
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  // #3766: a restart's plan reads the hook bridge selection as a preview, so it doesn't change the launch note the seat's
+  // last launch recorded; the restart's own selection does.
+  it("the restart's plan reads the hook bridge selection without changing the seat's launch note", async () => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    try {
+      const rig = deps.rigRepo.createRig("restart-preview-note");
+      const node = deps.rigRepo.addNode(rig.id, "solo", { runtime: "claude-code", cwd: os.tmpdir() });
+      deps.hookBridge!.setPreference(node.id, true, null, "fixture");
+      const adapter = deps.runtimeAdapters?.["claude-code"];
+      if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
+      const unreadable = path.join(os.tmpdir(), `no-claude-${ulid()}`);
+      expect(await adapter.restartSelections(node.id, unreadable, { preview: true })).toMatchObject({ hookBridge: { on: false } });
+      expect(deps.hookBridge!.status(node.id, null)).not.toHaveProperty("launch");
+      await adapter.restartSelections(node.id, unreadable);
+      expect(deps.hookBridge!.status(node.id, null).launch).toContain("couldn't be read");
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
     }
   }, 30000);
 
@@ -978,7 +1064,10 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         "product-member.dot@membership-target", "flat@membership-target", "adopted-alias@membership-target"]) {
         const response = await create(destination);
         expect(response.status, destination).toBe(201);
-        expect((await response.json()).advisories, destination).toBeUndefined();
+        // No missing-seat advisory. A seat with no running pane may carry the create's reachability fact (nothing can hear
+        // the work now), which is about whether it's listening, not whether the seat exists.
+        const advisories = ((await response.json()).advisories ?? []) as Array<{ code: string }>;
+        expect(advisories.filter((advisory) => advisory.code !== "destination_reachability"), destination).toEqual([]);
       }
       const membershipReads = vi.spyOn(db, "prepare");
       for (const destination of ["product-ba@membership-target", "product-stopped@membership-target",
@@ -993,7 +1082,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         .run("advisory-unrelated-snapshot", target.id, "manual", "complete", JSON.stringify({ sessions: { unexpected: true } }));
       const withSnapshot = await create("product-ba@membership-target");
       expect(withSnapshot.status).toBe(201);
-      expect((await withSnapshot.json()).advisories).toBeUndefined();
+      expect(((await withSnapshot.json()).advisories ?? []).filter((a: { code: string }) => a.code !== "destination_reachability")).toEqual([]);
       const dotted = "product.ba@membership-target";
       expect(resolveGuardTarget(db, dotted)).toBeNull();
       expect(resolveGuardTarget(db, "product-ba@membership-target")).not.toBeNull();
@@ -1008,7 +1097,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       deps.sessionRegistry.registerSession(dottedAlias.id, "adopted.dot@membership-target");
       const aliasResponse = await create("adopted.dot@membership-target");
       expect(aliasResponse.status).toBe(201);
-      expect((await aliasResponse.json()).advisories).toBeUndefined();
+      expect(((await aliasResponse.json()).advisories ?? []).filter((a: { code: string }) => a.code !== "destination_reachability")).toEqual([]);
       const typo = "prodcut-ba@membership-target";
       const response = await create(typo);
       expect(response.status).toBe(201);

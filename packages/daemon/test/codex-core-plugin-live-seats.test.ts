@@ -1,3 +1,4 @@
+import { closeComposedDaemon } from "./helpers/close-composed-daemon.js";
 // #3385: an openrig-core upgrade waits while a Codex seat runs in that Codex home. Codex 0.169.0 checks a plugin hook
 // against the approvals its session started with, and a running session points its hooks at a newly installed version,
 // so `codex plugin add` under it turns its refocus and compaction hooks off until it restarts.
@@ -11,6 +12,7 @@ import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { parse } from "smol-toml";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
+import { CodexConfigChanges } from "../src/domain/codex-config-changes.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { listNativeProcessesOrThrow, type NativeProcessRow } from "../src/domain/native-process-lineage.js";
@@ -23,9 +25,24 @@ const OLDER = "0.0.1";
 
 const roots: string[] = [];
 const processes: ChildProcess[] = [];
+/** Shells started detached, each leading its own process group: ending the group ends what the shell started too. */
+const groups: ChildProcess[] = [];
+function endGroup(child: ChildProcess): void {
+  try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
+}
+/** Resolves once the process prints its first line. A spawn error, or its output closing before that, fails the wait
+ *  at once instead of leaving it to the test timeout. */
+function readyLine(child: ChildProcess): Promise<void> {
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.stdout!.once("data", () => resolve());
+    child.stdout!.once("close", () => reject(new Error(`process ${child.pid ?? "(not started)"} closed its output before saying it was running`)));
+  });
+}
 afterEach(() => {
   vi.restoreAllMocks(); vi.unstubAllEnvs();
   for (const child of processes.splice(0)) child.kill("SIGKILL");
+  for (const child of groups.splice(0)) endGroup(child);
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -54,6 +71,8 @@ interface WorldOptions {
   processTable?: "throws";
   seatRecords?: "throws";
   readHomes?: (pids: number[]) => ReadonlyMap<number, string> | Promise<ReadonlyMap<number, string>>;
+  /** Where the adapter records what it writes to a Codex config, for the person's conversation. */
+  configChanges?: CodexConfigChanges;
 }
 
 function world(options: WorldOptions = {}) {
@@ -96,7 +115,7 @@ function world(options: WorldOptions = {}) {
   const adapter = new CodexRuntimeAdapter({
     tmux: tmux as unknown as TmuxAdapter, fsOps, codexHome: daemonHome, launchPath: process.env.PATH, activityRelayPath: RELAY,
     seatHome: (nodeId: string) => (seats.find((seat) => seat.nodeId === nodeId)?.home === "own" ? ownHome : undefined),
-    resolveGitAddDirs: async () => [], codexSystemConfigDir: path.join(root, "etc"),
+    resolveGitAddDirs: async () => [], codexSystemConfigDir: path.join(root, "etc"), configChanges: options.configChanges,
     resolveManagedConfigSettings: async () => ({ enabled: true, codexVersion: "0.169.0" }), resolveHooksEnabled: async () => true,
     resolveCorePluginDir: () => plugin,
     resolveCorePluginSelected: (nodeId: string) => seats.find((seat) => seat.nodeId === nodeId)?.selected ?? false,
@@ -253,12 +272,102 @@ describe("#3385: no codex plugin add for a Codex home while a seat runs the inst
   });
 });
 
+describe("what a launch tells the person about openrig-core in the Codex config", () => {
+  it("a first launch names the install, the shared config and the trust it added; the next launch says nothing", async () => {
+    const w = world({ installed: false, seats: [{ nodeId: "fresh", session: "fresh@r", pane: "shell", selected: true }] });
+    const first = await w.launch("fresh");
+    expect(first.ok).toBe(true);
+    const config = path.join(w.daemonHome, "config.toml");
+    expect((first as { warnings?: string[] }).warnings).toEqual([`OpenRig's team plugin openrig-core@openrig was installed and enabled in the Codex config at ${config}, which every Codex session using that Codex home reads, and OpenRig trusted its 6 shipped hooks there, since no choice for them was recorded. It's the team's plugin, not the optional openrig plugin for the person's own conversation.`]);
+    const second = await w.launch("fresh");
+    expect(second.ok).toBe(true);
+    expect((second as { warnings?: string[] }).warnings ?? []).toEqual([]);
+  });
+});
+
+describe("what OpenRig wrote to the Codex config waits for the person's conversation", () => {
+  it("a first launch: the marketplace, the plugin, the activity hooks and the trust it added, and the plugin's own line; the next launch adds nothing", async () => {
+    const changes = new CodexConfigChanges();
+    const w = world({ installed: false, configChanges: changes, seats: [{ nodeId: "fresh", session: "fresh@r", pane: "shell", selected: true }] });
+    const first = await w.launch("fresh");
+    expect(first.ok).toBe(true);
+    const config = path.join(w.daemonHome, "config.toml");
+    const told = changes.take()!;
+    expect(told).toContain(`OpenRig changed ${config}, which every Codex session using that Codex home reads: `);
+    for (const item of ["turned Codex hooks on (features.hooks = true)",
+      "added OpenRig's activity hooks for SessionStart, UserPromptSubmit, Stop and PermissionRequest", "added trust for 4 activity hooks",
+      "added the plugin marketplace openrig", "enabled the plugin openrig-core@openrig", "added trust for 6 hooks of openrig-core@openrig"]) {
+      expect(told).toContain(item);
+    }
+    expect(told.endsWith((first as { warnings: string[] }).warnings[0]!)).toBe(true);
+    expect((await w.launch("fresh")).ok).toBe(true);
+    expect(changes.take()).toBeNull();
+  });
+
+  it("the boot step's install, whose result nothing printed, waits there too", async () => {
+    const changes = new CodexConfigChanges();
+    const w = world({ installed: false, configChanges: changes, seats: [{ nodeId: "a", session: null, selected: true }] });
+    await w.adapter.ensureCodexCorePluginAtBoot(true);
+    const told = changes.take()!;
+    expect(told).toContain("enabled the plugin openrig-core@openrig");
+    expect(told).toContain("added trust for 6 hooks of openrig-core@openrig");
+    expect(told).toContain(`OpenRig's team plugin openrig-core@openrig was installed and enabled in the Codex config at ${path.join(w.daemonHome, "config.toml")}`);
+  });
+
+  it("a plugin already there, with nothing written, says nothing", async () => {
+    const changes = new CodexConfigChanges();
+    const w = world({ configChanges: changes, seats: [{ nodeId: "a", session: null, selected: true }] });
+    await w.adapter.ensureCodexCorePluginAtBoot(true);
+    changes.take();
+    await w.adapter.ensureCodexCorePluginAtBoot(true);
+    expect(changes.take()).toBeNull();
+  });
+});
+
 describe("#3385: what installs a waiting upgrade", () => {
   it("the last running seat's restart: its own Codex isn't counted, so the upgrade installs before its new Codex starts", async () => {
     const w = world({ seats: [{ nodeId: "a", session: "dev-a@r", pane: "codex" }] });
     expect(await w.adapter.upgradeCorePluginForResume("a", w.daemonHome)).toBeUndefined();
     expect(w.adds().map((call) => call.home)).toEqual([w.daemonHome]);
     expect(cached(w.daemonHome)).toEqual([VERSION]);
+  });
+
+  it("a restart that installs the upgrade the boot step said waits: the person hears it installed, not that it waits", async () => {
+    const changes = new CodexConfigChanges();
+    const w = world({ configChanges: changes, seats: [{ nodeId: "a", session: "dev-a@r", pane: "codex", selected: true }] });
+    await w.adapter.ensureCodexCorePluginAtBoot(true);
+    expect(w.waits()).toHaveLength(1);
+    expect(await w.adapter.upgradeCorePluginForResume("a", w.daemonHome)).toBeUndefined();
+    expect(cached(w.daemonHome)).toEqual([VERSION]);
+    const told = changes.take()!;
+    expect(told).not.toContain("waits to install");
+    expect(told).toContain(`OpenRig's team plugin openrig-core@openrig was installed and enabled in the Codex config at ${path.join(w.daemonHome, "config.toml")}`);
+  });
+
+  it("a restart after a separate install: the upgrade the boot step said waits is no longer said to wait", async () => {
+    const changes = new CodexConfigChanges();
+    const w = world({ configChanges: changes, seats: [{ nodeId: "a", session: "dev-a@r", pane: "codex", selected: true }] });
+    await w.adapter.ensureCodexCorePluginAtBoot(true);
+    expect(w.waits()).toHaveLength(1);
+    // Installed meanwhile by something other than OpenRig, such as the person's own `codex plugin add`.
+    fs.rmSync(path.join(cacheRoot(w.daemonHome), OLDER), { recursive: true, force: true });
+    fs.mkdirSync(path.join(cacheRoot(w.daemonHome), VERSION), { recursive: true });
+    expect(await w.adapter.upgradeCorePluginForResume("a", w.daemonHome)).toBeUndefined();
+    expect(w.adds()).toEqual([]);
+    expect(changes.take() ?? "").not.toContain("waits to install");
+  });
+
+  it("a cache folder alone isn't an install: with the plugin not enabled in the config, the wait stays", async () => {
+    const changes = new CodexConfigChanges();
+    const w = world({ configChanges: changes, seats: [{ nodeId: "a", session: "dev-a@r", pane: "codex", selected: true }] });
+    await w.adapter.ensureCodexCorePluginAtBoot(true);
+    expect(w.waits()).toHaveLength(1);
+    // The new version's folder is in the cache, but the config no longer registers and enables the plugin.
+    fs.rmSync(path.join(cacheRoot(w.daemonHome), OLDER), { recursive: true, force: true });
+    fs.mkdirSync(path.join(cacheRoot(w.daemonHome), VERSION), { recursive: true });
+    fs.writeFileSync(path.join(w.daemonHome, "config.toml"), `[marketplaces.openrig]\nsource = ${JSON.stringify(w.pluginsDir)}\n`);
+    await w.adapter.upgradeCorePluginForResume("a", w.daemonHome);
+    expect(changes.take() ?? "").toContain("waits to install");
   });
 
   it("a restart while another seat still runs there keeps the installed version and says which seat holds it", async () => {
@@ -316,9 +425,9 @@ describe("#3385: a daemon start", () => {
     const home = path.join(root, "home"), codexHome = path.join(root, "codex-home"), bin = path.join(root, "bin"), live = path.join(root, "live");
     for (const dir of [home, codexHome, bin, live]) fs.mkdirSync(dir, { recursive: true });
     const calls = path.join(root, "codex-calls.jsonl");
-    // The daemon's `codex`: records each call. The running seat's `codex` is another file that only stays up.
+    // The daemon's `codex`: records each call. The running seat's `codex` is another file that says it's up and stays up.
     fs.writeFileSync(path.join(bin, "codex"), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nif(process.argv.includes('--help'))console.log('Usage: codex [OPTIONS]\\n  --no-daemon');else if(process.argv.includes('--version'))console.log('codex-cli 0.169.0');\n`, { mode: 0o700 });
-    fs.writeFileSync(path.join(live, "codex"), `#!${process.execPath}\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
+    fs.writeFileSync(path.join(live, "codex"), `#!${process.execPath}\nprocess.stdout.write("ready\\n");\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
     const instance = path.join(root, "instance");
     // The stand-in `codex` comes first; the suite's own PATH follows, so `ps` stays the one the suite chose (hosted macOS
     // runs the suite in a sandbox where the setuid /bin/ps can't start, and puts a nonprivileged copy first on PATH).
@@ -358,12 +467,12 @@ describe("#3385: a daemon start", () => {
     first.db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'codex')")
       .run("node-1", JSON.stringify([{ category: "plugin", absolutePath: path.join(f.instance, "plugins", "openrig-core") }]));
     first.db.prepare("INSERT INTO bindings (id, node_id, tmux_session) VALUES ('binding-1', 'node-1', 'dev-impl@r')").run();
-    first.db.close();
+    await closeComposedDaemon(first);
     installed(f.codexHome, path.join(f.instance, "plugins"));
 
     // The seat's pane: a shell running the seat's Codex.
-    const pane = spawn("/bin/sh", ["-c", `"${path.join(f.live, "codex")}" --stay; exit 0`], { stdio: "ignore" });
-    processes.push(pane);
+    const pane = spawn("/bin/sh", ["-c", `"${path.join(f.live, "codex")}" --stay; exit 0`], { stdio: "ignore", detached: true });
+    groups.push(pane);
     await waitForChild(pane.pid!);
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const second = await startDaemon(f, () => pane.pid!);
@@ -373,16 +482,16 @@ describe("#3385: a daemon start", () => {
       const waits = log.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("[openrig] codex core plugin deferred: "));
       expect(waits).toHaveLength(1);
       expect(waits[0]).toContain("Codex seats running there: dev-impl@r.");
-    } finally { second.db.close(); }
+    } finally { await closeComposedDaemon(second); }
 
     // The seat's Codex has exited and its pane is back at a shell.
-    pane.kill("SIGKILL");
-    const shell = spawn("/bin/sh", ["-c", "sleep 600"], { stdio: "ignore" });
-    processes.push(shell);
+    endGroup(pane);
+    const shell = spawn("/bin/sh", ["-c", "sleep 600"], { stdio: "ignore", detached: true });
+    groups.push(shell);
     const third = await startDaemon(f, () => shell.pid!);
     try {
       expect(f.codexCalls().filter((args) => args[0] === "plugin").map((args) => args.slice(0, 2))).toEqual([["plugin", "add"]]);
-    } finally { third.db.close(); }
+    } finally { await closeComposedDaemon(third); }
   }, 120_000);
 
   it("a next-launch home change does not release the upgrade under a Codex still running in its original home", async () => {
@@ -399,19 +508,21 @@ describe("#3385: a daemon start", () => {
 
     // The record changes while this process is alive; only its next launch uses the new home.
     const pane = spawn(path.join(f.live, "codex"), ["--stay"], {
-      env: { ...process.env, CODEX_HOME: f.codexHome }, stdio: "ignore",
+      env: { ...process.env, CODEX_HOME: f.codexHome }, stdio: ["ignore", "pipe", "ignore"],
     });
     processes.push(pane);
-    await new Promise<void>((resolve, reject) => { pane.once("spawn", resolve); pane.once("error", reject); });
+    // "spawn" can come before Linux shows the new program's argv and environment in /proc (the exec closes the pipe
+    // Node waits on before it sets them), so read once the program itself has said it's running.
+    await readyLine(pane);
     expect((await readNativeProcessLaunch(pane.pid!))?.env.CODEX_HOME).toBe(f.codexHome);
     first.db.prepare("UPDATE nodes SET env_json = ? WHERE id = 'node-1'").run(JSON.stringify({ CODEX_HOME: nextHome }));
-    first.db.close();
+    await closeComposedDaemon(first);
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const second = await startDaemon(f, () => pane.pid!);
     try {
       expect(f.codexCalls().filter((args) => args[0] === "plugin")).toEqual([]);
       expect(cached(f.codexHome)).toEqual([OLDER]);
       expect(log.mock.calls.some((call) => String(call[0]).includes("Codex seats running there: dev-impl@r."))).toBe(true);
-    } finally { second.db.close(); }
+    } finally { await closeComposedDaemon(second); }
   }, 120_000);
 });

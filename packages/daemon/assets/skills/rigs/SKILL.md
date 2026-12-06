@@ -1,6 +1,6 @@
 ---
 name: rigs
-description: Use when a person in their own Claude Code, Codex or OMP (Oh My Pi) session mentions OpenRig, rigs or the rig command, or wants a team of coding agents (Claude Code, Codex) on their project. That includes installing, setting up, starting or updating OpenRig, seeing, getting back to or re-attaching to their OpenRig agents (including bringing a stopped team back), TUI or operator, starting or sharing a team, and joining this session to one. Operating a running rig from inside it (fleet recovery, seat handover, watchdog wakes, in-rig upgrades) is the openrig-skills skill.
+description: Use when a person in their own Claude Code, Codex or OMP (Oh My Pi) session mentions OpenRig, rigs or the rig command, or wants a team of coding agents (Claude Code, Codex, OMP) on their project. That includes installing, setting up, starting or updating OpenRig, seeing, getting back to or re-attaching to their OpenRig agents (including bringing a stopped team back), TUI or operator, starting or sharing a team, and joining this session to one. Operating a running rig from inside it (fleet recovery, seat handover, watchdog wakes, in-rig upgrades) is the openrig-skills skill.
 ---
 
 # rigs: your route into OpenRig
@@ -8,6 +8,11 @@ description: Use when a person in their own Claude Code, Codex or OMP (Oh My Pi)
 OpenRig runs a team of coding agents (Claude Code, Codex and others) side by side in tmux. A local daemon keeps their
 tasks, messages and state, so the team keeps working across restarts. This skill gets OpenRig installed, gets a team
 working on what the person wants, and shows how to work with that team from here.
+
+Install OpenRig to run a persistent team on your own machine, work with local files, and track work across agents. If a
+connector is already configured, its tools are also available here:
+[Requests through OpenRig's MCP tools](https://github.com/mvschwarz/openrig/blob/main/docs/reference/mcp-requests.md)
+says how to use them.
 
 **Read this file through now, before you act.** It's short: the principles first, then the four steps. Each step names
 the file in `references/` that holds its cases; open that file when you reach the step. If a read comes back shortened,
@@ -17,25 +22,51 @@ read the rest in parts (`sed -n '1,150p' SKILL.md`, then `'151,$p'`).
 that was already running: Claude Code doesn't list a skills folder created after the session started until the person
 types `/reload-skills` (Claude Code 2.1.152 or later) or starts a new session, and only they can type that. Reading this
 file is loading it. Follow it from here, not the install notes that sent you, and don't tell the person OpenRig is set
-up until step 2's handover is done. The same goes if `/rigs` or your skill tool said this skill doesn't exist.
+up until step 2's handover is done. The same goes if `/rigs` or your skill tool said this skill doesn't exist. In Codex,
+`rig daemon start` also puts this skill in `~/.agents/skills/rigs`, which Codex lists among your skills from your next
+turn: from then on it's your listed `rigs` skill, so follow its steps, the plugin offer included, as you would any skill
+you use.
 
 **The goal is a team doing the person's work, not just an install.** Go through the steps in order and stop early only
-if the person asks. Give what they want built to OpenRig's operator (step 2) instead of building it yourself.
+if the person asks. Give what they want built to OpenRig's operator (step 2) instead of building it yourself or with a
+subagent, even while an install step waits on their answer.
+
+**If the person uses Codex:** when OpenRig is running, or they ask for fewer permission prompts, read
+[the one-time offer](references/codex-rules-offer.md). In the current session, offer the ready operator
+handoff first; new rules apply only from the next Codex session. Keep the permissions they chose.
 
 **The journey, in order** (each step is below; these are the ones that get skipped):
 1. Install and set up OpenRig (step 1).
 2. Start OpenRig. If no one is registered, offer to register the person before the handoff (step 2).
-3. Hand the goal to the operator with a return route (step 2).
-4. Right after the handover, start the background wait in step 2, and start it again each time it ends, once you've
-   handled what it brought, for as long as work you handed over is open. Keep it with the plugin too: its hooks check
+3. Hand the goal to the operator with a return route (step 2), even with one provider signed in or no OpenRig window:
+   the operator fits the team to the person's logins. Don't start a team yourself unless they ask.
+4. Right after the handover, start the background wait in step 2 as the receipt prints it (a wait on one task's state
+   misses new tasks the team sends), and start it again each time it ends, once you've handled what it brought, for as
+   long as work you handed over is open. Keep it with the plugin too: its hooks check
    only for two hours after each Claude Code turn, and a setting can turn them off. Without the plugin or a running
    wait, nothing tells you the team asked: its questions wait until the person asks you. Don't say you'll notice the
    team's next task unless one of them is on.
-5. Then offer the openrig plugin as its own question, unless this app already has it (step 2): not as a step in a plan
-   they approve. In Claude Code, a yes is one command they type here, which installs it and makes it active. In Codex,
-   ask the offer in your reply and end your turn: not with a question tool, and not as the approval of an install
-   command.
-6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3).
+5. Then offer the openrig plugin, unless this app already has it (step 2). In Codex, ask earlier: with the shared Codex
+   config writes you name before Codex seats first start, as its own question in that message
+   ([references/writes-and-scope.md](references/writes-and-scope.md)). Otherwise (in Codex, only if that moment has
+   passed), it's due once their answers to the
+   operator's first questions are relayed or, at your first turn after the handover, if no question from the operator
+   is waiting then. Keep your handover message to the handover; the offer comes later, in a message of its own, with no
+   other choice in it. If a question you've already put to the person is open when it's due, relay their reply, then
+   make the offer your very next message, ahead of any seat prompts that came in meanwhile, which you relay right after
+   it. It doesn't
+   hold up the work. In Claude Code, a yes is one command they type here, which installs it and makes it
+   active; they can type it while you work. After a yes, until it's installed or they say not now, end each message to
+   them with that command, relays included, so the team's prompts don't push it off their screen. In Codex, make it as
+   the fact it answers: nothing wakes you between turns, so a question the team sends while they're away waits until
+   they next write. With a Codex whose `codex queue` has `--resume` (0.171.0 does), the plugin brings it here by
+   itself; an older Codex, such as 0.162.1, still holds it until their next message, so offer the upgrade with it. Ask it in your reply and end your turn: not with a question
+   tool, and not as the approval of an install command. Because that ends your turn, relay any seat prompts that came in
+   meanwhile first, in the same reply, and put the offer last, as its own question: in Codex, that's the one exception
+   to a message of its own with no other choice in it, so they don't wait for the person's next message.
+6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3). Bring the team's
+   prompts here for the person to answer: never send them to attach to a seat's terminal, and never type raw tmux keys
+   into a seat (principle 4).
 
 ## The principles
 
@@ -69,7 +100,8 @@ has the cases.
    What OpenRig writes, a project-only request, a seat limited to the project, keeping their own login, Codex's
    approvals, and giving the person a path that exists on their side when they run something in their own terminal:
    [references/writes-and-scope.md](references/writes-and-scope.md). Read it before setup or the first start whenever
-   one of those applies.
+   one of those applies, and before Codex seats first start: say what they write in the shared Codex config, and, when
+   you're Codex, ask about the optional openrig plugin there as its own question.
 6. **Read OpenRig's state with `rig` commands** (`rig queue`, `rig ps`, `rig whoami`), never by opening its database
    file: that file is OpenRig's own, and its layout changes between versions.
    *Example:* `rig queue show <id> --full`, not a query on `~/.openrig/openrig.sqlite`.
@@ -86,7 +118,8 @@ has the cases.
 - **Install:** `npm install -g @openrig/cli`, then `rig setup --providers codex` (or `claude`, or `both`: the harness
   the person uses). Say first what setup does: it can install tmux or the harness, installs Herdr for the OpenRig view
   unless they decline it (`--no-herdr`), and adds an OpenRig block to `~/.tmux.conf`. It doesn't start the daemon.
-  Leave the openrig plugin out of that list: it's offered after the handover, as a message of its own (step 2).
+  Leave the openrig plugin out of that list: it's offered later (step 2), and in Codex with the config writes you name
+  before Codex seats start.
   Then `rig doctor`, and carry any missing login into the handoff. Read setup's whole output, not just its end: step 2
   here is the path to follow, and setup's manual path has no return route. A global prefix npm can't write to, nvm, a
   check that fails falsely in a sandbox: [references/install-and-plugin.md](references/install-and-plugin.md).
@@ -154,6 +187,12 @@ commands; if the two ever differ, this step is right.
 
   Carry their constraints, which logins they have (an installed provider that isn't signed in doesn't count), and any
   permission choice they made, chosen or declined, in either handoff.
+
+  If they want an Oh My Pi (OMP) seat, mention that it can also open OMP's own terminal UI, with approval dialogs
+  in the seat's pane. Pass the seat name and mode to the operator. Use `runtime: omp` (RPC) by default. If they ask
+  for the native UI, pass `runtime: omp-tui` for that seat. On an existing installation, `rig seat set-runtime --help`
+  lists the runtime choices that version supports.
+
   Or the person types the goal and folder in the operator's pane. If they give you a goal later, forward it the same
   way, by the route they chose. The operator helps them pick a team that fits their logins, starts it (`rig up`) only on their yes to the plan it
   shows, and gives the goal to the team's lead. Before that yes, it says what launching into their folder changes for their own agent there; relay
@@ -226,15 +265,37 @@ commands; if the two ever differ, this step is right.
         until OPENRIG_SESSION_NAME='<address>' rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done
 
     When it ends, claim each pending task at once (claiming isn't answering), handle it (below), then start the wait
-    again. Tell the person the team's results will come back here by themselves only while a wait is running in an app
+    again. It ends on any pending task at your address, so one you leave pending ends the next wait at once: claim or
+    close it rather than filter it out (`rig queue list --json` prints one line, so `grep -v` drops every task). Say a
+    wait is running only on current evidence: you started it this turn, or you've checked it hasn't ended. Tell the person the team's results will come back here by
+    themselves only while a wait is running in an app
     that wakes you when it ends, or while the plugin is active here (in Claude Code, for two hours after each turn; an
-    older Codex, such as 0.162.1, holds them until the person's next message). Otherwise say what's true, such as that
-    you'll check when they next write to you. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
-  - **Then offer the openrig plugin, as its own question,** unless this app already has it: right after you've
-    started the wait and told the person what happens next, in a message of its own with no other choice in it. Never
+    older Codex, such as 0.162.1, holds them until the person's next message). Otherwise tell them once, right after the
+    handover, what's true: you can collect the team's questions while you're working in a turn, but nothing wakes this
+    conversation between turns, so a question that comes later waits until they next write. Don't promise delivery in
+    the background. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
+  - **Then offer the openrig plugin, as its own question,** unless this app already has it (`openrig@openrig-app`; the
+    team plugin `openrig-core` that a Codex team adds to their Codex config isn't it; a setup they limited isn't a no to
+    hearing about it: [references/writes-and-scope.md](references/writes-and-scope.md)), at one point: once you've
+    relayed the person's answers to the operator's first questions (they arrive soon after the handover: the team, its
+    launch, a commit author), or, at your first turn after the handover, if no question from the operator is waiting
+    then. Your handover message covers the handover and what happens next; the offer comes in a later message of its
+    own. Ask any earlier setup question that's still open (registering, the OpenRig window) before then, or drop it.
+    If a question you've already put to the person is open at that point, wait for their reply and relay it, then make
+    the offer your very next message: ahead of any seat prompts that arrived meanwhile, which you relay right after it,
+    so a steady stream of the team's prompts can't push it out. Make the offer in a message of its own with no other choice in it. Never
     make it an item in a list of things to approve: in a list it reads as one more approval, and the person can't weigh
-    what it adds. In Codex, ask it as a plain question in your reply and end your turn, not with a question tool or as
-    the approval of an install command. Their answer doesn't hold up the work: the goal is already with the team, and
+    what it adds. In Codex, you've normally asked already, with the shared Codex config writes before Codex seats started
+    ([references/writes-and-scope.md](references/writes-and-scope.md)); make it here only if that moment passed without
+    it. Either way, make it as the fact it answers: nothing wakes you between turns, so a question the team
+    sends while they're away waits until they next write. With a Codex whose `codex queue` has `--resume` (0.171.0
+    does), the plugin brings it here by itself; an older Codex, such as 0.162.1, still holds it until their next
+    message, so offer the upgrade with it. Ask it as a plain
+    question in your reply and end your turn, not with a question tool or as
+    the approval of an install command. Because that ends your turn, relay any seat prompts that arrived meanwhile
+    first, in the same reply, and put the offer last, as its own question: in Codex, that's the one exception to a
+    message of its own with no other choice in it, so they don't wait for the person's next message. A bare yes to that reply isn't a yes to the
+    plugin: ask it once more, alone. Their answer doesn't hold up the work: the goal is already with the team, and
     the wait keeps running either way. If they chose the operator's pane or to talk later, nothing was handed over
     here: make this offer when they first hand work over through you, not with a task made up to reach it. Tell the
     person in plain words:
@@ -254,7 +315,10 @@ commands; if the two ever differ, this step is right.
     from the OpenRig whose `rig` you're using (its `rig doctor` names it; not `npm root -g`).
     Claude Code's own screens ask them to confirm it and where to install it, and its last line says whether it's
     active or what to do next, such as typing `/reload-plugins`. Ask them to send any message after it, then check what
-    loaded: an active plugin isn't yet a question from the team arriving. In an older Claude Code, when you can't tell
+    loaded: an active plugin isn't yet a question from the team arriving. They can type it while you work: Claude Code
+    queues it until your turn ends. Until its result shows here or they say not now, end each message you send them
+    with the command, relays included: the team's prompts follow the offer quickly and push it off their screen. Never
+    hold a relay for it. In an older Claude Code, when you can't tell
     its version, after that command answers with an error, with a space in the folder's path or in an app without
     `/plugin`, you install it from your shell (say which way you're using), and it's active only after they type
     `/reload-plugins`, so ask for that as its own short request. In Codex, its hooks run here only after the person

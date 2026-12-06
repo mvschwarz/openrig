@@ -1,11 +1,12 @@
 import { Command } from "commander";
 import { spawn } from "node:child_process";
-import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DaemonClient } from "../client.js";
 import { daemonStatusGuard, getDaemonStatus, getDaemonUrl } from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
+import { sessionRigOf } from "../session-name.js";
 import { describeUsage, runAcpAssignment, type AcpOutcomeKind, type AcpQueue, type AcpUsage } from "../acp/connector.js";
 import type { JsonRpcErrorObject } from "../acp/json-rpc-stdio.js";
 import { findRunProcesses, RUN_MARKER } from "../acp/run-processes.js";
@@ -75,7 +76,11 @@ function readJson(file: string): Record<string, unknown> | undefined {
 function onPath(bin: string, path = ""): string | undefined {
   for (const dir of path.split(delimiter)) {
     if (!dir) continue;
-    try { if (statSync(join(dir, bin)).isFile()) return join(dir, bin); } catch { /* not in this folder */ }
+    const candidate = join(dir, bin);
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile()) return candidate;
+    } catch { /* try the next PATH entry */ }
   }
   return undefined;
 }
@@ -145,6 +150,8 @@ export interface ExecRun {
   self: string;
   permissionsTo?: string;
   loadSession?: string;
+  sessionId?: string;
+  resumedFrom?: string;
   pollMs: number;
   adapterVersion?: string;
   native: string;
@@ -164,6 +171,7 @@ export interface ExecRun {
 
 const now = () => new Date().toISOString();
 const runPath = (runId: string) => join(runsDir(), `${runId}.json`);
+const execRunId = /^exec-\d{14}-[a-f0-9]{8}$/;
 /** A row's claims: one file per generation, `000001.json` upward, each published whole and never removed. */
 const rowDir = (qitemId: string) => join(runsDir(), "rows", qitemId.replace(/[^A-Za-z0-9._-]/g, "_"));
 
@@ -342,7 +350,7 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
       progress: (text) => process.stdout.write(text), cancelRequested, detachRequested,
       missingSession: HARNESSES[run.harness]?.missingSession, onSettled: (report) => { settle = report; },
     });
-    await end({ state: "finished", outcome: outcome.kind, summary: outcome.summary, usage: outcome.usage, settle, endedAt: now() });
+    await end({ state: "finished", outcome: outcome.kind, summary: outcome.summary, sessionId: outcome.sessionId, usage: outcome.usage, settle, endedAt: now() });
     return outcome.kind === "completed" ? 0 : 2;
   } catch (error) {
     await end({ state: "finished", outcome: "failed", summary: (error as Error).message, settle, endedAt: now() });
@@ -437,9 +445,10 @@ export function execCommand(deps: ExecDeps = {}): Command {
     .command("run <qitemId> [agent...]")
     .description("Start one queue-owned turn on a named harness or an explicit ACP command")
     .option("--harness <name>", `The harness: ${Object.keys(HARNESSES).join(" or ")} (rig exec harnesses)`)
-    .option("--cwd <dir>", "The agent session's working directory", process.cwd())
+    .option("--cwd <dir>", "The agent session's working directory")
     .option("--permissions-to <session>", "The seat that answers the agent's permission requests (default: this seat)")
     .option("--load-session <id>", "Continue an earlier session; nothing new starts when it can't be loaded")
+    .option("--from-run <runId>", "Start a new turn on this row using a prior run's recorded native session")
     .option("--wait", "Wait here for the outcome; leaving the wait (Ctrl-C) never cancels the run")
     .option("--plan", "Show what would run, with its versions, and start nothing")
     .option("--again", "Start another turn on a row whose earlier run has ended")
@@ -462,27 +471,51 @@ harnesses lists what each harness reads). A permission request becomes a row to 
 
 Guide: rig context get reference/acp-agents.md`)
     .addHelpText("after", "\nExplicit ACP command: rig exec run QITEM --cwd /workspace -- /path/to/agent acp")
-    .action(async (qitemId: string, agent: string[], opts: { harness?: string; cwd: string; permissionsTo?: string; loadSession?: string; wait?: boolean; plan?: boolean; again?: boolean; pollSeconds: string }) => {
-      if (Boolean(opts.harness) === Boolean(agent.length)) {
+    .action(async (qitemId: string, agent: string[], opts: { harness?: string; cwd?: string; permissionsTo?: string; loadSession?: string; fromRun?: string; wait?: boolean; plan?: boolean; again?: boolean; pollSeconds: string }) => {
+      const seat = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME");
+      let source: ExecRun | undefined;
+      if (opts.fromRun !== undefined) {
+        const rig = seat && sessionRigOf(seat);
+        source = execRunId.test(opts.fromRun) ? readRun(opts.fromRun) : undefined;
+        if (!rig || !source || sessionRigOf(source.self) !== rig || source.qitemId !== qitemId || !source.endedAt || !source.sessionId) {
+          console.error(`No finished rig exec run ${opts.fromRun} with a recorded native session for ${qitemId} in this rig.`);
+          process.exitCode = 1;
+          return;
+        }
+        const recordedAgent = source.agent;
+        const ignored = [
+          opts.harness !== undefined && opts.harness !== source.harness ? "--harness" : undefined,
+          agent.length > 0 && (agent.length !== recordedAgent.length || agent.some((arg, index) => arg !== recordedAgent[index]))
+            ? "explicit agent command" : undefined,
+          opts.loadSession !== undefined && opts.loadSession !== source.sessionId ? "--load-session" : undefined,
+        ].filter(Boolean);
+        if (ignored.length > 0) {
+          console.error(`Not used: ${ignored.join(", ")}. --from-run selected the recorded agent and native session.`);
+        }
+      }
+      if (!source && Boolean(opts.harness) === Boolean(agent.length)) {
         console.error("Choose one named --harness or supply an ACP command after --.");
         process.exitCode = 1;
         return;
       }
-      const harness = opts.harness && Object.hasOwn(HARNESSES, opts.harness) ? HARNESSES[opts.harness] : undefined;
-      if (opts.harness && !harness) {
+      const harnessName = source?.harness ?? opts.harness;
+      const harness = harnessName && Object.hasOwn(HARNESSES, harnessName) ? HARNESSES[harnessName] : undefined;
+      if (!source && opts.harness && !harness) {
         console.error(`No harness ${opts.harness}; the named ones are ${Object.keys(HARNESSES).join(", ")}`);
         process.exitCode = 1;
         return;
       }
-      const resolved = harness ? resolveHarness(harness) : undefined;
-      const invocation = resolved?.command ? [resolved.command] : agent;
+      const resolved = !source && harness ? resolveHarness(harness) : undefined;
+      const invocation = source?.agent ?? (resolved?.command ? [resolved.command] : agent);
+      const cwd = opts.cwd !== undefined ? resolve(opts.cwd) : source?.cwd ?? process.cwd();
+      const loadSession = source?.sessionId ?? opts.loadSession;
+      const again = opts.again || source !== undefined;
       if (opts.plan) {
         if (resolved) console.log(describeHarness(resolved));
-        console.log(`  would run: ${resolved?.problem ? resolved.harness.bin : JSON.stringify(invocation)} for ${qitemId} in ${resolve(opts.cwd)}${opts.loadSession ? `, continuing session ${opts.loadSession}` : ", in a new session"}; permission requests to ${opts.permissionsTo ?? "this seat"}`);
+        console.log(`  would run: ${resolved?.problem ? resolved.harness.bin : JSON.stringify(invocation)} for ${qitemId} in ${cwd}${loadSession ? `, continuing session ${loadSession}` : ", in a new session"}; permission requests to ${opts.permissionsTo ?? "this seat"}`);
         if (resolved?.problem) process.exitCode = 1;
         return;
       }
-      const seat = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME");
       if (!seat) { console.error("rig exec run acts as the seat that owns the row, but OPENRIG_SESSION_NAME isn't set"); process.exitCode = 1; return; }
       if (resolved?.problem) { console.error(resolved.problem); process.exitCode = 1; return; }
       const queue = await queueFor();
@@ -493,12 +526,12 @@ Guide: rig context get reference/acp-agents.md`)
       const previous = previousId ? readRun(previousId) : undefined;
       if (previous) {
         const run = await reconcileRun(previous, async () => queue);
-        if (opts.again && !run.endedAt) {
-          console.error(`${run.runId} is still ${run.state} on ${qitemId}; cancel it (rig exec cancel ${run.runId}) or let it end before --again`);
+        if (again && !run.endedAt) {
+          console.error(`${run.runId} is still ${run.state} on ${qitemId}; cancel it (rig exec cancel ${run.runId}) or let it end before starting another turn`);
           process.exitCode = 1;
           return;
         }
-        if (!opts.again) {
+        if (!again) {
           const waiter = armWait(opts.wait);
           console.log(`${qitemId} already has a run, so the task isn't sent twice:\n${describeRun(run)}\nOnce it has ended, --again starts another turn on this row.`);
           await report(run, waiter);
@@ -513,8 +546,8 @@ Guide: rig context get reference/acp-agents.md`)
 
       const runId = newId("exec", 4);
       const run: ExecRun = {
-        runId, qitemId, harness: harness?.name ?? "acp", agent: invocation, cwd: resolve(opts.cwd), self: seat,
-        permissionsTo: opts.permissionsTo, loadSession: opts.loadSession, pollMs: Math.max(1, Number(opts.pollSeconds) || 2) * 1000,
+        runId, qitemId, harness: harness?.name ?? "acp", agent: invocation, cwd, self: seat,
+        permissionsTo: opts.permissionsTo, loadSession, resumedFrom: source?.runId, pollMs: Math.max(1, Number(opts.pollSeconds) || 2) * 1000,
         adapterVersion: resolved?.adapterVersion, native: resolved?.native ?? "unknown", state: "requested", pid: process.pid,
         processStart: processStart(process.pid), requestedAt: now(),
         transcript: join(runsDir(), `${runId}.jsonl`), connectorLog: join(runsDir(), `${runId}.connector.log`),
@@ -556,6 +589,34 @@ Guide: rig context get reference/acp-agents.md`)
       console.log(`  rig exec status ${runId} shows it; rig exec cancel ${runId} cancels it.`);
       deps.afterAnnounce?.();
       await report(current, waiter);
+    });
+
+  cmd
+    .command("history")
+    .description("List rig exec runs in the current rig, newest first")
+    .option("--rig <name>", "Rig whose local runs to list (defaults to the current seat's rig)")
+    .option("--json", "JSON output")
+    .action((opts: { rig?: string; json?: boolean }) => {
+      const seat = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME");
+      const rig = opts.rig ?? (seat && sessionRigOf(seat));
+      if (!rig) {
+        console.error("No current rig. Use rig exec history --rig <name> outside a managed seat.");
+        process.exitCode = 1;
+        return;
+      }
+      let files: string[];
+      try {
+        files = readdirSync(runsDir());
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        files = [];
+      }
+      const runs = files
+        .filter((file) => file.endsWith(".json") && execRunId.test(file.slice(0, -5)))
+        .map((file) => readRun(file.slice(0, -5)))
+        .filter((run): run is ExecRun => run !== undefined && sessionRigOf(run.self) === rig)
+        .sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
+      console.log(opts.json ? JSON.stringify(runs, null, 2) : runs.map(describeRun).join("\n\n") || "No rig exec runs in this rig.");
     });
 
   cmd

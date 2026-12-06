@@ -8,12 +8,13 @@ import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
 import type { ClaudeSeatRelaunch, ProviderService, SeatRestart } from "../domain/provider/provider-service.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SnapshotCapture } from "../domain/snapshot-capture.js";
-import type { SnapshotRepository } from "../domain/snapshot-repository.js";
+import { carriesDownSeatResumeSources, type SnapshotRepository } from "../domain/snapshot-repository.js";
 import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { periodicCarryIsCurrent, snapshotLaunchOutcome } from "../domain/restore-orchestrator.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { resolveActiveSnapshotSession } from "../domain/active-occupant.js";
+import { followCurrentSeatSession } from "../domain/rehydrate-eligibility.js";
 import { readClaudeSeatTokenRef } from "../domain/claude-seat-token.js";
 import type { EventBus } from "../domain/event-bus.js";
 import { processArgv, verifyClaudePaneRuntime, type NativeProcessLister } from "../domain/native-process-lineage.js";
@@ -23,7 +24,8 @@ import { accountRefUses, ProviderAccountRefsRepository, readAccountRefInput, typ
 import type { PlanCheck } from "../domain/provider/assignment-plan.js";
 import { checkMoveReport, credentialRefusal, findCredential, MOVE_REPORT_TAG, readMoveReport, renderMoveReport, type MoveReport } from "../domain/provider/subscription-move-report.js";
 import { QueueRepositoryError, type QueueRepository } from "../domain/queue-repository.js";
-import { requireSenderIdentity, resolveRecordedProvenance, transportSenderSession } from "./require-sender-identity.js";
+import { requireSenderIdentity, transportSenderSession } from "./require-sender-identity.js";
+import { resolveQueueWriterProvenance } from "./queue-writer-runtime.js";
 import { seatLifecycleService, runtimeSwitchService } from "./seat.js";
 import {
   readUsageAcrossHosts,
@@ -65,8 +67,9 @@ function successorDryRun(c: Context): (seat: string, home: string) => Promise<Pl
 
 function seatRestartOf(c: Context): SeatRestart {
   return {
-    plan: (seat, nodeId) => seatLifecycleService(c).restartInPlace({ seatRef: seat, plan: true, ...(nodeId !== undefined ? { nodeId } : {}) }),
-    run: (seat, reason, nodeId) => seatLifecycleService(c).restartInPlace({ seatRef: seat, reason, ...(nodeId !== undefined ? { nodeId } : {}) }),
+    // A provider switch restarts a Codex seat for its home's account; a Claude seat is refused as not_codex, as before #3766.
+    plan: (seat, nodeId) => seatLifecycleService(c).restartInPlace({ seatRef: seat, plan: true, codexOnly: true, ...(nodeId !== undefined ? { nodeId } : {}) }),
+    run: (seat, reason, nodeId) => seatLifecycleService(c).restartInPlace({ seatRef: seat, reason, codexOnly: true, ...(nodeId !== undefined ? { nodeId } : {}) }),
   };
 }
 
@@ -131,19 +134,55 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
       const selected = snapshots.selectRestoreUsable(rigId);
       if (!selected.ok) return { snapshotId: null, resumes: false, why: `has no usable snapshot (${selected.message})` };
       const { snapshot, selection } = selected;
-      const carry = snapshot.kind === "auto-periodic" && selection.mode === "automatic";
+      const carry = carriesDownSeatResumeSources(snapshot.kind) && selection.mode === "automatic";
       const node = rigRepo.getRig(rigId)?.nodes.find(current => current.id === nodeId);
+      // A seat with no pod: its plain launch is a node launch, which restores nothing (routes/sessions.ts). Only
+      // `--snapshot-id` reaches restore, as an explicit selection that neither follows the seat's current conversation nor
+      // uses the periodic carry. So its forecast is what naming this snapshot resumes, and the switch prints that launch.
+      if (node && !node.podId) {
+        const named = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", false, node.restorePolicy);
+        const occupant = resolveActiveSnapshotSession(snapshot.data, nodeId);
+        if (named.kind === "resume" && occupant.kind === "resolved") {
+          return { snapshotId: snapshot.id, resumes: true, via: "snapshot", conversation: occupant.session.resumeToken ?? null };
+        }
+        // Only the periodic carry would resume it (a pod seat's plain launch's case, with the same conditions), and no launch of
+        // a seat with no pod uses the carry: the switch saves the reference, as before, and promises no launch.
+        const carried = carry && occupant.kind === "none" ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
+        const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+        if (carried?.nodeId === nodeId && registry
+          && snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", true, node.restorePolicy).kind === "resume"
+          && periodicCarryIsCurrent(rigRepo.db, registry.getSessionsForRig(rigId), rigId, nodeId, carried, node.runtime,
+            snapshot.data.nodes.find((n) => n.id === nodeId)?.runtime, node.restorePolicy)) {
+          return { snapshotId: snapshot.id, resumes: false, saveOnly: true,
+            why: "holds this seat's conversation only for the periodic carry, which no launch of a seat with no pod uses" };
+        }
+        return { snapshotId: snapshot.id, resumes: false, why:`${named.kind === "resume" ? "names no single occupant for this seat" : named.why}, `
+          + "and this seat has no pod: only a launch with --snapshot-id restores it, which doesn't follow a newer conversation or use the periodic carry" };
+      }
+      const sessionRegistry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+      // The seat's current session, when the snapshot's choice predates it, as the launch follows it.
+      if (sessionRegistry && selection.mode === "automatic" && (node?.restorePolicy ?? "resume_if_possible") === "resume_if_possible") {
+        const captured = resolveActiveSnapshotSession(snapshot.data, nodeId);
+        const carriedSource = carry && captured.kind === "none" ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
+        if (captured.kind !== "ambiguous" && !(carriedSource && carriedSource.nodeId !== nodeId)) {
+          const source = captured.kind === "resolved" ? captured.session : carriedSource?.nodeId === nodeId ? carriedSource : null;
+          const follow = followCurrentSeatSession(rigRepo.db, sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
+            source?.id ?? null, "claude-code", source?.resumeToken);
+          if (follow.kind === "resume") return { snapshotId: snapshot.id, resumes: true, via: "current-conversation", conversation: follow.session.resumeToken ?? null };
+          if (follow.kind === "decide") return { snapshotId: snapshot.id, resumes: false, why: `stops for a decision: ${follow.error(node?.logicalId ?? nodeId, "rig seat launch --fresh")}` };
+        }
+      }
       const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", carry, node?.restorePolicy);
       if (outcome.kind !== "resume") return { snapshotId: snapshot.id, resumes: false, why: outcome.why };
       const occupant = resolveActiveSnapshotSession(snapshot.data, nodeId);
-      if (occupant.kind === "resolved") return { snapshotId: snapshot.id, resumes: true, automatic: false, conversation: occupant.session.resumeToken ?? null };
+      if (occupant.kind === "resolved") return { snapshotId: snapshot.id, resumes: true, via: "snapshot", conversation: occupant.session.resumeToken ?? null };
       const carried = snapshot.data.periodicResumeSourcesByNode?.[nodeId];
       const sessions = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
       if (!carried || !sessions || !periodicCarryIsCurrent(rigRepo.db, sessions.getSessionsForRig(rigId), rigId, nodeId, carried,
         node?.runtime, snapshot.data.nodes.find((n) => n.id === nodeId)?.runtime, node?.restorePolicy)) {
         return { snapshotId: snapshot.id, resumes: false, why: "carries a periodic resume source that is no longer this seat's current resumable session" };
       }
-      return { snapshotId: snapshot.id, resumes: true, automatic: true, conversation: carried.resumeToken ?? null };
+      return { snapshotId: snapshot.id, resumes: true, via: "periodic-carry", conversation: carried.resumeToken ?? null };
     },
     effortChange: async (nodeId, pane) => {
       const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
@@ -636,7 +675,7 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
         tags: [MOVE_REPORT_TAG],
         // A report to a person's seat follows the queue's rule for human-routed items: it names its evidence.
         ...(typeof body.evidenceRef === "string" && body.evidenceRef.trim() ? { evidenceRef: body.evidenceRef.trim() } : {}),
-        identityProvenance: resolveRecordedProvenance(c, identity),
+        ...resolveQueueWriterProvenance(c, identity),
       });
       return c.json({ qitemId: item.qitemId, report: check.report }, 201);
     } catch (error) {

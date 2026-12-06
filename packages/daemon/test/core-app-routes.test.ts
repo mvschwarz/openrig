@@ -18,15 +18,14 @@ import { CoreAppAccess } from "../src/domain/core-app-access.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createTestApp } from "./helpers/test-app.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const closes: Array<() => void> = [];
 afterEach(() => { for (const close of closes.splice(0)) close(); });
 describe("Core app boundary", () => {
   it("requires app authentication even on tokenless loopback and rejects sender attribution as authentication", async () => {
-    const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); closes.push(() => db.close());
+    const db = cloneAllMigrationsTestDb(); closes.push(() => db.close());
     const { app } = createTestApp(db);
     for (const headers of [{}, { "X-OpenRig-Session": "human-test@external" }, { Authorization: "Bearer operator" }]) {
       const response = await app.request("/api/apps/v1/capabilities", { headers });
@@ -55,7 +54,7 @@ const PERSON = "human-test@external", OTHER = "human-other@external";
 const registry = { ok: true as const, entities: [PERSON, OTHER].map(address => ({ entityId: address.split("@")[0]!, class: "human" as const,
   displayName: address, address, connectorBindings: [], prefs: { deliveryClass: "A" as const } })) };
 function fixture(operatorToken: string | null = "operator", permissionDecider?: () => { session: string } | null) {
-  const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); closes.push(() => db.close());
+  const db = cloneAllMigrationsTestDb(); closes.push(() => db.close());
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry, ...(permissionDecider ? { permissionDecider } : {}),
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
@@ -273,6 +272,14 @@ describe("submission interruption and fencing", () => {
     expect(a.status).toBe(200); expect(b.status).toBe(200); expect(loser.status).toBe(409);
     expect(f.log.countAll()).toBe(1); expect(f.db.prepare("SELECT COUNT(*) n FROM queue_items WHERE reply_to = ?").get(f.ask.qitemId)).toEqual({ n: 1 });
   });
+});
+
+it("records a typed reply as the answer to the question it names (#3556), with its answer_recorded event", async () => {
+  const f = await jobFixture(); const seq = f.bus.maxSeq();
+  expect((await f.send("/v1/answers/answer_named", { ...f.binding(), answer: { kind: "typed-reply", text: "Ship on Friday" } }, f.token)).status).toBe(200);
+  expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "done",
+    humanAnswers: { q1: { kind: "typed-reply", text: "Ship on Friday", placement: "explicit", unansweredCount: 0 } } });
+  expect(f.bus.replayAll(seq).filter((e) => e.type === "queue.answer_recorded")).toEqual([expect.objectContaining({ questionId: "q1", complete: true })]);
 });
 
 it("keeps a committed return when audit append fails at close, and rejects a later changed-question repair without writing", async () => {

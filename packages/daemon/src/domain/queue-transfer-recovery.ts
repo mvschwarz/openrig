@@ -62,7 +62,7 @@ function verifyRestoredActivation(db: Database.Database, record: TransferActivat
         !entries.some(row => row.originId === null && row.note?.startsWith(`activated from ${record.origin.hostId} (transfer ${record.transferId}, operation ${record.operationId});`))) missingHistory.push(id);
   }
   const erasedId = db.prepare("SELECT 1 FROM queue_erased_ids WHERE qitem_id = ?");
-  for (const id of new Set([...(archive?.erasedIds ?? []), ...record.rows.erased.filter(id => !sourceRows.has(id))])) {
+  for (const id of new Set([...(archive?.erasedIdRows.map(row => String(row.qitemId)) ?? []), ...record.rows.erased.filter(id => !sourceRows.has(id))])) {
     if (!erasedId.get(id) && !missingRows.includes(id)) missingRows.push(id);
   }
   const erasedRig = db.prepare("SELECT 1 FROM queue_erased_rigs WHERE rig_id = ? AND members_digest = ?");

@@ -32,7 +32,7 @@ import { buildLedgerExplorer } from "./crash-cart/ledger-explorer.js";
 import type { CrashCartModel } from "./crash-cart/crash-cart-model.js";
 import type { DaemonState, DaemonUnverifiedEvidence } from "./crash-cart/contract.js";
 import { runtimeMarkSegs } from "./topology/runtime-marks.js";
-import { hostLabel, hostReachabilityLabel } from "./topology/host-label.js";
+import { hostLabel, hostNavigationLabel, hostReachabilityLabel } from "./topology/host-label.js";
 import { connectedAssistantLines } from "./connected-assistants.js";
 import { barCells, flashActive, reducedMotion, spinnerFrame } from "./motion.js";
 import { columnIndex, columns, explorerWidth, MOTION_FRAME_MS } from "./visual-layout.js";
@@ -298,6 +298,7 @@ function operationalState(status: string, motion: MotionCtx): { mark: string; wo
   if (key === "failed" || key === "down") return { mark: "✕", word: "failed" };
   if (key === "idle") return { mark: "·", word: "idle" };
   if (key === "detached" || key === "stopped") return { mark: "○", word: "detached" };
+  if (key === "kept-down") return { mark: "○", word: "kept down" };
   return { mark: "?", word: "unknown" };
 }
 
@@ -451,6 +452,8 @@ function agentDetailLines(
           fieldLine({ label: "meter", value: context == null ? "— (not yet known)" : `${context}% used  ${barCells(context / 100, meterWidth)}` }),
           fieldLine({ label: "tokens", value: `${number(agent.totalInputTokens)} input · ${number(agent.totalOutputTokens)} output · ${number(agent.contextWindowSize)} window` }),
           runtimeLine,
+          // #4443: a ready pane is the runtime; the conversation it was asked to resume is a separate fact, shown beside it.
+          ...(agent.conversationUnverified ? wrapDetailValue("conversation", `unverified since ${displayTime(agent.conversationUnverified.since, timeZone)}: the runtime is ready, but the conversation it was asked to resume isn't proven${agent.conversationUnverified.detail ? `. Startup said: ${agent.conversationUnverified.detail}` : ""}`, contentWidth) : []),
           // #1347 — four values stay distinguishable on one wrapped row. "applied"
           // appears only for outcome `accepted`; unknowns stay unknown. The
           // effort report is this host's read — a remote seat has none here.
@@ -543,6 +546,10 @@ function pendingTag(state: ViewState): string {
   return pending ? `  ▸ resolving ${pending.resource} "${pending.name}"…` : "";
 }
 
+function drillPathLabel(state: ViewState, separator = " → "): string {
+  return state.drill.map(({ kind, name }) => kind === "host" ? hostNavigationLabel(name) : name).join(separator);
+}
+
 function tabsLine(state: ViewState, suffix: string): ContentLine[] {
   // Each topology tab is its own click zone (the first zone starts at
   // content col 0, preserving the focus-marker floor); `tab graph` = the
@@ -569,9 +576,11 @@ function queueRows(snap: FleetSnapshot): FleetSnapshot["attention"] {
 }
 
 function recentWorkText(snap: FleetSnapshot, row: RecentTransitionSnap): string {
+  const recorded = row.summary?.trim() || row.bodyPreview?.trim();
+  if (recorded) return recorded;
   const qitem = queueRows(snap).find((candidate) => candidate.qitemId === row.qitemId);
   const work = qitem?.summary?.trim() || qitem?.body.split("\n").find((line) => line.trim())?.trim();
-  return row.summary?.trim() || row.bodyPreview?.trim() || work || "no work served";
+  return work || "no work served";
 }
 
 function agentDrillForSession(snap: FleetSnapshot, session: string): Action | undefined {
@@ -842,6 +851,10 @@ function instanceContentLines(
   contentWidth: number,
   motion: MotionCtx,
 ): ContentLine[] {
+  if (host.pullReceiver) return wrapDetailLines([
+    { text: `${hostLabel(host)} · pull receiver` },
+    { text: "Queue items wait here for this receiver to pull." },
+  ], contentWidth);
   const lines = tabsLine(state, `instance ${hostLabel(host)}`);
   const scope = { kind: "instance", local: host === snap.hosts[0] } as const;
   if (state.viewTab === "health") return [...lines, { text: "" }, ...healthListLines(snap, scope, contentWidth)];
@@ -1064,8 +1077,8 @@ function contentLines(state: ViewState, snap: FleetSnapshot, contentWidth: numbe
       }
       // A drilled host this snapshot doesn't list proves nothing about its rigs.
       if (hostName && !host) return [{ text: snap.readErrors.some((e) => e.startsWith("hosts:"))
-        ? `✕ host ${hostName} not listed: the hosts read failed — named in the status line`
-        : `host ${hostName} is not a registered host here · rig host list` }];
+        ? `✕ host ${hostNavigationLabel(hostName)} not listed: the hosts read failed — named in the status line`
+        : `host ${hostNavigationLabel(hostName)} is not a registered host here · rig host list` }];
       return [{ text: "(no rigs served — proven empty, not fabricated)" }];
     }
     if (rig.remoteHost && (snap.topologyRemoteSeats !== true || state.viewTab !== "table")) {
@@ -1243,6 +1256,8 @@ function contentLines(state: ViewState, snap: FleetSnapshot, contentWidth: numbe
     const working = rows.filter((agent) => ["active", "working", "running"].includes(agent.status)).length;
     const attention = rows.filter((agent) => /attention|needs|blocked|unknown|failed/.test(agent.status)).length;
     lines.push({ text: `${rows.length} seats · ${working} working · ${attention} need attention · ${rows.reduce((n, agent) => n + queueFacts(snap, agent.session).count, 0)}${queueIncomplete(snap) ? "+ sampled" : ""} open rows` });
+    // #3395: what restore keeps down, and why, in the words restore and its plan use.
+    lines.push(...wrapDetailLines(rows.filter((agent) => agent.keptDown).map((agent) => ({ text: `  ${seatName(agent.pod, agent.name)} kept down: ${agent.keptDown}` })), contentWidth));
     if (!podFilter) lines.push(...recentLines(snap, { kind: "rig", rig: rig.name }, contentWidth, false, state.timeZone));
     return lines;
   }
@@ -1804,7 +1819,7 @@ function renderPulseScreen(state: ViewState, snap: FleetSnapshot, options: Rende
 
   lines.push(paneRule(cols, explW, "bottom"));
   lines.push(pad(keybindHints(state), cols));
-  const drillPath = state.drill.map((d) => d.name).join(" → ");
+  const drillPath = drillPathLabel(state);
   const readWarn = snap.readErrors.length > 0 ? `  ⚠ ${snap.readErrors.length} read(s) failed: ${snap.readErrors[0]}` : "";
   // Honest first-load lifecycle: while the refresh owner's FIRST hydrate is in
   // flight (!settled) show a spinner-tagged "loading" — distinguishing "still
@@ -2105,7 +2120,7 @@ function renderBody(state: ViewState, snap: FleetSnapshot, options: RenderOption
   const content: ContentLine[] = noticeDetail
     ? wrapContentLines(noticeDetail.split(/\r?\n/).map(text => ({ text })), contentWidth)
     : previous
-    ? [...wrapDetailLines([{ text: `Previous: ${previous.state.section} · ${previous.state.file ? `${previous.state.file.root}/${previous.state.file.path}` : previous.state.drill.map(d => d.name).join(" / ") || [previous.state.project?.id, previous.state.scopesMission, previous.state.terminalView].filter(Boolean).join(" / ") || "overview"}` }], contentWidth),
+    ? [...wrapDetailLines([{ text: `Previous: ${previous.state.section} · ${previous.state.file ? `${previous.state.file.root}/${previous.state.file.path}` : drillPathLabel(previous.state, " / ") || [previous.state.project?.id, previous.state.scopesMission, previous.state.terminalView].filter(Boolean).join(" / ") || "overview"}` }], contentWidth),
        { text: `Opening ${sectionTitle.toLowerCase()}… · Explorer remains available` },
        ...contentLines(previous.state, previous.snapshot, contentWidth, { ...motion, loading: false }).map(line => ({ text: line.text }))]
     : !load.settled && !state.externalUrl
@@ -2211,7 +2226,7 @@ function renderBody(state: ViewState, snap: FleetSnapshot, options: RenderOption
   }
 
   if (footer) lines.push(pad(`≋ ${displayTime(footer.tsEmitted, state.timeZone)} ${footer.sourceSession}: ${footer.body}`, cols));
-  const drillPath = state.drill.map((d) => d.name).join(" → ");
+  const drillPath = drillPathLabel(state);
   const readWarn = snap.readErrors.length > 0 ? `  ⚠ ${snap.readErrors.length} read(s) failed: ${snap.readErrors[0]}` : "";
   lines.push(fullReading ? "━".repeat(cols) : paneRule(cols, explW, "bottom"));
   lines.push(pad(fullReading ? "↑↓ scroll / links · → links · Enter open · Esc Back · refresh · v copy" : keybindHints(state), cols));
