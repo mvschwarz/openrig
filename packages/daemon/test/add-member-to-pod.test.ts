@@ -386,6 +386,39 @@ describe("a fork's launch additions through add-member (OPR.0.7.0.9)", () => {
     expect(homedRow?.effect, JSON.stringify(replanned.plan.rows)).toBe("kept_override");
   });
 
+  it("Claude seats in a pod added with expand start on the rig's Claude account, and members' own accounts are kept", async () => {
+    const { app, rig } = await claudeRig();
+    const tokenFile = join(home, "sub2.token");
+    writeFileSync(tokenFile, "token\n", { mode: 0o600 });
+    new ProviderAccountRefsRepository(db).add({ provider: "claude", label: "sub2", tokenFile });
+    new ProviderAccountAssignmentsRepository(db).setIntent({ rigId: rig.id, provider: "claude", label: "sub2", reference: tokenFile,
+      requestedBy: null, at: new Date().toISOString() });
+    const own = join(home, "own.token");
+    writeFileSync(own, "token\n", { mode: 0o600 });
+    const member = (id: string) => ({ id, runtime: "claude-code", agentRef: "local:agent", profile: "default", cwd: home });
+    const expanded = await app.rigExpansionService.expand({ rigId: rig.id, rigRoot: home, pod: { id: "web", label: "Web", edges: [], members: [
+      member("lead"), { ...member("own"), claudeToken: { label: "mine", file: own } },
+      { ...member("homed"), env: { CLAUDE_CONFIG_DIR: join(home, "claude-mine") } }] } });
+    expect(expanded.ok, JSON.stringify(expanded)).toBe(true);
+    const nodeId = (logicalId: string) => app.rigRepo.getRig(rig.id)!.nodes.find((n) => n.logicalId === logicalId)!.id;
+    expect(readClaudeSeatTokenRef(db, nodeId("web.lead"))).toEqual({ label: "sub2", tokenFile });
+    expect(readClaudeSeatTokenRef(db, nodeId("web.own"))).toEqual({ label: "mine", tokenFile: own });
+    expect(readClaudeSeatTokenRef(db, nodeId("web.homed"))).toBeNull();
+    // A later assignment to another account moves the seat that took the rig's account and keeps the one with its own config dir.
+    const sub3 = join(home, "sub3.token");
+    writeFileSync(sub3, "token\n", { mode: 0o600 });
+    new ProviderAccountRefsRepository(db).add({ provider: "claude", label: "sub3", tokenFile: sub3 });
+    const svc = new ProviderServiceImpl({ db, listRigs: () => db.prepare("SELECT id FROM rigs ORDER BY id").all() as Array<{ id: string }>,
+      env: { HOME: home }, platform: "linux", now: () => "2026-11-21T07:00:00.000Z",
+      claudePrecedence: async () => ({ conflicts: [], checked: ["the pane environment"], notChecked: [] }) });
+    const planned = await svc.assignmentPlan({ rig: rig.id, provider: "claude", label: "sub3", includeOverrides: false, daemon: "host-a" });
+    expect(planned.ok, JSON.stringify(planned)).toBe(true);
+    if (!planned.ok) return;
+    const effect = (seat: string) => planned.plan.rows.find((r) => r.seat.startsWith(`${seat}@`))?.effect;
+    expect(effect("web-lead"), JSON.stringify(planned.plan.rows)).toBe("change");
+    expect(effect("web-homed"), JSON.stringify(planned.plan.rows)).toBe("kept_override");
+  });
+
   it("a source record that isn't launch additions is named and not carried, and the fork still launches", async () => {
     const { app, rig, launchHarness } = await claudeRig();
     mkdirSync(sourceSeat().root, { recursive: true });
