@@ -32,7 +32,9 @@ type Mode = "unchanged" | "rotation" | "duplicate-hook" | "delayed-hook" | "shim
 const sourcedModes = ["resume-rotation", "resume-then-clear", "clear-sourced", "startup-sourced",
   "compact-sourced", "resume-stale-generation", "resume-no-source",
   "resume-no-marker", "resume-other-marker", "resume-after-launch-hook", "resume-clear-resume",
-  "resume-child-missed-parent", "resume-in-process-missed-first"] as const;
+  "resume-child-missed-parent", "resume-in-process-missed-first",
+  // A later conversation move inside a launched process: after a fresh launch, or from another process than the recorded one.
+  "fresh-clear", "clear-from-replacement", "clear-from-child"] as const;
 type SourcedMode = typeof sourcedModes[number];
 const tokenOnlyModes = ["N1-settings-before", "settings-after", "plain-wrong-token", "lone-wrong-shim"] as const;
 
@@ -51,9 +53,9 @@ async function sendAfterHook(mode: Mode, consumer: "send" | "wake" | "handoff" =
     const session = registry.registerSession(node.id, name);
     registry.updateStatus(session.id, "running");
     registry.updateBinding(node.id, { tmuxSession: name, tmuxPane: "%1" });
-    // OpenRig launched this seat with `--resume original`.
-    registry.recordResumeLaunch(session.id, original);
-    // ... and observed the process it started (102 below) right after the launch.
+    // OpenRig launched this seat with `--resume original` (fresh-clear: a fresh launch with `--session-id original`)...
+    registry.recordResumeLaunch(session.id, mode === "fresh-clear" ? null : original);
+    // ... and observed the process it started on that token (102 below) right after the launch.
     registry.recordResumeLaunchProcess(session.id, original, { pid: 102, startedAt: "Sat Oct  3 01:00:00 2026" });
     const store = new AgentActivityStore({ db, eventBus });
     const app = new Hono();
@@ -62,7 +64,7 @@ async function sendAfterHook(mode: Mode, consumer: "send" | "wake" | "handoff" =
     // process group) ran its own relay (121 -> 122), inheriting the launch environment.
     // The same processes the delivery checks below observe (102 keeps its start time).
     const hookStartedAt = "Sat Oct  3 01:00:00 2026";
-    const hookRows: NativeProcessRow[] = [
+    let hookRows: NativeProcessRow[] = [
       { pid: 100, ppid: 1, pgid: 100, tpgid: 101, executableName: "bash", command: "-bash", startedAt: hookStartedAt },
       { pid: 101, ppid: 100, pgid: 101, tpgid: 101, executableName: "sh", command: "/bin/sh /fixture/launch", startedAt: hookStartedAt },
       { pid: 102, ppid: 101, pgid: 101, tpgid: 101, executableName: "claude", command: `/opt/claude --resume ${original}`, startedAt: hookStartedAt },
@@ -100,7 +102,15 @@ async function sendAfterHook(mode: Mode, consumer: "send" | "wake" | "handoff" =
     // of a later conversation transition. Their ordinary delivery is unverified.
     const tokenOnly = tokenOnlyModes.some(value => value === mode) || mode === "probe-refresh";
     const sourced = sourcedModes.some(value => value === mode);
-    if (sourced) {
+    if (mode === "fresh-clear" || mode === "clear-from-replacement" || mode === "clear-from-child") {
+      // The launched process's own first hook: a fresh start on its --session-id, or the resume it was launched for.
+      await hook(original, undefined, mode === "fresh-clear" ? { source: "startup", generation }
+        : { source: "resume", generation, resumeLaunch: original, resumeLaunchFirst: true });
+      // clear-from-replacement: the hook's Claude names the launch's token but started later: not the recorded process.
+      if (mode === "clear-from-replacement") hookRows = hookRows.map(row => row.pid === 102 ? { ...row, startedAt: "Sat Oct  3 02:00:00 2026" } : row);
+      // `/clear` (clear-from-child: the child `claude -p` moved the token, not the launched process).
+      await hook(third, undefined, { source: "clear", generation, hookPid: mode === "clear-from-child" ? 122 : 111 });
+    } else if (sourced) {
       const source = mode === "clear-sourced" ? "clear" : mode === "startup-sourced" ? "startup"
         : mode === "compact-sourced" ? "compact" : mode === "resume-no-source" ? undefined : "resume";
       // A Claude started by hand in the pane carries no marker; a stale one names another launch.
@@ -202,7 +212,7 @@ async function sendAfterHook(mode: Mode, consumer: "send" | "wake" | "handoff" =
       rotation: claudeResumeRotation(rotation) };
     const observed = await observeClaudeDelivery(input);
     const strict = await verifyClaudePaneProcess(input);
-    return { result, calls, stored, observed, strict };
+    return { result, calls, stored, observed, strict, rotation };
   } finally { db.close(); }
 }
 
@@ -279,9 +289,24 @@ describe("a resumed conversation that changed its id, with the hook's evidence (
     expect(calls).toEqual(["text", "enter"]);
   });
 
-  it.each(["clear-sourced", "resume-then-clear", "startup-sourced", "compact-sourced", "resume-no-source",
-    "resume-no-marker", "resume-other-marker", "resume-after-launch-hook", "resume-clear-resume", "resume-child-missed-parent",
-    "resume-in-process-missed-first"] as const)(
+  // The launched process moved its own conversation after its first hook: `/clear`, then an in-process `/resume`
+  // back. Its argv still names the launch's token, so the proof accepts it, bound to that process.
+  it.each(["resume-then-clear", "resume-clear-resume", "fresh-clear"] as const)(
+    "%s: the launched process moved its conversation, so send verifies the seat", async mode => {
+      const { result, calls, stored, observed, strict, rotation } = await sendAfterHook(mode);
+      expect(stored.resume_token).toBe(mode === "resume-clear-resume" ? rotated : third);
+      expect(rotation).toMatchObject({ resume_rotated_from: original,
+        resume_rotated_process: JSON.stringify({ pid: 102, startedAt: "Sat Oct  3 01:00:00 2026" }) });
+      expect(observed.state).toBe("verified");
+      expect(strict).not.toBeNull();
+      expect(result.ok).toBe(true);
+      expect(result.warning ?? "").not.toContain("without verified native identity");
+      expect(calls).toEqual(["text", "enter"]);
+    });
+
+  it.each(["clear-sourced", "startup-sourced", "compact-sourced", "resume-no-source",
+    "resume-no-marker", "resume-other-marker", "resume-after-launch-hook", "resume-child-missed-parent",
+    "resume-in-process-missed-first", "clear-from-replacement", "clear-from-child"] as const)(
     "%s keeps today's warning: the conversation is unverified", async mode => {
       const { result, calls, observed, strict } = await sendAfterHook(mode);
       expect(observed.state).toBe("unknown");

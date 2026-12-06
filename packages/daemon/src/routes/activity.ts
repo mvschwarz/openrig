@@ -741,11 +741,18 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       && body.resumeLaunchFirst === true ? sessionRegistry.armedResumeLaunch(resolved.sessionId) : null;
     const hookPid = hookPidOf(body);
     const tmux = c.get("tmuxAdapter" as never) as { getPanePid(target: string): Promise<number | null> } | undefined;
-    if (armed && armed === resumeLaunch?.trim() && hookPid && tmux) {
+    // After that first hook: a hook that moves the conversation (`/clear`, an in-process `/resume`) may come from the
+    // process the launch recorded, whose argv still names the launch's token. Read only when the conversation changes.
+    const later = !armed && runtime === "claude-code" && currentGeneration && validation.ok
+      && !sessionRegistry.armedResumeLaunch(resolved.sessionId)
+      && !sessionRegistry.resumeTokenMatches(resolved.sessionId, validation.resumeType, validation.token)
+      ? sessionRegistry.launchedConversation(resolved.sessionId) : null;
+    const launchToken = armed && armed === resumeLaunch?.trim() ? armed : later;
+    if (launchToken && hookPid && tmux) {
       const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
       const target = binding?.tmuxPane ?? binding?.tmuxSession;
       if (target) {
-        launchedProcess = await claudeHookFromLaunchedProcess({ target, tmux, launchToken: armed, hookPid,
+        launchedProcess = await claudeHookFromLaunchedProcess({ target, tmux, launchToken, hookPid,
           listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
       }
     }
