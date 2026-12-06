@@ -39,7 +39,10 @@ Assistants that run on your machine can reach OpenRig's MCP server locally. Many
 - **`rig_whoami`** answers the seat its grant names, though the member has no session.
 
 To wait for one task's answer in the same read, call `rig_queue_show` with its `qitemId` and optional `waitSeconds`
-(an integer from 0 to 50). Omitted or zero keeps today's immediate read. A positive wait holds only while that item
+(an integer from 0 to the serving daemon's ceiling, 50 by default). An operator can raise the ceiling with
+`rig config set daemon.queue_wait_max_seconds <seconds>`. The daemon serving the read applies its own setting
+to new waits. Requests above that ceiling return an error naming the limit.
+Omitted or zero gives an immediate read. A positive wait holds only while that item
 is `pending` or `in-progress`; a claim, progress note or another item's change does not finish it. It returns at once
 when the item leaves those states, including `blocked`, `done`, `handed-off`, `failed`, `denied` or `canceled`.
 State, closure reason, resolution, transitions and any visible successor keep their usual meaning; no successor is
