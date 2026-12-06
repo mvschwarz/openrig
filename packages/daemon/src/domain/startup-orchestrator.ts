@@ -719,9 +719,11 @@ export class StartupOrchestrator {
     const routerSeatSkills = input.adapter.runtime === "claude-code" ? seatSkillPathsForNode(this.db, input.nodeId) : codexSeatSkills;
     // #3245: a Claude seat launched with launch.claude_sideload off reads its router and catalog as files, and both list
     // openrig-core's skills where the vendored plugin keeps them. A fresh launch hasn't saved its startup context yet, so
-    // its own plan says what it selected, even an empty one; a restore that projects nothing reads the saved one.
+    // its own plan says what it selected, even an empty one. A launch that projects nothing and keeps its saved context reads
+    // the saved one: a restore, or a native resume (a pod-aware one passes isRestore false, with its token).
     const sideloadOff = input.adapter.runtime === "claude-code" && input.claudeSideload === false;
-    const ownSelection = !input.isRestore || input.plan.entries.length > 0;
+    const keepsSavedContext = input.isRestore || input.preserveStartupContext === true || Boolean(input.resumeToken);
+    const ownSelection = input.plan.entries.length > 0 || !keepsSavedContext;
     const coreDir = sideloadOff ? seatCorePluginSelection({ id: input.nodeId, runtime: "claude-code" }, this.db,
       ownSelection ? pluginPathsOf(input.plan.entries) : undefined) : undefined;
     const extraSkillsRoots = coreDir ? [join(coreDir, "skills")] : [];
@@ -751,8 +753,8 @@ export class StartupOrchestrator {
         sideload: false,
         coreSelected: coreDir !== undefined,
         seatEnv: rigRepo.getEffectiveSeatEnv(input.nodeId),
-        // A launch that projects decides it (projection strips the relay when the plan drops it); a restore that projects
-        // nothing keeps the selection it was last launched with.
+        // A launch that projects decides it (projection strips the relay when the plan drops it); a restore or resume that
+        // projects nothing keeps the selection it was last launched with.
         activityHooksSelected: ownSelection
           ? input.plan.entries.some((e) => e.category === "runtime_resource" && e.resourceType === "claude_activity_hooks")
           : persistedActivityHooksSelected(this.db, input.nodeId),

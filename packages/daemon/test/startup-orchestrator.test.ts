@@ -1086,7 +1086,8 @@ describe("StartupOrchestrator", () => {
   // OPR.0.7.0.9: a seat's own launch additions, prepared in its seat storage, reach its launch binding; a peer gets
   // none. The prompt a conversation starts with is recorded, and a resume after it changed reports it pending.
   // #3245: with launch.claude_sideload off, the skill list names openrig-core when the seat selected it. A fresh start
-  // follows its own plan, even an empty one; only a restore that projects nothing reads the selection saved last time.
+  // follows its own plan, even an empty one; a restore or native resume that projects nothing reads the one saved last time.
+  // A pod-aware native resume passes isRestore false, with its token and the saved context kept.
   describe("openrig-core's selection with launch.claude_sideload off", () => {
     let savedHome: string | undefined, home: string;
     beforeEach(() => {
@@ -1099,7 +1100,11 @@ describe("StartupOrchestrator", () => {
       nodeFs.rmSync(home, { recursive: true, force: true });
     });
 
-    it.each([["a fresh start", false, false], ["a restore", true, true]] as const)("%s with an empty plan, after a launch that selected it: named %s", async (_label, isRestore, named) => {
+    it.each([
+      ["a fresh start", { isRestore: false }, false],
+      ["a restore", { isRestore: true }, true],
+      ["a pod-aware native resume", { isRestore: false, preserveStartupContext: true, resumeToken: "conv-1", resumeType: "claude_id" }, true],
+    ] as const)("%s with an empty plan, after a launch that selected it (%j): openrig-core named %s", async (_label, overrides, named) => {
       const core = nodePath.join(home, "plugins", "openrig-core");
       nodeFs.mkdirSync(nodePath.join(core, ".claude-plugin"), { recursive: true });
       nodeFs.writeFileSync(nodePath.join(core, ".claude-plugin", "plugin.json"), "{}");
@@ -1107,7 +1112,7 @@ describe("StartupOrchestrator", () => {
       ensureSeatSkillPlugin(seatSkillPaths({ rigId: seed.rigId, logicalId: "impl", runtime: "claude-code" }));
       db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'claude-code')")
         .run(seed.nodeId, JSON.stringify([{ category: "plugin", effectiveId: "openrig-core", absolutePath: core }]));
-      const result = await createOrchestrator().startNode(makeInput(seed, { claudeSideload: false, isRestore }));
+      const result = await createOrchestrator().startNode(makeInput(seed, { claudeSideload: false, ...overrides }));
       expect(result.ok, JSON.stringify(result)).toBe(true);
       expect(JSON.stringify(result.warnings ?? []).includes("openrig-core isn't loaded")).toBe(named);
     });
