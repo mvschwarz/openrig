@@ -69,6 +69,19 @@ describe("the fleet's composer check under the lease (#3766 fleet)", () => {
     expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ empty: true, detail: "the input box reads empty" });
   });
 
+  // PR #4488, the maintainer's review: a draft can end with an indented rule and an indented empty prompt glyph. That
+  // lower rule was taken as the box's opening frame, and the draft above it was ignored. The box is the outer frame's.
+  it("a draft ending in a nested rule and prompt glyph isn't an empty box; nor is a prompt row nested inside the frame", async () => {
+    plain = ["● Done.", "", RULE, "❯ unfinished note", `  ${"─".repeat(40)}`, "  ❯", RULE, ACCEPT_EDITS, ""].join("\n");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: false });
+    plain = ["● Done.", "", RULE, "❯ unfinished note", `  ${"─".repeat(40)}`, "  ❯ ", RULE, ACCEPT_EDITS, ""].join("\n");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: false });
+    plain = ["● Done.", "", RULE, "  ❯", RULE, ACCEPT_EDITS, ""].join("\n");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: false });
+    plain = framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ empty: true, detail: "the input box reads empty" });
+  });
+
   it("a box partly typed over a suggestion, no box, or no capture: not empty", async () => {
     plain = framed("❯ run the tests");
     styled = framed(`❯ run ${FAINT}the tests${RESET}`);

@@ -5948,15 +5948,18 @@ const CLAUDE_FRAME_RULE = /^─{3,}(?: .+ ─+)?$/;
 
 /** #3766 fleet only: readInputBox for an empty-box check, which also needs nothing above the box's input row. The input
  *  row is the box's last prompt-glyph row (composerRegion, shared with startup and send, unchanged), so a draft with a
- *  later row starting with the glyph reads "empty" there; any text between the box's opening rule and that row is a
- *  draft. No opening rule at the prompt's indent means the box isn't shown to be empty. */
+ *  later row starting with the glyph reads "empty" there. The box is its outer frame's, at the indent of its closing rule
+ *  (the last rule on the screen): any text between that frame's opening rule and the input row is a draft, a rule or
+ *  prompt-like row nested in the draft included, and an input row indented inside the frame isn't the box's own. No
+ *  opening rule at the frame's indent means the box isn't shown to be empty. */
 function fleetComposerReading(pane: string | null): InputBoxReading | "text_above_input_row" {
   const reading = readInputBox(pane, "claude-code", "");
   if (reading !== "empty") return reading;
-  const { markerLine } = composerRegion(pane, "claude-code");
-  if (markerLine === null) return "unrecognized";
+  const { markerLine, closingRuleLine } = composerRegion(pane, "claude-code");
+  if (markerLine === null || closingRuleLine === null) return "unrecognized";
   const lines = pane!.split("\n");
-  const indent = /^[ \t]*/.exec(lines[markerLine - 1]!)![0];
+  const indent = /^[ \t]*/.exec(lines[closingRuleLine - 1]!)![0];
+  if (/^[ \t]*/.exec(lines[markerLine - 1]!)![0] !== indent) return "text_above_input_row";
   for (let i = markerLine - 2; i >= 0; i--) {
     const row = lines[i]!;
     if (row.startsWith(indent) && CLAUDE_FRAME_RULE.test(row.slice(indent.length).trimEnd())) return "empty";
