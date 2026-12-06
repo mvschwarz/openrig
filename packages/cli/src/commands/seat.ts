@@ -134,6 +134,7 @@ interface SeatStatusError {
 }
 
 interface SeatHandoverPlan {
+  occupantExpectation?: { expected: string; current: string; matches: boolean };
   ok: true;
   dryRun: true;
   willMutate: false;
@@ -479,6 +480,10 @@ function printHumanHandoverPlan(plan: SeatHandoverPlan): void {
   console.log(`Reason: ${plan.reason}`);
   console.log(`Operator: ${display(plan.operator)}`);
   console.log(`Current occupant: ${display(plan.currentOccupant)}`);
+  if (plan.occupantExpectation) {
+    const comparison = plan.occupantExpectation;
+    console.log(`Occupant generation: expected=${comparison.expected} current=${comparison.current} (${comparison.matches ? "matches" : "differs"}; preview only, checked again on execution)`);
+  }
   console.log(`Current status: session=${display(plan.currentStatus.sessionStatus, "unknown")} startup=${display(plan.currentStatus.startupStatus, "unknown")} lifecycle=${plan.currentStatus.occupantLifecycle}`);
   for (const phase of plan.phases) {
     console.log(phase.title);
@@ -852,6 +857,7 @@ Examples:
     .option("--source <source>", "Source: fresh (default; launches a new agent), discovered:<id> (operator-prepared), fork:<seat> (native fork of that seat's conversation, by its session name), or rebuild (fresh agent primed from the seat's durable artifacts).")
     .option("--reason <reason>", "Why the handover is happening")
     .option("--operator <address>", "Operator initiating the handover")
+    .option("--expect-occupant <generation>", "Proceed only if this full occupant generation still holds under the lifecycle lease (requires a supporting daemon)")
     .option("--dry-run", "Plan the handover without changing topology")
     .option("--recover", "Adopt the running successor of a handover that failed after launching it, keeping its conversation (needs --reason; not with --source or --dry-run)")
     .option("--json", "JSON output for agents")
@@ -2259,6 +2265,7 @@ The token is read from STDIN only (never an argument). Examples:
 }
 
 interface HandoverActionOpts {
+  expectOccupant?: string;
   source?: string;
   reason?: string;
   operator?: string;
@@ -2266,6 +2273,15 @@ interface HandoverActionOpts {
   /** #2985: adopt the running successor of a failed handover instead of starting a new one. */
   recover?: boolean;
   json?: boolean;
+}
+
+function unsupportedCheckedHandover(opts: HandoverActionOpts): void {
+  const error = { ok: false, code: "occupant_check_unavailable", noEffect: true,
+    message: "This daemon does not expose checked handovers. No unchecked request was sent.",
+    guidance: "Use a daemon that supports --expect-occupant; inspect the seat before making a new request." } satisfies SeatStatusError & { noEffect: true };
+  if (opts.json) console.log(JSON.stringify(error, null, 2));
+  else printSeatError(error, error.message);
+  process.exitCode = 1;
 }
 
 /** Shared handover action for both `rig seat handover` and the top-level
@@ -2305,8 +2321,9 @@ export async function runSeatHandover(seat: string, opts: HandoverActionOpts, de
     await runSeatHandoverRecover(seat, opts, client);
     return;
   }
-  const handoverRoute = `/api/seat/handover/${encodeURIComponent(seat)}`;
+  const handoverRoute = `/api/seat/handover/${encodeURIComponent(seat)}${opts.expectOccupant !== undefined ? "/checked" : ""}`;
   const handoverBody = {
+    ...(opts.expectOccupant !== undefined ? { expectOccupant: opts.expectOccupant } : {}),
     source: opts.source,
     reason: opts.reason,
     operator: opts.operator,
@@ -2320,6 +2337,10 @@ export async function runSeatHandover(seat: string, opts: HandoverActionOpts, de
       ? await client.post<SeatHandoverPlan | SeatHandoverMutationResult | SeatStatusError>(handoverRoute, handoverBody)
       : await client.post<SeatHandoverPlan | SeatHandoverMutationResult | SeatStatusError>(handoverRoute, handoverBody, { timeoutMs: 120_000 });
   } catch (err) {
+    if (opts.expectOccupant !== undefined && err instanceof DaemonResponseError && err.status === 404) {
+      unsupportedCheckedHandover(opts);
+      return;
+    }
     // The daemon keeps working when the client stops waiting, so reaching the bound leaves a
     // mutating handover's outcome unknown. One request; no retry.
     if (opts.dryRun === true || !(err instanceof DaemonTimeoutError)) throw err;
@@ -2334,6 +2355,11 @@ export async function runSeatHandover(seat: string, opts: HandoverActionOpts, de
     else printSeatError(error, error.message);
     process.exitCode = 1;
     return;
+  }
+
+  if (opts.expectOccupant !== undefined && res.status === 404) {
+    const code = typeof res.data === "object" && res.data !== null && "code" in res.data ? res.data.code : undefined;
+    if (code === undefined) { unsupportedCheckedHandover(opts); return; }
   }
 
   if (opts.json) {
@@ -2364,9 +2390,13 @@ async function runSeatHandoverRecover(seat: string, opts: HandoverActionOpts, cl
   try {
     // The proof waits for the seat's lifecycle lease and, when a first sample can't prove the successor, sleeps 3 s and
     // samples again before it can commit, so the 5 s default deadline is too short (as for `rig seat set-runtime --recover`).
-    res = await client.post<SeatHandoverMutationResult | SeatStatusError>(`/api/seat/handover/${encodeURIComponent(seat)}/recover`,
-      { reason: opts.reason, operator: opts.operator }, { timeoutMs: 60_000 });
+    res = await client.post<SeatHandoverMutationResult | SeatStatusError>(`/api/seat/handover/${encodeURIComponent(seat)}${opts.expectOccupant !== undefined ? "/checked" : ""}/recover`,
+      { reason: opts.reason, operator: opts.operator, ...(opts.expectOccupant !== undefined ? { expectOccupant: opts.expectOccupant } : {}) }, { timeoutMs: 60_000 });
   } catch (err) {
+    if (opts.expectOccupant !== undefined && err instanceof DaemonResponseError && err.status === 404) {
+      unsupportedCheckedHandover(opts);
+      return;
+    }
     // The daemon keeps working when the client stops waiting: the adoption may still commit. One request; no retry.
     if (!(err instanceof DaemonTimeoutError)) throw err;
     const error = {
@@ -2381,6 +2411,11 @@ async function runSeatHandoverRecover(seat: string, opts: HandoverActionOpts, cl
     process.exitCode = 1;
     return;
   }
+  if (opts.expectOccupant !== undefined && res.status === 404) {
+    const code = typeof res.data === "object" && res.data !== null && "code" in res.data ? res.data.code : undefined;
+    if (code === undefined) { unsupportedCheckedHandover(opts); return; }
+  }
+
   if (opts.json) {
     console.log(JSON.stringify(res.data, null, 2));
     if (res.status >= 400) process.exitCode = res.status >= 500 ? 2 : 1;
@@ -2411,6 +2446,7 @@ export function handoverCommand(depsOverride?: SeatDeps): Command {
     .option("--source <source>", "Successor source: fresh (default; launches a new agent), discovered:<id> (operator-prepared), fork:<seat> (native fork of that seat's conversation, by its session name), or rebuild (fresh agent primed from the seat's durable artifacts).")
     .option("--reason <reason>", "Why the handover is happening")
     .option("--operator <address>", "Operator initiating the handover")
+    .option("--expect-occupant <generation>", "Proceed only if this full occupant generation still holds under the lifecycle lease (requires a supporting daemon)")
     .option("--dry-run", "Plan the handover without changing topology")
     .option("--recover", "Adopt the running successor of a handover that failed after launching it, keeping its conversation (needs --reason; not with --source or --dry-run)")
     .option("--json", "JSON output for agents")
