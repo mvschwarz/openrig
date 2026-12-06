@@ -35,6 +35,7 @@ import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
+import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, QUEUE_WAIT_MAX_SECONDS_KEY } from "../queue-wait-settings.js";
 import {
   deriveCurrentWork,
   deriveCurrentWorkChoice,
@@ -2930,8 +2931,14 @@ export function queueRoutes(): Hono {
     const qitemId = c.req.param("qitemId");
     const repo = getRepo(c);
     const seconds = Number(c.req.query("waitSeconds") ?? "0");
-    if (!Number.isInteger(seconds) || seconds < 0 || seconds > 50) {
-      return c.json({ error: "invalid_wait_seconds", message: "waitSeconds must be an integer from 0 to 50" }, 400);
+    const wholeSeconds = Number.isInteger(seconds) && seconds >= 0;
+    if (!wholeSeconds || seconds > DEFAULT_QUEUE_WAIT_MAX_SECONDS) {
+      const store = c.get("settingsStore" as never) as SettingsStore | undefined;
+      const configured = store?.resolveOne(QUEUE_WAIT_MAX_SECONDS_KEY).value;
+      const ceiling = isQueueWaitCeiling(configured) ? configured : DEFAULT_QUEUE_WAIT_MAX_SECONDS;
+      if (!wholeSeconds || seconds > ceiling) {
+        return c.json({ error: "invalid_wait_seconds", message: `waitSeconds must be an integer from 0 to ${ceiling}` }, 400);
+      }
     }
     const { item, parked, waited } = await waitForQueueItem(repo, getEventBus(c), qitemId, seconds, c.req.raw.signal);
     // #3269: a caller that names its sender learns when its own item with this id is another row here. Read after the

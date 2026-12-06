@@ -2065,6 +2065,32 @@ describe("MCP host routing", () => {
     expect(local.get).not.toHaveBeenCalled();
   });
 
+  it("uses the selected host's ceiling for a queue wait", async () => {
+    const settingsPath = "/api/config/daemon.queue_wait_max_seconds";
+    const itemPath = "/api/queue/qitem-remote-wait";
+    const local = mockClient({ get: vi.fn(async () => ({ status: 200, data: { value: 300 } })) });
+    const remote = remoteMock();
+    const getRemote = vi.fn(async path => {
+      if (path === settingsPath) return { status: 200, data: { value: 70 } };
+      if (path === itemPath) return { status: 200, data: { state: "done" } };
+      return { status: 200, data: [] };
+    });
+    remote.get = getRemote;
+    const options = {
+      clientFactory: () => remote,
+      hostRegistryLoader: () => registryOf({ id: "unipc", transport: "http", url: "http://127.0.0.1:17433" }),
+      hostBindingsLoader: () => noBindings,
+    };
+    const args = { host: "unipc", qitemId: "qitem-remote-wait" };
+    expect((await run(local, options, "rig_queue_show", { ...args, waitSeconds: 70 })).structuredContent).toMatchObject({ item: { state: "done" } });
+    getRemote.mockClear();
+    const refused = await run(local, options, "rig_queue_show", { ...args, waitSeconds: 71 });
+    expect(refused.isError).toBe(true);
+    expect(refused.content).toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("70") })]));
+    expect(getRemote.mock.calls.every(([path]) => path === settingsPath)).toBe(true);
+    expect(local.get).not.toHaveBeenCalled();
+  });
+
   it("an ssh host says MCP reaches http hosts only", async () => {
     const result = await run(mockClient(), {
       hostRegistryLoader: () => registryOf({ id: "remote-dev", transport: "ssh" }),
