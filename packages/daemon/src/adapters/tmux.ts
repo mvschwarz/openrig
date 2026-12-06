@@ -3228,7 +3228,11 @@ export class TmuxAdapter {
         // psmux doesn't accept $N as a selector. Select its server once, check
         // identity inside that connection, then kill SELF without resolving a
         // name again. Each native session has its own server: no sibling view can switch.
-        const conditional = ["tmux", "if-shell", "-F", `#{==:#{session_id},${id}}`, "kill-session", "display-message -p kept"];
+        // A guarded stop also holds the server it was read from (pid and start time), as the POSIX branch does: a
+        // replacement server reuses `$N` ids, so the id alone can name another terminal.
+        const sameSession = `#{==:#{session_id},${id}}`;
+        const sameServer = server ? `#{&&:${sameSession},#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}}` : sameSession;
+        const conditional = ["tmux", "if-shell", "-F", sameServer, "kill-session", "display-message -p kept"];
         const out = sessionName.includes(":")
           ? await this.nativeRaw(["tmux", "-t", "=" + await this.nativeBoundName(sessionName), ...conditional.slice(1)])
           : await this.run(conditional, undefined, sessionName);
