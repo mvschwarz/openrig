@@ -6003,6 +6003,7 @@ export class QueueRepository {
 
     let previousState: string | undefined;
     let claimed = false;
+    let holder: string | undefined;
     let count = 0;
     let latest: QueueNote | undefined;
     let ambiguousCount = 0;
@@ -6013,9 +6014,11 @@ export class QueueRepository {
       if (state === "pending" || !isBlockerLive(state) || actorSession === FALLBACK_ACTOR) {
         claimed = false;
       } else if (state === "in-progress" && from !== undefined && from !== "in-progress"
-        && (!claimed || transitionNote === "claimed")) {
+        && (!claimed || (transitionNote === "claimed" && !(from === "blocked" && holder !== undefined && this.isSameSession(actorSession, holder))))) {
         // An update to in-progress can start work without a claimed_at stamp, including on reopen.
+        // The existing holder resuming a blocked row by claiming it keeps its window, as `update` does.
         claimed = true;
+        holder = actorSession;
         count = 0;
         latest = undefined;
         ambiguousCount = 0;

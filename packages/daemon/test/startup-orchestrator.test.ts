@@ -2519,6 +2519,8 @@ describe("StartupOrchestrator", () => {
       ok: true,
       startupStatus: "ready",
       continuityOutcome: "fresh",
+      // The conversation it couldn't resume has no record here, so no recap was sent, and the result says so.
+      warnings: [expect.stringContaining("No earlier-session recap was sent")],
     });
     expect(sendText).toHaveBeenNthCalledWith(
       1,
@@ -2527,6 +2529,244 @@ describe("StartupOrchestrator", () => {
     );
     expect(sendText.mock.calls[0]?.[1]).not.toContain("readiness for an assignment");
     expect(sendText).toHaveBeenNthCalledWith(2, "r01-impl", "/rename impl");
+    expect(sendText).toHaveBeenCalledTimes(2);
+  });
+
+  // A fresh session that should know what came before gets the earlier session's recap, read from that session's own
+  // record, as its last startup input; its row records only what was seen of the send (migration 210).
+  describe("an earlier session's recap on a fresh start", () => {
+    let codexHome: string;
+    let savedCodexHome: string | undefined;
+    beforeEach(() => {
+      savedCodexHome = process.env.CODEX_HOME;
+      codexHome = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "recap-codex-"));
+      process.env.CODEX_HOME = codexHome;
+    });
+    afterEach(() => {
+      if (savedCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = savedCodexHome;
+      nodeFs.rmSync(codexHome, { recursive: true, force: true });
+    });
+    const rollout = (thread: string) => {
+      const dir = nodePath.join(codexHome, "sessions", "2026", "12", "04");
+      nodeFs.mkdirSync(dir, { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(dir, `rollout-2026-12-04T10-00-00-${thread}.jsonl`), [
+        { type: "session_meta", payload: { id: thread } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "earlier question about the parser" }] } },
+        { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "earlier answer: it skips blank lines" }] } },
+      ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+    };
+    const row = (sessionId: string) => db.prepare("SELECT continuity, recap FROM sessions WHERE id = ?").get(sessionId) as { continuity: string | null; recap: string | null };
+    const codexFallback = () => mockAdapter({ runtime: "codex", launchHarness: vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "saved session missing", recovery: "retry_fresh" })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-token", resumeType: "codex_id" }) });
+
+    it("gives a resume that fell back to fresh the recap of the conversation it couldn't resume, last, and says it's a new session", async () => {
+      rollout("stale-token");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: codexFallback(), isRestore: true, resumeToken: "stale-token", resumeType: "codex_id",
+        startupActions: [makeIdentityAction()],
+      }));
+      expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "fresh" });
+      const sent = sendText.mock.calls.map((c) => c[1]);
+      expect(sent[0]).toContain("dev-impl@test-rig");
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).toContain("couldn't be resumed, so this is a new session");
+      expect(sent[1]).toContain("user: earlier question about the parser");
+      expect(sent[1]).toContain("assistant: earlier answer: it skips blank lines");
+      // Codex's input box isn't read: submitted, not seen consumed.
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "accepted" });
+    });
+
+    it("sends no recap to a resume that resumed, and records none", async () => {
+      rollout("kept-token");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex", launchHarness: vi.fn().mockResolvedValue({ ok: true as const, resumeToken: "kept-token", resumeType: "codex_id" }) }),
+        isRestore: true, resumeToken: "kept-token", resumeType: "codex_id", startupActions: [makeIdentityAction()],
+      }));
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "resumed" });
+      expect(sendText.mock.calls.map((c) => c[1]).join("\n")).not.toContain("recap of the earlier one");
+      expect(row(seed.sessionId)).toEqual({ continuity: "resumed", recap: "none" });
+    });
+
+    it("explains a fallback whose earlier record is gone, sends nothing for it, and records none", async () => {
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: codexFallback(), isRestore: true, resumeToken: "stale-token", resumeType: "codex_id", startupActions: [makeIdentityAction()],
+      }));
+      expect(result.warnings).toEqual([expect.stringContaining("No earlier-session recap was sent: its record is no longer in the seat's runtime home")]);
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "none" });
+    });
+
+    it("gives an explicit fresh start the recap it asked for, saying it was started fresh on request", async () => {
+      rollout("thread-before");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex" }), predecessorRecap: { nativeId: "thread-before", runtime: "codex" },
+        startupActions: [makeIdentityAction()],
+      }));
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "fresh" });
+      expect(sendText.mock.calls.at(-1)?.[1]).toContain("This is a new session, started fresh on request.");
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "accepted" });
+    });
+
+    it("records a recap whose send failed as unconfirmed, and never resends it", async () => {
+      rollout("thread-before");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, text: string) => text.includes("recap of the earlier one")
+        ? { ok: false as const, code: "send_failed", message: "pane went away" } : { ok: true as const });
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex" }), predecessorRecap: { nativeId: "thread-before", runtime: "codex" },
+        startupActions: [makeIdentityAction()],
+      }));
+      expect(result.warnings).toEqual([expect.stringContaining("The earlier-session recap may not have been submitted")]);
+      expect(sendText.mock.calls.filter((c) => c[1].includes("recap of the earlier one"))).toHaveLength(1);
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "unconfirmed" });
+    });
+
+    // The recap is a startup input like any other, so a refused turn holds it or leaves it staged, the start reads
+    // as owed rather than ready, and "consumed" comes only from the recap's own send. Real Claude readiness reads the frames.
+    describe("on Claude, through the same refusal accounting as every startup input", () => {
+      let claudeHome: string;
+      let savedClaudeHome: string | undefined;
+      beforeEach(() => {
+        savedClaudeHome = process.env.CLAUDE_CONFIG_DIR;
+        claudeHome = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "recap-claude-"));
+        process.env.CLAUDE_CONFIG_DIR = claudeHome;
+        const dir = nodePath.join(claudeHome, "projects", "-fixture");
+        nodeFs.mkdirSync(dir, { recursive: true });
+        nodeFs.writeFileSync(nodePath.join(dir, "claude-before.jsonl"), [
+          { type: "user", sessionId: "claude-before", message: { role: "user", content: "earlier question about the parser" } },
+          { type: "assistant", sessionId: "claude-before", message: { role: "assistant", content: [{ type: "text", text: "earlier answer: it skips blank lines" }] } },
+        ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+      });
+      afterEach(() => {
+        if (savedClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedClaudeHome;
+        nodeFs.rmSync(claudeHome, { recursive: true, force: true });
+      });
+      const RECAP = "recap of the earlier one";
+      const readyEvents = (nodeId: string) => db.prepare("SELECT count(*) AS n FROM events WHERE node_id = ? AND type = 'node.startup_ready'").get(nodeId);
+      /** A Claude seat in a pane. `refuseFromCheck`: the login refusal shows from that readiness check after the first submit
+       *  on (1 = the first one). `refuseOnRecapPaste`: it arrives as the recap is pasted, before its Enter. */
+      function claudeSeat(refuse: { refuseFromCheck?: number; refuseOnRecapPaste?: boolean } = {}) {
+        const typed: string[] = [], submitted: string[] = [];
+        let refusal = false, composer = "", checksAfterSubmit = 0, resolved = false;
+        const frame = () => `${submitted.length ? "❯ First startup turn\n" : ""}${refusal
+          ? "● Login expired · Please run /login\n\n✻ Worked for 0s · done 7:22 PM\n" : ""}────────────────────\n❯ ${composer}\n────────────────────\n⏵⏵ accept edits on (shift+tab to cycle)\n`;
+        const t = mockTmux({
+          getPaneCommand: vi.fn(async () => "claude"),
+          capturePaneContent: vi.fn(async () => frame()),
+          sendText: vi.fn(async (_session: string, text: string) => {
+            typed.push(text); composer = text;
+            if (refuse.refuseOnRecapPaste && text.includes(RECAP)) refusal = true;
+            return { ok: true as const };
+          }),
+          sendKeys: vi.fn(async () => { submitted.push(composer); composer = ""; return { ok: true as const }; }),
+        });
+        const real = new ClaudeCodeAdapter({ tmux: t, sleep: async () => {}, fsOps: {
+          readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {}, listFiles: () => [],
+        } });
+        const adapter = mockAdapter({ runtime: "claude-code", checkReady: vi.fn(async (binding) => {
+          if (!resolved && refuse.refuseFromCheck !== undefined && submitted.length > 0 && ++checksAfterSubmit >= refuse.refuseFromCheck) refusal = true;
+          return real.checkReady(binding);
+        }) });
+        /** The person signs in again: the refusal is gone and doesn't come back. */
+        const resolve = () => { resolved = true; refusal = false; };
+        return { typed, submitted, adapter, orchestrator: createOrchestrator({ tmux: t }), composer: () => composer, resolve };
+      }
+      const start = (seat: ReturnType<typeof claudeSeat>, seed: ReturnType<typeof seedSession>, recap = true) =>
+        seat.orchestrator.startNode(makeInput(seed, { adapter: seat.adapter, startupActions: [makeIdentityAction()],
+          ...(recap ? { predecessorRecap: { nativeId: "claude-before", runtime: "claude-code" } } : {}) }));
+
+      it("reads consumed only when its own send was seen to clear the input box, and the seat starts", async () => {
+        const seed = seedSession(), seat = claudeSeat();
+        const result = await start(seat, seed);
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "fresh" });
+        expect(seat.submitted.at(-1)).toContain(RECAP);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "consumed" });
+      });
+
+      it("types nothing and never reads consumed when the refusal is first seen at the recap's own check, and the start is owed", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 1 });
+        const result = await start(seat, seed);
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toEqual([]);
+        expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
+        expect(row(seed.sessionId).recap).not.toBe("consumed");
+      });
+
+      it("never marks a start ready on an earlier input's confirmation when the refusal arrives after another readiness check", async () => {
+        // The bug's own order: the earlier input was seen to clear, a check read the seat healthy, then the refusal showed.
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 2 });
+        const result = await start(seat, seed);
+        expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
+        expect(row(seed.sessionId).recap).not.toBe("consumed");
+        expect(seat.typed.filter((t) => t.includes(RECAP)).length).toBeLessThanOrEqual(1);
+      });
+
+      it("leaves a recap pasted into a refused turn staged, without Enter or a replay, and the start is owed", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseOnRecapPaste: true });
+        const result = await start(seat, seed);
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toHaveLength(1);
+        expect(seat.submitted.some((s) => s.includes(RECAP))).toBe(false);
+        expect(seat.composer()).toContain(RECAP);
+        expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect((result.ok ? [] : result.errors).join(" ")).toContain("OpenRig pasted the next startup input");
+        expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
+        expect(row(seed.sessionId).recap).not.toBe("consumed");
+        // A staged recap may still be in the input box: no continuation is offered, so nothing can replay it blindly.
+        expect(seat.orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toBeNull();
+      });
+
+      it("keeps a recap held at its own check for the offered continuation, which types it once and records what it saw", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 1 });
+        const first = await start(seat, seed);
+        expect(first).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toEqual([]);
+        // The failed attempt's row records nothing: its continuity and recap are stamped only by a start that reaches ready.
+        expect(row(seed.sessionId)).toEqual({ continuity: null, recap: null });
+        const pending = seat.orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId);
+        expect(pending).toMatchObject({ mode: "fresh", predecessorRecap: { nativeId: "claude-before", runtime: "claude-code", why: "requested" } });
+        seat.resolve();
+        // As rig seat continue starts it (SeatLifecycleService.continueStartupUnchecked): the same occupant, no launch.
+        const continued = await seat.orchestrator.startNode(makeInput(seed, { adapter: seat.adapter, startupActions: [makeIdentityAction()],
+          skipHarnessLaunch: true, continueFreshStartup: true, ...(pending?.mode === "fresh" && pending.predecessorRecap ? { predecessorRecap: pending.predecessorRecap } : {}) }));
+        expect(continued).toMatchObject({ ok: true, startupStatus: "ready" });
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toHaveLength(1);
+        expect(seat.submitted.filter((t) => t.includes(RECAP))).toHaveLength(1);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "consumed" });
+      });
+
+      it("continues a fresh start that held no recap without typing one", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 1 });
+        const first = await start(seat, seed, false);
+        expect(first).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        const pending = seat.orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId);
+        expect(pending).toMatchObject({ mode: "fresh" });
+        expect(pending).not.toHaveProperty("predecessorRecap");
+        seat.resolve();
+        const continued = await seat.orchestrator.startNode(makeInput(seed, { adapter: seat.adapter, startupActions: [makeIdentityAction()],
+          skipHarnessLaunch: true, continueFreshStartup: true }));
+        expect(continued).toMatchObject({ ok: true, startupStatus: "ready" });
+        expect(seat.typed.join("\n")).not.toContain(RECAP);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "none" });
+      });
+
+      it("sends no recap to an explicit fresh start that didn't ask for one, and records none", async () => {
+        const seed = seedSession(), seat = claudeSeat();
+        const result = await start(seat, seed, false);
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+        expect(seat.typed.join("\n")).not.toContain(RECAP);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "none" });
+      });
+    });
   });
 
   it("issues a selected startup challenge (oriented=missing, challenge in prompt)", async () => {
@@ -3008,6 +3248,7 @@ describe("StartupOrchestrator", () => {
       ok: true,
       startupStatus: "ready",
       continuityOutcome: "fresh",
+      warnings: [expect.stringContaining("No earlier-session recap was sent")],
     });
     expect(launchHarness).toHaveBeenCalledTimes(2);
     expect(launchHarness.mock.calls[0]![1]).toEqual({

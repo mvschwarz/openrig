@@ -151,7 +151,8 @@ OpenRig's preparation turn, which writes the restore map before `/compact`, adds
 tokens of its own, so keep the threshold at least about 40K tokens below Claude's
 point. That margin is OpenRig's estimate, not a Claude figure. The default 80
 suits windows of 400K and larger: 80% of 400K is 320K, about 47K below Claude's
-point. On a 200K window, use about 60 or lower (120K, about 47K below). That
+point. `rig compact-plan` shows this room for each Claude seat (`thresholdRoom` in `--json`) and names
+the seats where it may be too small. On a 200K window, use about 60 or lower (120K, about 47K below). That
 figure is inferred: Claude's documentation doesn't give the 200K point, and the
 same 33K buffer would put it near 167K, about 83%. To compact later, raise Claude's `autoCompactWindow`
 rather than the threshold. When that window is already the model's full window,
