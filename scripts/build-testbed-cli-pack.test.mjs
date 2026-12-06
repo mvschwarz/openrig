@@ -30,17 +30,25 @@ const DAEMON_SURFACES = [
   "daemon/dist/gateway-slack-surface.js",
 ];
 
+// The note must describe the version it ships in. Its introduction is written for the person deciding whether to upgrade,
+// so this checks only that it names the version, not who it speaks to.
 function assertReleaseGuidance(version, note) {
-  const [heading, intro] = note.trim().split(/\n\s*\n/, 2);
+  const [heading, intro = ""] = note.trim().split(/\n\s*\n/, 2);
   assert.equal(heading, `# What changed in OpenRig ${version}`, 'packaged whats-new heading is stale');
-  assert.ok(intro.includes(`just upgraded to ${version}.`), 'packaged whats-new introduction is stale');
+  const named = new RegExp(`OpenRig ${version.replace(/[.]/g, "\\.")}(?![0-9])`);
+  assert.match(intro, named, 'packaged whats-new introduction is stale');
 }
 
 test("whats-new names its package version, and rejects stale heading or introduction", () => {
-  const note = '# What changed in OpenRig 0.7.0\n\nThis note is for an agent on an install that was just upgraded to 0.7.0.';
+  const note = '# What changed in OpenRig 0.7.0\n\nOpenRig 0.7.0 is a patch for people who run a team of coding agents.';
   assertReleaseGuidance('0.7.0', note);
+  // Who the introduction speaks to isn't checked: one addressed to an agent passes when it names the version too.
+  assertReleaseGuidance('0.7.0', `${note} This note is also for an agent on an install that was just upgraded to 0.7.0.`);
   assert.throws(() => assertReleaseGuidance('0.7.0', note.replace('OpenRig 0.7.0', 'OpenRig 0.6.12')), /heading is stale/);
-  assert.throws(() => assertReleaseGuidance('0.7.0', note.replace('upgraded to 0.7.0', 'upgraded to 0.6.12')), /introduction is stale/);
+  assert.throws(() => assertReleaseGuidance('0.7.0', note.replace('\n\nOpenRig 0.7.0', '\n\nOpenRig 0.6.12')), /introduction is stale/);
+  // A longer version that starts with this one is another version.
+  assert.throws(() => assertReleaseGuidance('0.7.3', '# What changed in OpenRig 0.7.3\n\nOpenRig 0.7.30 is a patch.'), /introduction is stale/);
+  assert.throws(() => assertReleaseGuidance('0.7.0', '# What changed in OpenRig 0.7.0'), /introduction is stale/);
 });
 
 test("pre-check: @openrig/cli, ships the `rig` bin, and does not depend on the unpublished @openrig/daemon", () => {
