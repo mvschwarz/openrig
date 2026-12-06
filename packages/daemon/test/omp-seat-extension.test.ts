@@ -139,6 +139,111 @@ describe("OMP seat extension: what the daemon reads from a seat", () => {
       generation: seat.generation, runtime: "omp-tui" });
   });
 
+  it("retries a turn result whose post failed transiently, then stops once delivered", async () => {
+    const posts = [];
+    const timers = [];
+    let failNext = true;
+    const reporter = createSeatReporter({
+      seat, pid: 4242,
+      now: () => new Date(Date.UTC(2026, 10, 11, 0, 0, 0)).toISOString(),
+      post: async (body) => {
+        posts.push(body);
+        if (body.eventFamily !== "turn_result") return { ok: true };
+        if (failNext) { failNext = false; throw new Error("connection refused"); }
+        return { ok: true };
+      },
+      writeFile: () => {}, fileExists: () => true,
+      schedule: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return timer; },
+      cancel: (timer) => { timer.live = false; },
+    });
+    const tick = (ms) => { for (const timer of timers.filter((t) => t.live && t.ms === ms)) timer.fn(); };
+    const results = () => posts.filter((post) => post.eventFamily === "turn_result");
+    const ctx = ompContext();
+    reporter.sessionStart(ctx);
+    reporter.agentStart(ctx);
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }] }, ctx);
+    await reporter.settled();
+    expect(results()).toHaveLength(1); // failed transiently: retained, not dropped
+    tick(30_000);
+    await reporter.settled();
+    expect(results()).toHaveLength(2); // the same report, resent
+    expect(results()[1]).toEqual(results()[0]);
+    tick(30_000);
+    tick(30_000);
+    await reporter.settled();
+    expect(results()).toHaveLength(2); // delivered: no further retries
+  });
+
+  it("drops a turn result the daemon refused with a coded 4xx, without retrying", async () => {
+    const posts = [];
+    const timers = [];
+    const reporter = createSeatReporter({
+      seat, pid: 4242,
+      now: () => new Date(Date.UTC(2026, 10, 11, 0, 0, 0)).toISOString(),
+      // Null is the poster's contract for a coded 4xx refusal: the daemon answered; retrying cannot change it.
+      post: async (body) => { posts.push(body); return body.eventFamily === "turn_result" ? null : { ok: true }; },
+      writeFile: () => {}, fileExists: () => true,
+      schedule: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return timer; },
+      cancel: (timer) => { timer.live = false; },
+    });
+    const tick = (ms) => { for (const timer of timers.filter((t) => t.live && t.ms === ms)) timer.fn(); };
+    const results = () => posts.filter((post) => post.eventFamily === "turn_result");
+    const ctx = ompContext();
+    reporter.sessionStart(ctx);
+    reporter.agentStart(ctx);
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }] }, ctx);
+    await reporter.settled();
+    expect(results()).toHaveLength(1);
+    tick(30_000);
+    tick(30_000);
+    await reporter.settled();
+    expect(results()).toHaveLength(1); // never retained, never resent
+  });
+
+  it("bounds the retained backlog: at the cap the oldest report is dropped, and exit drops the rest", async () => {
+    const posts = [];
+    const timers = [];
+    let throwAll = true;
+    const reporter = createSeatReporter({
+      seat, pid: 4242,
+      now: () => new Date(Date.UTC(2026, 10, 11, 0, 0, 0)).toISOString(),
+      post: async (body) => {
+        posts.push(body);
+        if (body.eventFamily === "turn_result" && throwAll) throw new Error("connection refused");
+        return { ok: true };
+      },
+      writeFile: () => {}, fileExists: () => true,
+      schedule: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return timer; },
+      cancel: (timer) => { timer.live = false; },
+    });
+    const tick = (ms) => { for (const timer of timers.filter((t) => t.live && t.ms === ms)) timer.fn(); };
+    const results = () => posts.filter((post) => post.eventFamily === "turn_result");
+    const ctx = ompContext();
+    reporter.sessionStart(ctx);
+    for (let i = 0; i < 20; i++) {
+      reporter.agentStart(ctx);
+      reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }] }, ctx);
+    }
+    await reporter.settled();
+    expect(results()).toHaveLength(20); // all failed; the backlog keeps only the most recent 16
+    throwAll = false;
+    tick(30_000);
+    await reporter.settled();
+    expect(results()).toHaveLength(36); // 20 first attempts + the 16 retained retries
+    // One report fails again and is retained; the process exits, and the backlog is dropped.
+    throwAll = true;
+    reporter.agentStart(ctx);
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }] }, ctx);
+    await reporter.settled();
+    expect(results()).toHaveLength(37);
+    await reporter.shutdown();
+    throwAll = false;
+    tick(30_000);
+    tick(30_000);
+    await reporter.settled();
+    expect(results()).toHaveLength(37); // nothing leaves a dead seat
+  });
+
   it("carries the ending assistant message's persisted entry id on the turn result", async () => {
     const { reporter, posts } = harness();
     // OMP's live clock (now()) and the persisted entry's timestamp differ; the entry id is what joins the report

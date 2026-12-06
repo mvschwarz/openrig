@@ -14,6 +14,8 @@ const WORK_BEAT_MS = 10_000;
 const IDENTITY_RETRY_MS = 30_000;
 const POST_TIMEOUT_MS = 2_000;
 const MAX_QUEUED_POSTS = 256;
+const TURN_RESULT_RETRY_MS = 30_000;
+const MAX_RETAINED_TURN_RESULTS = 16;
 
 const trimmed = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
 
@@ -137,13 +139,55 @@ export function createSeatReporter(options) {
   let identityTimer = null;
 
   // One post at a time, in the order the events happened: the daemon orders by time then sequence, and a beat
-  // still in flight when a turn starts must not land after the turn's first post.
+  // still in flight when a turn starts must not land after the turn's first post. A post that THROWS
+  // is a transient failure (network error, timeout, 5xx); a post that resolves to null is a coded
+  // 4xx refusal — the daemon received and rejected the report, and that answer is final.
   let queued = 0;
   let tail = Promise.resolve();
+  // Turn results a transient failure dropped are retained here and retried on a timer: the report
+  //  is the only live record of a failed turn, and the identity retry never resends it. The retry
+  //  posts the SAME body — the daemon dedups a reporter's reports by their sequence, so a resend
+  // after a timeout that actually landed counts once. Limits: at most MAX_RETAINED_TURN_RESULTS
+  //  reports are retained (the OLDEST is dropped when the cap is hit — the daemon still reconciles
+  //  those turns from Pi's usage entries, the durable second source), and on exit the backlog is
+  //  dropped with the process for the same reason.
+  const turnResultBacklog = [];
+  const transientlyFailed = new WeakSet();
+  let turnResultRetryTimer = null;
+  const ensureTurnResultRetry = () => {
+    if (turnResultBacklog.length === 0) { turnResultRetryTimer = stopTimer(turnResultRetryTimer); return; }
+    if (turnResultRetryTimer === null && !exited) turnResultRetryTimer = schedule(retryRetainedTurnResults, TURN_RESULT_RETRY_MS);
+  };
+  const retryRetainedTurnResults = () => {
+    if (exited) return;
+    for (const body of [...turnResultBacklog]) {
+      void enqueue(body).then(() => {
+        // A retry that resolves (delivered, or refused with a coded 4xx) leaves the backlog; one that
+        //  throws again stays for the next tick.
+        if (!transientlyFailed.has(body)) {
+          const index = turnResultBacklog.indexOf(body);
+          if (index >= 0) turnResultBacklog.splice(index, 1);
+          ensureTurnResultRetry();
+        }
+      });
+    }
+  };
+  const retainTurnResult = (body) => {
+    if (!body || body.eventFamily !== "turn_result") return;
+    if (turnResultBacklog.includes(body)) return;
+    if (turnResultBacklog.length >= MAX_RETAINED_TURN_RESULTS) turnResultBacklog.shift();
+    turnResultBacklog.push(body);
+    ensureTurnResultRetry();
+  };
   const enqueue = (body) => {
     if (queued >= MAX_QUEUED_POSTS) return Promise.resolve(null);
     queued++;
-    const result = tail.then(() => post(body)).catch(() => null);
+    // The transient mark is per ATTEMPT: set when this post threw, cleared when one resolved, so the
+    //  retry driver can tell a still-failing report (keep it) from a delivered or refused one (drop it).
+    const result = tail.then(() => post(body)).then(
+      (reply) => { transientlyFailed.delete(body); return reply; },
+      () => { transientlyFailed.add(body); retainTurnResult(body); return null; },
+    );
     tail = result.then(() => { queued--; });
     return result;
   };
@@ -419,6 +463,10 @@ export function createSeatReporter(options) {
       workTimer = stopTimer(workTimer);
       idleTimer = stopTimer(idleTimer);
       identityTimer = stopTimer(identityTimer);
+      // The retained turn results are dropped with the process: the daemon reconciles those turns
+      //  from Pi's usage entries, and a relaunch reports the seat's state fresh.
+      turnResultRetryTimer = stopTimer(turnResultRetryTimer);
+      turnResultBacklog.length = 0;
       writeState({ ready: false, exited: { code: 0, at: now() } });
       // OMP's own exit: the seat is no longer at a prompt, so this reads unknown, never idle.
       return activity("Stop", "omp-tui_exited");
@@ -429,7 +477,10 @@ export function createSeatReporter(options) {
   };
 }
 
-/** Send one body to the daemon's hook ingress. Null on any failure: a post is never retried or awaited by OMP. */
+/** Send one body to the daemon's hook ingress. A coded 4xx refusal (the daemon received and rejected
+ *  the post) resolves to null — that answer is final and the report is dropped. Any other failure —
+ *  a network error, a timeout, a 5xx — throws, so the reporter can retain and retry the report; a
+ *  post is still never awaited by OMP itself. */
 export function createActivityPoster(endpoint, fetchImpl = globalThis.fetch) {
   const url = endpoint && URL.parse("/api/activity/hooks", endpoint.baseUrl);
   if (!url || !["http:", "https:"].includes(url.protocol) || typeof fetchImpl !== "function") return async () => null;
@@ -443,9 +494,9 @@ export function createActivityPoster(endpoint, fetchImpl = globalThis.fetch) {
         body: JSON.stringify(body),
         signal: controller.signal,
       });
-      return response.ok ? await response.json() : null;
-    } catch {
-      return null;
+      if (response.ok) return await response.json();
+      if (response.status >= 400 && response.status < 500) return null;
+      throw new Error(`activity post failed with HTTP ${response.status}`);
     } finally {
       clearTimeout(timeout);
     }
