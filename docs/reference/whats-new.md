@@ -99,7 +99,7 @@ A failure stops the commands after it, so fix it before continuing. Back up and 
 
 If systemd or launchd runs the daemon, stop and start it through that manager instead, so a `Restart=always` or `KeepAlive` setting doesn't start the old daemon again, and don't run `rig daemon start` beside it.
 1. First check that stopping the unit keeps the seats running: systemd `KillMode=process`, or launchd `AbandonProcessGroup` set to true. Without that, stopping it ends every seat.
-2. Back up the database its environment names (`OPENRIG_DB`, default `$OPENRIG_HOME/openrig.sqlite`), and its `-wal` file if there is one.
+2. Stop the unit and confirm its daemon has exited, then back up the database it opens and its `-wal` file if there is one. Check the unit's start command, service account, working directory and environment, not your interactive shell. For `rig daemon start`, use its `--db` path if supplied; otherwise use the path reported by `rig config get db.path` under those same settings. If the unit starts the daemon directly, use its non-empty `OPENRIG_DB`, then legacy `RIGGED_DB`; if neither names a path, use `openrig.sqlite` in that daemon's OpenRig home. Resolve any relative path from the unit's working directory.
 3. Run `npm install -g @openrig/cli@0.7.30`, and start the unit again.
 
 A daemon from 0.7.26 or earlier that a manager runs doesn't record itself, so `rig daemon stop` may refuse with `Daemon state is missing`. The `openrig-upgrade` skill walks these steps. The bundled `openrig` plugin is 0.7.30, and `openrig-core` is 0.1.47.
