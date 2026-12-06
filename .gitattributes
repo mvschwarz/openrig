@@ -17,3 +17,5 @@ packages/daemon/scripts/gen-control-plane-json.mjs text eol=lf
 # This file is the projection source for the shipped systematic-debugging helper: mirror-skills
 # copies it into the spec edge verbatim, so a CRLF checkout would record Windows-only digests.
 scripts/npm-command.mjs text eol=lf
+# The package build runs this script under Git Bash, which rejects a CRLF checkout (pipefail with a trailing CR).
+scripts/build-package.sh text eol=lf

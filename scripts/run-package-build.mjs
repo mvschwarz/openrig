@@ -9,6 +9,12 @@ export function packageBuildShell(platform, env, exists = existsSync) {
     const candidate = path.win32.join(root, 'Git', 'bin', 'bash.exe');
     if (exists(candidate)) return candidate;
   }
+  // Git for Windows installed elsewhere (for example D:\Git): the bash beside the git.exe on PATH.
+  for (const dir of (env.PATH ?? env.Path ?? '').split(path.win32.delimiter).filter(Boolean)) {
+    if (!exists(path.win32.join(dir, 'git.exe'))) continue;
+    const candidate = path.win32.join(dir, '..', 'bin', 'bash.exe');
+    if (exists(candidate)) return candidate;
+  }
   throw new Error('Native Windows packaging requires Git for Windows (Git Bash); WSL bash is not a native build shell.');
 }
 let invokedDirectly = false;
