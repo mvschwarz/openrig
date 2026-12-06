@@ -89,6 +89,15 @@ describe("waiting for new work addressed to a seat", () => {
     expect(result.items.map((item) => item.qitemId)).toEqual([physical.qitemId]);
   });
 
+  it("a row a transfer relinquished to another host isn't new work: its claim would be refused", async () => {
+    const kept = await create(SEAT, "still here");
+    const moved = await create(SEAT, "moved away");
+    vi.spyOn(repo, "transferFence").mockImplementation((id: string) => id === moved.qitemId
+      ? { fenced: true as const, destinationHostId: "host-b", archiveDigest: "d".repeat(64), reconciledAt: null } : undefined);
+    const result = await wait(null, 0);
+    expect(result.items.map((item) => [item.qitemId, item.destinationSession])).toEqual([[kept.qitemId, SEAT]]);
+  });
+
   it("an answer to this seat's own ask comes back as new work: its row blocked on the ask returns when the ask closes", async () => {
     const mine = await create(SEAT, "my work");
     repo.claim({ qitemId: mine.qitemId, destinationSession: SEAT });

@@ -23,6 +23,7 @@ const IMPL = "impl@team";
 
 describe("rig_queue_wait: waiting for new work addressed to this seat", () => {
   let db: Database.Database;
+  let repo: QueueRepository;
   let home: string;
   let server: ServerType;
   let url: string;
@@ -38,7 +39,10 @@ describe("rig_queue_wait: waiting for new work addressed to this seat", () => {
     const inert = async () => ({ ok: false, error: "inert fixture" });
     // One event bus for the queue and the routes, as the daemon wires them, so a wait hears the rows that arrive.
     const eventBus = new EventBus(db);
-    const queueRepo = new QueueRepository(db, eventBus, { validateRig: () => true });
+    // As the daemon's resolver does for an attached seat, impl@team also answers to its physical address "0".
+    const queueRepo = new QueueRepository(db, eventBus, { validateRig: () => true,
+      resolveSessionAddresses: (name) => name === IMPL ? [IMPL, "0"] : [name] });
+    repo = queueRepo;
     const { app } = createTestApp(db, {
       appDeps: {
         sessionTransport: { resolveSessions: async () => ({ ok: false, code: "not_found", error: "inert fixture" }), send: inert, capture: inert, broadcast: inert } as never,
@@ -78,6 +82,23 @@ describe("rig_queue_wait: waiting for new work addressed to this seat", () => {
     };
     return { call, client };
   }
+
+  it("an external grant is given only work it can read and claim: not a row addressed to its seat's physical name", async () => {
+    const direct = await repo.create({ sourceSession: DESK, destinationSession: IMPL, body: "Direct.", summary: "direct", nudge: false });
+    const physical = await repo.create({ sourceSession: DESK, destinationSession: "0", body: "Via the pane.", summary: "via the pane", nudge: false });
+    // A local connection reads the seat's current addresses, as list and claim do.
+    const local = await connectAs(IMPL);
+    const both = await local.call("rig_queue_wait", { waitSeconds: 0 });
+    expect((both.data.items as Array<{ qitemId: string }>).map((item) => item.qitemId).sort()).toEqual([direct.qitemId, physical.qitemId].sort());
+    // An external grant's show and claim check the exact address, so its wait gives it the direct row only.
+    const access = { principal: "grant-p", owner: false, rigs: ["team"], roots: [], workspace: false,
+      external: { objects: { queue: ["show", "list", "claim", "update", "wait"] } } };
+    const external = await connectAs(IMPL, { seat: IMPL, access });
+    const scoped = await external.call("rig_queue_wait", { waitSeconds: 0 });
+    expect(scoped.isError).toBe(false);
+    expect((scoped.data.items as Array<{ qitemId: string; destinationSession: string }>)).toMatchObject([{ qitemId: direct.qitemId, destinationSession: IMPL }]);
+    expect((await external.call("rig_queue_claim", { qitemId: direct.qitemId })).isError).toBe(false);
+  });
 
   it("answers at once with work already waiting, then waits from the cursor for work that arrives, and claims nothing", async () => {
     const desk = await connectAs(DESK);

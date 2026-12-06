@@ -19,6 +19,8 @@ import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
 import { actingAsSeat, DaemonClient } from "../src/client.js";
 import { createMcpServer } from "../src/mcp-server.js";
 import { addGrant, readGrants } from "../src/mcp-http.js";
+import { externalScope } from "../src/mcp-server.js";
+import { setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
 
 const LEAD = "lead@team";
 const CODE = "code@team";
@@ -67,10 +69,10 @@ describe("per-chat seats on one MCP connection", () => {
   });
 
   /** A stdio-style connection configured once, as an app's MCP entry is: its seat, and any further seats. */
-  async function connect(seat: string, seats?: string[]) {
+  async function connect(seat: string, seats?: string[], options: Parameters<typeof createMcpServer>[1] = {}) {
     process.env.OPENRIG_SESSION_NAME = seat;
     if (seats) process.env.OPENRIG_SEATS = seats.join(","); else delete process.env.OPENRIG_SEATS;
-    const mcp = createMcpServer(new DaemonClient(url));
+    const mcp = createMcpServer(new DaemonClient(url), options);
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "app", version: "1.0.0" });
     await mcp.connect(serverTransport);
@@ -183,6 +185,34 @@ describe("per-chat seats on one MCP connection", () => {
     expect(joined.isError).toBe(false);
     expect(joined.data).toMatchObject({ seat: "revew@team", seatHere: false });
     expect(joined.lines[0]).toContain("revew@team isn't a seat on this OpenRig");
+  });
+
+  it("joining a hosted member, which has no node, doesn't say the seat isn't here", async () => {
+    // A hosted member lives outside a terminal: its roster entry on this host makes it a seat that takes work.
+    const folder = path.join(home, "rosters");
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, "team.json"), JSON.stringify({ version: 1, id: "team", name: "Team", purpose: "Ship it",
+      curator: { seat: LEAD, host: "host-a" }, updated_at: "2026-12-06",
+      members: [{ seat: "grok@team", host: "host-a", capabilities: ["web research"], engagement: ["delegate"],
+        use_when: "A question needs current web sources", why: "Searches the web", hosted: true }] }));
+    setSelfHostId("host-a");
+    try {
+      const app = await connect(CODE, ["grok@team"], { rostersFolder: () => folder });
+      const joined = await app.call("rig_join", { seat: "grok@team" });
+      expect(joined.data).toMatchObject({ seat: "grok@team", seatHere: true });
+      expect(joined.lines[0]).not.toContain("isn't a seat on this OpenRig");
+    } finally { setSelfHostId(null); }
+  });
+
+  it("an external grant's rigs follow the seat a call acts as, so rig_team's choices and its scope agree", () => {
+    let seat = "caller@rig-a";
+    const scope = externalScope({ principal: "p", owner: false, rigs: [], roots: [], workspace: false,
+      external: { objects: { team: ["list"] }, peerSeats: ["peer@rig-a"] } }, () => seat);
+    expect(scope.rig("rig-c")).toBe(false);
+    // A call acting as another of the grant's seats (rig_join's handle) reads that seat's rig too.
+    seat = "other@rig-c";
+    expect(scope.rig("rig-c")).toBe(true);
+    expect(scope.rig("rig-a")).toBe(true);
   });
 
   it("a token-file grant can name further seats, kept trimmed and without its own seat", async () => {

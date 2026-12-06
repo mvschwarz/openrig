@@ -2930,11 +2930,13 @@ Examples:
           if (items.length > 0 || Date.now() >= deadline) {
             // A seat named with --seat is named again, so the next wait watches the same seat whatever the environment says.
             const next = `rig queue wait${opts.seat !== undefined ? ` --seat ${shellWord(seat)}` : ""} --since ${cursor}`;
+            // A claim takes its claimant from OPENRIG_SESSION_NAME, so a seat named with --seat is named there.
+            const claim = `${opts.seat !== undefined ? `OPENRIG_SESSION_NAME=${shellWord(seat)} ` : ""}rig queue claim <qitemId>`;
             if (opts.json) console.log(JSON.stringify({ seat, items, cursor, outcome: items.length ? "work" : "timeout" }, null, 2));
             else if (items.length) {
               console.log(`New work for ${seat}:`);
               for (const item of items) console.log(`  ${item.qitemId}  from ${item.sourceSession}${item.summary ? `  ${item.summary}` : ""}`);
-              console.log(`Claim what you take: rig queue claim <qitemId>. Next wait: ${next}`);
+              console.log(`Claim what you take: ${claim}. Next wait: ${next}`);
             } else console.log(`Nothing new for ${seat}. Next wait: ${next}`);
             return;
           }

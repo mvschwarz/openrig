@@ -1454,14 +1454,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
 
     // The A1 net — created-with-destination rows carrying real obligations, unclaimed past
     // the config-keyed age. Parks (state=blocked) legitimately wait and never appear here;
-    // failed-nudge rows already surfaced in half 2; laddered rows are S01's.
+    // failed-nudge rows already surfaced in half 2, except at a listening seat; laddered rows are S01's.
     const cutoff = new Date(now.getTime() - ageMinutes * 60_000).toISOString();
     const unclaimedCandidate = (qitemId: string, recordSuppression: boolean): Candidate | null => {
       const row = indexed(() => deps.queueRepo.getById(qitemId, { waiting: false }));
       if (!row || isSweepExempt(row)) return null;
-      // The query's own predicate, on the row as it is now.
-      if (row.state !== "pending" || row.claimedAt || !row.destinationSession || row.tsCreated > cutoff
-        || startsWithCI(row.lastNudgeResult, "failed:")) return null;
+      // The query's own predicate, on the row as it is now. A failed wake is the couldn't-wake finding's, except at a seat
+      // that's listening, which gets none (undeliveredCandidate): listening isn't a pickup, so that row stays in this net.
+      if (row.state !== "pending" || row.claimedAt || !row.destinationSession || row.tsCreated > cutoff) return null;
+      if (startsWithCI(row.lastNudgeResult, "failed:")
+        && (isHumanNotice(row) || polledRow(row) || !listeningNow(row.destinationSession))) return null;
       if (deps.queueRepo.isLocalHumanDecisionWithoutGateway(row)) return null;
       const actionableAt = pendingSince(deps.db, row.qitemId) ?? row.tsCreated;
       if (actionableAt > cutoff) return null;
@@ -1727,8 +1729,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           WHERE state = 'pending'
             AND claimed_at IS NULL
             AND destination_session IS NOT NULL AND destination_session != ''
-            AND ts_created <= ?
-            AND (last_nudge_result IS NULL OR last_nudge_result NOT LIKE 'failed:%')`,
+            AND ts_created <= ?`,
       )
       .all(cutoff) as Array<{ qitem_id: string }>) {
       if (dueToYield()) await yieldLoop();

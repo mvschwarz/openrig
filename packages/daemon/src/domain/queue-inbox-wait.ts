@@ -6,6 +6,8 @@ import { queueWaitsEnded, trackQueueWait } from "./queue-read-wait.js";
 export interface InboxWork {
   qitemId: string;
   sourceSession: string;
+  /** The address the row names: the seat's own, or another current address of it (an attached seat's physical name). */
+  destinationSession: string;
   summary: string | null;
   priority: string;
   tsCreated: string;
@@ -36,10 +38,12 @@ export function readInboxWork(repo: QueueRepository, seat: string, since: number
        WHERE q.destination_session IN (${addresses.map(() => "?").join(",")}) AND q.state = 'pending'
          AND (? IS NULL OR COALESCE((SELECT MAX(t.transition_id) FROM queue_transitions t WHERE t.qitem_id = q.qitem_id), 0) > ?)
        ORDER BY q.ts_created, q.qitem_id`).all(...addresses, since, since ?? 0) as Array<{ id: string }>;
+    // A row a transfer relinquished to another host stays pending here behind its fence, and a claim of it is refused
+    // (qitem_fenced), so it isn't this seat's work, as dispatch doesn't count it either.
     const items = ids.flatMap(({ id }) => {
-      const item = repo.getById(id);
-      return item ? [{ qitemId: item.qitemId, sourceSession: item.sourceSession, summary: item.summary ?? null, priority: item.priority,
-        tsCreated: item.tsCreated, tags: item.tags ?? null }] : [];
+      const item = repo.transferFence(id) ? undefined : repo.getById(id);
+      return item ? [{ qitemId: item.qitemId, sourceSession: item.sourceSession, destinationSession: item.destinationSession,
+        summary: item.summary ?? null, priority: item.priority, tsCreated: item.tsCreated, tags: item.tags ?? null }] : [];
     });
     return { items, cursor };
   })();

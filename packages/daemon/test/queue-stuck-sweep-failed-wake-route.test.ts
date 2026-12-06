@@ -59,6 +59,25 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
     expect(findingsFor(row)).toHaveLength(1);
   });
 
+  it("a listening seat's failed-wake row still gets the age finding once it's unclaimed past the threshold", async () => {
+    seat("front", "door.root", "root@front");
+    const fresh = await failedWake("root@front");
+    const old = await failedWake("root@front");
+    db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(new Date(Date.now() - 2 * 3_600_000).toISOString(), old.qitemId);
+    const now = new Date();
+    queue.recordInboxCheckIn("root@front", now);
+    await sweep({ now });
+    // Listening isn't a pickup: no couldn't-wake finding, but the row unclaimed past 60 min is reported by its age, in the
+    // seat's standing unclaimed-work notice (a seat with no delegation parent gets one notice for its rows).
+    expect(findingsFor(old)).toHaveLength(0);
+    expect(findingsFor(fresh)).toHaveLength(0);
+    const notices = queue.list({ limit: 500 }).filter((item) => (item.tags ?? []).includes("stuck-sweep:unclaimed-backlog:root@front"))
+      .map((item) => queue.getById(item.qitemId)!);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.body).toContain(old.qitemId);
+    expect(notices[0]!.body).not.toContain(fresh.qitemId);
+  });
+
   it("sends the finding to the row's creator, and says why", async () => {
     seat("front", "door.root", "root@front");
     const row = await failedWake("root@front");

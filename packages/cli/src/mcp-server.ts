@@ -601,8 +601,10 @@ function externalRigNames(access: McpAccess, seat: string | undefined): readonly
     .map(value => value.slice(value.lastIndexOf("@") + 1)))];
 }
 
-function externalScope(access: McpAccess, seatOf: () => string | undefined): Scope {
-  const rigs = new Set(externalRigNames(access, seatOf()));
+export function externalScope(access: McpAccess, seatOf: () => string | undefined): Scope {
+  // Read per call: a call may act as another of the grant's seats (rig_join's handle), and its rigs follow that seat, as
+  // rig_team's choices do.
+  const rigs = { has: (name: string): boolean => externalRigNames(access, seatOf()).includes(name) };
   const peers = access.external?.peerSeats;
   // team/list makes the caller one of its rigs' participants: it may reach another connected assistant's seat.
   const participant = access.external?.objects.team?.includes("list") === true;
@@ -1418,7 +1420,15 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         // Whether the seat is one of this daemon's, as rig_team finds seats. A credential's further seats aren't checked when
         // it connects, so a misspelled one is said here, once, rather than refused: work sent as or to it reaches nobody.
         const found = await nodeOf(seat.trim()).catch(() => "unknown" as const);
-        const seatHere = found === "unknown" ? null : found !== null;
+        let seatHere = found === "unknown" ? null : found !== null;
+        if (seatHere === false) {
+          // A hosted member lives outside a terminal and has no node: its roster entry here, as rig_team lists it, makes it a
+          // seat that takes work. Rosters that can't be read leave it unknown, never "not here".
+          const name = seat.trim();
+          const hosted = await hostedMembersOf(rostersFolder(), name.slice(name.lastIndexOf("@") + 1), new Set(), selfHostId,
+            async () => null, false).catch(() => null);
+          seatHere = hosted?.members.some((member) => member.session === name) ? true : !hosted || hosted.note ? null : false;
+        }
         const data = { seat: seat.trim(), handle: issueHandle(seat.trim()), seats: seatChoices, ownSeat: own ?? null, seatHere };
         const said = `Pass as: "${data.handle}" on every later call in this conversation to act as ${data.seat}.`
           + (seatHere === false ? ` Note: ${data.seat} isn't a seat on this OpenRig, so work sent to it reaches nobody until it exists; check the seat's spelling in this connection's configuration.`
@@ -2423,7 +2433,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           }
           cursor = answer.cursor;
           const all = answer.items as Array<Record<string, unknown>>;
-          const items = scope ? all.filter((item) => scope.item({ ...item, destinationSession: seat })) : all;
+          // Each item as the daemon has it, with the address it names: a scoped caller is given only work it can also read and
+          // claim, which its scope checks against that exact address.
+          const items = scope ? all.filter((item) => scope.item({ ...item, destinationSession: item.destinationSession ?? seat })) : all;
           const waitedSeconds = Math.round((Date.now() - started) / 1000);
           if (items.length > 0 || chunk === 0 || Date.now() >= deadline) {
             const data = { seat, items, cursor, outcome: items.length > 0 ? "work" : "timeout", waitedSeconds };

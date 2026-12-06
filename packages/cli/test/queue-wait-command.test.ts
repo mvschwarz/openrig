@@ -99,6 +99,8 @@ describe("rig queue wait", () => {
     const found = await run(["--seat", "review@team"]);
     expect(found.output).toContain(`${row.qitemId}  from lead@team  Review the patch`);
     expect(found.output).toMatch(/Next wait: rig queue wait --seat review@team --since \d+/);
+    // A claim takes its claimant from OPENRIG_SESSION_NAME, so the printed claim names the seat there.
+    expect(found.output).toContain("Claim what you take: OPENRIG_SESSION_NAME=review@team rig queue claim <qitemId>.");
     output = [];
     const cursor = /--since (\d+)/.exec(found.output)![1]!;
     const none = await run(["--seat", "review@team", "--since", cursor, "--timeout", "0"]);
