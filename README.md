@@ -253,7 +253,10 @@ user's home; changing `OPENRIG_HOME` alone does not isolate provider configurati
 - **Codex:** writes the daemon's `CODEX_HOME/config.toml` (normally
   `~/.codex/config.toml`). With hooks enabled, daemon startup ensures the OpenRig
   activity relay commands and their trust hashes when a Codex seat is already
-  recorded; otherwise the first Codex launch does so. With hooks disabled, startup
+  recorded; otherwise the first Codex launch does so. The commands go in `hooks.json`
+  beside it instead when that file exists, unless your own hooks are only in
+  `config.toml`, and move between the two, keeping your disables and trust, when
+  that changes. Their trust hashes stay in `config.toml` either way, so back up both files. With hooks disabled, startup
   can remove a stale OpenRig-managed hook block even without a Codex seat. If you
   turned off one of OpenRig's activity hooks there (`enabled = false`), removing
   them saves that choice in `.openrig-activity-hook-disables.json` in the same
@@ -347,7 +350,7 @@ OpenRig is a multi-agent harness — it manages the system that coding agents fo
 - **Connect** Slack through an app you create in your own workspace; the experimental `rig slack manifest` prints that app's manifest ([setup guide](docs/reference/slack-app-setup.md))
 - **Evolve** running topologies with `rig grow`, `rig shrink`, `rig launch`, `rig remove`
 
-Every terminal seat runs in a tmux session you can attach to, inspect, and work with directly. [Hosted members](docs/reference/hosted-members.md) join through OpenRig's MCP server and have no pane.
+Every terminal seat runs in a tmux session you can attach to, inspect, and work with directly. [Hosted members](docs/reference/hosted-members.md) join through OpenRig's MCP server and have no pane; [requests through its MCP tools](docs/reference/mcp-requests.md) says how to send and follow work that way.
 
 ## Teams
 
