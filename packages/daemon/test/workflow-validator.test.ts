@@ -25,6 +25,16 @@ function spec(overrides: Partial<WorkflowSpec> = {}): WorkflowSpec {
 describe("WorkflowValidator (PL-004 Phase D)", () => {
   const validator = new WorkflowValidator();
 
+  it("validates a fan-out without rescanning every prerequisite list per step", () => {
+    let reads = 0;
+    const steps = Array.from({ length: 200 }, (_, index) => ({
+      id: String(index), actor_role: "producer",
+      get depends_on() { reads++; return index ? ["0"] : []; },
+    }));
+    expect(validator.validate(spec({ steps })).ok).toBe(true);
+    expect(reads).toBeLessThan(steps.length * 20);
+  });
+
   it("ok=true on valid spec", () => {
     const result = validator.validate(spec());
     expect(result.ok).toBe(true);
