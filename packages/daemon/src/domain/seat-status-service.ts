@@ -13,6 +13,7 @@ import { NativePermissionStore, type StoredNativePermissionSelection, type Resol
 import { AppliedLaunchObservationStore, type StoredAppliedLaunchObservation } from "./applied-launch-observation-store.js";
 import { planPermissionAccount, type PermissionAccount } from "./permission-account.js";
 import { seatAccountHome, RUNTIME_HOME_VAR, seatRuntimeHome, type HomeRuntime } from "./seat-runtime-home.js";
+import { readSeatLaunchWrapper } from "./launch-wrapper.js";
 import { claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, readClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { unavailablePermissionStop, type PermissionStopStatus } from "./permission-stop-observation.js";
 import type { AgentActivityStore } from "./agent-activity-store.js";
@@ -83,6 +84,8 @@ export interface SeatStatus {
     home: string | null;
     source: "member" | "rig" | "account-switch" | "daemon" | "native_default";
     ignored?: { source: "member" | "rig" | "account-switch"; value: string };
+    /** The launch wrapper may replace the configured home; the running process's actual home remains unverified. */
+    launch_wrapper?: string[];
   };
   /** A Claude seat's own subscription token: its reference (never the value), and whether the file would give Claude the
    *  token at the next launch. When it wouldn't, Claude starts on the config dir's stored login, and `notice` says so. */
@@ -305,14 +308,16 @@ export class SeatStatusService {
     const variable = RUNTIME_HOME_VAR[runtime as HomeRuntime];
     const own = seatRuntimeHome(this.rigRepo.db, nodeId, runtime as HomeRuntime);
     const ignored = own.ignored ? { ignored: own.ignored } : {};
-    if (own.home && own.source) return { runtime_home: { variable, home: own.home, source: own.source } };
+    const launchWrapper = readSeatLaunchWrapper(this.rigRepo.db, nodeId);
+    const wrapper = launchWrapper ? { launch_wrapper: launchWrapper } : {};
+    if (own.home && own.source) return { runtime_home: { variable, home: own.home, source: own.source, ...wrapper } };
     // The daemon's explicit value, as its launches pass it on; else the runtime's native default under HOME.
     const daemon = runtime === "pi" ? undefined : this.env[variable];
-    if (daemon) return { runtime_home: { variable, home: daemon, source: "daemon", ...ignored } };
+    if (daemon) return { runtime_home: { variable, home: daemon, source: "daemon", ...ignored, ...wrapper } };
     const home = this.env.HOME;
     // Unconfigured Pi uses its managed seat directory, not the operator's ~/.pi/agent login.
     const native = home && runtime !== "pi" ? path.join(home, runtime === "codex" ? ".codex" : ".claude") : null;
-    return { runtime_home: { variable, home: native, source: "native_default", ...ignored } };
+    return { runtime_home: { variable, home: native, source: "native_default", ...ignored, ...wrapper } };
   }
 
   /** Report a Claude token's stored reference and file availability without reading its value or verifying the login. */
