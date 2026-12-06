@@ -3707,6 +3707,9 @@ export class SessionTransport {
     const readTarget = sessionMeta.pane ?? sessionName;
     let runtimeAdvisory: string | undefined;
     const bindingChanged = () => JSON.stringify(this.getSessionMeta(sessionName)) !== JSON.stringify(sessionMeta);
+    // Claude sends read the binding again after the paste. A Codex send admitted on a rotation does too, so a second /clear
+    // that cleared the rotation while it waited cannot get this text submitted; other Codex sends are unchanged.
+    const rechecksBinding = runtime === "claude-code" || (runtime === "codex" && sessionMeta.rotation !== null);
     const changedRecipient = (sent = false): SendResult => ({ ok: false, sessionName, sent, reason: "target_runtime_conflict",
       error: sent ? "Recipient binding changed after paste; Enter was not sent." : "Recipient binding changed; no text was sent." });
     const checkClaudeTarget = async (): Promise<SendResult | null> => {
@@ -4518,12 +4521,12 @@ export class SessionTransport {
           reading: readInputBox(read?.[1] ?? null, inputBoxRuntime, text), pid: read?.[0] ?? null, pane: read?.[1] ?? null };
       }
 
-      if (runtime === "claude-code" && bindingChanged()) return observe(changedRecipient(true));
+      if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
 
       if (promptOverride) {
         const pane = await this.runStage("session_transport.prompt_override_pre_submit_capture",
           () => this.tmuxAdapter.capturePaneContent(readTarget, 50)).catch(() => null);
-        if (runtime === "claude-code" && bindingChanged()) return observe(changedRecipient(true));
+        if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
         const staged = promptAnswerStaged(pane, text, runtime);
         // A screen that couldn't be read, or one with no input box the parser recognizes, is not evidence the answer
         // was consumed or joined: outside a recognized prompt, submit it and say so. Visible evidence, or a

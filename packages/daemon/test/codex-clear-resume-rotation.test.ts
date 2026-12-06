@@ -40,7 +40,7 @@ function hookRows(parentPid: number): NativeProcessRow[] {
   ];
 }
 
-function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null } = {}) {
+function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; afterPaste?: () => Promise<unknown> } = {}) {
   const db = createFullTestDb();
   const rigRepo = new RigRepository(db), registry = new SessionRegistry(db), eventBus = new EventBus(db);
   const rig = rigRepo.createRig("my-rig");
@@ -50,7 +50,7 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null } 
   registry.updateBinding(node.id, { tmuxSession: NAME, tmuxPane: "%1" });
   if (opts.stored !== null) registry.updateResumeToken(session.id, "codex_id", opts.stored ?? T1, "adoption");
   const generation = registry.currentOccupantTenure(node.id)!.generationUuid;
-  const sendText = vi.fn(async () => ({ ok: true as const }));
+  const sendText = vi.fn(async () => { await opts.afterPaste?.(); return { ok: true as const }; });
   const sendKeys = vi.fn(async () => ({ ok: true as const }));
   const tmux = {
     hasSession: async () => true, probeSession: async () => ({ state: "present" as const }), sendText, sendKeys,
@@ -129,6 +129,38 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
       expect(result).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
       expect((result as { error: string }).error).toContain("rig seat launch dev-check@my-rig --fresh --stop");
       expect(sendText).toHaveBeenCalledTimes(1);
+    } finally { db.close(); }
+  });
+
+  it("does not press Enter when a second /clear clears the rotation after the text is pasted", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    let during: () => Promise<unknown> = async () => {};
+    const { db, hook, resumed, send, stored, sendText, sendKeys } = setup(() => rows, { afterPaste: () => during() });
+    try {
+      resumed();
+      await hook(T2);
+      during = () => hook(T3);
+      const result = await send();
+      expect(stored()).toMatchObject({ resume_token: T3, resume_rotated_from: null, resume_rotated_process: null });
+      // The text is in the input box, not submitted and not sent again.
+      expect(result).toMatchObject({ ok: false, sent: true, reason: "target_runtime_conflict" });
+      expect((result as { error: string }).error).toContain("Enter was not sent");
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(sendKeys).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("leaves a Codex send admitted without a rotation as it was when the stored conversation changes after the paste", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    let during: () => Promise<unknown> = async () => {};
+    const { db, hook, send, stored, sendText, sendKeys } = setup(() => rows, { afterPaste: () => during() });
+    try {
+      during = () => hook(T2, { hookPid: undefined });
+      const result = await send();
+      expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: null });
+      expect(result).toMatchObject({ ok: true });
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(sendKeys).toHaveBeenCalled();
     } finally { db.close(); }
   });
 
