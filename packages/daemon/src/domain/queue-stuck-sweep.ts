@@ -215,15 +215,19 @@ function unroutableNoticeEvidenceRef(destination: string): string {
   return `rig queue list --destination ${destination} --state pending`;
 }
 
-function unroutableNoticeText(source: string, destination: string, count: number): { summary: string; body: string } {
+const UNROUTABLE_NOTICE_COUNT_NOTE = "stuck-sweep count: ";
+
+function unroutableNoticeText(source: string, destination: string, count: number): { summary: string; body: string; countLine: string } {
   const countLabel = `${count} unclaimed ${count === 1 ? "row" : "rows"}`;
+  const countLine = `count: ${countLabel} from ${source} to ${destination}`;
   return {
+    countLine,
     summary: `Unreachable destination ${destination}: ${countLabel} from ${source}`,
     body:
       `STUCK SWEEP FINDING (unroutable-notice)\n` +
       `destination: ${destination}\n` +
       `source: ${source}\n` +
-      `count: ${countLabel} from ${source} to ${destination}\n` +
+      `${countLine}\n` +
       `list: ${unroutableNoticeEvidenceRef(destination)}`,
   };
 }
@@ -2666,6 +2670,28 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       }
       findings.push({ kind: "unroutable-notice", qitemId: row.qitemId, findingQitemId, action: "unreported", destination });
     };
+    const refreshUnroutableCount = (notice: QueueItem, source: string, destination: string, count: number): void => {
+      const { countLine, summary } = unroutableNoticeText(source, destination, count);
+      const note = `stuck-sweep ${countLine}`;
+      const latest = deps.db.prepare(
+        `SELECT transition_note FROM (
+           SELECT transition_id, transition_note FROM queue_transitions
+            WHERE qitem_id = ? AND actor_session = 'daemon@system' AND transition_note LIKE ?
+           UNION ALL
+           SELECT transition_id, transition_note FROM queue_transitions_archive
+            WHERE qitem_id = ? AND actor_session = 'daemon@system' AND transition_note LIKE ?
+         ) ORDER BY transition_id DESC LIMIT 1`,
+      ).get(notice.qitemId, `${UNROUTABLE_NOTICE_COUNT_NOTE}%`,
+        notice.qitemId, `${UNROUTABLE_NOTICE_COUNT_NOTE}%`) as TransitionNoteRow | undefined;
+      if (latest ? latest.transition_note === note
+        : notice.summary === summary || notice.body.split("\n").includes(countLine)) return;
+      deps.queueRepo.transitionLog.append({
+        qitemId: notice.qitemId,
+        state: notice.state,
+        actorSession: "daemon@system",
+        transitionNote: note,
+      });
+    };
     const liveUnroutableTags = new Set<string>();
     const recoverOrphanedUnroutableNotice = async (
       noticeRow: QueueItem,
@@ -2718,6 +2744,17 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         noticeRow.qitemId,
       );
     };
+    // Only an active row initiates group work. Include deferred rows when counting that group's backlog.
+    if (unroutableGroups.size > 0) {
+      for (const [id, kind] of deferredCandidates) {
+        if (kind !== "unclaimed-obligation") continue;
+        if (dueToYield()) await yieldLoop();
+        const candidate = consolidated.get(id)!;
+        const { sourceSession, destinationSession } = candidate.row;
+        const key = `${sourceSession}${UNROUTABLE_NOTICE_SEPARATOR}${destinationSession}`;
+        unroutableGroups.get(key)?.rows.push(candidate);
+      }
+    }
     for (const [groupKey, group] of unroutableGroups) {
       if (dueToYield()) await yieldLoop();
       if (deps.queueRepo.deliveryDrains.holds(group.destination)) continue;
@@ -2752,6 +2789,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             await recoverOrphanedUnroutableNotice(noticeRow, group.source, group.destination, groupKey, tag, true);
             continue;
           }
+          refreshUnroutableCount(noticeRow, group.source, group.destination, surviving.length);
           liveUnroutableTags.add(tag);
           findings.push({ kind: "unroutable-notice", qitemId: groupKey, findingQitemId: noticeRow.qitemId, action: "refreshed" });
           continue;
@@ -2763,6 +2801,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (!target) {
         liveUnroutableTags.add(tag);
         for (const c of surviving) {
+          if (deferredCandidates.has(c.row.qitemId)) continue;
           const note = `stuck-sweep routing gap: ${group.destination} unreachable; no reachable source, operator agent or operator seat`;
           recordUnroutableGap(
             c.row,
@@ -2789,7 +2828,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           const existing = findUnroutableNotice(deps.db, group.source, group.destination);
           if (existing) throw new DuplicateOpenUnroutableNoticeError(existing.qitemId);
           othersMayHaveRun();
-          const recounted = recountQualifyingUnroutable(surviving, group.source, group.destination);
+          const recounted = recountQualifyingUnroutable(group.rows, group.source, group.destination);
           if (recounted.length === 0) throw new UnroutableNoticeSkippedError();
           const latestDismissed = findLatestNonSweepClosedUnroutable(group.source, group.destination);
           if (latestDismissed && !recounted.some((c) => evidenceIsNewer(c.evidenceAt, latestDismissed.tsUpdated))) {
@@ -2807,6 +2846,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       } catch (err) {
         othersMayHaveRun();
         if (err instanceof DuplicateOpenUnroutableNoticeError) {
+          const notice = indexed(() => deps.queueRepo.getById(err.existingQitemId, { waiting: false }));
+          const recounted = recountQualifyingUnroutable(group.rows, group.source, group.destination);
+          if (notice && ["pending", "in-progress", "blocked"].includes(notice.state) && recounted.length > 0) {
+            refreshUnroutableCount(notice, group.source, group.destination, recounted.length);
+          }
           liveUnroutableTags.add(tag);
           findings.push({ kind: "unroutable-notice", qitemId: groupKey, findingQitemId: err.existingQitemId, action: "refreshed" });
           continue;
