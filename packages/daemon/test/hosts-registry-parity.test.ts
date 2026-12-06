@@ -204,6 +204,8 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
       ["ssh queue_pull", (p) => cliUpdateHostEntry("vm-a", { queue_pull: true, queue_pull_as: "me" }, p), (p) => daemonUpdateHostEntry("vm-a", { queue_pull: true, queue_pull_as: "me" }, p)],
       ["http queue_delivery", (p) => cliUpdateHostEntry("h1", { queue_delivery: "pull" }, p), (p) => daemonUpdateHostEntry("h1", { queue_delivery: "pull" }, p)],
       ["receiver notes", (p) => cliUpdateHostEntry("laptop", { notes: "home" }, p), (p) => daemonUpdateHostEntry("laptop", { notes: "home" }, p)],
+      ["receiver hostId", (p) => cliUpdateHostEntry("laptop", { hostId: "host-laptop" }, p), (p) => daemonUpdateHostEntry("laptop", { hostId: "host-laptop" }, p)],
+      ["clear receiver hostId", (p) => cliUpdateHostEntry("laptop", { hostId: "" }, p), (p) => daemonUpdateHostEntry("laptop", { hostId: "" }, p)],
       ["unrelated remove", (p) => cliRemoveHostEntry("vm-c", p), (p) => daemonRemoveHostEntry("vm-c", p)],
     ];
     for (const [label, cli, daemon] of steps) {
@@ -233,7 +235,7 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
       ["unknown field", () => cliUpdateHostEntry("vm-a", { targets: "x" }, pathA), () => daemonUpdateHostEntry("vm-a", { targets: "x" }, pathB)],
       ["no changes", () => cliUpdateHostEntry("vm-a", {}, pathA), () => daemonUpdateHostEntry("vm-a", {}, pathB)],
       ["remove unknown", () => cliRemoveHostEntry("nope", pathA), () => daemonRemoveHostEntry("nope", pathB)],
-      // #3269: a pull receiver edits its notes only, and queue_pull stays on ssh entries.
+      // #3269: queue_pull stays on ssh entries.
       ["add pull receiver", () => cliAddHostEntry({ id: "vm-a", queue_delivery: "pull" }, pathA), () => daemonAddHostEntry({ id: "vm-a", queue_delivery: "pull" }, pathB)],
       ["queue_pull on http", () => cliUpdateHostEntry("h1", { queue_pull: true }, pathA), () => daemonUpdateHostEntry("h1", { queue_pull: true }, pathB)],
       ["queue_pull_as alone", () => cliUpdateHostEntry("vm-a", { queue_pull_as: "me" }, pathA), () => daemonUpdateHostEntry("vm-a", { queue_pull_as: "me" }, pathB)],
@@ -253,6 +255,7 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
     expect(cliAddHostEntry({ id: "laptop", queue_delivery: "pull" }, pathA).ok).toBe(true);
     expect(daemonAddHostEntry({ id: "laptop", queue_delivery: "pull" }, pathB).ok).toBe(true);
     const RECEIVER_PAIRS: Array<[string, () => { ok: boolean; error?: string }, () => { ok: boolean; error?: string }]> = [
+      ["reserved receiver hostId", () => cliUpdateHostEntry("laptop", { hostId: "local" }, pathA), () => daemonUpdateHostEntry("laptop", { hostId: "local" }, pathB)],
       ["clear queue_delivery", () => cliUpdateHostEntry("laptop", { queue_delivery: "" }, pathA), () => daemonUpdateHostEntry("laptop", { queue_delivery: "" }, pathB)],
       ["fixed transport", () => cliUpdateHostEntry("laptop", { transport: "ssh" }, pathA), () => daemonUpdateHostEntry("laptop", { transport: "ssh" }, pathB)],
     ];

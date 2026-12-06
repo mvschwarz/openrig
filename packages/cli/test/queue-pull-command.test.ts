@@ -11,7 +11,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { QueueDeps } from "../src/commands/queue.js";
 import type { CrossHostResult } from "../src/cross-host-executor.js";
 import type { HostEntry } from "../src/host-registry.js";
-import { QUEUE_PULL_PROTOCOL, type PullCursorStore } from "../src/queue-pull.js";
+import { QUEUE_PULL_PROTOCOL, type PullCursor, type PullCursorStore } from "../src/queue-pull.js";
 import { createProgram } from "../src/index.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
@@ -61,8 +61,8 @@ const listing = (senderHostId: string, items: Array<{ qitemId: string; digest: s
 });
 /** A cursor store in memory, so no pull here reads or writes this home's queue-pull-cursors.json. */
 const memoryCursors = (): PullCursorStore => {
-  const saved = new Map<string, string>();
-  return { get: (entry) => saved.get(entry), set: (entry, _receiver, after) => { if (after === undefined) saved.delete(entry); else saved.set(entry, after); } };
+  const saved = new Map<string, PullCursor>();
+  return { get: (entry) => saved.get(entry), set: (entry, _receiver, cursor) => { if (cursor === undefined) saved.delete(entry); else saved.set(entry, cursor); } };
 };
 const acked = (ids: string[]): CrossHostResult => ({
   ok: true, failedStep: "none", remoteExitCode: 0, stderr: "",

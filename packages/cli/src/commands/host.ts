@@ -636,6 +636,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .command("add")
     .description("Add a host entry (validated with the registry loader's own rules)")
     .requiredOption("--id <id>", "Unique host id")
+    .option("--host-id <hostId>", "Declared self id of a pull receiver (with no transport)")
     .option("--transport <transport>", "ssh or http (required, unless --queue-delivery pull adds a pull receiver)")
     .option("--target <target>", "SSH target (DNS name, ssh-config alias, or IP) — ssh transport")
     .option("--user <user>", "SSH user — ssh transport")
@@ -649,14 +650,20 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--notes <text>", "Free-form operator note")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action((opts: { id: string; transport?: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
+    .action((opts: { id: string; hostId?: string; transport?: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
       // A pull receiver (#3269) has no transport: it is never called. Every other entry still needs one.
       if (opts.transport === undefined && opts.queueDelivery !== "pull") {
         console.error("--transport <ssh|http> is required, or pass --queue-delivery pull with no --transport to add a pull receiver");
         process.exitCode = 1;
         return;
       }
+      if (opts.hostId !== undefined && opts.transport !== undefined) {
+        console.error("--host-id is for a pull receiver (pass --queue-delivery pull with no --transport)");
+        process.exitCode = 1;
+        return;
+      }
       const rawEntry: Record<string, unknown> = { id: opts.id };
+      if (opts.hostId !== undefined) rawEntry["hostId"] = opts.hostId;
       if (opts.transport !== undefined) rawEntry["transport"] = opts.transport;
       if (opts.target !== undefined) rawEntry["target"] = opts.target;
       if (opts.user !== undefined) rawEntry["user"] = opts.user;
@@ -790,6 +797,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .command("edit")
     .description("Edit a host entry (id and transport stay fixed; an empty string clears an optional field)")
     .argument("<id>", "A registered host id")
+    .option("--host-id <hostId>", "Declared self id of a pull receiver (empty string clears the value)")
     .option("--target <target>", "SSH target — ssh transport")
     .option("--user <user>", "SSH user — ssh transport (empty string clears the value)")
     .option("--url <url>", "Remote daemon base URL — http transport")
@@ -801,8 +809,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action(async (id: string, opts: { target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
+    .action(async (id: string, opts: { hostId?: string; target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
       const changes: Record<string, unknown> = {};
+      if (opts.hostId !== undefined) changes["hostId"] = opts.hostId;
       if (opts.target !== undefined) changes["target"] = opts.target;
       if (opts.user !== undefined) changes["user"] = opts.user;
       if (opts.url !== undefined) changes["url"] = opts.url;
