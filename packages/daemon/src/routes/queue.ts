@@ -2395,7 +2395,8 @@ export function queueRoutes(): Hono {
     const ownWait = !!sender && repo.isSameSession(sender, seat);
     if (ownWait) repo.recordInboxCheckIn(sender);
     const result = await waitForInboxWork(repo, getEventBus(c), seat, since, seconds, c.req.raw.signal);
-    if (ownWait) repo.recordInboxCheckIn(sender);
+    // Its answer is the seat's latest read, written past the once-a-minute limit so listening counts from it.
+    if (ownWait) repo.recordInboxCheckIn(sender, new Date(), { everyRead: true });
     return c.json(result);
   });
 

@@ -1089,10 +1089,11 @@ function conversationBacklogText(address: string, rows: BacklogRow[], thresholdM
   checkIn: InboxCheckIn, now: Date): { summary: string; body: string } {
   const { sorted, listed, count } = backlogListing(rows);
   const attached = kind === "attached";
-  // Whether it's listening: its reads of its own queue (a wait, or a list of its inbox). As the polled notice does, it says
-  // whether one fell within the threshold rather than its time, so a read rewrites the notice only when it changes that.
-  // Reading its queue is not reading these rows: only a claim shows it picked one up.
-  const listening = checkIn.state === "unknown" ? "unknown (the record of its queue reads is unavailable)"
+  // Its reads of its own queue (a wait, or a list of its inbox). As the polled notice does, it says whether one fell within
+  // the threshold rather than its time, so a read rewrites the notice only when it changes that. It isn't labelled
+  // "listening", which a create's receipt uses for a read within the last 2 minutes. Reading its queue is not reading these
+  // rows: only a claim shows it picked one up.
+  const queueReads = checkIn.state === "unknown" ? "unknown (the record of its queue reads is unavailable)"
     : checkIn.state === "never" ? "no read of its own queue is recorded here"
       : now.getTime() - Date.parse(checkIn.at) <= thresholdMinutes * 60_000
         ? `it read its own queue within the last ${thresholdMinutes} min` : `no read of its own queue since ${checkIn.at}`;
@@ -1108,7 +1109,7 @@ function conversationBacklogText(address: string, rows: BacklogRow[], thresholdM
           `to it, and it picks up work when it reads its own queue)\n`
         : `conversation: ${address} (an address OpenRig issued to a person's own conversation, not a seat: no wake is sent to it, ` +
           `and it picks up work when it reads its own queue)\n`) +
-      `listening: ${listening}\n` +
+      `queue reads: ${queueReads}\n` +
       `unclaimed: ${count} (the threshold is ${thresholdMinutes} min)\n` +
       `${listed.join("\n")}\n` +
       `why: nobody has claimed these rows, and OpenRig can't tell whether ${attached ? "that program" : "the conversation"} has read them: only a claim shows ` +

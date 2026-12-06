@@ -27,13 +27,15 @@ export interface InboxWaitResult {
  *  of the queue's own tables, so a row and the cursor can't disagree. A claimed row is in progress, so it isn't new work. */
 export function readInboxWork(repo: QueueRepository, seat: string, since: number | null): { items: InboxWork[]; cursor: number } {
   const db = repo.db;
+  // The seat's current addresses, as list and claim read them, so work addressed to an attached seat's physical name counts.
+  const addresses = repo.sessionAddresses(seat);
   return db.transaction(() => {
     const cursor = (db.prepare("SELECT COALESCE(MAX(transition_id), 0) AS id FROM queue_transitions").get() as { id: number }).id;
     const ids = db.prepare(`
       SELECT q.qitem_id AS id FROM queue_items q
-       WHERE q.destination_session = ? AND q.state = 'pending'
+       WHERE q.destination_session IN (${addresses.map(() => "?").join(",")}) AND q.state = 'pending'
          AND (? IS NULL OR COALESCE((SELECT MAX(t.transition_id) FROM queue_transitions t WHERE t.qitem_id = q.qitem_id), 0) > ?)
-       ORDER BY q.ts_created, q.qitem_id`).all(seat, since, since ?? 0) as Array<{ id: string }>;
+       ORDER BY q.ts_created, q.qitem_id`).all(...addresses, since, since ?? 0) as Array<{ id: string }>;
     const items = ids.flatMap(({ id }) => {
       const item = repo.getById(id);
       return item ? [{ qitemId: item.qitemId, sourceSession: item.sourceSession, summary: item.summary ?? null, priority: item.priority,

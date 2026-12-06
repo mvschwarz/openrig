@@ -388,7 +388,7 @@ and nothing else is offered:
 |---|---|
 | `queue`/`create`, `queue`/`show`, `queue`/`list` | `rig_queue_create`, `rig_queue_show`, `rig_queue_list` |
 | `queue`/`claim`, `queue`/`update` | `rig_queue_claim`, `rig_queue_update` |
-| `queue`/`wait` | `rig_queue_wait`: waits for new requests addressed to the connection's seat, so its assistant picks up its own work while the conversation is open |
+| `queue`/`wait` | `rig_queue_wait`: waits for new requests addressed to the connection's seat, or the seat a call chose with `as`, and returns them without claiming them. The conversation calls it, when its person has turned that on, and claims what it takes; nothing wakes a conversation that isn't running |
 | `team`/`list` | `rig_team` |
 | `artifact`/`read` | `rig_artifact_read` |
 | `question`/`read`, `question`/`answer` | `rig_question_list`, `rig_question_answer`, only when the grant names its person (below) |

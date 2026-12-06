@@ -9,7 +9,7 @@ import { realDeps } from "./daemon.js";
 import { enumArg, positiveIntArg } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
-import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote, shellWord } from "../cross-host-executor.js";
 import { filePullCursorStore, formatQueuePullReport, runQueuePull, type PullCursorStore, type QueuePullDeps } from "../queue-pull.js";
 import { hostRequestHeaders, loadHostRegistry, resolveHost, resolvePullReceiver } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
@@ -2928,12 +2928,14 @@ Examples:
           const { items = [], cursor } = res.data;
           since = cursor;
           if (items.length > 0 || Date.now() >= deadline) {
+            // A seat named with --seat is named again, so the next wait watches the same seat whatever the environment says.
+            const next = `rig queue wait${opts.seat !== undefined ? ` --seat ${shellWord(seat)}` : ""} --since ${cursor}`;
             if (opts.json) console.log(JSON.stringify({ seat, items, cursor, outcome: items.length ? "work" : "timeout" }, null, 2));
             else if (items.length) {
               console.log(`New work for ${seat}:`);
               for (const item of items) console.log(`  ${item.qitemId}  from ${item.sourceSession}${item.summary ? `  ${item.summary}` : ""}`);
-              console.log(`Claim what you take: rig queue claim <qitemId>. Next wait: rig queue wait --since ${cursor}`);
-            } else console.log(`Nothing new for ${seat}. Next wait: rig queue wait --since ${cursor}`);
+              console.log(`Claim what you take: rig queue claim <qitemId>. Next wait: ${next}`);
+            } else console.log(`Nothing new for ${seat}. Next wait: ${next}`);
             return;
           }
         }

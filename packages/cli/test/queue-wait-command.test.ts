@@ -94,6 +94,17 @@ describe("rig queue wait", () => {
     expect(body.cursor).toBeGreaterThan(first.cursor);
   });
 
+  it("with --seat, both next-wait commands name that seat, not the one the environment names", async () => {
+    const row = await create("Review the patch", "review@team");
+    const found = await run(["--seat", "review@team"]);
+    expect(found.output).toContain(`${row.qitemId}  from lead@team  Review the patch`);
+    expect(found.output).toMatch(/Next wait: rig queue wait --seat review@team --since \d+/);
+    output = [];
+    const cursor = /--since (\d+)/.exec(found.output)![1]!;
+    const none = await run(["--seat", "review@team", "--since", cursor, "--timeout", "0"]);
+    expect(none.output).toMatch(/Nothing new for review@team\. Next wait: rig queue wait --seat review@team --since \d+/);
+  });
+
   it("at --timeout, says nothing new arrived and exits cleanly", async () => {
     const result = await run(["--timeout", "1"]);
     expect(result.code).toBe(0);

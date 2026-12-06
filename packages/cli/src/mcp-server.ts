@@ -1351,7 +1351,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   // OPENRIG_SESSION_NAME. Then each tool takes an optional `as`, a handle rig_join gave this conversation, and the call acts as
   // that seat; without it, the call acts as the credential's own seat, as before, and its result names the seat it acted as
   // with how to choose another. A handle that doesn't verify against this credential and its seats is refused: it is never
-  // read as a request to act as some other seat. A one-seat credential is exactly as before: no `as`, no rig_join.
+  // read as a request to act as some other seat. A one-seat credential is exactly as before: no `as`, no rig_join. Its tools
+  // don't take `as`, so one a caller still sends (a handle kept after its grant lost a seat) isn't read: it acts as that seat.
   const own = ownSeat() || undefined;
   const extraSeats = options.seat !== undefined ? options.seats ?? []
     : (process.env.OPENRIG_SEATS ?? "").split(",");

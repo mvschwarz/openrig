@@ -32,6 +32,10 @@ describe("waiting for new work addressed to a seat", () => {
     const first = await create(SEAT, "first");
     await create("someone-else@team", "not mine");
     const second = await create(SEAT, "second");
+    // Rows made in the same millisecond tie on ts_created and fall back to their random ids, so the order is pinned.
+    const setCreated = db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?");
+    setCreated.run("2026-12-05T10:00:00.000Z", first.qitemId);
+    setCreated.run("2026-12-05T10:00:01.000Z", second.qitemId);
     const result = await wait(null, 5);
     expect(result).toMatchObject({ seat: SEAT, outcome: "work", seconds: 5 });
     expect(result.items.map((item) => [item.qitemId, item.summary, item.sourceSession])).toEqual([
@@ -72,6 +76,17 @@ describe("waiting for new work addressed to a seat", () => {
     await expect(pending).rejects.toThrow("caller left");
     // A change after the cancel finds no listener left to answer.
     await create(SEAT, "after the cancel");
+  });
+
+  it("work addressed to another current address of the seat (an attached seat's physical name) is its work too", async () => {
+    // As list and claim read it: the startup resolver names an attached seat's physical address beside its name.
+    repo = new QueueRepository(db, bus, { validateRig: () => true,
+      resolveSessionAddresses: (name) => name === "person-agent@team" ? [name, "0"] : [name] });
+    const physical = await repo.create({ sourceSession: "lead@team", destinationSession: "0", body: "Via the pane.",
+      summary: "via the pane", nudge: false });
+    await repo.create({ sourceSession: "lead@team", destinationSession: "1", body: "Another pane.", summary: "not mine", nudge: false });
+    const result = await waitForInboxWork(repo, bus, "person-agent@team", null, 0, new AbortController().signal);
+    expect(result.items.map((item) => item.qitemId)).toEqual([physical.qitemId]);
   });
 
   it("an answer to this seat's own ask comes back as new work: its row blocked on the ask returns when the ask closes", async () => {
@@ -183,6 +198,17 @@ describe("waiting for new work addressed to a seat", () => {
       expect(later(LISTENING_GRACE_MS)).toMatchObject({ listening: true, wakeReceiver: "none", lastCheckInAt: at.toISOString() });
       expect(later(LISTENING_GRACE_MS + 1000)).toMatchObject({ listening: false,
         message: expect.stringContaining(`it isn't listening (it last read its own queue at ${at.toISOString()})`) });
+    });
+
+    it("a wait's answer counts as the seat's latest read, though check-ins are otherwise written once a minute", () => {
+      const at = new Date("2026-12-05T10:00:00.000Z");
+      const after = (ms: number) => new Date(at.getTime() + ms);
+      hosted.recordInboxCheckIn(HOSTED, at);
+      hosted.recordInboxCheckIn(HOSTED, after(20_000));
+      expect(hosted.lastInboxCheckIn(HOSTED)).toEqual({ state: "seen", at: at.toISOString() });
+      hosted.recordInboxCheckIn(HOSTED, after(45_000), { everyRead: true });
+      expect(destinationReachability(hosted, HOSTED, after(121_000))).toMatchObject({ listening: true, lastCheckInAt: after(45_000).toISOString() });
+      expect(destinationReachability(hosted, HOSTED, after(45_000 + LISTENING_GRACE_MS + 1000))).toMatchObject({ listening: false });
     });
 
     it("says it doesn't know when the record of queue reads can't be read, never that the seat isn't listening", () => {
