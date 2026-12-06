@@ -69,6 +69,19 @@ describe("dial-home through a home's sign-in door", () => {
     expect(reads).toBeGreaterThanOrEqual(4);
   }, 20_000);
 
+  it("the refusal check never follows a redirect, so the door's pass and this machine's token never go to another address", async () => {
+    const elsewhere = await homeDoor();   // a sign-in page somewhere else: it must hear nothing
+    const home = await homeDoor(() => ({ status: 302, headers: { location: `${elsewhere.url}/signin` } }));
+    const ac = new AbortController(), events: DialerEvent[] = [];
+    const run = runReverseChannelDialer({ homeUrl: home.url, hostId: "office", token: TOKEN, localUrl: "http://127.0.0.1:1", signal: ac.signal, random: () => 0,
+      headers: () => ({ "Openrig-Door-Pass": "pass-1" }), onEvent: (e) => events.push(e) });
+    await until(() => home.gets.length >= 1 && events.length >= 1);
+    ac.abort(); await run;
+    expect(home.gets[0]?.["openrig-door-pass"]).toBe("pass-1");
+    expect(elsewhere.gets).toEqual([]);
+    expect(events[0]).toMatchObject({ kind: "closed", refused: false });
+  });
+
   it("a 401 from the home itself (no door header) is still this machine's grant refused", async () => {
     const home = await homeDoor(() => ({ status: 401 }));
     const ac = new AbortController(), events: DialerEvent[] = [];

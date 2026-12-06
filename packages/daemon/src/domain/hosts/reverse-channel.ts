@@ -492,7 +492,10 @@ function doorHeaders(opts: ReverseDialerOptions): Record<string, string> {
 async function homeRefuses(opts: ReverseDialerOptions): Promise<boolean> {
   try {
     const r = await (opts.fetchImpl ?? fetch)(`${opts.homeUrl.replace(/\/$/, "")}/api/reverse-channel/${encodeURIComponent(opts.hostId)}`, {
-      headers: { ...doorHeaders(opts), authorization: `Bearer ${opts.token}` }, signal: AbortSignal.any([opts.signal, AbortSignal.timeout(5_000)]) });
+      headers: { ...doorHeaders(opts), authorization: `Bearer ${opts.token}` }, signal: AbortSignal.any([opts.signal, AbortSignal.timeout(5_000)]),
+      // Never followed: this check needs only the home's own answer, and a redirect (a sign-in door sending us to a sign-in page
+      // elsewhere) would carry the door's pass to another address. A redirect isn't the home refusing this machine's grant.
+      redirect: "manual" });
     // A sign-in door's own refusal (its x-openrig-front-door answer: no pass, or one it no longer takes) isn't the home refusing this
     // machine's grant: the dial waits and tries again with the file read anew, rather than saying the home forgot this machine.
     return r.status === 401 && !r.headers.get("x-openrig-front-door");
