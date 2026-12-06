@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { resolveEscalationOwnerOfNode, type EscalationOwner } from "./escalation-owner.js";
-import { readTurnResults } from "./recent-turn-results.js";
+import { currentTurnResultsWindow, readTurnResults } from "./recent-turn-results.js";
 import type { QueueRepository } from "./queue-repository.js";
 
 type PendingEpisode = { readonly generation: string; readonly sequence: number; readonly at: string };
-type Seat = { readonly nodeId: string; readonly sessionName: string };
+type Seat = { readonly nodeId: string; readonly sessionName: string; readonly runtime?: string | null };
 
 /** Why a pending notice has not been written, in the words `rig ps` / `rig health` show. */
 export type NoticeReason = "queue unavailable" | "no escalation owner" | "ambiguous escalation owner"
@@ -28,18 +28,6 @@ function hasPendingTable(db: QueueRepository["db"]): boolean {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'seat_turn_failure_notices_pending'").get());
 }
 
-/** The generation and Pi boot the current projection reads for one seat. The live seat's tenure wins;
- *  a store that only kept the reports still names its generation. */
-function turnResultsWindow(db: QueueRepository["db"], nodeId: string): { generation: string; bootAt?: string } | null {
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'seat_turn_results'").get()) return null;
-  const tenure = db.prepare(`SELECT generation_uuid AS generation, boot_at AS bootAt FROM occupant_tenures
-    WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1`).get(nodeId) as { generation: string; bootAt: string } | undefined;
-  if (tenure) return tenure;
-  const reported = db.prepare(`SELECT generation FROM seat_turn_results WHERE node_id = ?
-    ORDER BY observed_at DESC LIMIT 1`).get(nodeId) as { generation: string } | undefined;
-  return reported ?? null;
-}
-
 /**
  * Store one pending obligation per failure episode, read from the SAME projection `rig ps` /
  * `rig health` display. The episode is the merged one: whichever of the live report or the Pi
@@ -48,9 +36,9 @@ function turnResultsWindow(db: QueueRepository["db"], nodeId: string): { generat
  */
 export function recordFailureObligation(db: QueueRepository["db"], seat: Seat): void {
   if (!hasPendingTable(db)) return;
-  const window = turnResultsWindow(db, seat.nodeId);
-  if (!window) return;
-  const results = readTurnResults(db, seat.nodeId, window.generation, window.bootAt);
+  const window = currentTurnResultsWindow(db, seat.nodeId, seat.runtime ?? null);
+  if (!window.generation) return;
+  const results = readTurnResults(db, seat.nodeId, window.generation, window.bootAt ?? undefined);
   if (results.state !== "failed" || results.episode === null) return;
   const at = results.attempts.find(attempt => attempt.outcome === "failed")?.at ?? results.observedAt
     ?? new Date().toISOString();
@@ -87,7 +75,7 @@ export function turnFailureNoticeSeats(db: QueueRepository["db"]): Seat[] {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name IN ('seat_turn_results', 'seat_turn_failure_notices_pending')").get()) {
     return [];
   }
-  return db.prepare(`SELECT DISTINCT n.id AS nodeId, s.session_name AS sessionName
+  return db.prepare(`SELECT DISTINCT n.id AS nodeId, n.runtime, s.session_name AS sessionName
     FROM nodes n
     JOIN sessions s ON s.id = (SELECT id FROM sessions WHERE node_id = n.id ORDER BY id DESC LIMIT 1)
     WHERE s.session_name IS NOT NULL AND (

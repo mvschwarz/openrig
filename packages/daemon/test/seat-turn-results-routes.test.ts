@@ -61,7 +61,7 @@ function fixture(withOwner = true, home = "/local-instance") {
     body: JSON.stringify({ sessionName, nodeId: seat.id, generation, piSessionId: "pi-native",
       facts: [{ entryId, entryTimestamp, kind: "assistant", origin: "own", input: 0, output: 0, stopReason }] }),
   });
-  return { queue, owner, seatId: seat.id, occupy, post, health, healthScope, notices, usage };
+  return { queue, sessions, seat, owner, seatId: seat.id, occupy, post, health, healthScope, notices, usage };
 }
 
 it("accepts a restarted reporter's first success without reopening on an old duplicate", async () => {
@@ -246,6 +246,17 @@ it("counts consecutive failed turns separately but sends them as one failure epi
       state: "succeeded", episode: null, counts: { failed: 1, succeeded: 1 },
     } }] } });
     expect(notices()).toHaveLength(1);
+  });
+
+  it("notices a failure on the continuing generation after an adoption", async () => {
+    const { sessions, seat, owner, post, health, notices } = fixture();
+    // An adoption registers a new tenure without replacing the occupant: the live reporter keeps
+    //  its generation, and the health read follows it. The notice window used to pick the latest
+    //  tenure's generation instead, so a failure health showed got no notice.
+    sessions.mintOccupantTenure(seat.id, "adopt");
+    expect((await post(1, "error", "first-run", "2099-12-03T08:00:00.000Z", "after-adopt")).status).toBe(200);
+    expect(notices()).toEqual([{ destination_session: owner }]);
+    expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: { state: "failed" } }] } });
   });
 
 it("ends a failure episode at a success: error, error, stop, error gives 3 counts and 2 notices", async () => {

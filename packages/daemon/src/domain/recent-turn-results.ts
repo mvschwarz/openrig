@@ -278,13 +278,39 @@ export function turnResultsForHealth(registry: SessionRegistry, scope: { type?: 
 
 export type HealthTurnResults = ReturnType<typeof turnResultsForHealth>;
 
-export function currentTurnResults(registry: SessionRegistry, seat: { nodeId: string; runtime: string | null }): RecentTurnResults {
-  const { db } = registry;
-  const { nodeId, runtime } = seat;
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'seat_turn_results'").get()) return readTurnResults(db, nodeId, null);
+type TenureRow = { readonly generationUuid: string; readonly bootAt: string | null };
+
+function latestTenure(db: Database.Database, nodeId: string): TenureRow | null {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'occupant_tenures'").get()) return null;
+  return (db.prepare(`SELECT generation_uuid AS generationUuid, boot_at AS bootAt FROM occupant_tenures
+    WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1`).get(nodeId) as TenureRow | undefined) ?? null;
+}
+
+function continuedByAdoption(db: Database.Database, nodeId: string, generation: string): boolean {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'occupant_tenures'").get()) return false;
+  return Boolean(db.prepare(`SELECT 1 FROM occupant_tenures e WHERE e.node_id = ? AND e.generation_uuid = ? AND NOT EXISTS (
+    SELECT 1 FROM occupant_tenures l WHERE l.node_id = e.node_id AND l.generation_ordinal > e.generation_ordinal
+      AND l.kind <> 'adopt') LIMIT 1`).get(nodeId, generation));
+}
+
+/** The generation and Pi boot-time BOTH the health read (currentTurnResults) and the failure-notice
+ * path (recordFailureObligation) read for one seat: after an adoption the continuing generation is
+ * the one the stored reports carry — not the adopting tenure's — so a failure the health read shows
+ * always has the notice path looking at the SAME window. The live seat's tenure wins; a store that
+ * only kept the reports still names its generation (continued by adoption, else none). */
+export function currentTurnResultsWindow(db: Database.Database, nodeId: string, runtime: string | null):
+  { generation: string | null; bootAt: string | null } {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'seat_turn_results'").get()) return { generation: null, bootAt: null };
   const latest = db.prepare("SELECT generation FROM seat_turn_results WHERE node_id = ? LIMIT 1").get(nodeId) as { generation: string } | undefined;
-  const current = runtime === "pi" ? registry.currentOccupantTenure(nodeId) : null;
-  if (latest && registry.isOccupantContinuedByAdoption(nodeId, latest.generation)) return readTurnResults(db, nodeId, latest.generation, current?.bootAt);
-  if (runtime !== "pi") return readTurnResults(db, nodeId, null);
-  return readTurnResults(db, nodeId, current?.generationUuid ?? null, current?.bootAt);
+  const current = runtime === "pi" ? latestTenure(db, nodeId) : null;
+  if (latest && continuedByAdoption(db, nodeId, latest.generation)) {
+    return { generation: latest.generation, bootAt: current?.bootAt ?? null };
+  }
+  if (runtime !== "pi") return { generation: null, bootAt: null };
+  return { generation: current?.generationUuid ?? null, bootAt: current?.bootAt ?? null };
+}
+
+export function currentTurnResults(registry: SessionRegistry, seat: { nodeId: string; runtime: string | null }): RecentTurnResults {
+  const { generation, bootAt } = currentTurnResultsWindow(registry.db, seat.nodeId, seat.runtime);
+  return readTurnResults(registry.db, seat.nodeId, generation, bootAt ?? undefined);
 }
