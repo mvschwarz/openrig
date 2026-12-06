@@ -98,6 +98,7 @@ export const READ_THROUGH_EXCLUDED = [
   "/api/queue/hosted-members",
   "/api/queue/undelivered",
   "/api/queue/recent-transitions",
+  "/api/queue/commit-transitions",
   "/api/queue/watch",
   "/api/queue/sse",
 ] as const;
