@@ -633,7 +633,8 @@ export class SeatRuntimeSwitchService {
     let committed: { event: PersistedEvent; notifications: PersistedEvent[]; claimsMoved: number; afterCommit: Array<() => void> };
     try {
       committed = this.commit({ ...ctx, id, successorGeneration, successorPane: successorPane!, appliedLaunch: launch.appliedLaunch,
-        launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null, packetHasRecap: !!recap && "recap" in recap });
+        launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null,
+        ...(launch.launchResultFile ? { launchResultFile: launch.launchResultFile } : {}), packetHasRecap: !!recap && "recap" in recap });
     } catch (error) {
       if (activityGrantId) new ActivityGrantStore(db).revoke({ grantId: activityGrantId }, "cutover_failed");
       const back = await tmux.swapRuntimeSwitchPanes({ nodeId: node.id, stagingSession: row.staging_session, canonicalSession: sessionName,
@@ -670,6 +671,8 @@ export class SeatRuntimeSwitchService {
     selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
     appliedLaunch?: Parameters<AppliedLaunchObservationStore["recordGeneration"]>[1]; launchResume: { type?: string; token: string } | null;
+    /** #4551: the community launch's result file when its launcher hadn't reported within the launch wait. */
+    launchResultFile?: string;
     /** The handover packet carried an earlier-session recap. */
     packetHasRecap?: boolean;
   }) {
@@ -719,6 +722,7 @@ export class SeatRuntimeSwitchService {
         const found = loadCommunityHarnessPreset(target);
         sessionRegistry.recordCommunityHarnessSelection(successor.id, target,
           found.ok ? (found.preset.protocol === "pi-rpc" ? "pi-rpc" : found.preset.runner) : undefined, found.ok ? found.preset.activityHooks : undefined);
+        if (ctx.launchResultFile) sessionRegistry.recordLaunchResultFile(successor.id, ctx.launchResultFile);
       }
       // The successor was launched in the seat's saved folder (stageSuccessor's node.cwd).
       sessionRegistry.recordLaunchedCwd(successor.id, node.cwd);
