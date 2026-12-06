@@ -30,6 +30,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { realRuntimesRequested, writeRuntimeStubs } from "./stub-runtimes.js";
+import { installTmuxFixtureSweep, sweepStaleTmuxServers } from "./tmux-fixture-sweep.js";
 
 export function fixtureUserHomeEnv(userHome: string, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   return { HOME: userHome, ...(platform === "win32" ? { USERPROFILE: userHome } : {}) };
@@ -67,6 +68,12 @@ if (process.env["TERM_PROGRAM"]?.toLowerCase() === "orca") delete process.env["T
 
 // (2) FORCE a fixture-scoped home — BEFORE importing openrig-compat (whose
 // OPENRIG_HOME const is eager). Node builtins above do not load it; the dynamic
+
+// Native-suite tmux fixtures leak as daemons past the worker: sweep this worker's own
+// servers on exit/signals and reap dead-worker residue now (idempotent; pid-less names,
+// including the operator's default socket, are never touched).
+installTmuxFixtureSweep();
+sweepStaleTmuxServers();
 // imports below run only AFTER this assignment, so the const captures the fixture.
 // ONE stable fixture home per worker. setupFiles runs per test FILE, but
 // openrig-compat's OPENRIG_HOME const is captured ONCE per worker — a fresh per-file
