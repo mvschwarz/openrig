@@ -76,6 +76,16 @@ describe("registerBundleProject", () => {
     expect(fs.readFileSync(path.join(projectsRoot, "openrig", "SPEC.md"), "utf-8")).toBe("# Contributing to OpenRig\n");
   });
 
+  it.each(['id: ""\n    root: ../code/myapp', 'id: myapp\n    root: ""'])("leaves a catalog with an empty project field untouched: %s", (row) => {
+    fs.mkdirSync(workspace, { recursive: true });
+    const text = `projects:\n  - ${row}\n`;
+    fs.writeFileSync(catalogPath, text);
+
+    expect(register().status).toBe("conflict");
+    expect(fs.readFileSync(catalogPath, "utf8")).toBe(text);
+    expect(fs.existsSync(projectsRoot)).toBe(false);
+  });
+
   it("replaces the catalog in one step, leaving no temporary file beside it", () => {
     fs.mkdirSync(workspace, { recursive: true });
     fs.writeFileSync(catalogPath, USER_CATALOG);
@@ -90,6 +100,14 @@ describe("registerBundleProject", () => {
 
     expect(register().status).toBe("registered");
     expect(entries()[0]).toEqual({ id: "myapp", root: "." });
+  });
+
+  it("uses the default ID when the workspace manifest declares an empty ID", () => {
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.writeFileSync(path.join(workspace, "project.yaml"), 'id: ""\n');
+
+    expect(register().status).toBe("registered");
+    expect(readProjectCatalog(catalogPath)?.[0]).toEqual({ id: "default", root: "." });
   });
 
   it("with no catalog, a workspace project.yaml already using the bundle's id is a conflict and writes nothing", () => {

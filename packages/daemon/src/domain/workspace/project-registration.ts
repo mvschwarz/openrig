@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import nodePath from "node:path";
 import { Document, isMap, isScalar, isSeq, parse as parseYaml, parseDocument, type YAMLMap, type YAMLSeq } from "yaml";
+import { validateCatalogRows } from "./project-catalog.js";
 import { projectManifestId } from "../bundle-carried-project.js";
 
 /**
@@ -197,6 +198,11 @@ export function registerBundleProject(input: ProjectRegistrationInput, opts: { p
     if (doc.errors.length > 0) {
       return { ...base, status: "conflict", detail: `${input.catalogPath} does not parse (${doc.errors[0]!.message}); nothing was changed. Fix the file, then install the bundle again` };
     }
+    try {
+      validateCatalogRows(input.catalogPath, doc.toJS()?.projects);
+    } catch (err) {
+      return { ...base, status: "conflict", detail: (err as Error).message };
+    }
   } else {
     // A workspace with no catalog resolves every rig to the workspace root. Keep that for the user's
     // own rigs: a default entry for the workspace root stays the one unclaimed entry beside the
@@ -207,7 +213,7 @@ export function registerBundleProject(input: ProjectRegistrationInput, opts: { p
     let defaultId = "default";
     const workspaceManifest = nodePath.join(input.workspaceRoot, "project.yaml");
     if (fs.existsSync(workspaceManifest)) {
-      try { defaultId = projectManifestId(parseYaml(fs.readFileSync(workspaceManifest, "utf-8"))) ?? "default"; } catch { /* work-install ignores an unreadable project.yaml too */ }
+      try { defaultId = projectManifestId(parseYaml(fs.readFileSync(workspaceManifest, "utf-8"))) || "default"; } catch { /* work-install ignores an unreadable project.yaml too */ }
     }
     if (defaultId === input.projectId) {
       return {

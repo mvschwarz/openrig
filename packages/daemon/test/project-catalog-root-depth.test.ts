@@ -34,7 +34,7 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 import type * as fs from "node:fs";
-import { inferCatalogProject, ProjectReadError } from "../src/domain/workspace/project-catalog.js";
+import { readProjectCatalog, inferCatalogProject, ProjectReadError } from "../src/domain/workspace/project-catalog.js";
 
 const CATALOG = "/ws/workspace.yaml";
 let catalogYaml = "";
@@ -49,6 +49,13 @@ function infer(cwd: string, warnings: string[] = []) {
 }
 
 describe("inferCatalogProject working-directory depth", () => {
+  it.each([{ id: '""', root: "." }, { id: "alpha", root: '""' }])("refuses an empty catalog identity or root: %j", (entry) => {
+    catalog(entry);
+    expect(() => readProjectCatalog(CATALOG)).toThrow(/id and root/);
+    catalog({ id: "alpha", root: "." });
+    expect(readProjectCatalog(CATALOG)).toEqual([{ id: "alpha", root: "." }]);
+  });
+
   it("prefers a nested root over the filesystem root", () => {
     catalog({ id: "root", root: "/" }, { id: "alpha", root: "/a" });
     expect(infer("/a/b")).toEqual({ id: "alpha", root: "/a", selectedBy: "cwd" });
