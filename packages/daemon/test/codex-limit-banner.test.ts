@@ -258,6 +258,42 @@ describe("detectCodexLimitBanner", () => {
     expect(performance.now() - started).toBeLessThan(100);
   });
 
+  it("matches a wrapped banner where 'try' and 'again' split across a newline", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Visit",
+      "https://chatgpt.com/settings/usage to purchase more credits or try",
+      "again at Dec 10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+
+    const fourLine = [
+      "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage",
+      "to purchase more credits or try",
+      "again at Dec",
+      "10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(fourLine)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+
+    const afterAt = [
+      "■ You’ve hit your usage limit. Visit",
+      "https://chatgpt.com/settings/usage to purchase more credits or try again at",
+      "Dec 10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(afterAt)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+  });
+
   it("does not consume unrelated pre-reset reply lines before a later 'try again'", () => {
     const pane = [
       "■ You've hit your usage limit.",
@@ -267,6 +303,13 @@ describe("detectCodexLimitBanner", () => {
       "› Ask Codex to do anything",
     ].join("\n");
     expect(detectCodexLimitBanner(pane)).toBeNull();
+
+    const proseAfterTry = [
+      "■ You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try",
+      "again I finished the remaining work.",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(proseAfterTry)).toBeNull();
   });
 
   it("ignores a one-line banner whose next line is newer output", () => {

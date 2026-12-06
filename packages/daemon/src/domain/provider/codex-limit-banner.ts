@@ -51,8 +51,25 @@ function isPreResetBannerContinuation(previousJoined: string, candidate: string)
   const trimmed = candidate.trim();
   if (!trimmed) return false;
   if (RESET_PRE_PHRASE_RE.test(trimmed)) return true;
-  if (/\btry\s+again$/i.test(previousJoined) && /^at\s+\S/i.test(trimmed)) {
-    return isResetContinuationLine(trimmed.replace(/^at\s+/i, ""));
+  if (/\btry$/i.test(previousJoined)) {
+    if (/^again(?:\s+at)?$/i.test(trimmed)) return true;
+    if (/^again\s+at\s+\S/i.test(trimmed)) {
+      return isResetContinuationLine(trimmed.replace(/^again\s+at\s+/i, ""));
+    }
+    return false;
+  }
+  if (/\btry\s+again$/i.test(previousJoined)) {
+    if (/^at$/i.test(trimmed)) return true;
+    if (/^at\s+\S/i.test(trimmed)) {
+      return isResetContinuationLine(trimmed.replace(/^at\s+/i, ""));
+    }
+    return false;
+  }
+  if (/\btry\s+again\s+at$/i.test(previousJoined)) {
+    return isResetContinuationLine(trimmed);
+  }
+  if (!/[.!?]$/.test(previousJoined) && /^(?:or\s+)?try$/i.test(trimmed)) {
+    return true;
   }
   return false;
 }
