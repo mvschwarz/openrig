@@ -196,7 +196,8 @@ job is the generation OpenRig recorded for its `--registered-by` session at regi
 | A job with no registering generation recorded, even if it names a `registeredBySession` | Kept |
 
 If OpenRig doesn't know the retiring occupant's generation, it stops nothing. A fresh replacement of a seat and a
-runtime switch run the same cleanup.
+runtime switch run the same cleanup, so a stopped job's `terminalReason` also reads `(seat handover)` after
+`rig seat launch --fresh` or a runtime switch, though no handover ran.
 
 A stopped job stays stopped, so the successor registers again the wakes it still needs:
 
