@@ -55,6 +55,7 @@ describe("parseMaxFilesStrict — pure helper", () => {
     expect(parseMaxFilesStrict("1")).toBe(1);
     expect(parseMaxFilesStrict("12")).toBe(12);
     expect(parseMaxFilesStrict("10000")).toBe(10000);
+    expect(parseMaxFilesStrict(String(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
   });
   it("rejects garbage tails (BC-1 root cause)", () => {
     expect(() => parseMaxFilesStrict("12abc")).toThrow(/positive integer/);
@@ -102,9 +103,9 @@ describe("rig workspace validate --max-files — CLI-side discriminator (BLOCK 1
     expect(parsed.error.action).toMatch(/--max-files/);
   });
 
-  it("rejects 'abc', '0', '-1' equivalently", async () => {
-    for (const bad of ["abc", "0", "-1"]) {
-      const post = vi.fn();
+  it("rejects invalid and unrepresentable counts before contacting the daemon", async () => {
+    for (const bad of ["abc", "0", "-1", "9007199254740993", "9".repeat(310)]) {
+      const post = vi.fn(async () => ({ status: 200, data: { gapCount: 0 } }));
       const deps = fakeRunningDeps(post);
       const out = captureStdout();
       const root = workspaceCommand(deps);
