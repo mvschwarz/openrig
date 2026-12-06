@@ -309,8 +309,17 @@ export interface SeatMoveMember {
   wake: { kind: string; ref: string; phase: string; live: boolean; deliveryStatus: string | null } | null;
   action:
     | { kind: "move"; wake: "pending_wake" | "reconcile_note" | "none" | "blocker_follows" | "repeating_wait_follows" | "rearm_one_shot" | "one_shot_used" | "one_shot_uncertain";
-        clearClaimGeneration?: boolean; deadline?: string; retireOccurrences?: string[] }
+        deadline?: string; retireOccurrences?: string[] }
     | { kind: "skip"; reason: string };
+}
+
+/** #4420: the pending row a seat move makes for the destination when it carries in-progress rows. */
+export interface SeatMoveNotice {
+  qitemId: string;
+  /** A retry of the move: the row an earlier call with this move id made, as the move recorded it. */
+  alreadyRecorded?: boolean;
+  /** That row was erased since; it isn't made again. */
+  erased?: boolean;
 }
 
 /** #4420: what a seat move did to one member. */
@@ -322,7 +331,6 @@ export interface SeatMoveOutcome {
   transitionId?: number;
   wake?: string;
   wakeIdTaken?: boolean;
-  claimGenerationCleared?: string | null;
   rearmedJobId?: string;
   replacedJobId?: string;
   alreadyRecorded?: boolean;
@@ -8428,7 +8436,7 @@ export class QueueRepository {
       claimGeneration: row.claimed_by_generation_uuid ?? null, blockedOn: row.blocked_on,
       blockedOnDigest: row.blocked_on === null ? null : createHash("sha256").update(row.blocked_on).digest("hex").slice(0, 32) };
     if (state === "pending") return { ...base, wake: null, action: { kind: "move", wake: "pending_wake" } };
-    if (state === "in-progress") return { ...base, wake: null, action: { kind: "move", wake: "reconcile_note", clearClaimGeneration: true } };
+    if (state === "in-progress") return { ...base, wake: null, action: { kind: "move", wake: "reconcile_note" } };
     const status = this.wakeRepo.getStatus(qitemId);
     // A blocker wake's ref is the blocker itself: the move's records keep its digest, like the row's blocker.
     const wakeRef = status ? (status.kind === "blocker" ? createHash("sha256").update(status.ref).digest("hex").slice(0, 32) : status.ref) : null;
@@ -8488,10 +8496,11 @@ export class QueueRepository {
    * against the facts it was accepted with: a row that has gone, closed, left the source, or changed state is skipped and
    * reported, and so is a row the plan skips. A row moves through the fallback writer, which keeps its id, state, claim,
    * blocker, continuation and history and records the move as one same-state transition. A pending row gets the
-   * fallback's pending wake. A moved in-progress row keeps its claim, and its claim generation is cleared, so a later
-   * retirement of either seat's occupant doesn't release it. An owed one-shot park timer is re-armed for the
-   * destination with the same deadline. A moved in-progress row's reason says the work may be under way at the source,
-   * and how to check; no wake is sent for it, since a wake goes only to a pending row. Every member gets one
+   * fallback's pending wake. A moved in-progress row keeps its claim and the claimant's generation stamp, so the
+   * existing release at a retirement still returns it to pending when the agent that claimed it retires. An owed
+   * one-shot park timer is re-armed for the destination with the same deadline. A moved in-progress row's reason says the work may be under way at the source,
+   * and how to check; the row gets no wake, since the fallback wakes only a pending row. Instead the move makes one
+   * pending row for the destination that lists the in-progress rows it moved, and records its id (seatMoveNotice). Every member gets one
    * recorded outcome; a member that already has one for this move id is reported as it was and not moved again. A
    * write failure rolls the whole transaction back; the caller's accepted manifest stays.
    */
@@ -8503,7 +8512,7 @@ export class QueueRepository {
     members: SeatMoveMember[];
     /** Any accepted member that changed since the accept moves nothing at all. */
     strict?: boolean;
-  }): { outcomes: SeatMoveOutcome[] } | { refused: Array<{ qitemId: string; change: string }> } {
+  }): { outcomes: SeatMoveOutcome[]; notice?: SeatMoveNotice } | { refused: Array<{ qitemId: string; change: string }> } {
     const ts = new Date().toISOString();
     const sourceAddresses = new Set(this.sessionAddressesOf(input.sourceSession));
     const effects: { events: PersistedEvent[]; wakes: string[] } = { events: [], wakes: [] };
@@ -8532,12 +8541,57 @@ export class QueueRepository {
         record.run(input.moveId, member.qitemId, outcome.outcome, JSON.stringify(outcome), ts);
         outcomes.push(outcome);
       }
-      return { outcomes };
+      const notice = this.seatMoveNotice(input, outcomes, effects);
+      return notice ? { outcomes, notice } : { outcomes };
     })();
     if ("refused" in result) return result;
     for (const event of effects.events) this.eventBus.notifySubscribers(event);
     for (const wakeId of effects.wakes) this.deliverWakeIntentAfterCommit(wakeId);
     return result;
+  }
+
+  /** One ordinary pending row for the destination when this call newly moved in-progress rows: it lists them with the
+   *  commands to check each, and gets the wake a created pending row gets. Its id is recorded on the move's accepted
+   *  request in the same transaction, so a retry of the move reports that row (also after it was closed, moved on or
+   *  erased) and makes no other, and a row with any other id is never taken for it. */
+  private seatMoveNotice(
+    input: { moveId: string; sourceSession: string; destinationSession: string },
+    outcomes: SeatMoveOutcome[],
+    effects: { events: PersistedEvent[]; wakes: string[] },
+  ): SeatMoveNotice | null {
+    const recorded = (this.db.prepare("SELECT notice_qitem_id FROM seat_move_attempts WHERE move_id = ?").get(input.moveId) as
+      { notice_qitem_id: string | null } | undefined)?.notice_qitem_id;
+    if (recorded) {
+      // Erased: the row is gone and its id is retired. A marker alone isn't enough: a staged pull's erasure can share the id.
+      const erased = !this.getById(recorded) && this.hasErasedIdsTable
+        && this.db.prepare("SELECT 1 FROM queue_erased_ids WHERE qitem_id = ?").get(recorded) !== undefined;
+      return { qitemId: recorded, alreadyRecorded: true, ...(erased ? { erased: true } : {}) };
+    }
+    const inProgress = outcomes.filter((o) => o.outcome === "moved" && o.state === "in-progress" && !o.alreadyRecorded);
+    if (inProgress.length === 0) return null;
+    const created = this.createWithinTransaction({
+      sourceSession: OPENRIG_SENDER,
+      destinationSession: input.destinationSession,
+      wakeTrigger: "openrig",
+      summary: `Seat move ${input.moveId}: ${inProgress.length} in-progress row(s) moved to you from ${input.sourceSession}; check each before continuing`,
+      body: `Seat move ${input.moveId} moved ${inProgress.length} in-progress row(s) from ${input.sourceSession} to you. Each keeps its claim;`
+        + ` the work may already be running or partly done at ${input.sourceSession}. Check each one before you continue it:\n`
+        + inProgress.map((o) => `- ${o.qitemId}: ${seatMoveReconcileText(input.sourceSession, o.qitemId)}`).join("\n"),
+      tags: ["seat-move-work"],
+    });
+    const qitemId = created.qitemId;
+    this.db.prepare("UPDATE seat_move_attempts SET notice_qitem_id = ? WHERE move_id = ?").run(qitemId, input.moveId);
+    effects.events.push(created.persistedEvent);
+    if (this.outbox) {
+      try {
+        // As create stages a pending row's wake: a savepoint removes a partial intent, and the row stays.
+        this.db.transaction(() => this.stageWakeIntent(qitemId, OPENRIG_SENDER, input.destinationSession, null, undefined, "openrig"))();
+        effects.wakes.push(`${WAKE_INTENT_PREFIX}${qitemId}`);
+      } catch (err) {
+        this.recordNudgeAttempt(qitemId, `${WAKE_NOT_RETAINED}${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return { qitemId };
   }
 
   private hasOutboxTable(): boolean {
@@ -8585,10 +8639,6 @@ export class QueueRepository {
       transitionId: core.transitionId, wake: core.wake === "none" ? member.action.wake : core.wake === "staged" ? "pending_wake_staged" : "pending_wake_not_retained",
       ...(core.wakeIdTaken ? { wakeIdTaken: true } : {}) };
     if (member.state === "in-progress") outcome.reconcile = seatMoveReconcileText(input.sourceSession, member.qitemId);
-    if (member.state === "in-progress" && this.hasClaimedGenColumn) {
-      this.db.prepare("UPDATE queue_items SET claimed_by_generation_uuid = NULL WHERE qitem_id = ?").run(member.qitemId);
-      outcome.claimGenerationCleared = member.claimGeneration;
-    }
     if (now.action.wake === "rearm_one_shot" && priorJob) {
       const owed = now.action.retireOccurrences ?? [];
       const retire = this.db.prepare(`UPDATE outbox_entries SET delivery_state = 'retired', retired_at = ?, retired_by = ?, retirement_reason = ?
@@ -8761,14 +8811,18 @@ export class QueueRepository {
 
   /**
    * Slice 16: a runtime switch moves the seat's in-progress claims from its predecessor's generation to its successor's,
-   * inside the switch's commit, so none is released or held twice. Only in-progress rows the predecessor claimed move;
-   * pending, blocked and unstamped rows are untouched. Appends an audit transition per item. Returns the count moved.
+   * inside the switch's commit, so none is released or held twice. Only in-progress rows the predecessor claimed that are
+   * still addressed to the seat (any of its names) move; a claim a seat move took to another seat keeps the predecessor's
+   * stamp, so the predecessor's retirement releases it there (#4420). Pending, blocked and unstamped rows are untouched.
+   * Appends an audit transition per item. Returns the count moved.
    */
-  transferClaimsByGeneration(fromGeneration: string, toGeneration: string, note: string): number {
+  transferClaimsByGeneration(fromGeneration: string, toGeneration: string, note: string, seatSession: string): number {
     if (!this.hasClaimedGenColumn || !fromGeneration || !toGeneration) return 0;
+    const addresses = this.sessionAddressesOf(seatSession);
     const rows = this.db
-      .prepare(`SELECT qitem_id FROM queue_items WHERE state = 'in-progress' AND claimed_by_generation_uuid = ?`)
-      .all(fromGeneration) as Array<{ qitem_id: string }>;
+      .prepare(`SELECT qitem_id FROM queue_items WHERE state = 'in-progress' AND claimed_by_generation_uuid = ?
+        AND destination_session IN (${addresses.map(() => "?").join(", ")})`)
+      .all(fromGeneration, ...addresses) as Array<{ qitem_id: string }>;
     if (rows.length === 0) return 0;
     const ts = new Date().toISOString();
     const txn = this.db.transaction(() => {

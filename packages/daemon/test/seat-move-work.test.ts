@@ -1,12 +1,12 @@
 // #4420 `rig seat move-work`, slice 1: a seat's open queue rows move to a differently named seat on this daemon (here
 // in another rig). Rows keep their ids, states, claims, blockers, continuations and history; the move is one recorded
-// transition. A pending row gets its wake, an in-progress row keeps its claim with the claim generation cleared, a
+// transition. A pending row gets its wake, an in-progress row keeps its claim and the claimant's generation stamp, a
 // blocked row keeps its wake (an owed one-shot timer is re-armed for the destination with the same deadline, a
 // repeating wait follows the row and survives the source occupant's retirement). A moved in-progress row's reason says
 // the work may be under way at the source; no wake goes for it. A dry run writes nothing; an apply commits the accepted
 // member list first, so a retry with the same move id never moves new work, and a failure while moving leaves nothing moved.
 // Real queue, outbox, watchdog and session repositories and the real occupant invalidator, on the full schema.
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
@@ -19,6 +19,8 @@ import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { withWatchdogReceipts } from "../src/domain/watchdog-delivery-receipts.js";
 import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { SeatMoveWorkService, type SeatMovePlan, type SeatResolution } from "../src/domain/seat-move-work.js";
+import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { Hono } from "hono";
 import { createFullTestDb, mockTmuxAdapter } from "./helpers/test-app.js";
 import { seatRoutes } from "../src/routes/seat.js";
@@ -120,15 +122,17 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     expect(result.outcomes.find((o) => o.qitemId === working)?.reconcile).toBe(reconcile);
     expect(result.outcomes.filter((o) => o.reconcile).map((o) => o.qitemId)).toEqual([working]);
     expect(row(pending).state).toBe("pending");
-    expect(row(working)).toMatchObject({ state: "in-progress", claimed_at: claimedAt, claimed_by_generation_uuid: null });
+    expect(row(working)).toMatchObject({ state: "in-progress", claimed_at: claimedAt, claimed_by_generation_uuid: claimGeneration });
     expect(claimGeneration).not.toBeNull();
     expect(row(parked)).toMatchObject({ state: "blocked", blocked_on: "external:ci" });
     expect(queue.transitionLog.currentParkContinuation(parked)).toBe("check CI");
     expect(row(closed).destination_session).toBe(SOURCE);
     expect(row(sentElsewhere).destination_session).toBe(DEST);
     expect(history(sentElsewhere).some((t) => t.actor_session === "system:queue-fallback")).toBe(false);
-    // The only outbox entry is the pending row's wake: nothing is sent for the in-progress or the blocked row.
-    expect(db.prepare("SELECT audit_pointer, destination_session FROM outbox_entries").all()).toEqual([{ audit_pointer: pending, destination_session: DEST }]);
+    // The pending row's wake and the wake of the row that lists the in-progress one: nothing is sent for the in-progress
+    // or the blocked row itself.
+    expect(db.prepare("SELECT audit_pointer, destination_session FROM outbox_entries").all()).toEqual([
+      { audit_pointer: pending, destination_session: DEST }, { audit_pointer: result.notice!.qitemId, destination_session: DEST }]);
   });
 
   it("a retry does not move a row whose claim changed after the move was accepted", async () => {
@@ -292,19 +296,127 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     if (!first.ok || first.dryRun || !back.ok || back.dryRun) throw new Error("move refused");
 
     const resolution = (db.prepare("SELECT resolution FROM queue_items WHERE qitem_id = ?").get(working) as { resolution: string }).resolution;
-    expect(resolution.split("\n")).toEqual(["note: handled by hand", `fallback: move move-b: back; ${back.outcomes[0]!.reconcile}`]);
+    expect(resolution.split("\n")).toEqual(["note: handled by hand", `fallback: move move-b: back; ${back.outcomes.find((o) => o.qitemId === working)!.reconcile}`]);
     expect(history(working).filter((h) => h.actor_session === "system:queue-fallback").map((h) => h.transition_note?.match(/\(move (move-[ab]):/)?.[1]))
       .toEqual(["move-a", "move-b"]);
   });
 
-  it("a retry of a move of claimed work alone writes no outbox entry and returns the same in-progress list", async () => {
+  it("a move of claimed work makes one pending row for the destination that lists each row and how to check it, with a new row's wake; its retry makes no other", async () => {
     const working = await create(); claim(working);
+    const second = await create(); claim(second);
+    const sent: Array<{ session: string; text: string }> = [];
+    queue.attachTransport({ send: async (session: string, text: string) => {
+      sent.push({ session, text }); return { ok: true, verified: true, sent: true, inputPhase: "written" };
+    } } as never);
+
     const result = apply("move-claimed-only");
+    const rowsAfterMove = count("queue_items");
+    const outboxAfterMove = db.prepare("SELECT outbox_id, audit_pointer, sender_session, destination_session, tags FROM outbox_entries").all();
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
     const retry = apply("move-claimed-only");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
     if (!result.ok || result.dryRun || !retry.ok || retry.dryRun) throw new Error("move refused");
-    expect(count("outbox_entries")).toBe(0);
+    const noticeId = result.notice!.qitemId;
+    // The move records the row it made; a retry reads that record.
+    expect(db.prepare("SELECT notice_qitem_id FROM seat_move_attempts WHERE move_id = ?").get("move-claimed-only")).toEqual({ notice_qitem_id: noticeId });
+    expect(result.notice).toEqual({ qitemId: noticeId });
+    const listed = result.outcomes.map((o) => o.qitemId);
+    expect([...listed].sort()).toEqual([working, second].sort());
+    const notice = queue.getById(noticeId)!;
+    expect(notice).toMatchObject({ state: "pending", sourceSession: OPENRIG_SENDER, destinationSession: DEST, tags: ["seat-move-work"] });
+    expect(notice.body).toBe(`Seat move move-claimed-only moved 2 in-progress row(s) from ${SOURCE} to you. Each keeps its claim;`
+      + ` the work may already be running or partly done at ${SOURCE}. Check each one before you continue it:\n`
+      + listed.map((id) => `- ${id}: in progress at ${SOURCE}: it may already be running or partly done there; read the move with`
+        + ` rig queue transitions --full ${id}, the row with rig queue show ${id}, and the prior work with rig transcript ${SOURCE}`).join("\n"));
+    // The wake a created pending row gets, from OpenRig; the moved rows themselves get none and stay claimed.
+    expect(outboxAfterMove).toEqual([{ outbox_id: `wake-intent-${noticeId}`, audit_pointer: noticeId, sender_session: OPENRIG_SENDER,
+      destination_session: DEST, tags: JSON.stringify(["queue:wake-trigger:openrig"]) }]);
+    expect(sent[0]!.session).toBe(DEST);
+    expect(sent[0]!.text).toContain(noticeId);
+    expect([working, second].map((id) => row(id).state)).toEqual(["in-progress", "in-progress"]);
+    expect(sent).toHaveLength(1);
+    expect(retry.notice).toEqual({ qitemId: noticeId, alreadyRecorded: true });
+    expect(count("queue_items")).toBe(rowsAfterMove);
+    expect(db.prepare("SELECT outbox_id, audit_pointer, sender_session, destination_session, tags FROM outbox_entries").all()).toEqual(outboxAfterMove);
     expect(retry.outcomes.map((o) => [o.qitemId, o.reconcile])).toEqual(result.outcomes.map((o) => [o.qitemId, o.reconcile]));
     expect(retry.outcomes[0]).toMatchObject({ alreadyRecorded: true });
+  });
+
+  it("a retry after the notice row was erased returns the recorded outcomes and doesn't make the notice again", async () => {
+    const working = await create(); claim(working);
+    const first = apply("move-erased-notice");
+    if (!first.ok || first.dryRun) throw new Error("move refused");
+    const noticeId = first.notice!.qitemId;
+    await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: noticeId, action: "delete" }] }, apply: true, nowIso: new Date().toISOString() });
+    expect(queue.getById(noticeId)).toBeNull();
+    const rowsBefore = count("queue_items");
+
+    const retry = apply("move-erased-notice");
+
+    if (!retry.ok || retry.dryRun) throw new Error("move refused");
+    expect(retry.notice).toEqual({ qitemId: noticeId, alreadyRecorded: true, erased: true });
+    expect(retry.outcomes).toEqual([expect.objectContaining({ qitemId: working, outcome: "moved", alreadyRecorded: true })]);
+    expect(count("queue_items")).toBe(rowsBefore);
+  });
+
+  it("a runtime switch at the source after a move takes only the source's own claims to its successor; the moved claim is released at the destination", async () => {
+    const moved = await create(); claim(moved);
+    apply("move-then-switch");
+    const local = await create(); claim(local);
+    const predecessor = gen(SOURCE)!;
+
+    // The switch's commit: its claims go to the successor generation, then the predecessor retires.
+    const transferred = queue.transferClaimsByGeneration(predecessor, "gen-successor", "runtime switch", SOURCE);
+    invalidator.invalidateRetiringOccupant({ retiringSessionName: SOURCE, successorSessionName: SOURCE, retiringGeneration: predecessor });
+
+    expect(transferred).toBe(1);
+    expect(row(local)).toMatchObject({ state: "in-progress", destination_session: SOURCE, claimed_by_generation_uuid: "gen-successor" });
+    expect(row(moved)).toMatchObject({ state: "pending", destination_session: DEST, claimed_by_generation_uuid: null });
+  });
+
+  it("a retry reports a live notice as it is, even when an erasure marker (a staged pull's) holds the same id", async () => {
+    const working = await create(); claim(working);
+    const first = apply("move-marker");
+    if (!first.ok || first.dryRun) throw new Error("move refused");
+    const noticeId = first.notice!.qitemId;
+    db.prepare("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES (?, ?, 'staged pull erased')").run(noticeId, new Date().toISOString());
+
+    const retry = apply("move-marker");
+
+    if (!retry.ok || retry.dryRun) throw new Error("move refused");
+    expect(queue.getById(noticeId)).toMatchObject({ state: "pending" });
+    expect(retry.notice).toEqual({ qitemId: noticeId, alreadyRecorded: true });
+  });
+
+  it("a retry whose in-progress rows an earlier call moved with no notice recorded (the draft before notices) makes no notice", async () => {
+    const working = await create(); claim(working);
+    const first = apply("move-before-notices");
+    if (!first.ok || first.dryRun) throw new Error("move refused");
+    // As the earlier writer left it: the member moved and recorded, no notice.
+    queue.update({ qitemId: first.notice!.qitemId, actorSession: DEST, state: "done", closureReason: "no-follow-on" } as never);
+    db.prepare("UPDATE seat_move_attempts SET notice_qitem_id = NULL WHERE move_id = ?").run("move-before-notices");
+    const rowsBefore = count("queue_items");
+    const outboxBefore = count("outbox_entries");
+
+    const retry = apply("move-before-notices");
+
+    if (!retry.ok || retry.dryRun) throw new Error("move refused");
+    expect(retry.outcomes).toEqual([expect.objectContaining({ qitemId: working, alreadyRecorded: true })]);
+    expect(retry.notice).toBeUndefined();
+    expect([count("queue_items"), count("outbox_entries")]).toEqual([rowsBefore, outboxBefore]);
+  });
+
+  it("a move with no in-progress row makes no row for the destination", async () => {
+    await create();
+    const parked = await create(); park(parked);
+    const rowsBefore = count("queue_items");
+
+    const result = apply("move-no-claims");
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.notice).toBeUndefined();
+    expect(count("queue_items")).toBe(rowsBefore);
   });
 
   it("a retry skips an accepted row that has since become an escalation about the source's own prompt, and moves the rest", async () => {
@@ -372,14 +484,18 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     expect(preview.members.find((m) => m.qitemId === parked)!.action).toEqual({ kind: "move", wake });
   });
 
-  it("a moved in-progress claim survives a later retirement of the source's occupant and of the destination's", async () => {
+  it("a moved in-progress claim keeps its claimant's stamp: the destination occupant's retirement leaves it, the claimant's returns it to pending", async () => {
     const working = await create(); claim(working);
+    const claimant = gen(SOURCE);
     apply("move-claim");
 
-    swap(SOURCE);
     swap(DEST);
+    const afterDestinationRetired = row(working);
+    swap(SOURCE);
 
-    expect(row(working)).toMatchObject({ state: "in-progress", destination_session: DEST });
+    expect(afterDestinationRetired).toMatchObject({ state: "in-progress", destination_session: DEST, claimed_by_generation_uuid: claimant });
+    expect(row(working)).toMatchObject({ state: "pending", destination_session: DEST, claimed_at: null, claimed_by_generation_uuid: null });
+    expect(history(working).at(-1)).toEqual({ state: "pending", actor_session: "system", transition_note: "released: claimant generation retired (seat handover)" });
   });
 
   it("an owed one-shot timer is re-armed for the destination with the same deadline; the old one stops", async () => {
@@ -454,7 +570,7 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     if (!result.ok || !result.dryRun) throw new Error("not a dry run");
     expect(result.members.map((m) => [m.qitemId, m.state, m.action])).toEqual(expect.arrayContaining([
       [pending, "pending", { kind: "move", wake: "pending_wake" }],
-      [working, "in-progress", { kind: "move", wake: "reconcile_note", clearClaimGeneration: true }],
+      [working, "in-progress", { kind: "move", wake: "reconcile_note" }],
     ]));
     expect(row(pending).destination_session).toBe(SOURCE);
   });
@@ -526,8 +642,37 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     expect(apply("move-lost", { reason: "another reason" })).toMatchObject({ ok: false, code: "move_id_reused" });
   });
 
-  it("refuses the same seat on both sides, an unknown seat, an apply without a move id, and a malformed plan before recording it", () => {
-    expect(service.run({ source: SOURCE, destination: SOURCE, reason: "x", actor: "a", moveId: "m" })).toMatchObject({ ok: false, code: "same_seat" });
+  it("a move of a seat to itself reports nothing to move, in a dry run and an apply, and changes and records nothing", async () => {
+    const pending = await create();
+    const working = await create(); claim(working);
+    const counts = () => ["queue_transitions", "outbox_entries", "seat_move_attempts", "seat_move_outcomes", "watchdog_jobs", "queue_items"].map(count);
+    const before = counts();
+    const rowsBefore = [pending, working].map(row);
+    const nothing = { message: `nothing to move: ${SOURCE} and ${SOURCE} are the same seat` };
+
+    const preview = service.run({ source: SOURCE, destination: SOURCE, reason: "x", actor: "a", dryRun: true });
+    const applied = service.run({ source: SOURCE, destination: SOURCE, reason: "x", actor: "a", moveId: "m-self" });
+
+    expect(preview).toMatchObject({ ok: true, dryRun: true, members: [], omitted: [], nothingToMove: nothing });
+    expect(applied).toMatchObject({ ok: true, dryRun: false, moveId: "m-self", retry: false, outcomes: [], drift: [], notIncluded: [], omitted: [], nothingToMove: nothing });
+    expect(counts()).toEqual(before);
+    expect([pending, working].map(row)).toEqual(rowsBefore);
+  });
+
+  it("a move of a seat to itself keeps the apply checks: another move's id is refused as reused, and a plan made for other seats as mismatched", async () => {
+    await create();
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+    apply("move-real");
+
+    expect(service.run({ source: SOURCE, destination: SOURCE, reason: "x", actor: "a", moveId: "move-real" }))
+      .toMatchObject({ ok: false, code: "move_id_reused" });
+    expect(service.run({ source: SOURCE, destination: SOURCE, reason: "x", actor: "a", moveId: "move-self-plan", plan, strict: true }))
+      .toMatchObject({ ok: false, code: "plan_seats_mismatch" });
+  });
+
+  it("refuses an unknown seat, an apply without a move id, and a malformed plan before recording it", () => {
     expect(service.run({ source: SOURCE, destination: "nobody@rig-b", reason: "x", actor: "a", moveId: "m" })).toMatchObject({ ok: false, code: "seat_not_found" });
     expect(service.run({ source: SOURCE, destination: DEST, reason: "x", actor: "a" })).toMatchObject({ ok: false, code: "move_id_required" });
     const nodes = { sourceNodeId: nodeOf.get(SOURCE)!, destinationNodeId: nodeOf.get(DEST)! };
@@ -537,6 +682,63 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
         .toMatchObject({ ok: false, code: "invalid_plan" });
     }
     expect(count("seat_move_attempts")).toBe(0);
+  });
+});
+
+describe("#4420 upgrade from the public draft: a database that ran its migration 210 gets the notice column", () => {
+  // Migration 210 as the draft (31d2e1a8) shipped it. The migrator keys on the name, so this text must stay the file's.
+  const DRAFT_210_SQL = `
+    CREATE TABLE IF NOT EXISTS seat_move_attempts (
+      move_id TEXT PRIMARY KEY,
+      source_node_id TEXT NOT NULL,
+      destination_node_id TEXT NOT NULL,
+      request_json TEXT NOT NULL,
+      manifest_json TEXT NOT NULL,
+      actor_session TEXT NOT NULL,
+      accepted_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS seat_move_outcomes (
+      move_id TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      outcome TEXT NOT NULL CHECK (outcome IN ('moved', 'skipped')),
+      detail_json TEXT NOT NULL,
+      recorded_at TEXT NOT NULL,
+      PRIMARY KEY (move_id, member_id)
+    );
+  `;
+
+  it("migrates with no drift, and a move of claimed work then records its notice", async () => {
+    const db = new Database(":memory:");
+    const draft = ALL_MIGRATIONS.filter((m) => m.name < "211").map((m) => m.name === "210_seat_move_attempts.sql" ? { ...m, sql: DRAFT_210_SQL } : m);
+    migrate(db, draft);
+    const drifts: unknown[] = [];
+
+    migrate(db, ALL_MIGRATIONS, (drift) => drifts.push(drift));
+
+    expect(drifts).toEqual([]);
+    const rigs = new RigRepository(db);
+    const sessions = new SessionRegistry(db);
+    const nodeOf = new Map<string, string>();
+    for (const [rigName, logicalId, session] of [["rig-a", "dev.impl", SOURCE], ["rig-b", "ops.lead", DEST]] as const) {
+      const rig = rigs.findRigsByName(rigName)[0] ?? rigs.createRig(rigName);
+      const node = rigs.addNode(rig.id, logicalId, { runtime: "codex" });
+      sessions.updateStatus(sessions.registerSession(node.id, session).id, "running");
+      nodeOf.set(session, node.id);
+    }
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+      resolveOccupantGeneration: (session) => sessions.currentOccupantGenerationForSession(session) });
+    queue.attachOutbox(new OutboxHandler(db));
+    const service = new SeatMoveWorkService({ db, queueRepo: queue, resolveSeat: (ref) =>
+      ({ ok: true, seat: { nodeId: nodeOf.get(ref)!, rigName: ref.split("@")[1]!, logicalId: ref.split("@")[0]!, canonicalSessionName: ref } }) });
+    const working = (await queue.create({ sourceSession: SENDER, destinationSession: SOURCE, body: "work", nudge: false } as never)).qitemId;
+    queue.claim({ qitemId: working, destinationSession: SOURCE });
+
+    const result = service.run({ source: SOURCE, destination: DEST, reason: "upgrade", actor: "operator@rig-a", moveId: "move-upgraded" });
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.outcomes).toEqual([expect.objectContaining({ qitemId: working, outcome: "moved" })]);
+    expect(queue.getById(result.notice!.qitemId)).toMatchObject({ state: "pending", destinationSession: DEST });
+    db.close();
   });
 });
 
@@ -569,14 +771,16 @@ describe("#4420 POST /api/seat/move-work: seats resolve through the seat invento
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ operator: "operator@rig-a", ...body }),
   });
 
-  it("previews a move to a stopped seat in another rig, and refuses an unknown seat, the same seat and a missing move id", async () => {
+  it("previews a move to a stopped seat in another rig, reports nothing to move for the same seat, and refuses an unknown seat and a missing move id", async () => {
     const preview = await post({ source: SOURCE, destination: DEST, dryRun: true });
     expect(preview.status).toBe(200);
     expect(await preview.json()).toMatchObject({ ok: true, dryRun: true, source: { session: SOURCE }, destination: { session: DEST }, members: [] });
     const unknown = await post({ source: SOURCE, destination: "nobody@rig-b", dryRun: true });
     expect(unknown.status).toBe(404);
     expect(await unknown.json()).toMatchObject({ ok: false, code: "seat_not_found" });
-    expect(await (await post({ source: SOURCE, destination: SOURCE, dryRun: true })).json()).toMatchObject({ ok: false, code: "same_seat" });
+    const same = await post({ source: SOURCE, destination: SOURCE, dryRun: true });
+    expect(same.status).toBe(200);
+    expect(await same.json()).toMatchObject({ ok: true, dryRun: true, members: [], nothingToMove: { message: `nothing to move: ${SOURCE} and ${SOURCE} are the same seat` } });
     expect(await (await post({ source: SOURCE, destination: DEST })).json()).toMatchObject({ ok: false, code: "move_id_required" });
     const unstarted = await post({ source: SOURCE, destination: "ops.unstarted@rig-b", dryRun: true });
     expect(unstarted.status).toBe(200);

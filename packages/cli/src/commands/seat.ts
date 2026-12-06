@@ -1168,6 +1168,8 @@ identity remains unverified; a version number alone cannot clear it.
       type Member = { qitemId: string; state: string; action: { kind: string; wake?: string; reason?: string } };
       type Outcome = { qitemId: string; outcome: string; state?: string; wake?: string; reason?: string; alreadyRecorded?: boolean; reconcile?: string };
       const omitted = (data["omitted"] as Array<{ qitemId: string; state: string; reason: string }> | undefined) ?? [];
+      const nothing = data["nothingToMove"] as { message: string } | undefined;
+      if (nothing) { console.log(`${nothing.message.charAt(0).toUpperCase()}${nothing.message.slice(1)}. Nothing changed.`); return; }
       if (data["dryRun"]) {
         const members = data["members"] as Member[];
         console.log(`Plan: move ${members.filter(m => m.action.kind === "move").length} of ${members.length} open row(s) from ${from} to ${to}. Nothing changed.`);
@@ -1182,12 +1184,15 @@ identity remains unverified; a version number alone cannot clear it.
       const notIncluded = (data["notIncluded"] as string[] | undefined) ?? [];
       if (notIncluded.length) console.log(`  Not in the plan, so not moved: ${notIncluded.join(", ")}`);
       for (const o of omitted) console.log(`  ${o.qitemId} (${o.state}): left out: ${o.reason}`);
-      // No wake goes to the destination for an in-progress row: whoever moved the work tells the destination to check it.
+      // An in-progress row gets no wake of its own: the move makes one pending row for the destination that lists them.
       const inProgress = outcomes.filter(o => o.outcome === "moved" && o.reconcile);
       if (inProgress.length) {
-        console.log(`In progress, moved without a wake; ${to} should check each before continuing:`);
+        console.log(`In progress, moved without a wake of their own; ${to} should check each before continuing:`);
         for (const o of inProgress) console.log(`  ${o.qitemId}: ${o.reconcile}`);
       }
+      const notice = data["notice"] as { qitemId: string; alreadyRecorded?: boolean; erased?: boolean } | undefined;
+      if (notice?.alreadyRecorded) console.log(`An earlier try of this move sent ${to} the queue row ${notice.qitemId} that lists them${notice.erased ? "; that row has since been erased" : ""}.`);
+      else if (notice) console.log(`${to} has a new queue row that lists them: ${notice.qitemId}`);
     });
 
   cmd

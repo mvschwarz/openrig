@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { canonicalJson, seatMoveMemberChange, type QueueRepository, type SeatMoveMember, type SeatMoveOutcome } from "./queue-repository.js";
+import { canonicalJson, seatMoveMemberChange, type QueueRepository, type SeatMoveMember, type SeatMoveNotice, type SeatMoveOutcome } from "./queue-repository.js";
 
 // #4420: `rig seat move-work <source> --to <destination>` moves a seat's open queue rows to a differently named seat on
 // this daemon. Both seats are named and resolved to their nodes; the source isn't stopped and its address isn't
@@ -33,10 +33,15 @@ export interface SeatMoveRequest {
 export type SeatMoveResult =
   | { ok: false; code: string; message: string; drift?: SeatMoveDrift[] }
   | { ok: true; dryRun: true; source: SeatMoveSeatView; destination: SeatMoveSeatView; members: SeatMoveMember[];
-      omitted: Array<{ qitemId: string; state: string; reason: string }> }
+      omitted: Array<{ qitemId: string; state: string; reason: string }>; nothingToMove?: SeatMoveNothingToMove }
   | { ok: true; dryRun: false; moveId: string; retry: boolean; source: SeatMoveSeatView; destination: SeatMoveSeatView;
       outcomes: SeatMoveOutcome[]; drift: SeatMoveDrift[]; notIncluded: string[];
-      omitted: Array<{ qitemId: string; state: string; reason: string }> };
+      omitted: Array<{ qitemId: string; state: string; reason: string }>; nothingToMove?: SeatMoveNothingToMove;
+      /** The pending row made for the destination when the move carried in-progress rows. */
+      notice?: SeatMoveNotice };
+
+/** A move of a seat to itself: a no-op that lists nothing and records nothing. */
+export interface SeatMoveNothingToMove { message: string }
 
 export interface SeatMoveSeatView { nodeId: string; session: string; addresses: string[] }
 
@@ -59,10 +64,12 @@ export class SeatMoveWorkService {
     if (!source.ok) return source;
     const destination = this.seat(request.destination, "destination");
     if (!destination.ok) return destination;
-    if (source.view.nodeId === destination.view.nodeId) {
-      return { ok: false, code: "same_seat", message: `${request.source} and ${request.destination} are the same seat; to put a new agent in a seat, use rig seat handover` };
-    }
+    const sameSeat = source.view.nodeId === destination.view.nodeId
+      ? { message: `nothing to move: ${request.source} and ${request.destination} are the same seat` } : null;
     if (request.strict && !request.plan) return { ok: false, code: "strict_needs_plan", message: "--strict needs --plan <file> from a dry run" };
+    if (request.dryRun && sameSeat) {
+      return { ok: true, dryRun: true, source: source.view, destination: destination.view, members: [], omitted: [], nothingToMove: sameSeat };
+    }
     if (request.dryRun) {
       const plan = this.deps.queueRepo.planSeatMove(source.view.session);
       return { ok: true, dryRun: true, source: source.view, destination: destination.view, members: plan.members, omitted: plan.omitted };
@@ -81,10 +88,15 @@ export class SeatMoveWorkService {
       reason: request.reason, strict: Boolean(request.strict), plan: request.plan ? request.plan.members.map(recordable) : null });
     const prior = this.deps.db.prepare("SELECT request_json, manifest_json FROM seat_move_attempts WHERE move_id = ?")
       .get(request.moveId) as { request_json: string; manifest_json: string } | undefined;
+    if (prior && prior.request_json !== requestRecord) {
+      return { ok: false, code: "move_id_reused", message: `move ${request.moveId} was accepted for a different request; use a new move id` };
+    }
+    // A no-op records nothing, so a used move id names another request and is refused above.
+    if (sameSeat) {
+      return { ok: true, dryRun: false, moveId: request.moveId, retry: false, source: source.view, destination: destination.view,
+        outcomes: [], drift: [], notIncluded: [], omitted: [], nothingToMove: sameSeat };
+    }
     if (prior) {
-      if (prior.request_json !== requestRecord) {
-        return { ok: false, code: "move_id_reused", message: `move ${request.moveId} was accepted for a different request; use a new move id` };
-      }
       const accepted = JSON.parse(prior.manifest_json) as { members: SeatMoveMember[]; drift: SeatMoveDrift[]; notIncluded: string[]; omitted: Array<{ qitemId: string; state: string; reason: string }> };
       const moved = this.deps.queueRepo.moveSeatWorkMembers({ moveId: request.moveId, sourceSession: source.view.session,
         destinationSession: destination.view.session, reason: request.reason, members: accepted.members, strict: Boolean(request.strict) });
