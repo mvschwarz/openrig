@@ -571,7 +571,7 @@ setTimeout(() => { const dir = path.join(out, first ? "packet-a" : "packet-b"); 
     expect(resultA).toMatchObject({ ok: true, published: false, outputDir: join(tmpDir, "packets", "packet-a") });
     expect(readJson(markerFile())).toMatchObject({ jobId: b.jobId });
     expect(readJson(b.resultPath)).toMatchObject({ jobId: b.jobId, ok: true, published: true });
-    expect(readdirSync(dirname(a.resultPath)).filter((f) => f.endsWith(".job.json"))).toEqual([]);
+    await vi.waitFor(() => expect(readdirSync(dirname(a.resultPath)).filter((f) => f.endsWith(".job.json"))).toEqual([]), { timeout: 15_000, interval: 100 });
     // Even if A's marker lands over B's late, the bridge delivers B's packet from B's own result and puts B's marker back.
     const markerPath = markerFile();
     writeFileSync(markerPath, JSON.stringify(resultA.marker));

@@ -2453,17 +2453,29 @@ export class QueueRepository {
    * the name the transport sends to has stopped (exited, or detached because its tmux session is gone). A canonical
    * address resolves to its current physical session first. Anything unknown may have a receiver. */
   private wakeHasNoReceiver(destinationSession: string, drainPass?: object): boolean {
+    const missing = this.wakeReceiverMissing(destinationSession);
+    if (missing === null) return false;
+    return missing === "terminal-seat" ? true : this.noteWakeWithoutReceiver(destinationSession, drainPass);
+  }
+
+  /** The same positive evidence as `wakeHasNoReceiver`, without its cold-start notice: for reporting whether anything can
+   *  hear a row now (a create's receipt, a pending row's show). Anything unknown may have a receiver. */
+  noWakeReceiverNow(destinationSession: string): boolean {
+    return this.wakeReceiverMissing(destinationSession) !== null;
+  }
+
+  private wakeReceiverMissing(destinationSession: string): "unroutable" | "terminal-seat" | "stopped" | null {
     try {
       const destClass = this.classifyDestinationOf(destinationSession).class;
-      if (destClass === "unroutable") return this.noteWakeWithoutReceiver(destinationSession, drainPass);
-      if (destClass !== "pane-bound") return false;
+      if (destClass === "unroutable") return "unroutable";
+      if (destClass !== "pane-bound") return null;
       const physical = physicalSessionName(this.db, destinationSession);
-      if (isBoundTerminalSeat(this.db, destinationSession) || isBoundTerminalSeat(this.db, physical)) return true;
+      if (isBoundTerminalSeat(this.db, destinationSession) || isBoundTerminalSeat(this.db, physical)) return "terminal-seat";
       const newest = this.db.prepare("SELECT status FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
         .get(physical) as { status: string } | undefined;
-      return (newest?.status === "exited" || newest?.status === "detached") && this.noteWakeWithoutReceiver(destinationSession, drainPass);
+      return newest?.status === "exited" || newest?.status === "detached" ? "stopped" : null;
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -6003,6 +6015,7 @@ export class QueueRepository {
 
     let previousState: string | undefined;
     let claimed = false;
+    let holder: string | undefined;
     let count = 0;
     let latest: QueueNote | undefined;
     let ambiguousCount = 0;
@@ -6013,9 +6026,11 @@ export class QueueRepository {
       if (state === "pending" || !isBlockerLive(state) || actorSession === FALLBACK_ACTOR) {
         claimed = false;
       } else if (state === "in-progress" && from !== undefined && from !== "in-progress"
-        && (!claimed || transitionNote === "claimed")) {
+        && (!claimed || (transitionNote === "claimed" && !(from === "blocked" && holder !== undefined && this.isSameSession(actorSession, holder))))) {
         // An update to in-progress can start work without a claimed_at stamp, including on reopen.
+        // The existing holder resuming a blocked row by claiming it keeps its window, as `update` does.
         claimed = true;
+        holder = actorSession;
         count = 0;
         latest = undefined;
         ambiguousCount = 0;
@@ -7027,6 +7042,11 @@ export class QueueRepository {
     return result;
   }
 
+  /** Every current address of a seat, as list and claim read them: its name, and an attached seat's physical address. */
+  sessionAddresses(name: string): string[] {
+    return this.resolveSessionAddresses(name);
+  }
+
   list(opts: QueueListOptions & { compact: true }): CompactQueueItem[];
   list(opts?: QueueListOptions & { compact?: false }): QueueItem[];
   list(opts?: QueueListOptions): Array<QueueItem | CompactQueueItem>;
@@ -7098,11 +7118,14 @@ export class QueueRepository {
    *  owner notifications, ledgers and shared reads read once for all the rows. includeWaiting: full rows (SELECT *). */
   private projectRows(rows: QueueItemRow[], includeWaiting: boolean): QueueItem[] {
     const owners = this.transitionLog.ownerNotificationsForQitems(rows.map((row) => row.qitem_id));
-    const ledgers = this.deliveryOutcomesFor(rows, owners, true);
+    // The human registry, loaded once at most for the whole listing: by the ledgers, or by a waiting view that needs it.
+    let registry: LoadResult | undefined;
+    const loadRegistry = () => (registry ??= this.readHumanRegistry());
+    const ledgers = this.deliveryOutcomesFor(rows, owners, true, loadRegistry);
     const reads = this.listingReads(rows, includeWaiting);
     return rows.map((r) => {
       const ledger = ledgers.get(r.qitem_id);
-      const item = this.rowToItem(r, includeWaiting, { owners: owners.get(r.qitem_id) ?? [], ledger: ledger ?? null, reads });
+      const item = this.rowToItem(r, includeWaiting, { owners: owners.get(r.qitem_id) ?? [], ledger: ledger ?? null, reads, loadRegistry });
       return {
         ...item,
         deliveryOutcome: ledger?.outcome ?? null,
@@ -7541,10 +7564,11 @@ export class QueueRepository {
 
   /** A session's successful read of its own pending inbox, as the list route decides: availability, never a receipt,
    *  claim or answer for any row. Written at most once a minute per session; a failed write is logged once and never
-   *  fails the read that made it. */
-  recordInboxCheckIn(session: string, at: Date = new Date()): void {
+   *  fails the read that made it. `everyRead`: written whenever it's later, for a queue wait's answer, which comes at most
+   *  every 20 seconds per waiting seat, so the 2-minute listening window counts from the seat's latest read. */
+  recordInboxCheckIn(session: string, at: Date = new Date(), opts?: { everyRead?: boolean }): void {
     const last = this.inboxCheckInWrittenAt.get(session);
-    if (last !== undefined && at.getTime() >= last && at.getTime() - last < INBOX_CHECKIN_WRITE_INTERVAL_MS) return;
+    if (!opts?.everyRead && last !== undefined && at.getTime() >= last && at.getTime() - last < INBOX_CHECKIN_WRITE_INTERVAL_MS) return;
     try {
       this.db.prepare(`INSERT INTO queue_inbox_checkins (session, checked_at) VALUES (?, ?)
         ON CONFLICT(session) DO UPDATE SET checked_at = excluded.checked_at WHERE excluded.checked_at > queue_inbox_checkins.checked_at`)
@@ -7895,6 +7919,25 @@ export class QueueRepository {
       && !this.humanNotificationPostedThisEpisode(qitemId, listed);
   }
 
+  /** True when this row's current ask (its own create-time human-required notification, at any level, not rerouted since)
+   *  is with a registered person who has no connector binding now: they're asked on Steering and in the Feed only, so
+   *  nothing can be posted to them, an alert included. It waits on them there by design, as an ask without an alert does.
+   *  Positive evidence only: an unreadable registry, an address no registered person resolves, or a person with any
+   *  binding reads false, and so does a missing delivery verdict on its own. */
+  humanAskFeedOnly(qitemId: string, listed?: ListedLedger): boolean {
+    if (!this.hasQueueTransitionsTable) return false;
+    const owners = listed?.owners ?? this.transitionLog.ownerNotificationsForQitems([qitemId]).get(qitemId) ?? [];
+    if (this.currentAskNotification(qitemId, owners)?.ownerNotificationKind !== "human-required") return false;
+    const destination = listed?.row?.qitem_id === qitemId ? listed.row.destination_session
+      : (this.db.prepare("SELECT destination_session FROM queue_items WHERE qitem_id = ?").get(qitemId) as { destination_session: string } | undefined)?.destination_session;
+    try {
+      const registry = listed?.loadRegistry ? listed.loadRegistry() : this.readHumanRegistry();
+      if (!registry.ok) return false;
+      const person = resolveRegisteredHumanAddress(destination, registry.entities);
+      return person !== null && registry.entities.some((entity) => entity.address === person && entity.connectorBindings.length === 0);
+    } catch { return false; }
+  }
+
   /** owners: the row's owner notifications as ownerNotificationsForQitems gives them, when the caller read them. */
   private deliveryLedger(qitemId: string, owners?: QueueTransition[]): DeliveryLedger | null {
     // Some repository-only fixtures intentionally model the pre-transition
@@ -7915,14 +7958,15 @@ export class QueueRepository {
    *  read them already), one of their receipts, the human registry loaded once at most. A single row's
    *  (deliveryOutcomeFor, show, the sweeps) is a batch of one. receiptsAfterEpisodes: read the receipts once the
    *  episodes (and so the registry) are worked out; listings and single-row projections use that ordering. */
-  private deliveryOutcomesFor(rows: LedgerRow[], knownOwners?: Map<string, QueueTransition[]>, receiptsAfterEpisodes = false): Map<string, DeliveryLedger> {
+  private deliveryOutcomesFor(rows: LedgerRow[], knownOwners?: Map<string, QueueTransition[]>, receiptsAfterEpisodes = false,
+    sharedRegistry?: () => LoadResult): Map<string, DeliveryLedger> {
     const ledgers = new Map<string, DeliveryLedger>();
     if (!this.hasQueueTransitionsTable || rows.length === 0) return ledgers;
     const qitemIds = rows.map((row) => row.qitem_id);
     const owners = knownOwners ?? this.transitionLog.ownerNotificationsForQitems(qitemIds);
     let notes = receiptsAfterEpisodes ? undefined : this.receiptNotesFor(qitemIds);
     let registry: LoadResult | undefined;
-    const loadRegistry = () => (registry ??= this.readHumanRegistry());
+    const loadRegistry = sharedRegistry ?? (() => (registry ??= this.readHumanRegistry()));
     let relayProfiles: LoadRelayProfilesResult | undefined;
     const loadProfiles = (entities: readonly HumanFragment[]) => (relayProfiles ??= loadRelayProfiles(undefined, { entities }));
     let pullOutboxKeys: Set<string> | undefined;
@@ -8495,7 +8539,11 @@ export class QueueRepository {
       // episode (same predicate as runStuckSweep), so the view must not promise that sweep.
       const episodeDelivery = view.state === "pending" ? this.humanNotificationDeliveryThisEpisode(qitemId, listed) : null;
       const posted = episodeDelivery !== null;
-      const onSteering = !posted && view.state === "pending" && this.humanAskWithoutAlert(qitemId, listed);
+      const withoutAlert = !posted && view.state === "pending" && this.humanAskWithoutAlert(qitemId, listed);
+      // As the sweep: a Feed-only person's ask waits on them unless a quiet-hours hold owns it (an orphaned one stays stuck).
+      const feedOnly = !posted && !withoutAlert && view.state === "pending" && this.humanAskFeedOnly(qitemId, listed)
+        && !quietHoldCustody(this.db, qitemId);
+      const onSteering = withoutAlert || feedOnly;
       const row = view.state === "pending" && !onSteering
         ? inHand
           ? { state: inHand.state as QueueItem["state"], human_intent: inHand.human_intent ?? null, destination_session: inHand.destination_session, last_nudge_result: inHand.last_nudge_result }
@@ -8508,7 +8556,9 @@ export class QueueRepository {
       const awaitingHuman = posted || onSteering || localOnly;
       if (awaitingHuman || humanUpdate) {
         const deliveryPhrase = episodeDelivery === "accepted" ? "accepted by the bridge" : "posted to the human";
-        view.nextBackstop = { owner: view.owner, mechanism: localOnly ? "local attention feed (no registered human gateway)" : onSteering
+        view.nextBackstop = { owner: view.owner, mechanism: localOnly ? "local attention feed (no registered human gateway)" : feedOnly
+          ? "none (on Steering and in the Feed for a person with no connector binding; awaiting their decision)"
+          : onSteering
           ? "none (on Steering for the human, with no Slack alert; awaiting their decision)"
           : humanUpdate
             ? posted
@@ -8679,7 +8729,9 @@ type ListingReads = WaitingReads & { activity?: (session: string) => ReturnType<
 
 /** A listed row's owner notifications (newest first) and its delivery ledger, read once for the whole listing, and the
  *  listing's shared reads. */
-type ListedLedger = { owners: QueueTransition[]; ledger: DeliveryLedger | null; reads?: ListingReads; row?: QueueItemRow };
+type ListedLedger = { owners: QueueTransition[]; ledger: DeliveryLedger | null; reads?: ListingReads; row?: QueueItemRow;
+  /** The listing's human registry, loaded once at most for all its rows. */
+  loadRegistry?: () => LoadResult };
 
 function ledgerItem(row: LedgerRow): LedgerItem {
   return {

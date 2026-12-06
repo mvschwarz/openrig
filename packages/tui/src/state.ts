@@ -521,8 +521,9 @@ export function agentsRunningSpecTargets(snap: FleetSnapshot, specName: string) 
 function drillTo(state: ViewState, resource: string, name: string, snap: FleetSnapshot, target?: { host: string; rig?: string; pod?: string }, specKind?: SpecKind): ViewState {
   switch (resource) {
     case "host": {
-      if (!snap.hosts.some((h) => h.name === name)) return { ...state, lastError: `no such host "${name}"` };
-      return { ...state, section: "topology", drill: [{ kind: "host", name }], selection: 0, runningOf: null };
+      const host = snap.hosts.find((h) => h.name === name) ?? snap.hosts.find((h) => h.pullReceiver && h.id === name);
+      if (!host) return { ...state, lastError: `no such host "${name}"` };
+      return { ...state, section: "topology", drill: [{ kind: "host", name: host.name }], selection: 0, runningOf: null };
     }
     case "rig": {
       const qualified = !target ? parseQualified(name, 2) : null;

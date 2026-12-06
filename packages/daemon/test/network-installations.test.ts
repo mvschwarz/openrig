@@ -8,12 +8,11 @@ import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { readNetworkCredential, readPrivateToken } from "../src/domain/network/network-bindings.js";
 import { networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { networkRoutes } from "../src/routes/network.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 /** Makes removing an existing path with this ending fail, the way a busy file does; and moving one, the way a read-only
  *  disk does. */
@@ -123,8 +122,7 @@ let seq = 0;
 let hostId: string | null = "host-a";
 beforeEach(() => {
   hostId = "host-a";
-  db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
   rigs = new RigRepository(db);
   home = mkdtempSync(join(tmpdir(), "openrig-network-account-"));
   account = new FakeAccount();

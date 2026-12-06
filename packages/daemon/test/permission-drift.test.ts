@@ -74,11 +74,25 @@ describe("read-only configuration comparison and unknown native enforcement", ()
     expect(parseClaudePermissionModes(help)).toBeNull();
   });
 
+  it("ignores choices in a less indented help section", () => {
+    const help = [
+      '  --permission-mode <mode>  Permission mode',
+      'Commands:',
+      '    inspect <format>  Output format (choices: "json", "text")',
+    ].join("\n");
+    expect(parseClaudePermissionModes(help)).toBeNull();
+  });
+
   it("does not complete an unfinished permission choice list with the next option", () => {
     const help = [
       '  --permission-mode <mode>  Permission mode (choices: "manual",',
       '  --output-format <format>  Output format (choices: "default", "json")',
     ].join("\r\n");
+    expect(parseClaudePermissionModes(help)).toBeNull();
+  });
+
+  it("returns unknown for a permission list with an unquoted choice", () => {
+    const help = '  --permission-mode <mode>  Permission mode (choices: "auto", manual, "plan")';
     expect(parseClaudePermissionModes(help)).toBeNull();
   });
 

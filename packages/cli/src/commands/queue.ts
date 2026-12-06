@@ -9,9 +9,9 @@ import { realDeps } from "./daemon.js";
 import { enumArg, positiveIntArg } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
-import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote, shellWord } from "../cross-host-executor.js";
 import { filePullCursorStore, formatQueuePullReport, runQueuePull, type PullCursorStore, type QueuePullDeps } from "../queue-pull.js";
-import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolvePullReceiver, resolveRemoteBearer } from "../host-registry.js";
+import { hostRequestHeaders, loadHostRegistry, resolveHost, resolvePullReceiver } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { omittedReadField, readView } from "../read-view.js";
@@ -19,6 +19,7 @@ import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, QUEUE_B
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
 import { resolveSenderSession } from "../sender-identity.js";
+import { readStdinText, resolveProseInput, type ProseFlags } from "../prose-input.js";
 import { queueExportCommand } from "./queue-export.js";
 import { queueImportCommand, queueStagingCommand } from "./queue-import.js";
 import { queueTransferCommand } from "./queue-transfer.js";
@@ -761,10 +762,11 @@ async function queueReadTarget(deps: QueueDeps, client: DaemonClient, hostId: st
       const why = match?.ok ? "its entry in this CLI's host registry is SSH, not a daemon URL" : "it isn't in this CLI's host registry";
       return { error: `from host '${remote}' (${why})` };
     }
-    const bearer = resolveRemoteBearer(match.host);
+    const bearer = hostRequestHeaders(match.host);
     if (!bearer.ok) return { error: `from host '${remote}' (${bearer.error})` };
     reader = deps.clientFactory(match.host.url);
-    if (bearer.token) options = { ...options, headers: { Authorization: `Bearer ${bearer.token}` } };
+    // With the host's extra headers, a redirect isn't followed: it would carry them to another address.
+    if (Object.keys(bearer.headers).length > 0) options = { ...options, headers: bearer.headers, ...(bearer.extra ? { redirect: "manual" as const } : {}) };
   }
   return { reader, options, remote, remoteConfirmed, selfHostId };
 }
@@ -811,13 +813,14 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
     return { error: "unknown_host", message: `--host ${remote}: no such host in this CLI's host registry (see rig host list).${unused ? ` ${unused}` : ""}` };
   }
   if (match.host.transport !== "http") return { error: "host_not_http", message: `--host ${remote}: its registry entry is SSH, not a daemon URL; queue verbs need an http host.` };
-  const bearer = resolveRemoteBearer(match.host);
+  const bearer = hostRequestHeaders(match.host);
   if (!bearer.ok) return { error: "host_bearer_unavailable", message: `--host ${remote}: ${bearer.error}` };
   const client = remoteDaemonClient(deps.clientFactory, match.host.url, await resolveOriginSelfHostId(deps.lifecycleDeps));
-  const headers = bearerAuthHeaders(bearer.token);
+  const headers = bearer.headers;
   return {
     client,
-    options: { ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(write ? { timeoutMs: CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS } : {}) },
+    options: { ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(bearer.extra ? { redirect: "manual" as const } : {}),
+      ...(write ? { timeoutMs: CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS } : {}) },
     remote,
     entry: match.host.id,
     // #3269: a by-id request names its sender, so the remote finds this sender's item when it holds it under another id.
@@ -1420,17 +1423,36 @@ export interface ResolveBodyOpts {
 }
 
 export async function defaultStdinReader(): Promise<string> {
-  // Adding a data listener on a terminal keeps the process alive.
-  if (process.stdin.isTTY) return "";
-
-  return new Promise<string>((resolve, reject) => {
-    let data = "";
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", (chunk: string) => { data += chunk; });
-    process.stdin.on("end", () => resolve(data));
-    process.stdin.on("error", reject);
-  });
+  return readStdinText();
 }
+
+/** What a queue command's refused input leaves undone. */
+const QUEUE_NOT_RUN = "The queue command did not run; the daemon was not contacted.";
+
+const PROSE_FAILED = Symbol("prose input failed");
+/** A prose flag's text, inline or from its file or stdin form; a refused input is reported here and nothing is sent. */
+async function proseInput(source: { inline?: string; file?: string }, flags: ProseFlags, json: boolean | undefined): Promise<string | undefined | typeof PROSE_FAILED> {
+  try {
+    return await resolveProseInput(source, { consequence: QUEUE_NOT_RUN, ...flags }, defaultStdinReader);
+  } catch (err) {
+    emitBodyResolveError(err as Error & { fact?: string; consequence?: string; action?: string }, json ?? false);
+    return PROSE_FAILED;
+  }
+}
+const NOTE_FLAGS: ProseFlags = { inline: "--note", file: "--note-file", noun: "note" };
+const REASON_FLAGS: ProseFlags = { inline: "--reason", file: "--reason-file", noun: "reason" };
+const TEXT_FLAGS: ProseFlags = { inline: "--text", file: "--text-file", noun: "text" };
+/** `--body -` or `--body-file -` beside `--note-file -` would read stdin twice; refuse before reading either. */
+function refuseDoubleStdin(opts: { body?: string; bodyFile?: string; noteFile?: string; json?: boolean }): boolean {
+  if (opts.noteFile !== "-" || (opts.body !== "-" && opts.bodyFile !== "-")) return false;
+  emitBodyResolveError(Object.assign(new Error("The body and the note both read stdin."), {
+    fact: "Both the new body and --note-file read stdin (-), and stdin can be read only once.",
+    consequence: QUEUE_NOT_RUN,
+    action: "Read the body or the note from a file path instead of stdin.",
+  }), opts.json ?? false);
+  return true;
+}
+const NOTE_FILE_HELP = "Read the transition note from a file path (use - for stdin; mutually exclusive with --note). The file's text is never parsed by a shell";
 
 export async function resolveQueueBody(
   opts: ResolveBodyOpts,
@@ -1493,95 +1515,13 @@ export interface ResolveNoteOpts {
   noteFile?: string;
 }
 
-function makeQueueNoteError(
-  message: string,
-  fact: string,
-  action: string,
-): Error & { fact: string; consequence: string; action: string } {
-  return Object.assign(new Error(message), {
-    fact,
-    consequence: "The queue command did not run; the daemon was not contacted.",
-    action,
-  });
-}
-
+/** `rig queue update --note` / `--note-file` (#3903, #3908), through the shared prose helper. */
 export async function resolveQueueNote(
   opts: ResolveNoteOpts,
   stdinReader: () => Promise<string> = defaultStdinReader,
 ): Promise<string | undefined> {
-  const hasInline = opts.note !== undefined;
-  const hasFile = opts.noteFile !== undefined;
-  if (hasInline && hasFile) {
-    throw makeQueueNoteError(
-      "--note and --note-file are mutually exclusive.",
-      "Both --note and --note-file were passed; the note source is ambiguous.",
-      "Pass at most one of --note or --note-file.",
-    );
-  }
-  if (!hasInline && !hasFile) return undefined;
-  if (hasInline) return opts.note;
-
-  const filePath = opts.noteFile!;
-  if (filePath === "") {
-    throw makeQueueNoteError(
-      "--note-file path is empty.",
-      "--note-file path is empty.",
-      "Pass a path to a readable file, or use --note-file - to read from stdin.",
-    );
-  }
-  if (filePath === "-") {
-    let text: string;
-    try {
-      text = await stdinReader();
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      throw makeQueueNoteError(
-        `--note-file - could not be read from stdin: ${detail}`,
-        `--note-file - could not be read from stdin: ${detail}`,
-        "Pipe readable UTF-8 text to stdin, or pass a file path with --note-file <path>.",
-      );
-    }
-    return text;
-  }
-
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(filePath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      throw makeQueueNoteError(
-        `--note-file path does not exist: ${filePath}`,
-        `--note-file path does not exist: ${filePath}`,
-        "Check the path or use --note-file - to read from stdin.",
-      );
-    }
-    const detail = err instanceof Error ? err.message : String(err);
-    throw makeQueueNoteError(
-      `--note-file could not be read: ${filePath} (${detail})`,
-      `--note-file could not be read: ${filePath} (${detail})`,
-      "Check file permissions and path, or use --note-file - to read from stdin.",
-    );
-  }
-  if (!stat.isFile()) {
-    throw makeQueueNoteError(
-      `--note-file path is not a regular file: ${filePath}`,
-      `--note-file path is not a regular file: ${filePath}`,
-      "Pass a path to a readable file (not a directory, symlink-to-directory, or block device). Use --note-file - to read from stdin.",
-    );
-  }
-
-  let content: string;
-  try {
-    content = fs.readFileSync(filePath, "utf8");
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw makeQueueNoteError(
-      `--note-file could not be read: ${filePath} (${detail})`,
-      `--note-file could not be read: ${filePath} (${detail})`,
-      "Check file permissions and readability, or use --note-file - to read from stdin.",
-    );
-  }
-  return content;
+  return resolveProseInput({ inline: opts.note, file: opts.noteFile },
+    { inline: "--note", file: "--note-file", noun: "note", consequence: QUEUE_NOT_RUN }, stdinReader);
 }
 
 /** The states that close a row; `rig queue update --resolution` needs one of them. */
@@ -2053,6 +1993,9 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
               case "destination_status":
                 console.error(`Destination status: ${advisory.message}`);
                 break;
+              case "destination_reachability":
+                console.error(`Reachability: ${advisory.message}`);
+                break;
               case "scope_check_skipped":
                 console.error(`Note: ${advisory.message}`);
                 break;
@@ -2252,17 +2195,20 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .command("unclaim <qitemId>")
     .description("Release a claimed qitem (in-progress → pending)")
     .option("--destination <session>", "(deprecated, ignored) the releaser is derived from the seat env (X-OpenRig-Session); the unclaim route derives it from the transport header")
-    .option("--reason <text>", "Reason for unclaim", "manual")
+    .option("--reason <text>", "Reason for unclaim (default: manual; mutually exclusive with --reason-file)")
+    .option("--reason-file <path>", "Read the reason from a file path (use - for stdin; mutually exclusive with --reason)")
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
-    .action(async (qitemId: string, opts: { destination?: string; reason: string; json?: boolean; full?: boolean }) => {
+    .action(async (qitemId: string, opts: { destination?: string; reason?: string; reasonFile?: string; json?: boolean; full?: boolean }) => {
       // P21 I3 reconcile: the releaser is DERIVED from the seat env — --destination deprecated + ignored,
       // no body claim. Verify the env or the daemon returns 400 actor_required (no seat identity to record; P18 retired the 401 refusal).
       if (!requireSeatSession("destination")) return;
+      const reason = await proseInput({ inline: opts.reason, file: opts.reasonFile }, REASON_FLAGS, opts.json);
+      if (reason === PROSE_FAILED) return;
       const deps = getDeps();
       await withClient(deps, async (client) => {
         const res = await client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/unclaim`, {
-          reason: opts.reason,
+          reason: reason ?? "manual",
         });
         await printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status, writeReceipt(opts.full, { verb: "unclaim" }));
       });
@@ -2423,14 +2369,24 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
     .description("Record a person's verbatim answer given elsewhere, on an ask addressed to that person, and return it when the ask is fully answered (an ordinary question addressed to the person's own conversation is closed there with rig queue update --resolution instead; a seat's permission ask there is decided with rig seat decide-permission)")
     .requiredOption("--attributed-to <person>", "The person who actually answered (a human seat or @external address), e.g. reader@external")
     .requiredOption("--channel <channel>", "Where the person gave the answer")
-    .requiredOption("--text <text>", "The person's verbatim words")
+    .option("--text <text>", "The person's verbatim words (this or --text-file is required)")
+    .option("--text-file <path>", "Read the person's verbatim words from a file path (use - for stdin; mutually exclusive with --text)")
     .option("--question-id <id>", "Exact question ID (required for a structured ask)")
     .option("--option-id <id>", "Exact option ID, when they chose an option")
     .option("--answered-at <iso>", "When the person answered, only if known")
     .option("--json", "JSON output for agents")
-    .action(async (qitemId: string, opts: { attributedTo: string; channel: string; text: string; questionId?: string; optionId?: string; answeredAt?: string; json?: boolean }) => {
+    .action(async (qitemId: string, opts: { attributedTo: string; channel: string; text?: string; textFile?: string; questionId?: string; optionId?: string; answeredAt?: string; json?: boolean }) => {
       if (!requireSeatSession("actor", true)) return;
-      const { json, ...submission } = opts;
+      const text = await proseInput({ inline: opts.text, file: opts.textFile }, TEXT_FLAGS, opts.json);
+      if (text === PROSE_FAILED) return;
+      if (text === undefined) {
+        emitBodyResolveError(Object.assign(new Error("--text or --text-file is required."), {
+          fact: "Neither --text nor --text-file was passed, so there are no words to record.", consequence: QUEUE_NOT_RUN,
+          action: "Pass the person's words with --text <text> or --text-file <path|->." }), opts.json ?? false);
+        return;
+      }
+      const json = opts.json;
+      const submission = { attributedTo: opts.attributedTo, channel: opts.channel, text, questionId: opts.questionId, optionId: opts.optionId, answeredAt: opts.answeredAt };
       await withClient(getDeps(), async (client) => {
         const res = await client.post<{ replyQitemId: string | null; unanswered: string[] }>(`/api/queue/${encodeURIComponent(qitemId)}/relayed-answer`, submission);
         if (res.status >= 400 || !res.data) return printQueueItemResult(client, qitemId, json ?? false, res.data, res.status);
@@ -2522,7 +2478,8 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
     .option("--actor <session>", "(deprecated, ignored) the actor is derived from the seat env (X-OpenRig-Session); the park writes via the same P21 I3 header-deriving update route")
     .option("--summary <text>", "Plain-language summary of the decision owed (required for human-seat parks unless already on the item)")
     .option("--evidence-ref <path>", "Durable artifact the human judges (required for human-seat parks unless already on the item)")
-    .option("--note <text>", "Transition note for the audit log")
+    .option("--note <text>", "Transition note for the audit log (mutually exclusive with --note-file)")
+    .option("--note-file <path>", NOTE_FILE_HELP)
     .option("--continuation <text>", "What resumes. Workspace deferred/not-imminent work belongs in a mission/slice")
     .option("--wake-watchdog <jobId>", "Attach an existing live watchdog id targeting the parked owner")
     .option("--wake-after <duration>", "Atomically arm a timer with the park (for example 90s, 15m, 2h)", wakeDurationSeconds)
@@ -2543,6 +2500,7 @@ reminder fires, and rig queue resolve <qitemId> --decision "..." ends it.
 HELD is only for a row that must stay on the queue while waiting. Work with a
 workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .action(async (qitemId: string, opts: {
+      noteFile?: string;
       on: string;
       actor?: string;
       summary?: string;
@@ -2558,14 +2516,16 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       // P21 I3 reconcile: actor DERIVED from the seat env (X-OpenRig-Session) — --actor deprecated +
       // ignored, no body actorSession. Verify the env, else the daemon returns 400 actor_required (no seat identity to record). Matches `resolve`.
       if (!requireSeatSession("actor")) return;
+      const note = await proseInput({ inline: opts.note, file: opts.noteFile }, NOTE_FLAGS, opts.json);
+      if (note === PROSE_FAILED) return;
       const deps = getDeps();
       await withClient(deps, async (local) => {
         const target = await queueHostTarget(deps, local, opts.host, true);
         if ("error" in target) return emitHostResolutionError(target, opts.json ?? false);
         // Wake/refocus readers require the continuation prefix at the start of the park note.
         const transitionNote = opts.continuation?.trim()
-          ? [`continuation: ${opts.continuation}`, opts.note].filter(Boolean).join("\n\n")
-          : (opts.note ?? `parked on ${opts.on}`);
+          ? [`continuation: ${opts.continuation}`, note].filter(Boolean).join("\n\n")
+          : (note ?? `parked on ${opts.on}`);
         const res = await target.client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/update${senderQuery(target)}`, {
           state: "blocked",
           blockedOn: opts.on,
@@ -2640,7 +2600,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .requiredOption("--to <session>", "Destination seat receiving the new qitem")
     .option("--body <text>", "New qitem body inline (use - to read from stdin; mutually exclusive with --body-file). Omit both to keep the source body.")
     .option("--body-file <path>", "Read the new qitem body from a file path (use - for stdin; mutually exclusive with --body). Kills the backtick-shell-corruption class.")
-    .option("--note <text>", "Transition note")
+    .option("--note <text>", "Transition note (mutually exclusive with --note-file)")
+    .option("--note-file <path>", NOTE_FILE_HELP)
     .option("--priority <priority>", "Override priority for the new qitem: routine | urgent | critical", queuePriorityArg)
     .option("--tier <tier>", "Override tier for the new qitem")
     .option("--tags <tags>", "Comma-separated tags for the new qitem")
@@ -2654,6 +2615,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
     .action(async (qitemId: string, opts: {
+      noteFile?: string;
       from?: string;
       to: string;
       body?: string;
@@ -2675,6 +2637,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       // P21 I3 reconcile: the handing-off seat is DERIVED from the seat env (X-OpenRig-Session) —
       // --from deprecated + ignored, no body fromSession. Verify the env or the daemon returns 400 actor_required (no seat identity to record; P18 retired the 401 refusal).
       if (!requireSeatSession("from")) return;
+      if (refuseDoubleStdin(opts)) return;
       // slice-08 OPR.0.4.7.8 — body-input parity. Resolve through the shipped
       // resolveQueueBody ONLY when a body source is supplied; neither preserves
       // today's source-body default (POST body undefined). Both/invalid reject
@@ -2702,6 +2665,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           "warning: rig queue handoff called without --summary. Pass --summary <text> to set the new qitem's short human-readable summary; without it, the Story node falls back to a bounded body preview. The summary is the row's subject in RECENT, the story and the needs-you view. A good summary is 1-2 plain sentences a human skims — what the work is and why it needs this seat, not the agent-speak --body. Proceeding.\n"
         );
       }
+      const note = await proseInput({ inline: opts.note, file: opts.noteFile }, NOTE_FLAGS, opts.json);
+      if (note === PROSE_FAILED) return;
       const deps = getDeps();
       // OPR.0.4.3.16 — --gate <role> stamps a gate:<role> tag (composes with
       // --tags, de-duplicated). Guard code-review + spec-review handoffs use
@@ -2720,7 +2685,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           summary: opts.summary,
           evidenceRef: opts.evidenceRef,
           ...(opts.alert ? { humanAlert: true } : {}),
-          transitionNote: opts.note,
+          transitionNote: note,
           priority: opts.priority,
           tier: opts.tier,
           tags,
@@ -2748,7 +2713,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .requiredOption("--to <session>", "Destination seat receiving the new qitem")
     .option("--body <text>", "New qitem body inline (use - to read from stdin; mutually exclusive with --body-file). Omit both to keep the source body.")
     .option("--body-file <path>", "Read the new qitem body from a file path (use - for stdin; mutually exclusive with --body). Kills the backtick-shell-corruption class.")
-    .option("--note <text>", "Transition note on the source row for the audit log")
+    .option("--note <text>", "Transition note on the source row for the audit log (mutually exclusive with --note-file)")
+    .option("--note-file <path>", NOTE_FILE_HELP)
     .option("--resolution <text>", "The outcome stored on the closed source row and shown by rig queue show (requires source daemon support)")
     .option("--priority <priority>", "Override priority for the new qitem: routine | urgent | critical", queuePriorityArg)
     .option("--tier <tier>", "Override tier for the new qitem")
@@ -2763,6 +2729,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
     .action(async (qitemId: string, opts: {
+      noteFile?: string;
       from?: string;
       to: string;
       body?: string;
@@ -2785,6 +2752,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       // P21 I3 reconcile: the handing-off seat is DERIVED from the seat env (X-OpenRig-Session) —
       // --from deprecated + ignored, no body fromSession. Verify the env or the daemon returns 400 actor_required (no seat identity to record; P18 retired the 401 refusal).
       if (!requireSeatSession("from")) return;
+      if (refuseDoubleStdin(opts)) return;
       // slice-08 OPR.0.4.7.8 — body-input parity (same contract as handoff):
       // resolve only when a body source is supplied; neither keeps the
       // source-body default; both/invalid reject before daemon contact.
@@ -2810,6 +2778,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           "warning: rig queue handoff called without --summary. Pass --summary <text> to set the new qitem's short human-readable summary; without it, the Story node falls back to a bounded body preview. The summary is the row's subject in RECENT, the story and the needs-you view. A good summary is 1-2 plain sentences a human skims — what the work is and why it needs this seat, not the agent-speak --body. Proceeding.\n"
         );
       }
+      const note = await proseInput({ inline: opts.note, file: opts.noteFile }, NOTE_FLAGS, opts.json);
+      if (note === PROSE_FAILED) return;
       const deps = getDeps();
       // OPR.0.4.3.16 — --gate <role> stamps a gate:<role> tag (composes with
       // --tags, de-duplicated). Guard code-review + spec-review handoffs use
@@ -2828,7 +2798,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           summary: opts.summary,
           evidenceRef: opts.evidenceRef,
           ...(opts.alert ? { humanAlert: true } : {}),
-          transitionNote: opts.note,
+          transitionNote: note,
           resolution: opts.resolution,
           priority: opts.priority,
           tier: opts.tier,
@@ -2874,17 +2844,86 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     });
 
   cmd
+    .command("wait")
+    .description("Wait for new work addressed to this seat, print it, and exit (a background task's exit wakes its session)")
+    .option("--seat <session>", "Seat whose new work to wait for (defaults to OPENRIG_SESSION_NAME)")
+    .option("--since <cursor>", "The cursor an earlier wait printed: only rows that changed after it count as new")
+    .option("--timeout <seconds>", "Stop after this many seconds and say nothing new arrived (default: wait until work arrives)")
+    .option("--json", "JSON output for agents")
+    .addHelpText("after", `
+New work is a pending row addressed to the seat. With no --since, work already waiting is printed at once.
+The wait only listens: it claims nothing. Claim what you take with rig queue claim <qitemId>.
+Run it again with the printed cursor (--since) to wait for the next work, so a row is never printed twice.
+An answer to a request you sent comes back the same way: block your own row on it (rig queue update <your row>
+--state blocked --blocked-on <request id>), and when the request closes your row is pending again and the wait prints it.
+Run as a background task, an open wait is a running command: Claude Desktop asks before quitting while one runs, and
+Cancel is its default. Give --timeout so a wait nobody needs any more ends by itself.
+Examples:
+  rig queue wait                          # wait until work for this seat arrives
+  rig queue wait --since 568700 --timeout 600 --json`)
+    .action(async (opts: { seat?: string; since?: string; timeout?: string; json?: boolean }) => {
+      const seat = resolveCurrentSession(opts.seat, "seat");
+      if (!seat) return;
+      let since: number | null = null;
+      if (opts.since !== undefined) {
+        since = Number(opts.since);
+        if (!Number.isSafeInteger(since) || since < 0) { console.error("--since takes the cursor an earlier wait printed (a whole number)"); process.exitCode = 1; return; }
+      }
+      let timeoutMs = Infinity;
+      if (opts.timeout !== undefined) {
+        const seconds = Number(opts.timeout);
+        if (!Number.isFinite(seconds) || seconds < 0) { console.error("--timeout takes a number of seconds, 0 or more"); process.exitCode = 1; return; }
+        timeoutMs = seconds * 1000;
+      }
+      const deadline = Date.now() + timeoutMs;
+      const deps = getDeps();
+      await withClient(deps, async (client) => {
+        // One daemon wait is at most 45 seconds; the cursor carries across calls, so nothing is missed or printed twice.
+        for (;;) {
+          const left = deadline - Date.now();
+          const waitSeconds = Math.max(0, Math.min(45, Math.ceil(left / 1000)));
+          const params = new URLSearchParams({ seat, waitSeconds: String(waitSeconds), ...(since !== null ? { since: String(since) } : {}) });
+          const res = await client.get<{ items?: Array<{ qitemId: string; sourceSession: string; summary: string | null }>; cursor?: number; error?: string; message?: string }>(
+            `/api/queue/wait?${params.toString()}`, { timeoutMs: (waitSeconds + 15) * 1000 });
+          if (res.status >= 400 || !res.data || typeof res.data.cursor !== "number") {
+            printResult(opts.json ?? false, res.data, res.status);
+            if (res.status < 400) process.exitCode = 1;
+            return;
+          }
+          const { items = [], cursor } = res.data;
+          since = cursor;
+          if (items.length > 0 || Date.now() >= deadline) {
+            // A seat named with --seat is named again, so the next wait watches the same seat whatever the environment says.
+            const next = `rig queue wait${opts.seat !== undefined ? ` --seat ${shellWord(seat)}` : ""} --since ${cursor}`;
+            // A claim takes its claimant from OPENRIG_SESSION_NAME, so a seat named with --seat is named there.
+            const claim = `${opts.seat !== undefined ? `OPENRIG_SESSION_NAME=${shellWord(seat)} ` : ""}rig queue claim <qitemId>`;
+            if (opts.json) console.log(JSON.stringify({ seat, items, cursor, outcome: items.length ? "work" : "timeout" }, null, 2));
+            else if (items.length) {
+              console.log(`New work for ${seat}:`);
+              for (const item of items) console.log(`  ${item.qitemId}  from ${item.sourceSession}${item.summary ? `  ${item.summary}` : ""}`);
+              console.log(`Claim what you take: ${claim}. Next wait: ${next}`);
+            } else console.log(`Nothing new for ${seat}. Next wait: ${next}`);
+            return;
+          }
+        }
+      });
+    });
+
+  cmd
     .command("fallback <qitemId>")
     .description("Reroute a qitem to a fallback destination (e.g. unreachable seat)")
     .requiredOption("--destination <session>", "Fallback destination seat")
-    .option("--reason <text>", "Reason for fallback", "manual")
+    .option("--reason <text>", "Reason for fallback (default: manual; mutually exclusive with --reason-file)")
+    .option("--reason-file <path>", "Read the reason from a file path (use - for stdin; mutually exclusive with --reason)")
     .option("--json", "JSON output for agents")
-    .action(async (qitemId: string, opts: { destination: string; reason: string; json?: boolean }) => {
+    .action(async (qitemId: string, opts: { destination: string; reason?: string; reasonFile?: string; json?: boolean }) => {
+      const reason = await proseInput({ inline: opts.reason, file: opts.reasonFile }, REASON_FLAGS, opts.json);
+      if (reason === PROSE_FAILED) return;
       const deps = getDeps();
       await withClient(deps, async (client) => {
         const res = await client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/fallback`, {
           fallbackDestination: opts.destination,
-          reason: opts.reason,
+          reason: reason ?? "manual",
         });
         await printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status);
       });

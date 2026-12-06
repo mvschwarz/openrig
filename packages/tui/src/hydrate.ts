@@ -23,7 +23,7 @@ import { DaemonClient } from "./daemon-client.js";
 import { parse as parseYaml } from "yaml";
 import type { AgentRow, FleetSnapshot, HealthCoverage, HealthRecord, HostNode, NeedsItem, PodNode, QueueRead, RecentTransitionSnap, SeatActivitySummary, SeatEffortRead, SliceDetailSnap, SpecEntry, ViewState } from "./types.js";
 import { isHumanSeatSession } from "./pulse/pulse-model.js";
-import { sanitizeHostDisplayName } from "./topology/host-label.js";
+import { PULL_RECEIVER_NAVIGATION_PREFIX, sanitizeHostDisplayName } from "./topology/host-label.js";
 import { connectedAssistantsOf } from "./connected-assistants.js";
 
 // Narrow read-shapes: just the served fields this module consumes (names match
@@ -198,10 +198,11 @@ interface ReviewFleetRead {
 interface AttentionAggregateRead {
   hosts?: Array<{ hostId: string; status: string; error?: string }>;
 }
-/** The host registry (`rig host list`): each registered host with a quick reachability probe. */
+/** The host registry: transport entries with status, and address-less pull receiver configuration. */
 interface HostsRead {
   ownName?: unknown;
   hosts?: Array<{ id?: unknown; status?: unknown }>;
+  pullReceivers?: Array<{ id?: unknown }>;
 }
 interface StreamItemRead {
   tsEmitted: string;
@@ -776,8 +777,11 @@ export async function hydrateSnapshot(
   // daemon's read-only forwarding: their names and states, never their seats. A registry entry for this host is this host.
   const registered = (hostsRead?.hosts ?? []).flatMap((h) => typeof h.id === "string" && h.id && h.id !== "local"
     ? [{ id: h.id, reachable: h.status === "reachable" ? true : h.status === "unreachable" ? false : null }] : []);
+  const pullReceivers = new Set((hostsRead?.pullReceivers ?? []).flatMap((h) =>
+    typeof h.id === "string" && h.id && h.id !== "local" ? [h.id] : []));
   const aggStatus = new Map(aggHosts.filter((h) => h.hostId !== "local").map((h) => [h.hostId, h.status]));
-  const remoteIds = [...new Set([...aggStatus.keys(), ...registered.map((h) => h.id)])].filter((id) => id !== localHost.name);
+  const remoteIds = [...new Set([...aggStatus.keys(), ...registered.map((h) => h.id)])]
+    .filter((id) => id !== localHost.name && !pullReceivers.has(id));
   const drilledRemote = remoteDrill && drilledHost && remoteIds.includes(drilledHost) ? drilledHost : null;
   const remoteRigs = drilledRemote
     ? await safe<RigSummaryRead[]>(`rigs-summary(${drilledRemote})`, () => client.rigsSummary(drilledRemote))
@@ -817,6 +821,14 @@ export async function hydrateSnapshot(
     rigs: id === drilledRemote
       ? (remoteRigs ?? []).map((rig) => ({ id: rig.id, name: rig.name, lifecycleState: rig.lifecycleState, hasLiveAgents: rig.hasLiveAgents ?? null, pods: [], remoteHost: id, ...(rig.name === remoteSeatRig ? remoteInventory : {}) })).sort(byRigName)
       : [],
+  }));
+  const pullReceiverHosts = Array.from(pullReceivers, (id): HostNode => ({
+    id,
+    // Keep the navigation name stable even when health starts reporting the local host ID.
+    name: `${PULL_RECEIVER_NAVIGATION_PREFIX}${id}`,
+    reachable: null,
+    pullReceiver: true,
+    rigs: [],
   }));
 
   // Specs: RIG + AGENT land well by consuming the existing structured review
@@ -958,7 +970,7 @@ export async function hydrateSnapshot(
           ...(healthProjection.coverage?.length ? { coverage: healthProjection.coverage } : {}),
         }
       : healthRequested ? { availability: readHealth ? "unavailable" : "pending", evaluatedAt: null, total: 0, truncated: false, records: [] } : undefined,
-    hosts: [localHost, ...remoteHosts],
+    hosts: [localHost, ...remoteHosts, ...pullReceiverHosts],
     ...(topologyRemoteSeats ? { topologyRemoteSeats: true } : {}),
     specs,
     specsLoaded: wantsSpecs && library != null,

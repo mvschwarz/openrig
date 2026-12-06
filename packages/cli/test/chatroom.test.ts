@@ -5,7 +5,7 @@ import { chatroomCommand } from "../src/commands/chatroom.js";
 import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
-import { ulid } from "ulid";
+import { factory, ulid } from "ulid";
 
 function mockLifecycleDeps(): LifecycleDeps {
   return {
@@ -354,6 +354,34 @@ describe("Chatroom CLI", () => {
     expect(output).toContain("hello");
   });
 
+  it("includes a new message in the default cursor's millisecond regardless of its random suffix", async () => {
+    vi.useFakeTimers();
+    const now = Date.parse("2026-12-05T00:00:00Z");
+    vi.setSystemTime(now);
+    const id = factory(() => 0)(now);
+    const older = { ...chatMessages[0]!, id: factory(() => 0.999999)(now - 1), body: "old message" };
+    const arriving = { ...chatMessages[0]!, id, body: "same millisecond" };
+    const get = vi.spyOn(DaemonClient.prototype, "get")
+      .mockResolvedValueOnce({ status: 200, data: rigSummary })
+      .mockImplementation(async (url) => {
+        const after = new URL(url, "http://localhost").searchParams.get("after") ?? "";
+        return { status: 200, data: [older, arriving].filter((message) => message.id > after) } as never;
+      });
+    try {
+      const run = captureLogs(() => makeCmd().parseAsync([
+        "node", "rig", "chatroom", "wait", "my-rig", "--timeout", "1",
+      ]));
+      await vi.advanceTimersByTimeAsync(1000);
+      const { logs, exitCode } = await run;
+      expect(logs.join("\n")).toContain("[alice] same millisecond");
+      expect(logs.join("\n")).not.toContain("old message");
+      expect(exitCode).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      get.mockRestore();
+    }
+  });
+
   it.each(["headers", "body"] as const)("chatroom wait cancels late %s instead of printing a message after its deadline", async (stage) => {
     historyDelayMs = 600;
     historyDelayStage = stage;
@@ -516,7 +544,7 @@ describe("Chatroom CLI", () => {
   });
 
   it("chatroom wait without --after does not return existing room traffic", async () => {
-    // No --after: bootstrap ULID is generated at wait-start time (> all existing fixture IDs).
+    // No --after: the wait-start boundary sorts after all existing fixture IDs.
     // Since no new messages arrive after that, wait should timeout.
     const { exitCode, logs } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "chatroom", "wait", "my-rig", "--timeout", "1"]);

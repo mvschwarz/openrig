@@ -60,8 +60,8 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
         const target = reach.ok ? reach : reach.open!;
         let socket: ClientSocket;
         try {
-          socket = openClientSocket(wantsGeometry ? `${target.socketUrl}?geometry=1` : target.socketUrl,
-            target.token ? { Authorization: `Bearer ${target.token}` } : {});
+          socket = (deps.openSocket ?? openClientSocket)(wantsGeometry ? `${target.socketUrl}?geometry=1` : target.socketUrl,
+            { ...(target.token ? { Authorization: `Bearer ${target.token}` } : {}), ...(target.headers ?? {}) });
         } catch {
           console.warn(`[terminal] ${session} on ${hostId}: invalid-entry. The terminal socket for that machine couldn't be opened from its registry entry.`);
           settle(REMOTE_TERMINAL_CLOSE["invalid-entry"], "invalid-entry");
@@ -120,17 +120,20 @@ export function terminalAuthMiddleware(opts: { bearerToken: string | null }) {
   };
 }
 
+/** Registers the terminal route. Returns its shutdown cleanup: once the daemon's WebSocket clients are closed, it awaits
+ *  every broker's teardown (a pipe still opening, a viewer's detach still finishing), and no new terminal starts. */
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: Parameters<typeof import("@hono/node-ws").createNodeWebSocket>[0] extends { app: infer _A } ? never : never,
   opts: { bearerToken: string | null; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number },
-): void;
+): () => Promise<void>;
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: (createHandler: (c: unknown) => unknown) => unknown,
   opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number },
-): void {
+): () => Promise<void> {
   const terminalAuth = terminalAuthMiddleware(opts);
+  let shuttingDown = false;
 
   // One daemon-owned broker registry shared across every WebSocket connection,
   // created lazily from the first connection's tmux adapter (a daemon
@@ -162,6 +165,7 @@ export function registerTerminalWs(
           loadRegistry: c.get("hostRegistryLoader") as RemoteTerminalDeps["loadRegistry"],
           fetchImpl: c.get("remoteFetchImpl") as typeof fetch | undefined,
           openTimeoutMs: opts.remoteOpenTimeoutMs,
+          openSocket: c.get("remoteSocketImpl") as RemoteTerminalDeps["openSocket"],
         });
       }
       let broker: TerminalSessionBroker | null = null;
@@ -208,6 +212,7 @@ export function registerTerminalWs(
 
       return {
         async onOpen(_evt: unknown, ws: { send(data: string | Uint8Array): void; close(code: number, reason: string): void }) {
+          if (shuttingDown) { closed = true; ws.close(1001, "daemon shutting down"); return; }
           const tmux = c.get("tmuxAdapter") as TmuxAdapter | undefined;
           if (!tmux) { ws.close(1011, "tmux adapter unavailable"); return; }
           // Adapt the WebSocket to a broker subscriber. The broker owns the pipe,
@@ -277,4 +282,9 @@ export function registerTerminalWs(
       };
     }),
   );
+
+  return async () => {
+    shuttingDown = true;
+    await registry?.dispose();
+  };
 }

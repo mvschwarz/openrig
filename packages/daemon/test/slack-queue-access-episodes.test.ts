@@ -1,11 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const registry = {
   ok: true as const,
@@ -52,8 +50,7 @@ describe("queue-access owner-notification episodes", () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     ensureNotificationColumns(db);
     const bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { loadHumanRegistry: () => registry } as never);

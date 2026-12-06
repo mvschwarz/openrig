@@ -9,8 +9,6 @@ import { Hono } from "hono";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { queueRoutes } from "../src/routes/queue.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository, QueueRepositoryError } from "../src/domain/queue-repository.js";
@@ -20,6 +18,7 @@ import { readWaitingView } from "../src/domain/queue-waiting.js";
 import { diagnoseSeatParked, type ParkedQueryDeps } from "../src/domain/parked-query.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { PersistedEvent } from "../src/domain/types.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const OWNER = "worker@rig";
 const SEAT = { seatNodeId: "node-1", sessionName: OWNER };
@@ -41,8 +40,7 @@ describe("#1933: clear a held row's own park-generated timer while it stays held
   let events: PersistedEvent[];
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus);
     repo.attachOutbox(new OutboxHandler(db));
