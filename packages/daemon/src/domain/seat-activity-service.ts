@@ -268,10 +268,11 @@ export class SeatActivityService {
           // Suppress a Codex window_activity bump when a post-write capture proves the pane text did not change,
           // or—while an already-idle seat awaits its next structural capture—hold idle briefly so periodic no-op
           // PTY redraws (e.g. background rate-limit refreshes) never flash a false "working" tick before confirmation.
+          const unconfirmedHoldMs = Math.min(2_000, Math.max(0, silenceWindowSeconds * 1000 - 1_000));
           const noopRedraw = unchangedQualified && (
             Math.floor(unchangedStartMs / 1000) > lastActivityEpochSeconds
             || (seat.arbitrated.activity === "idle-at-prompt"
-              && writeAgeMs >= -1_000 && writeAgeMs < Math.max(2_000, this.pollIntervalMs + 1_000))
+              && writeAgeMs >= -1_000 && writeAgeMs < unconfirmedHoldMs)
           );
           codexIdleSuppressesMotion = idleConfirmed || noopRedraw;
         }

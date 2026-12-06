@@ -240,6 +240,48 @@ describe("Codex idle no-op PTY redraws never flip the activity oracle to working
     expect(h.state().activity).toBe("working");
   });
 
+  it("preserves motion fallback at a 2000ms sampling cadence when structural capture stops", async () => {
+    let time = Date.parse("2026-12-04T07:50:00.200Z");
+    const pane = { id: "%10", pid: 9040 };
+    let windowActivitySec = Math.floor(time / 1000) - 60;
+    const session = "worker@fixture";
+    const node = "node-codex-2s";
+    const structural = new SeatStructuralActivityService(
+      { capturePaneContent: async () => COMPLETED_NO_WARNINGS } as never,
+      () => new Date(time),
+    );
+    const oracle = new SeatActivityService({
+      tmux: { readPaneLastActivity: async () => windowActivitySec },
+      defaultWindowSeconds: 3,
+      pollIntervalMs: 2000,
+      now: () => new Date(time),
+      structuralActivity: structural,
+    } as never);
+    oracle.declareRungInventory({ seatNodeId: node, sessionName: session }, CODEX_ACTIVITY_RUNG_INVENTORY);
+    oracle.recordCodexOccupant(node, { paneId: pane.id, pid: pane.pid });
+    const capture = () => structural.pollSeat(
+      session,
+      new Map([[session, { text: COMPLETED_NO_WARNINGS, capturedAt: new Date(time + 50), pane }]]),
+      "codex",
+      null,
+      new Date(time),
+    );
+    await capture();
+    time += 1000;
+    await oracle.pollSeat(session);
+    await capture();
+    expect(oracle.getSeatState(node)!.activity).toBe("idle-at-prompt");
+
+    // Structural capture stops; real output arrives at +2.1s, sampled at +2.2s and +4.2s.
+    time += 2000;
+    windowActivitySec = Math.floor((time - 100) / 1000);
+    await oracle.pollSeat(session);
+    expect(oracle.getSeatState(node)!.activity).toBe("idle-at-prompt");
+    time += 2000;
+    await oracle.pollSeat(session);
+    expect(oracle.getSeatState(node)!.activity).toBe("working");
+  });
+
   it("does not carry unchanged-pane proof across a pane process restart", async () => {
     const h = makeCodexHarness(WARNING_ABOVE_IDLE_PROMPT);
     await h.capture();

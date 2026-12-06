@@ -24,11 +24,38 @@ export interface CodexLimitBanner {
 const BANNER_LINE_RE = /^\s*■ You['’]ve hit your usage limit\b/u;
 const RESET_RE = /try again at ([^.!\n]+)/i;
 const RESET_COMPLETE_RE = /try again at [^.!\n]+[.!]/i;
-// Once "try again at …" has begun, a following row continues it only when it holds date/time tokens alone (a wrapped
-// "10th, 2026 9:14 AM."). Anything else is newer output, left for isMostRecent to judge.
-const RESET_TOKEN = "(?:\\d{1,4}(?:st|nd|rd|th)?|\\d{1,2}:\\d{2}(?::\\d{2})?|[AaPp]\\.?[Mm]\\.?|[A-Z]{2,5}"
-  + "|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\\.?)";
-const RESET_CONTINUATION_RE = new RegExp(`^${RESET_TOKEN},?(?:\\s+${RESET_TOKEN},?)*\\s*[.!]?$`);
+
+// Per-token date/time check (no cross-token regex backtracking). Matches wrapped continuations like
+// "10th, 2026 9:14 AM." or "10th, 2026 9:14 AM UTC." while rejecting prose or short replies like "OK.".
+const RESET_TIMEZONE_RE = /^(?:UTC|GMT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|CET|CEST|BST|IST|JST|AEST|AEDT|NZST|NZDT|PT|ET|CT|MT)$/;
+const RESET_MONTH_OR_DAY_RE = /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\.?$/i;
+const RESET_PRE_PHRASE_RE = /(?:https?:\/\/|settings\/usage|\bupgrade\b|\bpurchase\b|\bcredits?\b|\bvisit\b|\btry\s+again\b)/i;
+
+function isResetDateTimeToken(raw: string): boolean {
+  const token = raw.endsWith(",") ? raw.slice(0, -1) : raw;
+  if (!token) return false;
+  return /^\d{1,4}(?:st|nd|rd|th)?$/.test(token)
+    || /^\d{1,2}:\d{2}(?::\d{2})?$/.test(token)
+    || /^(?:am|pm|a\.m\.|p\.m\.)$/i.test(token)
+    || RESET_MONTH_OR_DAY_RE.test(token)
+    || RESET_TIMEZONE_RE.test(token);
+}
+
+function isResetContinuationLine(line: string): boolean {
+  const trimmed = line.trim().replace(/[.!]$/, "").trimEnd();
+  if (!trimmed) return false;
+  return trimmed.split(/\s+/).every(isResetDateTimeToken);
+}
+
+function isPreResetBannerContinuation(previousJoined: string, candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  if (RESET_PRE_PHRASE_RE.test(trimmed)) return true;
+  if (/\btry\s+again$/i.test(previousJoined) && /^at\s+\S/i.test(trimmed)) {
+    return isResetContinuationLine(trimmed.replace(/^at\s+/i, ""));
+  }
+  return false;
+}
 
 // Fenced code blocks: banner-shaped text an agent printed is quoted content,
 // not the seat's own state.
@@ -68,8 +95,12 @@ export function detectCodexLimitBanner(paneContent: string): CodexLimitBanner | 
         if (/^\s*$/.test(candidate) || INPUT_LINE_RE.test(candidate) || /^\s*❯(?:\s|$)/.test(candidate)
             || FENCE_RE.test(candidate) || BANNER_LINE_RE.test(candidate)
             || CODEX_TURN_STATUS_PATTERN.test(candidate.trimStart())) break;
-        if (RESET_RE.test(lines.slice(i, j).map((l) => l.trim()).join(" "))
-            && !RESET_CONTINUATION_RE.test(candidate.trim())) break;
+        const previousJoined = lines.slice(i, j).map((l) => l.trim()).join(" ");
+        if (RESET_RE.test(previousJoined)) {
+          if (!isResetContinuationLine(candidate)) break;
+        } else if (!isPreResetBannerContinuation(previousJoined, candidate)) {
+          break;
+        }
         const joined = lines.slice(i, j + 1).map((l) => l.trim()).join(" ");
         if (RESET_COMPLETE_RE.test(joined)) {
           blockEnd = j;

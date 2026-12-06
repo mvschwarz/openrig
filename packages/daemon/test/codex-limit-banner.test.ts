@@ -237,6 +237,38 @@ describe("detectCodexLimitBanner", () => {
     expect(detectCodexLimitBanner(pane)).toMatchObject({ resetText: "Dec 10th, 2026 9:14 AM" });
   });
 
+  it("rejects short uppercase replies and pathological token runs after an unterminated reset", () => {
+    const okReply = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      "OK.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(okReply)).toBeNull();
+
+    // Must stay linear-time (no regex backtracking) on repeated meridiem tokens with an invalid suffix.
+    const started = performance.now();
+    const pathological = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      `${"AM ".repeat(30)}?`,
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pathological)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+
+  it("does not consume unrelated pre-reset reply lines before a later 'try again'", () => {
+    const pane = [
+      "■ You've hit your usage limit.",
+      "Some reply",
+      "try again",
+      "at 5 PM.",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toBeNull();
+  });
+
   it("ignores a one-line banner whose next line is newer output", () => {
     // The banner line already carries its reset text, so the next line is
     // newer output, not a wrapped continuation.
