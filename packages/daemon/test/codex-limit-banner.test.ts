@@ -216,6 +216,27 @@ describe("detectCodexLimitBanner", () => {
     });
   });
 
+  it("does not take newer output as the continuation of an unterminated reset", () => {
+    // The reset sentence lacks its period, so the next row might wrap it, but that row is a reply, not a date.
+    const pane = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      "Done, I continued and finished the remaining work.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toBeNull();
+  });
+
+  it("still joins a wrapped time continuation after an unterminated reset row", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at Dec",
+      "10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({ resetText: "Dec 10th, 2026 9:14 AM" });
+  });
+
   it("ignores a one-line banner whose next line is newer output", () => {
     // The banner line already carries its reset text, so the next line is
     // newer output, not a wrapped continuation.

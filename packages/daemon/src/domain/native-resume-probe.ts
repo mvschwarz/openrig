@@ -583,7 +583,7 @@ export function assessNativeResumeProbe(
     const legacyTrustPrompt = looksLikeCodexTrustPrompt(paneContent);
     const dismissedLegacyTrustPrompt = paneContent.includes("OpenAI Codex (v")
       || legacyTrustPrompt && input.codexProcessVerified === true
-        && hasCodexCustomModelFooterAfterComposer(paneContent.slice(paneContent.lastIndexOf("Yes, continue")));
+        && hasCodexCustomModelFooterAfterComposer(paneContent.slice(lastLegacyTrustOptionRow(paneContent)));
     if (!currentTrustPrompt && (!legacyTrustPrompt || dismissedLegacyTrustPrompt)
       && looksLikeCodexTui(paneContent, input.codexProcessVerified === true)) {
       return {
@@ -1177,6 +1177,13 @@ function looksLikeCodexTrustPrompt(paneContent: string): boolean {
   // Preserve legacy wording semantics, including scrollback matching.
   return paneContent.includes("Do you trust the contents of this directory?")
     && paneContent.includes("Yes, continue");
+}
+
+/** Where the last legacy trust option row (`› 1. Yes, continue`) starts, or 0 when none is drawn. A draft that merely
+ *  repeats the option text is not the option row, so the composer marker above it stays in view. */
+function lastLegacyTrustOptionRow(paneContent: string): number {
+  const rows = [...paneContent.matchAll(/^[ \t]*(?:[›»][ \t]*)?(?:\d+\.[ \t]+)?Yes, continue\b/gm)];
+  return rows.at(-1)?.index ?? 0;
 }
 
 function isCodexModelFooterLine(line: string): boolean {

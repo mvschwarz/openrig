@@ -406,3 +406,48 @@ describe("SeatStructuralActivityService: what the skip must not hide", () => {
     }
   });
 });
+
+describe("SeatStructuralActivityService: the Codex text cache follows the seat", () => {
+  it("releases a stale seat's captured text, so a later sweep leaves both caches empty", async () => {
+    let t = Date.parse("2026-12-04T07:50:00.400Z");
+    const db = createFullTestDb();
+    const rigRepo = new RigRepository(db);
+    const reg = new SessionRegistry(db);
+    const rig = rigRepo.createRig("r");
+    const node = rigRepo.addNode(rig.id, "dev.s0", { runtime: "codex" });
+    const sess = reg.registerSession(node.id, "s0@r");
+    reg.updateStatus(sess.id, "running");
+    reg.updateBinding(node.id, { tmuxSession: "s0@r", attachmentType: "tmux" });
+    const svc = new SeatStructuralActivityService(mkTmux("› Ask Codex to do anything\n"), () => new Date(t), 20, 5000);
+    const caches = svc as unknown as { latestBySession: Map<string, unknown>; lastCapturedText: Map<string, unknown> };
+
+    await svc.pollAllRunningTmuxSeats(db);
+    expect(caches.latestBySession.has("s0@r")).toBe(true);
+    expect(caches.lastCapturedText.has("s0@r")).toBe(true);
+
+    // The seat ages past the stale window: the read evicts it.
+    t += 5001;
+    expect(svc.getStructuralActivity("s0@r")).toBeNull();
+
+    // The seat stops, and the next sweep finds nothing live.
+    reg.updateStatus(sess.id, "stopped");
+    await svc.pollAllRunningTmuxSeats(db);
+    expect(caches.latestBySession.size).toBe(0);
+    expect(caches.lastCapturedText.size).toBe(0);
+    db.close();
+  });
+
+  it("sweeps captured text by its own keys when the observation was already evicted", async () => {
+    let t = Date.parse("2026-12-04T07:50:00.400Z");
+    const db = createFullTestDb();
+    const svc = new SeatStructuralActivityService(mkTmux("› Ask Codex to do anything\n"), () => new Date(t), 20, 5000);
+    const caches = svc as unknown as { latestBySession: Map<string, unknown>; lastCapturedText: Map<string, unknown> };
+    await svc.pollSeat("gone@r", undefined, "codex");
+    caches.latestBySession.delete("gone@r"); // evicted elsewhere, text left behind
+    expect(caches.lastCapturedText.has("gone@r")).toBe(true);
+    t += 1000;
+    await svc.pollAllRunningTmuxSeats(db);
+    expect(caches.lastCapturedText.size).toBe(0);
+    db.close();
+  });
+});

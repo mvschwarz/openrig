@@ -24,6 +24,11 @@ export interface CodexLimitBanner {
 const BANNER_LINE_RE = /^\s*■ You['’]ve hit your usage limit\b/u;
 const RESET_RE = /try again at ([^.!\n]+)/i;
 const RESET_COMPLETE_RE = /try again at [^.!\n]+[.!]/i;
+// Once "try again at …" has begun, a following row continues it only when it holds date/time tokens alone (a wrapped
+// "10th, 2026 9:14 AM."). Anything else is newer output, left for isMostRecent to judge.
+const RESET_TOKEN = "(?:\\d{1,4}(?:st|nd|rd|th)?|\\d{1,2}:\\d{2}(?::\\d{2})?|[AaPp]\\.?[Mm]\\.?|[A-Z]{2,5}"
+  + "|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\\.?)";
+const RESET_CONTINUATION_RE = new RegExp(`^${RESET_TOKEN},?(?:\\s+${RESET_TOKEN},?)*\\s*[.!]?$`);
 
 // Fenced code blocks: banner-shaped text an agent printed is quoted content,
 // not the seat's own state.
@@ -63,6 +68,8 @@ export function detectCodexLimitBanner(paneContent: string): CodexLimitBanner | 
         if (/^\s*$/.test(candidate) || INPUT_LINE_RE.test(candidate) || /^\s*❯(?:\s|$)/.test(candidate)
             || FENCE_RE.test(candidate) || BANNER_LINE_RE.test(candidate)
             || CODEX_TURN_STATUS_PATTERN.test(candidate.trimStart())) break;
+        if (RESET_RE.test(lines.slice(i, j).map((l) => l.trim()).join(" "))
+            && !RESET_CONTINUATION_RE.test(candidate.trim())) break;
         const joined = lines.slice(i, j + 1).map((l) => l.trim()).join(" ");
         if (RESET_COMPLETE_RE.test(joined)) {
           blockEnd = j;

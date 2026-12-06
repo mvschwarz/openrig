@@ -339,6 +339,18 @@ describe("native resume probe", () => {
         codexProcessVerified: true,
       })).toMatchObject({ status: "resumed", code: "active_runtime" });
     });
+    it("keeps a draft that repeats the trust option text from hiding a live session", () => {
+      const paneContent = [
+        "Do you trust the contents of this directory?",
+        "› 1. Yes, continue",
+        "  2. No, quit",
+        "› Explain Yes, continue",
+        "  Ready · Context 13% used · anthropic/claude-3.5-sonnet         ⚠ 2 warnings · f2 to view",
+      ].join("\n");
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "zsh", paneContent,
+        codexProcessVerified: true,
+      })).toMatchObject({ status: "resumed", code: "active_runtime" });
+    });
     it.each(["›", "»"])("keeps %s menus blocked with the custom footer", (prompt) => {
       for (const [panel, code] of [
         [`${prompt} 1. gpt-8-example\n  2. gpt-8-other`, "model_selection_gate"],

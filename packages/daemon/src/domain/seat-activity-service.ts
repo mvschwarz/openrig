@@ -259,7 +259,9 @@ export class SeatActivityService {
           const idleConfirmed = Number.isFinite(idleStartMs)
             && this.codexFrameQualifies(seat, frame.idleFrame!.captureStartedAt, frame.pane, "if-known")
             && Math.floor(idleStartMs / 1000) > lastActivityEpochSeconds;
-          const unchangedStartMs = frame.codexUnchangedFrame ? Date.parse(frame.codexUnchangedFrame.captureStartedAt) : NaN;
+          // The unchanged proof stands only on a current idle reading; any other frame drops it.
+          const unchangedStartMs = frame.state === "agent_idle" && frame.codexUnchangedFrame
+            ? Date.parse(frame.codexUnchangedFrame.captureStartedAt) : NaN;
           const unchangedQualified = Number.isFinite(unchangedStartMs)
             && this.codexFrameQualifies(seat, frame.codexUnchangedFrame!.captureStartedAt, frame.pane, "if-known");
           const writeAgeMs = observedAt.getTime() - lastActivityEpochSeconds * 1000;

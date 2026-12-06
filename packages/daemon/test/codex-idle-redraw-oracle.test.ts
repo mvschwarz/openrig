@@ -59,6 +59,19 @@ const STREAMING_NO_SPINNER = [
   "  ← for agents · ? for shortcuts",
 ].join("\n");
 
+// The captured 0.167 working frame with its status row (spinner) hidden: output above an empty composer, no completion row.
+const WORKING_SPINNER_HIDDEN = WORKING_SCREEN.split("\n")
+  .filter((row) => !/Working \(|Tip:/.test(row)).join("\n");
+
+// A completed frame drawn by a Codex version OpenRig has not recorded.
+const UNKNOWN_VERSION_IDLE = [
+  "╭──────────────────────────╮",
+  "│ >_ OpenAI Codex (v99.0.0) │",
+  "╰──────────────────────────╯",
+  "",
+  ...COMPLETED_NO_WARNINGS.split("\n"),
+].join("\n");
+
 function makeCodexHarness(initialScreen: string) {
   let time = Date.parse("2026-12-04T07:50:00.200Z");
   let screen = initialScreen;
@@ -115,7 +128,6 @@ describe("Codex idle no-op PTY redraws never flip the activity oracle to working
   it.each([
     ["completed idle prompt without warnings", COMPLETED_NO_WARNINGS],
     ["warning banner above idle prompt", WARNING_ABOVE_IDLE_PROMPT],
-    ["warnings modal after rate-limit error", WARNINGS_MODAL_IDLE],
   ])("keeps %s idle across periodic window_activity bumps with identical pane text", async (_label, idleScreen) => {
     const h = makeCodexHarness(idleScreen);
     // Establish settled idle state (two captures of identical screen).
@@ -136,6 +148,48 @@ describe("Codex idle no-op PTY redraws never flip the activity oracle to working
       expect(h.state().activity).toBe("idle-at-prompt");
     }
     expect(h.state().seq).toBe(seqBefore);
+  });
+
+  // Unchanged text alone is not idle evidence: each of these screens, captured identically while the pane is written to,
+  // keeps reporting working through window motion.
+  async function expectWritesReadWorking(h: ReturnType<typeof makeCodexHarness>) {
+    for (let i = 0; i < 3; i++) {
+      h.advance(1000);
+      h.bumpWindowActivity();
+      await h.oracle.pollSeat(h.session);
+      await h.capture();
+      expect(h.structural.getStructuralActivity(h.session)?.codexUnchangedFrame).toBeUndefined();
+      await h.tickActivityFirst();
+      expect(h.state().activity).toBe("working");
+    }
+  }
+
+  it("keeps repeated captures of an unrecognized Codex version reporting working while it writes", async () => {
+    const h = makeCodexHarness(UNKNOWN_VERSION_IDLE);
+    await h.capture();
+    await h.tickActivityFirst();
+    expect(h.structural.getStructuralActivity(h.session)?.reason).toBe("unrecognized_client_version");
+    await expectWritesReadWorking(h);
+  });
+
+  it("keeps unfinished output with the spinner hidden reporting working while it writes, after an idle period", async () => {
+    const h = makeCodexHarness(COMPLETED_NO_WARNINGS);
+    await h.capture();
+    await h.tickActivityFirst();
+    expect(h.state().activity).toBe("idle-at-prompt");
+    // The idle evidence goes away: the frame now shows output above the composer with no completion row.
+    h.setScreen(WORKING_SPINNER_HIDDEN);
+    await h.capture();
+    await expectWritesReadWorking(h);
+  });
+
+  it("lets an unrecognized Warnings modal fall back to window motion", async () => {
+    // OpenRig does not recognize the Warnings modal as idle, so unchanged captures of it prove nothing.
+    const h = makeCodexHarness(WARNINGS_MODAL_IDLE);
+    await h.capture();
+    await h.tickActivityFirst();
+    expect(h.structural.getStructuralActivity(h.session)?.state).toBe("unknown");
+    await expectWritesReadWorking(h);
   });
 
   it("still flips to working promptly when real Codex work starts after an idle period", async () => {
