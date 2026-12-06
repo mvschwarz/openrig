@@ -63,7 +63,7 @@ handoff first; new rules apply only from the next Codex session. Keep the permis
    itself; an older Codex, such as 0.162.1, still holds it until their next message, so offer the upgrade with it. Ask it in your reply and end your turn: not with a question
    tool, and not as the approval of an install command. Because that ends your turn, relay any seat prompts that came in
    meanwhile first, in the same reply, and put the offer last, as its own question: in Codex, that's the one exception
-   to a message of its own, so they don't wait for the person's next message.
+   to a message of its own with no other choice in it, so they don't wait for the person's next message.
 6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3). Bring the team's
    prompts here for the person to answer: never send them to attach to a seat's terminal, and never type raw tmux keys
    into a seat (principle 4).
@@ -294,7 +294,7 @@ commands; if the two ever differ, this step is right.
     question in your reply and end your turn, not with a question tool or as
     the approval of an install command. Because that ends your turn, relay any seat prompts that arrived meanwhile
     first, in the same reply, and put the offer last, as its own question: in Codex, that's the one exception to a
-    message of its own, so they don't wait for the person's next message. A bare yes to that reply isn't a yes to the
+    message of its own with no other choice in it, so they don't wait for the person's next message. A bare yes to that reply isn't a yes to the
     plugin: ask it once more, alone. Their answer doesn't hold up the work: the goal is already with the team, and
     the wait keeps running either way. If they chose the operator's pane or to talk later, nothing was handed over
     here: make this offer when they first hand work over through you, not with a task made up to reach it. Tell the

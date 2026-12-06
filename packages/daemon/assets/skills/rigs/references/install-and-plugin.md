@@ -33,14 +33,17 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   in a list of optional extras, and not together with joining, registering or the operator's questions.** If a
   question you've already put to the person is open then, wait for their reply and relay it; then make the offer your
   very next message, alone, ahead of any seat prompts that came in meanwhile, which you relay right after it. Outside Codex, never ask it before that handover. In Codex it comes earlier, with the shared config writes before
-  Codex seats start, and at this point only if that moment passed without it (**Codex** below). Never ask it in the
-  same dialog as any other choice. A message that lists several choices,
-  numbered or not, counts as one dialog, so the offer is the only choice in its message. If your app asks with a choice
+  Codex seats start, and at this point only if that moment passed without it (**Codex** below). Outside Codex, never
+  ask it in the same dialog as any other choice: a message that lists several choices, numbered or not, counts as one
+  dialog, so the offer is the only choice in its message. In Codex it shares a message at two points only: after the
+  launch question, with the config writes ([writes-and-scope.md](writes-and-scope.md)), and last in a reply that relays
+  seat prompts (below). At both it's its own question, and only a reply that clearly answers it counts. If your app asks with a choice
   dialog, give it a dialog of its own and list installing it first, since a dialog marks its first option; the person
   can still say no.
   **In Codex, ask it in your reply as one plain question, and end your turn to wait.** Because that ends your turn,
   relay any seat prompts that came in meanwhile first, in the same reply, and put the offer last, as its own question:
-  that's the one exception to a message of its own, so they don't wait for the person's next message. A bare yes to
+  that's the exception here to a message of its own with no other choice in it, so they don't wait for the person's
+  next message. A bare yes to
   that reply isn't a yes to the plugin: ask it once more, alone. Don't use a question tool for it:
   Codex can keep that question in a list of pending questions the person may never open (seen with Codex 0.171). And
   don't let an approval prompt stand in for it: approving the install command isn't their answer to the offer, so run
@@ -134,10 +137,13 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     - **No plugin command:** if `codex plugin --help` has no such command, this Codex can't take the plugin. Say so, and
       check at each turn.
     - **A source conflict:** if Codex answers `marketplace 'openrig-app' is already added from a different source`, an
-      earlier install added it from another folder (the `openrig` one, say) and nothing changed. Tell them, and ask which
-      to use before changing anything. To keep theirs, run only `codex plugin add openrig@openrig-app`. To use this
-      install's folder, run `codex plugin marketplace remove openrig-app` (it leaves the plugin's entry in place), then
-      both commands again.
+      earlier install added it from another folder (the `openrig` one, say) and nothing changed. Read that folder in
+      `[marketplaces.openrig-app]` of the same config, tell them, and ask which to use before changing anything. If it's
+      an `openrig` folder rather than `openrig-codex`, say first that Codex reads that folder's root `plugin.json` and
+      runs no hooks from it (the plugin's README says so for Codex 0.171), so the team's questions won't come in by
+      themselves. To keep theirs, run only `codex plugin add openrig@openrig-app`; kept from an `openrig` folder, check
+      at each turn and don't say the hooks will run. To use this install's folder, run `codex plugin marketplace remove
+      openrig-app` (it leaves the plugin's entry in place), then both commands again.
     - **Versions:** these commands and `codex resume <id>` behave the same in Codex 0.162.1, 0.171.0 and 0.174.0.
 
     Codex runs hooks outside its sandbox. So when it next starts this conversation, it shows "Hooks need review" for the
