@@ -181,6 +181,35 @@ function shellCantRunTokenStep(shell: string): string {
   return `the seat's pane shell is ${shell === "fish" ? "fish" : "Nushell"}, which can't run the token step`;
 }
 
+/** Why a launch's session isn't proven this seat's: the check that stopped it, for a Claude launch that then leaves its token step out. */
+const notProvenSeat = (why: string): string => `${why}, so the pane wasn't proven to be this seat's`;
+
+/** The OpenRig identity a seat launch reads from the tmux session's environment, or why it doesn't prove the session is
+ *  `nodeId`'s: unset keys or another node's id, in words that carry no value read from the session. A failed read throws. */
+async function readSeatSessionIdentity(tmux: Pick<TmuxAdapter, "getSessionEnv">, session: string, nodeId: string | undefined):
+  Promise<{ identity: Record<string, string | undefined> } | { problem: string }> {
+  const identity: Record<string, string | undefined> = {};
+  for (const key of ["OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "OPENRIG_RUNTIME", "OPENRIG_OCCUPANT_GENERATION"]) {
+    identity[key] = await tmux.getSessionEnv(session, key);
+  }
+  if (!identity.OPENRIG_NODE_ID || !identity.OPENRIG_SESSION_NAME) {
+    return { problem: notProvenSeat("the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset)") };
+  }
+  if (nodeId !== undefined && identity.OPENRIG_NODE_ID !== nodeId) return { problem: notProvenSeat("the tmux session's OPENRIG_NODE_ID names another seat") };
+  return { identity };
+}
+
+/** What one read of `session` finds when it would make a classic Claude launch leave the seat's token step out: the session
+ *  doesn't name the seat. `command` makes the same check, and a kept-pane relaunch doesn't change the session's environment,
+ *  so this can be read before anything is stopped; it's an observation at this read, and the launch checks again. Null when
+ *  the session names the seat, and when it can't be read now (a later read may succeed). */
+export async function claudeTokenStepSessionProblem(tmux: Pick<TmuxAdapter, "getSessionEnv">, session: string, nodeId: string): Promise<string | null> {
+  try {
+    const read = await readSeatSessionIdentity(tmux, session, nodeId);
+    return "problem" in read ? read.problem : null;
+  } catch { return null; }
+}
+
 export class SeatLaunchEnvironment {
   constructor(private readonly tmux: TmuxAdapter,
     private readonly sessionEnv: Readonly<Record<string, string | undefined>>,
@@ -253,30 +282,23 @@ export class SeatLaunchEnvironment {
     let shell = "";
     // Set once the session proves it's this seat's; only then does a failed correction keep the seat's token step.
     let identityProven = false;
-    // Why the session isn't proven this seat's yet: the check that stopped it, for a Claude launch that then leaves its token step out.
-    const unprovenAs = (why: string) => `${why}, so the pane wasn't proven to be this seat's`;
-    let unproven = unprovenAs("the seat's pane shell couldn't be read");
+    // Why the session isn't proven this seat's yet, for a Claude launch that then leaves its token step out.
+    let unproven = notProvenSeat("the seat's pane shell couldn't be read");
     try {
       // Nushell does not expand "$PATH". Keep its pre-existing literal command.
       shell = path.basename(target.launchShell ?? await this.tmux.getPaneCommand(session) ?? "").replace(/^-/, "");
-      unproven = unprovenAs("the tmux session's OpenRig identity couldn't be read");
+      unproven = notProvenSeat("the tmux session's OpenRig identity couldn't be read");
       if (shell === "nu" || shell === "nu.exe" || ((accountHome || clearing || wrapped || target.failClosed) && !["bash", "zsh", "sh", "dash", "ksh", "mksh"].includes(shell))) throw new Error("Non-POSIX pane");
       // Pi keeps its existing command on shells where this PATH expression is not supported.
       if (target.runtime === "pi" && !["bash", "zsh", "sh", "dash", "ksh"].includes(shell)) {
         throw new Error("Unsupported Pi pane shell");
       }
-      const identity: Record<string, string | undefined> = {};
-      for (const key of ["OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "OPENRIG_RUNTIME", "OPENRIG_OCCUPANT_GENERATION"]) {
-        identity[key] = await this.tmux.getSessionEnv(session, key);
+      const read = await readSeatSessionIdentity(this.tmux, session, target.nodeId);
+      if ("problem" in read) {
+        unproven = read.problem;
+        throw new Error("Seat launch requires the session's OpenRig identity for the intended node.");
       }
-      if (!identity.OPENRIG_NODE_ID || !identity.OPENRIG_SESSION_NAME) {
-        unproven = unprovenAs("the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset)");
-        throw new Error("Seat launch requires the session's OpenRig identity.");
-      }
-      if (target.nodeId !== undefined && identity.OPENRIG_NODE_ID !== target.nodeId) {
-        unproven = unprovenAs("the tmux session's OPENRIG_NODE_ID names another seat");
-        throw new Error("Seat launch identity differs from the intended node.");
-      }
+      const identity = read.identity;
       identityProven = true;
       // Handover respawns an existing pane with -e; tmux's session environment
       // still names the predecessor. The caller owns the reserved generation.

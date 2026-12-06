@@ -1,5 +1,5 @@
 import { shellQuote } from "../../adapters/shell-quote.js";
-import { claudeSeatTokenFileProblem, claudeSeatTokenRefProblem, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown, type ClaudeSeatTokenRef } from "../claude-seat-token.js";
+import { claudeSeatTokenFileProblem, claudeSeatTokenRefProblem, claudeSeatTokenStepForecastNotice, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown, type ClaudeSeatTokenRef } from "../claude-seat-token.js";
 import type { ClaudeSwitchView, PrecheckReason, PrecheckResult } from "./provider-types.js";
 import type { ClaudeCredentialPrecedence, ClaudeSeatRelaunch, ProviderPrecheckInput, ProviderSwitchInput, ProviderSwitchResult, SeatSwitchReport } from "./provider-service.js";
 
@@ -19,7 +19,7 @@ type ClaudeCheck =
  *  finds a `CLAUDE_CODE_OAUTH_TOKEN` the seat would still receive, and says it's what the seat will use. Managed settings (a
  *  file, MDM or the server) can't be read; the relaunched seat's /status covers them. */
 export async function checkClaudeSeat(input: ProviderPrecheckInput, seat: ClaudeSeat, precedence: ClaudeCredentialPrecedence | undefined,
-  nextLaunch?: NextLaunch): Promise<ClaudeCheck> {
+  nextLaunch?: NextLaunch, tokenStepProblem?: ClaudeSeatRelaunch["tokenStepProblem"]): Promise<ClaudeCheck> {
   const refuse = (reason: PrecheckReason, message: string, claude?: ClaudeSwitchView): ClaudeCheck =>
     ({ ok: false, verdict: { safe: false, reasons: [reason], message, ...(claude ? { claude } : {}) } });
   if (!precedence) return refuse("rebind_unsupported_for_runtime", "This daemon can't check what would outrank a Claude seat's own token, so it doesn't move Claude seats.");
@@ -42,6 +42,14 @@ export async function checkClaudeSeat(input: ProviderPrecheckInput, seat: Claude
     ? `the CLAUDE_CODE_OAUTH_TOKEN from ${found.instead.map((c) => `${c.source} (${c.remedy})`).join("; ")}` : null;
   const claude: ClaudeSwitchView = { ...(ref?.kind ? { credentialKind: ref.kind } : {}), label: ref?.label ?? STORED_LOGIN, tokenFile: ref?.tokenFile ?? null, checked: found.checked, notChecked: found.notChecked,
     ...(instead ? { instead } : {}) };
+  // A running seat is relaunched in its own pane, whose tmux session the relaunch reads for the seat's identity before it
+  // stages the token step. The takeover doesn't change that session, so a missing or other seat's identity can be seen now,
+  // before the seat's process is ended. It's what this read found, reported only: the switch goes ahead, and the launch
+  // checks again and reports what its token step did.
+  if (seat.running && ref && ref.kind !== "api-key" && tokenStepProblem) {
+    const problem = await tokenStepProblem(input.seat, seat.nodeId);
+    if (problem) claude.warnings = [claudeSeatTokenStepForecastNotice(ref, problem)];
+  }
   if (found.conflicts.length) {
     return refuse("credential_outranks_token", "Claude Code would use these instead, so nothing changed: "
       + `${found.conflicts.map((c) => `${c.name} (${c.source}; ${c.remedy})`).join("; ")}.`, claude);
@@ -95,7 +103,8 @@ export async function switchClaudeSeat(input: ProviderSwitchInput, relaunch: Cla
 
 async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaunch, seat: ClaudeSeat,
   precedence: ClaudeCredentialPrecedence | undefined, touching: () => void): Promise<ProviderSwitchResult> {
-  const checked = await checkClaudeSeat(input, seat, precedence, (rigId, nodeId) => relaunch.nextLaunch(rigId, nodeId));
+  const checked = await checkClaudeSeat(input, seat, precedence, (rigId, nodeId) => relaunch.nextLaunch(rigId, nodeId),
+    relaunch.tokenStepProblem ? (name, nodeId) => relaunch.tokenStepProblem!(name, nodeId) : undefined);
   if (!checked.ok) {
     const { reasons, message } = checked.verdict;
     return { outcome: "failed_safely", reasons: reasons as [string, ...string[]], ...(message ? { message } : {}) };
@@ -174,6 +183,10 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
       message: `Snapshot ${snapshot.snapshotId} ${snapshot.why}, so relaunching ${input.seat} wouldn't resume its conversation. Nothing changed.` };
   }
   const report = reportFor(snapshot.conversation);
+  // Said before the seat's process is ended, and kept when the relaunch doesn't report its own launch: a resumed relaunch's
+  // warnings replace it with what its token step did.
+  const forecast = checked.verdict.claude?.warnings ?? [];
+  if (forecast.length) report.warnings = [...forecast];
   touching();
   relaunch.setTokenRef(nodeId, checked.ref);
   let relaunched: Awaited<ReturnType<ClaudeSeatRelaunch["relaunchInPane"]>>;

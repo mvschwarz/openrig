@@ -54,6 +54,12 @@ async function run(args: string[], deps: StatusDeps): Promise<{ logs: string[]; 
   return { logs, exitCode };
 }
 
+// What the daemon's precheck says, before a running Claude seat is touched, when its pane session can't take its token step.
+const PANE_SESSION_WARNING = "This seat's Claude subscription token (forecast): when this was checked, the tmux session has no OpenRig "
+  + "identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset), so the pane wasn't proven to be this seat's. If that's still so when a "
+  + "relaunch builds its launch, the launch leaves the token step out and Claude starts without the token, on whatever credential it would "
+  + "otherwise receive, which may be another account. The launch checks again and reports what it did; a switch doesn't stop for this.";
+
 describe("rig provider CLI grammar (daemon-backed)", () => {
   let server: http.Server;
   let port: number;
@@ -231,6 +237,8 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
       }
       if (path === "/api/provider/bindings") return send(200, { bindings: FOUR_BLOCK.bindings });
       if (path === "/api/provider/signals") return send(200, { signals: FOUR_BLOCK.signals });
+      if (path === "/api/provider/precheck" && (req.url ?? "").includes("toAccount=forecast")) return send(200, { safe: true,
+        claude: { label: "forecast", tokenFile: "/synthetic/work.token", checked: [], notChecked: [], warnings: [PANE_SESSION_WARNING] } });
       if (path === "/api/provider/precheck") return send(200, { safe: false, reasons: ["target_needs_reauth"] });
       if (path === "/api/provider/switch") {
         if (body.includes("bad")) return send(400, { error: "invalid target account" });
@@ -272,6 +280,13 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(JSON.parse(logs.join("\n"))).toEqual({ safe: false, reasons: ["target_needs_reauth"] });
     // an unsafe precheck exits nonzero so scripts can gate.
     expect(exitCode).toBe(1);
+  });
+
+  it("precheck prints a Claude seat's warning, found before anything is touched, under its safe verdict", async () => {
+    const { logs, exitCode } = await run(["precheck", "--seat", "dev-a@rig", "--to-account", "forecast", "--token-file", "/synthetic/work.token"], runningDeps(port));
+    expect(logs).toContain("SAFE");
+    expect(logs).toContain(`warning: ${PANE_SESSION_WARNING}`);
+    expect(exitCode).toBeFalsy();
   });
 
   it("switch POSTs seat/to-account and --json emits the outcome", async () => {

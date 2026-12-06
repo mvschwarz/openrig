@@ -123,6 +123,10 @@ export interface ClaudeSeatRelaunch {
   /** The running Claude's `--effort` (null: launched without one) beside the effort its relaunch would launch with, and
    *  whether that one is the seat's own explicit choice (`rig seat set-effort`). null when the running process can't be read. */
   effortChange?(nodeId: string, pane: string): Promise<{ running: string | null; relaunch: string | null; relaunchIsSeatChoice: boolean } | null>;
+  /** What one read of this running seat's tmux session found, before anything is touched, when it would leave a relaunch's
+   *  token step out: no OpenRig identity, or another seat's. An observation at that read; the relaunch's launch checks again.
+   *  Null when the session names the seat, or when it can't be read now. */
+  tokenStepProblem?(seat: string, nodeId: string): Promise<string | null>;
   /** Relaunch only this seat from that snapshot in its own pane: its process ends in place, the pane and its scrollback stay,
    *  and restore resumes the conversation there. `effect: "none"` when it was refused before anything stopped. `effort`:
    *  launch with it in place of the seat's saved effort (the running process's own, kept by a switch), unless the seat

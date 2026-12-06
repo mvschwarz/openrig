@@ -16,6 +16,7 @@ import type { SessionRegistry } from "../domain/session-registry.js";
 import { resolveActiveSnapshotSession } from "../domain/active-occupant.js";
 import { followCurrentSeatSession } from "../domain/rehydrate-eligibility.js";
 import { readClaudeSeatTokenRef } from "../domain/claude-seat-token.js";
+import { claudeTokenStepSessionProblem } from "../domain/seat-launch-environment.js";
 import type { EventBus } from "../domain/event-bus.js";
 import { processArgv, verifyClaudePaneRuntime, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { emittedEffortFromArgv, readSeatEffort, type LaunchEffortSelection } from "../domain/seat-effort.js";
@@ -199,6 +200,13 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
     exclusive: (nodeId, fn) => {
       const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
       return guard ? guard.lifecycle([nodeId], fn) : fn();
+    },
+    tokenStepProblem: async (seat, nodeId) => {
+      const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
+      if (!tmux) return null;
+      // The session the relaunch's launch reads: the seat's bound one, which is its own name.
+      const bound = rigRepo.db.prepare("SELECT tmux_session FROM bindings WHERE node_id = ?").get(nodeId) as { tmux_session: string | null } | undefined;
+      return claudeTokenStepSessionProblem(tmux, bound?.tmux_session ?? seat, nodeId);
     },
     relaunchInPane: async (rigId, logicalId, snapshotId, relaunchOpts) => {
       const restore = c.get("restoreOrchestrator" as never) as RestoreOrchestrator | undefined;

@@ -93,6 +93,15 @@ export function claudeSeatTokenFallbackNotice(ref: ClaudeSeatTokenRef, problem: 
     + "seat's env:), which may be another account. Fix the file, or choose another with rig provider switch --seat.";
 }
 
+/** What a switch says, before it relaunches a running seat, about what one read of the seat's tmux session found: an
+ *  observation at that read, never a guarantee. The relaunch still goes ahead, and its launch checks again and reports what
+ *  its token step did. Worded apart from the fallback notice, which reports a launch that already happened. */
+export function claudeSeatTokenStepForecastNotice(ref: ClaudeSeatTokenRef, problem: string): string {
+  return `This seat's Claude subscription token (${ref.label}): when this was checked, ${problem}. If that's still so when a relaunch `
+    + "builds its launch, the launch leaves the token step out and Claude starts without the token, on whatever credential it would "
+    + "otherwise receive, which may be another account. The launch checks again and reports what it did; a switch doesn't stop for this.";
+}
+
 /** Why the token step fell back as Claude started: the file couldn't be read, or held nothing once its trailing newlines
  *  were dropped (the shell's command substitution drops them). */
 export function claudeSeatTokenStartProblem(ref: ClaudeSeatTokenRef): string {

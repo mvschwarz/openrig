@@ -10,7 +10,7 @@ import Database from "better-sqlite3";
 import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { claudeSeatTokenFallbackNotice, claudeSeatTokenStep, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown } from "../src/domain/claude-seat-token.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
-import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { claudeTokenStepSessionProblem, SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import { TmuxAdapter, type TmuxFileOps } from "../src/adapters/tmux.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -573,6 +573,18 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
       }
       expect(warn.mock.calls.flat().join("\n")).not.toContain(leak);
     } finally { warn.mockRestore(); }
+  });
+
+  it("the session check a switch reads before it relaunches a seat gives the launch's own reason, and nothing it can't know yet", async () => {
+    const sessionWith = (identity: Record<string, string>) => ({ getSessionEnv: async (_session: string, key: string) => identity[key] });
+    const leak = "session-value-not-for-the-report";
+    expect(await claudeTokenStepSessionProblem(sessionWith({}), "seat@rig", "node"))
+      .toBe("the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset), so the pane wasn't proven to be this seat's");
+    expect(await claudeTokenStepSessionProblem(sessionWith({ OPENRIG_NODE_ID: leak, OPENRIG_SESSION_NAME: "seat@rig" }), "seat@rig", "node"))
+      .toBe("the tmux session's OPENRIG_NODE_ID names another seat, so the pane wasn't proven to be this seat's");
+    expect(await claudeTokenStepSessionProblem(sessionWith({ OPENRIG_NODE_ID: "node", OPENRIG_SESSION_NAME: "seat@rig" }), "seat@rig", "node")).toBeNull();
+    // A read that fails now may succeed at the launch: nothing is said.
+    expect(await claudeTokenStepSessionProblem({ getSessionEnv: async () => { throw new Error(leak); } }, "seat@rig", "node")).toBeNull();
   });
 
   it("a resume in a pane whose session doesn't name this seat says so in its not-applied warning", async () => {
