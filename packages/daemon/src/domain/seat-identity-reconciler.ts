@@ -264,8 +264,10 @@ export class SeatIdentityReconciler {
     });
   }
 
-  /** Awaited pane reads cannot publish a verdict for a superseded selection. */
+  /** Awaited pane reads cannot publish a verdict for a superseded selection. A Codex verdict also rests on the stored
+   *  conversation and its rotation (a /clear during the sweep changes them), so those must still be what it read. */
   private selectionIsCurrent(seat: RunningSeatRow): boolean {
+    const codexEvidence = seat.runtime === "codex";
     return Boolean(this.db.prepare(`
       SELECT 1 FROM nodes n JOIN sessions s ON s.node_id = n.id
       LEFT JOIN bindings b ON b.node_id = n.id
@@ -273,7 +275,9 @@ export class SeatIdentityReconciler {
         AND s.id = (SELECT id FROM sessions WHERE node_id = n.id ORDER BY id DESC LIMIT 1)
         AND n.runtime IS ? AND b.tmux_session IS ? AND b.tmux_pane IS ?
         AND COALESCE(b.attachment_type, 'tmux') = 'tmux'
-    `).get(seat.node_id, seat.session_id, seat.session_name, seat.runtime, seat.binding_session, seat.tmux_pane));
+        AND (? = 0 OR (s.resume_token IS ? AND s.resume_rotated_from IS ? AND s.resume_rotated_process IS ?))
+    `).get(seat.node_id, seat.session_id, seat.session_name, seat.runtime, seat.binding_session, seat.tmux_pane,
+      codexEvidence ? 1 : 0, seat.resume_token ?? null, seat.resume_rotated_from ?? null, seat.resume_rotated_process ?? null));
   }
 
   /** Nodes whose latest session `rig unclaim` released (detached, origin claimed). Unclaim leaves the process running,

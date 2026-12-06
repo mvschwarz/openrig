@@ -227,6 +227,19 @@ describe("A3 Claude shell sampling", () => {
     expect(f.verdict()?.verdict).toBe(verdict);
   });
 
+  it("does not publish a verdict for the old conversation when a second /clear lands during the sweep", async () => {
+    const f = fixture("codex", "codex");
+    f.db.prepare("UPDATE sessions SET resume_token = 'later-token', resume_provenance = 'hook', resume_rotated_from = 'saved-token', resume_rotated_process = ?")
+      .run(JSON.stringify({ pid: 11, startedAt: "start" }));
+    let calls = 0;
+    f.listProcesses.mockImplementation(async () => {
+      if (++calls === 2) f.db.prepare("UPDATE sessions SET resume_token = 'third-token', resume_rotated_from = NULL, resume_rotated_process = NULL").run();
+      return f.rows();
+    });
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).not.toBe("verified");
+  });
+
   it.each([null, [], ["codex", "resume", "saved-token", "bad\0argument"]])(
     "does not mark a Codex identity verified from an opaque argv: %j", async argv => {
       const f = fixture("codex", "codex");
