@@ -33,6 +33,8 @@ export async function startWindowsDaemonControl(home: string, shutdown: (request
       if (!input.includes("\n")) return;
       let request: any;
       try { request = JSON.parse(input); } catch { socket.destroy(); return; }
+      // Any JSON that isn't an object (`null`, a number, an array) is refused here, not thrown on in this callback.
+      if (request === null || typeof request !== "object" || Array.isArray(request)) { socket.destroy(); return; }
       const state = read(path.join(home, "daemon.json"));
       const token = typeof request.token === "string" ? Buffer.from(request.token) : Buffer.alloc(0);
       const expected = Buffer.from(record.token);
