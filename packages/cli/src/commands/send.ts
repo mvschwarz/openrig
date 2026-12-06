@@ -449,7 +449,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       // A message from a file or stdin takes the text argument's place (the first positional with --to/--pod/--rig),
       // so the shell never parses it.
       if (opts.textFile !== undefined) {
-        const fileText = await readMessageFile(opts.textFile, isFanOut ? session : text);
+        const fileText = await readMessageFile(opts.textFile, isFanOut ? session : text, undefined, Boolean(opts.json));
         if (fileText === undefined) return;
         if (isFanOut) session = fileText; else text = fileText;
       }
@@ -914,9 +914,9 @@ async function runCrossHostSend(
     return;
   }
 
-  // Reconstruct argv for the remote `rig send` invocation. Order is positional
-  // first so the remote Commander parses it the same way local does.
-  const argv: string[] = ["rig", "send", session, text];
+  // Reconstruct argv for the remote `rig send` invocation: every option first, then `--` and the two positionals, so a
+  // message that starts with `--` (a --text-file message can) reaches the remote as the message, never as an option.
+  const argv: string[] = ["rig", "send"];
   if (opts.verify) argv.push("--verify");
   if (opts.force) argv.push("--force");
   if (opts.waitForIdle !== undefined) argv.push("--wait-for-idle", opts.waitForIdle);
@@ -945,6 +945,7 @@ async function runCrossHostSend(
       : originSender;
   if (originTriple) argv.push("--from", originTriple);
   if (opts.json) argv.push("--json");
+  argv.push("--", session, text);
 
   // A2 (P23): ADDITIVELY set OPENRIG_SESSION_NAME=<origin triple> on the remote command line so the
   // remote's rig derives the ORIGIN identity from its env (the shipped derivation path), not its own

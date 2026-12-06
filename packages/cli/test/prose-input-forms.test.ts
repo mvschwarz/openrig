@@ -359,6 +359,24 @@ describe("message verbs: --text-file and --body-file", () => {
     expect(Object.values(posts.find((p) => p.path === "/api/transport/broadcast")!.body)).toContain(SENTINEL);
   });
 
+  it("under --json a prose refusal is the shared error object on stdout, for stream emit, send and broadcast", async () => {
+    const posts: Post[] = [];
+    const parse = (out: { stdout: string }) => JSON.parse(out.stdout.trim()) as { ok: boolean; error: { code: string; message: string } };
+    const emit = await run(streamCommand(stubDeps(posts) as unknown as StreamDeps), ["stream", "emit", "--source", "dev-x@rig", "--json"]);
+    expect(emit.exit).toBe(1);
+    expect(parse(emit)).toMatchObject({ ok: false, error: { code: "body_required", message: expect.stringContaining("Neither --body nor --body-file") } });
+    expect(emit.stderr).toBe("");
+    const send = await run(sendCommand(stubDeps(posts)), ["send", "dev-y@rig", "argument text", "--text-file", sentinelFile(), "--json"]);
+    expect(send.exit).toBe(1);
+    expect(parse(send)).toMatchObject({ ok: false, error: { code: "prose_input_refused", message: expect.stringContaining("Both a message argument and --text-file") } });
+    expect(send.stderr).toBe("");
+    const broadcast = await run(broadcastCommand(stubDeps(posts)), ["broadcast", "--rig", "r", "--text-file", "/no/such/prose.md", "--json"]);
+    expect(broadcast.exit).toBe(1);
+    expect(parse(broadcast)).toMatchObject({ ok: false, error: { code: "prose_input_refused", message: expect.stringContaining("does not exist") } });
+    expect(broadcast.stderr).toBe("");
+    expect(posts).toEqual([]);
+  });
+
   it("rig stream emit --body-file sends the exact body; it needs --body or --body-file, not both", async () => {
     const posts: Post[] = [];
     const deps = stubDeps(posts, { streamItemId: "s1" }) as unknown as StreamDeps;

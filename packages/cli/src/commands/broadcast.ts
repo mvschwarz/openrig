@@ -80,7 +80,7 @@ broadcast can duplicate the message.`)
       // must never be sugar-parsed), so the §4 sugar does not apply here.
       opts.host = resolveEffectiveHost(opts.host);
       if (opts.textFile !== undefined) {
-        const fileText = await readMessageFile(opts.textFile, text);
+        const fileText = await readMessageFile(opts.textFile, text, undefined, Boolean(opts.json));
         if (fileText === undefined) return;
         text = fileText;
       }

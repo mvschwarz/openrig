@@ -16,7 +16,7 @@ export interface ProseFlags {
   consequence?: string;
 }
 
-export type ProseInputError = Error & { fact: string; consequence: string; action: string };
+export type ProseInputError = Error & { fact: string; consequence: string; action: string; code?: string };
 
 const DEFAULT_CONSEQUENCE = "The command did not run; the daemon was not contacted.";
 
@@ -98,28 +98,36 @@ export async function resolveProseInput(
   }
 }
 
-/** Prints a refused prose input as the queue commands do (fact, consequence, action) and sets a failing exit code. */
-export function reportProseInputError(err: unknown): void {
+/** Prints a refused prose input as the queue commands do (fact, consequence, action) and sets a failing exit code. Under
+ *  `--json` it is the shared CLI error object on stdout instead, `{ ok: false, error: { code, message, ... } }`, so a JSON
+ *  reader gets a parseable refusal. */
+export function reportProseInputError(err: unknown, json = false): void {
   const e = err as Partial<ProseInputError> & Error;
-  process.stderr.write(`Error: ${e.fact ?? e.message}\n${e.consequence ?? ""}\n${e.action ?? ""}\n`);
+  if (json) {
+    console.log(JSON.stringify({ ok: false, error: { code: e.code ?? "prose_input_refused", message: e.fact ?? e.message,
+      consequence: e.consequence ?? "", action: e.action ?? "" } }));
+  } else {
+    process.stderr.write(`Error: ${e.fact ?? e.message}\n${e.consequence ?? ""}\n${e.action ?? ""}\n`);
+  }
   process.exitCode = 1;
 }
 
 /** A message's text from `--text-file <path|->`, for a command whose message is otherwise an argument. `undefined` after a
  *  refusal, which is already reported. */
-export async function readMessageFile(file: string, given: string | undefined, stdinReader: () => Promise<string> = readStdinText): Promise<string | undefined> {
+export async function readMessageFile(file: string, given: string | undefined, stdinReader: () => Promise<string> = readStdinText,
+  json = false): Promise<string | undefined> {
   if (given !== undefined) {
     reportProseInputError(Object.assign(new Error("--text-file and a message argument are mutually exclusive."), {
       fact: "Both a message argument and --text-file were given; the message source is ambiguous.",
       consequence: MESSAGE_NOT_SENT,
       action: "Pass the message as an argument or with --text-file, not both.",
-    }));
+    }), json);
     return undefined;
   }
   try {
     return await resolveProseInput({ file }, { inline: "the message argument", file: "--text-file", noun: "message", consequence: MESSAGE_NOT_SENT }, stdinReader);
   } catch (err) {
-    reportProseInputError(err);
+    reportProseInputError(err, json);
     return undefined;
   }
 }

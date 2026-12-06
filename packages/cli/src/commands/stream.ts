@@ -153,14 +153,15 @@ To keep emits passive: rig config set stream.intake off`)
       try {
         body = await resolveProseInput({ inline: opts.body, file: opts.bodyFile }, { inline: "--body", file: "--body-file", noun: "body" });
       } catch (err) {
-        reportProseInputError(err);
+        reportProseInputError(err, Boolean(opts.json));
         return;
       }
       if (body === undefined) {
         reportProseInputError(Object.assign(new Error("--body or --body-file is required."), {
+          code: "body_required",
           fact: "Neither --body nor --body-file was passed, so there is nothing to emit.",
           consequence: "The command did not run; the daemon was not contacted.",
-          action: "Pass the body with --body <text> or --body-file <path|->." }));
+          action: "Pass the body with --body <text> or --body-file <path|->." }), Boolean(opts.json));
         return;
       }
       const deps = getDeps();
