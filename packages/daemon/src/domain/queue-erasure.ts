@@ -111,7 +111,7 @@ export function sameKeptDestination(recorded: string, requested: string): boolea
 /** The fields of a cross-host handoff's delivery record (#4345): the destination as the receiver accepted it, the host as the request named
  *  it, the id the receiver returned, whether a redirect of the source came after the forward began (`late`: the record is in the history and
  *  reported, but a redirect had already ended its effect), and the receiver's own identity (`receiver`: `self:<id>` for the id the receiver
- *  reported or the registry declares, `entry:<id>` for the registry entry that was resolved, "" when there was none), so a retry can tell
+ *  reported or the registry declares, `entry:<id>.<digest of its address>` for the registry entry that was resolved, or `entry:digest.<digest of name and address>` when the name doesn't fit that form, "" when there was none), so a retry can tell
  *  whether the same receiver answered. No transition number is stored: a transfer renumbers those. */
 export interface KeptHandoffFields { toSession: string; hostId: string; successor: string; late: boolean; receiver: string }
 

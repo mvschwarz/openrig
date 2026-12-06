@@ -19,6 +19,7 @@
 import { afterAll, beforeAll, describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
@@ -1341,6 +1342,8 @@ describe("cross-host source close records the sender's provenance", () => {
       type PartialAnswer = { error: string; outcome: string; keptState: string; successor: string; hostId: string; message: string; closed?: unknown; created?: { qitemId: string; state: string };
         source: { state: string; closureTarget: string | null; closureReason: string | null; handedOffTo: string | null }; advisories: Advisory[] };
       const records = (origin: { repo: QueueRepository }) => origin.repo.keptHandoffRecords(origin.repo.getById("qitem-source-1")!);
+      /** The endpoint label a record keeps for a registry entry with no receiver id: its name and a digest of its address. */
+      const entryLabel = (id: string, address: string) => `entry:${id}.${createHash("sha256").update(address).digest("hex").slice(0, 16)}`;
       const recordTransitions = (origin: { repo: QueueRepository }) => origin.repo.listTransitions("qitem-source-1").filter((t) => (t.transitionNote ?? "").startsWith("cross-host-handoff-kept "));
       const scrub = (origin: { db: Database.Database }) => eraseQueue(origin.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-source-1", action: "scrub" }] }, apply: true, nowIso: "2026-12-03T00:00:00.000Z" });
       const holderNotices = (origin: { db: Database.Database }) => origin.db.prepare(
@@ -2283,7 +2286,10 @@ describe("cross-host source close records the sender's provenance", () => {
           const { origin, first } = await partialOnce({ registry: ALIASED });
           const res = await handoff(origin, { ...OTHER, hostId: "host-remote" });
           expect(res.status).toBe(201);
-          expect((await res.json() as { advisories: Advisory[] }).advisories).toEqual([expect.objectContaining({ code: "earlier_handoff_not_completed", successor: first.successor })]);
+          const advisories = (await res.json() as { advisories: Advisory[] }).advisories;
+          expect(advisories).toEqual([expect.objectContaining({ code: "earlier_handoff_not_completed", successor: first.successor })]);
+          // The same receiver (one self id under both names): no warning that two receivers may hold a successor.
+          expect(advisories[0]!.message).not.toContain("two receivers");
         });
 
         it("two different registered hosts stay two hosts", async () => {
@@ -2306,7 +2312,7 @@ describe("cross-host source close records the sender's provenance", () => {
           const declared = await partialOnce({ registry: renamable("host-remote") });
           expect(records(declared.origin)).toEqual([expect.objectContaining({ receiver: "self:host-remote" })]);
           const entryOnly = await partialOnce({ registry: renamable() });
-          expect(records(entryOnly.origin)).toEqual([expect.objectContaining({ receiver: "entry:vps-b" })]);
+          expect(records(entryOnly.origin)).toEqual([expect.objectContaining({ receiver: entryLabel("vps-b", "http://vps-b:7433") })]);
         });
 
         it("the receiver's id declared: a rename changes nothing. The retry is the recorded partial, nothing is forwarded, one successor", async () => {
@@ -2528,7 +2534,7 @@ describe("cross-host source close records the sender's provenance", () => {
           expect(origin.registryReads.count).toBe(1);
         });
 
-        it("an entry with no id whose URL was edited between the forward and the retry: the retry is sent, not answered from the old record", async () => {
+        it("an entry with no id whose URL was edited between the forward and the retry: the retry is sent, recorded under the new address, and warns that it may be another receiver", async () => {
           const registry: HostRegistry = { hosts: [{ id: "vps-b", transport: "http", url: "http://vps-b:7433", bearer_env: "MH3B" }, REGISTRY.hosts[1]!] };
           const { origin, forwards, first } = await partialOnce({ registry });
           registry.hosts[0] = { ...registry.hosts[0]!, url: "http://vps-b-new:7433" } as HostRegistry["hosts"][number];
@@ -2536,7 +2542,12 @@ describe("cross-host source close records the sender's provenance", () => {
           const res = await handoff(origin, MINE);
           expect(res.status).toBe(409);
           expect(forwards()).toBe(sent + 1);
-          expect(historyIds(origin)).toEqual([first.successor]);
+          // The same daemon behind a new address: its derived id makes it the same row there, recorded once per endpoint label, and the
+          // answer's earlier-delivery advisory is a harmless "may" (maintainer, #4419 round 1, option 1).
+          expect(records(origin).map((r) => [r.receiver, r.successorId])).toEqual([
+            [entryLabel("vps-b", "http://vps-b:7433"), first.successor], [entryLabel("vps-b", "http://vps-b-new:7433"), first.successor]]);
+          const out = await res.json() as PartialAnswer;
+          expect(out.advisories).toEqual(expect.arrayContaining([expect.objectContaining({ code: "earlier_handoff_not_completed", hostId: "vps-b", successor: first.successor })]));
           expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureTarget: null });
         });
 
@@ -2576,6 +2587,8 @@ describe("cross-host source close records the sender's provenance", () => {
           expect(bRes.status).toBe(502);
           const bOut = await bRes.json() as { error: string; advisories?: Advisory[] };
           expect(bOut.advisories).toEqual(expect.arrayContaining([expect.objectContaining({ code: "earlier_handoff_not_completed", successor: aOut.successor })]));
+          // The same host and the same declared receiver: the earlier delivery is named without the two-receivers sentence.
+          expect(bOut.advisories!.find((a) => a.code === "earlier_handoff_not_completed")!.message).not.toContain("two receivers");
         });
 
         it("two receivers that hand out the same local id: the second answer still names the first host's delivery", async () => {
@@ -2596,6 +2609,8 @@ describe("cross-host source close records the sender's provenance", () => {
           const out = await second.json() as PartialAnswer;
           expect(out).toMatchObject({ successor: "qitem-shared-local-id", hostId: "vps-replacement" });
           expect(out.advisories).toEqual(expect.arrayContaining([expect.objectContaining({ code: "earlier_handoff_not_completed", hostId: "vps-b", successor: "qitem-shared-local-id" })]));
+          // A delivery under another host name is reported as that host's; the two-receivers sentence is only for one host name.
+          expect(out.advisories.find((a) => a.code === "earlier_handoff_not_completed")!.message).not.toContain("two receivers");
           expect(records(h.origin).map((r) => [r.hostId, r.successorId])).toEqual([["vps-b", "qitem-shared-local-id"], ["vps-replacement", "qitem-shared-local-id"]]);
         });
 
@@ -2607,9 +2622,57 @@ describe("cross-host source close records the sender's provenance", () => {
           expect(res.status).toBe(409);
           const out = await res.json() as PartialAnswer;
           expect(out.successor).toBe(first.successor);
-          expect(records(origin).map((r) => [r.receiver, r.successorId])).toEqual([["entry:vps-b", first.successor], ["self:host-second", first.successor]]);
+          expect(records(origin).map((r) => [r.receiver, r.successorId])).toEqual([[entryLabel("vps-b", "http://vps-b:7433"), first.successor], ["self:host-second", first.successor]]);
           expect(out.advisories).toEqual(expect.arrayContaining([expect.objectContaining({ code: "earlier_handoff_not_completed", hostId: "vps-b", successor: first.successor })]));
           expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureTarget: null });
+        });
+
+        // Maintainer, #4419 round 1: two receiver applications and databases in one process. Receiver A commits, the source is canceled while
+        // that forward is out, the same id-less entry is pointed at receiver B and the handoff is retried.
+        // Names on both sides of the label's limit (183 characters still fit with the address digest, 184 and longer get one bounded digest),
+        // and a name with a character the label's form doesn't allow.
+        it.each([["vps-b"], ["v" + "x".repeat(182)], ["v" + "x".repeat(183)], ["v" + "x".repeat(249)], ["vps+b"]])("an id-less entry pointed at another daemon after a delivery: both deliveries are recorded and the retry warns that two receivers may hold the successor (entry name of %#)", async (name) => {
+          setSelfHostId("host-origin");
+          const receiverA = fullSchemaHarness(), receiverB = fullSchemaHarness();
+          const registry: HostRegistry = { hosts: [{ id: name, transport: "http", url: "http://vps-b:7433", bearer_env: "MH3B" }, REGISTRY.hosts[1]!] };
+          let afterCommit = () => {};
+          const origin = fullSchemaHarness((async (url, init) => {
+            const target = new URL(String(url));
+            const receiver = target.hostname === "vps-b" ? receiverA : receiverB;
+            setSelfHostId("host-remote");
+            let response: Response;
+            try {
+              response = await receiver.app.request(target.pathname, init);
+            } finally {
+              setSelfHostId("host-origin");
+            }
+            afterCommit();
+            return response;
+          }) as typeof fetch, registry);
+          await seedSource(origin.repo);
+          afterCommit = () => { setState(origin, "canceled"); afterCommit = () => {}; };
+          const first = await handoff(origin, { ...MINE, hostId: name });
+          expect(first.status).toBe(409);
+          const firstOut = await first.json() as PartialAnswer;
+
+          registry.hosts[0] = { ...registry.hosts[0]!, url: "http://vps-c:7433" } as HostRegistry["hosts"][number];
+          const retry = await handoff(origin, { ...MINE, hostId: name });
+
+          expect(retry.status).toBe(409);
+          const out = await retry.json() as PartialAnswer;
+          expect([remoteRowCount(receiverA), remoteRowCount(receiverB)]).toEqual([1, 1]);
+          expect(origin.repo.getById("qitem-source-1")).toMatchObject({ state: "canceled", closureTarget: null, closureReason: null });
+          const kept = records(origin);
+          // As a record holds them: a successor and host too long to keep as a closure target are held as a digest.
+          const held = (successor: string) => keptSuccessorFields(successor, name).successor;
+          expect(kept.map((r) => r.successorId)).toEqual([held(firstOut.successor), held(out.successor)]);
+          // Two endpoint labels, both present and different, neither a verified identity.
+          expect(kept.every((r) => /^entry:[A-Za-z0-9._-]{1,200}$/.test(r.receiver))).toBe(true);
+          expect(kept[0]!.receiver).not.toBe(kept[1]!.receiver);
+          if (name === "vps-b") expect(kept.map((r) => r.receiver)).toEqual([entryLabel("vps-b", "http://vps-b:7433"), entryLabel("vps-b", "http://vps-c:7433")]);
+          const earlier = out.advisories.find((a) => a.code === "earlier_handoff_not_completed");
+          expect(earlier).toMatchObject({ successor: held(firstOut.successor) });
+          expect(earlier!.message).toContain("two receivers may each hold a successor");
         });
 
         it("a single successor id a scrub wouldn't keep is held as a digest and is not reported as a duplicate of itself", async () => {

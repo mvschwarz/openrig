@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { recordedQueueGraph } from "../domain/queue-recorded-graph.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
@@ -286,12 +287,19 @@ function cutListPage<T>(c: Context, limit: number, rows: T[]): T[] {
 }
 
 /** #4345: the advisories that say what earlier handoffs of a source delivered while it kept a canceled, failed or denied state, which a
- *  handoff to another destination reports with its own result. */
-function earlierHandoffAdvisories(qitemId: string, records: readonly KeptHandoffRecord[], state: string): Array<Record<string, unknown>> {
-  return [...new Map(records.map((r) => [r.transitionId, r])).values()].map((r) => ({
-    code: "earlier_handoff_not_completed", toSession: r.toSession, hostId: r.hostId, successor: r.successorId,
-    message: `An earlier handoff of ${qitemId} to ${keptDestinationLabel(r.toSession)} on ${r.hostId} delivered the successor ${r.successorId} there. ${qitemId} read ${state} when this was checked and was not closed as handed off. Check on ${r.hostId} whether that successor is still wanted.`,
-  }));
+ *  handoff to another destination reports with its own result. With `now` (the host this answer came from and its receiver marker), a
+ *  delivery under that host name with another receiver marker also says that it may have gone to another receiver or address, so two
+ *  receivers may hold a successor (#4419). A marker can change with the same receiver too (an id learned later), hence "may". */
+function earlierHandoffAdvisories(qitemId: string, records: readonly KeptHandoffRecord[], state: string,
+  now?: { hostId: string; receiver: string }): Array<Record<string, unknown>> {
+  return [...new Map(records.map((r) => [r.transitionId, r])).values()].map((r) => {
+    const elsewhere = now !== undefined && r.hostId === now.hostId && r.receiver !== "" && now.receiver !== "" && r.receiver !== now.receiver;
+    return {
+      code: "earlier_handoff_not_completed", toSession: r.toSession, hostId: r.hostId, successor: r.successorId,
+      message: `An earlier handoff of ${qitemId} to ${keptDestinationLabel(r.toSession)} on ${r.hostId} delivered the successor ${r.successorId} there. ${qitemId} read ${state} when this was checked and was not closed as handed off. Check on ${r.hostId} whether that successor is still wanted.`
+        + (elsewhere ? ` That delivery's receiver marker differs from the one ${r.hostId} has now, so it may have gone to another receiver or address, and two receivers may each hold a successor of ${qitemId}: check where ${r.hostId} pointed then as well.` : ""),
+    };
+  });
 }
 
 export function queueRoutes(): Hono {
@@ -709,7 +717,7 @@ export function queueRoutes(): Hono {
   /** One reading of the host registry and this daemon's learned bindings, for a handoff request that compares hosts: names a host token the
    *  way a handoff resolves it (its alias, a declared host id or a learned self id). `entryId` is the registry entry's own id; `receiver` is the
    *  receiver's identity as a delivery record keeps it: `self:<id>` for the id the receiver reported (the registry's declared id, which outranks a learned binding as in resolveHost, or a learned binding that still matches its
-   *  entry), else `entry:<id>` for the entry that was resolved, else "". A token this host's own id names is this
+   *  entry), else `entry:<id>.<digest of its address>` for the entry that was resolved (an endpoint label, not an identity), else "". A token this host's own id names is this
    *  daemon (`self:`). Null when the token names nothing. */
   function hostResolver(c: { get: (key: string) => unknown }): (token: string) => { entryId: string; receiver: string } | null {
     let loaded: { registry: Extract<ReturnType<typeof loadHostRegistry>, { ok: true }>["registry"]; bindings: ReturnType<typeof eligibleQueueBindings> } | null | undefined;
@@ -733,7 +741,16 @@ export function queueRoutes(): Hono {
       const resolved = l ? resolveHost(l.registry, token, l.bindings) : null;
       if (!resolved?.ok) return null;
       const entry = resolved.host;
-      return { entryId: entry.id, receiver: identity("self", entry.hostId ?? l!.bindings[entry.id]?.hostId) || identity("entry", entry.id) };
+      // An entry with no receiver id is labelled by its name and a digest of its address (maintainer, #4419 round 1, option 1): a label of
+      // the endpoint, never an identity (a record compares only `self:` ids), so an entry edited to point at another daemon records that
+      // daemon's delivery beside the first one, and the retry's answer warns that two receivers may hold the successor.
+      const endpoint = entry.transport === "http" ? entry.url : `${entry.user ? `${entry.user}@` : ""}${entry.target}`;
+      const named = `${entry.id}.${createHash("sha256").update(endpoint).digest("hex").slice(0, 16)}`;
+      // A name the label's form can't hold (over 200 characters with the digest, or a character outside letters, digits, dot, dash and
+      // underscore) is replaced, with the address, by one bounded digest of both, so the label is never empty.
+      const label = /^[A-Za-z0-9._-]{1,200}$/.test(named) ? named
+        : `digest.${createHash("sha256").update(`${entry.id}\n${endpoint}`).digest("hex").slice(0, 32)}`;
+      return { entryId: entry.id, receiver: identity("self", entry.hostId ?? l!.bindings[entry.id]?.hostId) || identity("entry", label) };
     };
   }
 
@@ -945,7 +962,8 @@ export function queueRoutes(): Hono {
     const keptHistory = sourceTerminal ? [] : repo.keptHandoffHistory(source);
     const keptRecords = sourceTerminal ? [] : repo.keptHandoffRecords(source);
     const earlierDeliveries = (records: readonly KeptHandoffRecord[], state: string, except: (r: KeptHandoffRecord) => boolean) =>
-      earlierHandoffAdvisories(qitemId, records.filter((r) => !except(r)), state);
+      // The host as a record holds it (a digest for a name a closure target can't keep), so it compares with the records' hosts.
+      earlierHandoffAdvisories(qitemId, records.filter((r) => !except(r)), state, { hostId: keptSuccessorFields(qitemId, hostId).hostId, receiver: receiverNow?.receiver ?? "" });
     const keptAnswer = (kept: QueueItem, successorId: string, extra: Array<Record<string, unknown>>, created?: unknown, replayed = false) => {
       const message = `qitem ${qitemId} was changed to ${kept.state} after a forward of this handoff toward ${body.toSession} had begun, so it stays ${kept.state} and was not closed as handed off. This isn't a finished handoff and not a failed create to retry. The target reported successor ${successorId}. This handoff did not roll it back. Check its current state on ${hostId}.${replayed ? " Nothing was sent again: this is the outcome recorded for that handoff." : ""}`;
       return c.json({ error: "cross_host_handoff_partial", outcome: "partial", message, keptState: kept.state, successor: successorId, hostId, source: kept,
