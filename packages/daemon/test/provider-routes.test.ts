@@ -325,6 +325,47 @@ describe("provider routes", () => {
     } finally { db.close(); }
   });
 
+  it.each(["current-recorded-id", "current-missing-id"])("the provider forecast and ps follow %s after a real empty-worker snapshot", async mode => {
+    const { SnapshotCapture } = await import("../src/domain/snapshot-capture.js");
+    const { CheckpointStore } = await import("../src/domain/checkpoint-store.js");
+    const { getNodeInventory } = await import("../src/domain/node-inventory.js");
+    const db = createFullTestDb();
+    try {
+      const repo = new RigRepository(db), registry = new SessionRegistry(db), events = new EventBus(db), snapshots = new SnapshotRepository(db);
+      const capture = new SnapshotCapture({ db, rigRepo: repo, sessionRegistry: registry, eventBus: events, snapshotRepo: snapshots, checkpointStore: new CheckpointStore(db) });
+      const rig = repo.createRig("forecast-current-fixture"), node = repo.addNode(rig.id, "worker", { runtime: "claude-code" });
+      const lead = repo.addNode(rig.id, "lead", { runtime: "claude-code" });
+      const sibling = registry.registerSession(lead.id, "lead@forecast-current-fixture");
+      registry.updateResumeToken(sibling.id, "claude_id", "sibling-conversation"); registry.updateStatus(sibling.id, "running");
+      const snapshot = capture.captureSnapshot(rig.id, "auto-periodic");
+      expect(snapshot.data.activeOccupantsByNode?.[node.id]).toEqual({ kind: "absent" });
+      const current = registry.registerSession(node.id, "worker@forecast-current-fixture", "fresh");
+      registry.updateStatus(current.id, "running");
+      registry.updateStartupStatus(current.id, "ready"); // it ran: its start reached ready
+      if (mode === "current-recorded-id") registry.updateResumeToken(current.id, "claude_id", "current-conversation");
+      registry.updateStatus(current.id, "detached");
+      let lent!: ClaudeSeatRelaunch;
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        for (const [key, value] of Object.entries({ rigRepo: repo, snapshotRepo: snapshots, sessionRegistry: registry,
+          providerService: { ...stubService, precheck: async (_i: unknown, _r: unknown, claudeSeat: ClaudeSeatRelaunch) => { lent = claudeSeat; return { safe: true }; } } })) c.set(key as never, value as never);
+        await next();
+      });
+      app.route("/api/provider", providerRoutes());
+      await app.request("/api/provider/precheck?seat=worker@forecast-current-fixture&toAccount=work&tokenFile=%2Ftokens%2Fwork");
+      const count = snapshots.listSnapshots(rig.id).length, forecast = lent.nextLaunch(rig.id, node.id);
+      const inventory = getNodeInventory(db, rig.id).find(n => n.nodeId === node.id);
+      expect(snapshots.listSnapshots(rig.id)).toHaveLength(count);
+      if (mode === "current-recorded-id") {
+        expect(forecast).toMatchObject({snapshotId:snapshot.id,resumes:true,conversation:"current-conversation"});
+        expect(inventory?.lifecycleState).toBe("recoverable");
+      } else {
+        expect(forecast).toMatchObject({snapshotId:snapshot.id,resumes:false,why:expect.stringContaining("stops for a decision")});
+        expect(inventory?.lifecycleState).toBe("detached");
+      }
+    } finally { db.close(); }
+  });
+
   it("switch business outcomes are 200 payloads, not transport errors (failed_safely = 200)", async () => {
     const res = await appWith(stubService).request("/api/provider/switch", {
       method: "POST",

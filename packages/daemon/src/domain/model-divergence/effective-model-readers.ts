@@ -39,10 +39,12 @@ export function readTailLines(path: string, tailBytes = TAIL_BYTES): string[] {
   try {
     const size = fstatSync(fd).size;
     const start = Math.max(0, size - tailBytes);
-    const buf = Buffer.alloc(size - start);
-    readSync(fd, buf, 0, buf.length, start);
-    const lines = buf.toString("utf-8").split("\n");
-    if (start > 0) lines.shift(); // first line may be cut mid-record
+    // Include the preceding byte: if it is LF, the first record fits in full.
+    const offset = Math.max(0, start - 1);
+    const buf = Buffer.alloc(size - offset);
+    const length = readSync(fd, buf, 0, buf.length, offset);
+    const lines = buf.toString("utf-8", 0, length).split("\n");
+    if (start > 0) lines.shift();
     return lines;
   } catch {
     return [];

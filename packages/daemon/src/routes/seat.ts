@@ -748,6 +748,7 @@ seatRoutes.post("/launch/:seatRef", async (c) => {
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     stop: body["stop"] === true,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
+    recap: body["recap"] === true,
   });
   if (result.ok) return c.json(result);
   return c.json(result, seatLifecycleStatus(result.code));

@@ -11,7 +11,7 @@ import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
 import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
 import { filePullCursorStore, formatQueuePullReport, runQueuePull, type PullCursorStore, type QueuePullDeps } from "../queue-pull.js";
-import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolvePullReceiver, resolveRemoteBearer } from "../host-registry.js";
+import { hostRequestHeaders, loadHostRegistry, resolveHost, resolvePullReceiver } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { omittedReadField, readView } from "../read-view.js";
@@ -761,10 +761,11 @@ async function queueReadTarget(deps: QueueDeps, client: DaemonClient, hostId: st
       const why = match?.ok ? "its entry in this CLI's host registry is SSH, not a daemon URL" : "it isn't in this CLI's host registry";
       return { error: `from host '${remote}' (${why})` };
     }
-    const bearer = resolveRemoteBearer(match.host);
+    const bearer = hostRequestHeaders(match.host);
     if (!bearer.ok) return { error: `from host '${remote}' (${bearer.error})` };
     reader = deps.clientFactory(match.host.url);
-    if (bearer.token) options = { ...options, headers: { Authorization: `Bearer ${bearer.token}` } };
+    // With the host's extra headers, a redirect isn't followed: it would carry them to another address.
+    if (Object.keys(bearer.headers).length > 0) options = { ...options, headers: bearer.headers, ...(bearer.extra ? { redirect: "manual" as const } : {}) };
   }
   return { reader, options, remote, remoteConfirmed, selfHostId };
 }
@@ -811,13 +812,14 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
     return { error: "unknown_host", message: `--host ${remote}: no such host in this CLI's host registry (see rig host list).${unused ? ` ${unused}` : ""}` };
   }
   if (match.host.transport !== "http") return { error: "host_not_http", message: `--host ${remote}: its registry entry is SSH, not a daemon URL; queue verbs need an http host.` };
-  const bearer = resolveRemoteBearer(match.host);
+  const bearer = hostRequestHeaders(match.host);
   if (!bearer.ok) return { error: "host_bearer_unavailable", message: `--host ${remote}: ${bearer.error}` };
   const client = remoteDaemonClient(deps.clientFactory, match.host.url, await resolveOriginSelfHostId(deps.lifecycleDeps));
-  const headers = bearerAuthHeaders(bearer.token);
+  const headers = bearer.headers;
   return {
     client,
-    options: { ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(write ? { timeoutMs: CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS } : {}) },
+    options: { ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(bearer.extra ? { redirect: "manual" as const } : {}),
+      ...(write ? { timeoutMs: CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS } : {}) },
     remote,
     entry: match.host.id,
     // #3269: a by-id request names its sender, so the remote finds this sender's item when it holds it under another id.

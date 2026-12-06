@@ -831,6 +831,9 @@ function deliveryResolutionEvidence(
   if (quiet && !quiet.unreadable && (quiet.state === "held" || quiet.state === "released")) {
     return `source held by quiet-release job for window ${quiet.windowId}`;
   }
+  if (row.state === "pending" && !quiet && deps.queueRepo.humanAskFeedOnly(qitemId)) {
+    return "current human ask is on Steering and in the Feed for a person with no connector binding";
+  }
   if (kind === "unclaimed-obligation" && !quiet && deps.queueRepo.isRegisteredHumanUpdate(row) && !deps.queueRepo.deliveryOutcomeFor(qitemId)) {
     return "informational update to a registered human requires no claim";
   }
@@ -1472,6 +1475,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // hold with no live release job is stuck: nothing will ever release it.
       const quiet = quietHoldCustody(deps.db, row.qitemId, now);
       if (quiet && quiet.state !== "orphaned") return null;
+      // An ask to a person with no connector binding is on Steering and in the Feed, the only places they're asked, at any
+      // level: nothing can be posted to them, so it waits on them there by design and a finding would ask them again. An
+      // orphaned quiet-hours hold stays a finding.
+      if (!quiet && deps.queueRepo.humanAskFeedOnly(row.qitemId)) return null;
       // An explicit informational update to a currently registered human is for reading, not an obligation to claim,
       // unless its quiet-hours hold has been orphaned before release.
       if (!quiet && deps.queueRepo.isRegisteredHumanUpdate(row)) return null;
