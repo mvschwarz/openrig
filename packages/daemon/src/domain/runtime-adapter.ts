@@ -18,6 +18,8 @@ export interface NodeBinding extends Binding {
   /** Claude-only, session-scoped Advisor model. */
   advisor?: string;
   codexConfigProfile?: string;
+  /** Shared by all guidance writes and configuration reads belonging to this launch. */
+  codexGuidance?: import("./codex-guidance-budget.js").CodexGuidanceObservation;
   /** #875: the file this launch merges its managed guidance blocks into, chosen once at a fresh launch
    *  (`guidanceFileFor`) or carried from a restore's saved startup context. Null means the rule's file in `cwd`;
    *  undefined means not chosen yet. */
@@ -253,10 +255,6 @@ export interface ForkSource {
  *  `launchInstructions`, the launch's own developer instructions and no file at all. */
 export interface GuidanceChoice { file: string | null; note?: string; launchInstructions?: true }
 
-/** Launch selections needed to read a seat's effective native guidance budget before its runtime starts. */
-export type GuidanceBudgetBinding = Pick<NodeBinding, "cwd" | "nodeId" | "tmuxSession" | "accountHome" | "launchWrapper"
-  | "codexConfigProfile" | "codexPermissions" | "codexRebuildPermissions" | "launchPosture">;
-
 export interface RuntimeAdapter {
   /** Optional environment-driver v1 operations. Absence means unsupported; the host launch path is unchanged. */
   readonly environment?: Pick<import("./environment-platform.js").EnvironmentPlatform, "protocolVersion" | "create" | "attach" | "project" | "validate" | "forNode">;
@@ -280,7 +278,6 @@ export interface RuntimeAdapter {
 
   /** Compare the last complete guidance file this batch wrote against the runtime's effective byte limit.
    * Undefined bytes means nothing was written; an unavailable limit can be reported without failing the write. */
-  guidanceBudgetWarning?(binding: GuidanceBudgetBinding, bytes: number | undefined): Promise<string | undefined>;
 
   /** #3039: the guidance block ids the last launch in this tmux session sent as developer instructions, once (the record is
    *  cleared when read, and when a later projection carries guidance). Undefined when that launch sent none or the adapter doesn't carry any. */

@@ -21,7 +21,8 @@ import type {
   InstalledResource, ProjectionResult, StartupDeliveryResult, ReadinessResult, ReadinessOptions,
   HarnessLaunchResult,
 } from "../domain/runtime-adapter.js";
-import type { GuidanceBudgetBinding, GuidanceChoice } from "../domain/runtime-adapter.js";
+import type { GuidanceChoice } from "../domain/runtime-adapter.js";
+import { recordCodexGuidanceWrite } from "../domain/codex-guidance-budget.js";
 // Type-only — keeps the profile-preflight module's dynamic import lazy for
 // production (no runtime import cost from this line).
 import type { CodexProfileProbeResult } from "../domain/codex-profile-preflight.js";
@@ -38,7 +39,7 @@ import {
 } from "../domain/codex-thread-id.js";
 import { assessNativeResumeProbe, buildCodexResumeCore, codexNonLoginShellArg, hasCodexUpdateHeader, type NativeResumeProbeResult } from "../domain/native-resume-probe.js";
 import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "../domain/codex-daemon-support.js";
-import { CODEX_NETWORK_DEFAULT_OVERRIDE, codexNetworkDefaultArg, readCodexConfiguration, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
+import { CODEX_NETWORK_DEFAULT_OVERRIDE, codexNetworkDefaultArg, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
 import { resolveCodexGitAddDirs, type CodexGitAddDirResolver } from "../domain/codex-git-add-dirs.js";
 import { isPerSeatRoleGuidance, managedBlockText, perSeatRoleSkipWarning, trackGuidanceWrites, type ManagedBlockMergeFsOps } from "../domain/managed-blocks.js";
 import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/managed-block-records.js";
@@ -983,9 +984,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       }
     }
 
-    // An empty batch has no guidance write to assess (including contained restore projection).
-    const warning = guidance.bytes === undefined ? undefined : await this.guidanceBudgetWarning(binding, guidance.bytes);
-    if (warning) warnings.push(warning);
+    recordCodexGuidanceWrite(binding.codexGuidance, nodePath.join(binding.cwd, "AGENTS.md"), guidance.bytes);
     return { projected, skipped, failed, ...(warnings.length ? { warnings } : {}) };
   }
 
@@ -1041,9 +1040,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       }
     }
 
-    // An empty batch has no guidance write to assess (including contained restore projection).
-    const warning = guidance.bytes === undefined ? undefined : await this.guidanceBudgetWarning(binding, guidance.bytes);
-    if (warning) warnings.push(warning);
+    recordCodexGuidanceWrite(binding.codexGuidance, nodePath.join(binding.cwd, "AGENTS.md"), guidance.bytes);
     return { delivered, failed, ...(warnings.length ? { warnings } : {}) };
   }
 
@@ -1079,7 +1076,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     try {
       return await this.verifyFilesystemPolicy({ permissions, cwd: binding.cwd,
         codexHome: this.homeFor(binding), launchPath: this.launchPath, launchWrapper: binding.launchWrapper,
-        codexConfigProfile: binding.codexConfigProfile?.trim() || undefined });
+        codexConfigProfile: binding.codexConfigProfile?.trim() || undefined,
+        ...(binding.codexGuidance ? { guidance: binding.codexGuidance } : {}) });
     } catch {
       return { ok: true, verified: false, reason: "Native Codex configuration reader failed" };
     }
@@ -1317,6 +1315,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const posture = memberChoice ? profileArg + memberChoice.args : envelope
       ? profileArg + codexEnvelopeArgs(envelope)
       : codexPostureArg(profileArg, process.env, binding.launchPosture);
+    const unverifiedGuidance = binding.launchWrapper?.length ? "the launch wrapper can change the effective configuration"
+      : profile && (memberChoice || envelope || posture === profileArg) ? `the launch selects Codex profile ${profile}`
+      : undefined;
+    const guidance = unverifiedGuidance ? undefined : binding.codexGuidance;
+    if (binding.codexGuidance && unverifiedGuidance) binding.codexGuidance.configuration = { reason: unverifiedGuidance };
     const appliedLaunch: AppliedLaunchObservation = memberChoice?.observation ?? (envelope ? observeCodexEnvelope(envelope) : observeCodexSandbox(posture));
     if (decision && !decision.verified) appliedLaunch.reason = codexPolicyWarning(decision.reason);
     // The seat's envelope is not full access, so a policy's full_bypass extras don't follow it.
@@ -1370,7 +1373,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const daemonArg = daemonOptOut ? " --no-daemon" : "";
     // #275: on the plain floor, network access unless Codex reports an opt-out or policy. An envelope states its own.
     const networkArg = memberChoice || envelope ? ""
-      : await codexNetworkDefaultArg(own && this.readNetworkDefault ? ((cwd: string) => this.readNetworkDefault!(cwd, own)) : this.readNetworkDefault, appliedLaunch, binding.cwd, name);
+      : await codexNetworkDefaultArg(this.readNetworkDefault, appliedLaunch, binding.cwd, name, guidance?.written ? guidance : undefined, own);
 
     // The launch facts keep the probed daemon choice, so a printed recovery command can repeat it; no probe, no fact.
     const launchFacts = daemonSupport ? { ...appliedLaunch, daemonOptOut } : appliedLaunch;
@@ -1799,31 +1802,6 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
     this.fs.writeFile(configPath, rendered);
     return true;
-  }
-
-  async guidanceBudgetWarning(binding: GuidanceBudgetBinding, bytes: number | undefined): Promise<string | undefined> {
-    if (bytes === undefined) return;
-    const size = `AGENTS.md for Codex agent ${binding.tmuxSession ?? binding.nodeId} is ${bytes} bytes`;
-    const unknown = (reason: string) => `${size}. OpenRig could not check project_doc_max_bytes (${reason}).`;
-    if (binding.launchWrapper?.length) return unknown("the launch wrapper can change the effective configuration");
-    // app-server config/read does not accept a named CLI profile. A bypass launch without an envelope drops -p.
-    const profile = binding.codexConfigProfile?.trim();
-    if (profile && (binding.codexPermissions || binding.codexRebuildPermissions
-      || codexPostureArg(profile, process.env, binding.launchPosture) === profile)) {
-      return unknown(`Codex cannot report the configuration for profile ${profile} through config/read`);
-    }
-    try {
-      const read = await readCodexConfiguration({ cwd: binding.cwd, codexHome: this.homeFor(binding),
-        home: this.fs.homedir, launchPath: this.launchPath, args: ["-c", "features.plugins=false", "-c", "features.apps=false"] });
-      if (!read.ok) return unknown(read.reason);
-      const response = read.configRead;
-      const config = response && typeof response === "object" && "config" in response ? response.config : undefined;
-      const limit = config && typeof config === "object" && "project_doc_max_bytes" in config ? config.project_doc_max_bytes : undefined;
-      if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0) return unknown("Codex returned no valid limit");
-      if (bytes > limit) return `${size}, above the ${limit}-byte project_doc_max_bytes limit. Codex may truncate this guidance.`;
-    } catch {
-      return unknown("the native configuration reader failed");
-    }
   }
 
   /**

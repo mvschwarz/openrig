@@ -1,4 +1,5 @@
 import { ActivityGrantStore } from "./activity-grants.js";
+import { codexGuidanceWarning, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 import { applyStartupTextOverrides } from "./seat-startup-text.js";
 import { nonInterruptiveNotice } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
@@ -359,7 +360,11 @@ export class StartupOrchestrator {
 
   async startNode(input: StartupInput): Promise<StartupResult> {
     const warnings: string[] = [];
+    const guidance: CodexGuidanceObservation | undefined = input.adapter.runtime === "codex" && !input.binding.codexGuidance ? {} : undefined;
+    if (guidance) input = { ...input, binding: { ...input.binding, codexGuidance: guidance } };
     const result = await this.startNodeWithWarnings(input, warnings);
+    const guidanceWarning = guidance && codexGuidanceWarning(guidance);
+    if (guidanceWarning) warnings.push(guidanceWarning);
     return { ...result, ...(warnings.length ? { warnings: [...new Set(warnings)] } : {}) };
   }
 

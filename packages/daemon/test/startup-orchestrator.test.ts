@@ -1,4 +1,5 @@
 import * as codexConfig from "../src/domain/codex-network-default.js";
+import { codexGuidanceSettings } from "../src/domain/codex-guidance-budget.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
@@ -540,9 +541,7 @@ describe("StartupOrchestrator", () => {
   ] as const)("through the real %s adapter: a start writes exactly the text setup previews into %s guidance file", async (runtime, kind) => {
     const existing = kind === "an existing" ? "# Personal instructions\nPreserve these exact bytes.\n" : null;
     const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "line-exact-"));
-    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockResolvedValue({
-      ok: true, configRead: { config: { project_doc_max_bytes: 1 } }, requirementsRead: { requirements: null },
-    });
+    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockImplementation(() => new Promise(() => {}));
     try {
       const footprint = describeSkillRouterFootprint([]);
       const asset = nodePath.join(import.meta.dirname, "../assets/guidance/openrig-seat-skills.md");
@@ -562,7 +561,12 @@ describe("StartupOrchestrator", () => {
       const real = runtime === "codex"
         ? new CodexRuntimeAdapter({ fsOps: fsOps as never, tmux: tmuxNever, listProcesses: () => [] })
         : new ClaudeCodeAdapter({ fsOps: fsOps as never, tmux: tmuxNever } as never);
-      const adapter = mockAdapter({ runtime, deliverStartup: real.deliverStartup.bind(real) as RuntimeAdapter["deliverStartup"] });
+      const adapter = mockAdapter({ runtime, deliverStartup: real.deliverStartup.bind(real) as RuntimeAdapter["deliverStartup"],
+        launchHarness: vi.fn(async binding => {
+          if (binding.codexGuidance) binding.codexGuidance.configuration = codexGuidanceSettings({ config: { project_doc_max_bytes: 1 } });
+          return { ok: true };
+        }),
+      });
       const result = await createOrchestrator({ readinessSettings, readFile: (f) => nodeFs.readFileSync(f, "utf8") }).startNode(makeInput(seed, {
         adapter, isRestore: true, binding: { ...makeBinding(), cwd },
         resolvedStartupFiles: [{ path: "openrig-seat-skills.md", absolutePath: asset, ownerRoot: nodePath.dirname(asset), deliveryHint: "guidance_merge", required: false, appliesOn: ["fresh_start", "restore"] }],
@@ -571,10 +575,55 @@ describe("StartupOrchestrator", () => {
       const written = nodeFs.readFileSync(guidance, "utf8");
       expect(written).toBe(existing === null ? footprint.written : `${existing}${footprint.appended}`);
       expect(result.warnings?.filter(note => note.includes("project_doc_max_bytes")) ?? []).toEqual(
-        runtime === "codex" ? [expect.stringContaining(`${Buffer.byteLength(written)} bytes`)] : []);
+        runtime === "codex" ? [expect.stringContaining(`${guidance} is ${Buffer.byteLength(written)} bytes`)] : []);
+      expect(read).not.toHaveBeenCalled();
     } finally {
       read.mockRestore();
       nodeFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports the final file once when separate guidance batches write it in one Codex launch", async () => {
+    const cwd = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "codex-budget-launch-"));
+    const asset = nodePath.join(cwd, "team-guidance.md");
+    const skill = nodePath.join(import.meta.dirname, "../assets/guidance/openrig-seat-skills.md");
+    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockImplementation(() => new Promise(() => {}));
+    try {
+      nodeFs.writeFileSync(asset, "Use the team checklist.\n");
+      const tmux = mockTmux();
+      const real = new CodexRuntimeAdapter({ tmux, fsOps: {
+        readFile: f => nodeFs.readFileSync(f, "utf8"), writeFile: (f, c) => nodeFs.writeFileSync(f, c),
+        exists: nodeFs.existsSync, mkdirp: d => { nodeFs.mkdirSync(d, { recursive: true }); },
+        copyFile: nodeFs.copyFileSync, listFiles: d => nodeFs.readdirSync(d), homedir: cwd,
+      }, listProcesses: () => [] });
+      const adapter = mockAdapter({ runtime: "codex", deliverStartup: vi.fn(real.deliverStartup.bind(real)),
+        launchHarness: vi.fn(async binding => {
+          if (binding.codexGuidance) binding.codexGuidance.configuration = codexGuidanceSettings({ config: { project_doc_max_bytes: 1 } });
+          return { ok: true };
+        }),
+      });
+      const readinessSettings = {
+        resolveOne: (key: string) => key === "skills.router_line.enabled"
+          ? { value: true, source: "file", defaultValue: false } : { value: 30, source: "default", defaultValue: 30 },
+      } as unknown as Pick<SettingsStore, "resolveOne">;
+      const files = [asset, skill].map(absolutePath => ({
+        path: nodePath.basename(absolutePath), absolutePath, ownerRoot: nodePath.dirname(absolutePath),
+        deliveryHint: "guidance_merge" as const, required: true, appliesOn: ["restore" as const],
+      }));
+      const result = await createOrchestrator({ readinessSettings, readFile: f => nodeFs.readFileSync(f, "utf8") })
+        .startNode(makeInput(seedSession(), { adapter, isRestore: true, binding: { ...makeBinding(), cwd }, resolvedStartupFiles: files }));
+      expect(result.ok).toBe(true);
+      expect(adapter.deliverStartup).toHaveBeenCalledTimes(2);
+      expect(adapter.launchHarness).toHaveBeenCalledOnce();
+      expect(read).not.toHaveBeenCalled();
+      const file = nodePath.join(cwd, "AGENTS.md");
+      expect(nodeFs.readFileSync(file, "utf8")).toContain("Use the team checklist.");
+      expect(result.warnings?.filter(note => note.includes("project_doc_max_bytes"))).toEqual([
+        expect.stringContaining(`${file} is ${nodeFs.statSync(file).size} bytes.`),
+      ]);
+    } finally {
+      read.mockRestore();
+      nodeFs.rmSync(cwd, { recursive: true, force: true });
     }
   });
 

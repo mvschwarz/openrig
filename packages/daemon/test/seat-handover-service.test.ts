@@ -28,7 +28,7 @@ import { makeIdleGateQitemPolicy } from "../src/domain/policies/idle-gate-qitem.
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { watchdogHistorySchema } from "../src/db/migrations/032_watchdog_history.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { observeCodexSandbox } from "../src/domain/permission-drift.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -79,11 +79,8 @@ describe("SeatHandoverService", () => {
   let getPaneCommand: ReturnType<typeof vi.fn>;
   let service: SeatHandoverService;
   let currentCodexPermissions: ReturnType<typeof vi.fn>;
-  const guidanceBudgetWarning = vi.fn<NonNullable<RuntimeAdapter["guidanceBudgetWarning"]>>();
-
   beforeEach(() => {
     db = createFullTestDb();
-    guidanceBudgetWarning.mockReset();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     discoveryRepo = new DiscoveryRepository(db);
@@ -133,7 +130,7 @@ describe("SeatHandoverService", () => {
   }
 
   function codexAdapter(): RuntimeAdapter {
-    return { runtime: "codex", launchHarness, checkReady, guidanceBudgetWarning } as unknown as RuntimeAdapter;
+    return { runtime: "codex", launchHarness, checkReady } as unknown as RuntimeAdapter;
   }
 
   function newService(adapter: TmuxAdapter = tmux(), occupantInvalidator: OccupantInvalidator = { invalidateRetiringOccupant }, runtime = "codex"): SeatHandoverService {
@@ -233,14 +230,14 @@ describe("SeatHandoverService", () => {
           resourcePath: "culture.md", absolutePath: culture, mergeStrategy: "managed_block", target: "AGENTS.md" }]));
       const agents = path.join(root, "AGENTS.md");
       let atLaunch: string | null = null;
-      launchHarness.mockImplementation(async () => {
+      launchHarness.mockImplementation(async (binding: NodeBinding) => {
         atLaunch = fs.existsSync(agents) ? fs.readFileSync(agents, "utf8") : null;
+        if (binding.codexGuidance) binding.codexGuidance.configuration = { settings: { limit: 1, fallbacks: [], rootMarkers: [".git"] } };
         return { ok: true, resumeToken: "codex-launch-tok", resumeType: "codex_id", appliedLaunch: observeCodexSandbox(" -s workspace-write") };
       });
-      guidanceBudgetWarning.mockImplementation(async (binding, bytes) => `${binding.tmuxSession}: ${bytes} project guidance bytes`);
       const handover = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "replace occupant", source });
       expect(handover).toMatchObject({ ok: true, result: { warnings: expect.arrayContaining([
-        `dev-impl@seat-rig: ${fs.statSync(agents).size} project guidance bytes`,
+        expect.stringContaining(`${agents} is ${fs.statSync(agents).size} bytes`),
       ]) } });
       expect(atLaunch).toContain("Team culture.");
     } finally { fs.rmSync(root, { recursive: true, force: true }); }

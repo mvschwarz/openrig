@@ -1,0 +1,93 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { codexGuidanceSettings, codexGuidanceWarning, recordCodexGuidanceWrite,
+  type CodexGuidanceObservation } from "../src/domain/codex-guidance-budget.js";
+
+describe("a Codex launch's project guidance budget", () => {
+  let root: string;
+  let project: string;
+  let target: string;
+  let observation: CodexGuidanceObservation;
+
+  function write(path: string, text: string): void {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+  }
+  function configuration(config: Record<string, unknown>): void {
+    observation.configuration = codexGuidanceSettings({ config });
+  }
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "codex-guidance-budget-"));
+    project = join(root, "repo");
+    target = join(project, "seat", "AGENTS.md");
+    observation = {};
+    const text = "é".repeat(12);
+    write(target, text);
+    recordCodexGuidanceWrite(observation, target, Buffer.byteLength(text));
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it.each([[12, 0], [30, 18], [36, 24]])("uses the remainder of a %i-byte cap (%i left)", (limit, remaining) => {
+    write(join(project, ".git"), "gitdir: /fixture");
+    const parent = join(project, "AGENTS.md");
+    write(parent, "a".repeat(12));
+    write(join(root, "AGENTS.md"), "outside project");
+    configuration({ project_doc_max_bytes: limit });
+    const warning = codexGuidanceWarning(observation);
+    if (remaining === 24) expect(warning).toBeUndefined();
+    else {
+      expect(warning).toContain(target);
+      expect(warning).toContain(`${remaining} bytes left`);
+      expect(warning).toContain(parent);
+      expect(warning).not.toContain(join(root, "AGENTS.md"));
+    }
+  });
+
+  it("reports the seat override even if the override file is empty", () => {
+    const override = join(dirname(target), "AGENTS.override.md");
+    write(override, "");
+    configuration({ project_doc_max_bytes: 72 });
+    expect(codexGuidanceWarning(observation)).toContain(`Codex selects ${override}`);
+  });
+
+  it("counts the first selected fallback in a parent below a custom project marker", () => {
+    write(join(project, ".project-root"), "");
+    write(join(project, "README.md"), "ignored");
+    const fallback = join(project, "TEAM_GUIDE.md");
+    write(fallback, "x".repeat(12));
+    write(join(project, "OTHER_GUIDE.md"), "ignored");
+    configuration({ project_doc_max_bytes: 26, project_root_markers: [".project-root"],
+      project_doc_fallback_filenames: ["TEAM_GUIDE.md", "OTHER_GUIDE.md"] });
+    const warning = codexGuidanceWarning(observation);
+    expect(warning).toContain("14 bytes left");
+    expect(warning).toContain(fallback);
+    expect(warning).not.toContain("OTHER_GUIDE.md");
+  });
+
+  it("checks only the seat directory when there is no project root", () => {
+    write(join(project, "AGENTS.md"), "not selected".repeat(12));
+    configuration({ project_doc_max_bytes: 24, project_root_markers: [".no-codex-guidance-fixture-root"] });
+    expect(codexGuidanceWarning(observation)).toBeUndefined();
+  });
+
+  it("reports a zero cap as disabling project instructions", () => {
+    configuration({ project_doc_max_bytes: 0 });
+    expect(codexGuidanceWarning(observation)).toContain("loads no project instructions");
+  });
+
+  it("uses the default only as a warning threshold when the effective settings are unverified", () => {
+    observation.configuration = { reason: "the launch wrapper changes the settings" };
+    write(join(project, ".git"), "");
+    const parent = join(project, "AGENTS.md");
+    write(parent, "a".repeat(32 * 1024 - 24));
+    expect(codexGuidanceWarning(observation)).toBeUndefined();
+    write(parent, "a".repeat(32 * 1024 - 23));
+    const warning = codexGuidanceWarning(observation);
+    expect(warning).toContain(target);
+    expect(warning).toContain("default 32 KiB");
+    expect(warning).toContain("launch wrapper");
+  });
+});

@@ -15,6 +15,7 @@ import { codexMemberLaunch, withSeatGitDirs, type CodexMemberPermissions } from 
 import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
 import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "../domain/codex-daemon-support.js";
 import { codexNetworkDefaultArg, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
+import type { CodexGuidanceObservation } from "../domain/codex-guidance-budget.js";
 
 const CODEX_TYPES = new Set(["codex_id", "codex_last"]);
 const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
@@ -89,6 +90,7 @@ export class CodexResumeAdapter {
     codexPermissions?: CodexMemberPermissions,
     beforeNativeDispatch?: () => boolean,
     launchWrapper?: readonly string[],
+    codexGuidance?: CodexGuidanceObservation,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
       return { ok: false, code: "no_resume", message: "Codex resume not available" };
@@ -106,7 +108,7 @@ export class CodexResumeAdapter {
     if (filesystem) {
       try {
         const verified = await (this.options.verifyFilesystemPolicy ?? verifyCodexFilesystemPolicy)({ permissions: filesystem, cwd, codexHome, launchPath: this.options.launchPath, launchWrapper,
-          codexConfigProfile: codexConfigProfile?.trim() || undefined });
+          codexConfigProfile: codexConfigProfile?.trim() || undefined, ...(codexGuidance ? { guidance: codexGuidance } : {}) });
         if (!verified.ok) return { ok: false, code: "resume_failed", message: verified.error };
         if (!verified.verified) policyWarning = codexPolicyWarning(verified.reason);
       } catch { policyWarning = codexPolicyWarning("Native Codex configuration reader failed"); }
@@ -140,13 +142,17 @@ export class CodexResumeAdapter {
     const profileArg = codexConfigProfile ? ` -p ${shellQuote(codexConfigProfile)}` : "";
     const choice = permissions ? codexMemberLaunch(permissions) : undefined;
     const posture = choice ? profileArg + choice.args : codexPostureArg(profileArg, process.env, resolvedPosture);
+    const unverifiedGuidance = wrapped ? "the launch wrapper can change the effective configuration"
+      : profileArg && (choice || posture === profileArg) ? `the launch selects Codex profile ${codexConfigProfile}`
+      : undefined;
+    if (codexGuidance && unverifiedGuidance) codexGuidance.configuration = { reason: unverifiedGuidance };
     const appliedLaunch = choice ? choice.observation : observeCodexSandbox(posture);
     if (policyWarning) appliedLaunch.reason = policyWarning;
     const postureArg = posture + operationalLaunchArg("codex", choice ? { nonInterruptive }
       : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture });
     const readNetworkDefault = this.options.readNetworkDefault;
-    const networkArg = choice ? "" : await codexNetworkDefaultArg(seatCodexHome && readNetworkDefault ? ((dir: string) => readNetworkDefault(dir, seatCodexHome)) : readNetworkDefault,
-      appliedLaunch, cwd, tmuxSessionName);
+    const networkArg = choice ? "" : await codexNetworkDefaultArg(readNetworkDefault,
+      appliedLaunch, cwd, tmuxSessionName, unverifiedGuidance ? undefined : codexGuidance, seatCodexHome);
     const workspaceArg = !choice && teamPermissionDefault && !codexConfigProfile?.trim()
       && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write"
       ? codexTeamWorkspaceArg(this.options.prepareTeamWorkspace, tmuxSessionName) : "";

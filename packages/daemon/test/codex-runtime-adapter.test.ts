@@ -21,6 +21,7 @@ import { seedCodexThreads } from "./helpers/codex-state.js";
 import { execFileSync } from "node:child_process";
 import { provenCodexResume } from "./helpers/codex-resume-proof.js";
 import { codexCommandResumeToken } from "../src/domain/native-process-lineage.js";
+import { codexGuidanceSettings, type CodexGuidanceObservation } from "../src/domain/codex-guidance-budget.js";
 
 // Verbatim 250-byte Codex 0.160.0 menu capture, SHA-256
 // 45c70fc01c7d33f4652c9d42523f631734c62aac76f449ff0f2c15e99680ac9b.
@@ -3221,18 +3222,16 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     return arg === undefined ? undefined : JSON.parse(arg) as string;
   };
 
-  it.each(["project", "startup"] as const)("warns once after %s writes the complete UTF-8 AGENTS.md over the seat's budget", async via => {
+  it.each(["project", "startup"] as const)("records the complete UTF-8 AGENTS.md after %s without reading Codex config", async via => {
     const userGuidance = "User guidance.\n";
     const files = mockFs({ "/project/AGENTS.md": userGuidance, "/spec/a": "αβγ", "/spec/b": "🚀".repeat(12) });
-    const binding = { ...makeBinding(), accountHome: "/seat-account" };
+    const codexGuidance: CodexGuidanceObservation = {};
+    const binding = { ...makeBinding(), codexGuidance };
     const adapter = adapterFor(files);
     const write = () => via === "project"
       ? adapter.project(plan([guidance("a", "/spec/a"), guidance("b", "/spec/b")]), binding)
       : adapter.deliverStartup([startupFile("a", "/spec/a"), startupFile("b", "/spec/b")], binding);
-    let limit = 1;
-    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockImplementation(async () => ({
-      ok: true, configRead: { config: { project_doc_max_bytes: limit } }, requirementsRead: { requirements: null },
-    }));
+    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockImplementation(() => new Promise(() => {}));
     try {
       const first = await write();
       const final = files.readFile("/project/AGENTS.md");
@@ -3241,70 +3240,45 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
       expect(final).toContain("🚀".repeat(12));
       expect(final.length).toBeLessThan(bytes);
       expect(first.failed).toEqual([]);
-      expect(first.warnings?.filter(note => note.includes("project_doc_max_bytes"))).toEqual([
-        expect.stringContaining(`${bytes} bytes`),
-      ]);
-      expect(first.warnings?.join(" ")).toContain(binding.tmuxSession);
-      expect(first.warnings?.join(" ")).toContain("1-byte project_doc_max_bytes limit");
-      expect(read).toHaveBeenCalledTimes(1);
-      expect(read).toHaveBeenCalledWith(expect.objectContaining({ cwd: binding.cwd, codexHome: binding.accountHome }));
-      files.writeFile("/project/AGENTS.md", userGuidance);
-      limit = bytes;
-      expect((await write()).warnings ?? []).toEqual([]);
-      expect(files.readFile("/project/AGENTS.md")).toBe(final);
-      files.writeFile("/project/AGENTS.md", userGuidance);
-      read.mockResolvedValueOnce({ ok: false, reason: "reader unavailable" });
-      const unchecked = await write();
-      expect(unchecked.failed).toEqual([]);
-      expect(unchecked.warnings?.join(" ")).toContain("reader unavailable");
-      expect(files.readFile("/project/AGENTS.md")).toBe(final);
+      expect(codexGuidance.written).toEqual({ path: "/project/AGENTS.md", bytes });
+      expect(read).not.toHaveBeenCalled();
     } finally { read.mockRestore(); }
   });
 
-  it("names an unobservable profile or wrapper without using the unwrapped budget, and reads the budget when bypass drops the profile", async () => {
-    const files = mockFs({ "/spec/a": "a".repeat(40_000) });
-    const adapter = adapterFor(files);
-    const base = { ...makeBinding(), codexConfigProfile: "work", launchPosture: "floor" as const };
-    const write = (binding: NodeBinding) => adapter.project(plan([guidance("a", "/spec/a")]), binding);
-    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockResolvedValue({
-      ok: true, configRead: { config: { project_doc_max_bytes: 65_536 } }, requirementsRead: { requirements: null },
+  it.each(["floor", "full_bypass", "profile"] as const)("uses only existing launch configuration reads (%s)", async mode => {
+    const written = { path: "/project/AGENTS.md", bytes: 40_000 };
+    const codexGuidance: CodexGuidanceObservation = { written };
+    const effective = codexGuidanceSettings({ config: { project_doc_max_bytes: 65_536 } });
+    const readNetworkDefault = vi.fn(async (_cwd: string, _home?: string, guidance?: CodexGuidanceObservation) => {
+      if (guidance) guidance.configuration = effective;
+      return { apply: false as const, reason: "fixture", elapsedMs: 0 };
     });
-    try {
-      const named = await write(base);
-      const bytes = Buffer.byteLength(files.readFile("/project/AGENTS.md"));
-      expect(named.warnings).toEqual([expect.stringContaining(`${bytes} bytes`)]);
-      expect(named.warnings?.[0]).toContain("profile work");
-      expect(named.warnings?.[0]).toContain(base.tmuxSession);
-      const wrapped = await write({ ...base, launchWrapper: ["custom-launch"] });
-      expect(wrapped.warnings).toEqual([expect.stringContaining("launch wrapper")]);
-      expect(read).not.toHaveBeenCalled();
-      expect((await write({ ...base, launchPosture: "full_bypass" })).warnings ?? []).toEqual([]);
-      expect(read).toHaveBeenCalledTimes(1);
-    } finally { read.mockRestore(); }
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs(), sleep: async () => {}, readNetworkDefault,
+      verifyProfilePreflight: async profile => ({ ok: true, profile }) });
+    const binding = { ...makeBinding(), codexGuidance, launchPosture: mode === "full_bypass" ? "full_bypass" as const : "floor" as const,
+      ...(mode === "profile" ? { codexConfigProfile: "work" } : {}) };
+    expect((await adapter.launchHarness(binding, { name: "dev-review@test-rig" })).ok).toBe(true);
+    expect(readNetworkDefault).toHaveBeenCalledTimes(mode === "floor" ? 1 : 0);
+    expect(codexGuidance.configuration).toEqual(mode === "floor" ? effective
+      : mode === "profile" ? { reason: "the launch selects Codex profile work" } : undefined);
   });
 
   it("checks an existing block refreshed during launch-instruction delivery, and skips a queued-only block", async () => {
     const files = mockFs({ "/spec/a": "Before", "/spec/b": "Queued only" });
     const records = { get: () => undefined, set: () => {} };
     const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: files, managedBlockRecords: records });
-    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockResolvedValue({
-      ok: true, configRead: { config: { project_doc_max_bytes: 0 } }, requirementsRead: { requirements: null },
-    });
-    try {
-      await adapter.project(plan([guidance("a", "/spec/a")]), makeBinding());
-      const binding = { ...makeBinding(), guidanceLaunchInstructions: true };
-      files.writeFile("/spec/a", "Updated on disk");
-      read.mockClear();
-      await adapter.project(plan([]), binding);
-      expect((await adapter.deliverStartup([startupFile("b", "/spec/b")], binding)).warnings ?? []).toEqual([]);
-      expect(read).not.toHaveBeenCalled();
-      const refreshed = await adapter.deliverStartup([startupFile("a", "/spec/a")], binding);
-      const final = files.readFile("/project/AGENTS.md");
-      expect(final).toContain("Updated on disk");
-      expect(final).not.toContain("Queued only");
-      expect(refreshed.warnings?.join(" ")).toContain(`${Buffer.byteLength(final)} bytes`);
-      expect(refreshed.warnings?.join(" ")).toContain("0-byte project_doc_max_bytes limit");
-    } finally { read.mockRestore(); }
+    await adapter.project(plan([guidance("a", "/spec/a")]), makeBinding());
+    const codexGuidance: CodexGuidanceObservation = {};
+    const binding = { ...makeBinding(), guidanceLaunchInstructions: true, codexGuidance };
+    files.writeFile("/spec/a", "Updated on disk");
+    await adapter.project(plan([]), binding);
+    await adapter.deliverStartup([startupFile("b", "/spec/b")], binding);
+    expect(codexGuidance.written).toBeUndefined();
+    await adapter.deliverStartup([startupFile("a", "/spec/a")], binding);
+    const final = files.readFile("/project/AGENTS.md");
+    expect(final).toContain("Updated on disk");
+    expect(final).not.toContain("Queued only");
+    expect(codexGuidance.written).toEqual({ path: "/project/AGENTS.md", bytes: Buffer.byteLength(final) });
   });
 
   it("chooses launch instructions only for a fresh launch of Codex 0.164.0 or later with none configured", async () => {

@@ -755,7 +755,7 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
   };
 
   async function downThenUpExistingCodex(rigId: string, guidanceFile: string, codexVersion: string, betweenDownAndUp?: () => void,
-    guidanceBudgetWarning: NonNullable<RuntimeAdapter["guidanceBudgetWarning"]> = async () => undefined) {
+    guidanceBudget?: number) {
     db.prepare("UPDATE sessions SET resume_token = ? WHERE resume_token = ?").run(CODEX_TOKEN, TOKEN);
     const down = await new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux(), snapshotCapture, eventBus })
       .teardown(rigId);
@@ -783,7 +783,13 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
     const adapter = new CodexRuntimeAdapter({ tmux, listProcesses, sleep: async () => {}, codexHome: path.join(tmp, "codex-home"),
       codexSystemConfigDir: path.join(tmp, "etc-codex"), fsOps: { ...nodeFs, homedir: tmp },
       readResumeEvidence: () => ({ threadId: CODEX_TOKEN }), resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion }) });
-    vi.spyOn(adapter, "guidanceBudgetWarning").mockImplementation(guidanceBudgetWarning);
+    const launchHarness = adapter.launchHarness.bind(adapter);
+    vi.spyOn(adapter, "launchHarness").mockImplementation((binding, opts) => {
+      if (binding.codexGuidance && guidanceBudget !== undefined) {
+        binding.codexGuidance.configuration = { settings: { limit: guidanceBudget, fallbacks: [], rootMarkers: [".git"] } };
+      }
+      return launchHarness(binding, opts);
+    });
     const restore = new RestoreOrchestrator({
       db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture, checkpointStore,
       nodeLauncher: new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux }), tmuxAdapter: tmux,
@@ -825,18 +831,13 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
     const { rigId, guidanceFile } = launchedSeat({ runtime: "codex", podAware: true, userText: "Mis notas 📚\n" });
     const before = fs.readFileSync(guidanceFile);
     const { result } = await downThenUpExistingCodex(rigId, guidanceFile, "0.163.9",
-      mode === "already present" ? () => fs.writeFileSync(guidanceFile, before) : undefined, async (binding, bytes) => {
-        if (bytes === undefined) return;
-        if (mode === "unavailable budget") throw new Error("budget not available");
-        return `${binding.tmuxSession}: ${bytes} project guidance bytes`;
-      });
+      mode === "already present" ? () => fs.writeFileSync(guidanceFile, before) : undefined,
+      mode === "unavailable budget" ? undefined : 1);
     const bytes = fs.statSync(guidanceFile).size;
     expect(result.nodes[0]?.status).toBe("resumed");
     expect(fs.readFileSync(guidanceFile, "utf8")).toContain("Mis notas 📚");
-    const notes = result.warnings.filter(w => w.includes("project guidance bytes") || w.includes("project_doc_max_bytes"));
-    expect(notes).toEqual(mode === "already present" ? [] : mode === "unavailable budget"
-      ? [`AGENTS.md for Codex agent orch-lead@poc is ${bytes} bytes. OpenRig could not check project_doc_max_bytes (the restore launch settings could not be checked).`]
-      : [`orch-lead@poc: ${bytes} project guidance bytes`]);
+    const notes = result.warnings.filter(w => w.includes("project_doc_max_bytes") || w.includes("effective Codex project guidance"));
+    expect(notes).toEqual(mode === "write" ? [expect.stringContaining(`${guidanceFile} is ${bytes} bytes`)] : []);
   });
 
   it("an older Codex keeps the put-back: the blocks return to AGENTS.md beside the person's text, and the launch carries none", async () => {

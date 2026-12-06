@@ -76,6 +76,7 @@ export interface SuccessorNode {
    *  adapter emits no -p flag (unchanged for legacy/unpinned seats). */
   codexConfigProfile?: string | null;
   codexRebuildPermissions?: import("./codex-rebuild-permissions.js").CodexPermissionEnvelope;
+  codexGuidance?: import("./codex-guidance-budget.js").CodexGuidanceObservation;
   /** The seat's declared launch environment (its rig's `env:` with the member's over it). The
    *  successor is the same seat, so it gets the same environment; absent = none declared. */
   seatEnv?: SeatEnv;
@@ -738,6 +739,7 @@ function successorBinding(node: SuccessorNode, tmuxSession: string, tmuxPane: st
       // 0.5.2-07 A4-profile: the successor reads the seat's SPEC-pinned codex config profile (adapter emits -p).
       codexConfigProfile: node.codexConfigProfile ?? undefined,
       codexRebuildPermissions: node.codexRebuildPermissions,
+      ...(node.codexGuidance ? { codexGuidance: node.codexGuidance } : {}),
       ...(node.launchAdditions ? { launchAdditions: node.launchAdditions } : {}),
       ...(node.launchWrapper?.length ? { launchWrapper: node.launchWrapper } : {}),
       ...(bindingOverrides ?? {}),

@@ -771,6 +771,11 @@ The guidance still goes to the repository `AGENTS.md`, as before, when:
   first puts the seat's missing blocks back in the repository `AGENTS.md` from its saved startup context;
 - Codex is older than 0.164.0, or its version is unknown.
 
+When a launch writes `AGENTS.md`, OpenRig can use the configuration the launch already reads to check how much of the
+project instruction budget remains for that file. A warning names the file and the earlier project files that consume
+the budget, or names a same-directory override. When OpenRig cannot establish the launch's settings, it warns only if the
+file or the total under the default discovery rules exceeds 32 KiB. This check adds no Codex configuration request.
+
 A resume of the seat's own conversation, on a snapshot restore or `rig up --existing`, chooses as a fresh launch
 does: on Codex 0.164.0 or later with none configured, the guidance blocks the repository `AGENTS.md` doesn't hold go
 with the resume as `-c developer_instructions=…` instead of being put back in that file, and the guidance file its

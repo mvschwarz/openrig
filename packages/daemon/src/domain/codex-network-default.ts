@@ -14,6 +14,7 @@
 import { spawn } from "node:child_process";
 import { shellQuote } from "../adapters/shell-quote.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
+import { codexGuidanceSettings, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 
 /** The override added to an eligible launch. */
 export const CODEX_NETWORK_DEFAULT_OVERRIDE = "sandbox_workspace_write.network_access=true";
@@ -22,7 +23,7 @@ export type CodexNetworkDecision = { apply: true } | { apply: false; reason: str
 export type CodexNetworkDefault = CodexNetworkDecision & { elapsedMs: number };
 /** Reads the network default for a seat that would run in `cwd`. */
 /** `codexHome` is the seat's own home when it has one; it wins over the reader's own. */
-export type CodexNetworkDefaultReader = (cwd: string, codexHome?: string) => Promise<CodexNetworkDefault>;
+export type CodexNetworkDefaultReader = (cwd: string, codexHome?: string, guidance?: CodexGuidanceObservation) => Promise<CodexNetworkDefault>;
 
 /** ConfigRequirements fields (app-server v2, 0.160.0) that cannot restrict network inside workspace-write. */
 const UNRELATED_REQUIREMENTS = new Set([
@@ -91,13 +92,15 @@ export async function codexNetworkDefaultArg(
   appliedLaunch: AppliedLaunchObservation,
   cwd: string,
   session: string,
+  guidance?: CodexGuidanceObservation,
+  codexHome?: string,
 ): Promise<string> {
   if (!read || appliedLaunch.state !== "observed" || appliedLaunch.value !== "workspace-write" || appliedLaunch.approvalPolicy != null) {
     return "";
   }
   let result: CodexNetworkDefault;
   try {
-    result = await read(cwd);
+    result = guidance ? await read(cwd, codexHome, guidance) : codexHome ? await read(cwd, codexHome) : await read(cwd);
   } catch (error) {
     result = { ...no(`the reader failed: ${firstLine(error)}`), elapsedMs: 0 };
   }
@@ -122,11 +125,12 @@ export const CODEX_NETWORK_READER_DEADLINE_MS = 4_000;
 
 /** The production reader: asynchronous, so the daemon keeps serving while Codex starts. */
 export function codexNetworkDefaultReader(options: CodexNetworkReaderOptions = {}): CodexNetworkDefaultReader {
-  return async (cwd, seatHome) => {
+  return async (cwd, seatHome, guidance) => {
     const started = performance.now();
     const result = await readCodexConfiguration({ ...options, cwd, codexHome: seatHome ?? options.codexHome,
       args: ["-c", 'sandbox_mode="workspace-write"', "-c", "features.plugins=false", "-c", "features.apps=false"] });
     const decision = result.ok ? decideCodexNetworkDefault(result.configRead, result.requirementsRead) : no(result.reason);
+    if (guidance) guidance.configuration = result.ok ? codexGuidanceSettings(result.configRead) : { reason: result.reason };
     return { ...decision, elapsedMs: Math.round(performance.now() - started) };
   };
 }
