@@ -9,6 +9,7 @@ import { boundSessionNameProblem, validateSessionName } from "./session-name.js"
 import { formatWatchdogRegistrationError } from "./watchdog-auto-registration.js";
 import type { ClaudeLaunchedProcess, ClaudeResumeRotation } from "./native-process-lineage.js";
 import { parseClaudeLaunchRecord, type ClaudeLaunchRecord } from "./claude-launch-record.js";
+import { parseCodexThreadRecord, type CodexThreadRecord } from "./codex-thread-record.js";
 import { reusedStatement } from "../db/reused-statement.js";
 import type { SessionContinuity, SessionRecap } from "./native-session-history.js";
 
@@ -855,6 +856,31 @@ export class SessionRegistry {
       if (record && record.pid === process.pid && record.startedAt === process.startedAt) return record;
     }
     return null;
+  }
+
+  /** #4474: the Codex thread recorded for this process (pid and start time), on any of the node's rows; null otherwise. */
+  codexThreadOfProcess(nodeId: string, process: { pid: number; startedAt: string }): CodexThreadRecord | null {
+    if (!this.hasCodexThreadColumn()) return null;
+    const rows = this.db.prepare("SELECT codex_thread FROM sessions WHERE node_id = ? AND codex_thread IS NOT NULL").all(nodeId) as Array<{ codex_thread: string }>;
+    for (const row of rows) {
+      const record = parseCodexThreadRecord(row.codex_thread);
+      if (record && record.pid === process.pid && record.startedAt === process.startedAt) return record;
+    }
+    return null;
+  }
+
+  /** #4474: record which Codex thread a process of this row runs. Replaces any earlier record: it names its own process. */
+  recordCodexThread(sessionId: string, record: Omit<CodexThreadRecord, "recordedAt">): void {
+    if (!this.hasCodexThreadColumn()) return;
+    this.db.prepare("UPDATE sessions SET codex_thread = ? WHERE id = ?")
+      .run(JSON.stringify({ ...record, recordedAt: new Date().toISOString() }), sessionId);
+  }
+
+  private codexThreadColumn: boolean | undefined;
+  private hasCodexThreadColumn(): boolean {
+    this.codexThreadColumn ??= (this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>)
+      .some((column) => column.name === "codex_thread");
+    return this.codexThreadColumn;
   }
 
   private claudeLaunchColumn: boolean | undefined;

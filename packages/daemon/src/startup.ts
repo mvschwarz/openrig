@@ -1801,9 +1801,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     native: {
       getPanePid: async (target) => tmuxAdapter.getPanePid ? tmuxAdapter.getPanePid(target) : null,
       listProcesses: () => modelCensus.list(),
-      readThreadIdByPid: async (pid, identity) => readThreadIdAcrossHomes(
-        [modelThreads, ...declaredRuntimeHomes(db, "codex").filter(home => home !== configuredCodexHome).map(modelThreadsFor)], pid, identity),
+      readThreadIdByPid: async (pid, identity, report) => readThreadIdAcrossHomes(
+        [modelThreads, ...declaredRuntimeHomes(db, "codex").filter(home => home !== configuredCodexHome).map(modelThreadsFor)], pid, identity, report),
     },
+    codexThreads: sessionRegistry,
     codexRollout: (threadId, sessionName, reporting) => reporting
       ? contextUsageStore.readCodexTranscriptPath(threadId)
       : contextUsageStore.readCodexAndNormalize({ threadId, sessionName }).transcriptPath,

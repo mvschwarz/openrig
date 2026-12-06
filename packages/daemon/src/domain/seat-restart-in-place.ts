@@ -16,6 +16,7 @@ import {
   type NativeProcessLister, type NativeProcessRow,
 } from "./native-process-lineage.js";
 import { CodexThreadIdResolver, resolveCodexDbPaths, type CodexThreadEvidence } from "./codex-thread-id.js";
+import { readRecordedCodexThread, type CodexThreadRecordStore } from "./codex-thread-record.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { terminatePaneInPlace, type PaneCutoverTiming } from "./pane-cutover.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
@@ -77,8 +78,7 @@ export interface ProcessFacts {
 
 export interface InPlaceRestartIo {
   readProcess(pid: number): Promise<ProcessFacts | null>;
-  readThreadId(pid: number, startedAt: string, codexHome: string): Promise<string | undefined>;
-  /** The same read as readThreadId, with whether it met no detected incompleteness (discovery, open, query). */
+  /** The thread the process's own logs name, with whether the read met no detected incompleteness (discovery, open, query). */
   readThreadEvidence(pid: number, startedAt: string, codexHome: string): Promise<CodexThreadEvidence>;
   /** `cli_auth_credentials_store` from the home's config.toml: the value, null when unset, undefined when unreadable. */
   readCredentialStore(codexHome: string): string | null | undefined;
@@ -480,10 +480,18 @@ export class CodexInPlaceRestart {
     if (!codexHome) return { ok: false, code: "settings_unverified", message: "The running Codex's home could not be determined (no CODEX_HOME or HOME). Nothing was stopped." };
 
     // The conversation the PROCESS is on: argv for a resumed Codex, its own native logs for a fresh one.
+    // OpenRig's record of this exact process comes first: a resumed Codex that switched conversation keeps its argv.
+    const recorded = startedAt ? this.deps.sessionRegistry.codexThreadOfProcess(seat.nodeId, { pid: process.pid, startedAt }) : null;
+    if (recorded && recorded.threadId !== token) {
+      return { ok: false, code: "resume_binding_unverified", detail: { reason: "recorded thread differs", recordedConversation: recorded.threadId },
+        message: `OpenRig's record of the running Codex names conversation ${recorded.threadId}, not the seat's stored conversation ${token}. Nothing was stopped and nothing was typed.`,
+        guidance: "Check the seat's conversation (rig seat set-resume-token records one) before restarting it in place." };
+    }
     const argvToken = codexProcessResumeToken(process);
     let conversationProof: "argv" | "native_logs";
     if (argvToken === token) conversationProof = "argv";
-    else if (argvToken === undefined && startedAt && (await this.io.readThreadId(process.pid, startedAt, codexHome)) === token) conversationProof = "native_logs";
+    else if (argvToken === undefined && startedAt
+      && (await readSeatCodexThread(this.io, this.deps.sessionRegistry, seat.nodeId, target.sessionId, { pid: process.pid, startedAt }, codexHome)) === token) conversationProof = "native_logs";
     else return { ok: false, code: "resume_binding_unverified", message: "The running Codex could not be proven to be on the seat's stored conversation (checked: its argv, then its native logs). Nothing was stopped." };
 
     // Its argv resumes the stored conversation, but its own logs may say it has moved on. Refuse only when a read with no
@@ -1265,6 +1273,14 @@ export async function darwinProcessFacts(pid: number, reads: DarwinProcessReads 
   return { cwd, exe, env, argv: launch.argv };
 }
 
+/** #4474: the thread a fresh-launched Codex process is on: the seat's record of that process (pid and start time); its own
+ *  logs only when it has none yet, recorded then. */
+export function readSeatCodexThread(io: Pick<InPlaceRestartIo, "readThreadEvidence">, records: CodexThreadRecordStore, nodeId: string,
+  sessionId: string, process: { pid: number; startedAt: string }, codexHome: string): Promise<string | undefined> {
+  return readRecordedCodexThread(nodeId, sessionId, process,
+    async () => (await io.readThreadEvidence(process.pid, process.startedAt, codexHome)).thread, records);
+}
+
 export function defaultInPlaceRestartIo(): InPlaceRestartIo {
   return {
     async readProcess(pid) {
@@ -1286,9 +1302,6 @@ export function defaultInPlaceRestartIo(): InPlaceRestartIo {
       } catch {
         return null;
       }
-    },
-    async readThreadId(pid, startedAt, codexHome) {
-      return (await new CodexThreadIdResolver({ codexHome }).resolveWithReadability(pid, startedAt)).thread;
     },
     async readThreadEvidence(pid, startedAt, codexHome) {
       return new CodexThreadIdResolver({ codexHome }).resolveWithReadability(pid, startedAt);

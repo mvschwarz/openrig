@@ -10,6 +10,7 @@ import { piSeatPaths } from "../../adapters/pi-runner-protocol.js";
 import { canonicalModelPin, modelsMatch } from "./model-divergence-monitor.js";
 import { isShellForeground } from "../shell-classifier.js";
 import { commandNamesClaude } from "../native-process-lineage.js";
+import type { CodexCaptureReporter } from "../codex-thread-id.js";
 
 export interface ProcessRow {
   pid: number;
@@ -27,13 +28,14 @@ export interface CurrentGenerationDeps {
   /** `fresh`: a census begun now, not a reused or in-flight one (ProcessCensus.list); a lister may ignore it. */
   listProcesses: (opts?: { fresh?: boolean }) => Promise<ProcessRow[]>;
   /** Codex: thread id for a live codex pid (the logs join; async post-F1).
-   *  `identity` = the census row's startedAt (pid+start-time reuse guard). */
-  readThreadIdByPid: (pid: number, identity?: string) => Promise<string | undefined> | string | undefined;
+   *  `identity` = the census row's startedAt (pid+start-time reuse guard). `report` receives a miss's reason. */
+  readThreadIdByPid: (pid: number, identity?: string, report?: CodexCaptureReporter) => Promise<string | undefined> | string | undefined;
 }
 
 export type CurrentRecordResolution =
   | { ok: true; id: string }
-  | { ok: false; reason: string };
+  /** `noLogRow`: every Codex process's read found no log row naming a thread (Codex pruned them), not a conflict. */
+  | { ok: false; reason: string; noLogRow?: true };
 
 export interface ClaudeOccupantRecordInput {
   sessionName: string;
@@ -336,10 +338,12 @@ export async function resolveLiveCodexThreadId(
   if (codexPids.length === 0) return { ok: false, reason: `no codex process under the live pane of ${sessionTarget}` };
   const ids = new Set<string>();
   const readStarts = new Map<number, string | undefined>();
+  let onlyUnlogged = true;
   for (const pid of codexPids) {
     const startedAt = processes.find((p) => p.pid === pid)?.startedAt;
-    const threadId = await deps.readThreadIdByPid(pid, startedAt);
-    if (threadId) { ids.add(threadId); readStarts.set(pid, startedAt); }
+    let miss: string | undefined;
+    const threadId = await deps.readThreadIdByPid(pid, startedAt, (diagnostic) => { miss = diagnostic.reason; });
+    if (threadId) { ids.add(threadId); readStarts.set(pid, startedAt); } else if (miss !== "no_log_row") onlyUnlogged = false;
   }
   // A process can end, and its PID be reused, while its read awaits (an OS open-file read is the longest). A census begun
   // after the reads must still give each PID that yielded a thread the start it was read with. Only a lister that honours
@@ -355,7 +359,7 @@ export async function resolveLiveCodexThreadId(
   }
   if (ids.size === 1) return { ok: true, id: [...ids][0]! };
   if (ids.size > 1) return { ok: false, reason: `multiple codex threads under the live pane of ${sessionTarget}` };
-  return { ok: false, reason: `live codex process under ${sessionTarget} yielded no thread id from its logs` };
+  return { ok: false, reason: `live codex process under ${sessionTarget} yielded no thread id from its logs`, ...(onlyUnlogged ? { noLogRow: true as const } : {}) };
 }
 
 export interface PiOccupantRecordInput {
