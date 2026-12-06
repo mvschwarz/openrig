@@ -601,7 +601,7 @@ export class RunnerPermissions {
     }
     const route = this.seatReturnRoute(seat.sessionName);
     if (route?.handedOnMinutesAgo !== undefined) return { ok: true, address: route.address, source: "return-route",
-      why: `your conversation's work (${route.row}) was handed on by ${seat.sessionName} ${route.handedOnMinutesAgo} min ago, and this address is that work's return route; the seat holds no open work with a route and nothing in progress, so its prompt comes to the conversation it last worked for` };
+      why: `your conversation's work (${route.row}) was handed off by ${seat.sessionName} ${route.handedOnMinutesAgo} min ago, and this address is that work's return route; the seat holds no open work with a route and nothing in progress, so its prompt comes to the conversation it last worked for` };
     if (route) return { ok: true, address: route.address, source: "return-route",
       why: route.routes > 1 && !route.inProgress
         ? `your conversation handed ${seat.sessionName} its newest open work (${route.row}), and this address is that work's return route; it holds open work from ${route.routes} conversations, and none is in progress`

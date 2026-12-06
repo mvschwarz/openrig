@@ -272,6 +272,12 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
   - a held `live` slot takes room under `max` like any agent: when held `live` agents take all the room under `max`,
     the pool adds nothing and moves no row until a later change on one of them ends its hold.
 - **A `live` agent whose session ended outside the pool.**
+  - *Measured in one case.* In a pool of one, with a scripted test agent (not a model) and no open work, the agent's
+    tmux session was killed from outside, with no `rig` or pool command. Both times this was run, the pool gave its room
+    back and sent the next new task to a replacement agent in about three minutes, inside a four-minute limit. Nothing
+    wider is established: a real model agent, a pool larger than one, other ways a session ends (such as an agent
+    exiting on its own), macOS, and a person using a pool themselves haven't been measured. What follows is how the
+    pool is meant to get its room back from such an agent.
   - *What is drained.* In any pool, draining or not, a `live` agent with no reuse hold and no work (no open row, no held
     message) whose latest session ended without the pool stopping it (it `exited`, or someone killed it and its node's
     executor is confirmed stopped), not stopped on purpose unless the pool is draining (see below), and that no restore
@@ -309,7 +315,8 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
 - **After `pool: {}`.** Clearing the block on re-apply leaves the job running: it drains the free agents with the
   block it was last ensured with (`context.pool`), leaves busy agents `live` until they are free, and ends
   (`terminal`) once every agent is `drained` and the block is still absent. A `live` agent whose session ended outside
-  the pool is drained as in any pool, above; an unknown or stale status is not gone.
+  the pool is meant to be drained as in any pool, above (measured only in the one case described there); an unknown
+  or stale status is not gone.
 - **Holds.** The whole pool is held, and nothing is moved, drained, added or brought back, while:
   - the job is not `active` (stopped by an operator, or ended);
   - the stored block can't be read (the notes carry an advisory; nothing is removed);

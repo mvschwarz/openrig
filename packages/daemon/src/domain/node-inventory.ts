@@ -8,8 +8,10 @@ import fs from "node:fs";
 import type { CaptureObserver, ObservedBinding } from "./capture-observer.js";
 import type Database from "better-sqlite3";
 import { decodeTime } from "ulid";
-import { resolveActiveOccupantRow } from "./active-occupant.js";
-import type { NodeInventoryEntry, NodeDetailEntry, NodeDetailPeer, NodeDetailEdge, NodeDetailCompactSpec, NodeRestoreOutcome, NodeOriented, NodeLifecycleState, Binding, RestoreResult, NodeRecoveryGuidance, Snapshot, WorkspaceSpec, SeatIdentityVerdict, SeatIdentityVerdictKind, AgentActivity, SeatActivity } from "./types.js";
+import { resolveActiveOccupantRow, resolveActiveSnapshotSession } from "./active-occupant.js";
+import { followCurrentSeatSession, type CurrentSeatSessionFollow } from "./rehydrate-eligibility.js";
+import { carriesDownSeatResumeSources, SnapshotRepository } from "./snapshot-repository.js";
+import type { NodeInventoryEntry, NodeDetailEntry, NodeDetailPeer, NodeDetailEdge, NodeDetailCompactSpec, NodeRestoreOutcome, NodeOriented, NodeLifecycleState, Binding, RestoreResult, NodeRecoveryGuidance, Snapshot, Session, WorkspaceSpec, SeatIdentityVerdict, SeatIdentityVerdictKind, AgentActivity, SeatActivity } from "./types.js";
 import { identityVerdictConfirmsSessionMissing, identityVerdictConfirmsExecutorStopped, identityVerdictDownranksRunning } from "./types.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { resolveSeatEffort } from "./seat-effort.js";
@@ -442,6 +444,9 @@ export function deriveNodeLifecycleState(input: {
    *  `attention_required` (no false-green). `verified`, `tmux_unavailable`,
    *  and an absent verdict leave the projection unchanged. */
   identityVerdict?: SeatIdentityVerdictKind | null;
+  /** What an explicit relaunch resumes when the snapshot's choice predates the seat's current session
+   *  (followCurrentSeatSession), so recoverable says what `rig launch <rig> <seat>` will do. */
+  currentSeatSession?: CurrentSeatSessionFollow;
 }): NodeLifecycleState {
   // L3: the explicit `attention_required` outcome (Claude resume-selection
   // prompt) and the L2 proxy (failed + alive tmux session) both surface as
@@ -461,6 +466,8 @@ export function deriveNodeLifecycleState(input: {
     if (identityVerdictDownranksRunning(input.identityVerdict)) return "attention_required";
     return "running";
   }
+  if (input.currentSeatSession?.kind === "resume") return "recoverable";
+  if (input.currentSeatSession?.kind === "decide") return "detached";
   if (input.usableSnapshot) {
     // OPR.0.5.7.1 — recoverability follows the RESOLVED occupant (the same
     // four-way ladder execution consumes), never the first matching row: a
@@ -919,6 +926,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string): Project
   const currentLaunchObservations = new AppliedLaunchObservationStore(db).readCurrentObservations();
   const permissionSelections = readPermissionSelectionsMap(db);
   const customPolicyCache = new Map<string, string | null>();
+  const launchSnapshotByRig = new Map<string, Snapshot | null>();
 
   const rows = queryInventoryRows(db, rigId);
 
@@ -932,6 +940,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string): Project
       currentLaunchObservations,
       permissionSelections,
       customPolicyCache,
+      launchSnapshotByRig,
     }),
   );
 }
@@ -1093,6 +1102,9 @@ interface InventoryBuildContext {
   permissionSelections: PermissionSelectionsLookup;
   /** Per-inventory-build custom-policy target cache so shared targets are probed/read at most once per build. */
   customPolicyCache: Map<string, string | null>;
+  /** Per-inventory-build cache of each rig's launch snapshot selection (`findLatestRestoreUsable`), so a rig's stopped
+   *  seats share one selection per build instead of each reading and decoding the rig's snapshots again. */
+  launchSnapshotByRig: Map<string, Snapshot | null>;
 }
 
 interface ProjectedNodeInventoryItem {
@@ -1120,6 +1132,7 @@ function buildInventoryItem(
     currentLaunchObservations,
     permissionSelections,
     customPolicyCache,
+    launchSnapshotByRig,
   } = ctx;
   const launchWrapper = parseStoredLaunchWrapper(row.launch_wrapper, `Seat ${row.node_id} launch_wrapper`);
   if (launchWrapper && !isLaunchWrapperRuntime(row.runtime)) {
@@ -1199,6 +1212,8 @@ function buildInventoryItem(
     nodeId: row.node_id,
     usableSnapshot,
     identityVerdict: identityVerdict?.verdict ?? null,
+    currentSeatSession: sessionStatus !== "running"
+      ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot, launchSnapshotByRig) : undefined,
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
@@ -1302,6 +1317,32 @@ function buildInventoryItem(
   };
 }
 
+/** The explicit relaunch's current-session decision for a seat that isn't running, read from this projection's snapshot
+ *  as the launch reads its occupant and carried source. When the newest snapshot names no running occupant (every seat
+ *  was down), this projection has none, and the launch's own selection is read instead, once per rig per build. */
+function psCurrentSeatSession(db: Database.Database, rigId: string, nodeId: string, runtime: string | null,
+  restorePolicy: string | null, usable: Snapshot | null, launchSnapshotByRig: Map<string, Snapshot | null>): CurrentSeatSessionFollow | undefined {
+  if ((restorePolicy ?? "resume_if_possible") !== "resume_if_possible") return undefined;
+  try {
+    let snapshot = usable;
+    if (!snapshot) {
+      if (!launchSnapshotByRig.has(rigId)) launchSnapshotByRig.set(rigId, new SnapshotRepository(db).findLatestRestoreUsable(rigId));
+      snapshot = launchSnapshotByRig.get(rigId) ?? null;
+    }
+    if (!snapshot) return undefined;
+    const captured = resolveActiveSnapshotSession(snapshot.data, nodeId);
+    if (captured.kind === "ambiguous") return undefined;
+    const carried = captured.kind === "none" && carriesDownSeatResumeSources(snapshot.kind) ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
+    if (carried && carried.nodeId !== nodeId) return undefined; // a contradictory carried source keeps the launch's own decision
+    const sessions = db.prepare("SELECT id, node_id AS nodeId, status, resume_type AS resumeType, resume_token AS resumeToken FROM sessions WHERE node_id = ?")
+      .all(nodeId) as Session[];
+    const source = captured.kind === "resolved" ? captured.session : carried?.nodeId === nodeId ? carried : null;
+    return followCurrentSeatSession(db, sessions, rigId, nodeId, source?.id ?? null, runtime, source?.resumeToken);
+  } catch {
+    return undefined; // a projection read never fails on this forecast
+  }
+}
+
 function buildInventoryEntry(
   db: Database.Database,
   row: InventoryRow,
@@ -1373,6 +1414,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
   const currentLaunchObservations = new AppliedLaunchObservationStore(db).readCurrentObservations(); // one launch-fact read
   const permissionSelections = readPermissionSelectionsMap(db);
   const customPolicyCache = new Map<string, string | null>();
+  const launchSnapshotByRig = new Map<string, Snapshot | null>();
   const out = new Map<string, NodeInventoryEntry[]>();
   for (const row of rows) {
     const entry = buildInventoryEntry(db, row, {
@@ -1384,6 +1426,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
       currentLaunchObservations,
       permissionSelections,
       customPolicyCache,
+      launchSnapshotByRig,
     });
     let list = out.get(row.rig_id);
     if (!list) { list = []; out.set(row.rig_id, list); }

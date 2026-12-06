@@ -947,6 +947,139 @@ profiles:
     } finally { db?.close(); fs.rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("names a Codex seat's skill file the catalog can't index exactly once in the launch result", async () => {
+    // The instantiator and the startup orchestrator both write the seat's catalog; only the later write, the one the seat
+    // starts with, names what it left out, so each rejected file is one warning, not one per writer.
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "instantiator-rejected-skill-codex-"));
+    let db: ReturnType<typeof createFullTestDb> | undefined;
+    try {
+      const installed = nodePath.join(root, "installed");
+      const plugin = nodePath.join(installed, "agents/impl/plugins/core");
+      const project = nodePath.join(root, "project");
+      fs.mkdirSync(nodePath.join(plugin, ".codex-plugin"), { recursive: true });
+      fs.writeFileSync(nodePath.join(plugin, ".codex-plugin/plugin.json"), '{"name":"core","version":"0.1.4"}');
+      fs.mkdirSync(nodePath.join(plugin, "skills/queue-handoff"), { recursive: true });
+      fs.writeFileSync(nodePath.join(plugin, "skills/queue-handoff/SKILL.md"), "---\nname: queue-handoff\ndescription: Use when handing work to another seat.\n---\nPlugin\n");
+      fs.writeFileSync(nodePath.join(installed, "agents/impl/agent.yaml"), 'name: impl\nversion: "1.0"\nresources:\n  plugins:\n    - id: core\n      source:\n        kind: local\n        path: plugins/core\nprofiles:\n  default:\n    uses:\n      plugins: [core]\n');
+      fs.mkdirSync(project, { recursive: true });
+      execFileSync("git", ["init", "-q", project]);
+      const fixture = setup(undefined, undefined, undefined, undefined, undefined, {
+        fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf8"), exists: fs.existsSync },
+        skillsRootResolver: () => nodePath.join(root, "no-catalog"), skillReconciler: vi.fn(reconcileSkillLoadout),
+      });
+      db = fixture.db;
+      const rig = makeRigSpec({ pods: [{ id: "dev", label: "Dev", edges: [], members: [
+        { id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex", cwd: project },
+      ] }] });
+      // A skill file already in the seat's storage before this launch (a person's, or from an earlier launch) whose plain
+      // YAML description holds ": ", so the scan can't index it; both catalog writes see it.
+      let rejected = "";
+      const result = await fixture.inst.instantiate(RigSpecCodec.serialize(rig), installed, { prelaunchHook: async (rigId) => {
+        rejected = nodePath.join(seatSkillsRoot(rigId, "dev.impl", "codex"), "tour-guide", "SKILL.md");
+        fs.mkdirSync(nodePath.dirname(rejected), { recursive: true });
+        fs.writeFileSync(rejected, "---\nname: tour-guide\ndescription: folders with tour: true\n---\nbody\n");
+        return { ok: true };
+      } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const seat = seatSkillsRoot(result.ok ? result.result.rigId : "", "dev.impl", "codex");
+      expect(rejected.startsWith(seat)).toBe(true);
+      expect(fs.existsSync(rejected)).toBe(true);
+      expect(fs.readFileSync(nodePath.join(nodePath.dirname(seat), "catalog.md"), "utf8")).not.toContain("tour-guide");
+      const text = JSON.stringify(result);
+      expect(text.split(`seat_skill_not_indexed: ${rejected}: `).length - 1, text).toBe(1);
+    } finally { db?.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  // #4475 r2: a launch that ends before startup's own catalog write keeps the early scan's note, once; one whose final
+  // scan finds the file repaired carries no stale note.
+  async function launchWithRejectedSkill(arrange: (fixture: ReturnType<typeof setup>, rejectedPath: () => string) => void) {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "instantiator-rejected-skill-r2-"));
+    const installed = nodePath.join(root, "installed");
+    const plugin = nodePath.join(installed, "agents/impl/plugins/core");
+    const project = nodePath.join(root, "project");
+    fs.mkdirSync(nodePath.join(plugin, ".codex-plugin"), { recursive: true });
+    fs.writeFileSync(nodePath.join(plugin, ".codex-plugin/plugin.json"), '{"name":"core","version":"0.1.4"}');
+    fs.mkdirSync(nodePath.join(plugin, "skills/queue-handoff"), { recursive: true });
+    fs.writeFileSync(nodePath.join(plugin, "skills/queue-handoff/SKILL.md"), "---\nname: queue-handoff\ndescription: Use when handing work to another seat.\n---\nPlugin\n");
+    fs.writeFileSync(nodePath.join(installed, "agents/impl/agent.yaml"), 'name: impl\nversion: "1.0"\nresources:\n  plugins:\n    - id: core\n      source:\n        kind: local\n        path: plugins/core\nprofiles:\n  default:\n    uses:\n      plugins: [core]\n');
+    fs.mkdirSync(project, { recursive: true });
+    execFileSync("git", ["init", "-q", project]);
+    const fixture = setup(undefined, undefined, undefined, undefined, undefined, {
+      fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf8"), exists: fs.existsSync },
+      skillsRootResolver: () => nodePath.join(root, "no-catalog"), skillReconciler: vi.fn(reconcileSkillLoadout),
+    });
+    let rejected = "";
+    arrange(fixture, () => rejected);
+    const rig = makeRigSpec({ pods: [{ id: "dev", label: "Dev", edges: [], members: [
+      { id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex", cwd: project },
+      // A second seat that launches, so the rig's result carries the failed seat's own warnings.
+      { id: "qa", agentRef: "local:agents/qa", profile: "default", runtime: "claude-code", cwd: project },
+    ] }] });
+    fs.mkdirSync(nodePath.join(installed, "agents/qa"), { recursive: true });
+    fs.writeFileSync(nodePath.join(installed, "agents/qa/agent.yaml"), agentYaml("qa"));
+    try {
+      const result = await fixture.inst.instantiate(RigSpecCodec.serialize(rig), installed, { prelaunchHook: async (rigId) => {
+        rejected = nodePath.join(seatSkillsRoot(rigId, "dev.impl", "codex"), "tour-guide", "SKILL.md");
+        fs.mkdirSync(nodePath.dirname(rejected), { recursive: true });
+        fs.writeFileSync(rejected, "---\nname: tour-guide\ndescription: folders with tour: true\n---\nbody\n");
+        return { ok: true };
+      } });
+      const text = JSON.stringify(result);
+      return { text, rejected, count: text.split(`seat_skill_not_indexed: ${rejected}: `).length - 1 };
+    } finally { fixture.db.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  }
+
+  it("still names a rejected skill file once when the launch fails at projection, before startup's own catalog write", async () => {
+    const { text, count } = await launchWithRejectedSkill(({ codexAdapter }) => {
+      vi.mocked(codexAdapter.project).mockResolvedValue({ projected: [], skipped: [], failed: [{ effectiveId: "x", error: "disk full" }] } as never);
+    });
+    expect(text).toContain("Projection failed for x: disk full");
+    expect(count, text).toBe(1);
+  });
+
+  it("still names a rejected skill file once when a required pre-launch file isn't delivered", async () => {
+    const { text, count } = await launchWithRejectedSkill(({ codexAdapter }) => {
+      vi.mocked(codexAdapter.deliverStartup).mockResolvedValue({ delivered: 0, failed: [{ path: "startup.md", error: "read-only" }] } as never);
+    });
+    expect(text).toContain("Pre-launch file delivery failed: startup.md: read-only");
+    expect(count, text).toBe(1);
+  });
+
+  it("carries no stale rejection when the file is repaired before startup's own catalog write", async () => {
+    const { text, count } = await launchWithRejectedSkill(({ codexAdapter }, rejectedPath) => {
+      vi.mocked(codexAdapter.project).mockImplementation(async () => {
+        fs.writeFileSync(rejectedPath(), "---\nname: tour-guide\ndescription: \"folders with tour: true\"\n---\nbody\n");
+        return { projected: [], skipped: [], failed: [] } as never;
+      });
+    });
+    expect(count, text).toBe(0);
+  });
+
+  // #4475: the launch says whether startup's own catalog scan ran, so a restore's delegated fresh launch can drop its
+  // own early notes on the same rule.
+  it.each([
+    ["ran", false, true],
+    ["didn't run (projection failed first)", true, undefined],
+  ] as const)("says whether startup's own catalog scan %s", async (_label, failProjection, expected) => {
+    const scanned = new Map<string, true | undefined>();
+    await launchWithRejectedSkill(({ inst, codexAdapter }) => {
+      if (failProjection) {
+        vi.mocked(codexAdapter.project).mockResolvedValue({ projected: [], skipped: [], failed: [{ effectiveId: "x", error: "disk full" }] } as never);
+      }
+      // The agent launch every path ends in: the rig's own launch, launchBinding and launchPersistedFresh.
+      type AgentLaunch = (input: { qualifiedId: string }) => Promise<{ seatCatalogScanned?: true }>;
+      const target = inst as unknown as { launchExistingAgentMember: AgentLaunch };
+      const launch = target.launchExistingAgentMember.bind(inst);
+      vi.spyOn(target, "launchExistingAgentMember").mockImplementation(async (input) => {
+        const launched = await launch(input);
+        scanned.set(input.qualifiedId, launched.seatCatalogScanned);
+        return launched;
+      });
+    });
+    expect(scanned.has("dev.impl")).toBe(true);
+    expect(scanned.get("dev.impl")).toBe(expected);
+  });
+
   it("dedupes role guidance when the same file is referenced by resources.guidance and startup.files", async () => {
     const db = createFullTestDb();
     const rigRepo = new RigRepository(db);
@@ -1488,14 +1621,13 @@ profiles:
     const content = readFileSync(assetPath, "utf8");
     // The thin overlay's positive guarantees: identity first, the two peer verbs,
     // the thin-transcript warning (guards a live per-runtime recording condition),
-    // and an explicit ask-don't-infer close.
+    // and a close that points to the rig's own onboarding and says to ask for orientation.
     expect(content).toContain("rig whoami --json");
     expect(content).toContain("rig send");
     expect(content).toContain("rig capture");
     // (wrap-safe fragments: the source is hard-wrapped markdown)
-    expect(content).toContain("transcript capture is unreliable");
-    expect(content).toContain("mean the session was quiet");
-    expect(content).toContain("say so rather than inferring");
+    expect(content).toContain("A short or empty transcript can miss activity");
+    expect(content).toContain("Ask for orientation if your rig hasn't provided it");
     // The product decision to keep the boot overlay thin, pinned as absences: no operating-model SDLC and
     // no skill-library routing may ride the default boot overlay (they are opt-in
     // layers, delivered by profile/startup config, never hardcoded here).
@@ -1503,8 +1635,7 @@ profiles:
     expect(content).not.toContain("plan-lock");
     expect(content).not.toContain("openrig-user");
     expect(content).not.toContain("openrig-skills");
-    expect(content).toContain("openrig-onboarding-01.md");
-    expect(content).toContain("onboarding.default_pack.enabled");
+    expect(content).toContain("Use your rig's onboarding");
     // Thin means thin: a hard ceiling so accretion back toward the 3.6KB pre-trim
     // overlay fails loudly instead of silently.
     expect(content.length).toBeLessThan(2500);

@@ -222,6 +222,7 @@ To keep emits passive: rig config set stream.intake off`)
             headers: { Accept: "text/event-stream" },
           });
           if (!res.ok) {
+            void res.body?.cancel().catch(() => {});
             console.error(`Watch failed (HTTP ${res.status})`);
             process.exitCode = res.status >= 500 ? 2 : 1;
             return;

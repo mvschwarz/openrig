@@ -22,7 +22,11 @@ An empty match set can still have more source records: check `page.hasMore` and
 options when continuing. Do not use `--start` with `--cursor`.
 
 `rig mcp serve` offers the events read as the `rig_telemetry_events` tool, with the
-same parameters and envelope; its `rigId` also takes a rig name.
+same parameters and envelope; its `rigId` also takes a rig name. The tool is tolerant
+where the HTTP read is strict. It leaves out an explicitly empty `cursor`, `nodeId` or
+`rigId`, answers without it, and adds a `note` naming what it ignored, for example
+"Ignored empty optional argument(s): nodeId.". A direct HTTP read with an empty value
+returns 400 `telemetry_invalid_request` instead.
 
 ## HTTP and envelope
 

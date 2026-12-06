@@ -135,7 +135,9 @@ import { telemetryRoutes } from "./routes/telemetry.js";
 import { proofRoutes } from "./routes/proof.js";
 import { scopeApproveRoutes } from "./routes/scope-approve.js";
 import { registerTerminalWs } from "./routes/terminal-ws.js";
+import { closeWebSocketServer } from "./daemon-shutdown.js";
 import { createNodeWebSocket } from "@hono/node-ws";
+import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute } from "./domain/hosts/reverse-channel.js";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -759,6 +761,12 @@ export function createApp(deps: AppDeps): Hono {
     app.use("*", createMutationTraceMiddleware(deps.mutationTrace));
   }
 
+  // The reverse channel: a machine with no route in dials this home and holds one WebSocket; its `transport: reverse` entry is
+  // served over that channel through the same fetch, registry and socket seams every remote path reads (domain/hosts/reverse-channel.ts).
+  // On when OPENRIG_REVERSE_CHANNEL=1 (a home that machines dial sets it); off, nothing below changes and no route exists.
+  const reverseHub = process.env.OPENRIG_REVERSE_CHANNEL === "1" ? new ReverseChannelHub({ pingMs: 15_000 }) : null;
+  if (reverseHub) app.use("*", reverseChannelContext(reverseHub));
+
   // Browser boundary: target name and browser Origin, checked once per /api request
   // (WebSocket upgrades included), before the remote read-through and every route.
   app.use("/api/*", browserBoundary({
@@ -908,8 +916,11 @@ export function createApp(deps: AppDeps): Hono {
     const ws = createNodeWebSocket({ app });
     injectWebSocket = ws.injectWebSocket as never;
     _lastInjectWebSocket = injectWebSocket;
-    registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
+    const closeTerminalSessions = registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
       fixedGeometry: () => deps.settingsStore?.resolveOne("terminal.fixed_geometry").value === true });
+    if (reverseHub) registerReverseChannelRoute(app, ws.upgradeWebSocket as never, reverseHub);
+    // Shutdown's connections phase closes these clients; the terminals' cleanup is awaited before tmux control closes.
+    _lastWebSocketShutdown = { closeWebSocketConnections: () => closeWebSocketServer(ws.wss), closeTerminalSessions };
   }
   app.route("/api/activity", activityRoutes);
   app.route("/api/ask", askRoutes);
@@ -956,7 +967,7 @@ export function createApp(deps: AppDeps): Hono {
   // are deliberately open (pre-token bootstrap).
   app.route(
     "/api/hosts",
-    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null }),
+    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, reverseHub }),
   );
   // A selected local seat's connections to a remote hub (`rig network`): bindings, status and disconnect. Its writes carry
   // a participant's token, so they take the same operator-bearer posture as the hosts routes.
@@ -1057,11 +1068,24 @@ export function createApp(deps: AppDeps): Hono {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let _lastInjectWebSocket: ((server: any) => void) | null = null;
+let _lastWebSocketShutdown: WebSocketShutdown | null = null;
+
+/** The daemon's WebSocket side of shutdown: close the clients (connections phase), then await the terminals' cleanup. */
+export interface WebSocketShutdown {
+  closeWebSocketConnections: () => Promise<void>;
+  closeTerminalSessions: () => Promise<void>;
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function createAppWithWebSocket(deps: AppDeps): { app: Hono; injectWebSocket: (server: any) => void } {
+export function createAppWithWebSocket(deps: AppDeps): { app: Hono; injectWebSocket: (server: any) => void } & WebSocketShutdown {
   deps.enableNodeWebSocket = true;
   _lastInjectWebSocket = null;
+  _lastWebSocketShutdown = null;
   const app = createApp(deps);
-  return { app, injectWebSocket: _lastInjectWebSocket ?? (() => {}) };
+  const none = async () => {};
+  // createApp sets it; the cast keeps TypeScript from reading the reset above as its only value.
+  const shutdown = _lastWebSocketShutdown as WebSocketShutdown | null;
+  return { app, injectWebSocket: _lastInjectWebSocket ?? (() => {}),
+    closeWebSocketConnections: shutdown?.closeWebSocketConnections ?? none,
+    closeTerminalSessions: shutdown?.closeTerminalSessions ?? none };
 }

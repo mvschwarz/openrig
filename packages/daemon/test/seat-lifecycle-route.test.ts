@@ -472,8 +472,16 @@ describe("POST /api/seat/{set-model,stop,clean}/:seatRef", () => {
       stop: true,
       reason: "deliberate blank restart",
       operator: "orch-lead@seat-rig",
+      // Like stop, recap is always forwarded as a boolean: false unless the caller asked for the earlier session's recap.
+      recap: false,
     });
     expect(await res.json()).toMatchObject({ status: "ready", generation: "gen-fresh", warnings: ["Startup submission unverified"] });
+  });
+
+  it("launch route forwards recap when the caller asks for the earlier session's recap", async () => {
+    const launchFresh = vi.spyOn(SeatLifecycleService.prototype, "launchFresh").mockResolvedValue({ ok: false, code: "seat_not_found", message: "fixture" } as never);
+    await post("launch", "dev-impl@seat-rig", { fresh: true, reason: "a fresh start with the recap", recap: true });
+    expect(launchFresh).toHaveBeenCalledWith(expect.objectContaining({ seatRef: "dev-impl@seat-rig", fresh: true, recap: true }));
   });
 
   it.each([["process_limits_unverified", true, 409], ["process_limits_unsupported", false, 422], ["process_limits_setup", false, 422],
