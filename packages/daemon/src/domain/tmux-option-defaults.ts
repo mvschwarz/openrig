@@ -95,7 +95,7 @@ export class TmuxOptionDefaultsApplier {
     }
 
     if (this.platform === "win32") {
-      const clip = await this.tmuxAdapter.setNativeServerOption(sessionName, "set-clipboard", "on");
+      const clip = await this.tmuxAdapter.setNativeServerOption!(sessionName, "set-clipboard", "on");
       if (!clip.ok) warnings.push(`psmux "set-clipboard" server option not set for ${sessionName}: ${clip.message}`);
       return warnings;
     }

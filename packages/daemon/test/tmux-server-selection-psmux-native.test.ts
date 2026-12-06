@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { inspectTmuxServer, selectTmuxServer } from "../src/domain/tmux-server-selection.js";
-import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { PsmuxAdapter } from "../src/adapters/psmux.js";
 
 it.runIf(process.platform === "win32" && !!process.env.OPENRIG_TEST_PSMUX)("mixed-case inherited environment routes new clients to the real stock server", async () => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-inherited-case-")));
@@ -44,8 +44,8 @@ it.runIf(process.platform === "win32" && !!process.env.OPENRIG_TEST_PSMUX)("isol
     { cwd: root, env, windowsHide: true, timeout: 10000, encoding: "utf8" })).stdout;
   const homes = [path.join(root, "home a"), path.join(root, "home b")];
   const selected = await Promise.all(homes.map(home => selectTmuxServer({ home, mode: "isolated", registeredSessions: [], env })));
-  const adapters = selected.map(selection => new TmuxAdapter(async () => { throw new Error("No shell transport"); }, undefined,
-    argv => invoke(argv.slice(1)), selection.executionArgs, "psmux"));
+  const adapters = selected.map(selection => new PsmuxAdapter(async () => { throw new Error("No shell transport"); }, undefined,
+    argv => invoke(argv.slice(1)), selection.executionArgs));
   const receiver = path.join(root, "receiver.cjs");
   fs.writeFileSync(receiver, "console.log(process.argv[2]);setInterval(()=>{},1000);");
   const name = "same@owned";

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { PsmuxAdapter } from "../src/adapters/psmux.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
 import { SeatDeliveryGuard, type GuardTarget } from "../src/domain/seat-delivery-guard.js";
@@ -49,7 +49,7 @@ function psmuxStop(current: { pid: string; start: string }) {
   const { db, guard } = fixture();
   const argvCalls: string[][] = [];
   const killed: string[] = [];
-  const tmux = new TmuxAdapter(async () => "", undefined, async argv => {
+  const tmux = new PsmuxAdapter(async () => "", undefined, async argv => {
     argvCalls.push(argv);
     if (argv.includes("display-message") && argv.includes("#{session_id}")) return "$7\n";
     if (argv.includes("if-shell")) {
@@ -60,7 +60,7 @@ function psmuxStop(current: { pid: string; start: string }) {
       return "";
     }
     return "";
-  }, [], "psmux");
+  }, []);
   tmux.deliveryGuard = guard;
   vi.spyOn(tmux as never as { readPaneTerminal: () => Promise<unknown> }, "readPaneTerminal")
     .mockResolvedValue({ sessionId: "$7", sessionName: "a", server: { pid: "4242", start: "1700000000" } });
