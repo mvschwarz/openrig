@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from "node:path";
 import type { Context, Hono, Next } from "hono";
 import { constantTimeEqual } from "../../middleware/auth-bearer-token.js";
-import { pairedMarkerOf, pairedTokenFileOf, recordPairedToken } from "./paired-token.js";
+import { besideTokenFileOf, pairedMarkerOf, pairedTokenFileOf, recordPairedToken } from "./paired-token.js";
 import { addHostEntry, replaceReversePairingCredential } from "./hosts-registry-writer.js";
 import { allRegistryEntries, loadHostRegistry, defaultHostRegistryPath, isReverseEntry, RESERVED_HOST_IDS } from "./hosts-registry-reader.js";
 import type { ChannelWire, ReverseChannelHub } from "./reverse-channel.js";
@@ -32,8 +32,8 @@ export class ReverseAttempts {
   private note(a: Attempt, what: string) { a.events.push({ at: new Date(this.now()).toISOString(), what }); }
   private home() { return (this.deps.home ?? getOpenRigHome)(); }
   private tokenFile(hostId: string) { return join(this.home(), "secrets", `host-${hostId}.token`); }
-  /** A file at pairing's path that pairing didn't write (no marker naming its bytes): a person's, never overwritten. */
-  private foreignFile(hostId: string) { const f = this.tokenFile(hostId); return existsSync(f) && !pairedTokenFileOf({ id: hostId, bearer_file: f }, this.home()); }
+  /** Whether pairing owns `file` for this id now: a pairing name whose bytes its marker still names. */
+  private owns(hostId: string, file: string) { return pairedTokenFileOf({ id: hostId, bearer_file: file }, this.home()) !== null; }
 
   /** A new attempt for `hostId`: a fresh id, or one a machine that dials in already holds (pairing it again). */
   create(hostId: string, requester: string): Attempt {
@@ -45,7 +45,6 @@ export class ReverseAttempts {
     const loaded = loadHostRegistry((this.deps.registryPath ?? defaultHostRegistryPath)());
     const taken = loaded.ok ? allRegistryEntries(loaded.registry).find((e) => e.id === hostId) : undefined;
     if (taken && !isReverseEntry(taken)) throw new Error(`'${hostId}' is already another machine's id here; choose another`);
-    if (!taken && this.foreignFile(hostId)) throw new Error(`a credential file pairing didn't write already exists at ${this.tokenFile(hostId)}; remove it or choose another id`);
     const id = randomBytes(16).toString("base64url");
     const a: Attempt = { id, hostId, requester: requester.slice(0, 128) || "another OpenRig machine", createdAt: this.now(), used: false, status: "waiting-for-machine", events: [] };
     this.note(a, taken ? "attempt created (pairing a machine that dials in again)" : "attempt created");
@@ -110,23 +109,47 @@ export class ReverseAttempts {
     }
   }
 
-  /** The token file and the reverse entry, as /pair/:id stores an http host's. A first pairing creates the file exclusively; pairing a
-   *  machine that dials in again replaces its file (written beside it, then renamed over), and only now, after its person approved. The
-   *  file, its ownership marker and the entry change together: any step that fails puts the previous file and marker back (none, for a
-   *  first pairing), so a failed attempt leaves the previous grant working and nothing half-written. A file at pairing's path that
-   *  pairing didn't write (a person's) is never overwritten. */
+  /** The token file and the reverse entry, as /pair/:id stores an http host's, written only now, after the machine's person approved.
+   *  Which file: the one pairing already owns for this entry (pairing again replaces it: written beside, then renamed over); else
+   *  pairing's own path, host-<id>.token, when nothing is there or pairing owns what is; else, when a file pairing didn't write sits
+   *  there (a person's, or one pairing can't tell), a fresh pairing file beside it. The person's file is never overwritten, and the
+   *  pairing they approved still finishes. The file, its ownership marker and the entry change together: any step that fails puts the
+   *  previous file and marker back (none, for a new file), so a failed attempt leaves the previous grant working and nothing
+   *  half-written. */
   private store(a: Attempt, token: string): void {
     const fail = (why: string) => { a.status = "failed"; a.why = why; this.note(a, why); };
-    const dir = join(this.home(), "secrets"), file = this.tokenFile(a.hostId), marker = pairedMarkerOf(file);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const home = this.home(), own = this.tokenFile(a.hostId);
+    mkdirSync(join(home, "secrets"), { recursive: true, mode: 0o700 });
     const registryPath = (this.deps.registryPath ?? defaultHostRegistryPath)();
     const loaded = loadHostRegistry(registryPath);
     const existing = loaded.ok ? allRegistryEntries(loaded.registry).find((e) => e.id === a.hostId) : undefined;
     if (existing && !isReverseEntry(existing)) return fail(`'${a.hostId}' became another machine's id while waiting`);
-    if (!existing && this.foreignFile(a.hostId)) return fail(`a credential file pairing didn't write appeared at ${file} while waiting; nothing was replaced`);
+    const current = existing ? pairedTokenFileOf(existing, home) : null;
+    let file = current ?? (!existsSync(own) || this.owns(a.hostId, own) ? own : besideTokenFileOf(a.hostId, home));
     let before: Buffer | null = null, beforeMarker: Buffer | null = null;
-    try { before = existsSync(file) ? readFileSync(file) : null; beforeMarker = existsSync(marker) ? readFileSync(marker) : null; }
+    try { before = existsSync(file) ? readFileSync(file) : null; beforeMarker = existsSync(pairedMarkerOf(file)) ? readFileSync(pairedMarkerOf(file)) : null; }
     catch (err) { return fail(`the previous token file couldn't be read, so nothing was replaced: ${(err as Error).message}`); }
+    // A new file, created exclusively; one that appears at pairing's own path meanwhile is someone's, so the grant goes beside it.
+    const writeNew = () => {
+      try { writeFileSync(file, `${token}\n`, { mode: 0o600, flag: "wx" }); }
+      catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST" || file !== own) throw err;
+        file = besideTokenFileOf(a.hostId, home); before = null; beforeMarker = null;
+        writeFileSync(file, `${token}\n`, { mode: 0o600, flag: "wx" });
+      }
+    };
+    try {
+      if (before) {
+        const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
+        try {
+          writeFileSync(tmp, `${token}\n`, { mode: 0o600, flag: "wx" });
+          // Checked again just before replacing: a file a person put here meanwhile stays, and the grant goes beside it.
+          if (this.owns(a.hostId, file)) renameSync(tmp, file);
+          else { rmSync(tmp, { force: true }); file = besideTokenFileOf(a.hostId, home); before = null; beforeMarker = null; writeNew(); }
+        } catch (err) { rmSync(tmp, { force: true }); throw err; }   // the rename is atomic: the previous file is unchanged
+      } else writeNew();
+    } catch (err) { return fail(`the token file couldn't be written: ${(err as Error).message}`); }
+    const marker = pairedMarkerOf(file);
     const restore = () => {
       try {
         if (before) { const t = `${file}.${randomBytes(4).toString("hex")}.restore`; writeFileSync(t, before, { mode: 0o600, flag: "wx" }); renameSync(t, file); }
@@ -134,20 +157,14 @@ export class ReverseAttempts {
         if (beforeMarker) writeFileSync(marker, beforeMarker, { mode: 0o600 }); else rmSync(marker, { force: true });
       } catch (err) { this.note(a, `the previous token file couldn't be put back (${(err as Error).message})`); }
     };
-    try {
-      if (before) {
-        const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-        try { writeFileSync(tmp, `${token}\n`, { mode: 0o600, flag: "wx" }); renameSync(tmp, file); }
-        catch (err) { rmSync(tmp, { force: true }); throw err; }   // the rename is atomic: the previous file is unchanged
-      } else writeFileSync(file, `${token}\n`, { mode: 0o600, flag: "wx" });
-    } catch (err) { return fail(`the token file couldn't be written: ${(err as Error).message}`); }
     // Ownership, recorded as part of pairing (as /pair/:id does): without the marker the pairing isn't finished.
     try { recordPairedToken(file); } catch (err) { restore(); return fail(`the token file's ownership marker couldn't be written: ${(err as Error).message}`); }
     const changed = existing ? replaceReversePairingCredential(a.hostId, file, registryPath)
       : addHostEntry({ id: a.hostId, transport: "reverse", bearer_file: file, notes: `paired over an attempt connection ${new Date(this.now()).toISOString().slice(0, 10)}` }, registryPath);
     if (!changed.ok) { restore(); a.status = "failed"; a.why = changed.error; this.note(a, `entry refused: ${changed.error}`); return; }
     a.status = "approved";
-    this.note(a, existing ? "token file replaced; the machine dials in with its new grant" : "token file and reverse entry written");
+    this.note(a, file !== own && file !== current ? `token file written beside ${own}, a file pairing didn't write, which stays as it is`
+      : existing ? "token file replaced; the machine dials in with its new grant" : "token file and reverse entry written");
   }
 }
 

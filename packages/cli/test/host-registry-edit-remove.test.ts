@@ -174,6 +174,25 @@ describe("removeHostEntry (rig host remove write path)", () => {
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
 
+  it("a grant pairing wrote beside a person's file (host-<id>+<8 hex>.token) goes with its entry; the person's file stays", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "hostreg-home-"));
+    try {
+      fs.mkdirSync(path.join(home, "secrets"));
+      const person = path.join(home, "secrets", "host-mini.token"), beside = path.join(home, "secrets", "host-mini+0a1b2c3d.token");
+      fs.writeFileSync(person, "person's own\n");
+      fs.writeFileSync(beside, "t"); fs.writeFileSync(`${beside}.paired`, `${createHash("sha256").update("t").digest("hex")}\n`);
+      // Names pairing never writes: another id's beside name, a beside name that isn't 8 hex, one outside the secrets folder.
+      expect(removePairingTokenFile({ id: "min", bearer_file: beside }, home)).toBeNull();
+      const odd = path.join(home, "secrets", "host-mini+person.token"); fs.writeFileSync(odd, "t"); fs.writeFileSync(`${odd}.paired`, `${createHash("sha256").update("t").digest("hex")}\n`);
+      expect(removePairingTokenFile({ id: "mini", bearer_file: odd }, home)).toBeNull();
+      expect(removePairingTokenFile({ id: "mini", bearer_file: path.join(home, "host-mini+0a1b2c3d.token") }, home)).toBeNull();
+      expect(removePairingTokenFile({ id: "mini", bearer_file: beside }, home)).toEqual({ path: beside, removed: true });
+      expect([fs.existsSync(beside), fs.existsSync(`${beside}.paired`)]).toEqual([false, false]);
+      expect(fs.readFileSync(person, "utf8")).toBe("person's own\n");
+      expect(fs.existsSync(odd)).toBe(true);
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
+
   it("remove an unknown id names it and lists known ids", () => {
     expect(addHostEntry({ id: "vm-a", transport: "ssh", target: "vm-a.local" }, regPath).ok).toBe(true);
     const res = removeHostEntry("nope", regPath);

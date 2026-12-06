@@ -3,9 +3,9 @@
 // previous grant working and nothing half-written; a file at pairing's path that pairing didn't write is never overwritten; ids the
 // registry reserves are refused before anyone is asked. And on the machine's side, the home's word alone never links it.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createHash } from "node:crypto";
 
 // Failures are injected by path: the module under test imports node:fs, so it sees these wrappers.
@@ -23,6 +23,7 @@ const { ReverseAttempts, runAttemptDial } = await import("../src/domain/hosts/re
 const { ReverseChannelHub } = await import("../src/domain/hosts/reverse-channel.js");
 const { addHostEntry } = await import("../src/domain/hosts/hosts-registry-writer.js");
 const { loadHostRegistry } = await import("../src/domain/hosts/hosts-registry-reader.js");
+const { pairedTokenFileOf, removePairedToken } = await import("../src/domain/hosts/paired-token.js");
 
 let home = "";
 const reg = () => join(home, "hosts.yaml");
@@ -39,6 +40,15 @@ function paired(id: string, token: string) {
   expect(addHostEntry({ id, transport: "reverse", bearer_file: file(id) }, reg()).ok).toBe(true);
 }
 const leftovers = () => readdirSync(join(home, "secrets")).filter((f) => /\.(tmp|restore)$/.test(f));
+/** Token files in the secrets folder (no markers, no temporaries). */
+const tokenFiles = () => readdirSync(join(home, "secrets")).filter((f) => f.endsWith(".token")).sort();
+/** The token file the machine's entry names now. */
+function grant(id: string): string {
+  const loaded = loadHostRegistry(reg()) as { ok: boolean; registry?: { reverseHosts?: Array<{ id: string; bearer_file?: string }> } };
+  const e = loaded.ok ? (loaded.registry?.reverseHosts ?? []).find((h) => h.id === id) : undefined;
+  if (!e?.bearer_file) throw new Error(`no entry for ${id}`);
+  return e.bearer_file;
+}
 
 beforeEach(() => { home = mkdtempSync(join(tmpdir(), "attempt-store-")); fail.rename = null; fail.write = null; });
 afterEach(() => { rmSync(home, { recursive: true, force: true }); });
@@ -50,20 +60,148 @@ describe("an approved attempt's token file, marker and entry change together", (
     expect(() => at.create("office", "home")).not.toThrow();
   });
 
-  it("a credential file pairing didn't write is never overwritten: refused at the attempt, and again if it appears while waiting", () => {
+  it("a credential file pairing didn't write, with no entry: the attempt isn't refused, and the grant goes beside it", () => {
     mkdirSync(join(home, "secrets"), { recursive: true });
     writeFileSync(file("office"), "a person's own token\n");
-    const at = attemptsFor();
-    expect(() => at.create("office", "home")).toThrow(/credential file pairing didn't write already exists/);
-    rmSync(file("office"));
-    const a = at.create("office", "home");
-    writeFileSync(file("office"), "a person's own token\n");   // appears while the person decides
+    const at = attemptsFor(), a = at.create("office", "home");
     store(at, a, "machine-token");
-    expect(a).toMatchObject({ status: "failed" });
+    expect(a).toMatchObject({ status: "approved" });
     expect(readFileSync(file("office"), "utf8")).toBe("a person's own token\n");
     expect(existsSync(`${file("office")}.paired`)).toBe(false);
-    const loaded = loadHostRegistry(reg()) as { ok: boolean; registry?: { reverseHosts?: unknown[] } };
-    expect(loaded.ok ? (loaded.registry?.reverseHosts ?? []) : []).toEqual([]);
+    const g = grant("office");
+    expect(g).toMatch(/host-office\+[0-9a-f]{8}\.token$/);
+    expect(readFileSync(g, "utf8")).toBe("machine-token\n");
+    expect(readFileSync(`${g}.paired`, "utf8").trim()).toBe(sha("machine-token\n"));
+    expect(pairedTokenFileOf({ id: "office", bearer_file: g }, home)).toBe(g);
+    expect(tokenFiles()).toEqual(["host-office.token", basename(g)].sort());
+  });
+
+  it("can't tell (the marker can't be read): treated as the person's, so the grant goes beside it and the file stays", () => {
+    paired("office", "old-token");
+    chmodSync(`${file("office")}.paired`, 0o000);
+    try {
+      const at = attemptsFor(), a = at.create("office", "home");
+      store(at, a, "new-token");
+      expect(a).toMatchObject({ status: "approved" });
+      expect(readFileSync(file("office"), "utf8")).toBe("old-token\n");
+      expect(readFileSync(grant("office"), "utf8")).toBe("new-token\n");
+    } finally { chmodSync(`${file("office")}.paired`, 0o600); }
+  });
+
+  it("a person's file pairing can't even read, with no entry: the grant goes beside it without reading it", () => {
+    mkdirSync(join(home, "secrets"), { recursive: true });
+    writeFileSync(file("office"), "a person's own token\n", { mode: 0o600 });
+    chmodSync(file("office"), 0o000);
+    try {
+      const at = attemptsFor(), a = at.create("office", "home");
+      store(at, a, "machine-token");
+      expect(a).toMatchObject({ status: "approved" });
+      expect(readFileSync(grant("office"), "utf8")).toBe("machine-token\n");
+    } finally { chmodSync(file("office"), 0o600); }
+    expect(readFileSync(file("office"), "utf8")).toBe("a person's own token\n");
+  });
+
+  it("a person's file that appears at pairing's path while a first pairing waits stays; the grant goes beside it", () => {
+    const at = attemptsFor(), a = at.create("office", "home");
+    mkdirSync(join(home, "secrets"), { recursive: true });
+    writeFileSync(file("office"), "a person's own token\n");
+    store(at, a, "machine-token");
+    expect(a).toMatchObject({ status: "approved" });
+    expect(readFileSync(file("office"), "utf8")).toBe("a person's own token\n");
+    expect(readFileSync(grant("office"), "utf8")).toBe("machine-token\n");
+  });
+
+  it("re-pairing, before the attempt: a person replaced the paired file while the entry exists; re-pairing keeps their bytes", () => {
+    paired("office", "old-token");
+    writeFileSync(file("office"), "person-bytes\n");
+    const at = attemptsFor(), a = at.create("office", "home");
+    store(at, a, "new-token");
+    expect(a).toMatchObject({ status: "approved" });
+    expect(readFileSync(file("office"), "utf8")).toBe("person-bytes\n");
+    expect(grant("office")).not.toBe(file("office"));
+    expect(readFileSync(grant("office"), "utf8")).toBe("new-token\n");
+    expect(leftovers()).toEqual([]);
+  });
+
+  it("re-pairing, while waiting: a person's file put in place of the paired one during the attempt stays", () => {
+    paired("office", "old-token");
+    const at = attemptsFor(), a = at.create("office", "home");
+    writeFileSync(file("office"), "person-bytes\n");
+    store(at, a, "new-token");
+    expect(a).toMatchObject({ status: "approved" });
+    expect(readFileSync(file("office"), "utf8")).toBe("person-bytes\n");
+    expect(readFileSync(grant("office"), "utf8")).toBe("new-token\n");
+  });
+
+  it("a person's file arriving between the ownership check and the replace stays; the grant goes beside it", () => {
+    paired("office", "old-token");
+    const at = attemptsFor(), a = at.create("office", "home");
+    let swapped = false;
+    fail.write = (p) => {   // when the new grant's temporary file is written, a person puts their own file in place of pairing's
+      if (!swapped && p.startsWith(`${file("office")}.`) && p.endsWith(".tmp") && !p.includes(".paired")) { swapped = true; writeFileSync(file("office"), "person-bytes\n"); }
+      return false;
+    };
+    store(at, a, "new-token");
+    expect(swapped).toBe(true);
+    expect(a).toMatchObject({ status: "approved" });
+    expect(readFileSync(file("office"), "utf8")).toBe("person-bytes\n");
+    expect(readFileSync(grant("office"), "utf8")).toBe("new-token\n");
+    expect(leftovers()).toEqual([]);
+  });
+
+  it("a person's file arriving at pairing's path just before a first pairing creates it stays; the grant goes beside it", () => {
+    const at = attemptsFor(), a = at.create("office", "home");
+    let raced = false;
+    fail.write = (p) => {
+      if (!raced && p === file("office")) { raced = true; writeFileSync(file("office"), "person-bytes\n"); }
+      return false;
+    };
+    store(at, a, "new-token");
+    expect(raced).toBe(true);
+    expect(a).toMatchObject({ status: "approved" });
+    expect(readFileSync(file("office"), "utf8")).toBe("person-bytes\n");
+    expect(readFileSync(grant("office"), "utf8")).toBe("new-token\n");
+  });
+
+  it("re-pairing a machine whose grant was written beside: its own file is replaced again, and no second grant is left behind", () => {
+    paired("office", "old-token");
+    writeFileSync(file("office"), "person-bytes\n");
+    const at = attemptsFor();
+    const a = at.create("office", "home"); store(at, a, "second-token");
+    const first = grant("office");
+    const b = at.create("office", "home"); store(at, b, "third-token");
+    expect(b).toMatchObject({ status: "approved" });
+    expect(grant("office")).toBe(first);
+    expect(readFileSync(first, "utf8")).toBe("third-token\n");
+    expect(readFileSync(`${first}.paired`, "utf8").trim()).toBe(sha("third-token\n"));
+    expect(tokenFiles()).toEqual(["host-office.token", basename(first)].sort());
+    expect(readFileSync(file("office"), "utf8")).toBe("person-bytes\n");
+  });
+
+  it("Forget after a person's replacement: the grant pairing wrote beside goes; the person's file stays", () => {
+    paired("office", "old-token");
+    writeFileSync(file("office"), "person-bytes\n");
+    const at = attemptsFor(), a = at.create("office", "home"); store(at, a, "new-token");
+    const g = grant("office");
+    // Forget's rule (routes/hosts.ts): the file pairing owns for this entry, removed with its marker; nothing at another name.
+    expect(pairedTokenFileOf({ id: "office", bearer_file: file("office") }, home)).toBeNull();
+    const owned = pairedTokenFileOf({ id: "office", bearer_file: g }, home);
+    expect(owned).toBe(g);
+    removePairedToken(owned!);
+    expect([existsSync(g), existsSync(`${g}.paired`)]).toEqual([false, false]);
+    expect(readFileSync(file("office"), "utf8")).toBe("person-bytes\n");
+  });
+
+  it("a grant written beside that fails its registry write leaves nothing: no beside file, no marker; the person's file stays", () => {
+    paired("office", "old-token");
+    writeFileSync(file("office"), "person-bytes\n");
+    const at = attemptsFor(), a = at.create("office", "home");
+    fail.rename = (to) => to === reg();
+    store(at, a, "new-token");
+    expect(a).toMatchObject({ status: "failed" });
+    expect(tokenFiles()).toEqual(["host-office.token"]);
+    expect(readFileSync(file("office"), "utf8")).toBe("person-bytes\n");
+    expect(grant("office")).toBe(file("office"));   // the entry still names what it named
   });
 
   it("a pairing-owned file left with no entry (its entry removed by hand) is pairing's: a first pairing takes it over", () => {
