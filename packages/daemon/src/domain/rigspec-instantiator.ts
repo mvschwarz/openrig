@@ -623,7 +623,7 @@ export class PodRigInstantiator {
     // persistence CORE (createPod + create-node + edges + events, in one tx)
     // takes the already-parsed+validated spec so `expand` and the `add_member`
     // converge op compose it WITHOUT fabricating a synthetic rig spec.
-    return this.materializeValidatedSpec(rigSpec, rigRoot, preflight.warnings, opts);
+    return this.materializeValidatedSpec(rigSpec, rigRoot, preflight.warnings, { ...opts, materializeOnly: true });
   }
 
   /**
@@ -732,6 +732,8 @@ export class PodRigInstantiator {
       /** S9: ordinary member growth targets this already-persisted pod. */
       existingPodNamespace?: string;
       recordCreated?: RecordCreated;
+      /** No session follows (`rig adopt` binds sessions already running on their own login). */
+      materializeOnly?: boolean;
     },
   ): Promise<MaterializeOutcome> {
     const persistedEvents: Array<ReturnType<EventBus["persistWithinTransaction"]>> = [];
@@ -748,8 +750,9 @@ export class PodRigInstantiator {
       if (!nameGuard.ok) return nameGuard;
     }
 
-    // Seats added to an existing rig (rig add, expand, grow) start on the rig's Claude account assignment.
-    const assignedAccounts = opts?.targetRigId ? this.takeRigClaudeAccount(opts.targetRigId, rigSpec) : new Map<RigSpecPodMember, AccountRef>();
+    // Seats added to an existing rig (rig add, expand, grow) start on the rig's Claude account assignment. A
+    // materialize-only add (rig adopt) binds a process already running on whatever login it has, so it takes none.
+    const assignedAccounts = opts?.targetRigId && !opts.materializeOnly ? this.takeRigClaudeAccount(opts.targetRigId, rigSpec) : new Map<RigSpecPodMember, AccountRef>();
 
     try {
       let materializedRigId = opts?.targetRigId ?? "";

@@ -419,6 +419,22 @@ describe("a fork's launch additions through add-member (OPR.0.7.0.9)", () => {
     expect(effect("web-homed"), JSON.stringify(planned.plan.rows)).toBe("kept_override");
   });
 
+  it("a Claude seat materialized into a rig without a launch (rig adopt) does not take the rig's account", async () => {
+    const { app, rig } = await claudeRig();
+    const tokenFile = join(home, "sub2.token");
+    writeFileSync(tokenFile, "token\n", { mode: 0o600 });
+    new ProviderAccountRefsRepository(db).add({ provider: "claude", label: "sub2", tokenFile });
+    new ProviderAccountAssignmentsRepository(db).setIntent({ rigId: rig.id, provider: "claude", label: "sub2", reference: tokenFile,
+      requestedBy: null, at: new Date().toISOString() });
+    // Adoption binds a process already running on its own login; recording it as on sub2 would hide the switch from the plan.
+    const spec = JSON.stringify({ version: "0.2", name: "test-rig", pods: [{ id: "web", label: "Web", members: [claude("adopted")], edges: [] }], edges: [] });
+    const materialized = await app.podInstantiator.materialize(spec, home, { targetRigId: rig.id });
+    expect(materialized.ok, JSON.stringify(materialized)).toBe(true);
+    const node = app.rigRepo.getRig(rig.id)!.nodes.find((n) => n.logicalId === "web.adopted")!;
+    expect(readClaudeSeatTokenRef(db, node.id)).toBeNull();
+    expect(db.prepare("SELECT COUNT(*) AS n FROM provider_assignment_results WHERE node_id = ?").get(node.id)).toEqual({ n: 0 });
+  });
+
   it("a source record that isn't launch additions is named and not carried, and the fork still launches", async () => {
     const { app, rig, launchHarness } = await claudeRig();
     mkdirSync(sourceSeat().root, { recursive: true });
