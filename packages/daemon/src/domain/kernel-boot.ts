@@ -26,6 +26,8 @@ import type { BootstrapOrchestrator } from "./bootstrap-orchestrator.js";
 import type { EventBus } from "./event-bus.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { KernelBootTracker } from "./kernel-boot-tracker.js";
+import { probeInterruptedKernelRestore, type InterruptedKernelRestore } from "./kernel-restore-recovery.js";
+import type { SessionProbe } from "../adapters/tmux.js";
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 
@@ -64,7 +66,8 @@ export interface KernelBootDeps {
   /** Restore the existing kernel rig the way `rig up kernel --existing` does. Called only for a
    *  kernel a reboot or crash left down (see `classifyManagedKernel`); resolves to the errors that
    *  kept it from restoring, if any. Without it, an existing kernel is skipped as before. */
-  restoreLostKernel?: (rigId: string) => Promise<{ errors: string[] }>;
+  restoreLostKernel?: (rigId: string, interrupted?: InterruptedKernelRestore) => Promise<{ errors: string[] }>;
+  probeKernelSession?: (name: string) => Promise<SessionProbe>;
   /** The sessions this start's reconcile marked detached. Only a kernel it found down is restored; one already detached
    *  before this start stays down. */
   detachedAtStart?: ReadonlySet<string>;
@@ -117,6 +120,18 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
       log("info", "kernel-boot: kernel rig was lost (all seats detached); restoring it");
       tracker.startBooting(recordedVariant, deps.restoreLostKernel(managed.rigId), managed.seats, { existingRestore: true });
       return tracker;
+    }
+    if ((managed.kind === "unknown" || managed.kind === "stale") && kernels.length === 1
+      && deps.restoreLostKernel && deps.probeKernelSession) {
+      const rigId = kernels[0]!.id;
+      const interrupted = await probeInterruptedKernelRestore(deps.eventBus.db, deps.rigRepo, deps.sessionRegistry,
+        rigId, deps.probeKernelSession);
+      if (interrupted) {
+        const seats = deps.rigRepo.getRig(rigId)?.nodes.map(node => node.logicalId) ?? [];
+        log("info", `kernel-boot: continuing interrupted automatic restore ${interrupted.attemptId}`);
+        tracker.startBooting(recordedVariant, deps.restoreLostKernel(rigId, interrupted), seats, { existingRestore: true });
+        return tracker;
+      }
     }
     log("info", `kernel-boot: kernel rig already managed (${managed.kind}); skipping builtin boot`);
     // A stale kernel stays down on purpose; say why and how to bring it back (`rig start` prints it).

@@ -2,6 +2,7 @@ import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./clau
 import type { HarnessNotStartedReport } from "./harness-not-started-notice.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { automaticRestoreOverrides, type AutomaticSeatReplacement } from "./existing-rig-restore.js";
+import { captureKernelRestoreWitness, probeInterruptedKernelRestore, type InterruptedKernelRestore, type KernelRestoreSeat, type KernelRestoreWitness } from "./kernel-restore-recovery.js";
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 import { leftAttachedReason, restorePermissionSeat } from "./restore-plan-preview.js";
 import { planRestorePermission, type RestorePermissionPreview } from "./permission-account.js";
@@ -466,6 +467,8 @@ export class RestoreOrchestrator {
     preserveStoppedInitial?: boolean;
     /** Internal unattended entry; explicit requests coordinate before taking seat leases. */
     automatic?: boolean;
+    /** Exact automatic attempt selected after startup reconciliation. */
+    interruptedKernelRestore?: InterruptedKernelRestore;
     /** Internal exact occupants selected after the unattended attempt has settled. */
     automaticReplacements?: AutomaticSeatReplacement[];
     /** Explicit rig launch choice; persisted only after restore preconditions pass. */
@@ -540,6 +543,26 @@ export class RestoreOrchestrator {
     const classification = await this.classifyRunningSessions(rigId, replacements.length ? selectedIds : undefined);
     if (classification.unknown.length > 0 || classification.live.some(id => !replacements.some(target => target.sessionId === id))) {
       return { ok: false, code: "rig_not_stopped", message: `Rig ${rigId} has live sessions. Stop the rig with 'rig down' before restoring, or use the latest auto-pre-down snapshot.` };
+    }
+    // Recheck the interrupted attempt with the seat leases held, before any restore mutation.
+    let kernelRecovery: KernelRestoreWitness | undefined;
+    if (opts?.interruptedKernelRestore) {
+      const interrupted = await probeInterruptedKernelRestore(this.db, this.rigRepo, this.sessionRegistry, rigId,
+        name => this.tmuxAdapter.probeSession(name));
+      if (!opts.automatic || interrupted?.attemptId !== opts.interruptedKernelRestore.attemptId
+        || interrupted.snapshotId !== snapshotId) {
+        return { ok: false, code: "rig_not_stopped", message: "The interrupted kernel restore no longer owns the same seats or their terminal absence is unconfirmed." };
+      }
+      const sessions = new Map(this.sessionRegistry.getSessionsForRig(rigId).map(session => [session.id, session]));
+      if (interrupted.seats.some(seat => {
+        const saved = resolveActiveSnapshotSession(snapshot.data, seat.nodeId);
+        const current = sessions.get(seat.sessionId);
+        return saved.kind !== "resolved" || !current || saved.session.id !== current.id
+          || saved.session.resumeType !== current.resumeType || saved.session.resumeToken !== current.resumeToken;
+      })) {
+        return { ok: false, code: "restore_error", message: "The interrupted kernel restore's snapshot no longer matches the recorded conversations." };
+      }
+      kernelRecovery = { version: 1, retryOf: interrupted.attemptId, seats: interrupted.seats };
     }
 
     // Per-rig concurrency lock
@@ -667,6 +690,7 @@ export class RestoreOrchestrator {
       for (const sessionId of classification.stale) {
         this.sessionRegistry.markDetached(sessionId);
       }
+      if (opts?.automatic) kernelRecovery ??= captureKernelRestoreWitness(this.db, this.sessionRegistry, rig);
 
       // 3. Emit restore.started — the persisted event seq IS the attempt id
       //    (Decision 1: no separate restore_attempts table).
@@ -677,6 +701,7 @@ export class RestoreOrchestrator {
         snapshotSelection,
         intendedRoster: topology.intendedRoster,
         excludedNodes,
+        ...(kernelRecovery ? { kernelRecovery } : {}),
       });
       const attemptId = restoreStartedEvent.seq;
       try {
@@ -733,7 +758,9 @@ export class RestoreOrchestrator {
           continue;
         }
         const replacement = replacements.find(target => target.nodeId === entry.node.id);
-        const result = await this.restoreNodeWithCompensation(entry, rigId, snapshotId, snapshot.data, opts, restoreWarnings, stoppedNodeIds.has(entry.node.id));
+        const kernelSeat = kernelRecovery?.seats.find(seat => seat.nodeId === entry.node.id);
+        const nodeOpts = kernelSeat ? { ...opts, kernelSeat: { attemptId, seat: kernelSeat } } : opts;
+        const result = await this.restoreNodeWithCompensation(entry, rigId, snapshotId, snapshot.data, nodeOpts, restoreWarnings, stoppedNodeIds.has(entry.node.id));
         nodeResults.push(result);
         if (replacement && (this.db.prepare("SELECT status FROM sessions WHERE id = ?").get(replacement.sessionId) as { status: string } | undefined)?.status === "exited") {
           restoreWarnings.push(`Stopped ${entry.node.logicalId}'s startup occupant for explicit replacement; replacement outcome: ${result.status}.`);
@@ -1533,7 +1560,7 @@ export class RestoreOrchestrator {
     rigId: string,
     snapshotId: string,
     data: SnapshotData,
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean },
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean; kernelSeat?: { attemptId: number; seat: KernelRestoreSeat } },
     warnings?: string[],
     preserveStoppedCurrent = false,
   ): Promise<RestoreNodeResult> {
@@ -1805,7 +1832,17 @@ export class RestoreOrchestrator {
     if (opts?.beforeDispatch && !opts.beforeDispatch()) {
       return { nodeId, logicalId: node.logicalId, status: "failed", error: "The daemon is shutting down; the seat wasn't relaunched.", notStarted: true };
     }
-    this.clearStaleState(seatNodeId, rigId, { keepBinding: keptPane !== null });
+    const kernelSeat = opts?.kernelSeat?.seat.nodeId === seatNodeId ? opts.kernelSeat : undefined;
+    if (kernelSeat && !kernelSeat.seat.cleared) {
+      this.eventBus.withNotifyEnvelope(register => {
+        this.clearStaleState(seatNodeId, rigId);
+        register(this.eventBus.persistWithinTransaction({
+          type: "restore.kernel_seat_cleared", rigId, nodeId: seatNodeId, attemptId: kernelSeat.attemptId,
+        }));
+      });
+    } else {
+      this.clearStaleState(seatNodeId, rigId, { keepBinding: keptPane !== null });
+    }
     this.tmuxAdapter.deliveryGuard?.rebindLifecycle(seatNodeId);
 
     // Derive canonical session name for pod-aware nodes
@@ -1827,7 +1864,7 @@ export class RestoreOrchestrator {
     // derived name back to the binding, defeating the pin. Selection-only — no
     // identity re-key, no schema/derive-helper change. Fallback to the existing
     // derive (below) is observable, never a silent divergence.
-    const pinnedTarget = priorState.binding?.tmuxSession ?? null;
+    const pinnedTarget = priorState.binding?.tmuxSession ?? kernelSeat?.seat.sessionName ?? null;
     let pinnedTargetUsed = false;
     let unusablePin: { name: string; problem: string } | null = null;
     if (pinnedTarget) {
