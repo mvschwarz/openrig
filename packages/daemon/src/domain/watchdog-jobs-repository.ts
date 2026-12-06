@@ -114,6 +114,12 @@ export interface WatchdogJob {
   lastFiredCondition: string | null;
 }
 
+export function isGeneratedContinuityWatch(input: Pick<WatchdogJob, "registeredBySession" | "specYaml">): boolean {
+  return input.registeredBySession === "daemon@kernel" &&
+    input.specYaml.includes("generated_by: continuity-policy-materializer") &&
+    /continuity_mode: (managed-compaction|apprentice-handover)/.test(input.specYaml);
+}
+
 export interface RegisterWatchdogJobInput {
   policy: string;
   specYaml: string;
@@ -373,14 +379,10 @@ export class WatchdogJobsRepository {
       }
       this.validateThresholdUnits(input);
     }
-    const generatedContinuityJob =
-      input.registeredBySession === "daemon@kernel" &&
-      input.specYaml.includes("generated_by: continuity-policy-materializer") &&
-      /continuity_mode: (managed-compaction|apprentice-handover)/.test(input.specYaml);
     // Issue #1180: token/percent jobs measure the seat's sampled context use,
     // not a transcript file — only byte-gated jobs need a watched file.
     const byteGated = isContextUsageThreshold && input.thresholdBytes != null;
-    if (byteGated && !input.watchedFilePath && !generatedContinuityJob) {
+    if (byteGated && !input.watchedFilePath && !isGeneratedContinuityWatch(input)) {
       throw new WatchdogJobsError(
         "watched_file_unresolved",
         `no transcript file could be resolved for ${input.targetSession}`,
