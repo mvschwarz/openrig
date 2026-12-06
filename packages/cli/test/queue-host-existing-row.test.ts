@@ -232,6 +232,27 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     });
   });
 
+  // CodeRabbit (PR #4533): the read-back of a write sent with ?sender= reads the row with the same sender, so a row that is
+  // this sender's item under another id there is named, and the command for that row's history is left out.
+  it("update --host reads the row back with its sender: a row that is this sender's item elsewhere gets no transitions command (#4503)", async () => {
+    const answer = remoteAnswer;
+    const notes = {
+      count: 1,
+      latest: { actorSession: "sender@foo", ts: "2026-11-19T12:59:00.000Z", excerpt: "extra context" },
+      transitionsCommand: "rig queue transitions 'qitem-remote-1' --full",
+    };
+    remoteRow = { ...remoteRow, state: "in-progress", notesSinceClaim: notes };
+    remoteAnswer = (req) => req.method === "GET" && req.path === "/api/queue/qitem-remote-1" && req.query === "?sender=vm-a"
+      ? { status: 200, data: { ...remoteRow, senderLocalQitemId: "qitem-moved-1" } }
+      : answer(req);
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
+    expect(remoteQueueCalls().filter((c) => c.method === "GET" && c.path === "/api/queue/qitem-remote-1").map((c) => c.query))
+      .toEqual(["?sender=vm-a"]);
+    const printed = JSON.parse(out.join("\n"));
+    expect(printed.senderLocalQitemId).toBe("qitem-moved-1");
+    expect(printed.notesSinceClaim).toEqual({ count: notes.count, latest: notes.latest });
+  });
+
   // Maintainer review 7331158220, item 4: the remote writes this sender's own item, kept there under another id, and
   // answers with it; the CLI reads back and prints that row, and says which id was used.
   it("update --host on an id the remote keeps this sender's item under another id: that item is written and named", async () => {

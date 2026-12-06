@@ -1216,10 +1216,12 @@ async function readBackQueueUpdate(
   floorUnknown?: string,
   /** Who the daemon records as this write's actor (updateActors). */
   actors: string[] = [],
+  /** The write's `?sender=` (senderQuery), so the row's answer says when this sender's item is another row here. */
+  sender = "",
 ): Promise<{ ok: true; row: Record<string, unknown> } | { ok: false; detail: string; noteUnproven?: true }> {
   let response: DaemonResponse<Record<string, unknown>>;
   try {
-    response = await client.get<Record<string, unknown>>(`/api/queue/${encodeURIComponent(qitemId)}`, options);
+    response = await client.get<Record<string, unknown>>(`/api/queue/${encodeURIComponent(qitemId)}${sender}`, options);
   } catch (error) {
     return { ok: false, detail: `canonical read-back did not answer: ${(error as Error).message}` };
   }
@@ -2417,7 +2419,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           const configNotice = Array.isArray(advisories) ? advisories.find(isConfigChangeNotice) : undefined;
           const after = [configNotice, cue].filter((advisory): advisory is { code: string; message: string } => advisory !== undefined);
           const actors = await updateActors(target.client, requested.actorSession);
-          const verified = await readBackQueueUpdate(target.client, writtenId, requested, target.options, transitionFloor, floorUnknown, actors);
+          const verified = await readBackQueueUpdate(target.client, writtenId, requested, target.options, transitionFloor, floorUnknown, actors, senderQuery(target));
           if (!verified.ok) {
             // The update is unverified (exit 1), but the notices are this write's and nothing will repeat them.
             emitQueueUpdateReadBackFailure(writtenId, verified.detail, opts.json ?? false, verified.noteUnproven);
