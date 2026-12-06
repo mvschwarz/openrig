@@ -50,6 +50,7 @@ import { SliceDetailProjector } from "../src/domain/slices/slice-detail-projecto
 import { SliceIndexer } from "../src/domain/slices/slice-indexer.js";
 import { ViewProjector } from "../src/domain/view-projector.js";
 import { formatReplyToChoice, REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const REGISTRY: HostRegistry = {
   hosts: [
@@ -568,8 +569,7 @@ describe("self-addressed handoff retried after a pre-upgrade self-forward", () =
   afterEach(() => setSelfHostId(null));
 
   function fullHarness() {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const bus = new EventBus(db);
     const sends: string[] = [];
     const repo = new QueueRepository(db, bus, {

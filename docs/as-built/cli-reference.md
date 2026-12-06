@@ -136,6 +136,15 @@ option cells are mechanically transcribed; the explanations above are authored.
 
 Root: `rig`; declared option: `-V, --version`.
 
+### resource
+
+| Invocation | Aliases | Declared options |
+|---|---|---|
+| `rig resource` | — | `--rig <name>` |
+| `rig resource link <kind> <url> <ref>` | — | — |
+| `rig resource unlink <kind> <url> <ref>` | — | — |
+| `rig resource list` | — | `--json` |
+
 ### start
 
 | Invocation | Aliases | Declared options |
@@ -167,7 +176,9 @@ the sections that were not read are `null`. On `running` and `unverified`, `daem
 daemon's two bearer checks had when it started, never a token: `operator` is `configured`, `empty`, `absent` or `unknown`,
 and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 [Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
-the same as one line.
+the same as one line. `rig daemon status` also prints the addresses the daemon listens on and its bind plan, and warns
+when a listener outside loopback and the tailnet has no operator or terminal bearer check, or when one is on a public
+address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning.
 
 ### snapshot
 
@@ -373,10 +384,10 @@ terminal then closed is the stop's own result: the session count and any warning
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig host` | — | — |
-| `rig host add` | — | `--id <id>` **required**<br>`--transport <transport>` **required**<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--notes <text>`<br>`--json` |
+| `rig host add` | — | `--id <id>` **required**<br>`--transport <transport>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--json` |
 | `rig host select <id>` | — | `--json` |
 | `rig host rename <name>` | — | `--json` |
-| `rig host edit <id>` | — | `--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--notes <text>`<br>`--json` |
+| `rig host edit <id>` | — | `--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--json` |
 | `rig host remove <id>` | — | `--json` |
 | `rig host pair <url>` | — | `--id <id>`<br>`--timeout <seconds>`<br>`--human <address>`<br>`--json` |
 | `rig host approve <request>` | — | `--bearer <token>`<br>`--json` |
@@ -507,7 +518,8 @@ for retry and waiting behavior, including the external client's need to check ag
 |---|---|---|
 | `rig exec` | — | — |
 | `rig exec harnesses` | — | `--json` |
-| `rig exec run <qitemId>` | — | `--harness <name>` **required**<br>`--cwd <dir>`<br>`--permissions-to <session>`<br>`--load-session <id>`<br>`--wait`<br>`--plan`<br>`--again`<br>`--poll-seconds <n>` |
+| `rig exec run <qitemId> [agent...]` | — | `--harness <name>`<br>`--cwd <dir>`<br>`--permissions-to <session>`<br>`--load-session <id>`<br>`--from-run <runId>`<br>`--wait`<br>`--plan`<br>`--again`<br>`--poll-seconds <n>` |
+| `rig exec history` | — | `--rig <name>`<br>`--json` |
 | `rig exec status <runIdOrQitemId>` | — | `--json` |
 | `rig exec cancel <runId>` | — | — |
 | `rig exec connector <runId>` (hidden) | — | — |
@@ -602,9 +614,12 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 | `rig queue show <qitemId>` | — | `--full`<br>`--json`<br>`--host <id>` |
 | `rig queue artifact <qitemId>` | — | `--root <name>`<br>`--json` |
 | `rig queue transitions <qitemId>` | — | `--json`<br>`--full`<br>`--host <id>` |
-| `rig queue list` | — | `-a, --all`<br>`-A, --all-rigs`<br>`--full`<br>`--owned`<br>`--mine`<br>`-o <format>`<br>`--destination <session>`<br>`--source <session>`<br>`--state <state>`<br>`--target-repo <name>`<br>`--tag <tag>` (repeatable, AND)<br>`--mission <id>` (repeatable)<br>`--slice <id>` (repeatable)<br>`--limit <n>`<br>`--json`<br>`--host <id>` |
+| `rig queue list` | — | `-a, --all`<br>`-A, --all-rigs`<br>`--full`<br>`--owned`<br>`--mine`<br>`-o <format>`<br>`--destination <session>`<br>`--source <session>`<br>`--state <state>`<br>`--target-repo <name>`<br>`--tag <tag>` (repeatable, AND)<br>`--mission <id>` (repeatable)<br>`--slice <id>` (repeatable)<br>`--updated-since <time>`<br>`--limit <n>`<br>`--json`<br>`--host <id>` |
 | `rig queue overdue` | — | `--rig <name>`<br>`-A, --all-rigs`<br>`--full`<br>`--limit <n>`<br>`--json` |
 | `rig queue undelivered` | — | `--rig <name>`<br>`-A, --all-rigs`<br>`--full`<br>`--limit <n>`<br>`--json` |
+| `rig queue pull` | — | `--host <id>` (repeatable)<br>`--json` |
+| `rig queue staged` | — | `--for <host>`<br>`--state <state>` (`awaiting-pull`, `accepted`, `all`)<br>`--limit <n>`<br>`--after <qitemId>`<br>`--json` |
+| `rig queue staged-ack` | — | `--for <host>` **required**<br>`--sender <hostId>` **required**<br>`--json` |
 | `rig queue inbox-drop <destinationSession>` | — | `--sender <session>`<br>`--body <text>`<br>`--body-file <path>`<br>`--tags <tags>`<br>`--urgency <urgency>`<br>`--audit <pointer>`<br>`--id <inboxId>`<br>`--json` |
 | `rig queue inbox-absorb <inboxId>` | — | `--receiver <session>` **required**<br>`--json` |
 | `rig queue inbox-deny <inboxId>` | — | `--receiver <session>` **required**<br>`--reason <text>` **required**<br>`--json` |
@@ -1234,6 +1249,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat effort <seat>` | — | `--json` |
 | `rig seat set-model <seat>` | — | `--model <id>` **required**<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-runtime <seat>` | — | `--runtime <runtime>`<br>`--reason <text>`<br>`--model <id>`<br>`--effort <level>`<br>`--codex-config-profile <name>`<br>`--clear-account-home`<br>`--account-home <path>`<br>`--token-file <path>`<br>`--account-label <label>`<br>`--permission-mode <mode>`<br>`--confirm-timeout <seconds>`<br>`--dry-run`<br>`--confirm <switch-id>`<br>`--note <text>`<br>`--recover`<br>`--json` |
+| `rig seat set-launch-wrapper <seat>` | — | `--argv-file <path>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-cwd <seat>` | — | `--cwd <directory>` **required**<br>`--reason <text>` **required**<br>`--expected-node-id <id>`<br>`--expected-cwd <directory>`<br>`--operator <address>`<br>`--json` |
 | `rig seat runtime-home <seat>` | — | `--json` |
 | `rig seat record-runtime-home <seat>` | — | `--home <directory>` **required**<br>`--expect-occupant <generation>` **required**<br>`--expect-original <id>` **required**<br>`--expect-revision <n>` **required**<br>`--reason <text>` **required**<br>`--operation-id <id>`<br>`--operator <address>`<br>`--json` |

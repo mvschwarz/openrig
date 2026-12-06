@@ -1064,7 +1064,10 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         "product-member.dot@membership-target", "flat@membership-target", "adopted-alias@membership-target"]) {
         const response = await create(destination);
         expect(response.status, destination).toBe(201);
-        expect((await response.json()).advisories, destination).toBeUndefined();
+        // No missing-seat advisory. A seat with no running pane may carry the create's reachability fact (nothing can hear
+        // the work now), which is about whether it's listening, not whether the seat exists.
+        const advisories = ((await response.json()).advisories ?? []) as Array<{ code: string }>;
+        expect(advisories.filter((advisory) => advisory.code !== "destination_reachability"), destination).toEqual([]);
       }
       const membershipReads = vi.spyOn(db, "prepare");
       for (const destination of ["product-ba@membership-target", "product-stopped@membership-target",
@@ -1079,7 +1082,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         .run("advisory-unrelated-snapshot", target.id, "manual", "complete", JSON.stringify({ sessions: { unexpected: true } }));
       const withSnapshot = await create("product-ba@membership-target");
       expect(withSnapshot.status).toBe(201);
-      expect((await withSnapshot.json()).advisories).toBeUndefined();
+      expect(((await withSnapshot.json()).advisories ?? []).filter((a: { code: string }) => a.code !== "destination_reachability")).toEqual([]);
       const dotted = "product.ba@membership-target";
       expect(resolveGuardTarget(db, dotted)).toBeNull();
       expect(resolveGuardTarget(db, "product-ba@membership-target")).not.toBeNull();
@@ -1094,7 +1097,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       deps.sessionRegistry.registerSession(dottedAlias.id, "adopted.dot@membership-target");
       const aliasResponse = await create("adopted.dot@membership-target");
       expect(aliasResponse.status).toBe(201);
-      expect((await aliasResponse.json()).advisories).toBeUndefined();
+      expect(((await aliasResponse.json()).advisories ?? []).filter((a: { code: string }) => a.code !== "destination_reachability")).toEqual([]);
       const typo = "prodcut-ba@membership-target";
       const response = await create(typo);
       expect(response.status).toBe(201);

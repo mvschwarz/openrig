@@ -33,7 +33,8 @@ Assistants that run on your machine can reach OpenRig's MCP server locally. Many
   - `rig_queue_list` with `owned` lists its rows;
   - `rig_queue_claim` takes one;
   - `rig_queue_update` closes it done with the answer in `resolution`, or `rig_queue_handoff` hands it on to a seat in its rig.
-- **It can send work too:** `rig_queue_create` to its rig's seats.
+- **It can send work too:** `rig_queue_create` to its rig's seats. [Requests through OpenRig's MCP tools](mcp-requests.md)
+  says how to keep one request as one item, follow it, and read the errors.
 - **Its rows outlive the conversation.** A new conversation with the same grant reaches the same work.
 - **`rig_whoami`** answers the seat its grant names, though the member has no session.
 
@@ -388,6 +389,7 @@ and nothing else is offered:
 |---|---|
 | `queue`/`create`, `queue`/`show`, `queue`/`list` | `rig_queue_create`, `rig_queue_show`, `rig_queue_list` |
 | `queue`/`claim`, `queue`/`update` | `rig_queue_claim`, `rig_queue_update` |
+| `queue`/`wait` | `rig_queue_wait`: waits for new requests addressed to the connection's seat, or the seat a call chose with `as`, and returns them without claiming them. The conversation calls it, when its person has turned that on, and claims what it takes; nothing wakes a conversation that isn't running |
 | `team`/`list` | `rig_team` |
 | `artifact`/`read` | `rig_artifact_read` |
 | `question`/`read`, `question`/`answer` | `rig_question_list`, `rig_question_answer`, only when the grant names its person (below) |

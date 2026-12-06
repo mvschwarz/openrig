@@ -443,8 +443,16 @@ describe("queue create scope advisories preserve admission and output", () => {
     expect(advisories === undefined || Array.isArray(advisories)).toBe(true);
   }
 
+  // The create's reachability line ("Reachability: … worker@scope …") isn't scope advice, though it names a seat in @scope.
   const scopeLines = () => stderr.join("\n").split("\n")
-    .filter(line => /\bscope\b|mission:|slice:/i.test(line)).join("\n");
+    .filter(line => !line.startsWith("Reachability:") && /\bscope\b|mission:|slice:/i.test(line)).join("\n");
+
+  /** The advisories apart from the create's reachability fact: a pending row for a seat with no running pane carries
+   *  "nothing can hear this now" beside the scope advice these tests are about. Every other code still counts. */
+  function apartFromReachability(advisories: unknown): Array<Record<string, unknown>> {
+    const list = Array.isArray(advisories) ? advisories as Array<Record<string, unknown>> : [];
+    return list.filter(advisory => advisory.code !== "destination_reachability");
+  }
 
   const inheritedHandoffScopeCases = [
     { name: "unresolved mission", tags: ["mission:missing-mission", "project:alpha"], code: "unresolved_scope", text: /unresolved|resolves to 0/i },
@@ -690,7 +698,10 @@ describe("queue create scope advisories preserve admission and output", () => {
     const stored = receiver.daemon.deps.queueRepo.getById(successorId);
     expect(handoffResponses[0]!.status, JSON.stringify(data, null, 2)).toBe(201);
     expect(returned.tags).toBeNull();
-    expect(returned).toEqual(JSON.parse(JSON.stringify(accepted)));
+    // A forward's successor may carry the receiver's own advice: here only the create's reachability fact.
+    const { advisories: receiverAdvice, ...returnedRow } = returned;
+    expect(apartFromReachability(receiverAdvice)).toEqual([]);
+    expect(returnedRow).toEqual(JSON.parse(JSON.stringify(accepted)));
     expect(stored).toEqual(accepted);
     expect(receiver.daemon.db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE qitem_id = ?").get(successorId)).toEqual({ n: 1 });
     expect(handoffScopeAdvisories(data)).toEqual([]);
@@ -1006,7 +1017,7 @@ describe("queue create scope advisories preserve admission and output", () => {
       "qitem-create-contract", undefined, "worker@scope", true);
     const data = assertJsonCreate(source, "worker@scope", [tag, "project:alpha"]);
     unchanged();
-    expect.soft(data.advisories).toEqual([expect.objectContaining({ code: row.code,
+    expect.soft(apartFromReachability(data.advisories)).toEqual([expect.objectContaining({ code: row.code,
       message: expect.stringMatching(row.diagnostic) })]);
     const advice = Array.isArray(data.advisories) ? data.advisories : [];
     expect.soft(advice.map(item => item.message).join("\n")).toContain(tag);
@@ -1021,9 +1032,10 @@ describe("queue create scope advisories preserve admission and output", () => {
       "qitem-create-contract", undefined, destination, true);
     const data = assertJsonCreate(source, destination, ["mission:MISSING.MISSION", "project:alpha"]);
     const advice = Array.isArray(data.advisories) ? data.advisories : [];
-    expect.soft(advice.map(item => item.code)).toEqual(["unmatched_destination_seat", "unresolved_scope"]);
+    expect.soft(advice.map(item => item.code)).toEqual(["unmatched_destination_seat", "destination_reachability", "unresolved_scope"]);
     expect.soft(advice[0]).toMatchObject({ destinationSession: destination,
       availableDestinations: expect.arrayContaining(["worker@scope", "writer@scope"]) });
+    expect.soft(advice[1]).toMatchObject({ destinationSession: destination, listening: false, wakeReceiver: "none" });
     expect.soft(scopeLines().split("\n").filter(line => /mission:MISSING.MISSION.*unresolved|unresolved.*mission:MISSING.MISSION/i.test(line)))
       .toHaveLength(1);
   });
@@ -1037,7 +1049,7 @@ describe("queue create scope advisories preserve admission and output", () => {
     const data = assertJsonCreate(source, "worker@scope", tags);
     const advice = Array.isArray(data.advisories) ? data.advisories : [];
     const messages = advice.map(item => item.message).join("\n");
-    expect.soft(advice).toEqual([expect.objectContaining({ code: "scope_check_unavailable", message: expect.any(String) })]);
+    expect.soft(apartFromReachability(advice)).toEqual([expect.objectContaining({ code: "scope_check_unavailable", message: expect.any(String) })]);
     expect.soft(messages.length).toBeGreaterThan(1024);
     for (const tag of tags.slice(1)) {
       expect.soft(messages).toContain(tag);
@@ -1059,7 +1071,7 @@ describe("queue create scope advisories preserve admission and output", () => {
     expect(source.daemon.deps.queueRepo.getById("qitem-create-contract")).toBeNull();
     expect(senderReads).toEqual([]);
     const advice = Array.isArray(data.advisories) ? data.advisories : [];
-    expect.soft(advice).toEqual([expect.objectContaining({ code: expect.any(String), message: expect.stringMatching(/skipped.*cross-host|cross-host.*skipped/i) })]);
+    expect.soft(apartFromReachability(advice)).toEqual([expect.objectContaining({ code: expect.any(String), message: expect.stringMatching(/skipped.*cross-host|cross-host.*skipped/i) })]);
     expect.soft(scopeLines()).toMatch(/skipped/i);
     expect.soft(scopeLines()).not.toMatch(/unresolved|unavailable|resolves to 0/i);
     expect.soft(responseHeaders[0]!.has("X-OpenRig-Scope-Advisory")).toBe(false);
@@ -1080,10 +1092,11 @@ describe("queue create scope advisories preserve admission and output", () => {
     const advisories = Array.isArray(data.advisories)
       ? data.advisories as Array<{ code?: unknown; message?: unknown }>
       : [];
-    expect(advisories.map(advisory => advisory.code)).toEqual(["unmatched_destination_seat", "scope_check_skipped"]);
+    expect(advisories.map(advisory => advisory.code)).toEqual(["unmatched_destination_seat", "destination_reachability", "scope_check_skipped"]);
     expect(advisories[0]).toMatchObject({ destinationSession: destination,
       availableDestinations: expect.arrayContaining(["worker@scope", "writer@scope"]) });
-    expect(advisories[1]).toMatchObject({ message: expect.stringMatching(/skipped.*cross-host|cross-host.*skipped/i) });
+    expect(advisories[1]).toMatchObject({ destinationSession: destination, listening: false, wakeReceiver: "none" });
+    expect(advisories[2]).toMatchObject({ message: expect.stringMatching(/skipped.*cross-host|cross-host.*skipped/i) });
     expect(observation.forwards).toBe(1);
     expect(observation.committedStatuses).toEqual([201]);
     expect(source.daemon.deps.queueRepo.getById("qitem-create-contract")).toBeNull();
@@ -1526,9 +1539,9 @@ describe("queue create scope advisories preserve admission and output", () => {
     await create(source.app, ["--tags", tags.join(",")], true);
     committed(source, "qitem-create-contract", tags);
     unchanged();
-    const advisories = createResponses[0]?.data.advisories as Array<{ code?: unknown; message?: unknown }> | undefined;
+    const advisories = apartFromReachability(createResponses[0]?.data.advisories);
     expect(advisories).toHaveLength(1);
-    expect(advisories?.[0]).toMatchObject({ code: "conflicting_scope", message: expect.any(String) });
+    expect(advisories[0]).toMatchObject({ code: "conflicting_scope", message: expect.any(String) });
     const message = advisories?.[0]?.message as string;
     expect(message).toContain(first);
     expect(message).toContain(second);
@@ -1661,7 +1674,7 @@ describe("queue create scope advisories preserve admission and output", () => {
     await create(source.app, ["--tags", tags.join(",")], true);
     committed(source, "qitem-create-contract", tags);
     expect(JSON.stringify(tags).length).toBeGreaterThan(1024);
-    const advisories = createResponses[0]?.data.advisories as Array<{ code?: unknown; message?: unknown }> | undefined;
+    const advisories = apartFromReachability(createResponses[0]?.data.advisories);
     expect(advisories).toEqual([expect.objectContaining({ code: "scope_check_unavailable", message: expect.any(String) })]);
     const message = advisories?.[0]?.message as string;
     for (const tag of tags.slice(1)) expect(message).toContain(tag);
@@ -1732,7 +1745,7 @@ describe("queue create scope advisories preserve admission and output", () => {
       expect(stored?.tags).toEqual(["mission:release", "slice:SLICE.ONE", "project:alpha", ...extraTags, "cross-host", `from-host:${os.hostname()}`]);
       expect(JSON.stringify(extraTags).length).toBeGreaterThan(1024);
     }
-    const advisories = createResponses[0]?.data.advisories as Array<{ code?: unknown; message?: unknown }> | undefined;
+    const advisories = apartFromReachability(createResponses[0]?.data.advisories);
     expect(advisories).toEqual([expect.objectContaining({ code: "scope_check_skipped", message: expect.any(String) })]);
     const message = advisories?.[0]?.message as string;
     expect(message).toContain("mission:release");

@@ -2,15 +2,13 @@
 // source). There's no queue here for the answer to go back to, but the person's answer still counts once: the ask closes
 // with it, its history says the return couldn't go and why, and nothing asks the person again.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { ANSWER_NOT_RETURNED_PREFIX, QueueRepository, UNPLACED_REPLY_KEPT_PREFIX } from "../src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = "human-test@external";
 const FAR = "asker@far-rig";
@@ -22,8 +20,7 @@ const closes: Array<() => void> = [];
 afterEach(() => { for (const close of closes.splice(0).reverse()) close(); });
 
 function fixture() {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   let farKnown = false;
   // This daemon knows near-rig and the person, not far-rig.

@@ -11,7 +11,6 @@ import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
 import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
@@ -33,6 +32,7 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { setSelfHostId, getSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { expectLimitParsing } from "./helpers/limit-query-cases.js";
 import { noticeRosterReady } from "../src/domain/roster-ready-notice.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function buildApp(opts: {
   eventBus: EventBus;
@@ -1654,6 +1654,24 @@ describe("queue routes", () => {
         count: 1, latest: { excerpt: "outside note" },
         ambiguous: { kind: "note-or-receipt", count: 2, latest: { actorSession: "a@r", excerpt: receipt } },
       });
+    });
+
+    it.each(["claim", "update"])("keeps the note window when the holder resumes a blocked item by %s", async (resume) => {
+      const row = await create();
+      const id = row.qitemId;
+      queueRepo.claim({ qitemId: id, destinationSession: "b@r" });
+      expect((await update(id, "a@r", { transitionNote: "first note" })).status).toBe(200);
+      expect((await update(id, "b@r", { state: "blocked", blockedOn: "external:approval" })).status).toBe(200);
+      expect((await update(id, "c@r", { transitionNote: "second note" })).status).toBe(200);
+      expect((await show(id)).notesSinceClaim).toMatchObject({ count: 2 });
+      const res = resume === "claim"
+        ? await app.request(`/api/queue/${id}/claim`, {
+          method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "b@r" },
+          body: JSON.stringify({ destinationSession: "b@r" }),
+        })
+        : await update(id, "b@r", { state: "in-progress" });
+      expect(res.status).toBe(200);
+      expect(await show(id)).toMatchObject({ state: "in-progress", notesSinceClaim: { count: 2, latest: { excerpt: "second note" } } });
     });
 
     it("uses the new claim after unclaim and omits the summary on close", async () => {
@@ -3618,8 +3636,7 @@ describe("queue routes", () => {
       const catalog = path.join(temporaryWorkspace, "workspace.yaml");
       for (const project of ["alpha", "beta"]) fs.mkdirSync(path.join(temporaryWorkspace, project, "src"), { recursive: true });
       fs.writeFileSync(catalog, "projects:\n  - id: alpha\n    root: alpha\n  - id: beta\n    root: beta\n");
-      const seats = createDb();
-      migrate(seats, ALL_MIGRATIONS);
+      const seats = createAllMigrationsTestDb();
       seats.prepare("INSERT INTO rigs (id, name) VALUES ('rig-1', 'r')").run();
       seats.prepare("INSERT INTO nodes (id, rig_id, logical_id, cwd) VALUES ('node-1', 'rig-1', 'bob', ?)")
         .run(path.join(temporaryWorkspace, "beta", "src"));
