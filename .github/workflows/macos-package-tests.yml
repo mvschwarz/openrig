@@ -14,8 +14,10 @@ run-name: >-
 # (GitHub keeps the head there even while it holds that run): approve the head, then approve the held run. Without that
 # approval it reports only the placeholder.
 # An eligible current-head approval cancels this PR's older-head review runs; other PRs and manuals are isolated.
-# A repeat approval of the same head reuses its last passing pair; the merge desk's CI-base check covers later main
-# changes. An explicit retry runs both suites again. API reconciliation errors fall back to the plain suite plan.
+# GitHub's required checks read only the latest run of this workflow on a commit. So every later review run on an
+# approved head (a comment, a repeat approval) tests both suites again instead of reporting the placeholder, which would
+# erase the pass; before any approval of the head there is no required result to erase. An explicit retry runs both
+# suites again. API reconciliation errors fall back to the plain suite plan for an approval, and to the placeholder otherwise.
 # No provider credentials or operator configuration are supplied; the suites deny external networking.
 
 on:
@@ -30,12 +32,12 @@ permissions:
   contents: read
 
 # Cancellation does not change the two required suite names.
-# Same-head approvals wait without replacing the only pending coverage, and a pull_request run shares its head's
-# group. Other events/manuals are isolated.
+# Every review run and pull_request run of a head waits in that head's group without replacing pending coverage, so a
+# comment after an approval tests after the approval's run, not beside it. Manuals are isolated.
 # A per-PR cancel-in-progress group would let delayed or irrelevant events cancel the useful newer head.
 concurrency:
   group: >-
-    macos-package-tests-${{ github.event_name == 'pull_request_review' && github.event.review.state == 'approved' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) && github.event.review.commit_id == github.event.pull_request.head.sha && format('pr-{0}-{1}', github.event.pull_request.number, github.event.review.commit_id) || github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('run-{0}', github.run_id) }}
+    macos-package-tests-${{ (github.event_name == 'pull_request_review' || github.event_name == 'pull_request') && format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('run-{0}', github.run_id) }}
   queue: max
   cancel-in-progress: false
 
