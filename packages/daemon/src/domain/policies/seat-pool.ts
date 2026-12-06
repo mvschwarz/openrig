@@ -209,21 +209,23 @@ function poolRows(spec: Pick<SeatPoolPlanSpec, "dispatchTag">, state: Pick<SeatP
 /**
  * #4502: the rows to the model the pool is about to move, inside its dispatch window: the pool's by its tag matching,
  * waiting less than `dispatch_after_s` plus `evaluationSeconds` (the job's next scheduled evaluation), and within what
- * the pool can take: its free agents, the agents being added and its room under `max`, the oldest of its rows first.
- * Under `drain` none is. Pure, as the plan; the caller reads the pool only while it can dispatch at all.
+ * the pool can take: its free agents, the agents being added under `max`, and its room under `max` while it can add
+ * (`canAdd`), the oldest of its rows first. Under `drain` none is. Pure, as the plan; the caller reads the pool only
+ * while it can dispatch at all.
  */
 export function seatPoolDispatchWindow(
   spec: SeatPoolPlanSpec,
   state: Pick<SeatPoolPlanState, "modelSession" | "agents" | "pending">,
   evaluationSeconds: number,
+  canAdd: boolean,
   nowMs: number,
 ): Set<string> {
   const window = new Set<string>();
   if (spec.drain) return window;
   const aboveMax = seatPoolAboveMax(spec, state.agents);
   const capacity = state.agents.filter((agent) => canReceive(spec, aboveMax, agent)).length
-    + state.agents.filter((agent) => agent.phase === "adding").length
-    + seatPoolRoom(spec, state.agents);
+    + state.agents.filter((agent) => agent.phase === "adding" && !aboveMax.has(agent.slotNumber)).length
+    + (canAdd ? seatPoolRoom(spec, state.agents) : 0);
   for (const row of poolRows(spec, state).slice(0, capacity)) {
     if (row.destination !== state.modelSession || !Number.isFinite(Date.parse(row.waitingSince))) continue;
     if (!elapsed(row.waitingSince, spec.dispatchAfterSeconds + evaluationSeconds, nowMs)) window.add(row.qitemId);

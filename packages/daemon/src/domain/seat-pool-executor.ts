@@ -513,18 +513,21 @@ export function readSeatPoolHold(db: Database.Database, rigId: string): SeatPool
   return { stoppedSeq: null, seatsLaunchedSeq: null, unfinishedRestoreSeq: started !== null && completed === null ? started : null };
 }
 
-/** What reading a seat's dispatch window takes: the pool's reads, its block, its slots and the active jobs. */
+/** What reading a seat's dispatch window takes: the pool's reads, its block and model member, its slots and the active
+ *  jobs. */
 export type SeatPoolDispatchWindowReads = SeatPoolStateReads & {
-  rigRepo: Pick<RigRepository, "getNodePool">;
+  rigRepo: Pick<RigRepository, "getNodePool" | "getRig">;
   slots: Pick<SeatPoolSlotsRepository, "forModel">;
   jobsRepo: Pick<WatchdogJobsRepository, "listActive">;
 };
 
 /**
  * #4502: which of `qitemIds`, rows to `sessionName`, are inside the dispatch window of an active pool whose model seat
- * that is (seatPoolDispatchWindow, with the job's interval as its next scheduled evaluation). Only a pool that can
- * dispatch counts: an active job whose model is found, with a stored block and its rig not held by `rig.stopped`. A pool
- * whose block was removed drains, and one whose block can't be read holds: neither has a window.
+ * that is (seatPoolDispatchWindow, with the job's cadence as the scheduler reads it, `scanIntervalSeconds` or else
+ * `intervalSeconds`, as its next scheduled evaluation). Only a pool that can dispatch counts: an active job whose model
+ * is found, with a stored block and its rig not held by `rig.stopped`. A pool whose block was removed drains, and one
+ * whose block can't be read holds: neither has a window. Its room under `max` counts only while it can add: no add
+ * refusal from the model member and no failed add holding new numbers.
  */
 export function readSeatPoolDispatchWindow(deps: SeatPoolDispatchWindowReads, sessionName: string, qitemIds: readonly string[]): Set<string> {
   const inWindow = new Set<string>();
@@ -536,8 +539,12 @@ export function readSeatPoolDispatchWindow(deps: SeatPoolDispatchWindowReads, se
     if (!found.found || !found.model.aliases.includes(sessionName)) continue;
     const block = blockView(deps.rigRepo.getNodePool(found.modelNodeId));
     if (block.block !== "stored" || readSeatPoolHold(deps.db, found.rigId).stoppedSeq !== null) continue;
-    const read = readSeatPoolState(deps, found.model, deps.slots.forModel(found.modelNodeId));
-    for (const qitemId of seatPoolDispatchWindow(block.spec, read, job.intervalSeconds, deps.now().getTime())) {
+    if (block.spec.drain) continue;
+    const slots = deps.slots.forModel(found.modelNodeId);
+    const read = readSeatPoolState(deps, found.model, slots);
+    const cadence = job.scanIntervalSeconds ?? job.intervalSeconds;
+    const canAdd = addRefusal(deps, found.rigId, found.modelNodeId) === null && !slots.some(confirmedFailedAdd);
+    for (const qitemId of seatPoolDispatchWindow(block.spec, read, cadence, canAdd, deps.now().getTime())) {
       if (asked.has(qitemId)) inWindow.add(qitemId);
     }
   }
@@ -769,6 +776,29 @@ function confirmedFailedAdd(slot: SeatPoolSlot): boolean {
   const outcome = readAttemptOutcome(slot.attemptOutcome);
   return slot.phase === "drained" && slot.attemptKind === "add" && slot.attemptState === "settled" && slot.attemptId !== null
     && slot.reuseHold !== null && outcome["status"] === "not_running" && outcome["later"] === undefined;
+}
+
+/** Why the model member gives no agent, read from the model node itself (the export leaves these out silently), or null. */
+function addRefusal(
+  deps: { db: Database.Database; rigRepo: Pick<RigRepository, "getRig"> },
+  rigId: string,
+  modelNodeId: string,
+): string | null {
+  let node: NodeWithBinding | undefined;
+  try {
+    node = deps.rigRepo.getRig(rigId)?.nodes.find((candidate) => candidate.id === modelNodeId);
+  } catch (error) {
+    return `add refused: the model member can't be read (${errorMessage(error)})`;
+  }
+  if (!node) return "add refused: the model member can't be read (no such node)";
+  if (node.processLimitsError !== undefined) return `add refused: the model's stored process_limits can't be read (${node.processLimitsError})`;
+  if (node.runtime === "claude-code") {
+    const autoMode = readClaudeAutoModeForLaunch(deps.db, modelNodeId);
+    if (autoMode !== undefined && "unreadable" in autoMode) return "add refused: the model's stored claude_auto_mode can't be read";
+  }
+  if (node.accountHome) return "add refused: the model has an accountHome, which a pool agent does not carry";
+  if (node.claudeTokenRef?.kind === "api-key") return "add refused: the model has an api-key token ref, which a pool agent does not carry";
+  return null;
 }
 
 /** The add's notes while a confirmed failed add holds the new number: that attempt, its slot and its evidence. */
@@ -1296,25 +1326,6 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
     // returned without one does not hold it. With still no session, the call is kept with its failure.
     const call = latest !== null && readAttemptOutcome(slot.attemptOutcome)["code"] === "no_session" ? null : keptCall(slot);
     return settleWithNode({ jobId, modelNodeId, slotId: slot.slotId, slotNumber: slot.slotNumber, logicalId, attemptId, nodeId: slot.nodeId }, call, latest);
-  };
-
-  /** Why the model member gives no agent, read from the model node itself (the export leaves these out silently), or null. */
-  const addRefusal = (rigId: string, modelNodeId: string): string | null => {
-    let node: NodeWithBinding | undefined;
-    try {
-      node = deps.rigRepo.getRig(rigId)?.nodes.find((candidate) => candidate.id === modelNodeId);
-    } catch (error) {
-      return `add refused: the model member can't be read (${errorMessage(error)})`;
-    }
-    if (!node) return "add refused: the model member can't be read (no such node)";
-    if (node.processLimitsError !== undefined) return `add refused: the model's stored process_limits can't be read (${node.processLimitsError})`;
-    if (node.runtime === "claude-code") {
-      const autoMode = readClaudeAutoModeForLaunch(deps.db, modelNodeId);
-      if (autoMode !== undefined && "unreadable" in autoMode) return "add refused: the model's stored claude_auto_mode can't be read";
-    }
-    if (node.accountHome) return "add refused: the model has an accountHome, which a pool agent does not carry";
-    if (node.claudeTokenRef?.kind === "api-key") return "add refused: the model has an api-key token ref, which a pool agent does not carry";
-    return null;
   };
 
   /** The add's call, after the lease, and its settlement on the slot row. Never rejects. */
@@ -2275,7 +2286,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
           /** Read once, when a unit first needs a new number; a string: why the model gives no new agent. */
           let inputs: NewNumberInputs | string | undefined;
           const newNumberInputs = (): NewNumberInputs | string => {
-            const refusal = addRefusal(rigId, modelNodeId);
+            const refusal = addRefusal(deps, rigId, modelNodeId);
             if (refusal) return refusal;
             let raw: Record<string, unknown>;
             try {

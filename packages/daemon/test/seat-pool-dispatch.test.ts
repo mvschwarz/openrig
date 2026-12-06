@@ -1068,6 +1068,92 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
     }
   });
 
+  it("Scale-up: with no free agent but room under max, the row is left out inside the window while the pool adds an agent.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 2 });
+      w.working(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("With max reached by an agent still being added, the row is left out inside the window: that agent will take it.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 1 });
+      w.agent(m, 1, "adding", null);
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("An agent being added above a lowered max won't take the row: with no free agent, the row reminds.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 1 });
+      w.working(w.agent(m, 1, "live"));
+      w.agent(m, 2, "adding", null);
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("Scale-up the model member refuses (an `accountHome`): room under max adds no agent, so the row reminds.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 2 });
+      w.working(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      w.db.prepare("UPDATE nodes SET account_home = '/accounts/second' WHERE id = ?").run(m.nodeId);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("Scale-up held by a failed add (settled `not_running`): room under max takes no new number, so the row reminds.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 3 });
+      w.working(w.agent(m, 1, "live"));
+      const failed = w.agent(m, 2, "drained", null);
+      // the outcome and the hold `settleAddNotRunning` writes (seat-pool-add-lifecycle.test.ts takes the real path)
+      w.db.prepare(
+        "UPDATE seat_pool_slots SET attempt_id = 'add-1', attempt_kind = 'add', attempt_state = 'settled', attempt_outcome = ?, reuse_hold = ? WHERE node_id = ?",
+      ).run(
+        JSON.stringify({ status: "not_running", observed: "exited", call: null }),
+        JSON.stringify({ code: "not_running", observed: "exited" }),
+        failed.nodeId,
+      );
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
   it("With `dispatch_tag`, only a tagged row is left out; an untagged row to the model seat still reminds.", async () => {
     const w = poolWorld();
     try {
