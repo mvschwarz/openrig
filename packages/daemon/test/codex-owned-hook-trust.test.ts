@@ -232,7 +232,9 @@ async function legacyUpgrade() {
   }
   const baseline = path.join(f.home, ".hook-trust", identity.digest("hex"));
   fs.mkdirSync(path.dirname(baseline), { recursive: true });
-  fs.writeFileSync(baseline, process.platform === "win32" ? "sha256:f94b92a51872b7a5c0ba57d762a8cd68208a10f4e4ffed701220feafab626889" : "sha256:3317076e0df0d10402c17f26a17f26a21264980a6f0b551a1e21a3c0f785efca");
+  // readOwnedCodexRecord refuses a group- or world-writable baseline, so the fixture can't take the runner's umask:
+  // under umask 002 a default-mode file is group-writable and every legacy-baseline test fails.
+  fs.writeFileSync(baseline, process.platform === "win32" ? "sha256:f94b92a51872b7a5c0ba57d762a8cd68208a10f4e4ffed701220feafab626889" : "sha256:3317076e0df0d10402c17f26a17f26a21264980a6f0b551a1e21a3c0f785efca", { mode: 0o600 });
   return { ...f, baseline };
 }
 
