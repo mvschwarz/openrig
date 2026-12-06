@@ -793,6 +793,37 @@ Examples:
     .action(async (seat: string, opts: { json?: boolean }) => {
       await guardRequest("GET", `/api/hook-bridge/seat/${encodeURIComponent(seat)}`, undefined, opts.json);
     });
+  cmd.command("set-wake-window").argument("<seat>")
+    .requiredOption("--seconds <n>", "how long the first routine queue wake waits for others to share it, 1 to 60; 0 turns it off")
+    .requiredOption("--reason <text>").option("--json").description("Set or turn off a seat's queue wake window (off by default)")
+    .addHelpText("after", `
+Off (the default), each queue row's wake goes as the row arrives. On, when a routine queue row that an agent creates or
+hands off (rig queue create, rig queue handoff) arrives for this seat while it is observed idle at its prompt, its wake
+waits this many seconds; the routine rows that arrive for the seat in
+that time share the one wake, and the wait is never extended. The rows themselves are recorded at once, as always.
+
+Urgent and critical rows skip the wait and are woken at once; the open window keeps its other rows. Direct sends,
+explicit notifications, a person's answers, OpenRig's own rows and notices, watchdog timers and permission prompts never
+wait. The wake goes through
+the usual queue delivery, typed or through the hook bridge, with the typing and draft guards unchanged; a row claimed,
+closed or moved while it waited is left out of the wake. If the daemon stops with a window open, its rows are woken at
+the next start, like any wake not yet delivered. From a terminal with no seat identity, the change is recorded as
+unattributed.
+
+Examples:
+  rig seat set-wake-window dev-impl@my-rig --seconds 3 --reason "bursts of handoffs"
+  rig seat set-wake-window dev-impl@my-rig --seconds 0 --reason "back to one wake per row"
+  rig seat wake-window dev-impl@my-rig
+`)
+    .action(async (seat: string, opts: { seconds: string; reason: string; json?: boolean }) => {
+      if (!/^\d+$/.test(opts.seconds) || Number(opts.seconds) > 60) { console.error("Choose --seconds from 0 (off) to 60."); process.exitCode = 1; return; }
+      await guardRequest("POST", `/api/seat/wake-window/${encodeURIComponent(seat)}`, { seconds: Number(opts.seconds), reason: opts.reason }, opts.json);
+    });
+  cmd.command("wake-window").argument("<seat>").option("--json")
+    .description("Show a seat's queue wake window: its seconds (0 is off), who set it and why")
+    .action(async (seat: string, opts: { json?: boolean }) => {
+      await guardRequest("GET", `/api/seat/wake-window/${encodeURIComponent(seat)}`, undefined, opts.json);
+    });
   cmd.command("held-messages").argument("<seat>").option("--limit <n>", "Page size", "100").option("--offset <n>", "Page offset", "0").option("--id <id>", "Read one retained or retired record by ID").option("--json")
     .description("Read retained messages outside the protected terminal; reading never delivers them")
     .action(async (seat: string, opts: {limit: string; offset: string; id?: string; json?: boolean}) => {

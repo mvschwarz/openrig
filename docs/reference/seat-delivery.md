@@ -462,6 +462,33 @@ The bridge only replaces how an admitted message reaches the seat. Watchdog remi
 - Measured on Claude Code 2.1.319 to 2.1.323. Its `rewakeMessage` and `rewakeSummary` fields are internal and unused.
 - A guest-only listener doesn't serve the bridge.
 
+### Queue wake window (opt-in)
+
+A burst of queue rows to an idle seat wakes it once per row: each wake is one model turn. A seat can opt in to a short
+wake window so that a burst shares one wake. It is off by default, and off is the delivery described above.
+
+```bash
+rig seat set-wake-window dev-impl@my-rig --seconds 3 --reason "bursts of handoffs"
+rig seat wake-window dev-impl@my-rig
+rig seat set-wake-window dev-impl@my-rig --seconds 0 --reason "back to one wake per row"
+```
+
+- When a routine queue row that an agent creates or hands off (`rig queue create`, `rig queue handoff`) arrives for a
+  seat with a window set, and the seat is observed idle at its prompt, its wake waits for the window (1 to 60 seconds). The routine rows that arrive for the seat in that time
+  join the same wake. The window is fixed: a row that arrives in it never extends it. A seat that is busy, waiting on
+  input or whose activity can't be read is woken at once, as with the window off.
+- Rows are recorded at once. Only the wake waits; `rig queue` shows a waiting row as pending, with no wake result yet.
+- An urgent or critical row skips the wait and is woken at once, on its own. An open window keeps its other rows and its
+  close time. Direct sends, explicit notifications, a person's answers, OpenRig's own rows and notices (and any row its
+  own components create or hand on), watchdog reminders and permission prompts never wait.
+- When the window closes, its rows go through the usual queue delivery as one combined wake (the same one a returned
+  result and its resume share): typed, or through the hook bridge, with the typing guard's levels and the draft-aware
+  check unchanged. A row claimed, closed or moved while it waited is left out. A row the seat's level holds differently
+  from the first row is delivered on its own.
+- Each row records its own wake result, as before: an uncertain or unconfirmed wake is recorded as uncertain, never as
+  delivered, and keeps its existing recovery. The window itself lives only in the daemon's memory: if the daemon stops
+  with a window open, its rows are woken at the next start, like any wake not yet delivered.
+
 ## Input evidence and outcomes
 
 The cursor-aware reader lives in `session-transport.ts` and shares the composer
