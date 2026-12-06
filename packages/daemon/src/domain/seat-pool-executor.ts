@@ -5,7 +5,9 @@ import { readClaudeAutoModeForLaunch } from "./claude-auto-mode.js";
 import { reserveOperation, type RecordCreated } from "./operation-correlation.js";
 import {
   planSeatPool,
+  SEAT_POOL_POLICY_NAME,
   seatPoolCanReceive,
+  seatPoolDispatchWindow,
   type SeatPoolAgentFacts,
   type SeatPoolIntent,
   type SeatPoolPendingRow,
@@ -17,7 +19,7 @@ import type { QueueRepository } from "./queue-repository.js";
 import type { RigRepository } from "./rig-repository.js";
 import type { NodeWithBinding } from "./types.js";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
-import { seatPoolModelOfJob, type SeatPoolModel } from "./seat-pool-registration.js";
+import { seatPoolModelOfJob, specContext, type SeatPoolModel } from "./seat-pool-registration.js";
 import { readAttemptOutcome, type SeatPoolSlot, type SeatPoolSlotsRepository } from "./seat-pool-slots.js";
 import { parsePoolBlock, type SeatPoolSpec, type StoredSeatPool } from "./seat-pool-spec.js";
 import type { SeatPoolDispatchGuardRunner, SeatPoolDispatchGuardVerdict } from "./seat-pool-dispatch-guard.js";
@@ -435,8 +437,11 @@ function validIso(value: string | null | undefined): value is string {
   return typeof value === "string" && value !== "" && Number.isFinite(Date.parse(value));
 }
 
+/** What reading the pool's agents and rows takes. */
+export type SeatPoolStateReads = Pick<SeatPoolExecutorDeps, "db" | "queue" | "heldCount" | "confirmedStopped" | "seatState" | "now">;
+
 /** The agents only: what the re-check just before a move needs. */
-export function readSeatPoolAgents(deps: SeatPoolExecutorDeps, slots: readonly SeatPoolSlot[]): SeatPoolAgentRead[] {
+export function readSeatPoolAgents(deps: SeatPoolStateReads, slots: readonly SeatPoolSlot[]): SeatPoolAgentRead[] {
   const latestStatus = deps.db.prepare("SELECT status FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1");
   const nowIso = deps.now().toISOString();
   return slots.map((slot) => {
@@ -470,7 +475,7 @@ export function readSeatPoolAgents(deps: SeatPoolExecutorDeps, slots: readonly S
 }
 
 /** The agents and the rows waiting for the model or for a drained agent: the planner's whole input. */
-export function readSeatPoolState(deps: SeatPoolExecutorDeps, model: SeatPoolModel, slots: readonly SeatPoolSlot[]): SeatPoolReadState {
+export function readSeatPoolState(deps: SeatPoolStateReads, model: SeatPoolModel, slots: readonly SeatPoolSlot[]): SeatPoolReadState {
   const agents = readSeatPoolAgents(deps, slots);
   const pending: SeatPoolPendingRow[] = [];
   const rawDestination = new Map<string, string>();
@@ -506,6 +511,37 @@ export function readSeatPoolHold(db: Database.Database, rigId: string): SeatPool
     ? null
     : seqOf("SELECT seq FROM events WHERE rig_id = ? AND type = 'restore.completed' AND seq > ? LIMIT 1", rigId, started);
   return { stoppedSeq: null, seatsLaunchedSeq: null, unfinishedRestoreSeq: started !== null && completed === null ? started : null };
+}
+
+/** What reading a seat's dispatch window takes: the pool's reads, its block, its slots and the active jobs. */
+export type SeatPoolDispatchWindowReads = SeatPoolStateReads & {
+  rigRepo: Pick<RigRepository, "getNodePool">;
+  slots: Pick<SeatPoolSlotsRepository, "forModel">;
+  jobsRepo: Pick<WatchdogJobsRepository, "listActive">;
+};
+
+/**
+ * #4502: which of `qitemIds`, rows to `sessionName`, are inside the dispatch window of an active pool whose model seat
+ * that is (seatPoolDispatchWindow, with the job's interval as its next scheduled evaluation). Only a pool that can
+ * dispatch counts: an active job whose model is found, with a stored block and its rig not held by `rig.stopped`. A pool
+ * whose block was removed drains, and one whose block can't be read holds: neither has a window.
+ */
+export function readSeatPoolDispatchWindow(deps: SeatPoolDispatchWindowReads, sessionName: string, qitemIds: readonly string[]): Set<string> {
+  const inWindow = new Set<string>();
+  const asked = new Set(qitemIds);
+  if (asked.size === 0) return inWindow;
+  for (const job of deps.jobsRepo.listActive()) {
+    if (job.policy !== SEAT_POOL_POLICY_NAME) continue;
+    const found = seatPoolModelOfJob(deps.db, { context: specContext(job.specYaml) });
+    if (!found.found || !found.model.aliases.includes(sessionName)) continue;
+    const block = blockView(deps.rigRepo.getNodePool(found.modelNodeId));
+    if (block.block !== "stored" || readSeatPoolHold(deps.db, found.rigId).stoppedSeq !== null) continue;
+    const read = readSeatPoolState(deps, found.model, deps.slots.forModel(found.modelNodeId));
+    for (const qitemId of seatPoolDispatchWindow(block.spec, read, job.intervalSeconds, deps.now().getTime())) {
+      if (asked.has(qitemId)) inWindow.add(qitemId);
+    }
+  }
+  return inWindow;
 }
 
 type HeldCause = "job stopped" | "rig stopped" | "pool block unreadable" | "model node gone" | "model has no canonical session";

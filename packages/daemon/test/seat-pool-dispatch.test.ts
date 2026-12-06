@@ -21,6 +21,9 @@ import { makeSeatPoolExecutor, readSeatPoolState, seatPoolQueueEffects, type Sea
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { SeatPoolDispatchGuardInput, SeatPoolDispatchGuardVerdict } from "../src/domain/seat-pool-dispatch-guard.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import * as poolExecutor from "../src/domain/seat-pool-executor.js";
+import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME } from "../src/domain/policies/parked-owner-consumer.js";
+import type { PolicyJob } from "../src/domain/policies/types.js";
 
 // #3395 (Piece 1): the seat-pool executor moves rows waiting for the model, or for a drained agent, to free pool agents.
 // The job is unarmed in the daemon, so each test composes the executor and an engine that has the seat-pool policy.
@@ -882,6 +885,200 @@ describe("seat-pool dispatch: a handover's release restarts the waiting clock (#
       w.queue.transitionLog.append({ qitemId: q, state: "in-progress", actorSession: "system", transitionNote: note });
 
       expect(w.read(m).pending).toEqual([{ qitemId: q, destination: m.session, waitingSince: twoHoursAgo, tags: [] }]);
+    } finally {
+      w.db.close();
+    }
+  });
+});
+
+// #4502: the parked-owner reminder and the pool's dispatch window agree about who acts. A pending row the pool will move
+// away from its model seat stays out of the model seat's reminder only while it is inside the active pool's dispatch
+// window (`dispatch_after_s` plus the job's next scheduled evaluation), by the pool's own tag matching. Once that wait
+// has expired, or dispatch can't proceed because the pool is unavailable, draining or full, the row reminds again.
+describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () => {
+  type World = ReturnType<typeof poolWorld>;
+
+  /** The parked-owner consumer as the daemon composes it, the model seat parked holding its open rows, with the pool's
+   *  dispatch window read from this world. */
+  const remind = async (w: World, m: Model) => {
+    const open = () => w.queue.listOpenObligations(m.session, 100);
+    const policy = makeParkedOwnerConsumerPolicy({
+      diagnoseRig: () => ({ seats: [{
+        sessionName: m.session,
+        parked: true,
+        activity: { value: "idle-at-prompt", needsInput: { count: 0, reason: null } },
+        obligations: { items: open().map((r) => ({ qitemId: r.qitemId, state: r.state, summary: null })), held: [] },
+      }] }),
+      history: { listForJob: () => [], countForJob: () => 0 },
+      rows: {
+        listTransitions: (qitemId) => w.queue.listTransitions(qitemId).map((t) => ({
+          ts: t.ts, transitionNote: t.transitionNote ?? null, actorSession: t.actorSession, state: t.state, transitionId: t.transitionId,
+        })),
+        appendNote: (qitemId, note) => {
+          w.queue.update({ qitemId, actorSession: "watchdog@system", transitionNote: note });
+          return { ok: true };
+        },
+        recordNudgeResult: () => {},
+        listOpenIds: () => open().map((r) => r.qitemId),
+        inPoolDispatchWindow: (sessionName, qitemIds) =>
+          poolExecutor.readSeatPoolDispatchWindow({ ...w.deps, jobsRepo: w.jobsRepo }, sessionName, qitemIds),
+      },
+      occupantGeneration: () => "gen-1",
+      now: () => w.clock.now.getTime(),
+    } as Parameters<typeof makeParkedOwnerConsumerPolicy>[0]);
+    const job = {
+      jobId: "job-parked-owner", policy: PARKED_OWNER_POLICY_NAME, target: { session: makeRigAnchor(m.rigName) }, intervalSeconds: 120,
+      activeWakeIntervalSeconds: null, scanIntervalSeconds: null, context: {}, lastEvaluationAt: null, lastFireAt: null,
+      registeredBySession: "daemon@kernel", registeredAt: "2026-11-18T09:00:00.000Z",
+    } as PolicyJob;
+    const result = await policy.evaluate(job);
+    return {
+      action: result.action,
+      named: result.action === "send" ? (result.notes as { obligations?: string[] }).obligations : undefined,
+      skipped: (result as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats,
+    };
+  };
+  const LEFT_OUT = (m: Model) => ({ action: "skip", named: undefined, skipped: [{ seat: m.session, why: "pool-dispatch-window" }] });
+  /** The world's clock `seconds` after the row was created. */
+  const at = (w: World, qitemId: string, seconds: number) => {
+    w.clock.now = new Date(Date.parse(w.queue.getById(qitemId)!.tsCreated) + seconds * 1000);
+  };
+
+  it("Normal dispatch: inside the window the row is left out of the model seat's reminder, and the pool's next evaluation moves it to a free agent.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      const s1 = w.agent(m, 1, "live");
+      w.idle(s1);
+      const job = w.jobFor(m);
+      const q = await w.row(m.session);
+
+      at(w, q, 10);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+      // past dispatch_after_s, before the next evaluation: still the pool's
+      at(w, q, SPEC.dispatchAfterSeconds + 30);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+      await w.evaluate(job.jobId);
+      expect(w.destinationOf(q)).toBe(s1.session);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A row still waiting once dispatch_after_s and the job's next scheduled evaluation have passed reminds the model seat again.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      w.idle(w.agent(m, 1, "live"));
+      const job = w.jobFor(m);
+      const q = await w.row(m.session);
+
+      at(w, q, SPEC.dispatchAfterSeconds + job.intervalSeconds - 1);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+      at(w, q, SPEC.dispatchAfterSeconds + job.intervalSeconds);
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A stalled pool whose job is stopped keeps the row visible.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      w.idle(w.agent(m, 1, "live"));
+      const job = w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+
+      w.jobsRepo.stop(job.jobId);
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A stalled pool held by `rig.stopped` keeps the row visible.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      w.idle(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+
+      w.bus.emit({ type: "rig.stopped", rigId: m.rigId });
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A draining pool keeps the row visible.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      w.idle(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+
+      w.rigRepo.setNodePool(m.nodeId, { spec: { ...SPEC, drain: true } });
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A full pool keeps the row visible: no free agent and no room under max.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 1 });
+      const s1 = w.agent(m, 1, "live");
+      w.idle(s1);
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+
+      w.working(s1);
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("With room for one row, the oldest is left out and the next one reminds.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 1 });
+      w.idle(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      const older = await w.row(m.session);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const newer = await w.row(m.session);
+      at(w, older, 10);
+
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [newer] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("With `dispatch_tag`, only a tagged row is left out; an untagged row to the model seat still reminds.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, dispatchTag: "pool" });
+      w.idle(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      const tagged = await w.row(m.session, ["pool"]);
+      const untagged = await w.row(m.session);
+      at(w, tagged, 10);
+
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [untagged] });
     } finally {
       w.db.close();
     }
