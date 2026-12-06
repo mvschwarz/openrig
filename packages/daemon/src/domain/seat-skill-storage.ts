@@ -848,6 +848,12 @@ function removeEmptyFolders(root: string, dir: string): void {
   try { if (fs.readdirSync(dir).length === 0 && insideSeatStorageFolder(root, dir)) fs.rmdirSync(dir); } catch {}
 }
 
+/** A seat skill's folder under `skillsRoot`, or null when its name can't be resolved there (see resourceDirectoryPath). */
+function folderOf(skillsRoot: string, id: string): string | null {
+  try { return nodePath.resolve(resourceDirectoryPath(skillsRoot, id)); }
+  catch { return null; }
+}
+
 /** Transfer overlapping loadout ownership before following can replace or remove those files.
  * Persist the complete projection record first, so an interrupted transfer never loses ownership. */
 function adoptFollowingLoadoutFiles(paths: SeatSkillPaths, ids: string[], record: ProjectionRecord): ProjectionRecord {
@@ -856,7 +862,8 @@ function adoptFollowingLoadoutFiles(paths: SeatSkillPaths, ids: string[], record
     manifest = JSON.parse(fs.readFileSync(paths.manifestPath, "utf8"));
     if (!manifest || !Array.isArray(manifest.skills)) return record;
   } catch { return record; }
-  const targets = new Set(ids.map((id) => nodePath.resolve(resourceDirectoryPath(paths.skillsRoot, id))));
+  // A skill whose folder can't be resolved gets no ownership transfer here; following reports it per skill.
+  const targets = new Set(ids.flatMap((id) => { const folder = folderOf(paths.skillsRoot, id); return folder ? [folder] : []; }));
   const adopted = manifest.skills.filter((skill) => typeof skill?.target === "string" && targets.has(nodePath.resolve(skill.target)));
   if (adopted.length === 0) return record;
   const roots = adopted.map((skill) => nodePath.resolve(skill.target as string) + nodePath.sep);
@@ -889,7 +896,6 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
   record = adoptFollowingLoadoutFiles(paths, [...Object.keys(record.following ?? {}), ...today.following.map(({ id }) => id)], record);
   const files = { ...record.files };
   const following = { ...(record.following ?? {}) };
-  const folderOf = (id: string) => nodePath.resolve(resourceDirectoryPath(paths.skillsRoot, id));
   const recordedBelow = (dir: string) => Object.keys(files).filter((file) => file.startsWith(dir + nodePath.sep));
   /** Why the copy cannot be replaced, or undefined when every present file is unchanged and owned. */
   const notOurs = (dir: string): string | undefined => {
@@ -917,8 +923,15 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
 
   try {
     for (const { id, source } of today.following) {
-      const dir = folderOf(id);
       const sourceDir = nodePath.resolve(source);
+      const dir = folderOf(paths.skillsRoot, id);
+      if (!dir) {
+        // The target can't be resolved (a regular file in its place, or two spellings of its name): keep the copy and
+        // the following record, and leave the other skills to follow.
+        out.warnings.push(`Restore: kept ${id}: its skill folder can't be resolved in ${paths.skillsRoot}; it follows its source (on_restore: follow_source), but nothing was written`);
+        following[id] = { source: sourceDir };
+        continue;
+      }
       let tree: Array<{ rel: string; bytes: Buffer; mode: number }>;
       try {
         const sourceFiles = filesBelow(sourceDir);
@@ -958,7 +971,8 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
     for (const id of Object.keys(following).sort()) {
       if (followingToday.has(id)) continue;
       if (today.selected.has(id)) { delete following[id]; continue; } // selected, now keeping its saved copy
-      const dir = folderOf(id);
+      const dir = folderOf(paths.skillsRoot, id);
+      if (!dir) { out.warnings.push(`Restore: kept ${id}: its skill folder can't be resolved in ${paths.skillsRoot}, and it is no longer selected`); continue; }
       const why = notOurs(dir);
       if (why) { kept(dir, `${why}, and it is no longer selected`); continue; }
       // Keep the following policy after removal: an older saved startup plan must not replay this skill later.
