@@ -408,6 +408,19 @@ describe("queue routes", () => {
     }
   });
 
+  it("rejects empty or whitespace blockedOn on /:qitemId/update and leaves the row unparked", async () => {
+    const row = await queueRepo.create({ sourceSession: "orch@rig", destinationSession: "worker@rig", body: "Gated", nudge: false });
+    for (const blockedOn of ["", "   "]) {
+      const response = await app.request(`/api/queue/${row.qitemId}/update`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "worker@rig" },
+        body: JSON.stringify({ state: "blocked", blockedOn }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: "invalid_blocked_on", field: "blockedOn" });
+      expect(queueRepo.getById(row.qitemId)!.state).not.toBe("blocked");
+    }
+  });
+
   it("`POST /:qitemId/fallback` keeps today's behaviour: it passes no guard, moves the row as before, and stages no fallback wake.", async () => {
     const row = await queueRepo.create({ sourceSession: "a@r", destinationSession: "b@r", body: "x", nudge: false });
     const spy = vi.spyOn(queueRepo, "routeToFallback");
