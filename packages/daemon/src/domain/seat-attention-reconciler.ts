@@ -38,6 +38,13 @@ function storedRotation(db: Database.Database, nodeId: string, expectedToken: st
   } catch { return null; }
 }
 
+/** The node's current stored conversation, as `storedRotation` reads it. */
+function storedResumeToken(db: Database.Database, nodeId: string): string | null {
+  try {
+    return (db.prepare("SELECT resume_token FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId) as { resume_token: string | null } | undefined)?.resume_token ?? null;
+  } catch { return null; }
+}
+
 /** Data from a pane, a process or the seat's record is printed with control characters replaced, so it cannot move the
  *  cursor, overwrite earlier text or start a line of its own. */
 function printable(value: string): string {
@@ -296,15 +303,26 @@ export async function rebindAndVerifyPaneIdentity(input: {
   if (input.runtime === "codex") {
     // A shell/Node label describes the wrapper, not the native occupant.
     runtimeMatch = "match";
+    // The ordinary check accepts the stored Codex rotation, as the send guard does; an exact-resume caller passes its own.
+    const sampledRotation = !expectedResumeToken ? null
+      : input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken, "codex");
     const native = await verifyObservedNative(() => observeCodexPaneProcess({ target: pane.id, tmux: observationTmux,
       listProcesses, expectedToken: expectedResumeToken,
-      requireResume: input.requireExactResumeLineage === true, requireArgv: true,
-      // The ordinary check accepts the stored Codex rotation, as the send guard does; an exact-resume caller passes its own.
-      rotation: !expectedResumeToken ? null
-        : input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken, "codex") }));
+      requireResume: input.requireExactResumeLineage === true, requireArgv: true, rotation: sampledRotation }));
     if (processReadFailure) return unavailable(processReadFailure);
     const current = await recheckPane();
     if (!current.ok) return unavailable(current.error);
+    // The proof rests on `expectedResumeToken` (the stored conversation the caller read) and on `sampledRotation`. A /clear
+    // that moved the stored conversation or its rotation away from those, before or during the awaits, leaves a proof of a
+    // record the seat no longer holds: publish nothing, as the periodic sweep drops a verdict it can no longer vouch for. The
+    // next check reads the new record. An exact-resume caller's token and rotation are its own, not the stored ones, and a
+    // seat with no stored conversation has no record to move.
+    const storedNow = !input.requireExactResumeLineage && expectedResumeToken ? storedResumeToken(input.db, input.nodeId) : null;
+    if (storedNow !== null && expectedResumeToken
+      && (storedNow !== expectedResumeToken
+        || JSON.stringify(storedRotation(input.db, input.nodeId, expectedResumeToken, "codex")) !== JSON.stringify(sampledRotation))) {
+      return { ok: false, reason: "tmux_unavailable", detail: "The seat's recorded conversation changed while the identity check ran; the check was dropped and nothing was published." };
+    }
     nativeIdentityChanged ||= !current.sameProcess;
     if (native?.panePid === pid && current.sameProcess) { lineageMatch = native.process; paneStartedAt = native.paneStartedAt; }
   } else if (claudeProcessProof) {

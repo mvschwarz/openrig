@@ -50,6 +50,7 @@ function hookRows(parentPid: number): NativeProcessRow[] {
 
 function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; afterPaste?: () => Promise<unknown>; beforeKeys?: (call: number) => Promise<unknown>; beforePaste?: () => Promise<unknown>; boxShowsText?: boolean; staged?: boolean;
   /** An adapter without the delivery guard throws a caller callback's refusal instead of returning it. */ unguarded?: boolean;
+  /** Runs on every pane listing (the call number, from 1), before it answers: where a test lands a /clear between a check's awaits. */ listPanesGate?: (call: number) => Promise<unknown>;
   /** Keep the rows in this SQLite file instead of memory, so a test can close the handle and reopen the file. */ file?: string } = {}) {
   const db = opts.file ? createDb(opts.file) : createFullTestDb();
   if (opts.file) migrate(db, migrationsForFullTestDb);
@@ -80,9 +81,11 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
     keyWrites();
     return { ok: true as const };
   });
+  let paneListings = 0;
   const tmux = {
     hasSession: async () => true, probeSession: async () => ({ state: "present" as const }), sendText, sendKeys,
-    capturePaneContent: async () => (opts.boxShowsText && pasted ? "• Previous turn\n\n› next task\n\n  gpt-5.5 xhigh fast · ~/project\n  ? for shortcuts" : "idle prompt\n❯ "), getPanePid: async () => 1135, listPanes: async () => [{ id: "%1" }],
+    capturePaneContent: async () => (opts.boxShowsText && pasted ? "• Previous turn\n\n› next task\n\n  gpt-5.5 xhigh fast · ~/project\n  ? for shortcuts" : "idle prompt\n❯ "), getPanePid: async () => 1135,
+    listPanes: async () => { paneListings += 1; await opts.listPanesGate?.(paneListings); return [{ id: "%1" }]; },
     getPaneCommand: async () => "bash",
     lastClientActivity: async () => null,
   } as unknown as TmuxAdapter;
@@ -123,9 +126,14 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
   const launchAnchor = (process: { pid: number; startedAt: string }) => registry.recordCodexResumeLaunchAnchor(session.id, T1, process);
   const relaunch = () => registry.mintOccupantTenure(node.id, "fresh");
   /** The seat identity check (`rig ps`, the attention reconciler): the same stored token, the same process table. */
-  const identity = () => rebindAndVerifyPaneIdentity({ db, sessionRegistry: registry, tmux, nodeId: node.id, sessionName: NAME, runtime: "codex",
-    expectedResumeToken: (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string }).resume_token,
+  const identity = (expectedResumeToken?: string) => rebindAndVerifyPaneIdentity({ db, sessionRegistry: registry, tmux, nodeId: node.id, sessionName: NAME, runtime: "codex",
+    expectedResumeToken: expectedResumeToken ?? (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string }).resume_token,
     listProcesses });
+  /** What the check published: every verdict row, as stored. */
+  const verdicts = () => JSON.stringify(db.prepare("SELECT * FROM seat_identity_verdicts").all());
+  /** An exact-resume caller (a restart in place): its own token, no stored rotation read. */
+  const exactIdentity = (expectedResumeToken: string) => rebindAndVerifyPaneIdentity({ db, sessionRegistry: registry, tmux, nodeId: node.id, sessionName: NAME,
+    runtime: "codex", expectedResumeToken, requireExactResumeLineage: true, listProcesses });
   /** A daemon restart: the original handle is closed and the same file is opened again, read by a new registry and a new
    *  transport. Only what was committed to the file survives; nothing from the first instances is kept in memory. */
   const reopen = () => {
@@ -138,7 +146,7 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
       stored: () => next.prepare("SELECT resume_token, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?").get(session.id) as
         { resume_token: string; resume_rotated_from: string | null; resume_rotated_process: string | null } };
   };
-  return { db, hook, resumeHook, resumed, send, transport, stored, sendText, sendKeys, keyWrites, listProcesses, adopt, relaunch, launchAnchor, identity, reopen };
+  return { db, hook, resumeHook, resumed, send, transport, stored, sendText, sendKeys, keyWrites, listProcesses, adopt, relaunch, launchAnchor, identity, verdicts, exactIdentity, reopen };
 }
 
 describe("a resumed Codex seat after /clear (#3484)", () => {
@@ -563,6 +571,109 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
       expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: null, resume_rotated_process: null });
       expect(await send()).toMatchObject({ ok: false, reason: "target_runtime_unverified" });
     } finally { release(); db.close(); }
+  });
+
+  describe("an on-demand identity check while a /clear moves the stored conversation", () => {
+    const dropped = { ok: false, reason: "tmux_unavailable" };
+    /** The check lists the pane (1), reads the process table, then lists the pane again to see the process is unchanged (2). */
+    const lands = (call: number, hookAt: () => Promise<unknown>) => { let n = 0; return async () => { n += 1; if (n === call) await hookAt(); }; };
+
+    it("publishes no verdict for a rotation-less seat whose conversation moves before the check's first pane listing returns", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      let during: (call: number) => Promise<unknown> = async () => {};
+      const { db, hook, identity, stored, verdicts } = setup(() => rows, { listPanesGate: (call) => during(call) });
+      try {
+        expect(await identity()).toMatchObject({ ok: true, nativeProcess: { pid: 1205 } });
+        const before = verdicts();
+        during = lands(1, () => hook(T2));
+        const result = await identity();
+        expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: null });
+        expect(result).toMatchObject(dropped);
+        expect(verdicts()).toBe(before);
+      } finally { db.close(); }
+    });
+
+    it("publishes no verdict when the conversation moved after the caller read the token and before the check began", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      const { db, hook, identity, stored, verdicts } = setup(() => rows);
+      try {
+        expect(await identity()).toMatchObject({ ok: true });
+        const before = verdicts();
+        await hook(T2);
+        expect(stored()).toMatchObject({ resume_token: T2 });
+        expect(await identity(T1)).toMatchObject(dropped);
+        expect(verdicts()).toBe(before);
+      } finally { db.close(); }
+    });
+
+    it("publishes no verdict, and no attention state, when a first /clear lands while the check re-reads the pane; the next check verifies", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      let during: (call: number) => Promise<unknown> = async () => {};
+      const { db, hook, resumed, identity, stored, verdicts } = setup(() => rows, { listPanesGate: (call) => during(call) });
+      try {
+        resumed();
+        const before = verdicts();
+        during = lands(2, () => hook(T2));
+        const result = await identity();
+        expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: T1 });
+        expect(result).toMatchObject(dropped);
+        expect(verdicts()).toBe(before);
+        during = async () => {};
+        expect(await identity()).toMatchObject({ ok: true, nativeProcess: { pid: 1205 } });
+      } finally { db.close(); }
+    });
+
+    it("publishes no verdict when a second /clear lands while the check re-reads the pane", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      let during: (call: number) => Promise<unknown> = async () => {};
+      const { db, hook, resumed, identity, stored, verdicts } = setup(() => rows, { listPanesGate: (call) => during(call) });
+      try {
+        resumed();
+        await hook(T2);
+        expect(await identity()).toMatchObject({ ok: true });
+        const before = verdicts();
+        during = lands(2, () => hook(T3));
+        const result = await identity();
+        expect(stored()).toMatchObject({ resume_token: T3, resume_rotated_from: null });
+        expect(result).toMatchObject(dropped);
+        expect(verdicts()).toBe(before);
+        // A check made after the second /clear refuses it, as before.
+        during = async () => {};
+        expect(await identity()).toMatchObject({ ok: false, reason: "identity_unverified" });
+      } finally { db.close(); }
+    });
+
+    it("publishes no verdict when an operator sets the same token while the check re-reads the pane (the rotation no longer stands)", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      let during: (call: number) => Promise<unknown> = async () => {};
+      const { db, hook, resumed, identity, stored, verdicts } = setup(() => rows, { listPanesGate: (call) => during(call) });
+      try {
+        resumed();
+        await hook(T2);
+        expect(await identity()).toMatchObject({ ok: true, nativeProcess: { pid: 1205 } });
+        const before = verdicts();
+        // The same conversation, now on the operator's word: the stored token is unchanged and the hook-recorded rotation stops standing.
+        during = lands(2, async () => {
+          const sessionId = (db.prepare("SELECT id FROM sessions").get() as { id: string }).id;
+          new SessionRegistry(db).updateResumeToken(sessionId, "codex_id", T2, "operator");
+        });
+        const result = await identity();
+        expect(stored()).toMatchObject({ resume_token: T2, resume_provenance: "operator" });
+        expect(result).toMatchObject(dropped);
+        expect(verdicts()).toBe(before);
+      } finally { db.close(); }
+    });
+
+    it("leaves an exact-resume caller's check as it was when the stored conversation moves meanwhile", async () => {
+      const rows = [...paneRows(), ...hookRows(1205)];
+      let during: (call: number) => Promise<unknown> = async () => {};
+      const { db, hook, exactIdentity, stored } = setup(() => rows, { listPanesGate: (call) => during(call) });
+      try {
+        during = lands(2, () => hook(T2));
+        expect(await exactIdentity(T1)).toMatchObject({ ok: true, nativeProcess: { pid: 1205 } });
+        expect(stored()).toMatchObject({ resume_token: T2 });
+      } finally { db.close(); }
+    });
   });
 
   it("still accepts the recorded process after the daemon reopened the database (the process is unchanged, the record is the daemon's own)", async () => {
