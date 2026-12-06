@@ -35,10 +35,12 @@ describe("a seat's queue wake window", () => {
   // The seat's live recipient (node, session, occupant, pane), when a test sets one: a wake records it when written, and
   // the send refuses as the session transport does when a member's recorded recipient isn't the live one.
   let live: GuardTarget | null;
+  // What the person registry reads as (people registered, by default).
+  let humans: unknown;
 
   const build = () => {
     const r = new QueueRepository(db, new EventBus(db), {
-      loadHumanRegistry: () => people,
+      loadHumanRegistry: () => humans as never,
       transport: {
         send: async (session: string, text: string, opts?: { committedOutboxIds?: string[] }) => {
           sends.push({ session, text, outboxIds: [...(opts?.committedOutboxIds ?? [])] });
@@ -77,6 +79,7 @@ describe("a seat's queue wake window", () => {
     activity = "idle-at-prompt";
     waitingOnInput = 0;
     live = null;
+    humans = people;
     repo = build();
   });
   afterEach(() => {
@@ -392,5 +395,22 @@ describe("a seat's queue wake window", () => {
     await restarted.drainPendingWakeIntents();
     expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`]]);
     expect(restarted.getById(a)!.lastNudgeResult).toBe("verified");
+  });
+
+  it("with nobody registered as a person yet, an agent's rows still share the window", async () => {
+    humans = { ok: false, error: "No people are registered.", noHumans: true };
+    windowSeconds(3);
+    const a = await row("a");
+    const b = await row("b");
+    expect(sends).toEqual([]);
+    await advance(3000);
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`, `wake-intent-${b}`]]);
+  });
+
+  it("a person registry that can't be read: a row's source can't be proved an agent, so it is woken at once", async () => {
+    humans = { ok: false, error: "registry file unreadable" };
+    windowSeconds(3);
+    const a = await row("a");
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`]]);
   });
 });

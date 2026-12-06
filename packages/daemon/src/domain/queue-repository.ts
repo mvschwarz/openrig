@@ -2082,9 +2082,8 @@ export class QueueRepository {
     if (this.wakeAdmission(entry.auditPointer, "agent").urgent) return false;
     const row = this.getById(entry.auditPointer);
     if (!row) return false;
-    // A person's row wakes at once, however it was created (`rig queue create` with a person's source included). An
-    // unreadable registry can't prove the source is an agent, so that row goes now too.
-    try { if (this.isHumanDestination(row.sourceSession)) return false; } catch { return false; }
+    // A person's row wakes at once, however it was created (`rig queue create` with a person's source included).
+    if (this.mayBePersonSource(row.sourceSession)) return false;
     const seat = entry.destinationSession;
     let nodeId: string | undefined;
     let windowMs = 0;
@@ -2115,6 +2114,19 @@ export class QueueRepository {
     }), windowMs);
     window.timer.unref?.();
     return true;
+  }
+
+  /** Whether a row's source is, or may be, a registered person. Nobody registered yet means no person; a registry that
+   *  can't be read can't prove the source is an agent, so it reads as a possible person. */
+  private mayBePersonSource(source: string): boolean {
+    try {
+      return this.isHumanDestination(source);
+    } catch {
+      try {
+        const registry = this.readHumanRegistry();
+        return registry.ok || registry.noHumans !== true;
+      } catch { return true; }
+    }
   }
 
   /** Whether this wake intent waits in an open wake window: a recovery pass leaves it to the window's own send. */
