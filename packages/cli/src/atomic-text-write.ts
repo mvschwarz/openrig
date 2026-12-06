@@ -59,7 +59,19 @@ export function writeTextAtomically(path: string, content: string, label = "file
       // A native replacement preserves the target DACL and other metadata.
       // Its failure may have changed names: never retry by truncating target.
       canFallBack = false;
-      replaceWindowsFilePreservingMetadata(target, temporary);
+      try { replaceWindowsFilePreservingMetadata(target, temporary); }
+      catch (replaceError) {
+        // ReplaceFile without a backup (error 1176) can leave the target name absent with the new bytes still staged.
+        // Put those bytes back at the target rather than deleting the only copy; the original DACL is not restored then.
+        if (lstatSync(target, { throwIfNoEntry: false })) throw replaceError;
+        owned = false;
+        try { renameSync(temporary, target); }
+        catch (restoreError) {
+          throw Object.assign(new Error(`${(replaceError as Error).message}; the new ${label} content is retained at ${temporary} (${(restoreError as Error).message})`),
+            { code: (replaceError as NodeJS.ErrnoException).code });
+        }
+        throw replaceError;
+      }
     } else renameSync(temporary, target);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
