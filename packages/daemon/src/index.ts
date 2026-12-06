@@ -14,6 +14,7 @@ import { resolveDaemonDbPath } from "./daemon-db-path.js";
 import { daemonEntryArguments } from "./daemon-entry-arguments.js";
 import { createGuestActivityApp } from "./server.js";
 import { createDaemon } from "./startup.js";
+import { startLifecycleHeartbeat, type LifecycleHeartbeat } from "./db/heartbeat-worker.js";
 import { removeParentSessionEnv } from "./domain/parent-session-env.js";
 import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
 import { runQueueRetentionSweep, RETENTION_DEFAULTS } from "./domain/queue-retention.js";
@@ -460,7 +461,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   let stuckSweepTimer: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
   // P7 — lifecycle heartbeat: advance last-seen every tick while running.
-  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeat: LifecycleHeartbeat | null = null;
   const servers: ServerType[] = [];
   if (guestPort !== undefined) {
     const guest = createGuestActivityApp(deps);
@@ -541,13 +542,12 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // P7 — lifecycle heartbeat (advances last-seen). A write failure logs and
         // continues (the render degrades to an older last-seen honestly); the
         // store guards not-stopped so a tick can never pass stopped_at.
-        heartbeatTimer = setInterval(() => {
-          try {
-            deps.daemonLifecycleStore.recordHeartbeat(new Date().toISOString());
-          } catch (err) {
-            console.error("[lifecycle-heartbeat] write failed (non-fatal)", err);
-          }
-        }, HEARTBEAT_INTERVAL_MS);
+        // #3895: written from a worker connection once it is ready (main thread until then, or if it can't run).
+        heartbeat = startLifecycleHeartbeat(
+          deps.rigRepo.db,
+          (nowIso) => deps.daemonLifecycleStore.recordHeartbeat(nowIso),
+          HEARTBEAT_INTERVAL_MS,
+        );
       }
     });
     exitOnListenFailure(srv, host, p, true);
@@ -570,11 +570,11 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["wake-recovery", () => wakeRecovery.stop()],
       ["terminal-following", () => deps.terminalService?.stop()],
       ["rex-status", () => deps.rexStatusRelay?.stop()],
-      ["timers", () => {
+      ["timers", async () => {
         deps.resumeMetadataRefresher?.stop();
-        if (heartbeatTimer) clearInterval(heartbeatTimer);
         if (retentionTimer) clearInterval(retentionTimer);
         if (stuckSweepTimer) stuckSweepTimer.stop();
+        await heartbeat?.stop();
       }],
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
