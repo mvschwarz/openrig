@@ -51,11 +51,16 @@ interface AddSpecSource {
   yamlPath: string;
   installName: string;
   installKind: "file" | "directory";
-  libraryEntrySuffix: string;
 }
 
-function normalizePathForMatch(path: string): string {
-  return path.replaceAll("\\", "/");
+function isInstalledSpecSource(candidate: string, installed: string): boolean {
+  try {
+    if (typeof candidate !== "string" || !isAbsolute(candidate)) return false;
+    const realpath = process.platform === "win32" ? realpathSync.native : realpathSync;
+    // Canonical paths admit filesystem aliases without conflating distinct
+    // hardlink locations or same-name entries in another library root.
+    return realpath(candidate) === realpath(installed);
+  } catch { return false; }
 }
 
 function requireRegularFile(path: string, label: string): void {
@@ -100,7 +105,6 @@ function resolveAddSpecSource(inputPath: string): AddSpecSource {
       yamlPath: inputPath,
       installName: basename(inputPath),
       installKind: "file",
-      libraryEntrySuffix: basename(inputPath),
     };
   }
 
@@ -122,7 +126,6 @@ function resolveAddSpecSource(inputPath: string): AddSpecSource {
     yamlPath: rootSpec,
     installName,
     installKind: "directory",
-    libraryEntrySuffix: normalizePathForMatch(join(installName, basename(rootSpec))),
   };
 }
 
@@ -518,10 +521,9 @@ Examples:
         const syncRes = await client.post<LibraryEntry[]>("/api/specs/library/sync");
         const entries = syncRes.data ?? [];
         const name = validated.name ?? source.installName;
-        const newEntry = entries.find((e) => (
-          e.name === name &&
-          normalizePathForMatch(e.sourcePath).endsWith(source.libraryEntrySuffix)
-        ));
+        const installedYaml = source.installKind === "directory" ? join(dest, basename(source.yamlPath)) : dest;
+        const matches = entries.filter((e) => e.name === name && e.kind === kind && isInstalledSpecSource(e.sourcePath, installedYaml));
+        const newEntry = matches.length === 1 ? matches[0] : undefined;
 
         if (opts.json) {
           console.log(JSON.stringify({ name, kind, path: dest, id: newEntry?.id ?? null, entry: newEntry ?? null }));
@@ -591,9 +593,8 @@ Examples:
         if (syncRes.status >= 400 || !Array.isArray(syncRes.data)) {
           throw new Error(`Refreshed ${dest}, but the library rescan failed (HTTP ${syncRes.status}). Run 'rig specs sync'.`);
         }
-        const expectedPath = normalizePathForMatch(refreshed.installedSpecPath);
         const newEntry = syncRes.data.find((e) => (
-          e.sourceType === "user_file" && normalizePathForMatch(e.sourcePath) === expectedPath
+          e.sourceType === "user_file" && isInstalledSpecSource(e.sourcePath, refreshed.installedSpecPath)
         ));
         const name = newEntry?.name ?? refreshed.name ?? install.installName;
 
