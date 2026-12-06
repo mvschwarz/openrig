@@ -552,7 +552,8 @@ export class ClaudeInPlaceRestart {
     const terminal = this.deps.tmux.paneTerminal ? await this.deps.tmux.paneTerminal(pane) : undefined;
     const panePid = await this.deps.tmux.getPanePid(pane);
     if (!panePid) return { ok: false, code: "pane_unverified", message: "The pane's process could not be read. Nothing was stopped." };
-    const native = await verifyClaudePaneProcess({ target: pane, tmux: { getPanePid: async () => panePid }, listProcesses: async () => rows,
+    // The Windows foreground check reads the pane's command too, so the wrapper forwards the adapter's reader.
+    const native = await verifyClaudePaneProcess({ target: pane, tmux: { getPanePid: async () => panePid, getPaneCommand: pane => this.deps.tmux.getPaneCommand(pane) }, listProcesses: async () => rows,
       expectedToken: token, rotation });
     if (!native || native.panePid !== panePid) {
       return { ok: false, code: "resume_binding_unverified", message: "No single Claude process in the seat's pane could be tied to the stored conversation (its command line couldn't be read as a Claude resume of that conversation: an option OpenRig doesn't recognise, another id, or none, with no recorded rotation covering it). Nothing was stopped." };
