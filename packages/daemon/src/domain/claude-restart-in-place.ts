@@ -191,6 +191,13 @@ export interface ClaudeSiblingReport {
   effect: string;
 }
 
+/** #3766 fleet: one fleet plan's reads of the other Claude seats, shared by its seats' plans so each sibling is read once
+ *  per fleet plan rather than once per planned seat. Its pane's pid by pane id; its Claude's config dir by pid and start. */
+export interface ClaudeSiblingReads {
+  panePid: Map<string, Promise<number | null>>;
+  configDir: Map<string, Promise<string | null | undefined>>;
+}
+
 export type ClaudeRestartVerifyResult =
   | {
       ok: true; runtime: "claude-code"; seat: ClaudeRestartTarget["seat"]; message: string;
@@ -269,8 +276,8 @@ export class ClaudeInPlaceRestart {
   }
 
   /** Every check, read-only: the plan a restart would start from, or the refusal it would give. Not a reservation. */
-  async plan(target: ClaudeRestartTarget): Promise<ClaudeRestartReport | ClaudeRestartRefusal> {
-    const observed = await this.observe(target, null);
+  async plan(target: ClaudeRestartTarget, opts: { siblingReads?: ClaudeSiblingReads } = {}): Promise<ClaudeRestartReport | ClaudeRestartRefusal> {
+    const observed = await this.observe(target, null, opts.siblingReads);
     if ("code" in observed) return observed;
     const { report } = observed;
     return { ...report, message: report.change.applies
@@ -550,7 +557,7 @@ export class ClaudeInPlaceRestart {
 
   // -- observation --
 
-  private async observe(target: ClaudeRestartTarget, seenStartedSeq: number | null): Promise<Observed | ClaudeRestartRefusal> {
+  private async observe(target: ClaudeRestartTarget, seenStartedSeq: number | null, siblingReads?: ClaudeSiblingReads): Promise<Observed | ClaudeRestartRefusal> {
     const { binding, sessionName, seat } = target;
     const history = this.restartHistory(seat.nodeId, seenStartedSeq);
     if ("code" in history) return history;
@@ -745,7 +752,7 @@ export class ClaudeInPlaceRestart {
     if (!targetStamp) couldNotSee.push(`the target file's change time (${launcher.target})`);
     const activity = this.activity(seat.nodeId);
     if (activity.state === "unknown" && activity.needsInput === null) couldNotSee.push("the seat's activity (no evidence)");
-    const siblings = await this.siblings(seat.nodeId, rows, configDir, auth);
+    const siblings = await this.siblings(seat.nodeId, rows, configDir, auth, siblingReads);
 
     const report: ClaudeRestartReport = {
       ok: true, runtime: "claude-code", planOnly: seenStartedSeq === null, message: "", fingerprint, seat, sessionName, pane, paneShape,
@@ -1059,7 +1066,15 @@ export class ClaudeInPlaceRestart {
   /** The other Claude seats, which this restart leaves running. Each one's config dir is read from its own Claude's
    *  environment (unknown when its pane's Claude can't be found or read), and its auth reference is compared by name. */
   private async siblings(nodeId: string, rows: NativeProcessRow[], configDir: string | null,
-    auth: { label: string; kind: string } | null): Promise<ClaudeSiblingReport[]> {
+    auth: { label: string; kind: string } | null, reads?: ClaudeSiblingReads): Promise<ClaudeSiblingReport[]> {
+    // A fleet plan's reads, shared across its seats' plans: each sibling's pane and its Claude's config dir are read once
+    // per fleet plan. Without them (a single-seat plan or restart), every read is made here, as before.
+    const once = <K, V>(cache: Map<K, Promise<V>> | undefined, key: K, read: () => Promise<V>): Promise<V> => {
+      if (!cache) return read();
+      let pending = cache.get(key);
+      if (!pending) { pending = read(); cache.set(key, pending); }
+      return pending;
+    };
     const seats = this.deps.db.prepare(`SELECT n.id, n.logical_id, b.tmux_session, b.tmux_pane FROM nodes n
       LEFT JOIN bindings b ON b.node_id = n.id WHERE n.runtime = 'claude-code' AND n.id != ? ORDER BY n.logical_id`).all(nodeId) as
       Array<{ id: string; logical_id: string; tmux_session: string | null; tmux_pane: string | null }>;
@@ -1067,13 +1082,16 @@ export class ClaudeInPlaceRestart {
     const reports: ClaudeSiblingReport[] = [];
     for (const seat of seats) {
       let dir: ClaudeSiblingReport["configDir"] = "unknown";
-      const panePid = seat.tmux_pane ? await this.deps.tmux.getPanePid(seat.tmux_pane).catch(() => null) : null;
+      const pane = seat.tmux_pane;
+      const panePid = pane ? await once(reads?.panePid, pane, () => this.deps.tmux.getPanePid(pane).catch(() => null)) : null;
       // The pane's Claude: a process named claude whose ancestors reach the pane's process.
       const claude = panePid ? rows.find((row) => /^claude/i.test(executableBase(row)) && (() => {
         for (let at: NativeProcessRow | undefined = row, hops = 0; at && hops < 8; at = byPid.get(at.ppid), hops++) if (at.pid === panePid) return true;
         return false;
       })()) : undefined;
-      const theirDir = claude ? await this.io.readConfigDir(claude.pid).catch(() => undefined) : undefined;
+      // By pid and start time: a pid reused during the plan is another process.
+      const theirDir = claude ? await once(reads?.configDir, `${claude.pid}:${claude.startedAt ?? ""}`,
+        () => this.io.readConfigDir(claude.pid).catch(() => undefined)) : undefined;
       if (theirDir !== undefined) dir = theirDir === configDir ? "same" : "different";
       let theirs: ReturnType<ClaudeRestartIo["authReference"]> | undefined;
       try { theirs = this.io.authReference(seat.id); } catch { theirs = undefined; }

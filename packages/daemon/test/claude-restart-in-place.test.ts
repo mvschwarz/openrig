@@ -264,6 +264,8 @@ function world(options: WorldOptions = {}) {
     rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => !gone.includes(row.pid) && row.pid !== 900)];
     if (shape === "shell_backed") paneCommand = "bash"; else if (gone.includes(100)) dead = true;
   };
+  /** The reads of the other Claude seat (%2, pid 600): its pane pid and its config dir. */
+  const siblingReads: string[] = [];
   let terminal = { sessionName: SEAT, sessionId: "$1", server: { pid: "4242", start: "1760000000" } };
   const tmux = {
     probeSession: async () => stopped && options.paneAfterStop === "gone" ? { state: "absent" as const }
@@ -276,7 +278,7 @@ function world(options: WorldOptions = {}) {
       if (stopped && (options.paneAfterStop === "gone" || options.paneAfterStop === "unreachable")) return [];
       return session === SEAT ? [{ id: "%1", index: 0, cwd: "/work", width: 80, height: 24, active: true }] : [];
     },
-    getPanePid: async (target: string) => panePidFails ? (() => { throw new Error("injected display-message failure"); })() : target === "%2" ? (options.sibling ? 500 : null) : (shape === "shell_backed" ? 100 : rows.find((row) => row.ppid === 1 && row.executableName === "claude" && row.pid !== 600)?.pid ?? null),
+    getPanePid: async (target: string) => (target === "%2" && siblingReads.push("panePid %2"), panePidFails) ? (() => { throw new Error("injected display-message failure"); })() : target === "%2" ? (options.sibling ? 500 : null) : (shape === "shell_backed" ? 100 : rows.find((row) => row.ppid === 1 && row.executableName === "claude" && row.pid !== 600)?.pid ?? null),
     getPaneCommand: async () => paneCommand,
     getDefaultShell: async () => "/bin/bash",
     getSessionEnv: async () => undefined,
@@ -385,7 +387,7 @@ function world(options: WorldOptions = {}) {
   const launcherInputs: Array<{ typed?: string | null; lookedUpBy?: string }> = [];
   const io: Partial<ClaudeRestartIo> = {
     readProcess: async (pid) => ({ cwd: pid === 100 && shape === "shell_backed" ? options.cwd?.shell ?? "/work" : options.cwd?.claude ?? "/work", exe: options.runningFile ?? CLAUDE, env: {} }),
-    readConfigDir: async (pid) => (pid === 600 ? "/home/u/.claude-seat" : undefined),
+    readConfigDir: async (pid) => (siblingReads.push(`configDir ${pid}`), pid === 600 ? "/home/u/.claude-seat" : undefined),
     captureLaunch: async () => ({ args: [...runningOptions], configDir: options.noConfigDir ? null : "/home/u/.claude-seat", warnings: [], dropped: [] }),
     resolveLauncher: async (input) => {
       launcherInputs.push(input);
@@ -441,7 +443,7 @@ function world(options: WorldOptions = {}) {
   return { db, eventBus, service, node, session, sessionRegistry, calls, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
     setAuth: (label: string) => { authLabel = label; }, setAuthFile: (file: string) => { authFile = file; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; },
-    failPanePid: () => { panePidFails = true; }, versionAsks };
+    failPanePid: () => { panePidFails = true; }, versionAsks, siblingReads };
 }
 
 /** Plan, then run with the plan's fingerprint, as the CLI does. */
@@ -498,6 +500,24 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     const plan = await world({ sibling: true }).service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
     expect(plan.siblings).toEqual([{ logicalId: "dev.other", sessionName: "dev-other@r", configDir: "same", auth: "same",
       effect: "Not restarted; its process, pane and conversation are untouched. It shares the config dir /home/u/.claude-seat, which this restart doesn't change." }]);
+  });
+
+  // PR #4488, the maintainer's question on plan time: a fleet plan hands each seat's plan the same sibling reads, so each
+  // other Claude seat is read once per fleet plan, not once per planned seat. A plan without them reads as before.
+  it("a plan given a fleet plan's sibling reads reports the same siblings and reads each one once", async () => {
+    for (const noConfigDir of [false, true]) {
+      const w = world({ sibling: true, noConfigDir });
+      const alone = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+      expect(alone.siblings[0].configDir).toBe(noConfigDir ? "different" : "same");
+      expect(w.siblingReads.splice(0)).toEqual(["panePid %2", "configDir 600"]);
+      const reads = { panePid: new Map(), configDir: new Map() };
+      const first = await w.service.restartInPlace({ seatRef: SEAT, plan: true, siblingReads: reads } as never) as Record<string, any>;
+      const second = await w.service.restartInPlace({ seatRef: SEAT, plan: true, siblingReads: reads } as never) as Record<string, any>;
+      expect(first.siblings).toEqual(alone.siblings);
+      expect(second.siblings).toEqual(alone.siblings);
+      expect(first.fingerprint).toBe(alone.fingerprint);
+      expect(w.siblingReads).toEqual(["panePid %2", "configDir 600"]);
+    }
   });
 
   it("never prints settings values: options are shown by name", async () => {

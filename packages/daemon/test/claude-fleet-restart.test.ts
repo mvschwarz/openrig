@@ -44,9 +44,11 @@ describe("fleet restart (#3766)", () => {
   let calls: Array<{ seat: string; fleetRun?: string; idleCheck: boolean; fingerprint?: string | null }>;
   /** Each verify the run asked for, with the node it named. */
   let verifies: Array<{ seat: string; nodeId?: string }>;
+  /** The sibling reads each seat's plan was given. */
+  let planReads: unknown[];
   let clock: number;
 
-  beforeEach(() => { fleetRuns.reset(); calls = []; verifies = []; seats = new Map(); clock = Date.parse("2026-12-05T03:00:00Z"); });
+  beforeEach(() => { fleetRuns.reset(); calls = []; verifies = []; planReads = []; seats = new Map(); clock = Date.parse("2026-12-05T03:00:00Z"); });
   afterEach(() => { fleetRuns.reset(); db?.close(); });
 
   function rig(name: string, members: Array<[string, string]>) {
@@ -79,7 +81,7 @@ describe("fleet restart (#3766)", () => {
           versions: { runningBefore: { value: "2.1.1", detail: "" }, target: { executable: "/c", value: "2.1.5", detail: "" } },
           activity: { state: seat.activity ?? "idle", needsInput: null, detail: "" }, childProcesses: [], lastRestart: null,
         };
-        if (input.plan) return report as never;
+        if (input.plan) { planReads.push((input as { siblingReads?: unknown }).siblingReads); return report as never; }
         calls.push({ seat: input.seatRef, ...(input.fleetRun ? { fleetRun: input.fleetRun } : {}), idleCheck: !!input.idleCheck, fingerprint: input.fingerprint ?? null });
         if (input.fingerprint !== seat.fingerprint) return { ok: false, code: "plan_changed", message: "changed" } as never;
         if (seat.throws) throw new Error(seat.throws);
@@ -147,6 +149,25 @@ describe("fleet restart (#3766)", () => {
     const unknownCaller = await planFleet(deps(), { rigs: ["alpha"], caller: "someone@elsewhere" });
     expect(unknownCaller.ok && unknownCaller.plan.rows.find((r) => r.seat === "e-claude@alpha")?.verdict).toBe("would_restart");
     expect(unknownCaller.ok && unknownCaller.plan.caller?.note).toMatch(/no seat is left out/);
+  });
+
+  // PR #4488, the maintainer's question on plan time: one fleet plan hands every seat's plan the same sibling reads (each
+  // other Claude seat read once per plan); the next plan starts afresh.
+  it("one fleet plan shares its sibling reads across its seats' plans; the next plan has its own", async () => {
+    db = createFullTestDb();
+    rig("alpha", [["a.claude", "claude-code"], ["b.claude", "claude-code"]]);
+    rig("beta", [["c.claude", "claude-code"]]);
+    for (const [seat, fingerprint] of [["a-claude@alpha", "fa"], ["b-claude@alpha", "fb"], ["c-claude@beta", "fc"]] as const) {
+      seats.set(seat, { fingerprint, applies: true });
+    }
+    await planFleet(deps(), { rigs: ["alpha", "beta"] });
+    const first = planReads.splice(0);
+    expect(first).toHaveLength(3);
+    expect(first[0]).toBeDefined();
+    expect(first.every((reads) => reads === first[0])).toBe(true);
+    await planFleet(deps(), { rigs: ["alpha", "beta"] });
+    expect(planReads).toHaveLength(3);
+    expect(planReads[0]).not.toBe(first[0]);
   });
 
   it("refuses another runtime with not supported, and an unknown rig", async () => {

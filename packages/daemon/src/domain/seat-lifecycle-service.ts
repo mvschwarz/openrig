@@ -65,7 +65,7 @@ import {
 } from "./seat-restart-in-place.js";
 import {
   ClaudeInPlaceRestart, type ClaudeRestartIo, type ClaudeRestartRefusal, type ClaudeRestartReport, type ClaudeRestartTarget,
-  type ClaudeRestartVerifyResult, type FleetIdleCheck, type InPlaceClaudeLauncher,
+  type ClaudeRestartVerifyResult, type ClaudeSiblingReads, type FleetIdleCheck, type InPlaceClaudeLauncher,
 } from "./claude-restart-in-place.js";
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
@@ -251,6 +251,8 @@ export interface FleetRestartOptions {
   fleetRun?: string;
   /** Idle-only mode: one pane-only readiness reading under the lease, after the plan comparison and before any effect. */
   idleCheck?: () => Promise<FleetIdleCheck>;
+  /** A fleet plan only: its reads of the other Claude seats, shared by its seats' plans (each sibling read once per plan). */
+  siblingReads?: ClaudeSiblingReads;
 }
 
 export type RestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | ClaudeRestartReport | ClaudeRestartRefusal | SeatRefusal;
@@ -2552,7 +2554,7 @@ export class SeatLifecycleService {
     if ("code" in prepared) return prepared;
     if (input.plan) {
       const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
-      return "code" in target ? target : prepared.plan(target);
+      return "code" in target ? target : prepared.plan(target, input.siblingReads ? { siblingReads: input.siblingReads } : {});
     }
     // Recorded before waiting for the lease: a restart that ran meanwhile refuses this one.
     const seenStartedSeq = prepared.latestStartedSeq(resolved.nodeId);

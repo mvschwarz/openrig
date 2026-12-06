@@ -14,7 +14,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type Database from "better-sqlite3";
 import { getNodeInventory } from "./node-inventory.js";
-import type { FleetIdleCheck } from "./claude-restart-in-place.js";
+import type { ClaudeSiblingReads, FleetIdleCheck } from "./claude-restart-in-place.js";
 import type { FleetRestartOptions, RestartInPlaceResult, VerifyRestartInPlaceResult } from "./seat-lifecycle-service.js";
 
 export const FLEET_RUNTIME = "claude-code";
@@ -240,6 +240,9 @@ export async function planFleet(deps: FleetDeps, request: FleetPlanRequest): Pro
   // A seat never launched has no session name: it is shown by its logical id, not running, and planned no further.
   const seatOf = (entry: (typeof inventory)[number]["entry"]) => entry.canonicalSessionName ?? entry.logicalId;
   const caller = resolveCaller(deps.db, request.caller ?? null);
+  // Each seat's plan reports the other Claude seats on this daemon; read once for the whole plan, not once per seat (a plan
+  // of N seats would otherwise read N × N).
+  const siblingReads: ClaudeSiblingReads = { panePid: new Map(), configDir: new Map() };
   const rows: FleetPlanRow[] = [];
   let otherRuntimeSeats = 0;
   for (const rig of selected.rigs) {
@@ -260,7 +263,7 @@ export async function planFleet(deps: FleetDeps, request: FleetPlanRequest): Pro
           refusal: { code: "no_session", message: `${seat} in ${rig.name} has never been launched: its first launch uses the installed version.` } });
         continue;
       }
-      rows.push(await planRow(deps, base, request.waitForIdle ?? null));
+      rows.push(await planRow(deps, base, request.waitForIdle ?? null, siblingReads));
     }
   }
   const notes = [
@@ -302,8 +305,9 @@ function callerNote(caller: { ref: string; nodeId: string | null; seat: string |
     : `The seat running this command (${caller.ref}) isn't one this daemon knows, so no seat is left out: the rows are the actual set.`;
 }
 
-async function planRow(deps: FleetDeps, base: Omit<FleetPlanRow, "verdict">, waitForIdle: number | null): Promise<FleetPlanRow> {
-  const result = await deps.restartInPlace({ seatRef: base.seat, nodeId: base.nodeId, plan: true });
+async function planRow(deps: FleetDeps, base: Omit<FleetPlanRow, "verdict">, waitForIdle: number | null,
+  siblingReads: ClaudeSiblingReads): Promise<FleetPlanRow> {
+  const result = await deps.restartInPlace({ seatRef: base.seat, nodeId: base.nodeId, plan: true, siblingReads });
   const readiness = waitForIdle && deps.readiness ? await observe(deps, base.seat, false) : null;
   if (isRefusal(result)) {
     const notRunning = result.code === "no_session" || result.code === "session_not_live";
