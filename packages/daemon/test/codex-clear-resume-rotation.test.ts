@@ -5,7 +5,13 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { createFullTestDb } from "./helpers/test-app.js";
+import Database from "better-sqlite3";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createFullTestDb, migrationsForFullTestDb } from "./helpers/test-app.js";
+import { createDb } from "../src/db/connection.js";
+import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -43,8 +49,10 @@ function hookRows(parentPid: number): NativeProcessRow[] {
 }
 
 function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; afterPaste?: () => Promise<unknown>; beforeKeys?: (call: number) => Promise<unknown>; beforePaste?: () => Promise<unknown>; boxShowsText?: boolean; staged?: boolean;
-  /** An adapter without the delivery guard throws a caller callback's refusal instead of returning it. */ unguarded?: boolean } = {}) {
-  const db = createFullTestDb();
+  /** An adapter without the delivery guard throws a caller callback's refusal instead of returning it. */ unguarded?: boolean;
+  /** Keep the rows in this SQLite file instead of memory, so a test can close the handle and reopen the file. */ file?: string } = {}) {
+  const db = opts.file ? createDb(opts.file) : createFullTestDb();
+  if (opts.file) migrate(db, migrationsForFullTestDb);
   const rigRepo = new RigRepository(db), registry = new SessionRegistry(db), eventBus = new EventBus(db);
   const rig = rigRepo.createRig("my-rig");
   const node = rigRepo.addNode(rig.id, "dev.check", { role: "worker", runtime: "codex" });
@@ -118,7 +126,19 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
   const identity = () => rebindAndVerifyPaneIdentity({ db, sessionRegistry: registry, tmux, nodeId: node.id, sessionName: NAME, runtime: "codex",
     expectedResumeToken: (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string }).resume_token,
     listProcesses });
-  return { db, hook, resumeHook, resumed, send, transport, stored, sendText, sendKeys, keyWrites, listProcesses, adopt, relaunch, launchAnchor, identity };
+  /** A daemon restart: the original handle is closed and the same file is opened again, read by a new registry and a new
+   *  transport. Only what was committed to the file survives; nothing from the first instances is kept in memory. */
+  const reopen = () => {
+    db.close();
+    const next = createDb(opts.file!);
+    const nextRegistry = new SessionRegistry(next);
+    const nextTransport = new SessionTransport({ db: next, rigRepo: new RigRepository(next), sessionRegistry: nextRegistry, eventBus: new EventBus(next),
+      tmuxAdapter: tmux, listProcesses, sleep: async () => {} });
+    return { db: next, send: () => nextTransport.send(NAME, "next task", { verify: true }),
+      stored: () => next.prepare("SELECT resume_token, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?").get(session.id) as
+        { resume_token: string; resume_rotated_from: string | null; resume_rotated_process: string | null } };
+  };
+  return { db, hook, resumeHook, resumed, send, transport, stored, sendText, sendKeys, keyWrites, listProcesses, adopt, relaunch, launchAnchor, identity, reopen };
 }
 
 describe("a resumed Codex seat after /clear (#3484)", () => {
@@ -227,12 +247,16 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
   it("does not submit a message already staged when a second /clear lands before the key", async () => {
     const rows = [...paneRows(), ...hookRows(1205)];
     let during: () => Promise<unknown> = async () => {};
-    const { db, hook, resumed, transport, keyWrites } = setup(() => rows, { beforeKeys: () => during(), boxShowsText: true, staged: true });
+    const { db, hook, resumed, transport, keyWrites, sendKeys, stored } = setup(() => rows, { beforeKeys: () => during(), boxShowsText: true, staged: true });
     try {
       resumed();
       await hook(T2);
       during = () => hook(T3);
       const result = await transport.send(NAME, "", { submitOnly: true, expectedStagedText: "next task" });
+      // The send got as far as the adapter's key step, where the second /clear landed; only then was it refused (a staged-text
+      // mismatch before the key would also give ok:false and no key).
+      expect(sendKeys).toHaveBeenCalledTimes(1);
+      expect(stored()).toMatchObject({ resume_token: T3, resume_rotated_from: null });
       expect(result).toMatchObject({ ok: false });
       expect(keyWrites).not.toHaveBeenCalled();
     } finally { db.close(); }
@@ -543,16 +567,19 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
 
   it("still accepts the recorded process after the daemon reopened the database (the process is unchanged, the record is the daemon's own)", async () => {
     const rows = [...paneRows(), ...hookRows(1205)];
-    const { db, hook, resumed, send, stored } = setup(() => rows);
+    const dir = mkdtempSync(join(tmpdir(), "codex-restart-"));
+    const { db, hook, resumed, stored, reopen } = setup(() => rows, { file: join(dir, "rows.sqlite") });
+    const reopened: Array<{ db: Database.Database }> = [];
     try {
       resumed();
-      // A new registry over the same stored rows reads the same launch record: nothing of it is kept in memory.
-      expect(new SessionRegistry(db).codexResumeState((db.prepare("SELECT id FROM sessions").get() as { id: string }).id).anchor)
-        .toEqual({ pid: 1205, startedAt: STARTED });
       await hook(T2);
       expect(stored()).toMatchObject({ resume_token: T2, resume_rotated_from: T1 });
-      expect(await send()).toMatchObject({ ok: true });
-    } finally { db.close(); }
+      // The rotation is in the file; the original handle is closed, then the file is opened again by a new registry and a new transport.
+      const restarted = reopen();
+      reopened.push(restarted);
+      expect(restarted.stored()).toMatchObject({ resume_token: T2, resume_rotated_from: T1, resume_rotated_process: JSON.stringify({ pid: 1205, startedAt: STARTED }) });
+      expect(await restarted.send()).toMatchObject({ ok: true });
+    } finally { for (const r of reopened) r.db.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 
   it("records no rotation when the report's own write is refused by a higher-ranked record", async () => {
@@ -564,7 +591,12 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
       registry.updateResumeToken(sessionId, "codex_id", T1, "operator");
       resumed();
       const process = { pid: 1205, startedAt: STARTED };
-      expect(registry.recordCodexHookSessionIdentity(sessionId, "codex_id", T2, { token: T3, process, storedToken: T1 })).toBe(false);
+      // The evidence is valid (the process names the stored conversation and is the recorded one), so only the refused token write stands
+      // in the way of a rotation. A rotation write of the same values would leave the row unchanged, so a trigger that aborts any
+      // such write shows it.
+      db.exec("CREATE TEMP TRIGGER no_rotation_write BEFORE UPDATE OF resume_rotated_from, resume_rotated_process ON sessions "
+        + "BEGIN SELECT RAISE(ABORT, 'rotation columns written'); END");
+      expect(registry.recordCodexHookSessionIdentity(sessionId, "codex_id", T2, { token: T1, process, storedToken: T1 })).toBe(false);
       expect(stored()).toMatchObject({ resume_token: T1, resume_provenance: "operator", resume_rotated_from: T1, resume_rotated_process: JSON.stringify(process) });
     } finally { db.close(); }
   });
