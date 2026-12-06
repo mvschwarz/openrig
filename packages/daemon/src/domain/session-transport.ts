@@ -4375,10 +4375,10 @@ export class SessionTransport {
     const boxRuntime = runtime === "claude-code" || runtime === "codex" ? runtime : null;
     const draftChoice = boxRuntime && !opts?.preserveInput && !promptOverride && !(draftAdvised) ? this.draftDeliveryChoice() : undefined;
     if (boxRuntime && draftChoice) {
-      let box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS });
+      let box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       // OpenRig's own earlier message in the box isn't a person's draft (#14): submitted first, then the box is read again.
       if ((box.status === "typed" || box.status === "typed-with-suggestion") && !ownLeftoverSubmitted && await submitOwnLeftover()) {
-        box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS });
+        box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       }
       if (box.status === "typed" || box.status === "typed-with-suggestion") {
         if (draftChoice === "refuse") {
@@ -4425,7 +4425,7 @@ export class SessionTransport {
     } : opts?.beforeWrite;
     const preserveInput = opts?.preserveInput ? async () => {
       const readBox = async () => runtime === "claude-code" || runtime === "codex"
-        ? this.captureInputBox(readTarget, runtime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }) : null;
+        ? this.captureInputBox(readTarget, runtime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName) : null;
       const box = opts?.readinessFromPaneOnly && runtime === "claude-code"
         ? (await this.readAtReadableSize(sessionName, { width: 120, height: 40 }, { remainingMs: CAPTURE_READABLE_BUDGET_MS }, readBox)).value
         : await readBox();
@@ -5632,7 +5632,7 @@ export class SessionTransport {
   /** The input box, or unknown when its reads don't finish within the budget's remaining time (or none is left): the
    *  pane text is already in hand, so a slow read never holds the capture. The time spent comes off the budget. A read
    *  still pending then settles on its own, unused. */
-  private async captureInputBox(sessionName: string, runtime: "claude-code" | "codex", budget: InputBoxBudget): Promise<InputBoxAnnotation> {
+  private async captureInputBox(target: string, runtime: "claude-code" | "codex", budget: InputBoxBudget, bound = false): Promise<InputBoxAnnotation> {
     if (budget.remainingMs <= 0) return annotateInputBox(null, null, runtime, { budgetSpent: true });
     const started = this.now().getTime();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -5640,7 +5640,7 @@ export class SessionTransport {
       timer = setTimeout(() => resolve(annotateInputBox(null, null, runtime, { timedOut: true })), budget.remainingMs);
     });
     try {
-      return await Promise.race([this.readInputBoxAnnotation(sessionName, runtime), late]);
+      return await Promise.race([this.readInputBoxAnnotation(target, runtime, bound), late]);
     } finally {
       clearTimeout(timer);
       budget.remainingMs -= this.now().getTime() - started;
@@ -5649,12 +5649,15 @@ export class SessionTransport {
 
   /** One styled read of the visible screen with the cursor read before and after it: a cursor that moved, or a pane
    *  that resized, in between is reported as moved; when only one read succeeds, its reading is passed on as seen once.
-   *  Never throws. */
-  private async readInputBoxAnnotation(sessionName: string, runtime: "claude-code" | "codex"): Promise<InputBoxAnnotation> {
+   *  `bound` means the target is an exact pane selector (a bound pane), not a literal session name, so the screen is
+   *  read from that pane. Never throws. */
+  private async readInputBoxAnnotation(target: string, runtime: "claude-code" | "codex", bound: boolean): Promise<InputBoxAnnotation> {
     try {
-      const before = await this.tmuxAdapter.getPaneCursorPosition(sessionName);
-      const screen = await captureNamedSessionContent(this.tmuxAdapter, sessionName, 0, { escapeSequences: true });
-      const after = await this.tmuxAdapter.getPaneCursorPosition(sessionName);
+      const before = await this.tmuxAdapter.getPaneCursorPosition(target);
+      const screen = bound
+        ? await this.tmuxAdapter.capturePaneContent(target, 0, { escapeSequences: true })
+        : await captureNamedSessionContent(this.tmuxAdapter, target, 0, { escapeSequences: true });
+      const after = await this.tmuxAdapter.getPaneCursorPosition(target);
       const steady = before && after && before.x === after.x && before.y === after.y
         && before.width === after.width && before.height === after.height ? after : null;
       const cursorSeenOnce = (before === null) !== (after === null) ? before ?? after : null;
