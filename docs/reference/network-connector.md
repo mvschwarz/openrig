@@ -12,8 +12,8 @@ sends that participant runs on your seat, under your accounts, and the result go
 
 ## Enroll in an account, then connect by name
 
-When your hub is an account's network, enroll this daemon once with the one-time code its page shows, then connect
-seats by name:
+When your hub is an account's network, enroll this daemon with the one-time code its page shows (one enrollment per
+network, each with its own code), then connect seats by name:
 
 ```bash
 rig network enroll <code> --site <site URL>          # or --code-file <path>, or --code-stdin
@@ -25,7 +25,10 @@ rig network connect <seat> --as <name>
   argument. Use exactly one of the three. The code is read by the `rig` command and sent to the daemon in the request,
   never on another command line. A file or input that can't be read, or is empty, stops the enroll; nothing else is
   tried. Standard input is read only with `--code-stdin`.
-- `enroll` trades the code, with this daemon's host id, for an installation key. The key is stored like a participant's
+- `enroll` trades the code, with this daemon's host id and, when it has one, this machine's name, for an installation
+  key. The name is `host.name` if set, else the hostname unless it's `localhost`, else the name of the one unarchived
+  rig other than `kernel` (stopped or running), and with none of those no name is sent. Set `host.name` first if
+  you'd rather not share the hostname; if the settings can't be read when you enroll, `host.name` is skipped and the rest of that order applies. The key is stored like a participant's
   token, under `<OpenRig home>/network-secrets/<installation>/key.json`, and is never returned or shown. A refused
   code says why; get a new one from the account page. If the account doesn't answer,
   whether it took the code is unknown: try again with the same code, and get a new one if that's refused.

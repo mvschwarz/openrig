@@ -33,6 +33,8 @@ const SHARED_FIXTURES: Array<{ label: string; parsed: unknown; ok: boolean }> = 
     ok: true,
   },
   { label: "valid: http with bearer_file", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h:7433", bearer_file: "/tmp/tok" }] }, ok: true },
+  { label: "valid: http with headers_file (extra request headers for that host)", parsed: { hosts: [{ id: "h", transport: "http", url: "https://h.example", bearer_file: "/tmp/tok", headers_file: "/tmp/h.headers" }] }, ok: true },
+  { label: "invalid: http with an empty headers_file", parsed: { hosts: [{ id: "x", transport: "http", url: "http://x", headers_file: " " }] }, ok: false },
   { label: "valid: empty hosts array", parsed: { hosts: [] }, ok: true },
   { label: "invalid: not an object", parsed: "nope", ok: false },
   { label: "invalid: hosts not an array", parsed: { hosts: {} }, ok: false },
@@ -174,6 +176,16 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
 
     expect(cliUpdateHostEntry("h1", { url: "http://h2:7433" }, pathA).ok).toBe(true);
     expect(daemonUpdateHostEntry("h1", { url: "http://h2:7433" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
+    // A headers file is set and cleared the same way by both writers.
+    expect(cliUpdateHostEntry("h1", { headers_file: "/secrets/h1.headers" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("h1", { headers_file: "/secrets/h1.headers" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathA, "utf8")).toContain("headers_file: /secrets/h1.headers");
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+    expect(cliUpdateHostEntry("h1", { headers_file: "" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("h1", { headers_file: "" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathA, "utf8")).not.toContain("headers_file");
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
 
     expect(cliRemoveHostEntry("vm-a", pathA).ok).toBe(true);

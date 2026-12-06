@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import http from "node:http";
-import { DaemonClient, DaemonConnectionError, formatDaemonHostForUrl } from "../src/client.js";
+import { DaemonClient, DaemonConnectionError, RemoteOutcomeUnconfirmedError, formatDaemonHostForUrl, remoteDaemonClient, requestMayHaveArrived } from "../src/client.js";
+import { classifyHttpError } from "../src/host-registry.js";
 import { runRemoteHttpOp } from "../src/remote-host-ops.js";
 
 // Lightweight test server that echoes request info as JSON
@@ -243,5 +244,26 @@ describe("DaemonClient", () => {
 
     expect(res.status).toBe(200);
     expect(res.data).toBe("schema_version: 1\nname: test-rig\n");
+  });
+});
+
+describe("a remote's 202 unconfirmed (the daemon's convention: ok false, outcome unconfirmed)", () => {
+  const answer = (status: number, body: unknown) => (async () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+  const unconfirmed = { ok: false, outcome: "unconfirmed", error: "the channel dropped with the request in flight" };
+  it("a remote client throws it for every read and write, so no caller takes it as success or an empty result", async () => {
+    const remote = remoteDaemonClient((base) => new DaemonClient(base, { fetchImpl: answer(202, unconfirmed) }), "http://127.0.0.1:7433/api/hosts/mini/via");
+    for (const call of [() => remote.get("/api/ps"), () => remote.post("/api/queue/create", {}), () => remote.getText("/api/x")]) {
+      const err = await call().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(RemoteOutcomeUnconfirmedError);
+      expect((err as Error).message).toBe("the channel dropped with the request in flight");
+      expect(requestMayHaveArrived(err)).toBe(true);
+      expect(classifyHttpError(err)).toBe("remote-outcome-unknown");
+    }
+  });
+  it("a plain 202 from a remote, and any 202 from this machine's own daemon, are answers as before", async () => {
+    const remote = remoteDaemonClient((base) => new DaemonClient(base, { fetchImpl: answer(202, { ok: true, queued: true }) }), "http://h:7433");
+    expect((await remote.get("/api/x")).data).toEqual({ ok: true, queued: true });
+    const local = new DaemonClient("http://localhost:9999", { fetchImpl: answer(202, unconfirmed) });
+    expect((await local.post("/api/x", {})).status).toBe(202);
   });
 });

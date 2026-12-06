@@ -355,7 +355,7 @@ import type {
   ContinuityPolicyMaterializer,
 } from "./continuity-policy-materializer.js";
 import { isKeptPluginSkill, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime } from "./skill-catalog.js";
-import { claudeSeatSkillsNote, ensureSeatSkillPlugin, seatCatalogKeptNote, migrateLegacyProjectSkills, refusedSeatSkillsRootForNode, seatSkillLocation, seatSkillPaths, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, packagedSeatSkills } from "./seat-skill-storage.js";
+import { claudeSeatSkillsNote, ensureSeatSkillPlugin, seatCatalogKeptNote, seatSkillRejectionNotes, migrateLegacyProjectSkills, refusedSeatSkillsRootForNode, seatSkillLocation, seatSkillPaths, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, packagedSeatSkills } from "./seat-skill-storage.js";
 import { carrySeatLaunchAdditions, prepareSeatLaunchAdditions, type SeatLaunchAdditionsCarry } from "./seat-launch-additions.js";
 import type { SystemWorldResolution } from "./system-world.js";
 import type { SeatEnv } from "./seat-env.js";
@@ -2372,7 +2372,7 @@ export class PodRigInstantiator {
     /** The selected retained terminal name, paired with keepPane. */
     sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string;
-    warnings?: string[]; retryable?: boolean; processLimits?: LaunchLimits }> {
+    warnings?: string[]; retryable?: boolean; processLimits?: LaunchLimits; seatCatalogScanned?: true }> {
     return input.member.agentRef === "builtin:terminal"
       ? this.launchExistingTerminalMember(input)
       : this.launchExistingAgentMember(input);
@@ -2404,7 +2404,7 @@ export class PodRigInstantiator {
     sessionName?: string;
     },
   ): Promise<{ status: "launched" | "failed" | "attention_required"; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
-    processLimits?: SeatProcessLimitsNotice }> {
+    processLimits?: SeatProcessLimitsNotice; seatCatalogScanned?: true }> {
     const rig = this.deps.rigRepo.getRig(rigId);
     const node = rig?.nodes.find((candidate) => candidate.id === nodeId);
     if (!rig || !node) {
@@ -2763,7 +2763,7 @@ export class PodRigInstantiator {
     /** The selected retained terminal name, paired with keepPane. */
     sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
-    retryable?: boolean; processLimits?: LaunchLimits }> {
+    retryable?: boolean; processLimits?: LaunchLimits; seatCatalogScanned?: true }> {
     const guard = this.deps.tmuxAdapter?.deliveryGuard;
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingAgentMember(input));
@@ -2823,6 +2823,7 @@ export class PodRigInstantiator {
     const canonicalSessionName = input.keepPane && input.sessionName
       ? input.sessionName : deriveCanonicalSessionName(input.pod.id, input.member.id, input.rigSpec.name);
     const keptSkillWarnings: string[] = [];
+    const earlyRejections: string[] = [];
     // OPR.0.7.0.13 — a team seat's skills go to storage OpenRig owns for this rig and logical seat, not into the
     // person's project: for Claude, reached through the seat's own plugin; for Codex, through the catalog its per-seat
     // startup text delivers. Made for every Claude and Codex seat, so profile skills land there even with no loadout.
@@ -2856,6 +2857,9 @@ export class PodRigInstantiator {
       try {
         const catalog = writeSeatSkillCatalog(seatSkills);
         if (catalog.kept) keptSkillWarnings.push(seatCatalogKeptNote(catalog));
+        // A file the scan can't index is named here, for a launch that ends before startup's own catalog write. When
+        // that write runs, its notes replace these (#4475 r2), so each file is named once.
+        earlyRejections.push(...seatSkillRejectionNotes(catalog));
       } catch (error) {
         keptSkillWarnings.push(`seat_catalog_not_written: ${seatSkills.catalogPath}: ${(error as Error).message}`);
       }
@@ -2998,7 +3002,7 @@ export class PodRigInstantiator {
     // P17: a divergent target is never SILENT again — each conflict rides the
     // instantiate warnings surface with the file, reason, and consequence.
     (launchResult.warnings ??= []).push(
-      ...[...(configResult.config.skillWarnings ?? []), ...keptSkillWarnings].map(warning => `${canonicalSessionName}: ${warning}`),
+      ...[...(configResult.config.skillWarnings ?? []), ...keptSkillWarnings, ...earlyRejections].map(warning => `${canonicalSessionName}: ${warning}`),
       ...projectionConflictWarnings(planResult.plan),
     );
 
@@ -3209,6 +3213,14 @@ export class PodRigInstantiator {
       ...(rebuildArtifactsOpt ?? {}),
       ...(input.beforeNativeDispatch ? { beforeNativeLaunch: input.beforeNativeDispatch } : {}),
     });
+    // #4475 r2: the early catalog scan's rejection notes stand only when startup's own final scan didn't run (an early
+    // startup failure). When it ran, its notes name each file once, so the early ones go.
+    if (startupResult.seatCatalogScanned && earlyRejections.length && launchResult.warnings) {
+      const early = new Set(earlyRejections.map((warning) => `${canonicalSessionName}: ${warning}`));
+      launchResult.warnings = launchResult.warnings.filter((warning) => !early.has(warning));
+    }
+    // #4475: said to the caller too, so a restore's delegated fresh launch drops its own early notes on the same rule.
+    const scanned = startupResult.seatCatalogScanned ? { seatCatalogScanned: true as const } : {};
 
     // Bump fork_count only on launch success. lastUsedAt already
     // updated optimistically in the agent_image dispatch branch above.
@@ -3246,7 +3258,7 @@ export class PodRigInstantiator {
     if (startupResult.ok) {
       return {
         status: "launched",
-        sessionName: canonicalSessionName, ...limitsNotice,
+        sessionName: canonicalSessionName, ...limitsNotice, ...scanned,
         warnings: startupResult.warnings?.length ? [...(launchResult.warnings ?? []), ...startupResult.warnings] : launchResult.warnings,
       };
     }
@@ -3254,7 +3266,7 @@ export class PodRigInstantiator {
       status: startupResult.startupStatus === "attention_required" ? "attention_required" : "failed",
       error: startupResult.errors.join("; "),
       evidence: startupResult.evidence,
-      sessionName: canonicalSessionName, ...limitsNotice,
+      sessionName: canonicalSessionName, ...limitsNotice, ...scanned,
       warnings: startupResult.warnings?.length ? [...(launchResult.warnings ?? []), ...startupResult.warnings] : launchResult.warnings,
     };
   }

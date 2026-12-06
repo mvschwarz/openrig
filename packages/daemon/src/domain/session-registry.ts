@@ -10,6 +10,7 @@ import { formatWatchdogRegistrationError } from "./watchdog-auto-registration.js
 import type { ClaudeLaunchedProcess, ClaudeResumeRotation } from "./native-process-lineage.js";
 import { parseClaudeLaunchRecord, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { reusedStatement } from "../db/reused-statement.js";
+import type { SessionContinuity, SessionRecap } from "./native-session-history.js";
 
 // GHOST-STAGE atom-B (P12 3548d8eb) — the occupant-generation tenure.
 export type OccupantKind = "initial" | "handover" | "adopt" | "fresh";
@@ -400,6 +401,18 @@ export class SessionRegistry {
     try { this.db.prepare("UPDATE sessions SET launched_cwd = ? WHERE id = ?").run(cwd, sessionId); } catch { /* no column */ }
   }
 
+  /** What started this session, recorded by the start path that made the row (migration 210). Each path writes it once it
+   *  knows: a restore writes 'resumed' only once startup resumed the native conversation, and 'fresh' when it fell back.
+   *  A database without the column records none. */
+  setContinuity(sessionId: string, continuity: SessionContinuity): void {
+    try { this.db.prepare("UPDATE sessions SET continuity = ? WHERE id = ?").run(continuity, sessionId); } catch { /* no column */ }
+  }
+
+  /** What was seen of a predecessor recap sent as this session's first input (handover's evidence terms), or 'none'. */
+  setRecap(sessionId: string, recap: SessionRecap): void {
+    try { this.db.prepare("UPDATE sessions SET recap = ? WHERE id = ?").run(recap, sessionId); } catch { /* no column */ }
+  }
+
   /** Register a claimed session — skips naming validation, sets origin='claimed', startup_status='ready'. */
   registerClaimedSession(
     nodeId: string,
@@ -414,6 +427,9 @@ export class SessionRegistry {
         "INSERT INTO sessions (id, node_id, session_name, status, origin, startup_status, restore_policy) VALUES (?, ?, ?, 'running', 'claimed', 'ready', COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible'))"
       )
       .run(id, nodeId, sessionName, nodeId);
+    // An adopted process wasn't started by OpenRig: that's what started this session. A handover's or runtime switch's
+    // successor (kind "handover") is recorded by that path, which knows its source.
+    if (kind === "adopt") this.setContinuity(id, "adopted");
     this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
     try { new ActivityGrantStore(this.db).reconcileBinding(nodeId); }

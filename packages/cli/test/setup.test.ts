@@ -409,9 +409,14 @@ describe("rig setup", () => {
     expect.soft(out.indexOf("offer this app's openrig plugin")).toBe(-1);
     expect.soft(out).not.toMatch(/plugin offer is the exception/);
     // The closing reminder names the offer's own point, not the crowded moment right after the handover.
+    // One observable trigger when the operator asks nothing, and one order: questions already put to the person, the offer, then
+    // seat prompts that came in meanwhile (in Codex, those first in the same reply, since the offer ends the turn).
     expect(installingAgentReminderLines().join(" ")).toContain("Then offer the plugin alone, unless this app has it: once the person's "
-      + "answers to the operator's first questions are relayed, other open questions first, or, if its first reply asks them nothing, "
-      + "once you've passed it on. Not right after the handover, and not as an item in a list.");
+      + "answers to the operator's first questions are relayed, or, at your first turn after the handover, if no question from it is waiting "
+      + "then. Finish any question you've already put to the person first. Keep the handover message to the handover; at that point the "
+      + "offer is your very next message, on its own, and seat prompts that came in meanwhile follow it (in Codex, where the offer ends "
+      + "your turn, relay those first in the same reply and put the offer last, as its own question).");
+    expect(installingAgentReminderLines().join(" ")).not.toMatch(/if it asks none|other open questions first/);
     expect(installingAgentReminderLines().join(" ")).not.toMatch(/after step 5's handover and wait, offer the plugin/);
     // An agent may read only setup's tail, so the reminder carries step 5's handover command, not only its number.
     expect(installingAgentReminderLines().join(" ")).toContain("rig queue create --destination <it> --return-route auto");

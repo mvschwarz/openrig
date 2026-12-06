@@ -3120,8 +3120,9 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId)).toEqual(stored);
   });
 
+  // A request, unlike an update, is an obligation: one to a person reached in Slack with no receipt yet stays eligible.
   it.each(["decision", undefined] as const)("keeps an unclaimed human request eligible with intent %s", async (humanIntent) => {
-    const row = await repo.create({ sourceSession: "asker@r", destinationSession: READER.address,
+    const row = await repo.create({ sourceSession: "asker@r", destinationSession: ALPHA.address,
       body: "Choose option A or B.", summary: "A or B?", evidenceRef: "https://example.test/decision",
       humanIntent, humanAlert: true, nudge: false });
     age(row.qitemId);
@@ -3129,8 +3130,22 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(before).toBeDefined();
     const result = await sweep();
     expect(result.outcome, result.error).not.toBe("failed");
-    expect(await findingsFor(row.qitemId)).toEqual([expect.objectContaining({ destinationSession: READER.address,
+    expect(await findingsFor(row.qitemId)).toEqual([expect.objectContaining({ destinationSession: ALPHA.address,
       tags: expect.arrayContaining([`stuck-sweep:unclaimed-obligation:${row.qitemId}`]) })]);
+    expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId)).toEqual(before);
+  });
+
+  // A request to a person with no connector binding is asked on Steering and in the Feed only, where it waits on them;
+  // the positive no-binding fact decides that, never a missing delivery.
+  it.each(["decision", undefined] as const)("leaves a Feed-only person's unclaimed request with them (intent %s)", async (humanIntent) => {
+    const row = await repo.create({ sourceSession: "asker@r", destinationSession: READER.address,
+      body: "Choose option A or B.", summary: "A or B?", evidenceRef: "https://example.test/decision",
+      humanIntent, humanAlert: true, nudge: false });
+    age(row.qitemId);
+    const before = db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId);
+    const result = await sweep();
+    expect(result.outcome, result.error).not.toBe("failed");
+    expect(await findingsFor(row.qitemId)).toEqual([]);
     expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId)).toEqual(before);
   });
 
