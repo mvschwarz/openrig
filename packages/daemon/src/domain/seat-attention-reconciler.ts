@@ -2,7 +2,7 @@
 // startup_status=attention_required. Managed writer + append-only audit.
 
 import type Database from "better-sqlite3";
-import { CLAUDE_RESUME_ROTATION_COLUMNS, claudeResumeRotation, type SessionRegistry } from "./session-registry.js";
+import { CLAUDE_RESUME_ROTATION_COLUMNS, claudeResumeRotation, codexResumeRotation, type SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
 import { latestHookPermissionPending, latestHookWaitsOnPerson, type AgentActivityStore } from "./agent-activity-store.js";
 import type { AgentActivity, SeatIdentityVerdict } from "./types.js";
@@ -27,13 +27,14 @@ export type PaneIdentityReconcileResult =
   | { ok: false; reason: "tmux_unavailable" | "identity_unverified"; detail: string };
 
 /** The rotation recorded with the node's current stored token, when the caller is checking that
- *  stored token (#1077). Exact-resume callers pass the rotation they mean to accept, if any. */
-function storedRotation(db: Database.Database, nodeId: string, expectedToken: string): ClaudeResumeRotation | null {
+ *  stored token (#1077; #3484 for Codex). Exact-resume callers pass the rotation they mean to accept, if any. */
+function storedRotation(db: Database.Database, nodeId: string, expectedToken: string, runtime: "claude-code" | "codex" = "claude-code"): ClaudeResumeRotation | null {
   try {
     const row = db.prepare(
       `SELECT ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1`,
     ).get(nodeId) as Parameters<typeof claudeResumeRotation>[0];
-    return row?.resume_token === expectedToken ? claudeResumeRotation(row) : null;
+    if (row?.resume_token !== expectedToken) return null;
+    return runtime === "codex" ? codexResumeRotation(row) : claudeResumeRotation(row);
   } catch { return null; }
 }
 
@@ -86,7 +87,7 @@ async function describeLineageFailure(input: {
       frozenExecutable: executable?.path, claudeLaunchPaths: executable?.isScript === true })))()).catch((): NativeProcessRow[] => []) : [];
     if (!pid || !rows.some((row) => row.pid === pid)) return "The pane's process could not be found in the process listing (the listing may have failed), so the runtime could not be verified";
     const observation = { target: input.target, tmux: input.tmux, listProcesses: () => rows, ...nativeOptions };
-    const passes = input.variant === "codex" ? !!await observeCodexPaneProcess({ ...observation, expectedToken: input.expectedToken, requireResume: input.exact, requireArgv: true })
+    const passes = input.variant === "codex" ? !!await observeCodexPaneProcess({ ...observation, expectedToken: input.expectedToken, requireResume: input.exact, requireArgv: true, rotation: input.rotation })
       : input.variant === "claude_conversation" ? !!await observeClaudePaneProcess({ ...observation, expectedToken: input.expectedToken, rotation: input.rotation })
       : input.variant === "claude_runtime" ? !!await observeClaudePaneRuntime(observation)
       : !!(input.expectedToken && findExactNativeResumeProcess(rows, pid, "claude-code", input.expectedToken, input.rotation));
@@ -129,7 +130,7 @@ async function describeLineageFailure(input: {
       case "other_conversation": return input.runtime === "codex"
         ? `The check read a conversation from the running Codex's launch that does not match the seat's record; ${records}${agree}`
         : `The check read a conversation from the launch of the process it recognised as Claude that does not match the seat's record; ${records}${agree}`;
-      case "rotation_process_mismatch": return "The check read a conversation the recorded rotation covers from the process it recognised as Claude, but it is not the process that rotation recorded";
+      case "rotation_process_mismatch": return `The check read a conversation the recorded rotation covers from the process it recognised as ${runtimeName}, but it is not the process that rotation recorded`;
       case "passes": return "The pane's process could not be verified against the stored conversation";
     }
   } catch { /* the label text below stands */ }
@@ -276,7 +277,10 @@ export async function rebindAndVerifyPaneIdentity(input: {
     runtimeMatch = "match";
     const native = await verifyCodexPaneProcess({ target: pane.id, tmux: observationTmux,
       listProcesses, expectedToken: expectedResumeToken,
-      requireResume: input.requireExactResumeLineage === true, requireArgv: true });
+      requireResume: input.requireExactResumeLineage === true, requireArgv: true,
+      // The ordinary check accepts the stored Codex rotation, as the send guard does; an exact-resume caller passes its own.
+      rotation: !expectedResumeToken ? null
+        : input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken, "codex") });
     if (processReadFailure) return unavailable(processReadFailure);
     const current = await recheckPane();
     if (!current.ok) return unavailable(current.error);
@@ -379,7 +383,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
         : claudeProcessProof ? (expectedResumeToken === null && !exact ? "claude_runtime" : "claude_conversation")
         : strictNativeLineage ? "claude_exact_resume" : null;
       const rotation = !expectedResumeToken ? null
-        : claudeProcessProof && !exact ? storedRotation(input.db, input.nodeId, expectedResumeToken)
+        : (claudeProcessProof || input.runtime === "codex") && !exact ? storedRotation(input.db, input.nodeId, expectedResumeToken, input.runtime === "codex" ? "codex" : "claude-code")
         : input.resumeRotation ?? null;
       const failedCheck = input.explainFailure !== false && variant !== null && (input.runtime === "codex" || input.runtime === "claude-code")
         ? await describeLineageFailure({ variant, runtime: input.runtime, sessionName: input.sessionName, target: pane.id, tmux: input.tmux, listProcesses: input.listProcesses,

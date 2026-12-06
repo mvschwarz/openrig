@@ -13,6 +13,7 @@ import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import { rebindAndVerifyPaneIdentity } from "../src/domain/seat-attention-reconciler.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
 const T1 = "01a0ef72-c681-7a21-abc6-c0bdd0a3bc98";
@@ -93,7 +94,11 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
   /** What the resume launch records for the process it proved on the conversation. */
   const launchAnchor = (process: { pid: number; startedAt: string }) => registry.recordCodexResumeLaunchAnchor(session.id, T1, process);
   const relaunch = () => registry.mintOccupantTenure(node.id, "fresh");
-  return { db, hook, resumeHook, resumed, send, stored, sendText, sendKeys, listProcesses, adopt, relaunch, launchAnchor };
+  /** The seat identity check (`rig ps`, the attention reconciler): the same stored token, the same process table. */
+  const identity = () => rebindAndVerifyPaneIdentity({ db, sessionRegistry: registry, tmux, nodeId: node.id, sessionName: NAME, runtime: "codex",
+    expectedResumeToken: (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string }).resume_token,
+    listProcesses });
+  return { db, hook, resumeHook, resumed, send, stored, sendText, sendKeys, listProcesses, adopt, relaunch, launchAnchor, identity };
 }
 
 describe("a resumed Codex seat after /clear (#3484)", () => {
@@ -161,6 +166,32 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
       expect(result).toMatchObject({ ok: true });
       expect(sendText).toHaveBeenCalledTimes(1);
       expect(sendKeys).toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("verifies the accepted first-/clear seat in the identity check too, and not after a second /clear", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, identity } = setup(() => rows);
+    try {
+      resumed();
+      await hook(T2);
+      expect(await identity()).toMatchObject({ ok: true, nativeProcess: { pid: 1205, startedAt: STARTED } });
+      await hook(T3);
+      expect(await identity()).toMatchObject({ ok: false, reason: "identity_unverified" });
+    } finally { db.close(); }
+  });
+
+  it("says which process the rotation covers when another Codex names the earlier conversation", async () => {
+    // The hook came from pid 1205, but the process in the pane now is pid 1206 started at another time.
+    let rows = [...paneRows(), ...hookRows(1205)];
+    const { db, hook, resumed, identity } = setup(() => rows);
+    try {
+      resumed();
+      await hook(T2);
+      rows = [...paneRows(["resume", T1], 1206, "Tue Sep 29 23:40:00 2026")];
+      const result = await identity();
+      expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
+      expect((result as { detail: string }).detail).toContain("recognised as Codex, but it is not the process that rotation recorded");
     } finally { db.close(); }
   });
 
