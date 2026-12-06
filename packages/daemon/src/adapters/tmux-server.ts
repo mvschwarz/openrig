@@ -10,8 +10,6 @@ import type { TmuxServerSelection } from "../domain/tmux-server-selection.js";
 import { nativeViewerCommand } from "../domain/terminal/native-viewer-command.js";
 import { readPlatformEnv } from "../domain/platform-env.js";
 import { bindNativeSessionName } from "../domain/terminal/native-session-name.js";
-import { windowsTileAttachArgv } from "../domain/terminal/windows-tile-attach.js";
-import { powershellQuote } from "./windows-launch.js";
 import type { TmuxControlStatus } from "./tmux-control.js";
 
 function realpath(p: string): string {
@@ -148,15 +146,12 @@ export function tmuxAttachCommand(session: string, command: readonly string[] = 
     const word = tmuxSessionWord(session);
     return `${tmuxOnDaemonServer(command)} attach -t ${shellWord(word, word.includes("="))}`;
   }
-  if (process.platform === "win32" && bindNativeSessionName(session).marker) {
-    const argv = windowsTileAttachArgv(command[0], [...command.slice(1), ...daemonServerArgs], session, false);
-    return "& " + argv.map(powershellQuote).join(" ");
-  }
   // This API receives a session name, not a tmux target expression. A stale
   // hint must not fall back to a surviving session with the same prefix. The
   // native path still goes through tmux's own parser, so it takes the same
-  // trailing-separator escape the POSIX word does.
-  const target = escapeFinalSeparator("=" + session);
+  // trailing-separator escape the POSIX word does. psmux holds a session whose
+  // name Windows can't use under its bound physical name (native-session-name.ts).
+  const target = escapeFinalSeparator("=" + bindNativeSessionName(session).physical);
   const argv = [...command, ...daemonServerArgs, "attach", "-t", target];
   // PowerShell 5's native call operator alters embedded quotes and drops empty
   // words even after shell parsing preserved them. Use the established native

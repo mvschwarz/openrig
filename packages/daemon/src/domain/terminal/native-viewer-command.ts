@@ -2,7 +2,6 @@ import { windowsPowerShell } from "../windows-executables.js";
 import path from "node:path";
 import { powershellQuote, renderWindowsLaunchArgv } from "../../adapters/windows-launch.js";
 import { windowsArguments } from "../../adapters/windows-argv.js";
-import { isWindowsTileAttachArgv } from "./windows-tile-attach.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { randomUUID } from "node:crypto";
 import { createPrivateTextFile } from "../private-text-file.js";
@@ -13,15 +12,13 @@ export function nativeViewerCommand(argv: readonly string[], shell: string, stag
   if (!argv.length || argv.some(v => v.includes("\0"))) throw new Error("Invalid viewer argv");
   const kind = path.win32.basename(shell).toLowerCase().replace(/\.exe$/, "");
   if (["powershell", "pwsh", "cmd"].includes(kind)) {
-    const canonical = isWindowsTileAttachArgv(argv);
     const script = renderWindowsLaunchArgv(argv, {}, { beforeStart: "$openrigStart.WorkingDirectory = (Get-Location).ProviderPath" });
     if (kind !== "cmd") {
-      if (canonical) return "& " + argv.map(powershellQuote).join(" ");
       return "& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('"
         + Buffer.from(script, "utf16le").toString("base64") + "'))))";
     }
     // Keep data out of cmd's percent/delayed expansion and operator parser.
-    const launch = canonical ? argv : [windowsPowerShell(),
+    const launch = [windowsPowerShell(),
       "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script + "\nexit $global:LASTEXITCODE", "utf16le").toString("base64")];
     if (/[\"%!\r\n]/.test(launch[0]!)) throw new Error("Viewer executable cannot be represented safely by cmd");
     const command = windowsArguments(launch);

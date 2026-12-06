@@ -4,7 +4,7 @@ import { hostname, networkInterfaces } from "node:os";
 import path from "node:path";
 import type { DaemonClient } from "./client.js";
 import { tmuxServerStartCommand } from "@openrig/daemon/tmux-server-start";
-import { bindNativeSessionName, windowsTileAttachArgv } from "@openrig/daemon/windows-launch";
+import { bindNativeSessionName } from "@openrig/daemon/windows-launch";
 
 export interface TmuxAttachment {
   session: string;
@@ -105,9 +105,9 @@ export function attachTmux(target: TmuxAttachment): Promise<number> {
     for (const key of Object.keys(env)) {
       if (["TMUX", "TMUX_PANE"].includes(process.platform === "win32" ? key.toUpperCase() : key)) delete env[key];
     }
-    const argv = process.platform === "win32" && bindNativeSessionName(target.session).marker
-      ? windowsTileAttachArgv(command[0]!, [...command.slice(1), ...server], target.session, target.readOnly ?? false, 30, true)
-      : [...command, ...server, "attach-session", ...(target.readOnly ? ["-r"] : []), "-t", `=${target.session}`];
+    // psmux holds a session whose name Windows can't use under its bound physical name (native-session-name.ts).
+    const session = process.platform === "win32" ? bindNativeSessionName(target.session).physical : target.session;
+    const argv = [...command, ...server, "attach-session", ...(target.readOnly ? ["-r"] : []), "-t", `=${session}`];
     const start = process.platform === "win32" ? { file: argv[0]!, args: argv.slice(1) } : tmuxServerStartCommand(argv[0]!, argv.slice(1));
     const child = spawn(start.file, start.args,
       { stdio: "inherit", env, windowsHide: true });
