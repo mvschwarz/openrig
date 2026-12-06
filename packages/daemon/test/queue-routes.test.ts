@@ -1656,6 +1656,24 @@ describe("queue routes", () => {
       });
     });
 
+    it.each(["claim", "update"])("keeps the note window when the holder resumes a blocked item by %s", async (resume) => {
+      const row = await create();
+      const id = row.qitemId;
+      queueRepo.claim({ qitemId: id, destinationSession: "b@r" });
+      expect((await update(id, "a@r", { transitionNote: "first note" })).status).toBe(200);
+      expect((await update(id, "b@r", { state: "blocked", blockedOn: "external:approval" })).status).toBe(200);
+      expect((await update(id, "c@r", { transitionNote: "second note" })).status).toBe(200);
+      expect((await show(id)).notesSinceClaim).toMatchObject({ count: 2 });
+      const res = resume === "claim"
+        ? await app.request(`/api/queue/${id}/claim`, {
+          method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "b@r" },
+          body: JSON.stringify({ destinationSession: "b@r" }),
+        })
+        : await update(id, "b@r", { state: "in-progress" });
+      expect(res.status).toBe(200);
+      expect(await show(id)).toMatchObject({ state: "in-progress", notesSinceClaim: { count: 2, latest: { excerpt: "second note" } } });
+    });
+
     it("uses the new claim after unclaim and omits the summary on close", async () => {
       const row = await create();
       queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });

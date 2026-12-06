@@ -57,6 +57,8 @@ Don't copy credentials into a project to get around them.
 > - **Starting OpenRig, for the coding agent you use** (paths are the usual defaults):
 >   - Codex: hooks, workspace trust and team-selected config fragments (including MCP) in the selected
 >     `CODEX_HOME/config.toml`, default `~/.codex/config.toml`. These affect other Codex sessions using that home.
+>     OpenRig's activity hooks go in `hooks.json` beside it instead when that file exists, unless your own hooks are
+>     only in `config.toml`; when that changes they move, keeping any you turned off and their trust.
 >     Activity hooks use a daemon-owned relay copy under `OPENRIG_HOME/runtime/assets/`. Existing hooks migrate
 >     once to that stable path; moving the same OpenRig version to another Node installation then leaves hook
 >     commands and trust records unchanged. The daemon refreshes the copy from its own shipped relay at startup.
@@ -404,12 +406,16 @@ While the kernel's other seats are running, `rig up kernel --existing` refuses
 (it restores only a kernel with no live session), so start one stopped seat with
 `rig launch kernel <logical id>` (`--plan` first). It restores that seat from the
 kernel snapshot that restore ranks first: the newest usable automatic one (taken
-before `rig down`, on the periodic schedule, or at a runtime switch), even when a
-manual one is newer, and otherwise the newest usable one. `--plan` names the
-snapshot it picked and any newer usable one, and `--snapshot-id <id>` picks one
-yourself. Under the default restore policy, which the kernel's seats keep, it
-resumes the seat's saved conversation; a seat it can't resume is reported as
-waiting for a decision, not as started.
+before `rig down`, on the periodic schedule, at a runtime switch, at a fresh launch
+or at a handover), even when a manual one is newer, and otherwise the newest usable
+one. `--plan` names the snapshot it picked and any newer usable one, but not the
+conversation the launch will resume. Under the default restore policy, which the
+kernel's seats keep, it resumes the seat's saved conversation, or the seat's current
+conversation when that snapshot predates it: the result names the one it followed
+(`followedCurrentSession`) and warns that the snapshot is older. A seat whose current
+conversation has no recorded id, or that it can't resume, is reported as waiting for
+a decision, not as started. `--snapshot-id <id>` picks a snapshot yourself, and the
+launch then resumes that snapshot's conversation, not a newer current one.
 `rig seat launch <seat> --fresh --reason "…"` instead starts a new conversation
 with no continuity source: use it only when you want a fresh occupant, since the
 seat's earlier conversation isn't carried.
@@ -918,8 +924,10 @@ rig seat set-runtime dev-review@starter --runtime claude-code --reason "Codex li
 
 The dry run shows the target's settings and where each comes from (an explicit
 option, the seat's agent spec for the target runtime, or the runtime's own
-default), what is cleared, and the costs below. Nothing changes until you run it
-without `--dry-run`.
+default), what is cleared, and the costs below. For a switch to Claude Code it also
+checks, by reading `claude --help`, that the installed Claude Code offers the selected
+permission mode, and names a blocker when it doesn't or can't tell; the real switch
+checks again before it launches. Nothing changes until you run it without `--dry-run`.
 
 Use `--runtime pi` to move a Claude Code or Codex seat to Pi; use `--runtime
 claude-code` or `--runtime codex` to move back. Pi uses a fresh managed state
@@ -1184,7 +1192,8 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   listener is up, it writes `daemon.json`, as `rig daemon start` does for the
   daemon it starts. So `rig status`, `rig daemon stop` and `rig crash-cart` read a
   supervised daemon as they read any other. After a clean stop, it removes that
-  record if it still matches its own publication. After a failed shutdown the
+  record if it still matches its own publication. A stop whose terminal-view cleanup
+  fails reports `failed`, not a clean stop, and writes no clean mark. After a failed shutdown the
   record stays, as `rig daemon stop` keeps it, so `rig status` still reads it.
 - **Don't also run `rig daemon start` against a supervised daemon.** While the
   supervised daemon runs, `rig daemon start` stops with `Daemon already running`.
@@ -1195,7 +1204,8 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   any other way (`rig daemon start` in a terminal, or `rig up`, `rig start` or
   `rig context` starting one) gets that shell's environment, bearer tokens
   included, not the unit's. `rig daemon status` says which bearer checks the
-  running daemon started with.
+  running daemon started with, the addresses it listens on, and whether one is
+  exposed without a bearer check or on a public address.
 - **Give the daemon its environment in the unit.** As the entry, it reads
   `OPENRIG_HOME`, `OPENRIG_PORT` (default 7433) and `OPENRIG_DB` (default
   `$OPENRIG_HOME/openrig.sqlite`) from its environment, not `daemon.port` or

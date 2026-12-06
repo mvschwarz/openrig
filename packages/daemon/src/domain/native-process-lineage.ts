@@ -907,7 +907,7 @@ export function subtreeNamesClaudeExecutable(rows: NativeProcessRow[], panePid: 
   return false;
 }
 
-/** Why `selectNativeProcess` rejects a snapshot, in the same order it checks. Used only to word a failed check;
+/** Why `selectNativeProcess` rejects a snapshot, in the same order it checks. Used to word failed checks and distinguish positive contradictions from missing proof;
  *  a test pins `kind: "passes"` to `selectNativeProcess` returning a process, so the two cannot drift apart. */
 export type NativeRejection =
   | { kind: "passes" }
@@ -956,6 +956,44 @@ export function explainNativeRejection(rows: NativeProcessRow[], panePid: number
     if (typeof named === "string") return { kind: "other_conversation", conversation: named };
   }
   return { kind: "passes" };
+}
+
+/** Positive contrary evidence from the snapshot identity proof reads. Missing, unreadable or ambiguous
+ * evidence is not a contradiction. Reuse the conversation selector and idle-shell proof, without another census. */
+export function nativeProcessContradicts(rows: NativeProcessRow[], panePid: number, runtime: NativeRuntime,
+  expectedToken?: string | null, rotation?: ClaudeResumeRotation | null, includeIdleShell = true): boolean {
+  if (includeIdleShell && idleShellRoot(rows, panePid)) return true;
+  // A shell label may wrap the other runtime. Use the same foreground selectors;
+  // an opaque Codex argv or multiple candidates cannot prove that replacement.
+  if (nativeProcessCandidates(rows, panePid, runtime).length === 0) {
+    if (runtime === "codex") {
+      if (nativeProcessCandidates(rows, panePid, "claude-code").length === 1) return true;
+    } else if (selectNativeProcess(rows, panePid, undefined, false, "codex", undefined, undefined, undefined, true)) return true;
+  }
+  if (typeof expectedToken !== "string" || !expectedToken.trim()) return false;
+  const rejected = explainNativeRejection(rows, panePid, runtime, expectedToken, false, rotation);
+  return rejected.kind === "other_conversation" || rejected.kind === "conflicting_conversations"
+    || rejected.kind === "rotation_process_mismatch";
+}
+
+/** Positive process replacement from an existing readable sample, even when its
+ * conversation proof fails. Missing fields or a merely idle shell prove no change. */
+export function nativeProcessIdentityChanged(previous: NativeProcessObservation, rows: NativeProcessRow[], panePid: number,
+  runtime: NativeRuntime, selectedExecutable?: string, scriptLaunch?: boolean): boolean {
+  if (panePid !== previous.panePid) return true;
+  if (new Set(rows.map(row => row.pid)).size !== rows.length) return false;
+  const root = rows.find(row => row.pid === panePid);
+  if (previous.paneStartedAt && root?.startedAt && previous.paneStartedAt !== root.startedAt) return true;
+  const prior = rows.find(row => row.pid === previous.process.pid);
+  if (previous.process.startedAt && prior?.startedAt && previous.process.startedAt !== prior.startedAt) return true;
+  // A still-present foreground process with unreadable proof may hide a parent
+  // that the generic selector no longer recognises. Do not promote its child.
+  if (prior && prior.state !== "Z" && (!root?.tpgid || prior.pgid === undefined || prior.pgid === root.tpgid)) return false;
+  const candidates = runtime === "claude-code" ? nativeProcessCandidates(rows, panePid, runtime, selectedExecutable, scriptLaunch) : [];
+  const current = runtime === "codex"
+    ? selectNativeProcess(rows, panePid, undefined, false, "codex", undefined, undefined, undefined, true)
+    : candidates.length === 1 ? candidates[0]! : null;
+  return current !== null && current.process.pid !== previous.process.pid;
 }
 
 async function observeNativePaneProcess(input: {

@@ -19,6 +19,8 @@ import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { createContinuityCutoverBaton } from "../src/domain/continuity-policy-materializer.js";
+import { makeContextUsageThresholdPolicy } from "../src/domain/policies/context-usage-threshold.js";
+import type { Policy } from "../src/domain/policies/types.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { WatchdogPolicyEngine, parseWatchdogSpec } from "../src/domain/watchdog-policy-engine.js";
@@ -74,7 +76,7 @@ describe("context-usage-threshold watchdog", () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  function engine() {
+  function engine(...additionalPolicies: Policy[]) {
     return new WatchdogPolicyEngine({
       jobsRepo: repo,
       historyLog: history,
@@ -84,6 +86,7 @@ describe("context-usage-threshold watchdog", () => {
         return { status: "ok" as const };
       },
       resolveTargetGeneration: () => generation,
+      additionalPolicies,
     });
   }
 
@@ -111,8 +114,8 @@ describe("context-usage-threshold watchdog", () => {
     });
   }
 
-  it("registers a generated birth-race as pending, then binds visibly with a durable receipt", async () => {
-    const job = repo.register({
+  function registerGenerated(watchedFilePath: string | null = null) {
+    return repo.register({
       policy: "context-usage-threshold",
       specYaml:
         "policy: context-usage-threshold\n" +
@@ -123,9 +126,13 @@ describe("context-usage-threshold watchdog", () => {
       targetSession: "target@rig",
       intervalSeconds: 60,
       registeredBySession: "daemon@kernel",
-      watchedFilePath: null,
+      watchedFilePath,
       thresholdBytes: 8,
     });
+  }
+
+  it("registers a generated birth-race as pending, then binds visibly with a durable receipt", async () => {
+    const job = registerGenerated();
 
     expect(job).toMatchObject({
       state: "active",
@@ -168,6 +175,48 @@ describe("context-usage-threshold watchdog", () => {
         }),
       }),
     ]));
+  });
+
+  it("keeps a generated watch active while its reported transcript is absent, then follows a new path in the same generation", async () => {
+    const missing = join(tmp, "not-yet-written.jsonl");
+    const job = registerGenerated(missing);
+    db.prepare(
+      `INSERT INTO context_usage
+        (node_id, session_id, session_name, availability, transcript_path, sampled_at)
+       VALUES ('node-1', 'native-session-1', 'target@rig', 'known', ?, '2026-08-28T09:00:01.000Z')`,
+    ).run(missing);
+
+    const pending = await engine().evaluate(job);
+    expect(pending.outcome).toMatchObject({ action: "skip", reason: "current_generation_transcript_pending" });
+    expect(repo.getByIdOrThrow(job.jobId).state).toBe("active");
+    expect(deliveries).toEqual([]);
+
+    db.prepare("UPDATE context_usage SET transcript_path = ? WHERE node_id = 'node-1'").run(transcript);
+    writeFileSync(transcript, "1234567890");
+    const result = await engine().evaluate(repo.getByIdOrThrow(job.jobId));
+    expect(result.outcome.action).toBe("send");
+    expect(repo.getByIdOrThrow(job.jobId)).toMatchObject({ watchedFilePath: transcript, lastFiredGeneration: "gen-1" });
+    expect(deliveries).toHaveLength(1);
+  });
+
+  it("ends a generated watch when its current transcript returns EACCES", async () => {
+    const job = registerGenerated(transcript);
+    db.prepare(
+      `INSERT INTO context_usage
+        (node_id, session_id, session_name, availability, transcript_path, sampled_at)
+       VALUES ('node-1', 'native-session-1', 'target@rig', 'known', ?, '2026-08-28T09:00:01.000Z')`,
+    ).run(transcript);
+    const policy = makeContextUsageThresholdPolicy({
+      measure: () => { throw Object.assign(new Error("permission denied"), { code: "EACCES" }); },
+    });
+
+    const result = await engine(policy).evaluate(job);
+    expect(result.outcome).toMatchObject({ action: "terminal", reason: "watched_file_unresolved" });
+    expect(repo.getByIdOrThrow(job.jobId)).toMatchObject({
+      state: "terminal",
+      terminalReason: "watched_file_unresolved",
+    });
+    expect(deliveries).toEqual([]);
   });
 
   it("keeps the wrong seat silent, fires once with reason, and survives an engine restart", async () => {

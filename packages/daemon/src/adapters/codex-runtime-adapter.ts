@@ -51,6 +51,7 @@ import { shellQuote } from "./shell-quote.js";
 import { readOwnedCodexRecord, writeOwnedCodexRecord } from "../domain/codex-owned-plugin-trust.js";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/resource-directory-name.js";
 import { execRuntimeProbe } from "./runtime-probe-exec.js";
+import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import {
@@ -85,6 +86,20 @@ export const defaultCodexCli: CodexCliRunner = async (args, env) => {
     });
   } finally { job?.dispose(); }
 };
+
+/** The environment for the Codex CLI child OpenRig runs itself (plugin marketplace/add): the daemon's own
+ *  credentials — bearer, activity-hook, relay and Slack tokens — have no business reaching it. Codex's own
+ *  config is located through CODEX_HOME, and a launch PATH override still wins. */
+export function codexPluginChildEnv(
+  base: Record<string, string | undefined>,
+  opts: { codexHome: string; launchPath?: string | null },
+): NodeJS.ProcessEnv {
+  return {
+    ...withoutTmuxCredentialEnv(base),
+    CODEX_HOME: opts.codexHome,
+    ...(opts.launchPath ? { PATH: opts.launchPath } : {}),
+  };
+}
 
 // Codex's hook trust recipe (the key and hash Codex records for a trusted hook), kept in one script.
 const codexHookTrust = createRequire(import.meta.url)("../../assets/plugins/openrig-core/hooks/scripts/codex-hook-trust.cjs") as {
@@ -731,7 +746,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       this.fs.mkdirp(nodePath.dirname(manifestPath));
       this.fs.writeFile(manifestPath, manifest);
     }
-    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome, ...(this.launchPath !== undefined ? { PATH: this.launchPath } : {}) };
+    const env: NodeJS.ProcessEnv = codexPluginChildEnv(process.env, { codexHome, launchPath: this.launchPath });
     // Codex's own install writes the config too. Only what it wrote under OpenRig's marketplace and plugin is OpenRig's change:
     // another Codex session using this home may write the file meanwhile.
     const installConfig = this.resolveCodexConfigPath(home);

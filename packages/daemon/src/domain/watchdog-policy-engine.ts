@@ -10,6 +10,7 @@ import { contextUsageThresholdPolicy } from "./policies/context-usage-threshold.
 import { PARK_WAKE_GUIDANCE, parkContinuationPreview, withContinuationPreview } from "./park-wake-text.js";
 import { isRefusedInteractive } from "./policies/parked-owner-consumer.js";
 import {
+  isGeneratedContinuityWatch,
   WatchdogJobsError,
   type WatchdogJob,
   type WatchdogJobsRepository,
@@ -485,14 +486,17 @@ export class WatchdogPolicyEngine {
     const namedWatchedFile = typeof parsed.context.watched_file === "string" && parsed.context.watched_file !== ""
       ? parsed.context.watched_file
       : null;
+    const followsContinuityTranscript = isContextUsageThreshold && byteGated && !namedWatchedFile && isGeneratedContinuityWatch(job);
+    const bindingChanged = namedWatchedFile ? watchedFilePath !== namedWatchedFile : job.watchedFileGeneration !== occupantGeneration;
     if (
       isContextUsageThreshold &&
       byteGated &&
       occupantGeneration &&
-      (namedWatchedFile ? watchedFilePath !== namedWatchedFile : job.watchedFileGeneration !== occupantGeneration)
+      (bindingChanged || (followsContinuityTranscript && job.lastFiredGeneration !== occupantGeneration))
     ) {
-      watchedFilePath = namedWatchedFile ?? this.jobsRepo.findTranscriptPath(job.targetSession, occupantGeneration);
-      if (watchedFilePath) {
+      const sampledPath = namedWatchedFile ?? this.jobsRepo.findTranscriptPath(job.targetSession, occupantGeneration);
+      if (sampledPath && (bindingChanged || sampledPath !== watchedFilePath)) {
+        watchedFilePath = sampledPath;
         this.jobsRepo.recordWatchedFileBinding(job.jobId, watchedFilePath, occupantGeneration);
         this.historyLog.record({
           jobId: job.jobId,
@@ -505,7 +509,8 @@ export class WatchdogPolicyEngine {
             watchedFilePath,
           },
         });
-      } else {
+      } else if (!sampledPath && (bindingChanged || !watchedFilePath)) {
+        watchedFilePath = null;
         currentGenerationTranscriptPending = true;
       }
     }
@@ -557,6 +562,7 @@ export class WatchdogPolicyEngine {
       lastFiredCondition: job.lastFiredCondition,
       occupantGeneration,
       currentGenerationTranscriptPending,
+      followsContinuityTranscript,
       occupantGenerationAmbiguous: isContextUsageThreshold && !occupantGeneration
         && (this.targetNameCarried?.(job.targetSession) ?? false),
       requiredReceiptSatisfied,

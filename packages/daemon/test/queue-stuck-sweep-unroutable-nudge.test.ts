@@ -443,7 +443,43 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
     expect(nudgesSent.filter((n) => n.destination === "senderA@ops")).toHaveLength(1);
   });
 
-  it("R6: creates notice once without rewriting count/body and follows tag-identified handoff children", async () => {
+  it("counts both qualifying rows under a one-row cap and notes only changes on the same notice", async () => {
+    seedSeat("ops", "coord.lead", "lead@ops");
+    seedSeat("ops", "work.parked", "parked@ops", { running: false, bound: false });
+
+    const now = new Date();
+    const older = await createNoNudge("lead@ops", "parked@ops", "First task", 120, now);
+    const newer = await createNoNudge("lead@ops", "parked@ops", "Second task", 5, now);
+    const opts = { now, maxRowsPerPass: 1 };
+
+    await sweep(opts);
+    const [notice] = unroutableNotices();
+    expect(notice?.body).toContain("1 unclaimed row from lead@ops to parked@ops");
+
+    const countNotes = () => db.prepare(
+      "SELECT transition_note FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'stuck-sweep count:%' ORDER BY transition_id",
+    ).pluck().all(notice!.qitemId);
+
+    await ageRow(newer.qitemId, 90, now);
+    const firstCappedPass = await sweep(opts);
+    expect(firstCappedPass.deferredCount).toBe(1);
+    expect(countNotes()).toEqual(["stuck-sweep count: 2 unclaimed rows from lead@ops to parked@ops"]);
+    const secondCappedPass = await sweep(opts);
+    expect(secondCappedPass.deferredCount).toBe(1);
+    expect(unroutableNotices().map((row) => row.qitemId)).toEqual([notice!.qitemId]);
+    expect(countNotes()).toEqual(["stuck-sweep count: 2 unclaimed rows from lead@ops to parked@ops"]);
+
+    await sweep(opts);
+    expect(countNotes()).toHaveLength(1);
+    queue.update({ qitemId: older.qitemId, actorSession: "lead@ops", state: "canceled" });
+    await sweep(opts);
+    expect(countNotes()).toEqual([
+      "stuck-sweep count: 2 unclaimed rows from lead@ops to parked@ops",
+      "stuck-sweep count: 1 unclaimed row from lead@ops to parked@ops",
+    ]);
+  });
+
+  it("R6: creates notice once without rewriting the summary or body and follows tag-identified handoff children", async () => {
     seedSeat("ops", "coord.lead", "lead@ops");
     seedSeat("ops", "coord.helper", "helper@ops");
     seedSeat("ops", "work.parked", "parked@ops", { running: false, bound: false });
@@ -456,7 +492,7 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
     const initialSummary = notice!.summary;
     expect(initialBody).toContain("1 unclaimed row from lead@ops to parked@ops");
 
-    // Additional qualifying row arrives -> notice is NOT rewritten and count stays "1 unclaimed row".
+    // An additional qualifying row updates the count through a note.
     const r2 = await createNoNudge("lead@ops", "parked@ops", "Second task", 90, now, "Second summary");
     await sweep({ now });
     const afterAdd = queue.getByIdOrThrow(notice!.qitemId);

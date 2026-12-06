@@ -63,7 +63,8 @@ The daemon reads these two bearer-token settings from its environment at start:
 - **`OPENRIG_AUTH_BEARER_TOKEN`** checks Mission Control's write routes (`POST /api/mission-control/action` and
   `/notifications/test`), the `/api/hosts` writes (`add`, `update`, `remove`, `pair`, `pair-decision`) and `GET /api/hosts/pair/<pairId>`, the `/api/rig-mode`
   binding writes, every `POST /api/queue-transfer` route, the `/api/network` writes (`POST /bindings`,
-  `POST /installations`, `PATCH /bindings/<id>` and `POST /bindings/<id>/credential`, `/disconnect` and `/requests`;
+  `POST /installations`, `POST /installations/<id>/unenroll`, `PATCH /bindings/<id>` and `POST /bindings/<id>/credential`,
+  `/disconnect` and `/requests`;
   `GET /bindings` checks no bearer token), `POST /api/apps/v1/credentials` and `DELETE /api/apps/v1/credentials/<id>`, and
   `POST /api/gateway/slack/forwarded`, a shared Slack app's relay. The other `/api/apps/v1` routes take a Core app
   credential instead; see [Core app](core-app.md). `rig host pair` hands this token to the paired machine, so a daemon
@@ -368,7 +369,8 @@ With `needs-me.read` supported:
   footer. `episode` names the park an answer belongs to, or is null. `recordedIdentity` is the identity provenance
   recorded when the answer row was created. An answer row's own read has `replyTo`, the request it answers. A partial
   set of choices stays on the request's `humanAnswers` until the whole set is returned. A runner's permission request
-  or a host pairing request is answered in place, with no answer row. `answersFrom: "this-daemon"` says where they were
+  or a host pairing request that no receiving agent owns is answered in place, with no answer row. A pairing request a
+  receiving agent owns gets the person's answer back as an ordinary reply to that agent, which then decides. `answersFrom: "this-daemon"` says where they were
   read: an answer another host holds isn't among them, so an empty list isn't proof that nobody answered.
 
 ### A companion app that shows a person what needs them and answers as them
@@ -574,6 +576,19 @@ Detail reads remain separate; clients need not fetch every body just to label co
   - **The seat's reply:** read `GET /api/transcripts/<session>/tail?host=<id>`, which the read-through passes to that
     machine.
   - Without `host`, or with one naming this machine, both routes work as before.
+  - **Its terminal:** the terminal websocket takes `?host=<id>` too (`/api/terminal/<session>?host=<id>`) for a machine
+    registered over http. This daemon presents its registry credential for that machine; the client never connects to
+    the machine or sees the credential. `GET /api/hosts` says for each machine whether a client should offer its
+    terminals from here (`terminal`): it's false only when that machine refused the credential or this daemon's entry or
+    credential for it can't be used. `terminalReason` says why whenever the check couldn't confirm an open, so it can
+    appear beside `true` when the machine didn't answer in time, since an open still tries. A refused open closes with
+    its reason: `4404` unknown host, `4409`
+    registered over ssh only, `4400` an unusable registry entry, `4401` no usable credential here, `4403` the machine
+    refused the credential, `4503` no usable answer (a retry may help). `rig terminal` and the TUI don't open these.
+  - **A reply line it can't route:** a message from another machine ends with a reply command written there. When
+    this machine's registry has no route for it, only that line becomes `↩ No reply route from this machine yet: …`,
+    naming the `rig host add` and `rig host doctor` setup that adds one; the message is delivered as before. It reads
+    configuration only, not whether the other machine is up.
 - **`POST /api/scope/approve`** is what `rig scope slice approve` and `rig scope mission approve` call. The body
   takes `scopeTier` (`slice` or `mission`), `scopePath`, and optionally `approvalScope` (`spec` or `delivery`, the
   default), `missionsRoot`, `onBehalfOf`, `reApprove`, `reason` and `lockedArtifacts`. The approver is the

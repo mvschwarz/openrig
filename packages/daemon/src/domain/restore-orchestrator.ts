@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { folderPresent, insideMissingFolder } from "./cwd-resolution.js";
-import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, ensureSeatSkillPlugin, followSeatSkills, hasFollowingSeatSkills, hasSeatSkillRecords, rehydrateSeatSkills, seatSkillPaths, seatSkillPathsForNode, seatCatalogKeptNote, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillRehydration, type SeatSkillSelection, writeSeatSkillRouter, seatRouterKeptNote } from "./seat-skill-storage.js";
+import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, ensureSeatSkillPlugin, followSeatSkills, hasFollowingSeatSkills, hasSeatSkillRecords, rehydrateSeatSkills, seatSkillPaths, seatSkillPathsForNode, seatCatalogKeptNote, seatSkillRejectionNotes, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillRehydration, type SeatSkillSelection, writeSeatSkillRouter, seatRouterKeptNote } from "./seat-skill-storage.js";
 import type Database from "better-sqlite3";
 import { NativePermissionStore } from "./native-permission-store.js";
 import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
@@ -315,6 +315,8 @@ export interface RestoreOrchestratorDeps {
     error?: string;
     warnings?: string[];
     processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
+    /** #4475: startup's own final seat-catalog scan ran in this launch, so its rejection notes are in `warnings`. */
+    seatCatalogScanned?: true;
   }>;
   /** Return whether a persisted fresh launch can be attempted without discarding the current pane. */
   freshLaunchAvailable?: (rigId: string, nodeId: string) => boolean;
@@ -345,6 +347,13 @@ export interface RestoreOrchestratorDeps {
 function checkpointFileName(sessionName: string): string {
   const digest = createHash("sha256").update(sessionName).digest("hex").slice(0, 8);
   return `.rigged-checkpoint-${sessionName.replace(/[^A-Za-z0-9._@-]/g, "-")}-${digest}.md`;
+}
+
+/** #4475 r2: startup's own final catalog scan ran and named each file once, so the early scan's notes, exactly as added
+ *  to `warnings`, go. When it didn't run, they stand. */
+function dropEarlyCatalogRejections(warnings: string[] | undefined, early: string[] | undefined, scanned: boolean | undefined): void {
+  if (!scanned || !early?.length || !warnings) return;
+  for (const note of early) { const at = warnings.indexOf(note); if (at >= 0) warnings.splice(at, 1); }
 }
 
 export class RestoreOrchestrator {
@@ -1519,6 +1528,8 @@ export class RestoreOrchestrator {
     warnings?: string[],
     preserveStoppedCurrent = false,
   ): Promise<RestoreNodeResult> {
+    // #4475 r2: the early catalog scan's rejection notes, exactly as added to `warnings`.
+    let earlyRejections: string[] = [];
     // `--cwd`: the seat launches, resumes and gets its guidance and checkpoint in the given directory, for this run only.
     if (opts?.cwdOverride) entry = { ...entry, node: { ...entry.node, cwd: opts.cwdOverride } };
     // Compare against the live logical target without changing saved post-launch inputs.
@@ -1920,6 +1931,10 @@ export class RestoreOrchestrator {
         if (node.runtime === "codex") {
           try {
             const catalog = writeSeatSkillCatalog(seatSkills);
+            // A file the scan can't index is named here, for a restore that never reaches startup's own catalog write
+            // (a legacy resume, an early failure). When that write runs, its notes replace these (#4475 r2).
+            earlyRejections = seatSkillRejectionNotes(catalog).map((note) => `Restore: ${note}`);
+            warnings?.push(...earlyRejections);
             if (catalog.kept) warnings?.push(`Restore: ${seatCatalogKeptNote(catalog)}; the updated catalog was not sent`);
             else if (followsSources) restoredSkillCatalog = catalog.path;
           } catch (error) {
@@ -2002,7 +2017,7 @@ export class RestoreOrchestrator {
     // A fresh replacement refused for a shutdown undoes its own shells, and says how here.
     const shutdownRollback: { outcome?: ShutdownRollback } = {};
     const restored = await this.postLaunchRestore(entry, rigId, data, launchResult.sessionName, launchResult,
-      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation,
+      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation, ...(earlyRejections.length ? { earlyCatalogRejections: earlyRejections } : {}),
         ...(beforeNativeDispatch ? { beforeNativeDispatch, shutdownRollback } : {}) }, warnings, priorState, seatRehydration, resumeSession,
       activityHookGaps, restoredSkillCatalog);
     if (refusedBeforeNative) {
@@ -2392,7 +2407,9 @@ export class RestoreOrchestrator {
       onSessionLaunched?: (nodeId: string, sessionId: string) => void;
       /** #2940: set by a fresh replacement refused for a shutdown, which undoes its own shells (the provisional one it
        *  retired and its replacement's), so the caller doesn't stop the retired shell again. */
-      shutdownRollback?: { outcome?: ShutdownRollback } },
+      shutdownRollback?: { outcome?: ShutdownRollback };
+      /** #4475 r2: the early catalog scan's rejection notes, exactly as added to `warnings`. */
+      earlyCatalogRejections?: string[] },
     warnings?: string[],
     priorState?: { binding: import("./types.js").Binding | null; sessions: PriorSession[] },
     seatRehydration?: SeatSkillRehydration,
@@ -2913,6 +2930,8 @@ export class RestoreOrchestrator {
                 onSessionLaunched?.(launchResult.session.nodeId, sessionId);
               } } : {}) });
           if (fresh.warnings?.length) warnings?.push(...fresh.warnings);
+          // The delegated launch ran its own startup, whose final scan's notes are in its warnings.
+          dropEarlyCatalogRejections(warnings, opts?.earlyCatalogRejections, fresh.seatCatalogScanned);
           // The replacement's own outcome, also when it applied the limit (no notice): the retired provisional shell's
           // notice no longer describes the seat (the key is set either way, so the caller doesn't fall back to it).
           const limits = { processLimits: fresh.processLimits };
@@ -3087,6 +3106,7 @@ export class RestoreOrchestrator {
               ...(beforeNative ? { beforeNativeLaunch: () => beforeNative(launchResult.session.id, launchResult.binding.id) } : {}),
             });
             warnings?.push(...(startupResult.warnings ?? []));
+            dropEarlyCatalogRejections(warnings, opts?.earlyCatalogRejections, startupResult.seatCatalogScanned);
             // #3039: the blocks the resumed launch actually sent, by the adapter's own record, are the ones the check after the
             // launch doesn't look for in the repository file.
             const carriedIds = new Set((launchGuidance ?? []).map((f) => f.path));

@@ -116,7 +116,7 @@ describe("account deletion (members scope)", () => {
     for (const id of ["q-done", "q-open"]) {
       expect(exists(id)).toBe(false);
       expect(all).not.toContain(`secret-${id}`);
-      expect(marker(id)).toEqual({ qitem_id: id, erased_at: NOW, reason: "account-deletion", origin_host_id: null });
+      expect(marker(id)).toEqual({ qitem_id: id, erased_at: NOW, reason: "account-deletion", origin_host_id: null, record_kind: "queue-row" });
     }
     expect(all).not.toContain("secret-loose");
     // The mixed row and its copies stay, and so does the cross-account entry; nothing else was touched.
@@ -302,6 +302,40 @@ describe("POST /api/queue/erase", () => {
     expect([exists("p-kept"), exists("p-gone")]).toEqual([true, false]);
     const bad = await post(app(), { ids: [{ qitemId: "p-kept", batch: 7 }] });
     expect([bad.status, ((await bad.json()) as { error: string }).error]).toEqual([400, "erase_ids_invalid"]);
+  });
+
+  it.each([
+    ["missing", {}],
+    ["unrecognized", { markerKind: "future-kind" }],
+  ])("replays a committed deletion when the marker kind is %s", async (_kind, fields) => {
+    const qitemId = "p-restored";
+    await row(qitemId, A, B, [{ state: "done", daysAgo: 2 }]);
+    const res = await post(app(), { apply: true, ids: [
+      { qitemId, action: "delete", record: "queue-row", batch: "b-committed", originHostId: "ledger-origin", ...fields },
+      { batch: "b-committed", committed: true },
+    ] });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ applied: true, complete: true, qitems: [{ qitemId, action: "delete" }] });
+    expect(exists(qitemId)).toBe(false);
+    expect(db.prepare("SELECT origin_host_id, record_kind FROM queue_erased_ids WHERE qitem_id = ?").get(qitemId))
+      .toEqual({ origin_host_id: "ledger-origin", record_kind: null });
+  });
+
+  it.each([
+    ["missing", {}],
+    ["unrecognized", { markerKind: "future-kind" }],
+  ])("erases a row outside ledger replay when the marker kind is %s", async (_kind, fields) => {
+    const qitemId = "p-erased";
+    await row(qitemId, A, B, [{ state: "done", daysAgo: 2 }]);
+    const res = await post(app(), { apply: true, ids: [
+      { qitemId, action: "delete", record: "queue-row", ...fields },
+    ] });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ applied: true, complete: true, qitems: [{ qitemId, action: "delete" }] });
+    expect(exists(qitemId)).toBe(false);
+    expect(marker(qitemId)).toMatchObject({ qitem_id: qitemId, origin_host_id: null, record_kind: "queue-row" });
   });
 
   it("routine reads this daemon's own windows", async () => {
@@ -815,7 +849,7 @@ describe("round 1 controls: the account rig after removal, and a restore across 
     db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = 'l-row'").run(ago(40));
     await eraseQueue(db, { scope: { kind: "routine", contentDays: 30, metadataDays: 0 }, apply: true, nowIso: NOW, ledgerPath });
     const lines = readFileSync(ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { qitemId: string; action: "scrub"; batch: string });
-    expect(lines).toEqual([{ qitemId: "l-row", action: "scrub", record: "queue-row", originHostId: null, reason: "retention-content", erasedAt: NOW, batch: expect.any(String) },
+    expect(lines).toEqual([{ qitemId: "l-row", action: "scrub", record: "queue-row", originHostId: null, markerKind: "queue-row", reason: "retention-content", erasedAt: NOW, batch: expect.any(String) },
       { batch: lines[0].batch, committed: true, at: NOW }]);
     db.close();
     open(new Database(backup));

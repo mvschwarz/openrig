@@ -716,7 +716,7 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
 
 // A handover successor is a respawned pane in the seat's tmux session. This runs the real SeatHandoverService on an
 // isolated tmux server (a per-run -L socket, torn down by session name, never kill-server) and reads what each
-// successor pane's shell has in its environment.
+// successor pane's shell has in its environment, at the moment a real harness would be typed into it.
 describe("handover successor, on a real tmux server", () => {
   const pexec = promisify(execFile);
   const SOCK = `openrig-coreplug-${process.pid}`;
@@ -741,9 +741,8 @@ describe("handover successor, on a real tmux server", () => {
     rmSync(scratch, { recursive: true, force: true });
   });
 
-  async function paneEnviron(seat: string, tag: string): Promise<Record<string, string>> {
+  async function paneEnviron(pane: string, tag: string): Promise<Record<string, string>> {
     const file = join(scratch, `${tag}.env`);
-    const pane = (await tmux(`list-panes -t ${q(seat)} -F '#{pane_id}'`)).trim();
     await tmux(`send-keys -t ${q(pane)} -l -- ${q(`env > ${q(file)}.part && mv ${q(file)}.part ${q(file)}`)}`);
     await tmux(`send-keys -t ${q(pane)} Enter`);
     // A successor pane's new shell can take seconds to start on a loaded runner: 5 s wasn't enough on macOS CI, where the
@@ -751,7 +750,7 @@ describe("handover successor, on a real tmux server", () => {
     for (let i = 0; i < 200 && !existsSync(file); i++) await sleep(100);
     if (!existsSync(file)) {
       const screen = await tmux(`capture-pane -p -t ${q(pane)}`).catch((error: unknown) => `(capture failed: ${String(error)})`);
-      throw new Error(`pane ${pane} of ${seat} didn't write its environment within 20 s; it shows:\n${screen}`);
+      throw new Error(`pane ${pane} (${tag}) didn't write its environment within 20 s; it shows:\n${screen}`);
     }
     const out: Record<string, string> = {};
     for (const line of readFileSync(file, "utf8").split("\n")) {
@@ -786,9 +785,16 @@ describe("handover successor, on a real tmux server", () => {
       sessionRegistry.updateStartupStatus(sessionRegistry.getSessionsForRig(rig.id)[0]!.id, "ready", new Date("2026-08-07T09:00:00Z").toISOString());
       // `rig seat set-cwd`: the seat's next launch, here its successor, starts in the new folder.
       if (movedTo) { mkdirSync(movedTo, { recursive: true }); expect(rigRepo.setNodeCwd(node.id, movedTo, scratch)).toBe(true); }
+      // The successor's environment is read where a real harness is launched, before the restore packet is typed. That
+      // packet carries the predecessor's screen, here the shell's login banner, and the successor's shell would run its
+      // lines as commands: on a system whose banner names commands such as `brew`, they consumed the keys typed after it.
+      let successor: Record<string, string> | undefined;
       const runtime = {
         runtime: "claude-code",
-        async launchHarness() { return { ok: true, resumeToken: "tok", resumeType: "claude_id" }; },
+        async launchHarness(binding: { tmuxSession: string | null; tmuxPane: string | null }) {
+          successor = await paneEnviron(binding.tmuxPane ?? binding.tmuxSession!, rigName);
+          return { ok: true, resumeToken: "tok", resumeType: "claude_id" };
+        },
         async checkReady() { return { ready: true }; },
       };
       const service = new SeatHandoverService({
@@ -798,9 +804,8 @@ describe("handover successor, on a real tmux server", () => {
         readinessTimeoutMs: 3000, sleep,
       });
       const result = await service.handover({ seatRef: seat, reason: "context ~85%", source: "fresh", operator: "orch@seat" });
-      expect(result.ok).toBe(true);
-      await sleep(300);
-      return await paneEnviron(seat, rigName);
+      expect(result.ok, (result as { message?: string }).message).toBe(true);
+      return successor!;
     } finally {
       db.close();
     }

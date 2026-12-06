@@ -25,11 +25,11 @@ import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, type HostEntry, type HttpHostEntry, type RegistryEntry } from "../host-registry.js";
+import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
 import { headersFileOpenToOthers, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
-import { DaemonClient, operatorAuthHeaders } from "../client.js";
+import { DaemonClient, RemoteOutcomeUnconfirmedError, operatorAuthHeaders, unconfirmedAnswer } from "../client.js";
 import { readOwnHostName, readSelectedHost } from "../host-selection.js";
 import { parseFeedHostSubscriptionKey } from "../config-store.js";
 
@@ -181,7 +181,13 @@ function defaultDoctorDeps(): DoctorDeps {
     run: (host, argv) => runCrossHostCommand(host, argv),
     httpGet: async (url, headers, redirect) => {
       const res = await fetch(url, { headers, ...(redirect ? { redirect } : {}), signal: AbortSignal.timeout(10_000) });
-      return { status: res.status, body: await res.text() };
+      const body = await res.text();
+      // A 202 unconfirmed (a relay whose channel dropped in flight) is no answer: thrown like the remote client's, never a pass.
+      if (res.status === 202) {
+        let parsed: unknown = null; try { parsed = JSON.parse(body); } catch { /* not JSON */ }
+        if (unconfirmedAnswer(res.status, parsed)) throw new RemoteOutcomeUnconfirmedError(parsed);
+      }
+      return { status: res.status, body };
     },
     httpPost: async (url, body) => {
       const res = await fetch(url, {
@@ -588,7 +594,7 @@ function renderRows(rows: CheckRow[], json: boolean | undefined): void {
   }
 }
 
-function authPointer(h: HostEntry): string {
+function authPointer(h: HostEntry | ReverseHostEntry): string {
   if (h.transport === "ssh") return "ssh-key";
   return h.bearer_env ? `env:${h.bearer_env}` : h.bearer_file ? `file:${h.bearer_file}` : "—";
 }
@@ -679,7 +685,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         return;
       }
       console.log(`Added host '${res.entry.id}' (${res.entry.transport}) to ${res.path}`);
-      printHostNextSteps(res.entry);
+      if (!isReverseEntry(res.entry)) printHostNextSteps(res.entry);
     });
 
   cmd
@@ -1048,7 +1054,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         return;
       }
       console.log(`Paired. Host '${id}' registered (${targetBase}, bearer_file ${tokenPath}).`);
-      if (!isPullReceiverEntry(added.entry)) printHostNextSteps(added.entry);
+      if (!isPullReceiverEntry(added.entry) && !isReverseEntry(added.entry)) printHostNextSteps(added.entry);
     });
 
   // The explicit decision on a pairing request made to THIS host: run by the agent that reads the person's answer, or by
@@ -1123,6 +1129,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       );
       // #3269: pull receivers list after the transport entries. They have no address, so they are never probed.
       const pullReceivers = loaded.registry.pullReceivers ?? [];
+      // Machines that dial in list after the transport entries too. They have no address here, so they are never probed: every
+      // --host verb reaches one through this daemon's relay.
+      const reverseHosts = loaded.registry.reverseHosts ?? [];
       if (opts.json) {
         // Entries as validated: bearer fields are NAMES by construction.
         // ADDITIVE ONLY (the shipped bare-array shape is a contract —
@@ -1138,6 +1147,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         const rows: Array<{ entry: RegistryEntry; transport: string; status: string }> = [
           ...loaded.registry.hosts.map((h, i) => ({ entry: h as RegistryEntry, transport: h.transport, status: statuses[i]! })),
           ...pullReceivers.map((p) => ({ entry: p as RegistryEntry, transport: "pull", status: "pull" })),
+          ...reverseHosts.map((r) => ({ entry: r as RegistryEntry, transport: "reverse", status: "reverse" })),
         ];
         console.log(JSON.stringify(rows.map(({ entry: h, transport, status }) => ({
           ...h,
@@ -1150,7 +1160,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         }))));
         return;
       }
-      if (loaded.registry.hosts.length === 0 && pullReceivers.length === 0) {
+      if (loaded.registry.hosts.length === 0 && pullReceivers.length === 0 && reverseHosts.length === 0) {
         console.log(`No hosts registered in ${registryPath}. Pair one from a single address: rig host pair <url> (advanced/manual path: rig host add --id <id> --transport <ssh|http> ...)`);
         return;
       }
@@ -1172,6 +1182,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       const tableRows = [
         ...loaded.registry.hosts.map((h, i) => ({ entry: h as RegistryEntry, transport: transportCells[i]!, target: hostDisplayTarget(h), status: statuses[i]!, auth: authPointer(h) })),
         ...pullReceivers.map((p) => ({ entry: p as RegistryEntry, transport: "pull", target: "-", status: "pull", auth: "-" })),
+        ...reverseHosts.map((r) => ({ entry: r as RegistryEntry, transport: "reverse", target: "(dials in)", status: "reverse", auth: authPointer(r) })),
       ];
       console.log(`${pad("", 2)}${pad("ID", 20)} ${pad("HOST-ID", 18)} ${pad("TRANSPORT", transportWidth)} ${pad("TARGET", 30)} ${pad("STATUS", 12)} ${pad("AUTH", 24)} NOTES`);
       for (const row of tableRows) {

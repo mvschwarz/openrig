@@ -25,7 +25,7 @@ if (start < 0 || end < start) throw new Error("Production projection planning bl
 const buildPlan = new Function(
   "planProjection", "claudeConflictTargetPath", "projectionConflictWarnings", "nodePath", "resourceDirectoryPath",
   "input", "configResult", "resolveResult", "projectionManifest", "launchResult", "canonicalSessionName", "adapter",
-  "keptSkillWarnings", "claudeSkillTargetRoot", "codexSkillTargetRoot",
+  "keptSkillWarnings", "earlyRejections", "claudeSkillTargetRoot", "codexSkillTargetRoot",
   instantiator.slice(start, end) + "\nreturn planResult.plan;",
 );
 
@@ -66,7 +66,7 @@ function fixture(target: "absent" | "identical" | "edited", runtime = "codex", f
     { member: { runtime }, rigId: "fixture", force }, { config }, { collisions: [] },
     { lastHash: (path: string) => path === codexFile ? hashContent(sourceText) : null },
     // A seat without its own skill storage (OPR.0.7.0.13): its targets stay in the project, as before.
-    { warnings: [] }, "dev-check@fixture", {}, [], undefined, undefined,
+    { warnings: [] }, "dev-check@fixture", {}, [], [], undefined, undefined,
   );
   const adapter = new CodexRuntimeAdapter({
     fsOps,
@@ -150,7 +150,7 @@ describe("OMP skill projection in a shared project", () => {
       { deps: { fsOps, rigRepo: { getRigClaudeManagedBlockFile: () => null } } },
       planProjection, claudeConflictTargetPath, projectionConflictWarnings, nodePath, resourceDirectoryPath,
       { member: { runtime }, rigId: "fixture" }, { config: { ...config, runtime } }, { collisions: [] },
-      { lastHash: () => null }, { warnings: [], binding: { tmuxSession: seat } }, seat, adapter, [],
+      { lastHash: () => null }, { warnings: [], binding: { tmuxSession: seat } }, seat, adapter, [], [],
     );
     const binding = { tmuxSession: seat, cwd: config.cwd } as NodeBinding;
 
