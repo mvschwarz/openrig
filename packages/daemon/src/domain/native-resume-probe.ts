@@ -395,16 +395,22 @@ export function noConversationFoundOwner(paneContent: string, launch: { typedLin
   { owner: "this" } | { owner: "earlier"; since?: string } | { owner: "unknown" } {
   if (launch.unread) return { owner: "earlier" };
   if (!launch.typedLine?.trim()) return { owner: "this" };
+  const since = outputAfterStagedLaunch(paneContent, launch.typedLine);
+  if (since === null) return { owner: "unknown" };
+  return since.includes("No conversation found") ? { owner: "this" } : { owner: "earlier", since };
+}
+
+/** Return only output below a unique staged launch line, including in a narrow terminal that wrapped it. */
+export function outputAfterStagedLaunch(paneContent: string, typedLine: string): string | null {
   const rows = paneContent.split("\n");
   const rowEnds: number[] = [];
   let joined = "";
   for (const row of rows) rowEnds.push((joined += row).length);
-  const line = new RegExp(launch.typedLine.trim().split(/\s+/).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*"), "g");
+  const line = new RegExp(typedLine.trim().split(/\s+/).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*"), "g");
   let lineEnd = -1;
   for (const match of joined.matchAll(line)) lineEnd = match.index + match[0].length;
-  if (lineEnd < 0) return { owner: "unknown" };
-  const since = rows.slice(rowEnds.findIndex((end) => end >= lineEnd) + 1).join("\n");
-  return since.includes("No conversation found") ? { owner: "this" } : { owner: "earlier", since };
+  if (lineEnd < 0) return null;
+  return rows.slice(rowEnds.findIndex((end) => end >= lineEnd) + 1).join("\n");
 }
 
 export function assessNativeResumeProbe(

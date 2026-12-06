@@ -1718,6 +1718,10 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
   daemon was down is recovered on the daemon's first checks after it starts, once its startup reconcile has run; a rig
   being restored is left to its restore. Once a daemon shutdown begins, a relaunch still waiting for the seat's lease,
   or still preparing its launch, starts nothing, and its attempt isn't counted.
+- **Codex startup timeouts.** A Codex launch can time out during account workspace routing and leave its tmux pane at a
+  shell. Keep-alive can close that pane after it confirms the timeout came from this launch and the managed shell has
+  no child processes. It checks both again at the stop and then uses the same attempt budget and backoff. A running
+  agent, another shell job, a login prompt, or an unreadable pane stays in place.
 - **Not covered:** a seat attached from outside, joined as an external CLI or through a tmux session OpenRig claimed
   rather than started (`rig attach`), is its owner's, and the daemon never relaunches it. Seats of an archived rig
   aren't watched.
