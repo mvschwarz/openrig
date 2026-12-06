@@ -37,6 +37,9 @@ export interface RemoteTerminalDeps {
   timeoutMs?: number;
   /** The upgrade's bound (REMOTE_TERMINAL_OPEN_TIMEOUT_MS when absent). */
   openTimeoutMs?: number;
+  /** Opens that machine's terminal socket; absent, a real WebSocket (today's behaviour). The reverse channel passes one that opens
+   *  it over the channel the machine dialed in on. */
+  openSocket?: (url: string, headers: Record<string, string>) => WebSocket;
 }
 
 export type RemoteTerminalReach =
