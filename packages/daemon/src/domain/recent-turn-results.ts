@@ -52,14 +52,14 @@ function rowEpisodeKey(row: Row, nodeId: string, generation: string | null): num
  * live row, or a usage-only one, which has no live path) falls back to its own identity.
  */
 function episodeKeyOfRow(ordered: Row[], index: number, nodeId: string, generation: string | null): number {
-  const row = ordered[index];
+  const row = ordered[index]!;
   if (row.source !== "pi-usage") return row.episode ?? rowEpisodeKey(row, nodeId, generation);
   // A usage-only failure joins the open live episode of its run: the stored episode of the next live row
   //  before any success — the run is the same one, so a usage row stamped before the run's first live
   //  failure ADOPTS that key instead of moving it. A run no live row in the window ever reported keys
   //  off the usage row's own entry id (the hash the live path would store for that turn), else its row id.
   for (let j = index + 1; j < ordered.length; j++) {
-    const next = ordered[j];
+    const next = ordered[j]!;
     if (classifyStopReason(next.marker) === "succeeded") break;
     if (next.source !== "pi-usage" && next.episode !== null) return next.episode;
   }
