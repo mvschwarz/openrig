@@ -132,6 +132,8 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
       expect(materials.firstTurn).toContain("--- Seat material: openrig-seat-skills.md ---");
       expect(materials.firstTurn).toContain("These are files to read, not Claude Code skills");
     }
+    // Sent in this switch only: a later start or resume follows the setting its own launch reads, not a saved catalog.
+    expect(materials.files.map((file) => file.absolutePath)).not.toContain(target.catalogPath);
   });
 
   it("Claude Code to Codex: the spec's Codex defaults apply, and its Claude model is dropped and named", () => {

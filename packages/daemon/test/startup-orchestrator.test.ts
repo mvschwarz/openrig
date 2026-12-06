@@ -28,7 +28,7 @@ import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CommunityHarnessRuntimeAdapter } from "../src/adapters/community-harness-runtime-adapter.js";
 import { SeatAttentionReconciler } from "../src/domain/seat-attention-reconciler.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
-import { SEAT_SKILLS_BOOTSTRAP_LINE, describeSkillRouterFootprint, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { SEAT_SKILLS_BOOTSTRAP_LINE, describeSkillRouterFootprint, ensureSeatSkillPlugin, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { managedBlockRecords } from "../src/domain/managed-block-records.js";
 import { prepareSeatLaunchAdditions, recordConversationPrompt, systemPromptPendingNote } from "../src/domain/seat-launch-additions.js";
 import * as nodeFs from "node:fs";
@@ -1085,6 +1085,34 @@ describe("StartupOrchestrator", () => {
 
   // OPR.0.7.0.9: a seat's own launch additions, prepared in its seat storage, reach its launch binding; a peer gets
   // none. The prompt a conversation starts with is recorded, and a resume after it changed reports it pending.
+  // #3245: with launch.claude_sideload off, the skill list names openrig-core when the seat selected it. A fresh start
+  // follows its own plan, even an empty one; only a restore that projects nothing reads the selection saved last time.
+  describe("openrig-core's selection with launch.claude_sideload off", () => {
+    let savedHome: string | undefined, home: string;
+    beforeEach(() => {
+      savedHome = process.env["OPENRIG_HOME"];
+      home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "sideload-off-core-"));
+      process.env["OPENRIG_HOME"] = home;
+    });
+    afterEach(() => {
+      if (savedHome === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = savedHome;
+      nodeFs.rmSync(home, { recursive: true, force: true });
+    });
+
+    it.each([["a fresh start", false, false], ["a restore", true, true]] as const)("%s with an empty plan, after a launch that selected it: named %s", async (_label, isRestore, named) => {
+      const core = nodePath.join(home, "plugins", "openrig-core");
+      nodeFs.mkdirSync(nodePath.join(core, ".claude-plugin"), { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(core, ".claude-plugin", "plugin.json"), "{}");
+      const seed = seedSession();
+      ensureSeatSkillPlugin(seatSkillPaths({ rigId: seed.rigId, logicalId: "impl", runtime: "claude-code" }));
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'claude-code')")
+        .run(seed.nodeId, JSON.stringify([{ category: "plugin", effectiveId: "openrig-core", absolutePath: core }]));
+      const result = await createOrchestrator().startNode(makeInput(seed, { claudeSideload: false, isRestore }));
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(JSON.stringify(result.warnings ?? []).includes("openrig-core isn't loaded")).toBe(named);
+    });
+  });
+
   describe("a seat's launch additions at start", () => {
     let savedHome: string | undefined;
     const temps: string[] = [];

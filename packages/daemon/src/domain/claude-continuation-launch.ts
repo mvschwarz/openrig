@@ -78,7 +78,8 @@ export function withoutSideloadedOptions<T extends ClaudeContinuationLaunch>(lau
       args.push(arg);
       continue;
     }
-    left.push(`${flag} ${value ?? ""}`.trim());
+    // A plugin URL may carry a credential, and this warning is returned by the restart plan: only its option is named.
+    left.push(flag === "--plugin-url" ? flag : `${flag} ${value ?? ""}`.trim());
     if (!inline) n++;
   }
   if (!left.length) return launch;

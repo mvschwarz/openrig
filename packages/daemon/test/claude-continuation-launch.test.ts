@@ -113,14 +113,16 @@ it("a continuation adds only the Read grants its captured --allowedTools lacks, 
 // #3245: a relaunch with launch.claude_sideload off leaves off what a fresh launch would: plugin folders and URLs, and the
 // seat's own agent, registered only by its generated plugin. Each is named; everything else is kept as captured.
 it("a captured launch without sideloaded options leaves off plugin folders and URLs and the seat's own agent, naming each", () => {
-  const captured = { args: ["--agent", "openrig:reviewer", "--plugin-dir", "/p/one", "--plugin-dir=/p/two", "--plugin-url", "https://x/p.zip",
+  const captured = { args: ["--agent", "openrig:reviewer", "--plugin-dir", "/p/one", "--plugin-dir=/p/two", "--plugin-url", "https://x/p.zip?token=secret",
     "--model", "opus", "--settings", "{}"], configDir: "/c", warnings: ["kept"], dropped: ["--debug"] };
   const kept = withoutSideloadedOptions(captured);
   expect(kept.args).toEqual(["--model", "opus", "--settings", "{}"]);
   expect(kept.configDir).toBe("/c");
   expect(kept.dropped).toEqual(["--debug", "--agent", "--plugin-dir", "--plugin-url"]);
   expect(kept.warnings).toEqual(["kept", "claude_sideload_off: not carried from the running Claude, because launch.claude_sideload is off and each loads through a plugin: "
-    + "--agent openrig:reviewer, --plugin-dir /p/one, --plugin-dir /p/two, --plugin-url https://x/p.zip"]);
+    + "--agent openrig:reviewer, --plugin-dir /p/one, --plugin-dir /p/two, --plugin-url"]);
+  // A plugin URL may carry a credential: its value isn't in the warning the restart plan returns.
+  expect(kept.warnings.join("\n")).not.toContain("token=secret");
   // An agent of another plugin (an installed one still loads) or a plain agent is the person's own, and is kept.
   const own = { args: ["--agent", "team:reviewer", "--agent=general"], warnings: [] };
   expect(withoutSideloadedOptions(own)).toBe(own);

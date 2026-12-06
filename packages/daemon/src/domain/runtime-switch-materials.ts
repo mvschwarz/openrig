@@ -157,10 +157,11 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   const delivered = filterProtectedProjections(neutral, plan).delivered;
   // #3245: a Claude target launched with launch.claude_sideload off reads its skills from the same catalog.
   const sendsCatalog = runtime === "codex" || (runtime === "claude-code" && !input.claudeSideload);
-  const files: ResolvedStartupFile[] = [...delivered, pointer, ...(sendsCatalog ? [{
+  const catalogFile: ResolvedStartupFile = {
     path: "openrig-seat-skills.md", absolutePath: seatSkills.catalogPath, ownerRoot: seatSkills.root,
-    deliveryHint: "send_text" as const, required: false, appliesOn: ["fresh_start", "restore"] as ("fresh_start" | "restore")[],
-  }] : [])];
+    deliveryHint: "send_text", required: false, appliesOn: ["fresh_start", "restore"],
+  };
+  const files: ResolvedStartupFile[] = [...delivered, pointer, ...(runtime === "codex" ? [catalogFile] : [])];
 
   const actions = (input.saved?.startupActions ?? []).map((action) => action.builtin === "session_identity" && IDENTITY_RUNTIME_LINE.test(action.value)
     ? { ...action, value: action.value.replace(IDENTITY_RUNTIME_LINE, `- runtime: ${runtime}`) } : action);
@@ -168,7 +169,9 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   const firstTurn: string[] = identity ? [identity.value] : [];
   const notRun: string[] = [];
   const preLaunch: ResolvedStartupFile[] = [];
-  const postLaunch: ResolvedStartupFile[] = [];
+  // #3245: a Claude target's catalog is sent in this switch only, not saved with the startup context (`files`): each later
+  // start follows the setting its own launch reads.
+  const postLaunch: ResolvedStartupFile[] = sendsCatalog && runtime === "claude-code" ? [catalogFile] : [];
   // Set by `prepare` when the catalog's path runs through a link: it isn't read through it, so it isn't sent.
   let catalogLinked = false;
   // A community harness places no startup files (its docs say so), so `send_text` material is not queued for delivery to
