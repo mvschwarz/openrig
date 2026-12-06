@@ -76,6 +76,7 @@ Every pull request in this release is listed in the [comparison with 0.7.29](htt
   - `rig launch --plan` for one seat doesn't name a conversation.
   - A seat in no pod, such as a Claude Code session adopted with `rig bind`, isn't resumed by a plain `rig launch <rig> <seat>`; only `rig launch <rig> <seat> --snapshot-id <id>`, naming a snapshot that can resume that conversation, brings it back.
   - If a fresh launch's snapshot can't be taken, the fresh launch's result says so. Until the next snapshot, a whole-rig restore or a launch with `--snapshot-id` can still resume the replaced conversation; for a seat in a pod, `rig launch <rig> <seat>` follows the current one.
+  - After `/clear` in a Claude Code seat in a pod, if the seat stops before a snapshot saves its new conversation, `rig launch <rig> <seat>` can resume the older conversation without warning. A snapshot that records the new conversation before the stop avoids this case. `rig down` attempts a snapshot before stopping the rig, but still stops it if the snapshot fails.
 
   After a relaunch, read the result's warning and the conversation it followed.
 - **Codex hook trust:** 0.7.30 keeps 0.7.29's single Codex trust entry per OpenRig activity hook, keyed by the config file's resolved path, or its plain path when it can't be resolved.
