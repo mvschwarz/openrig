@@ -9,6 +9,7 @@ import type { StatusDeps } from "./status.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { localSelfHostId, originFor, runOnSshHost, type RunOnHostDeps } from "../lib/run-on-host.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
+import { runFleetRestart, type FleetCliOptions } from "./seat-fleet-restart.js";
 import { seatLaunchAdditionLines, type SeatLaunchAdditionsView } from "../seat-launch-additions-lines.js";
 
 export type SeatDeps = StatusDeps;
@@ -1978,8 +1979,8 @@ Examples:
 
   cmd
     .command("restart")
-    .argument("<seat>", "Canonical session name or logical seat ref")
-    .requiredOption("--keep-conversation", "Resume the seat's own conversation in its own pane; never a fresh launch or fork")
+    .argument("[seat]", "Canonical session name or logical seat ref (omit with --rig or --all-rigs for the fleet form)")
+    .option("--keep-conversation", "Resume the seat's own conversation in its own pane; never a fresh launch or fork (required, except with --follow or --cancel)")
     .option("--reason <text>", "Audit reason (required when executing)")
     .option("--plan", "Run every check and show what a restart would keep; nothing is stopped or restarted")
     .option("--verify", "With --keep-conversation: re-read the last restart's evidence, restarting nothing (Codex: after a real tool-using turn, check whether the restarted seat can be reported as moved)")
@@ -1987,8 +1988,16 @@ Examples:
     .option("--expect-account <text>", "Codex seats, with --verify: the account Codex's /status Account line must name")
     .option("--operator <address>", "Operator recorded on the audit event")
     .option("--host <id>", "Restart a seat on this registered machine, over its SSH entry, as this seat")
+    .option("--rig <rig>", "Fleet form: plan every Claude Code seat in this rig (repeatable)", (value: string, previous: string[] = []) => [...previous, value])
+    .option("--all-rigs", "Fleet form: plan every Claude Code seat on this machine's daemon")
+    .option("--runtime <runtime>", "Fleet form: claude-code, the only runtime it supports (optional)")
+    .option("--wait-for-idle <seconds>", "Fleet form: restart only seats confirmed idle, waiting up to this long for the whole run (suggested: 1800)")
+    .option("--apply <digest>", "Fleet form: run exactly the plan with this digest, one seat at a time, then follow the run")
+    .option("--detach", "Fleet form, with --apply: return the run's handle without following it")
+    .option("--follow <handle>", "Fleet form: follow a run this daemon holds (Ctrl-C ends the following, not the run)")
+    .option("--cancel <handle>", "Fleet form: start no further seat in this run (the plan lists the runs this daemon holds); a restart under way finishes")
     .option("--json", "JSON output for agents")
-    .description("Restart one Codex or Claude Code seat in place, on its own conversation")
+    .description("Restart one Codex or Claude Code seat in place, on its own conversation; or, with --rig/--all-rigs, this daemon's Claude Code seats, one at a time")
     .addHelpText("after", `
 Claude Code seats: restarts Claude in the seat's own pane on the same conversation,
 on the version its installation selects now, with OpenRig's own settings (hook
@@ -2059,13 +2068,74 @@ native_unknown (what happened could not be observed). Only --verify reports move
 and only with a completed tool turn since the restart AND --expect-account matched.
 With --host, the same restart runs on that machine against its daemon, over its SSH entry; the audit names this
 seat as the operator unless --operator does, and the result is that machine's, as it reports it.
+Fleet form (Claude Code seats on this machine's daemon, #3766): with --rig <rig>
+(repeatable) or --all-rigs and no seat, it plans one row per Claude Code seat:
+would restart (with its reasons and versions), nothing to change, not running,
+refused (its single-seat refusal) or not included (the seat running this command,
+with its own single-seat command). Nothing is stopped; the plan ends with a digest.
+--plan may be given to the plan; beside --apply or --cancel it is refused.
+  --apply <digest> --reason <text>
+             runs exactly that plan: the daemon returns a run handle at once and
+             this command follows it, printing each seat's result as it lands.
+             Each seat is restarted as rig seat restart <seat> --keep-conversation
+             restarts it, one at a time; an incomplete or unknown result is
+             reported with its recovery and the others carry on. A plan that
+             changed since restarts nothing and is shown again. Another run
+             already going makes this one wait its turn.
+  --wait-for-idle <seconds>
+             (plan and apply alike) restarts only seats confirmed idle, passing
+             over the others until the one deadline; each seat's pane is read once
+             more under its lease before anything stops. Without it, activity is
+             shown and not refused, as for one seat.
+  --follow <handle>, --cancel <handle>
+             follow a run again, or start no further seat (a restart under way
+             finishes). Ctrl-C ends only the following. These two restart
+             nothing, so they don't need --keep-conversation.
+The run lives in the daemon's memory: results of seats that weren't restarted and
+the live progress don't survive a daemon restart; a restarted seat's result stays
+in its own journal: its plan shows it as lastRestart, naming the run. Nothing resumes or
+retries by itself. Exit 0 when every seat ends restarted, nothing_to_change, not
+running or not included; 1 otherwise; 2 when tmux or the daemon fails; 130 when
+Ctrl-C ends the following before the run ends.
 Examples:
+  rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800
+  rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800 --apply <digest> --reason "pick up the new Claude"
   rig seat restart dev.impl --keep-conversation --plan --json
   rig seat restart dev-impl@my-rig --keep-conversation --reason "take the home's new account"
   rig seat restart dev.impl --keep-conversation --verify --expect-account me@example.com
   rig seat restart dev-claude@my-rig --keep-conversation --reason "pick up the new Claude"
   rig seat restart dev-claude@my-rig --keep-conversation --verify`)
-    .action(async (seat: string, opts: { keepConversation: boolean; reason?: string; plan?: boolean; verify?: boolean; restartAnyway?: boolean; expectAccount?: string; operator?: string; host?: string; json?: boolean }) => {
+    .action(async (seat: string | undefined, opts: { keepConversation?: boolean; reason?: string; plan?: boolean; verify?: boolean; restartAnyway?: boolean; expectAccount?: string; operator?: string; host?: string; json?: boolean }
+      & FleetCliOptions) => {
+      // Every restart says it keeps the conversation; following or cancelling a fleet run restarts nothing.
+      if (!opts.keepConversation && opts.follow === undefined && opts.cancel === undefined) {
+        const error = { ok: false, code: "invalid_options",
+          message: "rig seat restart takes --keep-conversation: it resumes the seat's own conversation in its own pane. Only --follow and --cancel go without it." };
+        if (opts.json) console.log(JSON.stringify(error, null, 2));
+        else console.error(error.message);
+        process.exitCode = 1;
+        return;
+      }
+      const fleet = opts.rig !== undefined || opts.allRigs || opts.runtime !== undefined || opts.waitForIdle !== undefined || opts.apply !== undefined
+        || opts.follow !== undefined || opts.cancel !== undefined || opts.detach;
+      if (fleet || seat === undefined) {
+        const refusal = seat !== undefined ? "Name one seat, or select seats with --rig/--all-rigs; not both."
+          : opts.verify || opts.restartAnyway || opts.expectAccount !== undefined || opts.host ? "--verify, --restart-anyway, --expect-account and --host are single-seat options."
+          : !fleet ? "Name the seat to restart, or select seats with --rig <rig> or --all-rigs." : null;
+        if (refusal) {
+          const error = { ok: false, code: "invalid_options", message: refusal };
+          if (opts.json) console.log(JSON.stringify(error, null, 2));
+          else console.error(error.message);
+          process.exitCode = 1;
+          return;
+        }
+        const deps = getDeps();
+        const daemon = await getDaemonStatus(deps.lifecycleDeps);
+        if (!daemonStatusGuard(daemon, { json: opts.json })) return;
+        await runFleetRestart(opts, { client: deps.clientFactory(getDaemonUrl(daemon)),
+          caller: readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim() || null });
+        return;
+      }
       if (opts.plan && opts.verify) {
         const error = { ok: false, code: "invalid_options", message: "--plan and --verify are separate steps; pass one." };
         if (opts.json) console.log(JSON.stringify(error, null, 2));
@@ -2531,8 +2601,8 @@ function printRestartReport(data: Record<string, unknown>): void {
   if (account.startupGate) console.log(`Codex startup gate${account.startupGateKind ? ` (${account.startupGateKind})` : ""}: ${account.startupGate}`);
   const stale = data["staleRestart"] as { startedAt: string; detail: string } | undefined;
   if (stale) console.log(`Stale restart from ${stale.startedAt}: ${stale.detail}`);
-  const last = data["lastRestart"] as { outcome: string; finishedAt: string } | undefined;
-  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}.`);
+  const last = data["lastRestart"] as { outcome: string; finishedAt: string; fleetRun?: string } | undefined;
+  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}${last.fleetRun ? `, in fleet run ${last.fleetRun}` : ""}.`);
   const held = data["paneHeld"] as { detail: string } | undefined;
   if (held) console.log(`Pane held (remain-on-exit on): ${held.detail}`);
   const seen = data["observedAfterStop"] as { detail: string } | undefined;
@@ -2581,8 +2651,8 @@ function printClaudeRestartReport(data: Record<string, unknown>): void {
   if (children.length > 0) console.log(`Child processes (stopped with Claude): ${children.map((child) => `${child.name} ${child.pid}`).join(", ")}.`);
   const stale = data["staleRestart"] as { startedAt: string; detail: string } | undefined;
   if (stale) console.log(`Stale restart from ${stale.startedAt}: ${stale.detail}`);
-  const last = data["lastRestart"] as { outcome: string; finishedAt: string } | undefined;
-  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}.`);
+  const last = data["lastRestart"] as { outcome: string; finishedAt: string; fleetRun?: string } | undefined;
+  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}${last.fleetRun ? `, in fleet run ${last.fleetRun}` : ""}.`);
   const held = data["paneHeld"] as { detail: string } | undefined;
   if (held) console.log(`Pane held (remain-on-exit on): ${held.detail}`);
   const stop = data["stop"] as { path: string; detail: string } | undefined;
