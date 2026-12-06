@@ -148,8 +148,9 @@ export async function rebindAndVerifyPaneIdentity(input: {
   runtime: string | null;
   expectedResumeToken?: string | null;
   requireExactResumeLineage?: boolean;
-  /** Exact-resume Claude callers only: a recorded rotation into `expectedResumeToken`, accepted in
-   *  the same per-process check (`findExactNativeResumeProcess`). */
+  /** Exact-resume callers only (Claude's `findExactNativeResumeProcess`; a Codex caller passes its own too, or none): a
+   *  recorded rotation into `expectedResumeToken`, accepted in the same per-process check. An ordinary caller reads the
+   *  stored rotation instead. */
   resumeRotation?: ClaudeResumeRotation | null;
   listProcesses?: NativeProcessLister;
   /** The executable frozen by this launch, including its script form; never rediscover the launch choice. */

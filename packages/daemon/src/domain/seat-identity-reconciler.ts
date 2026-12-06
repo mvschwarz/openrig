@@ -6,7 +6,7 @@ import { nodeSessionConfirmedMissing } from "./node-inventory.js";
 import { ActivityGrantStore, hasActivityGrantsTable } from "./activity-grants.js";
 import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
-import { claudeResumeRotation } from "./session-registry.js";
+import { claudeResumeRotation, codexResumeRotation } from "./session-registry.js";
 import { SessionRegistry } from "./session-registry.js";
 import { BackgroundProcessEvidence, type BackgroundProcess } from "./background-process-evidence.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
@@ -438,7 +438,8 @@ export class SeatIdentityReconciler {
       });
       return Promise.all(nativeSeats.map((seat) => (seat.runtime === "codex" ? observeCodexPaneProcess
         : seat.resume_token !== null && seat.resume_token !== undefined ? observeClaudePaneProcess : observeClaudePaneRuntime)({
-        target: seat.tmux_pane!, tmux, expectedToken: seat.resume_token, rotation: claudeResumeRotation(seat),
+        target: seat.tmux_pane!, tmux, expectedToken: seat.resume_token,
+        rotation: seat.runtime === "codex" ? codexResumeRotation(seat) : claudeResumeRotation(seat),
         ...(seat.runtime === "codex" ? { requireArgv: true } : {}),
         listProcesses: () => snapshot ??= this.listProcesses(),
       }).then(proof => proof && { ...proof, observedAt: this.now().toISOString() })));

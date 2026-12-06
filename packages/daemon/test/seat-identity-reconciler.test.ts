@@ -214,6 +214,19 @@ describe("A3 Claude shell sampling", () => {
     expect(f.tmux.getPaneCommand).toHaveBeenCalledTimes(1);
   });
 
+  // #3484: the process names saved-token, the stored conversation moved to a later one after a /clear in that process.
+  it.each([
+    ["the first /clear of the recorded process", { from: "saved-token", process: { pid: 11, startedAt: "start" } }, "verified"],
+    ["a second /clear, which records no rotation", null, "mismatch"],
+    ["a rotation recorded for another process", { from: "saved-token", process: { pid: 12, startedAt: "start" } }, "mismatch"],
+  ])("verifies a resumed Codex seat after %s only as the stored rotation allows", async (_name, rotation, verdict) => {
+    const f = fixture("codex", "codex");
+    f.db.prepare("UPDATE sessions SET resume_token = 'later-token', resume_provenance = 'hook', resume_rotated_from = ?, resume_rotated_process = ?")
+      .run(rotation?.from ?? null, rotation ? JSON.stringify(rotation.process) : null);
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe(verdict);
+  });
+
   it.each([null, [], ["codex", "resume", "saved-token", "bad\0argument"]])(
     "does not mark a Codex identity verified from an opaque argv: %j", async argv => {
       const f = fixture("codex", "codex");
