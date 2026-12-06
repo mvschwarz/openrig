@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
-import { claudeSeatTokenStep, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown } from "../src/domain/claude-seat-token.js";
+import { claudeSeatTokenFallbackNotice, claudeSeatTokenStep, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown } from "../src/domain/claude-seat-token.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import { TmuxAdapter, type TmuxFileOps } from "../src/adapters/tmux.js";
@@ -534,6 +534,74 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
     expect(JSON.stringify(result)).not.toContain("wasn't applied");
     expect(sendShellCommand.mock.calls[0]![1]).toContain(fixtureStep);
     expect(sendShellCommand.mock.calls[0]![3]).toEqual({ sourceInPane: true, posix: true });
+  });
+
+  it("a launch that leaves the token step out says which check left it out, with no value read from the pane or the session", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const omittedBy = async (launch: SeatLaunchEnvironment) => {
+        const reasons: string[] = [];
+        const command = await launch.command("seat@rig", "claude --resume abc", { runtime: "claude-code", nodeId: "node", claudeTokenStep: fixtureStep,
+          onClaudeTokenOmitted: (reason) => reasons.push(reason) });
+        return { included: command.includes(fixtureStep), reasons };
+      };
+      const leak = "pane-or-session-value-not-for-the-warning";
+      const proven: Record<string, string> = { OPENRIG_NODE_ID: "node", OPENRIG_SESSION_NAME: "seat@rig" };
+      const failingRead = (getPaneCommand: () => Promise<string | null>, getSessionEnv: (session: string, key: string) => Promise<string | undefined>) => {
+        const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-omitted-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+        const cli = path.join(root, "rig");
+        writeFileSync(cli, "#!/bin/sh\n", { mode: 0o700 });
+        return new SeatLaunchEnvironment({ getPaneCommand, getSessionEnv } as unknown as TmuxAdapter,
+          { PATH: "/usr/bin:/bin", HOME: root, OPENRIG_HOME: path.join(root, "instance") }, root, cli);
+      };
+      const unproven = (why: string) => `${why}, so the pane wasn't proven to be this seat's`;
+      const noIdentity = unproven("the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset)");
+      const cases: Array<[SeatLaunchEnvironment, string]> = [
+        [classicLaunch("fish"), "the seat's pane shell is fish, which can't run the token step"],
+        [classicLaunch("fish", undefined, true), "the seat's pane shell is fish, which can't run the token step"],
+        [classicLaunch("nu"), "the seat's pane shell is Nushell, which can't run the token step"],
+        [classicLaunch("zsh", {}), noIdentity],
+        [classicLaunch("zsh", { OPENRIG_SESSION_NAME: "seat@rig" }), noIdentity],
+        [classicLaunch("zsh", { OPENRIG_NODE_ID: leak, OPENRIG_SESSION_NAME: "seat@rig" }), unproven("the tmux session's OPENRIG_NODE_ID names another seat")],
+        [failingRead(async () => { throw new Error(leak); }, async (_session, key) => proven[key]), unproven("the seat's pane shell couldn't be read")],
+        [failingRead(async () => "zsh", async () => { throw new Error(leak); }), unproven("the tmux session's OpenRig identity couldn't be read")],
+      ];
+      for (const [launch, reason] of cases) expect(await omittedBy(launch)).toEqual({ included: false, reasons: [reason] });
+      // A launch that keeps the step names no reason, including one whose correction failed after the session proved it's this seat's.
+      for (const launch of [classicLaunch("zsh"), classicLaunch("claude.exe"), classicLaunch(null), classicLaunch("zsh", undefined, true)]) {
+        expect(await omittedBy(launch)).toEqual({ included: true, reasons: [] });
+      }
+      expect(warn.mock.calls.flat().join("\n")).not.toContain(leak);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("a resume in a pane whose session doesn't name this seat says so in its not-applied warning", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-unproven-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+      const cli = path.join(root, "rig");
+      writeFileSync(cli, "#!/bin/sh\n", { mode: 0o700 });
+      const sendShellCommand = vi.fn(async (_target: string, _command: string, _beforeInput?: () => void, _options?: object) => ({ ok: true as const }));
+      // The kept pane's new shell, then the resumed Claude; the tmux session carries no OpenRig identity.
+      const tmux = { getPaneCommand: vi.fn().mockResolvedValueOnce("zsh").mockResolvedValue("claude"), capturePaneContent: async () => "", getPanePid: async () => null,
+        getSessionEnv: async () => undefined, sendShellCommand,
+        sendText: vi.fn(async () => ({ ok: true as const })), sendKeys: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+      const launch = new SeatLaunchEnvironment(tmux, { PATH: "/usr/bin:/bin", HOME: root, OPENRIG_HOME: path.join(root, "instance") }, root, cli);
+      const ref = { label: "work", tokenFile: "/fixture/work.token" };
+      const tokenNotApplied = vi.fn((_nodeId: string, notAppliedRef: typeof ref, reason: string) => claudeSeatTokenFallbackNotice(notAppliedRef, reason));
+      const resume = new ClaudeResumeAdapter(tmux, { seatLaunchEnvironment: launch, pollMs: 1, maxWaitMs: 2, sleep: async () => {},
+        claudeManagedLaunch: { seatTokenLaunch: () => ({ step: fixtureStep, ref, warnings: [] }), tokenNotApplied } as never });
+      const result = await resume.resume("seat@rig", "claude_id", "conversation", root, undefined, undefined, undefined, "node");
+      const reason = "the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset), so the pane wasn't proven to be this seat's";
+      expect(result).toMatchObject({ ok: true });
+      // The recorded not-applied event and the warning both carry the check that failed, not "the pane shell".
+      expect(tokenNotApplied).toHaveBeenCalledWith("node", ref, reason);
+      expect((result as { warnings?: string[] }).warnings).toContain(
+        `This seat's Claude subscription token (work) wasn't applied: ${reason}. Claude started without it, on whatever credential it would `
+        + "otherwise receive (its config dir's stored login, a token the daemon gives every seat, or one in the seat's env:), which may be "
+        + "another account. Fix the file, or choose another with rig provider switch --seat.");
+      expect(sendShellCommand.mock.calls[0]![1]).not.toContain(fixtureStep);
+    } finally { warn.mockRestore(); }
   });
 
   // Through the real sender, which reads the pane again on its own (a first read that names nothing: a pane being respawned).

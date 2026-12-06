@@ -148,7 +148,9 @@ export interface SeatSwitchReport {
   credentialKind?: "api-key";
   /** Claude: the conversation the relaunch resumes. */
   conversation?: string | null;
-  /** Whether the seat's login source is now `account`. */
+  /** Codex: whether the home's active login is now `account`. Claude: whether the seat's saved token reference is now
+   *  `account`, the selection its launches use from now on. It isn't evidence the running Claude uses it: a relaunch's token
+   *  step can fall back, and `tokenApplied` says what that relaunch's step did. */
   loginChanged: boolean;
   /** Codex: the outgoing login, saved in the same home first under a name of its own; null when the home had no active login. */
   savedBefore?: string | null;
