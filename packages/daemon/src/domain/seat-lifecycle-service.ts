@@ -249,7 +249,8 @@ export interface SeatRefusal {
 export interface FleetRestartOptions {
   /** The run's handle, recorded on the seat's restart events so a later per-seat result can't pass for this run's. */
   fleetRun?: string;
-  /** Idle-only mode: one pane-only readiness reading under the lease, after the plan comparison and before any effect. */
+  /** Under the lease, after the plan comparison and before any effect: the run's cancel, and with --wait-for-idle one
+   *  pane-only readiness reading. */
   idleCheck?: () => Promise<FleetIdleCheck>;
   /** A fleet plan only: its reads of the other Claude seats, shared by its seats' plans (each sibling read once per plan). */
   siblingReads?: ClaudeSiblingReads;

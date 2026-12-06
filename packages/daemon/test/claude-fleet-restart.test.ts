@@ -36,6 +36,8 @@ interface Seat {
   onReading?: (n: number) => void;
   /** Called during its pane-only reading under the lease. */
   onPane?: () => void;
+  /** Called while its restart waits for the seat's lease, before anything under it. */
+  onLease?: () => void;
 }
 
 describe("fleet restart (#3766)", () => {
@@ -85,6 +87,7 @@ describe("fleet restart (#3766)", () => {
         calls.push({ seat: input.seatRef, ...(input.fleetRun ? { fleetRun: input.fleetRun } : {}), idleCheck: !!input.idleCheck, fingerprint: input.fingerprint ?? null });
         if (input.fingerprint !== seat.fingerprint) return { ok: false, code: "plan_changed", message: "changed" } as never;
         if (seat.throws) throw new Error(seat.throws);
+        seat.onLease?.();
         if (input.idleCheck) {
           clock += seat.leaseMs ?? 0;
           const check = await input.idleCheck();
@@ -210,9 +213,10 @@ describe("fleet restart (#3766)", () => {
     const accepted = fleetRuns.accept(deps(), { rigs: ["alpha"], caller: "d-claude@alpha", digest: planned.plan.digest, reason: "update" });
     if (!accepted.ok) throw new Error(accepted.message);
     const run = await fleetRuns.settled(accepted.run.handle);
+    // Each restart takes the run's check under the lease, which without --wait-for-idle checks only for a cancel.
     expect(calls.map((c) => [c.seat, c.fleetRun, c.idleCheck])).toEqual([
-      ["a-claude@alpha", accepted.run.handle, false],
-      ["b-claude@alpha", accepted.run.handle, false],
+      ["a-claude@alpha", accepted.run.handle, true],
+      ["b-claude@alpha", accepted.run.handle, true],
     ]);
     const kinds = Object.fromEntries(run!.results.map((r) => [r.seat, r.kind]));
     expect(kinds).toEqual({ "a-claude@alpha": "native_unknown", "b-claude@alpha": "restarted", "c-claude@alpha": "nothing_to_change",
@@ -294,6 +298,26 @@ describe("fleet restart (#3766)", () => {
       "a-claude@alpha": ["restarted", "restarted"], "b-claude@alpha": ["not_reached", "The run was cancelled before this seat's turn; nothing was done to it."] });
     expect(calls.map((c) => c.seat)).toEqual(["a-claude@alpha"]);
     expect(fleetRuns.cancel(accepted.run.handle)).toMatchObject({ ok: false, code: "nothing_to_cancel" });
+  });
+
+  // PR #4488 review, round 5 (4816355451): without --wait-for-idle, a cancel accepted while a seat's restart waits for its
+  // lease stops that restart under the lease, before anything is stopped; the seat and those after it are not reached.
+  it("a cancel accepted while a seat's restart waits for its lease restarts nothing, without --wait-for-idle too", async () => {
+    db = createFullTestDb();
+    rig("alpha", [["a.claude", "claude-code"], ["b.claude", "claude-code"]]);
+    seats.set("a-claude@alpha", { fingerprint: "fa", applies: true, onLease: () => { fleetRuns.cancel(); } });
+    seats.set("b-claude@alpha", { fingerprint: "fb", applies: true });
+    const planned = await planFleet(deps(), { rigs: ["alpha"] });
+    if (!planned.ok) throw new Error(planned.message);
+    const accepted = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: planned.plan.digest, reason: "update" });
+    if (!accepted.ok) throw new Error(accepted.message);
+    const run = await fleetRuns.settled(accepted.run.handle);
+    expect(run!.outcome).toBe("cancelled");
+    expect(seats.get("a-claude@alpha")!.fingerprint).toBe("fa");
+    expect(calls.map((c) => c.seat)).toEqual(["a-claude@alpha"]);
+    expect(Object.fromEntries(run!.results.map((r) => [r.seat, [r.kind, r.detail]]))).toEqual({
+      "a-claude@alpha": ["not_reached", "The run was cancelled before this seat's turn; nothing was done to it."],
+      "b-claude@alpha": ["not_reached", "The run was cancelled before this seat's turn; nothing was done to it."] });
   });
 
   it("idle-only: passes over a busy seat and returns to it, rechecks the pane under the lease, and reports a seat never idle", async () => {
@@ -454,14 +478,18 @@ describe("fleet restart (#3766)", () => {
   it("without --wait-for-idle a busy seat is restarted as the single-seat restart does, its activity shown", async () => {
     db = createFullTestDb();
     rig("alpha", [["a.claude", "claude-code"]]);
-    seats.set("a-claude@alpha", { fingerprint: "fa", applies: true, activity: "working", readiness: ["running"] });
+    let paneReads = 0;
+    seats.set("a-claude@alpha", { fingerprint: "fa", applies: true, activity: "working", readiness: ["running"], pane: ["running"],
+      onPane: () => { paneReads += 1; } });
     const planned = await planFleet(deps(), { rigs: ["alpha"] });
     if (!planned.ok) throw new Error(planned.message);
     expect(planned.plan.rows[0]).toMatchObject({ verdict: "would_restart", activity: { state: "working" }, readiness: null });
     const accepted = fleetRuns.accept(deps(), { rigs: ["alpha"], digest: planned.plan.digest, reason: "update" });
     const run = await fleetRuns.settled(accepted.ok ? accepted.run.handle : "");
     expect(run!.results[0]!.kind).toBe("restarted");
-    expect(calls[0]!.idleCheck).toBe(false);
+    // The check under its lease looks only for a cancel: the pane isn't read, so its activity refuses nothing.
+    expect(calls[0]!.idleCheck).toBe(true);
+    expect(paneReads).toBe(0);
   });
 
   it("after a daemon restart, a run is rebuilt only from journals marked with its handle, says what isn't known, and doesn't resume", async () => {

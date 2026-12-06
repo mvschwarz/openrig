@@ -496,9 +496,16 @@ class FleetRuns {
         recovery: recoveryFor(row) });
     };
     if (!view.waitForIdle) {
+      // A cancel accepted while a seat's restart waits for its lease is checked under the lease, before anything is
+      // stopped; the seat isn't read for idle here. Refused there, it and the seats after it are not reached.
+      const cancelCheck = async (): Promise<FleetIdleCheck> => view.cancelRequested
+        ? { idle: false, state: "cancelled", detail: "cancellation was requested before the restart began" }
+        : { idle: true, state: "not_read", detail: "not read for idle without --wait-for-idle" };
       for (let i = 0; i < pending.length; i += 1) {
-        if (view.cancelRequested) { notReached(pending.slice(i), NOT_REACHED_CANCELLED); break; }
-        await this.restartSeat(run, pending[i]!, null, record);
+        if (view.cancelRequested || await this.restartSeat(run, pending[i]!, cancelCheck, record) === "not_idle") {
+          notReached(pending.slice(i), NOT_REACHED_CANCELLED);
+          break;
+        }
       }
     } else {
       await this.idleOnly(run, pending, record, notReached);

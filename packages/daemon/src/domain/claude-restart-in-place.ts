@@ -114,10 +114,11 @@ export interface ClaudeRestartTarget {
 export type ClaudeRestartRefusalCode =
   | "pane_unverified" | "pane_shape_unknown" | "resume_binding_unverified" | "launch_unreadable"
   | "restart_in_progress" | "relaunch_unavailable" | "tmux_probe_failed" | "plan_required" | "plan_changed"
-  /** #3766 fleet, idle-only mode: the seat's pane didn't read idle under the lease; nothing was stopped. */
+  /** #3766 fleet: the run's check under the lease refused (the pane not idle, or the run cancelled); nothing was stopped. */
   | "not_idle";
 
-/** #3766 fleet, idle-only mode: one pane-only readiness observation, taken under the seat's lifecycle lease. */
+/** #3766 fleet: the run's check under the seat's lifecycle lease: with --wait-for-idle, one pane-only readiness observation;
+ *  every run also checks there for a cancel it accepted. */
 export interface FleetIdleCheck { idle: boolean; state: string; detail: string }
 
 export interface ClaudeRestartRefusal { ok: false; code: ClaudeRestartRefusalCode; message: string; guidance?: string; detail?: unknown; plan?: ClaudeRestartReport }
@@ -290,8 +291,8 @@ export class ClaudeInPlaceRestart {
     fingerprint: string | null; restartAnyway: boolean;
     /** #3766 fleet: the run this restart is part of, recorded on its events. */
     fleetRun?: string;
-    /** #3766 fleet, idle-only mode: checked after the plan comparison, before any effect. A single-seat restart passes
-     *  none: there, activity is shown for the operator's judgment, not refused. */
+    /** #3766 fleet: checked after the plan comparison, before any effect (the run's cancel, and the pane with
+     *  --wait-for-idle). A single-seat restart passes none: there, activity is shown for the operator's judgment, not refused. */
     idleCheck?: () => Promise<FleetIdleCheck> }): Promise<ClaudeRestartReport | ClaudeRestartRefusal> {
     const observed = await this.observe(target, input.seenStartedSeq);
     if ("code" in observed) return observed;
