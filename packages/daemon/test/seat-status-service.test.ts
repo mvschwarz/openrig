@@ -7,6 +7,7 @@ import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SeatStatusService } from "../src/domain/seat-status-service.js";
+import { readRuntimeHomeState } from "../src/domain/seat-runtime-home-record.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
@@ -270,13 +271,16 @@ describe("SeatStatusService", () => {
       own: rigRepo.addNode(rig.id, "dev.own", { runtime: "codex" }),
       rel: rigRepo.addNode(rig.id, "dev.rel", { runtime: "codex" }),
       plain: rigRepo.addNode(rig.id, "dev.plain", { runtime: "claude-code" }),
+      wrapped: rigRepo.addNode(rig.id, "dev.wrapped", { runtime: "codex" }),
       pi: rigRepo.addNode(rig.id, "dev.pi", { runtime: "pi" }),
       term: rigRepo.addNode(rig.id, "dev.term", { runtime: "terminal" }),
     };
     for (const [name, node] of Object.entries(nodes)) sessionRegistry.registerSession(node.id, `dev-${name}@home-rig`);
     db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: "/homes/own" }), nodes.own.id);
     db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: "rel/codex" }), nodes.rel.id);
-    const svc = new SeatStatusService({ rigRepo, env: { HOME: "/users/op", CODEX_HOME: "/daemon/codex", PI_CODING_AGENT_DIR: "/daemon/pi-ignored" } });
+    rigRepo.setNodeLaunchWrapper(nodes.wrapped.id, ["/opt/bin/codex-profile", "--profile", "work"]);
+    const env = { HOME: "/users/op", CODEX_HOME: "/daemon/codex", PI_CODING_AGENT_DIR: "/daemon/pi-ignored" };
+    const svc = new SeatStatusService({ rigRepo, env });
     const status = (ref: string) => {
       const result = svc.getStatus(ref);
       if (!result.ok) throw new Error(result.code);
@@ -286,6 +290,11 @@ describe("SeatStatusService", () => {
     expect(status("dev-rel@home-rig").runtime_home).toEqual({ variable: "CODEX_HOME", home: "/daemon/codex", source: "daemon",
       ignored: { source: "member", value: "rel/codex" } });
     expect(status("dev-plain@home-rig").runtime_home).toEqual({ variable: "CLAUDE_CONFIG_DIR", home: "/users/op/.claude", source: "native_default" });
+    expect(status("dev-wrapped@home-rig").runtime_home).toEqual({ variable: "CODEX_HOME", home: "/daemon/codex", source: "daemon",
+      launch_wrapper: ["/opt/bin/codex-profile", "--profile", "work"] });
+    expect(readRuntimeHomeState(db, sessionRegistry, nodes.wrapped.id, "codex", env)).toMatchObject({
+      home: "/daemon/codex", source: "daemon_environment", launchWrapper: ["/opt/bin/codex-profile", "--profile", "work"],
+    });
     expect(status("dev-pi@home-rig").runtime_home).toEqual({ variable: "PI_CODING_AGENT_DIR", home: null, source: "native_default" });
     expect(status("dev-term@home-rig")).not.toHaveProperty("runtime_home");
   });

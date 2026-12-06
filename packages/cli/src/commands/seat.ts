@@ -104,6 +104,7 @@ interface SeatStatusResponse {
     home: string | null;
     source: "member" | "rig" | "daemon" | "native_default" | "account-switch";
     ignored?: { source: string; value: string };
+    launch_wrapper?: string[];
   };
   claude_token?: { kind?: "api-key"; label: string; token_file: string; file: "readable" | "unusable"; problem?: string; notice?: string };
   /** A running Claude or Codex seat: when OpenRig wrote each block in its guidance file, before or after a recorded session
@@ -324,6 +325,9 @@ function printHuman(status: SeatStatusResponse): void {
       : h.source === "account-switch" ? "the seat's selected account home"
       : h.source === "daemon" ? "the daemon's" : "the native default";
     console.log(`Runtime home (${h.variable}) for launches: ${display(h.home)} (${from}; configured, not proof of the login a running session uses)`);
+    if (h.launch_wrapper?.length) {
+      console.log(`  Launch wrapper: ${h.launch_wrapper.map(shellQuote).join(" ")} may override ${h.variable}; the actual home is unverified.`);
+    }
     if (h.ignored) console.log(`  Ignored: its ${h.ignored.source} env sets ${h.variable}=${h.ignored.value}, which isn't an absolute path`);
   }
   if (status.claude_token) {
@@ -1473,6 +1477,10 @@ Example:
       console.log(`${s?.logicalId}@${s?.rigName} (${String(d["runtime"])}): ${String(d["variable"])}=${d["home"] === null ? "(native default)" : String(d["home"])} from ${String(d["source"])}`);
       const ignored = d["ignored"] as { source: string; value: string } | undefined;
       if (ignored) console.log(`  Ignored ${ignored.source} value (not an absolute path): ${ignored.value}`);
+      const launchWrapper = d["launchWrapper"] as string[] | undefined;
+      if (launchWrapper?.length) {
+        console.log(`  Launch wrapper: ${launchWrapper.map(shellQuote).join(" ")} may override ${String(d["variable"])}; the actual home is unverified.`);
+      }
       console.log(`  Occupant generation: ${String(d["occupantGeneration"] ?? "none")}`);
       console.log(`  Original conversation: ${String(d["original"] ?? "none")}`);
       console.log(`  Recorded revision: ${String(d["revision"])}${record ? ` (${record.home}, ${record.recordedAt})` : ""}`);
