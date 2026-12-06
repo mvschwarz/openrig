@@ -1768,6 +1768,14 @@ describe("seat request deadlines (#260)", () => {
     expect(output).toHaveProperty("error");
     expect((output as { error: Error }).error.message).toContain("timed out after 5000ms");
   });
+  it.each([false, true])("tells the operator where to read the expected occupant generation (nested=%s)", nested => {
+    const program = makeCommand(makeDeps({ status: 200, data: {} }, []));
+    const parent = nested ? program.commands.find(command => command.name() === "seat") : program;
+    const command = parent?.commands.find(command => command.name() === "handover");
+    if (!command) throw new Error("The handover command was not registered");
+    expect(command.helpInformation().replace(/\s+/g, " ")).toContain("rig seat runtime-home <seat> --json");
+  });
+
   it.each([false, true])("#4265 checked request keeps unknown timeout outcome (recover=%s)", async recover => {
     vi.useFakeTimers();
     const { deps, fetchImpl } = slowClient(null, () => Response.json({}));

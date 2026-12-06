@@ -832,7 +832,7 @@ Examples:
     .option("--source <source>", "Source: fresh (default; launches a new agent), discovered:<id> (operator-prepared), fork:<seat> (native fork of that seat's conversation, by its session name), or rebuild (fresh agent primed from the seat's durable artifacts).")
     .option("--reason <reason>", "Why the handover is happening")
     .option("--operator <address>", "Operator initiating the handover")
-    .option("--expect-occupant <generation>", "Proceed only if this full occupant generation still holds under the lifecycle lease (requires a supporting daemon)")
+    .option("--expect-occupant <generation>", EXPECT_OCCUPANT_HELP)
     .option("--dry-run", "Plan the handover without changing topology")
     .option("--recover", "Adopt the running successor of a handover that failed after launching it, keeping its conversation (needs --reason; not with --source or --dry-run)")
     .option("--json", "JSON output for agents")
@@ -2121,6 +2121,9 @@ interface HandoverActionOpts {
   json?: boolean;
 }
 
+const EXPECT_OCCUPANT_HELP = "Require this full occupant generation under the lifecycle lease (requires a supporting daemon). " +
+  "For Claude Code or Codex, read it with rig seat runtime-home <seat> --json.";
+
 function unsupportedCheckedHandover(opts: HandoverActionOpts): void {
   const error = { ok: false, code: "occupant_check_unavailable", noEffect: true,
     message: "This daemon does not expose checked handovers. No unchecked request was sent.",
@@ -2292,7 +2295,7 @@ export function handoverCommand(depsOverride?: SeatDeps): Command {
     .option("--source <source>", "Successor source: fresh (default; launches a new agent), discovered:<id> (operator-prepared), fork:<seat> (native fork of that seat's conversation, by its session name), or rebuild (fresh agent primed from the seat's durable artifacts).")
     .option("--reason <reason>", "Why the handover is happening")
     .option("--operator <address>", "Operator initiating the handover")
-    .option("--expect-occupant <generation>", "Proceed only if this full occupant generation still holds under the lifecycle lease (requires a supporting daemon)")
+    .option("--expect-occupant <generation>", EXPECT_OCCUPANT_HELP)
     .option("--dry-run", "Plan the handover without changing topology")
     .option("--recover", "Adopt the running successor of a handover that failed after launching it, keeping its conversation (needs --reason; not with --source or --dry-run)")
     .option("--json", "JSON output for agents")

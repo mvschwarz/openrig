@@ -447,8 +447,15 @@ export class SeatHandoverService {
     if (!input.dryRun && !guard) return refuse("occupant_check_unavailable", "This daemon cannot enforce the occupant check without its lifecycle lease.");
     const run = async (): Promise<SeatHandoverResult> => {
       let current: string | undefined;
-      try { current = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid; }
-      catch { return refuse("occupant_check_unavailable", "The current occupant generation could not be read."); }
+      try {
+        const registration = this.lookupLatestSession(node.id);
+        const tenure = this.sessionRegistry.currentOccupantTenure(node.id);
+        // The registry allocates both IDs from the same monotonic ULID factory, registration first. If a new
+        // registration succeeds but its best-effort tenure insert fails, the remaining tenure predates it.
+        if (registration && tenure && tenure.id > registration.id) current = tenure.generationUuid;
+      } catch {
+        return refuse("occupant_check_unavailable", "The current occupant generation could not be read.");
+      }
       if (!occupantGeneration.safeParse(current).success || !current) {
         return refuse("occupant_check_unavailable", "The seat has no verifiable current occupant generation.");
       }

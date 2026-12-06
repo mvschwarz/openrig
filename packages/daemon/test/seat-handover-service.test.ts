@@ -286,6 +286,23 @@ describe("SeatHandoverService", () => {
       expect(await checked.handover({ seatRef, reason, expectOccupant: expected })).toMatchObject({ ok: false, code: "occupant_check_unavailable", noEffect: true });
       noEffects(before);
     });
+    it.each(["handover", "dry-run", "recover"] as const)(
+      "refuses the previous generation after the replacement's tenure write fails (%s)", async mode => {
+        const { node } = seedSeat();
+        const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+        db.exec(`CREATE TRIGGER fail_replacement_tenure BEFORE INSERT ON occupant_tenures
+          BEGIN SELECT RAISE(ABORT, 'occupant tenure write failed'); END`);
+        sessionRegistry.registerClaimedSession(node.id, seatRef, "handover");
+        expect(sessionRegistry.currentOccupantTenure(node.id)?.generationUuid).toBe(expected);
+        const checked = checkedService().service;
+        const before = durableRows();
+        const input = { seatRef, reason, expectOccupant: expected };
+        const result = mode === "recover" ? await checked.recover(input)
+          : await checked.handover({ ...input, dryRun: mode === "dry-run" });
+        expect(result).toMatchObject({ ok: false, code: "occupant_check_unavailable", noEffect: true });
+        noEffects(before);
+      },
+    );
     it("refuses when the lifecycle lease cannot be acquired", async () => {
       const { node } = seedSeat();
       const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;

@@ -1225,10 +1225,12 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat set-resume-token <session>` | — | `--token-stdin`<br>`--reason <text>` **required**<br>`--json` |
 
 `rig seat handover` and `rig handover` accept `--expect-occupant <generation>` with a full occupant generation UUID.
+For a Claude Code or Codex seat, read `occupantGeneration` with `rig seat runtime-home <seat> --json`.
 A mutating request compares it under the seat's existing lifecycle lease before any fork, priming, respawn or adoption.
 A replacement before the request or while it waits refuses with `occupant_changed` and `noEffect: true`;
 malformed values return `invalid_expect_occupant`, and missing/unreadable generations or a missing lease return
-`occupant_check_unavailable`. `--dry-run` only shows expected/current/matches; execution checks again.
+`occupant_check_unavailable`. The same refusal applies when the current session registered without its new tenure.
+`--dry-run` only shows expected/current/matches; execution checks again.
 All four sources support the check, as does `--recover` (still incompatible with `--source` or `--dry-run`).
 Checked requests use `/api/seat/handover/:seatRef/checked` and `/checked/recover`; these routes require `expectOccupant`.
 The CLI refuses an older daemon's missing checked route without sending an unchecked request.
