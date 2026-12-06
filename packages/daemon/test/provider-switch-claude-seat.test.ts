@@ -64,7 +64,7 @@ function harness(opts: {
       return result;
     } }),
     snapshot: (rigId) => { calls.push(`snapshot ${rigId}`); return { snapshotId: "snap-1", ...(opts.snapshot ?? { resumes: true as const, conversation: "conv-1" }) }; },
-    nextLaunch: (rigId) => { calls.push(`next launch ${rigId}`); return opts.nextLaunch ?? { snapshotId: "snap-0", resumes: true, automatic: false, conversation: "conv-1" }; },
+    nextLaunch: (rigId) => { calls.push(`next launch ${rigId}`); return opts.nextLaunch ?? { snapshotId: "snap-0", resumes: true, via: "snapshot", conversation: "conv-1" }; },
     // The seat's lifecycle lease: one holder at a time, in arrival order.
     exclusive: <T>(nodeId: string, fn: () => Promise<T>): Promise<T> => {
       calls.push(`exclusive ${nodeId}`);
@@ -371,12 +371,38 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
   });
 
   it("a stopped seat that resumes through restore's automatic periodic carry is told to launch it plainly, since naming the snapshot turns the carry off", async () => {
-    const h = harness({ running: false, nextLaunch: { snapshotId: "snap-p", resumes: true, automatic: true, conversation: "conv-7" } });
+    const h = harness({ running: false, nextLaunch: { snapshotId: "snap-p", resumes: true, via: "periodic-carry", conversation: "conv-7" } });
     const r = await h.svc.switchAccount(to("work", tokenFile()), h.seatRestart, h.claudeSeat);
     expect(r).toMatchObject({ outcome: "succeeded", seat: { conversation: "conv-7",
       next: expect.stringContaining(`rig launch rig dev.a resumes conversation conv-7 with its token reference "work" (it selects the latest usable snapshot, snap-p now, and resumes through its periodic carry)`) } });
     expect(r.message).toBe(`dev-a@rig isn't running, so nothing was relaunched. Its next launch uses its token reference "work": rig launch rig dev.a.`);
     expect(JSON.stringify(r)).not.toContain("--snapshot-id");
+  });
+
+  it("a stopped seat whose next launch follows its current conversation, newer than the snapshot, is told the plain launch, which follows it", async () => {
+    // Naming the snapshot turns following off and resumes the snapshot's older conversation, so the printed launch doesn't.
+    const h = harness({ running: false, nextLaunch: { snapshotId: "snap-c", resumes: true, via: "current-conversation", conversation: "conv-now" } });
+    const r = await h.svc.switchAccount(to("work", tokenFile()), h.seatRestart, h.claudeSeat);
+    expect(r).toMatchObject({ outcome: "succeeded", seat: { conversation: "conv-now",
+      next: expect.stringContaining(`rig launch rig dev.a resumes conversation conv-now with its token reference "work" (it selects the latest usable snapshot, snap-c now, which predates this seat's current conversation, and follows that conversation)`) } });
+    expect(r.message).toBe(`dev-a@rig isn't running, so nothing was relaunched. Its next launch uses its token reference "work": rig launch rig dev.a.`);
+    expect(JSON.stringify(r)).not.toContain("--snapshot-id");
+    expect(JSON.stringify(r)).not.toContain("periodic carry");
+  });
+
+  it("a stopped seat with no pod whose conversation only the periodic carry holds gets its reference saved, and is told only that", async () => {
+    // No launch of a seat with no pod uses the carry, so no launch or conversation is named; the save works as before.
+    const retired = { label: "retired", tokenFile: "/tokens/retired" };
+    const saveOnly = { snapshotId: "snap-p", resumes: false as const, saveOnly: true as const, why: "holds this seat's conversation only for the periodic carry" };
+    const h = harness({ running: false, ref: retired, nextLaunch: saveOnly });
+    const file = tokenFile();
+    expect(await h.svc.precheck(to("work", file), h.seatRestart, h.claudeSeat)).toMatchObject({ safe: true });
+    const r = await h.svc.switchAccount(to("work", file), h.seatRestart, h.claudeSeat);
+    expect(r).toMatchObject({ outcome: "succeeded", seat: { account: "work", tokenFile: file, conversation: null, loginChanged: true,
+      next: `Its next Claude start uses its token reference "work".` } });
+    expect(r.message).toBe(`dev-a@rig isn't running, so nothing was relaunched. Its next Claude start uses its token reference "work".`);
+    expect(JSON.stringify(r)).not.toMatch(/rig launch|resume/);
+    expect(h.ref()).toEqual({ label: "work", tokenFile: file });
   });
 
   it("a stopped seat's --stored-login with an inherited CLAUDE_CODE_OAUTH_TOKEN says that token is what its next launch uses", async () => {
