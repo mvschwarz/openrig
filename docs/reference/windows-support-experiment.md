@@ -29,9 +29,6 @@ $rig = Join-Path $prefix 'node_modules/@openrig/cli/dist/bin-wrapper.js'
 node $rig --version
 ```
 
-`node scripts/install-windows.mjs --package <tarball>` is the alternative
-global installer. Add `--dry-run` to preview its install and setup steps.
-
 ## Run the starter team
 
 Use a fresh local OpenRig home, unique port, and dedicated psmux data directory.
