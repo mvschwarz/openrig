@@ -59,6 +59,8 @@ one command away. Your memory of the fleet is a claim about the past.
   Since 0.7.30, when a resumed Codex seat runs but OpenRig couldn't prove it reopened the requested
   conversation, `rig ps --nodes` shows `conversation unverified` (and `rig seat status`
   `Conversation: unverified since …`) beside the ready runtime; a later match in Codex's own records marks it verified.
+  Since 0.7.31, when OpenRig can't prove which process runs in a seat, it records `unconfirmed`, shown in seat status, not
+  `mismatch`, so a running seat no longer reads as stopped; `mismatch` still means a positively different process, conversation or pane.
   **`rig ps --resources`** shows this host's load and transcript capture cost. Since 0.7.30 it also reports
   CPU, memory and free space on the disks OpenRig uses; a paired machine's figures come through
   `GET /api/ps/resources?host=<id>`.
@@ -510,6 +512,9 @@ your context, your compaction and your replacement — and it is the only thing 
   `rig queue list --updated-since <time>` filters by update time before the page limit, and
   `rig resource link <kind> <url> <ref>` and `unlink` keep a rig's local catalog of outside links
   against a task or workflow (`rig resource list` shows it).
+  Since 0.7.31 a create's result says whether anything can hear the row now (`Reachability:` on stderr): a seat waiting
+  on its own queue, or that the row waits until the seat next reads its queue. `rig queue show` on a pending row says the
+  same. A seat counts as listening while it waits on its queue and for 2 minutes after; listening isn't a pickup.
 - **`rig queue show`** — what a row *actually says*. The header is not the body. On a closed row,
   `--full` adds `closingTransition`: how it ended, who closed it and the closing note. Since 0.7.28 it
   summarises the notes others added since the row was claimed, without counting answer receipts as
@@ -527,6 +532,12 @@ your context, your compaction and your replacement — and it is the only thing 
   event wake; the timer remains).
 - **`rig queue claim` / `unclaim`** — is this mine and running, or still pending where two agents
   might double-work it. Put it down honestly when it is not yours.
+- **`rig queue wait`** — since 0.7.31, wait for new work addressed to a seat (`--seat`, default `OPENRIG_SESSION_NAME`),
+  print it and exit, without claiming it. Run as a background task in Claude Code, including Claude Desktop's Code tab,
+  its exit wakes the conversation, so an agent in an app conversation picks up its own work with nobody typing.
+  `--since <cursor>` skips what an earlier wait printed, and `--timeout <seconds>` ends a wait nobody needs (Claude
+  Desktop asks before quitting while one runs). An answer to a request the agent sent comes back the same way when it
+  blocks its own row on that request. A stopping daemon answers every open wait.
 - **`rig queue update`** — record what happened in a form the rest of the system can act on. A
   `--note` does not reopen a terminal row; terminal-to-active repair requires explicit `--reopen`
   with both `--state` and `--note`. `--summary` on its own corrects a row's subject in any state,
@@ -541,7 +552,10 @@ your context, your compaction and your replacement — and it is the only thing 
   `--summary` or `--evidence-ref`, instead of refusing the whole update; note-append and
   re-estimate rules are unchanged, and the receipt names a requested field the stored row doesn't
   carry.
-  Since 0.7.28 `--note-file <path|->` takes the note from a file or stdin. **A note wakes no one:**
+  Since 0.7.28 `--note-file <path|->` takes the note from a file or stdin. Since 0.7.31 the other queue verbs
+  that take a note, reason or text have the same file forms (`--note-file`, `--reason-file`, `--text-file`), as do
+  `rig send` and `rig broadcast` (`--text-file`) and `rig stream emit` (`--body-file`): text read that way is never
+  parsed by a shell, so backticks and `$(...)` in an agent's prose stay text. **A note wakes no one:**
   on another seat's open row it goes into the history, and the update says it doesn't wake that
   seat and how to reach it. Send what they need now with `rig send <owner> …`, or make it a task
   with `rig queue create --destination <owner> …`.
@@ -1199,7 +1213,12 @@ not have to tear one down to change it, and you rarely have to start from nothin
   exactly one existing seat. It uses no resume, fork, rebuild, snapshot, or restore packet;
   siblings and durable work stay put, and unmanaged ambiguity refuses. With `--stop`, a seat with a
   still-live older session is refused before anything is stopped; `--plan` previews it. A pane
-  left holding only a shell after a failed start is replaced without `--stop`.
+  left holding only a shell after a failed start is replaced without `--stop`. Since 0.7.31 `--recap` types a short
+  recap of the seat's earlier session (its last few exchanges, read from its record) as the new session's last startup
+  input; it stays a fresh session. `--plan` says whether a recap is available, and the result's `recap` says what was
+  seen of the send (`consumed`, `accepted`, `unconfirmed` or `none`), never that the agent read it. A resume that falls
+  back to a fresh start sends one the same way. `GET /api/rigs/<rigId>/nodes/<logicalId>/native-sessions` lists the
+  seat's earlier conversations, newest first, and how each began and ended.
 - **A new seat's first startup message is OpenRig's identity context, not a task.** A seat with
   nothing else to start with (no role file, no restore, no obligations) is asked to run
   `rig whoami --json`, reply with its identity and readiness, and wait for an assignment.
@@ -2096,6 +2115,9 @@ reaching them is ordinary work rather than an escalation.
   see which host you are acting on, and check a registered host is *actually* usable end to end.
   `rig host edit <id>` corrects an entry (its id and transport stay fixed), and `rig host remove <id>` deletes
   only the registry entry: credential files, the learned identity and the selection stay as they are.
+  Since 0.7.31 `--headers-file <path>` (http transport) sends a private file's `Name: value` headers, such as an access
+  gateway's service token, with every request to that machine and nowhere else, and `--host-id <hostId>` declares a pull
+  receiver's id; a saved pull position then resumes only with the same sender.
   Since 0.7.30, when `rig host edit` ends pull delivery on an `ssh` or `http` entry, it says how many
   tasks still wait for that host and gives the command that restores delivery,
   `rig host edit <id> --queue-delivery pull` (`stagedRows` in `--json`, null when the count couldn't
@@ -2595,7 +2617,10 @@ your circumstances is configuration, and the ones that are not, another agent ca
   `docs/reference/mcp-requests.md` is one short reference for requests through these tools: choosing a
   recipient, one id per request reused on a retry with a readback, what the create warnings mean,
   following a request and its successors, answering items addressed to you, and the errors the tools
-  return. Since 0.7.28 a question to a
+  return. Since 0.7.31 `rig_queue_wait` waits for new work addressed to the seat, 45 seconds a call by default
+  (`rig mcp serve --wait-ceiling <seconds>` raises it), and a connection whose credential names further seats
+  (`OPENRIG_SEATS` beside `OPENRIG_SESSION_NAME`, or `rig mcp token add --seats`) lets each conversation choose its
+  seat with `rig_join` and pass the handle as `as`; a call without `as` acts as the connection's own seat. Since 0.7.28 a question to a
   selected lead can opt in (`lateAnswer: true`) to have the lead's recorded answer sent to the
   connection's person if the wait ends first. Since 0.7.17, for an external
   connection, `rig_queue_show` labels who acted apart from the reader (`viewer`, `item.createdBy`,
