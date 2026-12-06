@@ -18,7 +18,8 @@ import { waitPaneDead, type PaneCutoverTiming } from "./pane-cutover.js";
 import { pinTerminal, signalChecked, type TerminalPin } from "./runtime-exit.js";
 import type { PaneTerminal, TmuxAdapter } from "../adapters/tmux.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
-import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
+import { captureClaudeContinuation, withoutSideloadedOptions, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
+import { CLAUDE_PLUGIN_DIRS_ENV, claudeSideloadEnabled } from "./claude-core-plugin-env.js";
 import { readClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
@@ -223,6 +224,9 @@ interface Observed {
   relaunchArgs: string[];
   /** The running Claude's own arguments, as captured: the settings files they name stay while it may still run. */
   liveArgs: readonly string[];
+  /** `launch.claude_sideload`, as this restart read it once: off, the relaunch gets no CLAUDE_CODE_PLUGIN_DIRS from the
+   *  pane's shell or its session (#3245). */
+  sideload: boolean;
   configDir: string | null | undefined;
   executable: string;
   priorRemainOnExit: string | null;
@@ -356,7 +360,7 @@ export class ClaudeInPlaceRestart {
     // no generation, and the pane's session environment can name an earlier tenure (an account switch's relaunch starts
     // a new one), whose hooks the bridge refuses as a prior occupant's.
     const generation = this.deps.sessionRegistry.currentOccupantTenure(target.seat.nodeId)?.generationUuid ?? null;
-    const binding: NodeBinding = generation ? { ...target.binding, launchGeneration: generation } : target.binding;
+    const binding: NodeBinding = { ...target.binding, ...(generation ? { launchGeneration: generation } : {}), claudeSideload: observed.sideload };
 
     progress.stage = "build";
     // The relaunch runs in the folder the running Claude runs in (Claude keeps conversations per folder): a managed
@@ -436,7 +440,8 @@ export class ClaudeInPlaceRestart {
       }
       progress.stage = "respawn";
       recordLaunch();
-      const respawned = await this.deps.tmux.respawnPane(pane, built.command, { cwd: observed.relaunchCwd, groupSeatOf: target.seat.nodeId });
+      const respawned = await this.deps.tmux.respawnPane(pane, built.command, { cwd: observed.relaunchCwd, groupSeatOf: target.seat.nodeId,
+        ...(observed.sideload ? {} : { removeEnv: [CLAUDE_PLUGIN_DIRS_ENV] }) });
       if (!respawned.ok) return this.afterFailedStop(target, report, observed.chain, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
       if (respawned.warnings) report.warnings.push(...respawned.warnings);
       progress.stage = "resume";
@@ -604,13 +609,18 @@ export class ClaudeInPlaceRestart {
       return { ok: false, code: "launch_unreadable", message: `The executable to relaunch couldn't be established (${launcher.detail}). Nothing was stopped.`,
         guidance: "Nothing substitutes a fresh start or today's ordinary launch for an unreadable running one." };
     }
-    const captured = await this.io.captureLaunch(process.pid, launcher.target, sessionName);
-    if (!captured.args) {
+    const running = await this.io.captureLaunch(process.pid, launcher.target, sessionName);
+    if (!running.args) {
       return { ok: false, code: "launch_unreadable",
-        detail: { warnings: captured.warnings.map((w) => w.replace(/; using the seat's ordinary (?:launch settings|arguments)\./, "; this restart refuses rather than use the seat's ordinary launch.")) },
+        detail: { warnings: running.warnings.map((w) => w.replace(/; using the seat's ordinary (?:launch settings|arguments)\./, "; this restart refuses rather than use the seat's ordinary launch.")) },
         message: "The running Claude's launch couldn't be read or mapped, so it can't be kept: nothing replaces it with today's ordinary launch. Nothing was stopped.",
         guidance: "Its exact arguments are read from the OS (Linux /proc; macOS its launch record) and mapped with the target Claude's --help." };
     }
+    // #3245: with launch.claude_sideload off the relaunch leaves off what a fresh launch would, and its pane doesn't get
+    // CLAUDE_CODE_PLUGIN_DIRS from the session's environment, where a launch with the setting on may have left it.
+    const sideload = claudeSideloadEnabled();
+    const kept = { ...running, args: running.args };
+    const captured = sideload ? kept : withoutSideloadedOptions(kept);
     warnings.push(...captured.warnings);
     // The folder the running Claude runs in: the relaunch runs there too (Claude keeps conversations per folder).
     const facts = await this.io.readProcess(process.pid);
@@ -685,6 +695,13 @@ export class ClaudeInPlaceRestart {
     for (const setting of composed.settings) {
       if (setting.result === "set" || setting.result === "cleared") reasons.push(`${setting.name}: ${setting.detail}`);
     }
+    // #3245: with launch.claude_sideload off, what the relaunch leaves off that the running Claude has is a change too.
+    if (!sideload) {
+      if (captured !== kept) reasons.push(`launch.claude_sideload is off: the relaunch leaves off ${captured.dropped?.filter((flag) => !kept.dropped?.includes(flag)).join(", ")}`);
+      const env = await this.io.readEnvironment(process.pid).catch(() => null);
+      if (!env) unknown.push(`whether the running Claude has ${CLAUDE_PLUGIN_DIRS_ENV} (its environment couldn't be read), which the relaunch leaves off with launch.claude_sideload off`);
+      else if (env[CLAUDE_PLUGIN_DIRS_ENV] !== undefined) reasons.push(`launch.claude_sideload is off: the relaunch leaves off the running Claude's ${CLAUDE_PLUGIN_DIRS_ENV}`);
+    }
     const applies = reasons.length > 0 || unknown.length > 0;
 
     const options = composed.args.filter((arg) => arg.startsWith("-")).map((arg) => arg.split("=", 1)[0]!);
@@ -714,6 +731,8 @@ export class ClaudeInPlaceRestart {
       // What the run applies besides the arguments: the seat's token reference, the permission selection that picks the
       // managed or classic launch, and the shell a wrapped relaunch runs in.
       auth: auth ? [auth.label, auth.kind, auth.tokenFile] : null, permission: [binding.permissionMode ?? null, binding.launchPosture ?? null], launchShell: launchShell ?? null,
+      // #3245: the setting decides the relaunch's options and environment, whatever its arguments.
+      sideload,
     });
     if (!targetVersion) couldNotSee.push(`the target's version (${launcher.target} --version)`);
     if (!executablePath) couldNotSee.push("the running Claude's executable file (the OS didn't name it)");
@@ -757,7 +776,7 @@ export class ClaudeInPlaceRestart {
       notVerified: NOT_VERIFIED,
       warnings,
     };
-    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, liveArgs: captured.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit, terminal,
+    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, liveArgs: running.args, configDir: captured.configDir, sideload, executable: launcher.target, priorRemainOnExit, terminal,
       ...(launchShell ? { launchShell } : {}),
       launchRecord: { launcher: launcher.launcher,
         launcherHow: !launcher.launcher ? `no launcher: ${launcher.detail}` : recorded?.launcher === launcher.launcher ? recorded.launcherHow

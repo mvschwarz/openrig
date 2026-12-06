@@ -39,6 +39,8 @@ export interface ClaudeLaunchTarget {
   runtimeSwitch?: { fromRuntime: string; session: string; pane: string; generation: string };
   /** A resume, which waits for Claude to start: its token step records what it did, for the launch to read afterwards. */
   recordToken?: boolean;
+  /** #3245: `launch.claude_sideload` as this launch's operation read it (default on): off, no plugin folder is forwarded. */
+  claudeSideload?: boolean;
 }
 
 /** A launch's token step, and where it records what it did as Claude started (or why it can't). */
@@ -106,8 +108,9 @@ export class ClaudeManagedLaunch {
 
   /** Names the seat's rig and member declare in `env:`, plus any one-off `rig up --env` names the
    *  launch recorded on the tmux session. Their values are already in the pane shell, which is
-   *  where the launch forwards them from. The launch keeps ownership of its own variables. */
-  private async seatEnvKeys(nodeId: string, session: string | undefined): Promise<string[]> {
+   *  where the launch forwards them from. The launch keeps ownership of its own variables. A launch passes its
+   *  `launch.claude_sideload` (#3245), which decides the plugin variable; a check of token names passes none. */
+  private async seatEnvKeys(nodeId: string, session: string | undefined, sideload?: boolean): Promise<string[]> {
     const keys = new Set<string>();
     try {
       const row = this.db.prepare(`SELECT n.env_json AS member, r.env_json AS rig
@@ -116,9 +119,9 @@ export class ClaudeManagedLaunch {
     } catch { /* A database from before seat env has no columns to read. */ }
     // A seat that selected the shipped openrig-core plugin has the plugin variable in its pane (the launch, or a
     // handover's respawned pane, put it there). The session's own name list can predate that, so name it here too.
-    if (seatCorePluginDir({ id: nodeId, runtime: "claude-code" }, this.db, undefined, this.pluginsDir)
+    if (sideload && (seatCorePluginDir({ id: nodeId, runtime: "claude-code" }, this.db, sideload, undefined, this.pluginsDir)
       || seatSkillPluginDirForNode(this.db, nodeId)
-      || (seatLaunchAdditionsForLaunch(this.db, nodeId).additions?.pluginDirs.length ?? 0) > 0) keys.add(CLAUDE_PLUGIN_DIRS_ENV);
+      || (seatLaunchAdditionsForLaunch(this.db, nodeId, sideload).additions?.pluginDirs.length ?? 0) > 0)) keys.add(CLAUDE_PLUGIN_DIRS_ENV);
     if (session && this.readSessionEnv) {
       // A one-off name is a convenience on top of the declared ones. If tmux can't be read, the
       // launch proceeds as it would for a seat with no one-off names.
@@ -128,6 +131,8 @@ export class ClaudeManagedLaunch {
         }
       } catch { /* No one-off names. */ }
     }
+    // #3245: with launch.claude_sideload off the variable is never forwarded, whatever put it in the pane.
+    if (sideload === false) keys.delete(CLAUDE_PLUGIN_DIRS_ENV);
     return [...keys].filter(key => validateSeatEnvName(key) === null && !MANAGED_LAUNCH_KEYS.includes(key));
   }
 
@@ -422,7 +427,8 @@ export class ClaudeManagedLaunch {
       ...(before.session ? { OPENRIG_SESSION_NAME: before.session } : {}),
       ...(generation ? { OPENRIG_OCCUPANT_GENERATION: generation } : {}),
       ...launchDirEnv(cwd) };
-    const seatKeys = (await this.seatEnvKeys(target.nodeId, before.session ?? undefined)).filter(key => !credentialKeys.includes(key));
+    const sideload = target.claudeSideload !== false;
+    const seatKeys = (await this.seatEnvKeys(target.nodeId, before.session ?? undefined, sideload)).filter(key => !credentialKeys.includes(key));
     const publicEnv = publicSeatEnvironment(this.sessionEnv);
     const assignments = Object.entries({ ...context.env, ...publicEnv, ...identity }).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);
     const forwarded = inherited.filter(key => !(key in identity) && !(key in publicEnv)).map(key => `export ${key}="\${${key}-}"`);
@@ -432,7 +438,7 @@ export class ClaudeManagedLaunch {
       .map(key => `if [ "\${${key}+set}" ]; then export ${key}; fi`);
     // A seat that loads the openrig-core plugin has its launch project in its pane (OPENRIG_SEAT_PROJECT_DIR): the plugin's
     // hooks use it to tell the seat from a Claude started elsewhere inside it. Forwarded by name; the pane supplies the value.
-    const loadsCorePlugin = seatCorePluginDir({ id: target.nodeId, runtime: "claude-code" }, this.db, undefined, this.pluginsDir) !== undefined;
+    const loadsCorePlugin = seatCorePluginDir({ id: target.nodeId, runtime: "claude-code" }, this.db, sideload, undefined, this.pluginsDir) !== undefined;
     const projectForwarded = loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV]
       .map(key => `if [ "\${${key}+set}" ]; then export ${key}; fi`) : [];
     // Expand in the target pane shell, whose terminal can differ from the daemon.

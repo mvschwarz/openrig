@@ -516,6 +516,20 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(delivery).not.toHaveBeenCalled();
   });
 
+  // #3245: the continuation delivers to the gated launch's running Claude, so it keeps the setting that launch read.
+  it("continues a gated occupant with the launch.claude_sideload its launch read, though the setting changed since", async () => {
+    const seat = seedSeat();
+    adapter.checkReady = async () => ({ ready: false, code: "hook_trust_gate", reason: "native gate" });
+    vi.stubEnv("OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "false");
+    try {
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+    adapter.checkReady = async () => ({ ready: true });
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode");
+    expect((await service.continueStartup(seat.sessionName)).ok).toBe(true);
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ skipHarnessLaunch: true, claudeSideload: false }));
+  });
+
   it("continues a fresh occupant once when another pending event for it arrives during the readiness check", async () => {
     const seat = seedSeat();
     adapter.checkReady = async () => ({ ready: false, code: "hook_trust_gate", reason: "native gate" });

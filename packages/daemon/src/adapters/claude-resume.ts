@@ -43,6 +43,8 @@ interface ClaudeResumeOptions {
   openrigHome?: string;
   /** The compaction settings the restore reads from, so the launch grants those files too. */
   restoreReadPolicy?: () => RestoreReadPolicy | null;
+  /** #3245: what a seat reads by path when its restore has launch.claude_sideload off, granted with the restore reads. */
+  sideloadOffReads?: (nodeId: string) => { files: string[]; trees: string[] };
   /** Slice 13: whether this restore adds a seat's hook bridge (opted in, on a Claude with asyncRewake). */
   hookBridgeLaunch?: (nodeId: string, executable?: string) => boolean | Promise<boolean>;
   launchTelemetry?: ClaudeLaunchTelemetry;
@@ -96,6 +98,8 @@ export class ClaudeResumeAdapter {
     claudeAutoMode?: ClaudeAutoModeChoice,
     /** The reserved occupant for this restore; the kept tmux pane may still carry its predecessor's value. */
     occupantGeneration?: string,
+    /** #3245: launch.claude_sideload as the restore read it; off, the seat's skill list and skills are readable. */
+    claudeSideload = true,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
       return { ok: false, code: "no_resume", message: "Claude resume not available" };
@@ -118,7 +122,7 @@ export class ClaudeResumeAdapter {
         if (!nodeId || !this.options.claudeManagedLaunch) await unresolvedClaudePermissionModes();
         managed = await this.options.claudeManagedLaunch!.prepare({ nodeId: nodeId!, cwd, session: tmuxSessionName,
           ...(executable ? { executable } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}),
-          ...(occupantGeneration ? { generation: occupantGeneration } : {}), recordToken: true,
+          ...(occupantGeneration ? { generation: occupantGeneration } : {}), recordToken: true, ...(claudeSideload ? {} : { claudeSideload }),
           ...(continuation?.configDir !== undefined ? { continuationConfigDir: continuation.configDir } : {}) }, selectedPermissionMode);
       } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
     }
@@ -141,6 +145,7 @@ export class ClaudeResumeAdapter {
     const restoreContext = {
       openrigHome: this.options.openrigHome, session: tmuxSessionName, cwd, nativeSessionId: resumeToken!,
       ...(this.options.restoreReadPolicy?.() ?? {}),
+      ...(nodeId && !claudeSideload && this.options.sideloadOffReads ? { skillReads: this.options.sideloadOffReads(nodeId) } : {}),
     };
     let launchArgs = withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext);
     let wrapperPrefix = "";
@@ -160,7 +165,7 @@ export class ClaudeResumeAdapter {
     const transportSettings = async (args: string[]) => transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
       args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName,
       configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
-      executable: managed?.executable ?? executable, warnings: tokenWarnings,
+      executable: managed?.executable ?? executable, warnings: tokenWarnings, ...(claudeSideload === false ? { claudeSideload: false } : {}),
     }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);
