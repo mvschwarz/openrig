@@ -71,9 +71,12 @@ describe("recording a Codex rotation at the write (#3484)", () => {
     expect(registry.codexResumeState(sessionId).rotation).toBeNull();
   });
 
-  it("records nothing when the token write is refused, and leaves the row as it was", () => {
-    // An operator-set token outranks a hook: the write is refused, so the row neither moves nor gains a rotation.
+  it("records nothing when the token write is refused, and does not even write the rotation columns", () => {
+    // An operator-set token outranks a hook: the write is refused, so the row neither moves nor gains a rotation. A
+    // rotation write of the same values would leave the row unchanged, so a trigger that aborts any such write shows it.
     anchored("operator");
+    db.exec("CREATE TEMP TRIGGER no_rotation_write BEFORE UPDATE OF resume_rotated_from, resume_rotated_process ON sessions "
+      + "BEGIN SELECT RAISE(ABORT, 'rotation columns written'); END");
     expect(registry.recordCodexHookSessionIdentity(sessionId, "codex_id", T2, read())).toBe(false);
     expect(stored()).toMatchObject({ resume_token: T1, resume_provenance: "operator" });
     expect(registry.codexResumeState(sessionId)).toMatchObject({ rotation: null, anchor: PROCESS });

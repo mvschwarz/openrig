@@ -1317,6 +1317,8 @@ describe("RestoreOrchestrator", () => {
       const codex = mockCodexResume();
       await createOrchestrator({ tmux: mockTmux(), codex, listProcesses: nativeLineage("codex", "before-clear") })
         .launchSingleNode(original.rigId, "worker", { snapshotId: periodic.id });
+      expect(vi.mocked(codex.resume).mock.calls).toHaveLength(1);
+      expect(vi.mocked(codex.resume).mock.calls[0]).toEqual(expect.arrayContaining(["before-clear"]));
       expect(vi.mocked(codex.resume).mock.calls.flat()).not.toContain("after-clear");
     });
 
