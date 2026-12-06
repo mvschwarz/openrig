@@ -13,6 +13,7 @@ import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import { DeliveryGuardError } from "../src/domain/seat-delivery-guard.js";
 import { rebindAndVerifyPaneIdentity } from "../src/domain/seat-attention-reconciler.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
@@ -41,7 +42,7 @@ function hookRows(parentPid: number): NativeProcessRow[] {
   ];
 }
 
-function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; afterPaste?: () => Promise<unknown> } = {}) {
+function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; afterPaste?: () => Promise<unknown>; beforeKeys?: (call: number) => Promise<unknown>; boxShowsText?: boolean } = {}) {
   const db = createFullTestDb();
   const rigRepo = new RigRepository(db), registry = new SessionRegistry(db), eventBus = new EventBus(db);
   const rig = rigRepo.createRig("my-rig");
@@ -51,12 +52,25 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
   registry.updateBinding(node.id, { tmuxSession: NAME, tmuxPane: "%1" });
   if (opts.stored !== null) registry.updateResumeToken(session.id, "codex_id", opts.stored ?? T1, "adoption");
   const generation = registry.currentOccupantTenure(node.id)!.generationUuid;
-  const sendText = vi.fn(async () => { await opts.afterPaste?.(); return { ok: true as const }; });
-  const sendKeys = vi.fn(async () => ({ ok: true as const }));
+  let pasted = false;
+  const sendText = vi.fn(async () => { await opts.afterPaste?.(); pasted = true; return { ok: true as const }; });
+  /** Enter keys that reached the pane: the adapter awaits its pane and input checks (`beforeKeys`), then runs the caller's
+   *  last synchronous callback, which can refuse, then writes. */
+  const keyWrites = vi.fn();
+  const sendKeys = vi.fn(async (_target: string, _keys: string[], beforeInput?: () => void) => {
+    await opts.beforeKeys?.(sendKeys.mock.calls.length);
+    try { beforeInput?.(); } catch (error) {
+      if (error instanceof DeliveryGuardError) return { ok: false as const, code: error.code, message: error.message };
+      throw error;
+    }
+    keyWrites();
+    return { ok: true as const };
+  });
   const tmux = {
     hasSession: async () => true, probeSession: async () => ({ state: "present" as const }), sendText, sendKeys,
-    capturePaneContent: async () => "idle prompt\n❯ ", getPanePid: async () => 1135, listPanes: async () => [{ id: "%1" }],
+    capturePaneContent: async () => (opts.boxShowsText && pasted ? "• Previous turn\n\n› next task\n\n  gpt-5.5 xhigh fast · ~/project\n  ? for shortcuts" : "idle prompt\n❯ "), getPanePid: async () => 1135, listPanes: async () => [{ id: "%1" }],
     getPaneCommand: async () => "bash",
+    lastClientActivity: async () => null,
   } as unknown as TmuxAdapter;
   const listProcesses = vi.fn(async () => rows());
   const activity = new AgentActivityStore({ db, eventBus });
@@ -98,7 +112,7 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
   const identity = () => rebindAndVerifyPaneIdentity({ db, sessionRegistry: registry, tmux, nodeId: node.id, sessionName: NAME, runtime: "codex",
     expectedResumeToken: (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string }).resume_token,
     listProcesses });
-  return { db, hook, resumeHook, resumed, send, stored, sendText, sendKeys, listProcesses, adopt, relaunch, launchAnchor, identity };
+  return { db, hook, resumeHook, resumed, send, stored, sendText, sendKeys, keyWrites, listProcesses, adopt, relaunch, launchAnchor, identity };
 }
 
 describe("a resumed Codex seat after /clear (#3484)", () => {
@@ -152,6 +166,38 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
       expect((result as { error: string }).error).toContain("Enter was not sent");
       expect(sendText).toHaveBeenCalledTimes(1);
       expect(sendKeys).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("does not press Enter when a second /clear lands while the adapter checks the pane before the key", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    let during: () => Promise<unknown> = async () => {};
+    const { db, hook, resumed, send, stored, sendText, keyWrites } = setup(() => rows, { beforeKeys: () => during() });
+    try {
+      resumed();
+      await hook(T2);
+      during = () => hook(T3);
+      const result = await send();
+      expect(stored()).toMatchObject({ resume_token: T3, resume_rotated_from: null });
+      expect(result).toMatchObject({ ok: false, sent: true, reason: "target_runtime_conflict" });
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(keyWrites).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("does not press Enter again on its own text when a second /clear lands before the retry's key", async () => {
+    const rows = [...paneRows(), ...hookRows(1205)];
+    let during: (call: number) => Promise<unknown> = async () => {};
+    const { db, hook, resumed, send, stored, keyWrites } = setup(() => rows, { beforeKeys: (call) => during(call), boxShowsText: true });
+    try {
+      resumed();
+      await hook(T2);
+      during = (call) => (call === 2 ? hook(T3) : Promise.resolve());
+      const result = await send();
+      expect(stored()).toMatchObject({ resume_token: T3, resume_rotated_from: null });
+      expect(result).toMatchObject({ ok: true });
+      expect((result as { warning?: string }).warning ?? "").toContain("still in its input box");
+      expect(keyWrites).toHaveBeenCalledTimes(1);
     } finally { db.close(); }
   });
 

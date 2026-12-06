@@ -3709,7 +3709,13 @@ export class SessionTransport {
     const bindingChanged = () => JSON.stringify(this.getSessionMeta(sessionName)) !== JSON.stringify(sessionMeta);
     // Claude sends read the binding again after the paste. A Codex send admitted on a rotation does too, so a second /clear
     // that cleared the rotation while it waited cannot get this text submitted; other Codex sends are unchanged.
-    const rechecksBinding = runtime === "claude-code" || (runtime === "codex" && sessionMeta.rotation !== null);
+    const rotationAdmitted = runtime === "codex" && sessionMeta.rotation !== null;
+    const rechecksBinding = runtime === "claude-code" || rotationAdmitted;
+    // The adapter awaits its pane and input checks before it writes, so a check made before the call can be stale by the
+    // key. For a rotation-admitted send the binding is read once more in the adapter's last synchronous step before Enter.
+    const beforeEnter = rotationAdmitted ? () => {
+      if (bindingChanged()) throw new DeliveryGuardError("recipient_binding_changed", "the recipient's binding changed");
+    } : undefined;
     const changedRecipient = (sent = false): SendResult => ({ ok: false, sessionName, sent, reason: "target_runtime_conflict",
       error: sent ? "Recipient binding changed after paste; Enter was not sent." : "Recipient binding changed; no text was sent." });
     const checkClaudeTarget = async (): Promise<SendResult | null> => {
@@ -3799,9 +3805,10 @@ export class SessionTransport {
         this.tmuxAdapter.deliveryGuard?.expectStagedInput(sessionName, staged);
         // Read again in the adapter's last synchronous step before the key (and before its read-only fallback's paste),
         // after its own awaited checks, as the submit-only path's beforeKey does: a cancel then writes nothing.
-        const last = (inner?: () => void) => cancelled ? () => {
+        const last = (inner?: () => void) => cancelled || beforeEnter ? () => {
           inner?.();
-          if (cancelled()) throw new DeliveryGuardError(CALLER_CANCELLED, "caller cancelled before the key");
+          beforeEnter?.();
+          if (cancelled?.()) throw new DeliveryGuardError(CALLER_CANCELLED, "caller cancelled before the key");
         } : inner;
         const entered = await this.runStage("session_transport.submit_again", () => checkOriginal
           ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], last(beforeOriginalInput), { beforeKeys: checkOriginal })
@@ -4556,14 +4563,16 @@ export class SessionTransport {
       submitResult = await this.runStage(
         "session_transport.submit",
         () => {
-          if (checkOriginal) return this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => { beforeOriginalInput(); enterIssued = true; }, { beforeKeys: checkOriginal });
+          if (checkOriginal) return this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => { beforeOriginalInput(); beforeEnter?.(); enterIssued = true; }, { beforeKeys: checkOriginal });
           opts?.beforeWrite?.(); enterIssued = true;
-          return opts?.beforeWrite ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], opts.beforeWrite) : this.tmuxAdapter.sendKeys(sessionName, ["Enter"]);
+          return opts?.beforeWrite || beforeEnter
+            ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => { opts?.beforeWrite?.(); beforeEnter?.(); }) : this.tmuxAdapter.sendKeys(sessionName, ["Enter"]);
         },
         (result) => result.ok ? "ok" : "failed",
       );
       if (!submitResult.ok) {
         promptSubmit?.stop();
+        if (submitResult.code === "recipient_binding_changed") return observe(changedRecipient(true));
         const policyRefusal = typeof submitResult.code === "string" && (submitResult.code.startsWith("expected_identity_") || submitResult.code.startsWith("draft_") || submitResult.code === "managed_compaction_pending");
         return observe({
           ok: false,
