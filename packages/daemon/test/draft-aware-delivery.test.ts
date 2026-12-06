@@ -1511,6 +1511,18 @@ describe("supported seat and queue integration", () => {
     expect(f.writes).toEqual([]);
   });
 
+  it("a wake refused as no longer applicable takes no held message's place: the sender's earlier held message stays held", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    f.outbox.retain({ outboxId: "held-earlier", senderSession: "sender@test", destinationSession: "worker@test", body: "earlier held request" }, f.guard.target("worker@test"));
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+    const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+    f.hooks.load = () => { f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId); };
+    await f.repo.drainPendingWakeIntents();
+    expect(f.guarded.lookup(id)).toMatchObject({ state: "held", reason: "draft_wake_superseded" });
+    expect(f.outbox.getById("held-earlier")).toMatchObject({ deliveryState: "retained", body: "earlier held request" });
+    expect(f.outbox.coalescedInto(id)).toEqual([]);
+  });
+
   it.each([false, true])("coalesced wakes preserve every original ID and body (held: %s)", async held => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); if (held) f.bodies.a = "draft"; const ids: string[] = [];
     for (let i = 0; i < 2; i++) {
