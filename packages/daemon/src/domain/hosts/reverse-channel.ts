@@ -445,6 +445,9 @@ export interface ReverseDialerOptions {
   idleTimeoutMs?: number;
   /** For the refusal check (tests). */
   fetchImpl?: typeof fetch;
+  /** A sign-in door in front of the home: its pass, read again for every dial and refusal check (the dial-home headers file), so a
+   *  renewed pass is used at the next dial. Never the grant: the Authorization header is always this machine's token. */
+  headers?: () => Record<string, string>;
   /** Hears each channel's socket as it opens, so a caller can report what it has buffered (HomeDialer's status). */
   onSocket?: (ws: WebSocket | null) => void;
   onEvent?: (e: DialerEvent) => void;
@@ -478,12 +481,21 @@ export async function runReverseChannelDialer(opts: ReverseDialerOptions): Promi
   }
 }
 
+/** The door's headers for one dial: the caller's reader, never allowed to replace this machine's own Authorization. */
+function doorHeaders(opts: ReverseDialerOptions): Record<string, string> {
+  let h: Record<string, string> = {};
+  try { h = opts.headers?.() ?? {}; } catch { h = {}; }
+  return Object.fromEntries(Object.entries(h).filter(([k]) => k.toLowerCase() !== "authorization"));
+}
+
 /** True only when the home answers this machine's channel route with 401 (its token isn't the one the home holds). */
 async function homeRefuses(opts: ReverseDialerOptions): Promise<boolean> {
   try {
     const r = await (opts.fetchImpl ?? fetch)(`${opts.homeUrl.replace(/\/$/, "")}/api/reverse-channel/${encodeURIComponent(opts.hostId)}`, {
-      headers: { authorization: `Bearer ${opts.token}` }, signal: AbortSignal.any([opts.signal, AbortSignal.timeout(5_000)]) });
-    return r.status === 401;
+      headers: { ...doorHeaders(opts), authorization: `Bearer ${opts.token}` }, signal: AbortSignal.any([opts.signal, AbortSignal.timeout(5_000)]) });
+    // A sign-in door's own refusal (its x-openrig-front-door answer: no pass, or one it no longer takes) isn't the home refusing this
+    // machine's grant: the dial waits and tries again with the file read anew, rather than saying the home forgot this machine.
+    return r.status === 401 && !r.headers.get("x-openrig-front-door");
   } catch { return false; }
 }
 
@@ -507,7 +519,7 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
     drain.unref?.();
     let ws: WebSocket;
     try {
-      ws = openSocket(`${wsBase}/api/reverse-channel/${encodeURIComponent(opts.hostId)}`, { Authorization: `Bearer ${opts.token}` });
+      ws = openSocket(`${wsBase}/api/reverse-channel/${encodeURIComponent(opts.hostId)}`, { ...doorHeaders(opts), Authorization: `Bearer ${opts.token}` });
     } catch { clearInterval(drain); resolve(false); return; }
     const send = (frame: Frame): boolean => {
       if (ended || ws.readyState !== ws.OPEN) return false;

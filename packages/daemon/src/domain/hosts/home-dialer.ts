@@ -2,15 +2,18 @@
 // person to keep running. `rig host dial-home <home> --attempt <id>` asks this daemon to pair over the home's attempt connection; on
 // approval it saves where home is (dial-home.json under the OpenRig home: the home's URL and this machine's id there, no secret) and
 // starts the dialer, which then starts with this daemon every time. The credential is this daemon's own operator token, read at start:
-// the pairing grant the home holds. `--remove` stops it and forgets the file.
+// the pairing grant the home holds. `--remove` stops it and forgets the file. A home behind a sign-in door also needs the door's pass on
+// every dial: `--headers-file <path>` names a private file of `Name: value` lines (the same format and reader as a host's headers_file),
+// read again for the attempt and for every dial and refusal check. dial-home.json keeps only its path, never what's in it.
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { getOpenRigHome } from "../../openrig-compat.js";
+import { readHostHeaders } from "./host-headers.js";
 import { runReverseChannelDialer, type DialerEvent } from "./reverse-channel.js";
 import { runAttemptDial, type AttemptDialResult } from "./reverse-attempt.js";
 
-export interface DialHomeConfig { homeUrl: string; hostId: string; pairedAt: string }
+export interface DialHomeConfig { homeUrl: string; hostId: string; pairedAt: string; headersFile?: string }
 export type DialHomeState =
   | { state: "off" }
   | { state: "linking"; homeUrl: string; code: string | null; since: string; attempt: string }
@@ -48,7 +51,8 @@ export class HomeDialer {
   config(): DialHomeConfig | null {
     try {
       const c = JSON.parse(readFileSync(this.file(), "utf8")) as Partial<DialHomeConfig>;
-      return typeof c.homeUrl === "string" && HOME_URL.test(c.homeUrl) && typeof c.hostId === "string" && c.hostId ? { homeUrl: c.homeUrl, hostId: c.hostId, pairedAt: String(c.pairedAt ?? "") } : null;
+      return typeof c.homeUrl === "string" && HOME_URL.test(c.homeUrl) && typeof c.hostId === "string" && c.hostId
+        ? { homeUrl: c.homeUrl, hostId: c.hostId, pairedAt: String(c.pairedAt ?? ""), ...(typeof c.headersFile === "string" && isAbsolute(c.headersFile) ? { headersFile: c.headersFile } : {}) } : null;
     } catch { return null; }
   }
 
@@ -79,8 +83,21 @@ export class HomeDialer {
       }
     };
     void (this.deps.dial ?? runReverseChannelDialer)({ homeUrl: c.homeUrl, hostId: c.hostId, token: this.deps.token, localUrl, signal: ac.signal, idleTimeoutMs: IDLE_MS, onEvent,
+      ...(c.headersFile ? { headers: this.doorHeaders(c.headersFile) } : {}),
       onSocket: (ws) => { if (this.running === ac && !ac.signal.aborted) this.socket = ws; } })
       .finally(() => { if (this.running === ac) { this.running = null; this.current = { state: "off" }; } });
+  }
+
+  /** The door's headers, read from the file at each call (a renewed pass is used at the next dial); an unreadable file sends none and says
+   *  why once per problem, and the door's refusal then shows as a dial that waits and tries again. */
+  private doorHeaders(file: string): () => Record<string, string> {
+    let said = "";
+    return () => {
+      const r = readHostHeaders({ id: "dial-home", headers_file: file });
+      if (r.ok) { said = ""; return r.headers; }
+      if (r.detail !== said) { said = r.detail; this.deps.log?.(`[dial-home] ${r.detail}: dialing without the door's pass`); }
+      return {};
+    };
   }
 
   stop(): void {
@@ -100,8 +117,13 @@ export class HomeDialer {
   }
 
   /** Pairs over the home's attempt connection; on approval saves the file and starts the dialer. Resolves with the outcome. */
-  link(homeUrl: string, attempt: string): Promise<AttemptDialResult> {
+  link(homeUrl: string, attempt: string, opts: { headersFile?: string } = {}): Promise<AttemptDialResult> {
     if (!HOME_URL.test(homeUrl)) throw new Error("the home's address must be an http(s) URL");
+    const headersFile = opts.headersFile;
+    if (headersFile !== undefined && (!headersFile || !isAbsolute(headersFile))) throw new Error("the headers file needs an absolute path");
+    // Read now, so a file that can't be used says so before an attempt is spent.
+    const headers = headersFile ? readHostHeaders({ id: "dial-home", headers_file: headersFile }) : { ok: true as const, headers: {} };
+    if (!headers.ok) throw new Error(headers.detail);
     if (!/^[A-Za-z0-9_-]{22}$/.test(attempt)) throw new Error("that isn't an attempt id from the home (22 letters, digits, '-' or '_')");
     if (this.current.state === "linking") throw new Error("already linking; wait for that to finish");
     if (!this.deps.token) throw new Error("this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so linking has nothing to hand over; start it with one, then link");
@@ -113,13 +135,13 @@ export class HomeDialer {
     this.current = { state: "linking", homeUrl, code: null, since: this.iso(), attempt };
     return (async () => {
       try {
-        const result = await (this.deps.attemptDial ?? runAttemptDial)({ homeUrl, attempt, localUrl, signal: ac.signal,
+        const result = await (this.deps.attemptDial ?? runAttemptDial)({ homeUrl, attempt, localUrl, signal: ac.signal, ...(headersFile ? { headers: headers.headers } : {}),
           onCode: (code) => { if (this.running === ac && !ac.signal.aborted && this.current.state === "linking") this.current = { ...this.current, code }; } });
         // Remove or a newer link owns the state now; this earlier approval must not recreate its saved link.
         if (this.running !== ac || ac.signal.aborted) return { outcome: "closed" };
         if (result.outcome === "approved" && result.hostId) {
           const tmp = `${this.file()}.${randomBytes(4).toString("hex")}.tmp`;
-          writeFileSync(tmp, `${JSON.stringify({ homeUrl, hostId: result.hostId, pairedAt: this.iso() } satisfies DialHomeConfig, null, 2)}\n`, { mode: 0o600 });
+          writeFileSync(tmp, `${JSON.stringify({ homeUrl, hostId: result.hostId, pairedAt: this.iso(), ...(headersFile ? { headersFile } : {}) } satisfies DialHomeConfig, null, 2)}\n`, { mode: 0o600 });
           renameSync(tmp, this.file());
         }
         this.lastLink = { outcome: result.outcome, at: this.iso(), attempt };

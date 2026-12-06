@@ -21,7 +21,7 @@
 
 import { Command } from "commander";
 import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigUrl } from "../openrig-compat.js";
@@ -1110,6 +1110,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--attempt <id>", "The link attempt's ID, made on the home machine (single use, 10 minutes)")
     .option("--status", "Show this machine's link to its home machine")
     .option("--remove", "Stop dialing and forget the home machine (the home machine forgets this machine separately)")
+    .option("--headers-file <path>", "A home behind a sign-in door: a private file of 'Name: value' lines (the door's pass) sent on every dial; this daemon reads it each time, so a renewed pass is used")
     .addHelpText("after", `
 The home machine is the other OpenRig machine this one links to. Its daemon must have reverse-channel support enabled (OPENRIG_REVERSE_CHANNEL=1).
 
@@ -1117,10 +1118,12 @@ On the home daemon, create an attempt with POST /api/hosts/reverse-attempts and 
 
 The response gives the attempt ID. When OPENRIG_REVERSE_DIAL_URL is configured on the home daemon, it also gives dialUrl and the complete command. Otherwise, use the home's reachable HTTP(S) address.
 
+If the home machine requires sign-in (a sign-in door in front of its daemon), add --headers-file <path> with the door's pass, the same file format as a host's headers_file. This daemon reads it for every dial.
+
 Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.`)
     .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN)")
     .option("--json", "JSON output")
-    .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean }) => {
+    .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean; headersFile?: string }) => {
       type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
         lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number };
       const client = new DaemonClient();
@@ -1148,8 +1151,11 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
           return;
         }
         if (!opts.attempt) { console.error("Give the link attempt's ID from the home machine: rig host dial-home <address> --attempt <id>"); process.exitCode = 1; return; }
+        const headersFile = opts.headersFile !== undefined ? opts.headersFile.trim() : undefined;
+        if (headersFile !== undefined && (!headersFile || !isAbsolute(headersFile))) { console.error(`--headers-file needs an absolute path (got '${opts.headersFile}')`); process.exitCode = 1; return; }
+        if (headersFile && headersFileOpenToOthers(headersFile)) console.error(`warning: ${headersFile} can be read by other users of this machine (chmod 600 ${headersFile})`);
         // The attempt identifies this link; client and daemon clocks need not agree.
-        const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim() }, { headers: operatorAuthHeaders(opts.bearer) });
+        const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim(), ...(headersFile ? { headersFile } : {}) }, { headers: operatorAuthHeaders(opts.bearer) });
         if (started.status === 401) { console.error("Operator authentication failed (HTTP 401). Use this daemon's operator bearer token via OPENRIG_AUTH_BEARER_TOKEN or --bearer <token>."); process.exitCode = 1; return; }
         if (started.status !== 202) { console.error(started.data?.message ?? started.data?.error ?? `HTTP ${started.status}`); process.exitCode = 1; return; }
         // Follow it to its end: the person approves the code on this machine; the attempt expires after 10 minutes.

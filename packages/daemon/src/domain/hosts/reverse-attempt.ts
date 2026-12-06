@@ -233,12 +233,14 @@ export interface AttemptDialResult { outcome: string; hostId?: string; code?: st
 
 /** Dials an attempt and serves the home's pair client from this machine's own daemon; resolves with the outcome (and, approved, the
  *  machine's id at the home). `onCode` hears the pairing code the person approves on this machine. */
-export function runAttemptDial(opts: { homeUrl: string; attempt: string; localUrl: string; signal?: AbortSignal; onEvent?: (e: string) => void; onCode?: (code: string) => void; deadlineMs?: number }): Promise<AttemptDialResult> {
+export function runAttemptDial(opts: { homeUrl: string; attempt: string; localUrl: string; signal?: AbortSignal; onEvent?: (e: string) => void; onCode?: (code: string) => void; deadlineMs?: number;
+  /** A sign-in door in front of the home: its pass, from the headers file dial-home was given (read just before this dial). */
+  headers?: Record<string, string> }): Promise<AttemptDialResult> {
   return new Promise((resolve) => {
     let ws: WebSocket;
     const result: AttemptDialResult = { outcome: "closed" };
     try {
-      ws = new (WebSocket as unknown as new (u: string, i: object) => WebSocket)(`${opts.homeUrl.replace(/\/$/, "").replace(/^http/, "ws")}/api/reverse-channel/attempt/${encodeURIComponent(opts.attempt)}`, {});
+      ws = new (WebSocket as unknown as new (u: string, i: { headers: Record<string, string> }) => WebSocket)(`${opts.homeUrl.replace(/\/$/, "").replace(/^http/, "ws")}/api/reverse-channel/attempt/${encodeURIComponent(opts.attempt)}`, { headers: { ...(opts.headers ?? {}) } });
     } catch { resolve({ outcome: "failed" }); return; }
     const send = (f: object) => { try { ws.send(JSON.stringify(f)); } catch { /* gone */ } };
     // The home's word alone never links this machine: it's approved only when this machine's own daemon answered "approved" for the
