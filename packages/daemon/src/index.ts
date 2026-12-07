@@ -505,6 +505,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // #2940: keep_alive seats are watched from here on; boot-time recovery stays with the kernel boot in createDaemon.
         deps.keepAliveSupervisor?.start();
         deps.networkConnector?.start();
+        // a machine linked to a home that can't reach it dials that home now (dial-home.json; nothing to do otherwise).
+        deps.homeDialer?.start();
         // The fleet inventory export on its own timer: with no enrollment it makes no call.
         deps.fleetInventory?.start();
         // Guarded-delivery restart recovery runs in createDaemon, before the hook bridge's sweep can take a claim.
@@ -586,6 +588,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
       ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
+      // The machine side of a link to its home (rig host dial-home): its dial loop and live channel end with the daemon.
+      ["home-dialer", () => deps.homeDialer?.stop()],
       ["stream-intake", () => deps.streamIntakeCoordinator?.stop()],
       ["draft-delivery", () => deps.sessionTransport?.guardedDelivery?.stop()],
       ["seat-activity", () => deps.seatActivityService?.stop()],

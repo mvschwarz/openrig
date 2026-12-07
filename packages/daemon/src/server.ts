@@ -138,6 +138,9 @@ import { registerTerminalWs } from "./routes/terminal-ws.js";
 import { closeWebSocketServer } from "./daemon-shutdown.js";
 import { createNodeWebSocket } from "@hono/node-ws";
 import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute } from "./domain/hosts/reverse-channel.js";
+import { ReverseAttempts, registerAttemptRoutes } from "./domain/hosts/reverse-attempt.js";
+import { HomeDialer } from "./domain/hosts/home-dialer.js";
+import { authBearerTokenMiddleware } from "./middleware/auth-bearer-token.js";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -176,6 +179,8 @@ export interface AppDeps {
   bindPlan?: { mode: "explicit" | "default"; hosts: string[]; tailscaleDetected: boolean; ignoredRoutingHost?: string };
   /** Main daemon HTTP sockets actually bound, independent of the startup bind plan. */
   boundListeners?: () => Array<{ address: string; port: number }>;
+  /** The machine's side of a reverse link: dials its home once this daemon listens (index.ts starts it). Set by createApp. */
+  homeDialer?: HomeDialer;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
   /** P7 — daemon lifecycle record store + this boot's epoch (heartbeat + clean-shutdown). */
@@ -770,6 +775,18 @@ export function createApp(deps: AppDeps): Hono {
   // On when OPENRIG_REVERSE_CHANNEL=1 (a home that machines dial sets it); off, nothing below changes and no route exists.
   const reverseHub = process.env.OPENRIG_REVERSE_CHANNEL === "1" ? new ReverseChannelHub({ pingMs: 15_000 }) : null;
   if (reverseHub) app.use("*", reverseChannelContext(reverseHub));
+  // The machine's side: any daemon can dial its home once linked (`rig host dial-home`); it only dials when dial-home.json says where.
+  const homeDialer = deps.homeDialer ?? new HomeDialer({
+    token: deps.missionControlBearerToken ?? null,
+    localUrl: () => {
+      const l = deps.boundListeners?.()[0];
+      if (!l) return null;
+      const host = l.address === "0.0.0.0" || l.address === "::" ? "127.0.0.1" : l.address.includes(":") ? `[${l.address}]` : l.address;
+      return `http://${host}:${l.port}`;
+    },
+    log: (line) => console.log(line),
+  });
+  deps.homeDialer = homeDialer;
 
   // Browser boundary: target name and browser Origin, checked once per /api request
   // (WebSocket upgrades included), before the remote read-through and every route.
@@ -922,7 +939,13 @@ export function createApp(deps: AppDeps): Hono {
     _lastInjectWebSocket = injectWebSocket;
     const closeTerminalSessions = registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
       fixedGeometry: () => deps.settingsStore?.resolveOne("terminal.fixed_geometry").value === true });
-    if (reverseHub) registerReverseChannelRoute(app, ws.upgradeWebSocket as never, reverseHub);
+    if (reverseHub) {
+      registerReverseChannelRoute(app, ws.upgradeWebSocket as never, reverseHub);
+      // Pairing a machine that can't be reached: the owner's attempts (operator bearer) and the machine's attempt connection.
+      registerAttemptRoutes(app, ws.upgradeWebSocket as never, reverseHub, new ReverseAttempts(reverseHub),
+        authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }) as never,
+        { dialUrl: () => process.env.OPENRIG_REVERSE_DIAL_URL?.trim() || null });
+    }
     // Shutdown's connections phase closes these clients; the terminals' cleanup is awaited before tmux control closes.
     _lastWebSocketShutdown = { closeWebSocketConnections: () => closeWebSocketServer(ws.wss), closeTerminalSessions };
   }
@@ -971,7 +994,7 @@ export function createApp(deps: AppDeps): Hono {
   // are deliberately open (pre-token bootstrap).
   app.route(
     "/api/hosts",
-    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, reverseHub }),
+    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, reverseHub, homeDialer }),
   );
   // A selected local seat's connections to a remote hub (`rig network`): bindings, status and disconnect. Its writes carry
   // a participant's token, so they take the same operator-bearer posture as the hosts routes.
