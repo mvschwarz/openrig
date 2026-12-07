@@ -5,7 +5,7 @@ import type { Migration } from "../migrate.js";
  *  (node_id, kind) serves both: the first by its node_id prefix, the second by node_id and kind. Needs pi_usage_entries
  *  (migration 107), which every shipped database has. */
 export const piUsageEntriesNodeKindIndexSchema: Migration = {
-  name: "214_pi_usage_entries_node_kind_index.sql",
+  name: "215_pi_usage_entries_node_kind_index.sql",
   sql: `
     CREATE INDEX IF NOT EXISTS idx_pi_usage_entries_node_kind ON pi_usage_entries(node_id, kind);
   `,

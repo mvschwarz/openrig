@@ -401,7 +401,7 @@ export class WatchdogJobsRepository {
       if ((input.thresholdCompactions != null || input.thresholdFloorTokens != null) && !this.hasCompactionUnitsColumns) {
         throw new WatchdogJobsError(
           "context_usage_schema_missing",
-          "context-usage-threshold compaction units require migration 213_watchdog_compaction_units",
+          "context-usage-threshold compaction units require migration 214_watchdog_compaction_units",
         );
       }
       this.validateThresholdUnits(input);

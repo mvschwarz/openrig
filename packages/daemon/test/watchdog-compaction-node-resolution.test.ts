@@ -16,7 +16,7 @@ import { contextUsageWatchdogGenerationSchema } from "../src/db/migrations/075_c
 import { idleGateFiredConditionSchema } from "../src/db/migrations/078_idle_gate_fired_condition.js";
 import { contextUsageWatchdogUnitsSchema } from "../src/db/migrations/124_context_usage_watchdog_units.js";
 import { watchdogHistorySchema } from "../src/db/migrations/032_watchdog_history.js";
-import { watchdogCompactionUnitsSchema } from "../src/db/migrations/213_watchdog_compaction_units.js";
+import { watchdogCompactionUnitsSchema } from "../src/db/migrations/214_watchdog_compaction_units.js";
 const SEAT = "dev-impl@seat-rig";
 describe("a count watchdog reads the node its target name addresses, as the target generation does (#4219)", () => {
   it("an archived generation of the same address with the newest session row does not lend its compactions to the current seat", async () => {

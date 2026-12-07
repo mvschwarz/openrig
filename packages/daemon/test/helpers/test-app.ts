@@ -106,7 +106,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "039_queue_target_repo.sql": "queue-spine EXTENSION beyond core items+transitions — suites needing target_repo (queue-routes, queue-target-repo) migrate it inline.",
   "040_workflow_specs_diagnostic.sql": "workflow subsystem table — workflow-* suites migrate the workflow schema inline.",
   "044_queue_item_summary.sql": "queue-spine EXTENSION column — suites needing the summary column migrate it inline.",
-  "214_pi_usage_entries_node_kind_index.sql": "index on pi_usage_entries (107/108, excluded here); the Pi compaction reader's plan test migrates it inline.",
+  "215_pi_usage_entries_node_kind_index.sql": "index on pi_usage_entries (107/108, excluded here); the Pi compaction reader's plan test migrates it inline.",
   "047_events_node_type_index.sql": "events perf index — index/perf suites add it inline; the core edge uses the base events table.",
   "048_queue_item_evidence_ref.sql": "queue-spine EXTENSION column — suites needing evidence_ref migrate it inline.",
   "196_queue_item_evidence_ref_roots.sql": "queue-spine EXTENSION column beside evidence_ref (048) — suites needing evidence_ref migrate both inline.",

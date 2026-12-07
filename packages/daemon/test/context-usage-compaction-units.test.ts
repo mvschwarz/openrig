@@ -11,7 +11,7 @@ import { contextUsageWatchdogSchema } from "../src/db/migrations/074_context_usa
 import { contextUsageWatchdogGenerationSchema } from "../src/db/migrations/075_context_usage_watchdog_generation.js";
 import { idleGateFiredConditionSchema } from "../src/db/migrations/078_idle_gate_fired_condition.js";
 import { contextUsageWatchdogUnitsSchema } from "../src/db/migrations/124_context_usage_watchdog_units.js";
-import { watchdogCompactionUnitsSchema } from "../src/db/migrations/213_watchdog_compaction_units.js";
+import { watchdogCompactionUnitsSchema } from "../src/db/migrations/214_watchdog_compaction_units.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
@@ -87,13 +87,13 @@ describe("count and floor units of context-usage-threshold", () => {
       expect(() => register({ thresholdFloorTokens: bad })).toThrow(/positive integer/);
     });
 
-    it("refuses the units on a database without migration 213, and leaves the other units working there", () => {
+    it("refuses the units on a database without migration 214, and leaves the other units working there", () => {
       const old = createDb();
       migrate(old, BASE);
       old.prepare("INSERT INTO rigs (id, name) VALUES ('r', 'rig')").run();
       const oldRepo = new WatchdogJobsRepository(old);
       expect(() => oldRepo.register({ policy: "context-usage-threshold", specYaml: "policy: context-usage-threshold\n", targetSession: "target@rig",
-        intervalSeconds: 60, registeredBySession: "ops@kernel", thresholdCompactions: 3 })).toThrow(/213_watchdog_compaction_units/);
+        intervalSeconds: 60, registeredBySession: "ops@kernel", thresholdCompactions: 3 })).toThrow(/214_watchdog_compaction_units/);
       expect(oldRepo.register({ policy: "context-usage-threshold", specYaml: "policy: context-usage-threshold\n", targetSession: "target@rig",
         intervalSeconds: 60, registeredBySession: "ops@kernel", thresholdTokens: 1000 }).thresholdTokens).toBe(1000);
       old.close();

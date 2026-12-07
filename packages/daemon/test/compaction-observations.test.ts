@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { piUsageEntriesNodeKindIndexSchema } from "../src/db/migrations/214_pi_usage_entries_node_kind_index.js";
+import { piUsageEntriesNodeKindIndexSchema } from "../src/db/migrations/215_pi_usage_entries_node_kind_index.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
