@@ -131,13 +131,21 @@ export class ReverseAttempts {
     let before: Buffer | null = null, beforeMarker: Buffer | null = null;
     try { before = existsSync(file) ? readFileSync(file) : null; beforeMarker = existsSync(pairedMarkerOf(file)) ? readFileSync(pairedMarkerOf(file)) : null; }
     catch { file = besideTokenFileOf(a.hostId, home); before = null; beforeMarker = null; }
+    const written = Buffer.from(`${token}\n`);
+    // A file this attempt created holds its bytes or, after a write that failed part-way, a beginning of them: only then is it ours to
+    // remove. Anything else at that path (an EEXIST, a person's file) is never touched.
+    const ourPart = (p: string) => { try { const now = readFileSync(p); return now.length <= written.length && written.subarray(0, now.length).equals(now); } catch { return false; } };
+    const create = (p: string) => {
+      try { writeFileSync(p, written, { mode: 0o600, flag: "wx" }); }
+      catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST" && ourPart(p)) rmSync(p, { force: true }); throw err; }
+    };
     // A new file, created exclusively; one that appears at pairing's own path meanwhile is someone's, so the grant goes beside it.
     const writeNew = () => {
-      try { writeFileSync(file, `${token}\n`, { mode: 0o600, flag: "wx" }); }
+      try { create(file); }
       catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "EEXIST" || file !== own) throw err;
         file = besideTokenFileOf(a.hostId, home); before = null; beforeMarker = null;
-        writeFileSync(file, `${token}\n`, { mode: 0o600, flag: "wx" });
+        create(file);
       }
     };
     try {
@@ -151,7 +159,6 @@ export class ReverseAttempts {
         } catch (err) { rmSync(tmp, { force: true }); throw err; }   // the rename is atomic: the previous file is unchanged
       } else writeNew();
     } catch (err) { return fail(`the token file couldn't be written: ${(err as Error).message}`); }
-    const written = Buffer.from(`${token}\n`);
     let marker = pairedMarkerOf(file);
     const restore = () => {
       try {
@@ -169,6 +176,8 @@ export class ReverseAttempts {
       if (!this.owns(a.hostId, file)) {
         file = besideTokenFileOf(a.hostId, home); before = null; beforeMarker = null;
         writeNew(); marker = pairedMarkerOf(file); recordPairedToken(file, written);
+        // The same check for the fresh file beside it: changed while it was written, it's not registered (and, not ours, not removed).
+        if (!this.owns(a.hostId, file)) { restore(); return fail("the new token file changed while it was being written, so nothing was replaced; try again"); }
       }
     } catch (err) { restore(); return fail(`the token file's ownership marker couldn't be written: ${(err as Error).message}`); }
     const changed = existing ? replaceReversePairingCredential(a.hostId, file, registryPath)
@@ -178,6 +187,10 @@ export class ReverseAttempts {
     // or another machine taking over the id), so it's closed now: until the machine dials in with its new grant, nothing sent for this
     // host, the new grant included, can go down the previous connection. Nothing to close for a first pairing.
     this.hub.detach(a.hostId, 4000, "replaced by a new pairing");
+    // The entry's previous file, when pairing can't confirm it as its own (unreadable, or changed), is never deleted: it no longer grants
+    // this machine, and the note names it so a person can check it and delete it.
+    const was = existing && typeof existing.bearer_file === "string" ? existing.bearer_file : "";
+    if (was && was !== file && current !== was && existsSync(was)) this.note(a, `the previous token file ${was} couldn't be confirmed as pairing's, so it stays as it is; it no longer grants this machine`);
     a.status = "approved";
     this.note(a, file !== own && file !== current ? `token file written beside ${own}, a file pairing didn't write, which stays as it is`
       : existing ? "token file replaced; the machine dials in with its new grant" : "token file and reverse entry written");

@@ -46,6 +46,7 @@ function clearEnv(): () => void {
     "OPENRIG_HOME", "RIGGED_HOME",
     "OPENRIG_PORT", "OPENRIG_HOST", "OPENRIG_DB", "OPENRIG_TMUX_SERVER", "OPENRIG_TERMINAL_FIXED_GEOMETRY", "OPENRIG_DAEMON_DB_CONFLICT",
     "OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS",
+    "OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS",
     "OPENRIG_TRANSCRIPTS_ENABLED", "OPENRIG_TRANSCRIPTS_PATH",
     "OPENRIG_TRANSCRIPTS_LINES", "OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS",
     "OPENRIG_WORKSPACE_ROOT", "OPENRIG_WORKSPACE_SLICES_ROOT",
@@ -125,6 +126,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "daemon.port", "daemon.host", "daemon.db_conflict", "daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms",
       // #3637 — how long a start waits for its child's readiness.
       "daemon.start_readiness_wait_seconds",
+      "daemon.queue_wait_max_seconds",
       // OPR.0.4.6.MH1 FR-1/FR-4 — host-selection pointer + own-host name.
       "host.selected",
       "host.name",
@@ -383,6 +385,19 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     for (const value of ["900", "2147464"]) expect(() => store.set("daemon.start_readiness_wait_seconds", value)).not.toThrow();
     for (const value of ["0", "2147465", "1.5", "45junk", "abc"]) {
       expect(() => store.set("daemon.start_readiness_wait_seconds", value)).toThrow(/Invalid value for daemon\.start_readiness_wait_seconds/);
+    }
+  });
+
+  it("resolves the queue wait ceiling and rejects settings that would shorten today's waits or overflow", () => {
+    const store = new ConfigStore(configPath);
+    const key = "daemon.queue_wait_max_seconds";
+    expect(store.resolveWithSource(key)).toMatchObject({ value: 50, source: "default" });
+    store.set(key, "600");
+    expect(store.resolve().daemon.queueWaitMaxSeconds).toBe(600);
+    process.env.OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS = "900";
+    expect(store.resolveWithSource(key)).toMatchObject({ value: 900, source: "env" });
+    for (const value of ["49", "60.5", "60junk", "2147483"]) {
+      expect(() => store.set(key, value)).toThrow(/Invalid value for daemon\.queue_wait_max_seconds/);
     }
   });
 

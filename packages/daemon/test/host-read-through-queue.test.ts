@@ -117,6 +117,19 @@ describe("one row of a paired seat's queue", () => {
   });
 });
 
+it("forwards a paired host's scoped commit-transition read unchanged", async () => {
+  const commit = "a".repeat(40);
+  const result = { rig: "team", targetRepo: "app", tag: "review", commit, limit: 2, truncated: false, matches: [] };
+  const { app, calls, localHits } = makeApp(() => Response.json(result));
+  const query = `rig=team&targetRepo=app&tag=review&commit=${commit}&limit=2`;
+  const response = await app.request(`/api/queue/commit-transitions?host=paired-1&${query}`);
+
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual(result);
+  expect(calls).toEqual([{ url: `http://paired-1:7433/api/queue/commit-transitions?${query}`, method: "GET", session: null }]);
+  expect(localHits).toEqual([]);
+});
+
 describe("an action on a listed row keeps its host", () => {
   it("the row listed from the paired host is acted on there, and nothing is written here", async () => {
     const { app, calls, localActs } = makeApp((url) => url.pathname === "/api/queue/list"
@@ -165,7 +178,7 @@ describe("what stays refused", () => {
   });
 
   // The row pattern's `:qitemId` matches any one segment, so every other single-segment GET the queue router serves must
-  // be named in READ_THROUGH_EXCLUDED, or be one of the two allowlisted reads. Read from the router's source, so a new
+  // be explicitly allowlisted or excluded. Read from the router's source, so a new
   // queue GET can't start forwarding without a decision here.
   it("every single-segment queue GET is either allowlisted or excluded, and every exclusion is a real route", () => {
     const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/routes/queue.ts"), "utf8");

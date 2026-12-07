@@ -27,11 +27,11 @@ describe("native session history", () => {
   afterEach(() => { db.close(); fs.rmSync(home, { recursive: true, force: true }); });
 
   /** A session row started at a distinct, increasing time, with its native id (if any) and status. */
-  function start(nodeId: string, opts: { token?: string | null; type?: string; status?: string; rotatedFrom?: string; name?: string } = {}): string {
+  function start(nodeId: string, opts: { token?: string | null; type?: string; status?: string; rotatedFrom?: string; rotatedProcess?: string; name?: string } = {}): string {
     const s = registry.registerSession(nodeId, opts.name ?? `work-lead@walk`, "initial", null, { keptBoundName: true });
     const created = `2026-12-04 10:${String(at++).padStart(2, "0")}:00`;
-    db.prepare("UPDATE sessions SET created_at = ?, resume_type = ?, resume_token = ?, resume_rotated_from = ? WHERE id = ?")
-      .run(created, opts.token ? opts.type ?? "claude_id" : null, opts.token ?? null, opts.rotatedFrom ?? null, s.id);
+    db.prepare("UPDATE sessions SET created_at = ?, resume_type = ?, resume_token = ?, resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ?")
+      .run(created, opts.token ? opts.type ?? "claude_id" : null, opts.token ?? null, opts.rotatedFrom ?? null, opts.rotatedProcess ?? null, s.id);
     if (opts.status) registry.updateStatus(s.id, opts.status);
     return s.id;
   }
@@ -92,6 +92,25 @@ describe("native session history", () => {
     expect(current).toMatchObject({ current: true, endedAt: null, startedAt: "2026-12-04 10:00:00" });
     expect(current!.launches.map((l) => l.kind === "launch" && l.sessionId)).toEqual([a, rotated, again]);
     expect(earlier).toMatchObject({ current: false });
+  });
+
+  it("keeps a /clear after a resume as its own entry: a re-anchored rotation doesn't fold the new conversation into the launch's", () => {
+    const a = start("node-1", { token: "conv-a", status: "superseded" });
+    // A restore resumed conv-a on a new row; a /clear in that launched process then stored conv-b, re-anchored at conv-a
+    // (session-registry.ts marks it with the hook's source).
+    const cleared = start("node-1", { token: "conv-b", rotatedFrom: "conv-a",
+      rotatedProcess: JSON.stringify({ pid: 7, startedAt: "Sun Dec  6 20:12:21 2026", by: "clear" }), status: "running" });
+    claudeRecord("conv-a");
+    const [current, earlier] = page().sessions;
+    expect([current!.id, earlier!.id]).toEqual([cleared, a]);
+    expect(current!.launches.map((l) => l.kind === "launch" && l.sessionId)).toEqual([cleared]);
+    // A's entry is still listed on its own, and its record still reads as there.
+    expect(earlier!.launches.map((l) => l.kind === "launch" && l.sessionId)).toEqual([a]);
+    expect(earlier).toMatchObject({ readable: true });
+    // A first-hook resume rotation (no `by`) still continues its conversation.
+    const resumed = start("node-1", { token: "conv-a3", rotatedFrom: "conv-a",
+      rotatedProcess: JSON.stringify({ pid: 8, startedAt: "Sun Dec  6 20:20:00 2026" }), status: "running" });
+    expect(page().sessions.find((entry) => entry.id === a)!.launches.map((l) => l.kind === "launch" && l.sessionId)).toEqual([a, resumed]);
   });
 
   it("stamps ended_at once when a row is superseded or exited, by any writer, and not when it's only detached", () => {

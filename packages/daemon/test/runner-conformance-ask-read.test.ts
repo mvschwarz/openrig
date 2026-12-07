@@ -24,6 +24,16 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
     expect(code).toBe(0);
   }, 90_000);
 
+  // A read whose wait ends while the ask is still pending is answered pending, and the runner reads again. When the ask is
+  // then withdrawn (the pending case's /abort, a turn's end, the agent's exit), the check's stand-in answers the reads still
+  // waiting, and only those: the read that already timed out was answered once and isn't answered again.
+  it("passes 4b for a runner whose 1 s reads end before the ask is withdrawn", async () => {
+    const { code, report } = await check(["--cases", "4b"], " --read-wait 1");
+    expect(failing(report)).toEqual([]);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["4b", "pass"]]);
+    expect(code).toBe(0);
+  }, 90_000);
+
   // Section 7 sets no time limit for a permit after a read OpenRig answered with a status it doesn't list. A runner that
   // retries such a read a few times first keeps the contract, so the check waits its ordinary per-step bound for it.
   it("passes 4b for a runner that retries a failed read three times, 1.5 s apart, before it permits", async () => {
