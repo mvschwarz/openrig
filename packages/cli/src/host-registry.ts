@@ -730,10 +730,21 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
 /** Record that `rig host pair` wrote this token file as it is now: its marker (<file>.paired) names the sha256 of its bytes, the
  *  daemon's rule (paired-token.ts), so removing the host deletes the file and pairing it again starts clean. Throws when it can't be
  *  written. */
-export function recordPairingTokenFile(tokenFile: string): void {
+export function recordPairingTokenFile(tokenFile: string, bytes: Buffer = readFileSync(tokenFile)): void {
+  // The bytes pairing WROTE when it has them (the daemon's rule, paired-token.ts): a file replaced between its write and this marker is
+  // never recorded as pairing's.
   const marker = `${tokenFile}.paired`, tmp = `${marker}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, `${createHash("sha256").update(readFileSync(tokenFile)).digest("hex")}\n`, { mode: 0o600, flag: "wx" });
+  writeFileSync(tmp, `${createHash("sha256").update(bytes).digest("hex")}\n`, { mode: 0o600, flag: "wx" });
   try { renameSync(tmp, marker); } catch (err) { rmSync(tmp, { force: true }); throw err; }
+}
+
+/** Undo pairing's own write: the token file only while it still holds exactly `bytes` (or, after a failed write, a part of them), and
+ *  its marker only while it names them. Another writer's file in between stays. -> whether the token file was removed. */
+export function undoPairingTokenFile(tokenFile: string, bytes: Buffer): boolean {
+  let removed = false;
+  try { const now = readFileSync(tokenFile); if (now.length <= bytes.length && bytes.subarray(0, now.length).equals(now)) { rmSync(tokenFile, { force: true }); removed = true; } } catch { /* gone or unreadable: left */ }
+  try { if (readFileSync(`${tokenFile}.paired`, "utf8").trim() === createHash("sha256").update(bytes).digest("hex")) rmSync(`${tokenFile}.paired`, { force: true }); } catch { /* none */ }
+  return removed;
 }
 
 /** Remove ONE entry — only the registry entry; nothing else is touched. */

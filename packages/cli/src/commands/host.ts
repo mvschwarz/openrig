@@ -25,7 +25,7 @@ import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigUrl } from "../openrig-compat.js";
-import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
+import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, undoPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
 import { headersFileOpenToOthers, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
@@ -1058,10 +1058,13 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       // on), then the registry entry via the ONE shipped write path.
       // addHostEntry re-validates authoritatively (the registry may have
       // changed since preflight).
+      const written = Buffer.from(`${outcome.token}\n`);
       try {
         mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
-        writeFileSync(tokenPath, `${outcome.token}\n`, { mode: 0o600, flag: "wx" });
+        writeFileSync(tokenPath, written, { mode: 0o600, flag: "wx" });
       } catch (err) {
+        // A write that failed after creating the file leaves a part of ours: removed (EEXIST is someone else's file, never touched).
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") undoPairingTokenFile(tokenPath, written);
         if ((err as NodeJS.ErrnoException).code === "EEXIST") {
           console.error(`a credential file appeared at ${tokenPath} during pairing — refusing to overwrite it. Nothing was persisted by this request.`);
         } else {
@@ -1072,9 +1075,12 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       }
       // The file's ownership marker, as the daemon's pairing writes it: without it, rig host remove leaves the file behind and pairing
       // this id again refuses. A marker that can't be written undoes this pairing's own file, so nothing half-paired stays.
-      try { recordPairingTokenFile(tokenPath); } catch (err) {
-        rmSync(tokenPath, { force: true });
-        console.error(`pairing approved, but its token file's ownership marker couldn't be written (${(err as Error).message}). The token file (created by this request) was removed, so nothing persisted; pair again.`);
+      // What the undo did, said as it happened: removed, or left because the file no longer holds this request's bytes.
+      const undone = (removed: boolean) => removed ? "The token file (created by this request) was removed, so nothing persisted"
+        : `The token file at ${tokenPath} no longer holds this request's token (another writer's, or gone), so it was left as it is; nothing of this request's persisted`;
+      try { recordPairingTokenFile(tokenPath, written); } catch (err) {
+        const removed = undoPairingTokenFile(tokenPath, written);
+        console.error(`pairing approved, but its token file's ownership marker couldn't be written (${(err as Error).message}). ${undone(removed)}; pair again.`);
         process.exitCode = 1;
         return;
       }
@@ -1086,9 +1092,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         notes: `paired ${new Date().toISOString().slice(0, 10)}`,
       });
       if (!added.ok) {
-        rmSync(tokenPath, { force: true });
-        rmSync(`${tokenPath}.paired`, { force: true });
-        console.error(`pairing approved but the registry write failed: ${added.error}. The token file (created by this request) was removed — nothing persisted.`);
+        // Only this request's own file and marker go: a file another writer put there in between stays.
+        const removed = undoPairingTokenFile(tokenPath, written);
+        console.error(`pairing approved but the registry write failed: ${added.error}. ${undone(removed)}.`);
         process.exitCode = 1;
         return;
       }
@@ -1122,11 +1128,11 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean }) => {
       type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
-        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number };
+        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number; attempt?: string };
       const client = new DaemonClient();
       const say = (st: State): string => {
         switch (st.state) {
-          case "connected": return `Linked to ${st.homeUrl} as '${st.hostId}': connected since ${st.since}.${st.bufferedBytes ? ` ${st.bufferedBytes} bytes are waiting to be sent.` : ""}`;
+          case "connected": return `Linked to ${st.homeUrl} as '${st.hostId}': connected since ${st.since}.${typeof st.bufferedBytes !== "number" ? "" : st.bufferedBytes > 0 ? ` ${st.bufferedBytes} bytes are waiting to be sent.` : " Nothing is waiting to be sent."}`;
           case "connecting": return `Linked to ${st.homeUrl} as '${st.hostId}': connecting.`;
           case "waiting": return `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
           case "refused": return `The home machine (${st.homeUrl}) refused this machine's last dial (HTTP 401). If this machine was forgotten there or its operator token changed, link it again with a new attempt made on the home machine.`;
@@ -1144,6 +1150,8 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
         }
         if (opts.status || !homeUrl) {
           const r = await client.get<State>("/api/hosts/dial-home");
+          // A refusal or error is said as one, never rendered as a link state ("isn't linked").
+          if (r.status !== 200) { console.error(r.data?.message ?? r.data?.error ?? `HTTP ${r.status}`); process.exitCode = 1; return; }
           console.log(opts.json ? JSON.stringify(r.data) : say(r.data));
           return;
         }
@@ -1157,13 +1165,17 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
         const until = Date.now() + 11 * 60_000;
         for (;;) {
           const r = await client.get<State>("/api/hosts/dial-home");
+          if (r.status !== 200) { console.error(`${r.data?.message ?? r.data?.error ?? `HTTP ${r.status}`}. Check rig host dial-home --status before trying again.`); process.exitCode = 1; return; }
           const st = r.data;
-          if (st.state === "linking") {
+          // Only THIS attempt's linking is followed: another attempt linking meanwhile means this one ended (its outcome is lastLink's).
+          if (st.state === "linking" && (st.attempt === undefined || st.attempt === opts.attempt.trim())) {
             if (st.code && st.code !== shownCode && !opts.json) { shownCode = st.code; console.log(say(st)); }
           } else {
             const outcome = st.lastLink?.attempt === opts.attempt.trim() ? st.lastLink.outcome : "unknown";
-            if (opts.json) console.log(JSON.stringify(st));
-            else if (outcome === "approved") console.log(`Approved. ${say(st)}`);
+            // This attempt's outcome only: while another attempt is linking, the daemon's state is THAT attempt's (its code, its prompt), never
+            // rendered as this one's (review of the follow-ups: an approved A printed B's code and invited approving it). JSON too.
+            if (opts.json) console.log(JSON.stringify(st.state === "linking" ? { attempt: opts.attempt.trim(), outcome, lastLink: st.lastLink ?? null } : st));
+            else if (outcome === "approved") console.log(st.state === "linking" ? "Approved. Another link attempt has started on this machine since; check rig host dial-home --status." : `Approved. ${say(st)}`);
             else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."
               : outcome === "expired" ? "The attempt expired before it was approved. Make a new one on the home machine."
               : outcome === "unknown" ? "This link's outcome isn't known. Check rig host dial-home --status before trying again."
@@ -1265,7 +1277,8 @@ this host's operator token.`;
       const linkStates = new Map<string, string>();
       if (reverseHosts.length) {
         try {
-          const r = await new DaemonClient().get<{ hosts?: Array<{ id: string; link?: { state?: string } }> }>("/api/hosts", { timeoutMs: 3_000 });
+          // The registry listed is this home's, so its channels' states come from this home's daemon, never one OPENRIG_URL names; down: unknown.
+          const r = await new DaemonClient(homeDaemonUrl()).get<{ hosts?: Array<{ id: string; link?: { state?: string } }> }>("/api/hosts", { timeoutMs: 3_000 });
           for (const h of r.data?.hosts ?? []) if (h.link?.state) linkStates.set(h.id, h.link.state);
         } catch { /* the daemon isn't answering: "unknown" below */ }
       }

@@ -3,19 +3,27 @@
 // previous grant working and nothing half-written; a file at pairing's path that pairing didn't write is never overwritten; ids the
 // registry reserves are refused before anyone is asked. And on the machine's side, the home's word alone never links it.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createHash } from "node:crypto";
 
 // Failures are injected by path: the module under test imports node:fs, so it sees these wrappers.
-const fail = { rename: null as null | ((to: string) => boolean), write: null as null | ((p: string) => boolean) };
+// read: an unreadable file without chmod, which a privileged runner reads straight through.
+const fail = { rename: null as null | ((to: string) => boolean), write: null as null | ((p: string) => boolean), read: null as null | ((p: string) => boolean),
+  // partial: the write puts down half its bytes, then fails (EIO). beforeRename: runs just before a rename (a person's edit at that moment).
+  partial: null as null | ((p: string) => boolean), beforeRename: null as null | ((to: string) => void) };
 vi.mock("node:fs", async (orig) => {
   const real = await orig<typeof import("node:fs")>();
   return {
     ...real,
-    renameSync: (from: import("node:fs").PathLike, to: import("node:fs").PathLike) => { if (fail.rename?.(String(to))) throw new Error("injected rename failure"); return real.renameSync(from, to); },
-    writeFileSync: (p: import("node:fs").PathOrFileDescriptor, d: string | NodeJS.ArrayBufferView, o?: import("node:fs").WriteFileOptions) => { if (fail.write?.(String(p))) throw new Error("injected write failure"); return real.writeFileSync(p, d, o); },
+    renameSync: (from: import("node:fs").PathLike, to: import("node:fs").PathLike) => { fail.beforeRename?.(String(to)); if (fail.rename?.(String(to))) throw new Error("injected rename failure"); return real.renameSync(from, to); },
+    writeFileSync: (p: import("node:fs").PathOrFileDescriptor, d: string | NodeJS.ArrayBufferView, o?: import("node:fs").WriteFileOptions) => {
+      if (fail.write?.(String(p))) throw new Error("injected write failure");
+      if (fail.partial?.(String(p))) { const b = Buffer.from(d as string); real.writeFileSync(p, b.subarray(0, Math.max(1, b.length >> 1)), o); throw Object.assign(new Error("injected short write"), { code: "EIO" }); }
+      return real.writeFileSync(p, d, o);
+    },
+    readFileSync: (p: import("node:fs").PathOrFileDescriptor, ...rest: unknown[]) => { if (fail.read?.(String(p))) throw Object.assign(new Error("injected unreadable file"), { code: "EACCES" }); return (real.readFileSync as (...a: unknown[]) => unknown)(p, ...rest); },
   };
 });
 
@@ -50,7 +58,7 @@ function grant(id: string): string {
   return e.bearer_file;
 }
 
-beforeEach(() => { home = mkdtempSync(join(tmpdir(), "attempt-store-")); fail.rename = null; fail.write = null; });
+beforeEach(() => { home = mkdtempSync(join(tmpdir(), "attempt-store-")); fail.rename = null; fail.write = null; fail.read = null; fail.partial = null; fail.beforeRename = null; });
 afterEach(() => { rmSync(home, { recursive: true, force: true }); });
 
 describe("an approved attempt's token file, marker and entry change together", () => {
@@ -78,26 +86,24 @@ describe("an approved attempt's token file, marker and entry change together", (
 
   it("can't tell (the marker can't be read): treated as the person's, so the grant goes beside it and the file stays", () => {
     paired("office", "old-token");
-    chmodSync(`${file("office")}.paired`, 0o000);
-    try {
-      const at = attemptsFor(), a = at.create("office", "home");
-      store(at, a, "new-token");
-      expect(a).toMatchObject({ status: "approved" });
-      expect(readFileSync(file("office"), "utf8")).toBe("old-token\n");
-      expect(readFileSync(grant("office"), "utf8")).toBe("new-token\n");
-    } finally { chmodSync(`${file("office")}.paired`, 0o600); }
+    fail.read = (p) => p === `${file("office")}.paired`;   // unreadable for the attempt (any runner, root included)
+    const at = attemptsFor(), a = at.create("office", "home");
+    store(at, a, "new-token");
+    fail.read = null;
+    expect(a).toMatchObject({ status: "approved" });
+    expect(readFileSync(file("office"), "utf8")).toBe("old-token\n");
+    expect(readFileSync(grant("office"), "utf8")).toBe("new-token\n");
   });
 
   it("a person's file pairing can't even read, with no entry: the grant goes beside it without reading it", () => {
     mkdirSync(join(home, "secrets"), { recursive: true });
     writeFileSync(file("office"), "a person's own token\n", { mode: 0o600 });
-    chmodSync(file("office"), 0o000);
-    try {
-      const at = attemptsFor(), a = at.create("office", "home");
-      store(at, a, "machine-token");
-      expect(a).toMatchObject({ status: "approved" });
-      expect(readFileSync(grant("office"), "utf8")).toBe("machine-token\n");
-    } finally { chmodSync(file("office"), 0o600); }
+    fail.read = (p) => p === file("office");
+    const at = attemptsFor(), a = at.create("office", "home");
+    store(at, a, "machine-token");
+    fail.read = null;
+    expect(a).toMatchObject({ status: "approved" });
+    expect(readFileSync(grant("office"), "utf8")).toBe("machine-token\n");
     expect(readFileSync(file("office"), "utf8")).toBe("a person's own token\n");
   });
 
@@ -200,6 +206,8 @@ describe("an approved attempt's token file, marker and entry change together", (
     store(at, a, "new-token");
     expect(a).toMatchObject({ status: "failed" });
     expect(tokenFiles()).toEqual(["host-office.token"]);
+    // No marker for the beside grant either: only the person's file's own marker is in the folder.
+    expect(readdirSync(join(home, "secrets")).filter((f) => f.endsWith(".paired"))).toEqual(["host-office.token.paired"]);
     expect(readFileSync(file("office"), "utf8")).toBe("person-bytes\n");
     expect(grant("office")).toBe(file("office"));   // the entry still names what it named
   });
@@ -352,5 +360,47 @@ describe("pairing again closes the channel the previous grant opened", () => {
     expect(a.status).toBe("approved");
     expect(other.closed).toEqual([]); expect(hub.channelOf("lab")).toBeDefined();
     hub.detach("lab");
+  });
+});
+
+// #4499's follow-ups: what a write that fails part-way leaves, a fresh beside file changed before it's registered, and a previous file
+// pairing can't confirm as its own.
+describe("pairing over an attempt: leftovers and late changes", () => {
+  it("a first write that fails part-way removes only its own partial file; an existing file (EEXIST) is a different case and stays", () => {
+    mkdirSync(join(home, "secrets"), { recursive: true });
+    const at = attemptsFor(), a = at.create("office", "home");
+    fail.partial = (p) => p === file("office");
+    store(at, a, "machine-token");
+    fail.partial = null;
+    expect(a).toMatchObject({ status: "failed" });
+    expect(existsSync(file("office"))).toBe(false);
+    expect(readdirSync(join(home, "secrets"))).toEqual([]);
+  });
+
+  it("a fresh file beside, changed before it's registered: not registered and not removed; the attempt fails and changes nothing else", () => {
+    mkdirSync(join(home, "secrets"), { recursive: true });
+    writeFileSync(file("office"), "a person's own token\n", { mode: 0o600 });
+    // Each beside file is edited just as its marker lands, so no beside grant ever holds this attempt's bytes when it's checked.
+    fail.beforeRename = (to) => { if (/host-office\+[0-9a-f]{8}\.token\.paired$/.test(to)) writeFileSync(to.replace(/\.paired$/, ""), "edited meanwhile\n"); };
+    const at = attemptsFor(), a = at.create("office", "home") as { status?: string; why?: string };
+    store(at, a, "machine-token");
+    fail.beforeRename = null;
+    expect(a.status).toBe("failed");
+    expect(a.why).toMatch(/changed while it was being written/);
+    expect(readFileSync(file("office"), "utf8")).toBe("a person's own token\n");
+    expect(loadHostRegistry(reg()).ok ? (loadHostRegistry(reg()) as { registry: { reverseHosts?: unknown[] } }).registry.reverseHosts ?? [] : []).toEqual([]);
+    for (const f of tokenFiles().filter((f) => f !== "host-office.token")) expect(readFileSync(join(home, "secrets", f), "utf8")).toBe("edited meanwhile\n");
+  });
+
+  it("a previous file pairing can't confirm as its own is never deleted; the attempt's note names it", () => {
+    paired("office", "old-token");
+    fail.read = (p) => p === `${file("office")}.paired`;
+    const at = attemptsFor(), a = at.create("office", "home") as { status?: string; events: Array<{ what: string }> };
+    store(at, a, "new-token");
+    fail.read = null;
+    expect(a.status).toBe("approved");
+    expect(readFileSync(file("office"), "utf8")).toBe("old-token\n");
+    expect(grant("office")).not.toBe(file("office"));
+    expect(a.events.map((e) => e.what).join("\n")).toContain(`the previous token file ${file("office")} couldn't be confirmed as pairing's, so it stays as it is`);
   });
 });
