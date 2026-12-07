@@ -243,7 +243,10 @@ function claimPacket({ home, session, jobId, attemptId = null, occupant, reader,
         version: 1, claimId, session, jobId, attemptId: attemptId ?? null, occupant, reader,
         outputDir: again.outputDir, createdAt: nowIso(now), disposition: "open", releasedAt: null,
       };
-      fs.writeFileSync(`${base(home, session, jobId)}.claim.${claimId}.json`, `${JSON.stringify(record, null, 2)}\n`, { flag: "wx" });
+      // Written whole and renamed into place: a write cut short leaves only a .tmp file, which listClaims never reads (it takes names ending
+      // in .json), not a malformed claim that would make every later claim of this packet read "unknown". The claim id is a fresh UUID under
+      // the job lock, so the exclusive flag was not what protected the name.
+      writeJsonAtomic(`${base(home, session, jobId)}.claim.${claimId}.json`, record);
       return { ok: true, claimId, reused: false, outputDir: again.outputDir, session, jobId };
     });
   } catch {
@@ -655,7 +658,8 @@ function apply({ home, limit } = {}) {
       else result.skipped.push({ session, jobId: p.jobId, reason: outcome.skipped });
     }
     let left = [];
-    try { left = scan(home)[session] || []; } catch { result.overLimit.push(session); continue; }
+    // Only this session is looked at again: the others were judged in their own turn, and a rescan of every session made apply S x P.
+    try { left = scan(home, session)[session] || []; } catch { result.overLimit.push(session); continue; }
     if (left.filter((p) => p.usable && !p.unavailable).length > n) result.overLimit.push(session);
   }
   return result;

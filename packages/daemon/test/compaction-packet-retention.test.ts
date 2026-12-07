@@ -392,14 +392,16 @@ function holdLockInChild(input: { session: string; jobId: string; mode: "pause" 
   const source = `
     const fs = require("node:fs");
     const retention = require(${JSON.stringify(MODULE)});
-    const real = fs.writeFileSync;
-    fs.writeFileSync = function (file, ...args) {
-      if (String(file).includes(".claim.") && args[1] && args[1].flag === "wx") {
+    // A new claim is written whole to a temporary name and renamed into place (#4349 round 3): the pause is at that rename, with the
+    // claim's content already on disk under its temporary name and no claim file yet.
+    const real = fs.renameSync;
+    fs.renameSync = function (from, to, ...args) {
+      if (String(to).includes(".claim.") && String(to).endsWith(".json")) {
         process.stdout.write("PAUSED\\n");
         if (${JSON.stringify(input.mode)} === "die") process.kill(process.pid, "SIGKILL");
         while (!fs.existsSync(${JSON.stringify(go)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       }
-      return real.call(fs, file, ...args);
+      return real.call(fs, from, to, ...args);
     };
     const got = retention.claimPacket({ home: ${JSON.stringify(home)}, session: ${JSON.stringify(input.session)}, jobId: ${JSON.stringify(input.jobId)}, attemptId: "restore-1", occupant: "child#g1", reader: "bridge" });
     process.stdout.write(JSON.stringify(got) + "\\n");
@@ -440,6 +442,12 @@ describe("a lock is never taken from an owner that may still be running", () => 
     await writer.paused;
     const done = await writer.exited;
     expect(done.code).not.toBe(0);
+    // The writer died before the rename: its claim exists only under a temporary name (never a claim file, whole or cut short), and a
+    // write cut short at that name must not poison later claims (#4349 round 3, CodeRabbit on the claim write).
+    const leftovers = readdirSync(jobsDir()).filter((name) => name.includes(".claim."));
+    expect(leftovers.length).toBeGreaterThan(0);
+    expect(leftovers.filter((name) => name.endsWith(".json"))).toEqual([]);
+    for (const name of leftovers) writeFileSync(join(jobsDir(), name), '{"version": 1, "claimId": "cut sh');
     const lock = join(jobsDir(), `s1.${a.jobId}.lock`);
     const ownerBefore = readFileSync(join(lock, "owner.json"), "utf8");
     // Every move of the lock folder is recorded: a take-over (read the owner, then act on it) is the window in which a new
@@ -854,6 +862,41 @@ describe("preview and apply make the same call when a record in the session cann
     writeFileSync(join(jobsDir(), "s2.job-broken.result.json"), "{not json");
     expect(retention.preview({ home, limit: 1 }).sessions["s1"]!.eligible.map((e) => e.jobId)).toEqual([a.jobId]);
     expect(retention.apply({ home, limit: 1 }).removed).toEqual([{ session: "s1", jobId: a.jobId }]);
+  });
+});
+
+describe("apply rescans only the session it just pruned (#4349 round 3, CodeRabbit on the over-limit check)", () => {
+  /** How often the module reads one session's records while `run` works: a rescan of that session shows up here, the pruning of another does not. */
+  function readsOfSession(session: string, run: () => void): number {
+    const real = nodeFs.readFileSync;
+    let reads = 0;
+    nodeFs.readFileSync = ((file: nodeFs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (typeof file === "string" && file.startsWith(jobsDir()) && file.slice(jobsDir().length + 1).startsWith(`${session}.`)) reads += 1;
+      return (real as (...args: unknown[]) => unknown)(file, ...rest);
+    }) as typeof nodeFs.readFileSync;
+    try { run(); } finally { nodeFs.readFileSync = real; }
+    return reads;
+  }
+
+  it("a second session's records are read the same number of times with or without a first session that is pruned", () => {
+    publishPacket("s2");
+    const alone = readsOfSession("s2", () => { retention.apply({ home, limit: 1 }); });
+    expect(alone).toBeGreaterThan(0);
+    const a = publishPacket("s1"); publishPacket("s1");   // s1 has a packet over the limit; s2 is untouched
+    let applied: Applied | undefined;
+    const together = readsOfSession("s2", () => { applied = retention.apply({ home, limit: 1 }); });
+    expect(applied?.removed).toEqual([{ session: "s1", jobId: a.jobId }]);
+    expect(together).toBe(alone);   // with the old whole-folder rescan after each session, s2 was read once more for s1's rescan
+  });
+
+  it("the over-limit answer for a session still comes from a fresh look at that session", () => {
+    publishPacket("s1"); publishPacket("s1");
+    // s1's newest packet is kept for the latest-usable rule, so with a limit of 1 nothing can be removed and s1 is reported over the limit
+    publishPacket("s1");
+    publishPacket("s2");
+    const applied = retention.apply({ home, limit: 1 });
+    expect(applied.removed.every((r) => r.session === "s1")).toBe(true);
+    expect(applied.overLimit.includes("s2")).toBe(false);
   });
 });
 

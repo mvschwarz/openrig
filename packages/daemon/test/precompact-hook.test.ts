@@ -525,9 +525,13 @@ setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, 
   });
 
   it("a prompt between the finisher's marker and its result leaves the delivery retryable: nothing is counted or cleared, and the next prompt delivers the packet (#4349)", async () => {
+    const release = join(tmpDir, "late-build.release");
     const hook = slowSkill(`import fs from "node:fs"; import path from "node:path";
 const out = process.env.OPENRIG_COMPACTION_OUT_ROOT; // the hook passes no --out; the real script reads this first
-setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 2500);
+const publish = () => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); };
+// The build is held until the test releases it, so the prompt in between happens while it runs because the test says so, not because of a timer.
+setTimeout(() => process.exit(1), 60000).unref(); /* never outlives a test that failed before releasing it */
+const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) { clearInterval(wait); publish(); } }, 20);
 `);
     runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "200" }, hook);
     const { jobId, resultPath } = sentinel().packetJob;
@@ -541,6 +545,7 @@ setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, 
     expect(between.stdout).toBe("");
     expect(readJson(markerPath)).toMatchObject({ jobId, deliveryCount: 0, deliveredAt: null });
     expect(existsSync(sentinelPath)).toBe(true);
+    writeFileSync(release, "go");   // now the build may finish
     await vi.waitFor(() => expect(existsSync(resultPath)).toBe(true), { timeout: 15_000, interval: 100 });
     const delivered = bridgeContext();
     expect(delivered).toContain("OpenRig compaction restore packet is available");
