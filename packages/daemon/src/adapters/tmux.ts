@@ -1916,12 +1916,11 @@ export class TmuxAdapter {
 
   /** Session-name APIs must not parse a logical colon as a window separator. */
   private async runNamedSession(argv: string[], name: string, legacy?: string, pane = false, windowIndex?: number): Promise<string> {
-    if (this.terminalKind !== "psmux" || !name.includes(":")) return this.run(argv, legacy);
     const flag = argv.indexOf("-t");
-    if (flag < 1) throw new Error("Named session command lacks target");
     // Compatibility APIs also accept explicit scoped addresses. Only the
     // actual target operand can select that path, never an option value.
-    if (/^psmux:[A-Za-z0-9_-]+:[%$@]\d+$/.test(argv[flag + 1] ?? "")) return this.run(argv, legacy);
+    if (this.terminalKind !== "psmux" || !name.includes(":") || /^psmux:[A-Za-z0-9_-]+:[%$@]\d+$/.test(argv[flag + 1] ?? "")) return this.run(argv, legacy);
+    if (flag < 1) throw new Error("Named session command lacks target");
     const physical = await this.nativeBoundName(name), selected = [...argv];
     selected[flag + 1] = `=${physical}${pane ? ":" + (windowIndex ?? "") : ""}`;
     return this.nativeRaw(selected);
@@ -2319,7 +2318,7 @@ export class TmuxAdapter {
    *  first start also lands in the systemd user scope where one can be made (#2710) and its server process gets no
    *  session bus (#3253). Linux only, with or without a user scope; elsewhere the caller's start stays. */
   private async startServerBeforeImplicitStart(): Promise<void> {
-    if (process.platform === "linux") await this.startServer();
+    if (process.platform === "linux" && this.terminalKind === "tmux") await this.startServer();
   }
 
   /** Why no systemd user scope is tried, or null. Only the environment is read. The scope is for a daemon that is itself
@@ -4015,9 +4014,10 @@ export class TmuxAdapter {
       if (output.trim() === `-${key}`) return undefined;
       if (!output.startsWith(`${key}=`)) throw new Error("Unexpected session environment response.");
       const value = output.slice(key.length + 1).replace(/\n$/, "");
-      if (!value.includes("\\")) return value;
-      // tmux's printable output uses VIS_CSTYLE|VIS_OCTAL|VIS_NOSLASH:
-      // raw literal backslashes are indistinguishable from escaped controls.
+      if (!/[\\_]/.test(value)) return value;
+      // tmux's printable output is lossy: VIS_CSTYLE|VIS_OCTAL|VIS_NOSLASH makes raw
+      // literal backslashes indistinguishable from escaped controls, and newer tmux
+      // sanitizes controls to `_`, indistinguishable from a literal underscore.
       // Shell output escapes literal backslashes first, restoring injectivity.
       // Parse that closed representation as data; never evaluate shell text.
       const quoted = await this.run(["tmux", "show-environment", "-s", "-t", target, key],
