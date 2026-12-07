@@ -162,7 +162,7 @@ function restoreMarker(input, parsed, restoreInstruction, customMessage, jobId) 
     createdAt: nowIso(),
     sessionName: process.env.OPENRIG_SESSION_NAME || process.env.RIGGED_SESSION_NAME || null,
     sessionId: input.session_id || input.sessionId || null,
-    transcriptPath: input.transcript_path || null,
+    transcriptPath: parsed.jsonlPath || input.transcript_path || null,
     cwd: input.cwd || null,
     outputDir: parsed.outputDir,
     restoreInstruction,
@@ -334,7 +334,8 @@ function runFinisher(jobPath) {
       const markerPath = pendingMarkerPath(job.input);
       const published = isCurrentJob(job.input, job.jobId);
       if (published) writeJsonAtomic(markerPath, marker);
-      outcome = { ok: true, outputDir: parsed.outputDir, markerPath, published, marker };
+      outcome = { ok: true, outputDir: parsed.outputDir, markerPath, published, marker,
+        transcriptPath: parsed.jsonlPath || null, untilByte: parsed.untilByte ?? untilByteOf(job.args) };
     } catch (error) {
       outcome = { ok: false, reason: error.message };
     }
@@ -343,7 +344,7 @@ function runFinisher(jobPath) {
   }
   writeJsonAtomic(job.resultPath, { jobId: job.jobId, ...outcome, endedAt: nowIso() });
   fs.rmSync(jobPath, { force: true });
-  recordKeepReason(job.input, job.jobId, outcome, untilByteOf(job.args));
+  recordKeepReason(job.input, job.jobId, outcome);
 }
 
 // The byte limit this build handed the writer (--until-byte), when it read a transcript at all.
@@ -356,11 +357,12 @@ function untilByteOf(args) {
 // A published packet gets its durable keep reason as soon as its result is on disk, so the opt-in packet limit never sees a
 // finished packet without one. The shared module is the one the bridge and the daemon load; if it can't load or write, the
 // packet simply has no keep reason and is never selected for removal. The restore itself never depends on this step.
-function recordKeepReason(input, jobId, outcome, untilByte = null) {
+function recordKeepReason(input, jobId, outcome) {
   if (!outcome.ok || !outcome.published) return;
   try {
     const retention = createRequire(import.meta.url)("../../../hooks/scripts/packet-retention.cjs");
-    retention.recordKeep({ home: getOpenRigHome(), session: sessionKey(input), jobId, now: nowIso(), untilByte });
+    retention.recordKeep({ home: getOpenRigHome(), session: sessionKey(input), jobId, now: nowIso(),
+      transcriptPath: outcome.transcriptPath, untilByte: outcome.untilByte });
   } catch { /* retention is optional: a restore never waits on or fails because of it */ }
 }
 

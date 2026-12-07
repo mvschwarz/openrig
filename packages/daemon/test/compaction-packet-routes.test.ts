@@ -28,7 +28,7 @@ function publish(session: string): { jobId: string; dir: string } {
   const dir = join(home, "run", "compaction-restore", `${session}-${stamp}`);
   mkdirSync(dir, { recursive: true });
   for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) writeFileSync(join(dir, f), "x\n");   // what the writer publishes before its summary
-  writeFileSync(join(dir, "restore-summary.json"), `${JSON.stringify({ sessionId: `sid-${jobId}` })}\n`);
+  writeFileSync(join(dir, "restore-summary.json"), `${JSON.stringify({ sessionId: `sid-${jobId}`, records: 1 })}\n`);
   mkdirSync(join(home, "compaction", "packet-jobs"), { recursive: true });
   writeFileSync(join(home, "compaction", "packet-jobs", `${session}.${jobId}.result.json`),
     `${JSON.stringify({ jobId, ok: true, outputDir: dir, published: true, endedAt: `2026-12-02T10:00:0${stamp}Z` })}\n`);

@@ -164,6 +164,7 @@ export function compactionPacketsCommand(depsOverride?: CompactionPacketsDeps): 
         const reason = String(res.data["reason"] ?? res.data["error"] ?? `HTTP ${res.status}`);
         // "unknown" is a failed check, not a known outcome: the hold may or may not still be open, so say that, and say to retry.
         if (reason === "unknown") console.error("Not released (unknown): the outcome and the packet's protection could not be confirmed. Run the same release command again.");
+        else if (reason === "not-found") console.error("Not released (not-found): that claim was not found. Its hold and the packet's protection could not be confirmed.");
         else console.error(`Not released (${reason}): the hold stays open and the packet stays kept.`);
         process.exitCode = res.status >= 500 ? 2 : 1;
         return;

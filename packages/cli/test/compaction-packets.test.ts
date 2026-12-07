@@ -104,7 +104,7 @@ it("release through the real route ends a hold: apply keeps the packet while hel
     const jobId = `job-${n}`; const dir = join(home, "run", "compaction-restore", `s1-${n}`);
     mkdirSync(dir, { recursive: true });
     for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) writeFileSync(join(dir, f), "x\n");   // what the writer publishes before its summary
-    writeFileSync(join(dir, "restore-summary.json"), `${JSON.stringify({ sessionId: `sid-${jobId}` })}\n`);
+    writeFileSync(join(dir, "restore-summary.json"), `${JSON.stringify({ sessionId: `sid-${jobId}`, records: 1 })}\n`);
     mkdirSync(join(home, "compaction", "packet-jobs"), { recursive: true });
     writeFileSync(join(home, "compaction", "packet-jobs", `s1.${jobId}.result.json`), `${JSON.stringify({ jobId, ok: true, outputDir: dir, published: true, endedAt: `2026-12-02T10:00:0${n}Z` })}\n`);
     retention.recordKeep({ home, session: "s1", jobId, now: `2026-12-02T10:00:0${n}Z` });
@@ -173,10 +173,12 @@ it("a release whose outcome could not be confirmed says so, not that the hold st
   expect(process.exitCode).toBe(2);
 });
 
-it("a release that was not found says the hold stays open", async () => {
+it("a release that was not found makes no claim about protection", async () => {
   const f = fake({ ok: false, reason: "not-found" }, 404);
   await run(f, "release", "--session", "s1", "--job", "j", "--claim", "c", "--attempt", "a", "--occupant", "o");
-  expect(f.err.join("\n")).toContain("Not released (not-found): the hold stays open and the packet stays kept.");
+  expect(f.err.join("\n")).toContain("that claim was not found");
+  expect(f.err.join("\n")).not.toContain("the hold stays open");
+  expect(f.err.join("\n")).not.toContain("the packet stays kept");
 });
 
 it("preview marks a partial byte total", async () => {

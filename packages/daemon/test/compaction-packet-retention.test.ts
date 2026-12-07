@@ -5,12 +5,12 @@ import { claimRestorePacket } from "../src/domain/compaction-packet-retention.js
 // packet is still there), never only a count of deletions. The module under test is the one the bridge, the finisher and the
 // daemon route all load, so these cases run the real code over a real folder under a temporary OPENRIG_HOME.
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRequire } from "node:module";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import nodeFs from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
@@ -73,7 +73,7 @@ function publishPacket(session: string, opts: { ok?: boolean; published?: boolea
   // The files the writer publishes before its completion file (restore-from-jsonl.mjs, writeOutputs).
   for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) if (!opts.without?.includes(f)) writeFileSync(join(dir, f), `${f} of ${jobId}\n`.repeat(20));
   // The writer's completion file, written last: without it, or with another session's id in it, a folder is not a packet (#4349).
-  if (opts.summary !== false) writeFileSync(join(dir, "restore-summary.json"), `${JSON.stringify({ sessionId: opts.noSessionId ? undefined : opts.summarySession ?? `sid-${jobId}`, records: 3, ...(opts.coverage ? { coverage: opts.coverage } : {}) })}\n`);
+  if (opts.summary !== false) writeFileSync(join(dir, "restore-summary.json"), `${JSON.stringify({ sessionId: opts.noSessionId ? null : opts.summarySession ?? `sid-${jobId}`, records: 3, ...(opts.coverage ? { coverage: opts.coverage } : {}) })}\n`);
   mkdirSync(jobsDir(), { recursive: true });
   // A transcript the way Claude writes one: a JSON object per line, each naming its session.
   let transcriptPath = opts.transcriptPath ?? null;
@@ -151,6 +151,63 @@ describe("packets that are never the hook's to remove are protected", () => {
 });
 
 describe("a reader's claim keeps its packet while a newer packet finishes", () => {
+  it("independent lookups without an attempt each hold their own claim; explicit retries reuse theirs", () => {
+    const a = publishPacket("s1"); publishPacket("s1");
+    const input = { home, session: "s1", jobId: a.jobId, occupant: "s1#gen1" };
+    const first = retention.lookupPacket(input);
+    const second = retention.lookupPacket(input);
+    if (!first.ok || !second.ok) throw new Error("lookup refused");
+    expect(second.claimId).not.toBe(first.claimId);
+    expect(retention.releaseClaim({ ...input, claimId: first.claimId, attemptId: null }).ok).toBe(true);
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([]);
+    expect(existsSync(second.outputDir)).toBe(true);
+    expect(retention.releaseClaim({ ...input, claimId: second.claimId, attemptId: null }).ok).toBe(true);
+    const retry = retention.lookupPacket({ ...input, attemptId: "explicit-retry" });
+    if (!retry.ok) throw new Error("retry refused");
+    expect(retention.lookupPacket({ ...input, attemptId: "explicit-retry" })).toMatchObject({ ok: true, claimId: retry.claimId });
+    expect(retention.releaseClaim({ ...input, claimId: retry.claimId, attemptId: "explicit-retry" }).ok).toBe(true);
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([{ session: "s1", jobId: a.jobId }]);
+  });
+
+  it("a recorded first build refuses restore fallback while an unrecorded session remains absent", () => {
+    const input = { openrigHome: home, sessionName: "s1", attemptId: "restore-1", occupantGeneration: "gen1" };
+    expect(claimRestorePacket(input)).toBeNull();
+    mkdirSync(jobsDir(), { recursive: true });
+    writeFileSync(join(jobsDir(), "s1.running.job.json"), JSON.stringify({ jobId: "running" }));
+    expect(claimRestorePacket(input)).toEqual({ refused: "no-claimable-packet" });
+  });
+
+  it("keeps a canonical folder referenced by an older record and a held newer record", () => {
+    const a = publishPacket("s1"); const b = publishPacket("s1");
+    const file = join(jobsDir(), `s1.${b.jobId}.result.json`);
+    const newer = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...newer, outputDir: a.dir, marker: { ...newer.marker, sessionId: null } }));
+    const held = claim("s1", b.jobId);
+    expect(held.ok).toBe(true);
+    expect(retention.preview({ home, limit: 1 }).sessions.s1.eligible).toEqual([]);
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([]);
+    expect(existsSync(a.dir)).toBe(true);
+  });
+
+  it("counts two newer records for one folder as one survivor", () => {
+    const a = publishPacket("s1"); const b = publishPacket("s1"); const c = publishPacket("s1");
+    const file = join(jobsDir(), `s1.${c.jobId}.result.json`);
+    const newer = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...newer, outputDir: b.dir, marker: { ...newer.marker, sessionId: null } }));
+    expect(retention.apply({ home, limit: 2 }).removed).toEqual([]);
+    expect(existsSync(a.dir)).toBe(true);
+  });
+
+  it("a different session's record also protects the shared canonical folder", () => {
+    const a = publishPacket("s1"); publishPacket("s1"); const b = publishPacket("s2");
+    const file = join(jobsDir(), `s2.${b.jobId}.result.json`);
+    const other = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...other, outputDir: `${a.dir}/../${basename(a.dir)}`, marker: { sessionId: null } }));
+    expect(claim("s2", b.jobId).ok).toBe(true);
+    expect(retention.preview({ home, limit: 1 }).sessions.s1.eligible).toEqual([]);
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([]);
+    expect(existsSync(a.dir)).toBe(true);
+  });
   it("packet A, held by a restore, survives apply when B has finished; after release A can go and B is untouched", () => {
     const a = publishPacket("s1"); const b = publishPacket("s1");
     const held = claim("s1", a.jobId);
@@ -786,6 +843,13 @@ describe("a released record has to look like a release the module wrote", () => 
 
 
 describe("a newer packet survives only when it is complete (#4349 round 2)", () => {
+  it.each([{}, { records: -1, sessionId: null }, { records: 1.5, sessionId: null }, { records: 1 }, { records: 1, sessionId: 42 }])(
+    "does not count a malformed summary without a marker session id (%j)", summary => {
+      const a = publishPacket("s1"); const b = publishPacket("s1", { markerLacksSessionId: true });
+      writeFileSync(join(b.dir, "restore-summary.json"), JSON.stringify(summary));
+      expect(retention.apply({ home, limit: 1 }).removed).toEqual([]);
+      expect(existsSync(a.dir)).toBe(true);
+    });
   it.each(["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"])(
     "a newer packet that lost %s no longer counts as the survivor: the older complete one stays, in preview and in apply", (lost) => {
       const a = publishPacket("s1"); const b = publishPacket("s1"); const c = publishPacket("s1");
@@ -836,9 +900,17 @@ describe("the count is checked again at deletion (#4349 round 2)", () => {
     expect(existsSync(a.dir)).toBe(false);
   });
 
-  it("apply passes its own limit down: with a limit of 2 and 3 usable packets nothing is left over the limit", () => {
-    const a = publishPacket("s1"); publishPacket("s1"); publishPacket("s1");
-    expect(retention.apply({ home, limit: 2 }).removed).toEqual([{ session: "s1", jobId: a.jobId }]);
+  it.each([false, true])("apply passes its limit through the locked recheck when a newer packet disappears (%s)", disappears => {
+    const a = publishPacket("s1"); publishPacket("s1"); const c = publishPacket("s1");
+    const rename = nodeFs.renameSync;
+    const spy = vi.spyOn(nodeFs, "renameSync").mockImplementation((from, to) => {
+      rename(from, to);
+      if (disappears && to === join(jobsDir(), `s1.${a.jobId}.lock`)) rmSync(c.dir, { recursive: true, force: true });
+    });
+    try {
+      expect(retention.apply({ home, limit: 2 }).removed).toEqual(disappears ? [] : [{ session: "s1", jobId: a.jobId }]);
+      expect(existsSync(a.dir)).toBe(disappears);
+    } finally { spy.mockRestore(); }
   });
 });
 
@@ -890,13 +962,19 @@ describe("apply rescans only the session it just pruned (#4349 round 3, CodeRabb
   });
 
   it("the over-limit answer for a session still comes from a fresh look at that session", () => {
-    publishPacket("s1"); publishPacket("s1");
-    // s1's newest packet is kept for the latest-usable rule, so with a limit of 1 nothing can be removed and s1 is reported over the limit
-    publishPacket("s1");
+    const a = publishPacket("s1"); const b = publishPacket("s1"); const c = publishPacket("s1");
     publishPacket("s2");
-    const applied = retention.apply({ home, limit: 1 });
-    expect(applied.removed.every((r) => r.session === "s1")).toBe(true);
-    expect(applied.overLimit.includes("s2")).toBe(false);
+    const remove = nodeFs.rmSync;
+    const spy = vi.spyOn(nodeFs, "rmSync").mockImplementation((target, options) => {
+      remove(target, options);
+      if (target === b.dir) publishPacket("s1"); // visible only after the last planned removal
+    });
+    try {
+      const applied = retention.apply({ home, limit: 1 });
+      expect(applied.removed).toEqual([{ session: "s1", jobId: a.jobId }, { session: "s1", jobId: b.jobId }]);
+      expect(applied.overLimit).toEqual(["s1"]);
+      expect(existsSync(c.dir)).toBe(true);
+    } finally { spy.mockRestore(); }
   });
 });
 

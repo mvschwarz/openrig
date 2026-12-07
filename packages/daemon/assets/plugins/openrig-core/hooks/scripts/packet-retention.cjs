@@ -181,6 +181,8 @@ function inspectPacket(result) {
     return { reason: "incomplete-packet" };
   }
   if (!summary || typeof summary !== "object" || Array.isArray(summary)) return { reason: "incomplete-packet" };
+  if (!Number.isInteger(summary.records) || summary.records < 0
+    || !(summary.sessionId === null || typeof summary.sessionId === "string")) return { reason: "incomplete-packet" };
   const expected = result.marker && typeof result.marker === "object" ? result.marker.sessionId : null;
   if (typeof expected === "string" && expected && summary.sessionId !== expected) return { reason: "wrong-session-summary" };
   if (missing) return { reason: "incomplete-packet" };
@@ -194,20 +196,21 @@ function inspectPacket(result) {
 function readUsable(home, session, jobId, { requirePublished = true } = {}) {
   const result = readJson(`${base(home, session, jobId)}.result.json`);
   if (!result || result.jobId !== jobId) return { usable: false, reason: "no-packet" };
+  const recorded = typeof result.outputDir === "string" && result.outputDir ? { recorded: true, outputDir: result.outputDir } : {};
   if (result.ok !== true) return { usable: false, reason: "build-failed" };
-  if (requirePublished && result.published !== true) return { usable: false, reason: "not-published" };
+  if (requirePublished && result.published !== true) return { usable: false, reason: "not-published", ...recorded };
   if (typeof result.outputDir !== "string" || !result.outputDir) return { usable: false, reason: "no-packet" };
   // From here the build recorded a folder (`recorded`), whatever has happened to it since: a moved or removed folder is "no packet"
   // to a reader, but the session still has a packet on record, which is not the same as a session that never had one.
   let stat;
   try { stat = fs.lstatSync(result.outputDir); } catch (error) {
     // Only "not there" means absent; any other error is a failed inspection (EACCES and the like): unknown, never "no packet".
-    if (error && (error.code === "ENOENT" || error.code === "ENOTDIR")) return { usable: false, reason: "no-packet", recorded: true };
+    if (error && (error.code === "ENOENT" || error.code === "ENOTDIR")) return { usable: false, reason: "no-packet", ...recorded };
     throw error;
   }
-  if (!stat.isDirectory()) return { usable: false, reason: "no-packet", recorded: true };
+  if (!stat.isDirectory()) return { usable: false, reason: "no-packet", ...recorded };
   const inspected = inspectPacket(result);
-  if (inspected.reason) return { usable: false, reason: inspected.reason, recorded: true };
+  if (inspected.reason) return { usable: false, reason: inspected.reason, ...recorded };
   return { usable: true, result, outputDir: result.outputDir, summary: inspected.summary };
 }
 
@@ -234,7 +237,7 @@ function claimPacket({ home, session, jobId, attemptId = null, occupant, reader,
       if (!again.usable) return { ok: false, reason: again.reason };
       for (const existing of listClaims(home, session, jobId)) {
         const c = existing.data;
-        if (c.disposition === "open" && (c.attemptId ?? null) === (attemptId ?? null) && c.occupant === occupant && c.reader === reader) {
+        if (typeof attemptId === "string" && attemptId && c.disposition === "open" && c.attemptId === attemptId && c.occupant === occupant && c.reader === reader) {
           return { ok: true, claimId: c.claimId, reused: true, outputDir: again.outputDir, session, jobId };
         }
       }
@@ -279,7 +282,7 @@ function claimLatest({ home, session, attemptId = null, occupant, reader, now })
   // cannot be claimed (an incomplete one, one from another session, an unpublished one, one a cleanup removed) is not absence:
   // the reader is told to rebuild, not left to go looking for it.
   if (!newest) {
-    const recordedFolder = all.some((p) => p.unavailable || p.recorded || p.why === "not-published");
+    const recordedFolder = all.some((p) => p.unavailable || p.recorded || p.why === "not-published" || (p.hasJob && !p.hasResult));
     return { ok: false, reason: recordedFolder ? "no-claimable-packet" : "no-packet" };
   }
   const got = claimPacket({ home, session, jobId: newest.jobId, attemptId, occupant, reader, now });
@@ -376,14 +379,15 @@ function releaseClaim({ home, session, jobId, claimId, attemptId = null, occupan
 // Written by the finisher when it publishes a packet. A packet is "latest-usable" until a NEWER packet of the same session has
 // its own keep reason on disk; the newer record is written first and the older one is marked superseded afterwards, so there is
 // no instant at which a session has no packet with a durable reason to be kept. Being the newest at one instant is never enough.
-function recordKeep({ home, session, jobId, now, untilByte = null }) {
+function recordKeep({ home, session, jobId, now, untilByte = null, transcriptPath = null }) {
   try {
     const usable = readUsable(home, session, jobId);
     if (!usable.usable) return { ok: false, reason: usable.reason };
     const marker = usable.result.marker && typeof usable.result.marker === "object" ? usable.result.marker : {};
     const mine = {
       version: 1, session, jobId, reason: "latest-usable", at: nowIso(now), endedAt: usable.result.endedAt || null, supersededBy: null,
-      transcriptPath: typeof marker.transcriptPath === "string" && marker.transcriptPath ? marker.transcriptPath : null,
+      transcriptPath: typeof transcriptPath === "string" && transcriptPath ? transcriptPath
+        : typeof marker.transcriptPath === "string" && marker.transcriptPath ? marker.transcriptPath : null,
       // The hook's marker names the session when the payload had it; otherwise the writer's own summary does.
       sessionId: typeof marker.sessionId === "string" && marker.sessionId ? marker.sessionId
         : usable.summary && typeof usable.summary.sessionId === "string" && usable.summary.sessionId ? usable.summary.sessionId : null,
@@ -460,13 +464,36 @@ function scan(home, onlySession = null) {
       }
       list.push({
         session, jobId: job.jobId, hasResult: !!job.hasResult, hasJob: !!job.hasJob, usable: u.usable, why: u.usable ? null : u.reason, recorded: !!u.recorded,
-        outputDir: u.usable ? u.outputDir : null, endedAt: u.usable ? (u.result.endedAt || "") : "",
+        outputDir: u.outputDir || null, endedAt: u.usable ? (u.result.endedAt || "") : "",
         keep: keep && typeof keep === "object" ? keep : null, unavailable: isUnavailable(home, session, job.jobId),
       });
     }
     packets[session] = list;
   }
+  // A legacy folder may be referenced by several jobs, even across sessions. Never delete it through one of them.
+  const folders = new Map();
+  for (const list of Object.values(packets)) for (const p of list) {
+    p.folder = canonicalFolder(p.outputDir);
+    if (!p.folder) continue;
+    const refs = folders.get(p.folder) || [];
+    refs.push(p); folders.set(p.folder, refs);
+  }
+  for (const refs of folders.values()) if (refs.length > 1) for (const p of refs) p.sharedFolder = true;
   return packets;
+}
+
+function canonicalFolder(dir) {
+  if (!dir) return null;
+  try { return fs.realpathSync(dir); } catch { return null; }
+}
+
+function uniqueFolders(packets) {
+  const seen = new Set();
+  return packets.filter(p => {
+    const folder = p.folder || canonicalFolder(p.outputDir);
+    if (!folder || seen.has(folder)) return false;
+    seen.add(folder); return true;
+  });
 }
 
 // The file-size total of a folder, and whether it is partial: a folder or file that could not be read is left out of the total
@@ -521,7 +548,8 @@ function heldBy(home, session, jobId) {
 
 // The packets of one session sorted newest first, each with the reasons it is kept (empty = removable if the count says so).
 function judge(home, session, list) {
-  const usable = list.filter((p) => p.usable && !p.unavailable).sort((a, b) => (orderKey(b) > orderKey(a) ? 1 : -1));
+  const allUsable = list.filter((p) => p.usable && !p.unavailable).sort((a, b) => (orderKey(b) > orderKey(a) ? 1 : -1));
+  const usable = uniqueFolders(allUsable);
   const kept = [];
   const candidates = [];
   for (const p of list) {
@@ -531,8 +559,9 @@ function judge(home, session, list) {
     else if (!p.hasResult && p.hasJob) kept.push({ jobId: p.jobId, reason: "build-in-progress" });
     else kept.push({ jobId: p.jobId, reason: p.why === "not-published" ? "build-in-progress" : "incomplete-or-failed" });
   }
-  usable.forEach((p, index) => {
+  allUsable.forEach((p, index) => {
     const reasons = [];
+    if (p.sharedFolder) reasons.push("shared-packet-folder");
     if (session === UNCLEAR_SESSION) reasons.push("session-unclear");
     if (!p.keep) reasons.push("no-keep-reason-recorded");
     else if (!p.keep.supersededBy) reasons.push("latest-usable");
@@ -617,6 +646,7 @@ function removeOne(home, p, rootsCovered, n = 1) {
     return withLock(lockPathOf(home, p.session, p.jobId), () => {
       const now = readUsable(home, p.session, p.jobId);
       if (!now.usable) return { skipped: "changed" };
+      if (p.sharedFolder) return { skipped: "shared-packet-folder" };
       if (now.outputDir !== p.outputDir) return { skipped: "changed" };
       if (isUnavailable(home, p.session, p.jobId)) return { skipped: "changed" };
       const keep = readJson(`${base(home, p.session, p.jobId)}.keep.json`);
@@ -628,9 +658,11 @@ function removeOne(home, p, rootsCovered, n = 1) {
       let list;
       try { list = scan(home, p.session)[p.session] || []; } catch { return { skipped: "unknown" }; }
       if (list.some((q) => q.unreadable)) return { skipped: "unknown" };
+      const folder = canonicalFolder(now.outputDir);
+      if (list.some(q => q.jobId !== p.jobId && q.folder === folder)) return { skipped: "shared-packet-folder" };
       const mine = { endedAt: now.result.endedAt || "", jobId: p.jobId };
       // The count's own promise: at least n newer packets that are still usable right now (not only one), whatever happened since the plan.
-      if (list.filter((q) => q.jobId !== p.jobId && q.usable && !q.unavailable && isNewer(q, mine)).length < n) return { skipped: "no-newer-usable-packet" };
+      if (uniqueFolders(list.filter((q) => q.jobId !== p.jobId && q.usable && !q.unavailable && isNewer(q, mine))).length < n) return { skipped: "no-newer-usable-packet" };
       writeJsonAtomic(`${base(home, p.session, p.jobId)}.unavailable.json`, { version: 1, session: p.session, jobId: p.jobId, outputDir: p.outputDir, at: nowIso() });
       try { fs.rmSync(p.outputDir, { recursive: true, force: true }); } catch { return { skipped: "remove-failed" }; }
       return { removed: true };
@@ -660,7 +692,7 @@ function apply({ home, limit } = {}) {
     let left = [];
     // Only this session is looked at again: the others were judged in their own turn, and a rescan of every session made apply S x P.
     try { left = scan(home, session)[session] || []; } catch { result.overLimit.push(session); continue; }
-    if (left.filter((p) => p.usable && !p.unavailable).length > n) result.overLimit.push(session);
+    if (uniqueFolders(left.filter((p) => p.usable && !p.unavailable)).length > n) result.overLimit.push(session);
   }
   return result;
 }
