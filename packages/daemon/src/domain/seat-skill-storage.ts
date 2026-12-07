@@ -425,7 +425,14 @@ export function seatSkillsToKeep(
   const warnings: string[] = [];
   for (const entry of entries) {
     if (entry.category !== "skill") continue;
-    const target = resourceDirectoryPath(paths.skillsRoot, entry.effectiveId);
+    const target = folderOf(paths.skillsRoot, entry.effectiveId);
+    if (!target) {
+      // The target can't be resolved (a regular file in its place, or two spellings of its name): leave it alone and
+      // restore the other skills.
+      warnings.push(`Restore: kept ${entry.effectiveId}: its skill folder can't be resolved in ${paths.skillsRoot}; nothing was written`);
+      keep.add(entry.effectiveId);
+      continue;
+    }
     if (!fs.existsSync(target)) continue;
     if (seatSkillDiffers(entry.absolutePath, target)) {
       warnings.push(`Restore: kept ${target}: it differs from its source ${entry.absolutePath} (an edit is never overwritten)`);
@@ -457,7 +464,12 @@ export function seatSkillReplay(input: {
   const warnings = [...kept.warnings];
   for (const entry of input.entries) {
     if (entry.category !== "skill" || skipEntryIds.has(entry.effectiveId)) continue;
-    const target = nodePath.resolve(resourceDirectoryPath(paths.skillsRoot, entry.effectiveId));
+    const target = folderOf(paths.skillsRoot, entry.effectiveId);
+    if (!target) {
+      skipEntryIds.add(entry.effectiveId);
+      warnings.push(`Restore: kept ${entry.effectiveId}: its skill folder can't be resolved in ${paths.skillsRoot}; nothing was written`);
+      continue;
+    }
     // A missing legacy directory no longer exists for the live path resolver
     // to find. Its recorded spelling still identifies the saved resource;
     // do not replay today's source into a newly encoded canonical directory.
