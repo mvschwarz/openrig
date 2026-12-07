@@ -57,7 +57,7 @@ describe("dial-home through a home's sign-in door", () => {
       headers: () => { reads++; return { "Openrig-Door-Pass": pass, Authorization: "Bearer someone-else" }; }, onEvent: (e) => events.push(e) });
     await until(() => home.upgrades.length >= 1 && events.length >= 1);
     pass = "pass-2";   // renewed between dials
-    await until(() => home.upgrades.length >= 2, 15_000);
+    await until(() => home.upgrades.length >= 2 && events.filter((e) => e.kind === "closed").length >= 2, 15_000);
     ac.abort(); await run;
     expect(home.upgrades[0]?.["openrig-door-pass"]).toBe("pass-1");
     expect(home.upgrades[1]?.["openrig-door-pass"]).toBe("pass-2");
@@ -65,7 +65,10 @@ describe("dial-home through a home's sign-in door", () => {
     // The refusal check carries the pass too, and the door's own 401 isn't the home refusing this machine's grant.
     expect(home.gets[0]?.["openrig-door-pass"]).toBe("pass-1");
     expect(home.gets[0]?.authorization).toBe(`Bearer ${TOKEN}`);
+    expect(home.gets[1]?.["openrig-door-pass"]).toBe("pass-2");
+    expect(home.gets[1]?.authorization).toBe(`Bearer ${TOKEN}`);
     expect(events[0]).toMatchObject({ kind: "closed", refused: false });
+    expect(events[1]).toMatchObject({ kind: "closed", refused: false });
     expect(reads).toBeGreaterThanOrEqual(4);
   }, 20_000);
 
