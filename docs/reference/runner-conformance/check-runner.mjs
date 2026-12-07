@@ -120,8 +120,11 @@ const server = createServer((req, res) => {
       const waitMs = Math.min(Number(url.searchParams.get("waitSeconds") ?? 0), 25) * 1000;
       const reply = () => send(200, { ok: true, ...askState(h, entry) });
       if (askState(h, entry).state !== "pending" || !(waitMs > 0)) return reply();
-      const timer = setTimeout(() => { entry.waiters.delete(reply); reply(); }, waitMs);
-      entry.waiters.add(() => { clearTimeout(timer); reply(); });
+      // One waiter answers the read, once: when its wait ends or when the ask is answered or withdrawn, whichever comes
+      // first. Either way it stops its timer and leaves the ask's waiters, so a later wake can't answer this read again.
+      const answer = () => { clearTimeout(timer); entry.waiters.delete(answer); reply(); };
+      const timer = setTimeout(answer, waitMs);
+      entry.waiters.add(answer);
       return undefined;
     }
     return send(404, { ok: false, code: "not_found" });
