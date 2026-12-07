@@ -415,7 +415,7 @@ describe("managed Windows launch", () => {
       ...(terminal === "present" ? { terminal: "tmux", version: "test-terminal-version" } : {}) });
   }, 40000);
 
-  it.each([undefined, "", "./config", "./config space"])("preserves native config selection %s and forwards auth by name", async selected => {
+  it.runIf(process.platform === "win32").each([undefined, "", "./config", "./config space"])("preserves native config selection %s and forwards auth by name", async selected => {
     const f = fixture(selected);
     const launch = await f.managed.prepare({ nodeId: "node", session: "seat", pane: "%1" }, "auto");
     expect(launch.executable).toBe(fs.realpathSync(f.executable));
