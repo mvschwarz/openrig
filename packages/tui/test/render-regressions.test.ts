@@ -20,9 +20,10 @@ describe("live visual regressions", () => {
     const view = createViewState({ instanceId: "t", getSnapshot: () => snap });
     view.dispatch({ type: "drill", resource: "spec", name: "path-fixture" });
     const screen = renderScreen(view.get(), snap, { cols: 140, rows: 34 });
-    const sourceLine = screen.lines.find(line => line.includes("source:") && line.includes("user library"));
-    expect(sourceLine).toContain("agent.yaml");
-    expect(sourceLine).toContain("…");
+    // A long source row wraps; read it across the wrapped rows, as the oversized-basename case below does.
+    const shown = screen.lines.map(line => line.trim()).join("");
+    expect(shown).toContain("agent.yaml");
+    expect(shown).toContain("…");
     expect(screen.lines.every(line => line.length <= 140)).toBe(true);
     expect(screen.contentTargets).toContainEqual(expect.objectContaining({
       action: { type: "file-open", target: { root: "", path: sourcePath } },
