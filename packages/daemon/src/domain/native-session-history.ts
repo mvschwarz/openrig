@@ -57,13 +57,26 @@ export interface NativeSessionsPage {
 
 interface Row {
   id: string; status: string; resume_type: string | null; resume_token: string | null; resume_rotated_from: string | null;
-  created_at: string; ended_at: string | null; continuity: SessionContinuity | null; recap: SessionRecap | null; agent_app: string | null;
+  resume_rotated_process: string | null; created_at: string; ended_at: string | null; continuity: SessionContinuity | null; recap: SessionRecap | null; agent_app: string | null;
 }
 
 const ENDED = new Set(["superseded", "exited"]);
 const DEFAULT_HOME = { "claude-code": ".claude", codex: ".codex" } as const;
 export const NATIVE_SESSIONS_PAGE = { default: 10, max: 50 } as const;
-const ROW_COLUMNS = "id, status, resume_type, resume_token, resume_rotated_from, created_at, ended_at, continuity, recap, agent_app";
+const ROW_COLUMNS = "id, status, resume_type, resume_token, resume_rotated_from, resume_rotated_process, created_at, ended_at, continuity, recap, agent_app";
+
+/** The conversation a row continued: its recorded rotation, unless that rotation re-anchors a later move inside the launched
+ *  process (`/clear`, an in-process `/resume`) to the launch's token (`by` on its process record, session-registry.ts). Such a
+ *  row holds a new conversation, not the launch's continued, so it keeps its own entry. */
+function continuedFrom(row: Pick<Row, "resume_rotated_from" | "resume_rotated_process">): string | null {
+  const from = row.resume_rotated_from?.trim() ? row.resume_rotated_from : null;
+  if (from === null) return null;
+  try {
+    const process = JSON.parse(row.resume_rotated_process ?? "null") as { by?: unknown } | null;
+    if (process && typeof process === "object" && typeof process.by === "string") return null;
+  } catch { /* an unreadable record reads as recorded */ }
+  return from;
+}
 
 /** The runtime a row's native id belongs to, from the kind of id Core recorded. */
 export function runtimeOfRow(resumeType: string | null, agentApp: string | null): string | null {
@@ -135,7 +148,7 @@ function foldNativeSessions(rows: Row[]): Array<{ rows: Row[]; keys: Set<string>
   for (const row of rows) {
     const runtime = runtimeOfRow(row.resume_type, row.agent_app);
     const nativeId = row.resume_token?.trim() ? row.resume_token : null;
-    const rotatedFrom = row.resume_rotated_from?.trim() ? row.resume_rotated_from : null;
+    const rotatedFrom = continuedFrom(row);
     const matching = nativeId === null ? [] : groups.filter(g => g.runtime === runtime
       && (g.keys.has(nativeId) || (rotatedFrom !== null && g.keys.has(rotatedFrom))));
     const group = matching[0];
@@ -211,7 +224,7 @@ function restartsInPlace(db: Database.Database, nodeId: string, rows: Row[], gro
       i = byRow.get(payload.sessionId);
     } else if (payload.runtime === "claude-code" && typeof payload.conversationId === "string" && payload.conversationId.trim()) {
       const at = groups.findIndex(g => g.rows.some(r => runtimeOfRow(r.resume_type, r.agent_app) === "claude-code"
-        && (r.resume_token === payload.conversationId || r.resume_rotated_from === payload.conversationId)));
+        && (r.resume_token === payload.conversationId || continuedFrom(r) === payload.conversationId)));
       if (at >= 0) i = at;
     } else {
       const before = rows.filter(r => r.created_at <= event.created_at);

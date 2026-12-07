@@ -82,7 +82,7 @@ Don't copy credentials into a project to get around them.
 >
 > [Everything OpenRig writes, and why →](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)
 
-You need Node.js 22 or 24 and tmux, on macOS or Linux, and one working Claude
+You need Node.js 22 (22.14.0 or newer) or 24 and tmux, on macOS or Linux, and one working Claude
 Code or Codex account: one is enough, since the kernel operator adapts the
 shipped `starter` team to whichever you have. On Linux, the distribution's own
 Node.js can be older (Ubuntu 24.04's is 18); install a supported version with
@@ -245,8 +245,8 @@ install, the OpenRig view and the handoff to the operator, so adding it isn't th
 The Claude Code and Codex lines are the pinned, per-agent forms used on the [rigs pages](https://openrig.dev/rigs).
 You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 
-**One command, for the full setup.** It needs Node.js 22 or 24 with npm already installed. The preview prints what the
-script will do and changes nothing:
+**One command, for the full setup.** It needs Node.js 22 (22.14.0 or newer) or 24 with npm already installed. The
+preview prints what the script will do and changes nothing:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh -s -- --dry-run

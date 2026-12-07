@@ -13,6 +13,7 @@ import type { AttentionRead } from "../src/attention-surface.js";
 import { WorkflowInstanceStore } from "../src/domain/workflow-instance-store.js";
 import { WorkflowStepTrailLog } from "../src/domain/workflow-step-trail-log.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 function fixture(extraHealth: (health: HealthDetectorObservation) => HealthObservationSource[] = () => []) {
   const root = mkdtempSync(join(tmpdir(), "attention-test-"));
@@ -72,7 +73,7 @@ it("uses real human obligations, source summaries and dependents; excludes agent
     expect(read.detail?.files[0]?.path).toBe(realpathSync(join(f.root, "a/SPEC.md")) + "#decision");
     expect(read.items.filter(i => i.id.startsWith("health:"))).toHaveLength(1);
     expect(read.items.some(i => i.summary.includes("done"))).toBe(false);
-    expect(f.db.serialize()).toEqual(before);
+    expectSameBytes(f.db.serialize(), before);
     f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id='decision'").run();
     expect((await f.read("queue:decision")).detail?.lines).toContain("State: done");
     expect((await f.read()).items.some(i => i.id === "queue:decision")).toBe(false);

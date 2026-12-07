@@ -505,6 +505,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // #2940: keep_alive seats are watched from here on; boot-time recovery stays with the kernel boot in createDaemon.
         deps.keepAliveSupervisor?.start();
         deps.networkConnector?.start();
+        // a machine linked to a home that can't reach it dials that home now (dial-home.json; nothing to do otherwise).
+        deps.homeDialer?.start();
         // The fleet inventory export on its own timer: with no enrollment it makes no call.
         deps.fleetInventory?.start();
         // Guarded-delivery restart recovery runs in createDaemon, before the hook bridge's sweep can take a claim.
@@ -566,10 +568,13 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     receiptPath: path.join(OPENRIG_HOME, DAEMON_SHUTDOWN_RECEIPT),
     phases: [
       // First, so no keep_alive relaunch starts while the daemon goes down; a tick in flight gets a short bounded wait.
-      // Nothing is written to sessions: seats that survive stay as they are.
-      ["keep-alive", () => deps.keepAliveSupervisor?.stop()],
+      // Nothing is written to sessions: seats that survive stay as they are. Queue wake windows stop opening here, at the
+      // start, before this phase waits: a request still admitted can't open one during shutdown (#4490).
+      ["keep-alive", () => { deps.queueRepo?.beginStoppingWakeWindows(); return deps.keepAliveSupervisor?.stop(); }],
       // While transport still works: let the delivery in flight finish; the rest wait for the next start.
-      ["wake-recovery", () => wakeRecovery.stop()],
+      // Open queue wake windows are cancelled too: their rows stay pending for the next start's recovery. A window's
+      // send already under way is awaited, within the same shutdown budget (#4490).
+      ["wake-recovery", () => Promise.all([deps.queueRepo?.stopWakeWindows(), wakeRecovery.stop()])],
       ["terminal-following", () => deps.terminalService?.stop()],
       ["rex-status", () => deps.rexStatusRelay?.stop()],
       ["timers", () => {
@@ -586,6 +591,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
       ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
+      // The machine side of a link to its home (rig host dial-home): its dial loop and live channel end with the daemon.
+      ["home-dialer", () => deps.homeDialer?.stop()],
       ["stream-intake", () => deps.streamIntakeCoordinator?.stop()],
       ["draft-delivery", () => deps.sessionTransport?.guardedDelivery?.stop()],
       ["seat-activity", () => deps.seatActivityService?.stop()],

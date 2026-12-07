@@ -202,7 +202,9 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_seat, command) => {
         const [key, token] = [...privateEnv][0]!;
         expect(command).not.toContain(token);
-        const child = spawn("/bin/sh", ["-c", command], { cwd: root, stdio: ["pipe", "pipe", "pipe"], env: {
+        // Its own process group, as a pane's shell has: the runner the command starts, and the runner's agent, join it, so the
+        // test's end stops them all, not only this shell.
+        const child = spawn("/bin/sh", ["-c", command], { cwd: root, stdio: ["pipe", "pipe", "pipe"], detached: true, env: {
           PATH: `${bin}:${process.env.PATH}`, HOME: root, OPENRIG_HOME, OPENRIG_URL: url, OPENRIG_NODE_ID: node.id, OPENRIG_SESSION_NAME: seat,
           OPENRIG_RUNTIME: runtime, ANTHROPIC_API_KEY: "fixture-omp-provider", OPENROUTER_API_KEY: "fixture-rpc-provider", FIXTURE_KEY: key, FIXTURE_GRANT: token } });
         child.stdout!.on("data", chunk => { output += String(chunk); }); child.stderr!.on("data", chunk => { output += String(chunk); }); children.push(child);
@@ -238,8 +240,11 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       const observedOutput = output + fs.readFileSync(log, "utf8");
       for (const token of issuedTokens) expect(observedOutput.includes(token)).toBe(false);
     } finally {
-      for (const child of children) if (child.exitCode === null && child.signalCode === null) {
-        await new Promise(resolve => { child.once("exit", resolve); child.kill("SIGKILL"); });
+      // The whole group, whether or not the shell is still running: a runner it started outlives it otherwise.
+      for (const child of children) {
+        const exited = child.exitCode === null && child.signalCode === null ? new Promise(resolve => child.once("exit", resolve)) : null;
+        try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
+        await exited;
       }
       server?.closeAllConnections(); server?.close(); daemon?.eventLoopMonitor.stop(); daemon?.contextMonitor.stop(); daemon?.deps.seatActivityService?.stop(); daemon?.db.close();
       if (savedUrl === undefined) delete process.env.OPENRIG_URL; else process.env.OPENRIG_URL = savedUrl;
