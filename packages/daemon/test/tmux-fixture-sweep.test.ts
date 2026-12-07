@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { killOwnTmuxServers, sweepStaleTmuxServers } from "../../../test/tmux-fixture-sweep.js";
+import { killOwnTmuxServers, sweepStaleTmuxServers, tmuxSocketDirs } from "../../../test/tmux-fixture-sweep.js";
 
 // The sweep keeps the native suites from leaking tmux servers: every `-L` fixture name
 // embeds pids, the sweep kills servers whose pid tokens are dead, and the worker's own
@@ -26,7 +26,8 @@ const deadPid = (() => {
   return undefined;
 })();
 
-const socketDir = `/tmp/tmux-${process.getuid?.() ?? 0}`;
+// tmux puts `-L` sockets in <TMUX_TMPDIR or /tmp>/tmux-<uid>; assert in every candidate.
+const socketDirs = tmuxSocketDirs();
 const startServer = async (name: string): Promise<void> => {
   await exec(`tmux -L ${q(name)} new-session -d -x 80 -y 24 ${q("sleep 300")}`);
 };
@@ -45,7 +46,7 @@ describe("tmux fixture sweep", () => {
     try {
       sweepStaleTmuxServers();
       expect(await serverAlive(name)).toBe(false);
-      expect(fs.existsSync(path.join(socketDir, name))).toBe(false);
+      expect(socketDirs.every((dir) => !fs.existsSync(path.join(dir, name)))).toBe(true);
     } finally {
       await cleanup(name);
     }

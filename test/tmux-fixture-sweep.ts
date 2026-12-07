@@ -6,8 +6,10 @@ import path from "node:path";
 //
 // The daemon suites spawn real tmux servers via `tmux -L <name>` whose names embed the
 // worker's pid (`openrig-seatenv-<pid>`, `silent-<scope>-<pid>`, `dead-pane-<pid>-<hex>`, ...).
-// tmux's default socket dir is hard-coded `/tmp/tmux-<uid>` — it ignores TMPDIR, so these
-// servers land OUTSIDE the fixture home/worker tmp this setup already removes. A tmux
+// tmux's socket dir is `<TMUX_TMPDIR or /tmp>/tmux-<uid>` — TMPDIR is ignored, but
+// TMUX_TMPDIR is honored whenever it names an existing directory (the CI jobs run the
+// whole suite with TMUX_TMPDIR set to a per-run root), and with a missing directory tmux
+// silently falls back to /tmp. Both candidate dirs are swept. A tmux
 // server is a daemon: it outlives the worker. Teardown is per-file afterAll/finally, so
 // anything that skips it (a SIGKILLed or cancelled vitest worker, an OOM kill, a crashed
 // test run) leaks the server AND its socket. A 2026-12-06 full-suite run on a dev laptop
@@ -29,11 +31,20 @@ import path from "node:path";
 const pidMax = 4_194_304;
 const tokenPattern = (pid: number) => new RegExp(`(?:^|-)${pid}(?:$|-)`);
 
-function socketDir(): string | undefined {
-  if (process.platform !== "linux" && process.platform !== "darwin") return undefined;
+/** Candidate socket dirs, mirroring where tmux places `-L` sockets in this environment. */
+export function tmuxSocketDirs(): string[] {
+  if (process.platform !== "linux" && process.platform !== "darwin") return [];
   const uid = process.getuid?.();
-  if (uid === undefined) return undefined;
-  return `/tmp/tmux-${uid}`;
+  if (uid === undefined) return [];
+  const bases = ["/tmp"];
+  const tmpdir = process.env["TMUX_TMPDIR"];
+  if (tmpdir && tmpdir !== "/tmp" && fs.existsSync(tmpdir)) bases.unshift(tmpdir);
+  const dirs: string[] = [];
+  for (const base of bases) {
+    const dir = path.join(base, `tmux-${uid}`);
+    if (!dirs.includes(dir)) dirs.push(dir);
+  }
+  return dirs;
 }
 
 function tmuxAvailable(): boolean {
@@ -93,24 +104,24 @@ function pidAlive(pid: number): boolean {
 /** Kill servers whose socket name carries this pid as a delimited token (the worker's own). */
 export function killOwnTmuxServers(pid: number): void {
   if (!available) return;
-  const dir = socketDir();
-  if (!dir) return;
   const own = tokenPattern(pid);
-  for (const name of listSockets(dir)) {
-    if (own.test(name)) killServer(name, dir);
+  for (const dir of tmuxSocketDirs()) {
+    for (const name of listSockets(dir)) {
+      if (own.test(name)) killServer(name, dir);
+    }
   }
 }
 
 /** Kill servers whose socket-name pid tokens are all dead; leaves pid-less names alone. */
 export function sweepStaleTmuxServers(): void {
   if (!available) return;
-  const dir = socketDir();
-  if (!dir) return;
-  for (const name of listSockets(dir)) {
-    const tokens = pidTokens(name);
-    if (tokens.length === 0) continue;
-    if (tokens.some((pid) => pidAlive(pid))) continue;
-    killServer(name, dir);
+  for (const dir of tmuxSocketDirs()) {
+    for (const name of listSockets(dir)) {
+      const tokens = pidTokens(name);
+      if (tokens.length === 0) continue;
+      if (tokens.some((pid) => pidAlive(pid))) continue;
+      killServer(name, dir);
+    }
   }
 }
 
