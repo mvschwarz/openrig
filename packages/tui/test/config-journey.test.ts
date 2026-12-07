@@ -91,6 +91,12 @@ describe("CONFIG in the normal TUI journey", () => {
     expect(external).not.toHaveBeenCalled();
     expect(JSON.stringify(snap)).not.toContain(secret);
   });
+  it("offers the Slack status command when connection details are unavailable", async () => {
+    view.dispatch(parseCommand("config slack")); await refresh();
+    snap = { ...snap, connections: null };
+    expect(draw(120, 40).lines.join("\n")).toContain("Next: rig slack status");
+  });
+
   it.each([[80, 24], [120, 40]])("finds and retrieves the entire long value with normal controls at %ix%i", async (cols, rows) => {
     view.dispatch(parseCommand("config")); await refresh();
     view.dispatch(parseCommand("/workspace.root"));

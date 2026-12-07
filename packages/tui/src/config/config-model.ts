@@ -230,7 +230,7 @@ function configContentLines(state: ViewState, snap: FleetSnapshot, width: number
     { text: `Slack: ${snap.connections?.state ?? "unavailable"} · external reach unverified` },
     { text: `Source: ${read.sources.find((s) => s.id === "slack")?.state ?? "unavailable"}` },
     { text: `Gateway: ${snap.connections?.running.state ?? "unreported"}; configuration ${snap.connections?.running.applied ?? "unreported"}` },
-    { text: `Next: ${snap.connections?.nextAction ?? "rig gateway status"}` },
+    { text: `Next: ${snap.connections?.nextAction ?? "rig slack status"}` },
     { text: "Guidance only; verification contacts Slack explicitly." },
   ], width));
   // A pairing request is decided directly here (the Feed's pairing item opens this page on it).
