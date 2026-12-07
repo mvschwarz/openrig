@@ -217,6 +217,17 @@ describe("rig seat runtime-home and record-runtime-home", () => {
     expect(logs.join("\n")).toContain("--expect-occupant gen-1 --expect-original 019a-orig --expect-revision 2");
   });
 
+  it("#4546: notes when a launch_wrapper may override the configured runtime home at launch", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "homes" }, runtime: "claude-code",
+      variable: "CLAUDE_CONFIG_DIR", home: "/Users/op/.claude-evonomics", source: "daemon_environment",
+      launchWrapper: ["/path/to/claude-profile", "--flag"], effectiveHome: "unverified",
+      occupantGeneration: "gen-1", original: "019a-orig", revision: 0, record: null } }, calls);
+    const { logs } = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "runtime-home", "dev-impl@homes"]).then(() => {}));
+    expect(logs).toContain("dev.impl@homes (claude-code): CLAUDE_CONFIG_DIR=/Users/op/.claude-evonomics from daemon_environment (configured)");
+    expect(logs).toContain('  Launch wrapper: ["/path/to/claude-profile","--flag"] (may override CLAUDE_CONFIG_DIR at launch; actual home unverified)');
+  });
+
   it("sends every expectation, none as null, with an operation id it prints", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
     const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "homes" }, to: "/homes/codex-b",
