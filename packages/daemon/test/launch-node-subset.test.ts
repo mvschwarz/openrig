@@ -87,7 +87,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     listProcesses = vi.fn(async () => processes);
     const checkpointStore = new CheckpointStore(db);
     const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
-    const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux as any });
+    const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux as any, listProcesses: listProcesses as any });
     orchestrator = new RestoreOrchestrator({
       db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
       checkpointStore, nodeLauncher, tmuxAdapter: tmux as any,
@@ -964,6 +964,88 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       expect(rows).toHaveLength(2);
       expect(rows.every(row => row.status === "superseded")).toBe(true);
       expect(rows.some(row => row.id !== old.id)).toBe(true);
+    });
+
+    // #888: keep_alive's relaunch of a seat whose agent exited into its shell names the pane its check proved empty. The
+    // takeover goes ahead only while that pane still holds nothing but its idle shell, read before any effect, again before
+    // the pane is held, and inside each of the stop's signals, just before its kill. The plain keepPane takeover (a provider
+    // switch's) is the case below it.
+    describe("#888 keep_alive's relaunch into the pane its agent exited", () => {
+      const startedAt = "Mon Dec  7 06:00:00 2026";
+      const shell = { pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "zsh", command: "-zsh", startedAt };
+      const agent = { pid: 4243, ppid: 4242, pgid: 4243, tpgid: 4243, executableName: "claude", command: "claude", startedAt };
+      // The signals that went, as the adapter sends them: its check runs after the pid read and just before the kill, and
+      // true holds the signal back. The pane's shell lives until a signal reaches it.
+      let sent: string[] = [];
+      async function relaunch(rows: () => object[], pane = "%7", onHold?: () => void) {
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
+        const live = liveDriver(rigId, nodeIds[0]!);
+        sent = [];
+        Object.assign(tmux, {
+          setRemainOnExit: vi.fn(async () => { onHold?.(); return { ok: true as const }; }),
+          isPaneDead: vi.fn(async () => sent.length > 0),
+          signalPaneProcess: vi.fn(async (target: string, signal: string, check?: (pane: string) => Promise<boolean>) => {
+            if (check && await check(target)) return { ok: false as const, code: "guard_target_changed", message: "held back" };
+            sent.push(signal);
+            return { ok: true as const };
+          }),
+        });
+        listProcesses.mockImplementation(async () => rows() as never);
+        const adapter = readyAdapter("claude-code");
+        const result = await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true, emptyShellPane: pane });
+        return { result, live, adapter, nodeId: nodeIds[0]! };
+      }
+
+      it("takes over a pane that still holds only its shell: the shell is ended with HUP, which an interactive shell exits on", async () => {
+        const { result, adapter } = await relaunch(() => [shell]);
+        expect(result.launched).toEqual([expect.objectContaining({ logicalId: "dev.driver", status: "fresh-primed" })]);
+        expect(sent).toEqual(["HUP"]);
+        expect(adapter.launchHarness).toHaveBeenCalledOnce();
+      });
+
+      it("leaves the pane alone when something starts there while the pane is being held, after the last check before it", async () => {
+        // Every read before setRemainOnExit sees the shell alone; from then on, a child started in it.
+        let held = false;
+        const { result, live, adapter } = await relaunch(() => (held ? [{ ...shell, tpgid: 4243 }, agent] : [shell]), "%7", () => { held = true; });
+        expect(result.launched).toEqual([expect.objectContaining({ status: "failed", nothingStopped: true,
+          error: expect.stringContaining("couldn't be confirmed to hold only its idle shell (something runs there, or it couldn't be read), so nothing was sent to it") })]);
+        expect(sent).toEqual([]);
+        expect((tmux as any).respawnPane).not.toHaveBeenCalled();
+        expect(adapter.launchHarness).not.toHaveBeenCalled();
+        expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(live.id)).toEqual({ status: "running" });
+      });
+
+      it.each([
+        ["a person started an agent there since the check", () => [{ ...shell, tpgid: 4243 }, agent], "%7"],
+        ["a job is suspended in the shell", () => [shell, { ...agent, tpgid: 4242 }], "%7"],
+        ["the process listing can't be read", () => { throw new Error("ps failed"); }, "%7"],
+        ["the seat's pane isn't the one the check proved", () => [shell], "%8"],
+      ] as const)("leaves the pane alone, before any effect, when %s", async (_case, rows, pane) => {
+        const { result, live, adapter, nodeId } = await relaunch(rows, pane);
+        expect(result.launched).toEqual([expect.objectContaining({ status: "failed", notStarted: true,
+          error: expect.stringContaining("no longer holds only the shell its agent exited into") })]);
+        expect((tmux as any).signalPaneProcess).not.toHaveBeenCalled();
+        expect((tmux as any).setRemainOnExit).not.toHaveBeenCalled();
+        expect((tmux as any).respawnPane).not.toHaveBeenCalled();
+        expect(adapter.launchHarness).not.toHaveBeenCalled();
+        expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(live.id)).toEqual({ status: "running" });
+        expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxPane).toBe("%7");
+      });
+
+      it("leaves the pane alone when something starts there after the first check, just before the stop", async () => {
+        // The first check's two samples see the shell alone; every later read sees a child started in it.
+        let reads = 0;
+        const { result, live, adapter } = await relaunch(() => (++reads <= 2 ? [shell] : [{ ...shell, tpgid: 4243 }, agent]));
+        expect(result.launched).toEqual([expect.objectContaining({ status: "failed", nothingStopped: true,
+          error: expect.stringContaining("couldn't be confirmed to hold only its idle shell (something runs there, or it couldn't be read), so nothing was stopped") })]);
+        expect((tmux as any).signalPaneProcess).not.toHaveBeenCalled();
+        expect((tmux as any).setRemainOnExit).not.toHaveBeenCalled();
+        expect((tmux as any).respawnPane).not.toHaveBeenCalled();
+        expect(adapter.launchHarness).not.toHaveBeenCalled();
+        // The launch's compensation puts the seat's session back as it was.
+        expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(live.id)).toEqual({ status: "running" });
+      });
     });
 
     it("ends the seat's process in its own pane and starts a shell there, with no new session, then launches it there", async () => {

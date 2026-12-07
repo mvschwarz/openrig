@@ -957,6 +957,11 @@ export class RestoreOrchestrator {
     requireCurrentOccupant?: boolean;
     standby?: StandbyStop;
     keepAlive?: boolean | { shouldContinue?: () => boolean };
+    /** #888, with `keepPane`: keep_alive's relaunch of a seat whose agent exited into its shell, in this pane, which its
+     *  check proved held nothing but that idle shell. The pane is taken over only while it's still that pane and still
+     *  holds only its idle shell, read again before anything is stopped. A pane now running something, or one that can't
+     *  be read, is left alone. A provider switch passes none and keeps its own takeover. */
+    emptyShellPane?: string;
     /** Told each session this launch registers, with its node, as soon as its row is committed (#3395: the seat pool's
      *  comeback stops only the session its own launch produced). */
     onSessionLaunched?: (nodeId: string, sessionId: string) => void;
@@ -1007,6 +1012,7 @@ export class RestoreOrchestrator {
     requireCurrentOccupant?: boolean;
     namedAgent?: boolean;
     keepAlive?: boolean | { shouldContinue?: () => boolean };
+    emptyShellPane?: string;
     onSessionLaunched?: (nodeId: string, sessionId: string) => void;
     nonTargetMode: "unchanged" | "detach_and_hold";
   }): Promise<NarrowLaunchResult> {
@@ -1092,8 +1098,11 @@ export class RestoreOrchestrator {
         return { ok: false, code: "selection_changed", message: "The selected history or seat changed. Refresh the review." };
       }
       if (opts.keepPane) {
+        // followCurrentSession: a keep_alive relaunch in the seat's own pane (#888) resumes its current conversation, as its
+        // relaunch in a new terminal does. An explicit snapshot (a provider switch's) never follows.
         launched.push(await this.restoreNodeWithCompensation({ node }, rigId, snapshot.id, snapshot.data,
-          { adapters: opts.adapters, fsOps: opts.fsOps, keepPane: true, keepClaudeLaunch: opts.keepClaudeLaunch, resumePeriodicCarry,
+          { adapters: opts.adapters, fsOps: opts.fsOps, keepPane: true, keepClaudeLaunch: opts.keepClaudeLaunch, resumePeriodicCarry, followCurrentSession,
+            ...(opts.emptyShellPane ? { emptyShellPane: opts.emptyShellPane } : {}),
             ...(opts.keepEffort ? { keepEffort: opts.keepEffort } : {}), ...(opts.onLaunchEffort ? { onLaunchEffort: opts.onLaunchEffort } : {}),
             ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings));
         // The seat's own result goes with the refusal: it says whether the relaunch left anything behind.
@@ -1608,7 +1617,7 @@ export class RestoreOrchestrator {
     rigId: string,
     snapshotId: string,
     data: SnapshotData,
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean; kernelSeat?: { attemptId: number; seat: KernelRestoreSeat } },
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; emptyShellPane?: string; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean; kernelSeat?: { attemptId: number; seat: KernelRestoreSeat } },
     warnings?: string[],
     preserveStoppedCurrent = false,
   ): Promise<RestoreNodeResult> {
@@ -1866,6 +1875,13 @@ export class RestoreOrchestrator {
     if (opts?.keepPane && (!keptPane || !priorState.binding?.tmuxSession)) {
       return { nodeId, logicalId: node.logicalId, status: "failed", error: `${node.logicalId} has no bound tmux pane to keep, so nothing was stopped.` };
     }
+    // #888: keep_alive's relaunch into a pane whose agent exited goes ahead only while it's the pane its check proved and
+    // that pane still holds nothing but its idle shell. Otherwise nothing is done: a person may have started something there.
+    if (opts?.emptyShellPane && (keptPane !== opts.emptyShellPane || !await verifyPaneEmptyShell({ target: keptPane, tmux: this.tmuxAdapter,
+      ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) }))) {
+      return { nodeId, logicalId: node.logicalId, status: "failed", notStarted: true,
+        error: `${node.logicalId}'s pane no longer holds only the shell its agent exited into, so nothing was stopped or started there.` };
+    }
     // Read before takeover ends the process. An unavailable witness keeps normal launch resolution unchanged.
     const continuation = keptPane && node.runtime === "claude-code" ? await this.claudeContinuationExecutable(keptPane, opts?.keepClaudeLaunch, this.sessionRegistry.getBindingForNode(seatNodeId)?.tmuxSession ?? undefined, seatNodeId) : undefined;
     const claudeExecutable = continuation?.executable, claudeLaunch = continuation?.launch, claudeLauncher = continuation?.launcher;
@@ -1896,10 +1912,10 @@ export class RestoreOrchestrator {
 
     // Derive canonical session name for pod-aware nodes
     const rig = this.rigRepo.getRig(rigId);
-    let launchOpts: { sessionName?: string; cwd?: string; keepPane?: string; keepsBoundSessionName?: boolean } | undefined = node.cwd
+    let launchOpts: { sessionName?: string; cwd?: string; keepPane?: string; emptyShellRecheck?: boolean; keepsBoundSessionName?: boolean } | undefined = node.cwd
       ? { cwd: node.cwd }
       : undefined;
-    if (keptPane) launchOpts = { ...launchOpts, keepPane: keptPane };
+    if (keptPane) launchOpts = { ...launchOpts, keepPane: keptPane, ...(opts?.emptyShellPane ? { emptyShellRecheck: true } : {}) };
     let expectedSessionName: string | undefined;
 
     // OPR.0.4.3.20 FR-5 — pin the resume target to the DURABLY-BOUND session.
