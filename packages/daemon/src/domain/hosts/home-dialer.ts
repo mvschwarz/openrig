@@ -27,12 +27,35 @@ export type DialHomeState =
 const HOME_URL = /^https?:\/\/[^\s/?#@]{1,260}(\/[^\s?#]*)?$/;
 const IDLE_MS = 45_000;   // the home pings every 15 s: three missed pings and this side redials
 
+/** Where frames from the home are delivered on this machine : OPENRIG_REVERSE_ENTRANCE, which a sign-in door's setup
+ *  writes beside OPENRIG_BIND_HOST=127.0.0.1, names the door's own daemon listener (default http://127.0.0.1:9441), so a request from
+ *  the home passes the same door as any other request. Unset: this daemon's own listener, as before. Set, it's used or nothing is: an
+ *  address that isn't http on a loopback host serves nothing (never a fallback to the daemon's own listener), and with the door
+ *  stopped a frame is refused there, which the home already reports as not reached and not sent. */
+export type ReverseEntrance = { kind: "listener" } | { kind: "door"; url: string } | { kind: "invalid"; why: string };
+export function reverseEntrance(raw: string | undefined): ReverseEntrance {
+  if (raw === undefined || raw.trim() === "") return { kind: "listener" };
+  let u: URL;
+  try { u = new URL(raw.trim()); } catch { return { kind: "invalid", why: "OPENRIG_REVERSE_ENTRANCE isn't a URL" }; }
+  const loop = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(u.hostname);
+  if (u.protocol !== "http:" || !loop || u.username || u.password || (u.pathname !== "/" && u.pathname !== "") || u.search || u.hash) {
+    return { kind: "invalid", why: "OPENRIG_REVERSE_ENTRANCE must be http:// on this machine's loopback address, with no path (a sign-in door's daemon listener, such as http://127.0.0.1:9441)" };
+  }
+  return { kind: "door", url: `http://${u.host}` };
+}
+
 export interface HomeDialerDeps {
   home?: () => string;
   /** This daemon's own operator token (OPENRIG_AUTH_BEARER_TOKEN): the pairing grant. */
   token: string | null;
-  /** Where this daemon answers locally, once it listens. */
+  /** Where this daemon answers locally, once it listens (or a sign-in door's daemon listener: reverseEntrance). */
   localUrl: () => string | null;
+  /** Why there's no local address to serve, when it isn't just "not listening yet" (an OPENRIG_REVERSE_ENTRANCE this can't use). */
+  localProblem?: () => string | null;
+  /** This daemon's own listener, for a link attempt's pairing requests (create and read the pair request this machine's own person
+   *  approves). They come before pairing, when the home holds no pass for this machine's sign-in door, so they go to the daemon
+   *  itself even when the home's frames go through a door (localUrl). Unset: localUrl. */
+  ownUrl?: () => string | null;
   now?: () => number;
   dial?: typeof runReverseChannelDialer;
   attemptDial?: typeof runAttemptDial;
@@ -70,7 +93,7 @@ export class HomeDialer {
     if (!c || this.running) return;
     if (!this.deps.token) { this.current = { state: "no-token", homeUrl: c.homeUrl, hostId: c.hostId }; this.deps.log?.("[dial-home] not dialing: this daemon has no operator token (OPENRIG_AUTH_BEARER_TOKEN), so it has no grant to present"); return; }
     const localUrl = this.deps.localUrl();
-    if (!localUrl) return;
+    if (!localUrl) { const why = this.deps.localProblem?.(); if (why) this.deps.log?.(`[dial-home] not dialing: ${why}`); return; }
     const ac = new AbortController();
     this.running = ac;
     this.current = { state: "connecting", homeUrl: c.homeUrl, hostId: c.hostId, since: this.iso() };
@@ -129,14 +152,16 @@ export class HomeDialer {
     if (this.current.state === "linking") throw new Error("already linking; wait for that to finish");
     if (!this.deps.token) throw new Error("this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so linking has nothing to hand over; start it with one, then link");
     const localUrl = this.deps.localUrl();
-    if (!localUrl) throw new Error("this daemon isn't listening yet");
+    if (!localUrl) throw new Error(this.deps.localProblem?.() ?? "this daemon isn't listening yet");
+    const pairingUrl = this.deps.ownUrl ? this.deps.ownUrl() : localUrl;
+    if (!pairingUrl) throw new Error("this daemon isn't listening yet");
     this.stop();
     const ac = new AbortController();
     this.running = ac;
     this.current = { state: "linking", homeUrl, code: null, since: this.iso(), attempt };
     return (async () => {
       try {
-        const result = await (this.deps.attemptDial ?? runAttemptDial)({ homeUrl, attempt, localUrl, signal: ac.signal, ...(headersFile ? { headers: headers.headers } : {}),
+        const result = await (this.deps.attemptDial ?? runAttemptDial)({ homeUrl, attempt, localUrl: pairingUrl, signal: ac.signal, ...(headersFile ? { headers: headers.headers } : {}),
           onCode: (code) => { if (this.running === ac && !ac.signal.aborted && this.current.state === "linking") this.current = { ...this.current, code }; } });
         // Remove or a newer link owns the state now; this earlier approval must not recreate its saved link.
         if (this.running !== ac || ac.signal.aborted) return { outcome: "closed" };

@@ -376,7 +376,9 @@ describe("reverse channel: registry", () => {
     expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse", url: "http://m", bearer_env: "T" }] }, "t").ok).toBe(false);
     expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse" }] }, "t").ok).toBe(false);
     expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse", bearer_env: "T", bearer_file: "/f" }] }, "t").ok).toBe(false);
-    expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: "/h/m.json" }] }, "t").ok).toBe(false);   // never called: no extra request headers
+    // A headers file (a door's pass) is allowed, as a path, never an address.
+    expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: "/h/m.headers" }] }, "t").ok).toBe(true);
+    expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: "" }] }, "t").ok).toBe(false);
     // A registry with no reverse entries comes back exactly as before (no new key).
     const plain = validateHostRegistry({ hosts: [{ id: "v", transport: "http", url: "http://v" }] }, "t");
     expect(plain.ok && Object.keys(plain.registry)).toEqual(["hosts", "pullReceivers"]);

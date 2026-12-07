@@ -35,6 +35,9 @@ const SHARED_FIXTURES: Array<{ label: string; parsed: unknown; ok: boolean }> = 
   { label: "valid: http with bearer_file", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h:7433", bearer_file: "/tmp/tok" }] }, ok: true },
   { label: "valid: http with headers_file (extra request headers for that host)", parsed: { hosts: [{ id: "h", transport: "http", url: "https://h.example", bearer_file: "/tmp/tok", headers_file: "/tmp/h.headers" }] }, ok: true },
   { label: "invalid: http with an empty headers_file", parsed: { hosts: [{ id: "x", transport: "http", url: "http://x", headers_file: " " }] }, ok: false },
+  // What a home sends a machine over its channel carries that machine's door pass, from the reverse entry's headers file.
+  { label: "valid: reverse with headers_file (a sign-in door's pass for what the home sends it)", parsed: { hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: "/tmp/m.headers" }] }, ok: true },
+  { label: "invalid: reverse with an empty headers_file", parsed: { hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: " " }] }, ok: false },
   { label: "valid: empty hosts array", parsed: { hosts: [] }, ok: true },
   { label: "invalid: not an object", parsed: "nope", ok: false },
   { label: "invalid: hosts not an array", parsed: { hosts: {} }, ok: false },
@@ -186,6 +189,19 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
     expect(cliUpdateHostEntry("h1", { headers_file: "" }, pathA).ok).toBe(true);
     expect(daemonUpdateHostEntry("h1", { headers_file: "" }, pathB).ok).toBe(true);
     expect(readFileSync(pathA, "utf8")).not.toContain("headers_file");
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
+    // A reverse entry's headers file is set and cleared the same way by both writers; its address fields stay refused.
+    writeFileSync(pathA, readFileSync(pathA, "utf8") + "  - id: mini\n    transport: reverse\n    bearer_env: MINI_T\n");
+    writeFileSync(pathB, readFileSync(pathA, "utf8"));
+    expect(cliUpdateHostEntry("mini", { headers_file: "/secrets/mini.headers" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("mini", { headers_file: "/secrets/mini.headers" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathA, "utf8")).toContain("headers_file: /secrets/mini.headers");
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+    expect(cliUpdateHostEntry("mini", { url: "http://mini" }, pathA).ok).toBe(false);
+    expect(daemonUpdateHostEntry("mini", { url: "http://mini" }, pathB).ok).toBe(false);
+    expect(cliUpdateHostEntry("mini", { headers_file: "" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("mini", { headers_file: "" }, pathB).ok).toBe(true);
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
 
     expect(cliRemoveHostEntry("vm-a", pathA).ok).toBe(true);

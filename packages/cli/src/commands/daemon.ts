@@ -134,7 +134,8 @@ export function realDeps(): LifecycleDeps {
       let body = "";
       // #3957: each health probe on a connection of its own. With `connection: close`, undici closes the socket after the
       // response, so no later probe reuses one the daemon has since closed: a stopped listener reads refused, not reset.
-      const probeInit: RequestInit = { headers: { connection: "close" }, ...(init?.signal ? { signal: init.signal } : {}) };
+      const probeInit: RequestInit = { headers: { ...(init?.headers ?? {}), connection: "close" }, ...(init?.signal ? { signal: init.signal } : {}),
+        ...(init?.redirect ? { redirect: init.redirect } : {}) };
       const res = await fetchWithTimeout(daemonFetch(url, globalThis.fetch), url, probeInit, {
         timeoutMs: 1_500,
         timeoutMessage: `Daemon health probe timed out for ${url}`,
@@ -455,6 +456,11 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             console.log(unseen.fact);
             console.log(`  ${unseen.consequence}`);
             console.log(`  ${unseen.action}`);
+          } else if (status.headersFileProblem) {
+            // OPENRIG_URL's entrance wasn't probed: its headers file couldn't be read, and a probe without them would mislead.
+            console.log("Daemon state UNVERIFIED — OPENRIG_HEADERS_FILE couldn't be read, so OPENRIG_URL wasn't checked (this is NOT evidence the daemon is down).");
+            console.log(`  ${status.headersFileProblem}`);
+            console.log("  Fix: make OPENRIG_HEADERS_FILE readable, or renew the credential it holds, then run rig daemon status again.");
           } else if (!status.startPending) {
             // A pending start's probe was refused, not inconclusive; its line above says what is known.
             console.log("Daemon state UNVERIFIED — the probe timed out or was inconclusive (this is NOT evidence the daemon is down).");
