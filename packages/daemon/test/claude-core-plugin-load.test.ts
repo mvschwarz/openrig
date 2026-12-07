@@ -716,7 +716,7 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
 });
 
 // A handover successor is a respawned pane in the seat's tmux session. This runs the real SeatHandoverService on an
-// isolated tmux server (a per-run -L socket, torn down by session name, never kill-server) and reads what each
+// isolated tmux server (a per-run -L socket, stopped with kill-server at the end) and reads what each
 // successor pane's shell has in its environment, at the moment a real harness would be typed into it.
 describe("handover successor, on a real tmux server", () => {
   const pexec = promisify(execFile);
@@ -736,9 +736,11 @@ describe("handover successor, on a real tmux server", () => {
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const available = (() => { try { execFileSync("sh", ["-c", "command -v tmux"], { env: cleanEnv, stdio: "ignore" }); return true; } catch { return false; } })();
   const scratch = mkdtempSync(join(tmpdir(), "coreplug-handover-"));
-  const seats: string[] = [];
   afterAll(async () => {
-    for (const seat of seats) await tmux(`kill-session -t ${q(seat)}`).catch(() => {});
+    // The adapter starts this server as a bare `tmux -D`, which tmux runs with exit-empty off: it outlives its last
+    // session, and only kill-server ends it.
+    // tmux() always adds -L ${SOCK}, so this stops this block's private server and no other.
+    await tmux("kill-server").catch(() => {});
     rmSync(scratch, { recursive: true, force: true });
   });
 
@@ -764,7 +766,6 @@ describe("handover successor, on a real tmux server", () => {
   async function successorEnviron(rigName: string, saved: unknown[], seatSkills = false, movedTo?: string): Promise<Record<string, string>> {
     const { pluginsDir, vendored } = vendoredPlugins(scratch);
     const seat = `dev-impl@${rigName}`;
-    seats.push(seat);
     const db = createDb(); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
     try {
       const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
