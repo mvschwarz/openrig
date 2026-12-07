@@ -2232,6 +2232,10 @@ export function skippedKernelMessage(detail: string | null): string {
       : "Kernel auto-boot skipped (--no-kernel or test mode), including the operator that helps you start a team. To start it later, run rig, set up or select kernel, then start its operator seat.";
 }
 
+export function kernelStartupFailed(state: string | null | undefined): boolean {
+  return state === "auth_blocked" || state === "spec_missing" || state === "bootstrap_failed" || state === "degraded";
+}
+
 export async function waitForKernelReady(
   baseUrl: string,
   timeoutMs: number,
@@ -2269,13 +2273,7 @@ export async function waitForKernelReady(
         // A restore of an existing kernel that has returned without a ready kernel won't change.
         if (last.existingRestore === "finished") return last;
         // Terminal non-ready states: don't keep polling.
-        if (
-          body.kernel_state === "auth_blocked" ||
-          body.kernel_state === "spec_missing" ||
-          body.kernel_state === "bootstrap_failed" ||
-          body.kernel_state === "degraded" ||
-          body.kernel_state === "skipped"
-        ) {
+        if (kernelStartupFailed(body.kernel_state) || body.kernel_state === "skipped") {
           return last;
         }
       }

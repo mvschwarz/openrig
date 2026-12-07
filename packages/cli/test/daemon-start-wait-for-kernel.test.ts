@@ -59,6 +59,14 @@ it("a kernel skipped on purpose: names the opt-out, not a timeout or an auth fix
   expect(process.exitCode).toBe(1);
 });
 
+it.each(["auth_blocked", "spec_missing", "bootstrap_failed", "degraded"])("reports the observed %s failure without claiming the wait expired", async kernelState => {
+  const out = await startWaiting({ kernelState, detail: "fixture detail" });
+  expect(out).toContain("Error: kernel failed to start.");
+  expect(out).toContain(`kernel_state=${kernelState}; fixture detail`);
+  expect(out).not.toContain("60000ms");
+  expect(process.exitCode).toBe(1);
+});
+
 it("a kernel still booting at the deadline keeps the timeout and its fix", async () => {
   const out = await startWaiting({ kernelState: "booting" });
   expect(out).toContain("Error: kernel did not reach ready / partial_ready within 60000ms.");
