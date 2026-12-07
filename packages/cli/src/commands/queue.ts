@@ -1429,8 +1429,8 @@ export function previewBody(
 
 // Mark the cut inside the body so readers that discard metadata or stderr can request the complete brief.
 // Counts use code points, like the preview.
-export function previewCutMarker(qitemId: string, shownCodePoints: number, totalCodePoints: number): string {
-  return `…[cut at ${shownCodePoints} of ${totalCodePoints} chars; rig queue show ${shellQuote(qitemId)} --full]`;
+export function previewCutMarker(qitemId: string, shownCodePoints: number, totalCodePoints: number, host = ""): string {
+  return `…[cut at ${shownCodePoints} of ${totalCodePoints} chars; rig queue show ${shellQuote(qitemId)}${host} --full]`;
 }
 
 function isRecordWithStringBody(v: unknown): v is Record<string, unknown> & { body: string } {
@@ -3004,7 +3004,7 @@ Examples:
         ];
         const view = readView(item, fullCommand, omitted);
         const shownBody = bodyTruncated
-          ? `${preview}${previewCutMarker(qitemId, Array.from(preview).length, Array.from(item.body).length)}`
+          ? `${preview}${previewCutMarker(qitemId, Array.from(preview).length, Array.from(item.body).length, hostFlag(target))}`
           : preview;
         const transformed = { ...record, body: shownBody, bodyBytes, bodyTruncated, readView: view };
         // Slice 15 P2: with output.compact on, the empty fields are left out and counted.
