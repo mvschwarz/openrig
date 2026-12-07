@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 test('native packaging chooses Git Bash without selecting the WSL system launcher', () => {
   assert.equal(packageBuildShell('win32', { ProgramFiles: 'C:\\Program Files' }, file => file === 'C:\\Program Files\\Git\\bin\\bash.exe'), 'C:\\Program Files\\Git\\bin\\bash.exe');
   assert.equal(packageBuildShell('win32', { PATH: 'C:\\Windows;D:\\Git\\cmd' }, file => file === 'D:\\Git\\cmd\\git.exe' || file === 'D:\\Git\\bin\\bash.exe'), 'D:\\Git\\bin\\bash.exe');
+  assert.equal(packageBuildShell('win32', { PATH: 'D:\\Git\\mingw64\\bin;D:\\Git\\usr\\bin' }, file => file === 'D:\\Git\\mingw64\\bin\\git.exe' || file === 'D:\\Git\\bin\\bash.exe'), 'D:\\Git\\bin\\bash.exe');
   assert.throws(() => packageBuildShell('win32', {}, () => false), /requires Git for Windows/);
   assert.equal(packageBuildShell('linux', {}, () => false), 'bash');
 });
