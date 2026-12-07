@@ -926,6 +926,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string): Project
   const currentLaunchObservations = new AppliedLaunchObservationStore(db).readCurrentObservations();
   const permissionSelections = readPermissionSelectionsMap(db);
   const customPolicyCache = new Map<string, string | null>();
+  const launchSnapshotByRig = new Map<string, Snapshot | null>();
 
   const rows = queryInventoryRows(db, rigId);
 
@@ -939,6 +940,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string): Project
       currentLaunchObservations,
       permissionSelections,
       customPolicyCache,
+      launchSnapshotByRig,
     }),
   );
 }
@@ -1100,6 +1102,9 @@ interface InventoryBuildContext {
   permissionSelections: PermissionSelectionsLookup;
   /** Per-inventory-build custom-policy target cache so shared targets are probed/read at most once per build. */
   customPolicyCache: Map<string, string | null>;
+  /** Per-inventory-build cache of each rig's launch snapshot selection (`findLatestRestoreUsable`), so a rig's stopped
+   *  seats share one selection per build instead of each reading and decoding the rig's snapshots again. */
+  launchSnapshotByRig: Map<string, Snapshot | null>;
 }
 
 interface ProjectedNodeInventoryItem {
@@ -1127,6 +1132,7 @@ function buildInventoryItem(
     currentLaunchObservations,
     permissionSelections,
     customPolicyCache,
+    launchSnapshotByRig,
   } = ctx;
   const launchWrapper = parseStoredLaunchWrapper(row.launch_wrapper, `Seat ${row.node_id} launch_wrapper`);
   if (launchWrapper && !isLaunchWrapperRuntime(row.runtime)) {
@@ -1207,7 +1213,7 @@ function buildInventoryItem(
     usableSnapshot,
     identityVerdict: identityVerdict?.verdict ?? null,
     currentSeatSession: sessionStatus !== "running"
-      ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot) : undefined,
+      ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot, launchSnapshotByRig) : undefined,
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
@@ -1313,12 +1319,16 @@ function buildInventoryItem(
 
 /** The explicit relaunch's current-session decision for a seat that isn't running, read from this projection's snapshot
  *  as the launch reads its occupant and carried source. When the newest snapshot names no running occupant (every seat
- *  was down), this projection has none, and the launch's own selection is read for this seat instead. */
+ *  was down), this projection has none, and the launch's own selection is read instead, once per rig per build. */
 function psCurrentSeatSession(db: Database.Database, rigId: string, nodeId: string, runtime: string | null,
-  restorePolicy: string | null, usable: Snapshot | null): CurrentSeatSessionFollow | undefined {
+  restorePolicy: string | null, usable: Snapshot | null, launchSnapshotByRig: Map<string, Snapshot | null>): CurrentSeatSessionFollow | undefined {
   if ((restorePolicy ?? "resume_if_possible") !== "resume_if_possible") return undefined;
   try {
-    const snapshot = usable ?? new SnapshotRepository(db).findLatestRestoreUsable(rigId);
+    let snapshot = usable;
+    if (!snapshot) {
+      if (!launchSnapshotByRig.has(rigId)) launchSnapshotByRig.set(rigId, new SnapshotRepository(db).findLatestRestoreUsable(rigId));
+      snapshot = launchSnapshotByRig.get(rigId) ?? null;
+    }
     if (!snapshot) return undefined;
     const captured = resolveActiveSnapshotSession(snapshot.data, nodeId);
     if (captured.kind === "ambiguous") return undefined;
@@ -1404,6 +1414,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
   const currentLaunchObservations = new AppliedLaunchObservationStore(db).readCurrentObservations(); // one launch-fact read
   const permissionSelections = readPermissionSelectionsMap(db);
   const customPolicyCache = new Map<string, string | null>();
+  const launchSnapshotByRig = new Map<string, Snapshot | null>();
   const out = new Map<string, NodeInventoryEntry[]>();
   for (const row of rows) {
     const entry = buildInventoryEntry(db, row, {
@@ -1415,6 +1426,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
       currentLaunchObservations,
       permissionSelections,
       customPolicyCache,
+      launchSnapshotByRig,
     });
     let list = out.get(row.rig_id);
     if (!list) { list = []; out.set(row.rig_id, list); }
@@ -2265,14 +2277,19 @@ export function capturelessSeatActivity(input: {
   // target and started in a later second than the last write, distinguishes idle redraw from resumed work.
   // window_activity has second precision: same-second ordering is unknown. Poll/completion time is not write time.
   const capturedMs = Date.parse(structural?.idleFrame?.captureStartedAt ?? "");
+  const unchangedMs = runtime === "codex" ? Date.parse(structural?.codexUnchangedFrame?.captureStartedAt ?? "") : NaN;
   const motionMs = Date.parse(motion?.lastActivityAt ?? "");
   const currentIdleFrame = structural?.state === "agent_idle"
-    && structural.idleFrame?.sessionName === sessionName
-    && structural.idleFrame?.runtime === runtime
-    && Number.isFinite(capturedMs) && capturedMs <= sampledAt.getTime()
-    && sampledAt.getTime() - capturedMs < DEFAULT_STRUCTURAL_STALE_MS
-    && (!motionRunning || (Number.isFinite(motionMs)
-      && Math.floor(capturedMs / 1000) > Math.floor(motionMs / 1000)));
+    && ((structural.idleFrame?.sessionName === sessionName
+      && structural.idleFrame?.runtime === runtime
+      && Number.isFinite(capturedMs) && capturedMs <= sampledAt.getTime()
+      && sampledAt.getTime() - capturedMs < DEFAULT_STRUCTURAL_STALE_MS
+      && (!motionRunning || (Number.isFinite(motionMs)
+        && Math.floor(capturedMs / 1000) > Math.floor(motionMs / 1000))))
+      || (runtime === "codex" && Number.isFinite(unchangedMs) && unchangedMs <= sampledAt.getTime()
+        && sampledAt.getTime() - unchangedMs < DEFAULT_STRUCTURAL_STALE_MS
+        && (!motionRunning || (Number.isFinite(motionMs)
+          && Math.floor(unchangedMs / 1000) > Math.floor(motionMs / 1000)))));
 
   // A current Claude auth or billing failure stands over the pane reading and motion, as a limit does (#3571).
   const providerFailure = providerFailureActivity(input.providerFailure, structural, runtime);

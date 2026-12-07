@@ -3,8 +3,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -22,6 +20,7 @@ import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
 import { ThreadSeatMap } from "../src/domain/gateway/slack/thread-seat-map.js";
 import { makeThreadRouteResolver } from "../src/domain/gateway/slack/thread-routing.js";
 import { InboundRouter, type SlackEvent } from "../src/domain/gateway/slack/inbound.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const registry = {
   ok: true as const,
@@ -60,8 +59,7 @@ describe("S14 owner notifications — system notices, not remembered tags", () =
   let home: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     ensureFinalColumns(db); // final test bytes can run against the pristine pre-076 base
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { loadHumanRegistry: () => registry } as never);

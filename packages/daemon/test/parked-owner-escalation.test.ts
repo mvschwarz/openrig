@@ -1,15 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as queueOwner from "../src/domain/queue-owner.js";
 import * as humanSelection from "../src/domain/workflow-human-destination.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry, resolveCurrentSessionAddress } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { escalateUnclaimedReminder } from "../src/domain/parked-owner-escalation.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // Keep the host's receiving-agent setting out of these isolated queue fixtures.
 beforeEach(() => { vi.spyOn(queueOwner, "readReceivingAgentSetting").mockReturnValue({ session: null }); });
@@ -21,8 +19,7 @@ describe("who hears that a delivered reminder's row is still unclaimed", () => {
   const seat = deriveCanonicalSessionName("dev", "writer", RIG);
   const asker = deriveCanonicalSessionName("dev", "asker", RIG);
   function fixture(opts: { parent?: boolean } = {}) {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
     const rig = rigs.createRig(RIG);
     const nodes = Object.fromEntries([["lead", lead], ["writer", seat], ["asker", asker]].map(([member, name]) => {

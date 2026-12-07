@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { effectiveRuntimeHome, RUNTIME_HOME_VAR } from "./seat-runtime-home.js";
+import { toExchange } from "./session-jsonl.js";
 import { FRESH_RECAP_HEADER } from "./predecessor-recap-resolver.js";
 
 /** What started a session, as the start path that wrote its row recorded it once the launch's result was known (migration 210). */
@@ -184,8 +185,8 @@ function userMessageInRecordStart(file: string, text: string): boolean {
   return head.split("\n").some((line) => {
     if (!line.includes(text)) return false;
     try {
-      const o = JSON.parse(line) as { message?: { role?: unknown }; payload?: { role?: unknown } };
-      return o.message?.role === "user" || o.payload?.role === "user";
+      const exchange = toExchange(JSON.parse(line));
+      return exchange?.role === "user" && exchange.content.includes(text);
     } catch { return false; }
   });
 }

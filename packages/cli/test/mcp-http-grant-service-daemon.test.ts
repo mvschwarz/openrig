@@ -904,6 +904,23 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       expect(audit(row.qitemId)).toHaveLength(1);
     });
 
+    it("a person's answer from a conversation joined as another of the grant's seats is still recorded as the person", async () => {
+      register(PERSON, true);
+      answer = () => [200, { ...grantFor(PERSON), seats: [CALLER, "review@team-a"] }];
+      const asPerson = await connect((await listen()).url);
+      const row = await ask(`${PERSON}@external`);
+      const handle = (await asPerson("rig_join", { seat: "review@team-a" })).structured.handle as string;
+      expect(handle).toMatch(/^oh1\./);
+      const listed = await asPerson("rig_question_list", { as: handle });
+      const item = listed.structured.items.find((entry: any) => entry.qitemId === row.qitemId);
+      const answered = await asPerson("rig_question_answer", { as: handle, qitemId: row.qitemId, revision: item.revision,
+        choices: [{ questionId: "layout", optionId: "b" }] });
+      expect(answered.structured).toMatchObject({ ok: true, outcome: "answered", effectiveSeat: "review@team-a" });
+      // The answer is the person's, and the conversation's seat is the route it came by.
+      expect(audit(row.qitemId)).toEqual([expect.objectContaining({ actor: `${PERSON}@external`,
+        notes: expect.objectContaining({ route: "external-assistant", assistantSeat: "review@team-a", person: `${PERSON}@external` }) })]);
+    });
+
     /** #3512: a token-file grant bound to a person with --person, served with no grant service. */
     const fileGrant = async (opts: { person?: string; owner?: boolean } = {}) => {
       if (!db.prepare("SELECT 1 FROM sessions WHERE session_name = 'assistant@team-a'").get()) seat("team-a", "assistant");

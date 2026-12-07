@@ -79,10 +79,10 @@ describe("MCP Server", () => {
     if (cleanup) await cleanup();
   });
 
-  // T1: MCP server lists all 39 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
+  // T1: MCP server lists all 40 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
   // the team, slice, mission and two context reads, the artifact read, the decision room and delegated decision, the
-  // worker's handoff and unclaim, and the answer to a seat's permission ask
-  it("lists all 39 tools", async () => {
+  // worker's handoff and unclaim, the answer to a seat's permission ask, and the wait for new work
+  it("lists all 40 tools", async () => {
     await setup();
     const result = await mcpClient.listTools();
     const names = result.tools.map((t) => t.name).sort();
@@ -112,6 +112,7 @@ describe("MCP Server", () => {
       "rig_queue_show",
       "rig_queue_unclaim",
       "rig_queue_update",
+      "rig_queue_wait",
       "rig_restore",
       "rig_restore_status",
       "rig_rig_nodes",
@@ -275,7 +276,7 @@ describe("MCP Server", () => {
   it("declares read and change hints on every tool, so a client can let the reads through once", async () => {
     await setup();
     const { tools } = await mcpClient.listTools();
-    const reads = ["rig_agent_validate", "rig_bundle_inspect", "rig_capture", "rig_chatroom_watch", "rig_ps", "rig_queue_list", "rig_queue_show",
+    const reads = ["rig_agent_validate", "rig_bundle_inspect", "rig_capture", "rig_chatroom_watch", "rig_ps", "rig_queue_list", "rig_queue_show", "rig_queue_wait",
       "rig_restore_status", "rig_rig_nodes", "rig_rig_validate", "rig_snapshot_list", "rig_status", "rig_telemetry_events", "rig_whoami",
       "rig_team", "rig_slices", "rig_mission", "rig_context_pack", "rig_context_get", "rig_artifact_read", "rig_human_decision_room"];
     const additive = ["rig_network_request", "rig_environment_export", "rig_add", "rig_chatroom_send", "rig_queue_create", "rig_snapshot_create"];
@@ -1153,6 +1154,7 @@ describe("MCP Server", () => {
       rig_queue_create: ["Send a request", "Sends a request to another assistant on your team."],
       rig_queue_claim: ["Claim a request", "Marks a request addressed to this assistant as picked up, so others see it's being worked on."],
       rig_queue_update: ["Mark a request done", "Marks a request done with this assistant's answer, or adds a note while it works."],
+      rig_queue_wait: ["Wait for my requests", "Waits for new requests addressed to this assistant, then returns them."],
       rig_artifact_read: ["Read a shared file", "Reads a file attached to a request."],
       rig_team: ["Show my team", "Shows the assistants on your team, each one's address for sending it a request, and which one leads."],
       rig_whoami: ["Show this connection", "Shows which assistant this connection is and which team it belongs to."],
@@ -1171,7 +1173,7 @@ describe("MCP Server", () => {
     };
     const local = await catalog();
     const external = await catalog({ seat: "cus-1-caller@team", access: { principal: "cus-1", owner: false, rigs: ["team"], roots: [], workspace: false,
-      external: { objects: { queue: ["create", "show", "list", "claim", "update"], team: ["list"], artifact: ["read"] } } } });
+      external: { objects: { queue: ["create", "show", "list", "claim", "update", "wait"], team: ["list"], artifact: ["read"] } } } });
     for (const [name, [title, sentence]] of Object.entries(plain)) {
       const own = local.get(name)!;
       // rig_whoami isn't offered to an external grant, and its plain text is true for every caller, so the local one shows it.
@@ -1321,7 +1323,7 @@ describe("MCP Server", () => {
 
     // Verify server is responsive
     const result = await mcpClient.listTools();
-    expect(result.tools.length).toBe(39);
+    expect(result.tools.length).toBe(40);
 
     // Clean disconnect
     await cleanup();
@@ -1335,7 +1337,7 @@ describe("MCP Server", () => {
     await client2.connect(ct2);
 
     const result2 = await client2.listTools();
-    expect(result2.tools.length).toBe(39);
+    expect(result2.tools.length).toBe(40);
 
     await client2.close();
     await server2.close();

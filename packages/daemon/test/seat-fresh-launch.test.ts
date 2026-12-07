@@ -32,6 +32,7 @@ import type { ProcessTableRow } from "../src/domain/process-table.js";
 
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CLAUDE_BYPASS_CONSENT } from "./fixtures/claude-bypass-consent.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 function startupEntry(category: "skill" | "guidance", id: string) {
   return {
@@ -447,7 +448,8 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     const current = sessionRegistry.getSessionsForRig(seat.rig.id).find(s => s.status === "running")!;
     expect(current.id).not.toBe(seat.session!.id);
     expect(current.startupStatus).toBe(valid ? "ready" : "attention_required");
-    expect(new SeatIdentityStore(db).getForNode(seat.node.id)?.verdict).toBe(valid ? "verified" : "mismatch");
+    // No executable path is missing proof (unconfirmed); another session id is contrary evidence (mismatch).
+    expect(new SeatIdentityStore(db).getForNode(seat.node.id)?.verdict).toBe(valid ? "verified" : mode === "missing path" ? "unconfirmed" : "mismatch");
     expect(alive.has(seat.sessionName)).toBe(true);
   });
 
@@ -645,7 +647,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       siblings: [{ logicalId: "dev.qa", sessionName: siblingSession.sessionName, effect: "unchanged" }] });
     expect(result).not.toHaveProperty("command");
     expect(result).not.toHaveProperty("permission");
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     for (const name of ["createSession", "killSession", "startServer", "sendText", "sendKeys", "setSessionOption"] as const) expect(tmux[name]).not.toHaveBeenCalled();
     for (const name of ["project", "deliverStartup", "launchHarness", "checkReady"] as const) expect(adapter[name]).not.toHaveBeenCalled();
     expect(alive.has(siblingSession.sessionName)).toBe(true);
@@ -663,7 +665,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(result).toMatchObject({ ok: true, planOnly: true, complete: false, launchable: null,
       currentOccupant: "unknown", stopRequired: null, wouldStop: null });
     expect(JSON.stringify(result)).not.toContain("secret-provider-token");
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(tmux.startServer).not.toHaveBeenCalled();
     expect(tmux.createSession).not.toHaveBeenCalled();
     expect(tmux.killSession).not.toHaveBeenCalled();
@@ -689,7 +691,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
         guidance: "rig seat stop targets the seat's latest session, not a selected historical session; it may stop the current occupant instead.",
       }),
     ]));
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(tmux.killSession).not.toHaveBeenCalled();
     expect(tmux.startServer).not.toHaveBeenCalled();
   });
@@ -707,7 +709,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     const before = db.serialize();
     expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
       .toMatchObject({ launchable: false, wouldStop: false, blockers: expect.arrayContaining([expected]) });
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "fixture" }))
       .toMatchObject({ ok: false, ...expected });
     expect(tmux.killSession).not.toHaveBeenCalled();
@@ -1024,7 +1026,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(result).toMatchObject({ ok: false, code: "process_limits_setup", retryable: false,
       processLimits: { kind: "setup", reason: "this daemon gives seats no launch environment" } });
     expect(result).not.toHaveProperty("processLimits.state");
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(sessionRegistry.getBindingForNode(stopped.node.id)).not.toBeNull();
     expect(tmux.probeSession).not.toHaveBeenCalled();
     expect(tmux.createSession).not.toHaveBeenCalled();
@@ -1059,7 +1061,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       guidance: "rig seat stop targets the seat's latest session, not a selected historical session; it may stop the current occupant instead.",
     });
     expect(killed).toEqual([]);
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(tmux.startServer).not.toHaveBeenCalled();
   });
 

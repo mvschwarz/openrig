@@ -27,6 +27,7 @@ import {
   allRegistryEntries,
   defaultHostRegistryPath,
   isPullReceiverEntry,
+  isReverseEntry,
   loadHostRegistry,
   validateHostRegistry,
   type RegistryEntry,
@@ -79,21 +80,23 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 //
 // Boundary pinned here: an edit keeps the host's id and transport FIXED;
 // unknown fields fail loud with the allowed set; an empty string clears an
-// OPTIONAL field (user, notes, and the #3269 queue_delivery / queue_pull /
+// OPTIONAL field (user, notes, hostId, and the #3269 queue_delivery / queue_pull /
 // queue_pull_as) while required fields (target, url) keep the validator's
 // non-empty rule; remove deletes ONLY the registry entry. A pull receiver
-// (#3269) edits its notes only, and every rewrite keeps the pull receivers.
+// (#3269) edits its hostId and notes, and every rewrite keeps the pull receivers.
 // ---------------------------------------------------------------------------
 
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
-const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull", readonly string[]> = {
+const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly string[]> = {
   ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
   http: ["url", "notes", "queue_delivery", "headers_file"],
-  pull: ["notes"],
+  pull: ["hostId", "notes"],
+  // A machine that dials in: its notes only; its credential changes by pairing again.
+  reverse: ["notes"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }
@@ -176,6 +179,21 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
   const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
   if (writeError) return { ok: false, error: writeError };
   return { ok: true, path, entry, previous };
+}
+
+/** Pairing again selects its newly approved grant, without changing a manually supplied credential file or environment. */
+export function replaceReversePairingCredential(id: string, file: string, path: string = defaultHostRegistryPath()): UpdateHostResult {
+  const loaded = loadExistingForWrite(path);
+  if (!loaded.ok) return loaded;
+  const previous = loaded.existing.find(h => h.id === id);
+  if (!previous || !isReverseEntry(previous)) return { ok: false, error: `host '${id}' is not a machine that dials in` };
+  const { bearer_env: _oldEnv, ...rest } = previous;
+  const updated = { ...rest, bearer_file: file };
+  const validated = validateHostRegistry({ hosts: loaded.existing.map(h => h.id === id ? updated : h) }, path);
+  if (!validated.ok) return { ok: false, error: validated.error };
+  const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
+  if (writeError) return { ok: false, error: writeError };
+  return { ok: true, path, entry: allRegistryEntries(validated.registry).find(h => h.id === id)!, previous };
 }
 
 /** Remove ONE entry — only the registry entry; nothing else is touched. */

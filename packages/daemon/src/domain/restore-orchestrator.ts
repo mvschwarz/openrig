@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { folderPresent, insideMissingFolder } from "./cwd-resolution.js";
-import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, ensureSeatSkillPlugin, followSeatSkills, hasFollowingSeatSkills, hasSeatSkillRecords, rehydrateSeatSkills, seatSkillPaths, seatSkillPathsForNode, seatCatalogKeptNote, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillRehydration, type SeatSkillSelection, writeSeatSkillRouter, seatRouterKeptNote } from "./seat-skill-storage.js";
+import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, ensureSeatSkillPlugin, followSeatSkills, hasFollowingSeatSkills, hasSeatSkillRecords, rehydrateSeatSkills, seatSkillPaths, seatSkillPathsForNode, seatCatalogKeptNote, seatSkillRejectionNotes, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillRehydration, type SeatSkillSelection, writeSeatSkillRouter, seatRouterKeptNote } from "./seat-skill-storage.js";
 import type Database from "better-sqlite3";
 import { NativePermissionStore } from "./native-permission-store.js";
 import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
@@ -36,11 +36,11 @@ import type { PiResumeAdapter } from "../adapters/pi-resume.js";
 import type { OmpTuiResumeAdapter } from "../adapters/omp-tui-resume.js";
 import type { OmpResumeAdapter } from "../adapters/omp-resume.js";
 import type { TranscriptStore } from "./transcript-store.js";
-import { assessNativeResumeProbe } from "./native-resume-probe.js";
+import { assessNativeResumeProbe, outputAfterStagedLaunch } from "./native-resume-probe.js";
 import { resumeProbeEvidence, type NativeResumeProbeEvidence } from "./native-resume-probe-evidence.js";
 import { isVersionFile, resolveClaudeLauncher } from "./claude-launch-record.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
-import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessRow } from "./native-process-lineage.js";
+import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyPaneEmptyShell, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessRow } from "./native-process-lineage.js";
 import type { NodeBinding } from "./runtime-adapter.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, withContextEntryFloor } from "./builtin-startup-files.js";
@@ -75,6 +75,9 @@ import { SEAT_STARTUP_BLOCKERS, resumingConversationSeats, validatePreRestore } 
 import { describePartners, holdsRecordedConversation, pairableConversation } from "./shared-conversation.js";
 import { getNodeInventoryForRigs } from "./node-inventory.js";
 import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
+
+// Codex 0.173.0 reports this bounded workspace-discovery failure out of account/read during TUI bootstrap.
+const CODEX_WORKSPACE_ROUTING_TIMEOUT = /^Error: account\/read failed(?: during TUI bootstrap)?: (?:account\/read failed: )?workspace routing discovery timed out \(code -32603\)[ \t\r]*$/m;
 
 // L3: result shape for runtime-truth reconciliation. A reconciliation that
 // does NOT meet all four evidence preconditions is a no-op with a missing
@@ -315,6 +318,8 @@ export interface RestoreOrchestratorDeps {
     error?: string;
     warnings?: string[];
     processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
+    /** #4475: startup's own final seat-catalog scan ran in this launch, so its rejection notes are in `warnings`. */
+    seatCatalogScanned?: true;
   }>;
   /** Return whether a persisted fresh launch can be attempted without discarding the current pane. */
   freshLaunchAvailable?: (rigId: string, nodeId: string) => boolean;
@@ -345,6 +350,13 @@ export interface RestoreOrchestratorDeps {
 function checkpointFileName(sessionName: string): string {
   const digest = createHash("sha256").update(sessionName).digest("hex").slice(0, 8);
   return `.rigged-checkpoint-${sessionName.replace(/[^A-Za-z0-9._@-]/g, "-")}-${digest}.md`;
+}
+
+/** #4475 r2: startup's own final catalog scan ran and named each file once, so the early scan's notes, exactly as added
+ *  to `warnings`, go. When it didn't run, they stand. */
+function dropEarlyCatalogRejections(warnings: string[] | undefined, early: string[] | undefined, scanned: boolean | undefined): void {
+  if (!scanned || !early?.length || !warnings) return;
+  for (const note of early) { const at = warnings.indexOf(note); if (at >= 0) warnings.splice(at, 1); }
 }
 
 export class RestoreOrchestrator {
@@ -844,6 +856,50 @@ export class RestoreOrchestrator {
     return this.activeRestores.has(rigId);
   }
 
+  /** Retire a managed shell left by the current Codex startup after workspace routing timed out. Keep-alive owns the
+   *  retry. A startup still in progress, another process in the pane, or a stop request all leave the terminal alone. */
+  async retireFailedCodexStartup(rigId: string, nodeId: string, sessionId: string, shouldContinue: () => boolean): Promise<boolean> {
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (!guard || !shouldContinue()) return false;
+    if (!guard.ownsLifecycle(nodeId)) {
+      return guard.lifecycle([nodeId], () => this.retireFailedCodexStartup(rigId, nodeId, sessionId, shouldContinue));
+    }
+    const current = () => this.db.prepare(`SELECT s.id, s.session_name AS name, b.tmux_pane AS pane
+      FROM nodes n JOIN sessions s ON s.node_id = n.id JOIN bindings b ON b.node_id = n.id
+      WHERE n.id = ? AND n.rig_id = ? AND n.runtime = 'codex' AND n.keep_alive = 1
+        AND s.id = (SELECT id FROM sessions WHERE node_id = n.id ORDER BY created_at DESC, id DESC LIMIT 1)
+        AND s.status = 'running' AND s.origin = 'launched' AND s.intentionally_stopped = 0
+        AND s.startup_status IN ('failed', 'attention_required') AND s.session_name = b.tmux_session
+        AND b.attachment_type = 'tmux' AND b.tmux_pane IS NOT NULL`).get(nodeId, rigId) as
+      { id: string; name: string; pane: string } | undefined;
+    const shell = current();
+    if (shell?.id !== sessionId || stopBeforeStart(this.db, nodeId)) return false;
+    const typedLine = this.tmuxAdapter.stagedLaunchTypedLine(shell.name);
+    if (!typedLine) return false;
+    const matches = () => {
+      const now = current();
+      return shouldContinue() && now?.id === sessionId && now.pane === shell.pane && now.name === shell.name
+        && !stopBeforeStart(this.db, nodeId) && this.tmuxAdapter.stagedLaunchTypedLine(shell.name) === typedLine;
+    };
+    const proven = async () => {
+      // The stop ends the whole session, so no other window may contain a pane.
+      const pane = await observeSolePane(this.tmuxAdapter, shell.name, { allWindows: true });
+      if (!pane.ok || pane.pane !== shell.pane || this.tmuxAdapter.stagedLaunchUnread(shell.name)) return false;
+      const screen = await this.tmuxAdapter.capturePaneContent(shell.pane, 20, { joinWrappedLines: true });
+      const output = screen && outputAfterStagedLaunch(screen, typedLine);
+      return !!output && CODEX_WORKSPACE_ROUTING_TIMEOUT.test(output)
+        && await verifyPaneEmptyShell({ target: shell.pane, tmux: this.tmuxAdapter, listProcesses: this.listProcesses }) && matches();
+    };
+    if (!await proven()) return false;
+    const killed = await this.tmuxAdapter.killSession(shell.name, async () => {
+      if (!await proven()) throw new Error("Codex startup shell changed before keep-alive could retire it");
+    }, { onlyPane: shell.pane });
+    if (!killed.ok) return false;
+    if (current()?.id === sessionId) this.sessionRegistry.updateStatus(sessionId, "detached");
+    guard.rebindLifecycle(nodeId);
+    return true;
+  }
+
   /** `keepPane`: the seat is running and is relaunched in its own pane (its process ended in place, the pane and scrollback
    *  kept) instead of a new session; nothing checks whether it is live first, since that is the point. `keepEffort`, with
    *  `keepPane`: launch with that effort (the running process's own, kept by a provider switch) in place of the seat's
@@ -930,6 +986,15 @@ export class RestoreOrchestrator {
     if (!rig) return { ok: false, code: "rig_not_found", message: `Rig ${rigId} not found` };
 
     const selected = this.snapshotRepo.selectRestoreUsable(rigId, opts.snapshotId);
+    // A rig with no usable snapshot yet (a failed first rig up, or before its first periodic one) can't launch a seat from
+    // one. Say how to get one, since stop and restore advise this launch for a seat kept down.
+    if (!selected.ok && selected.code === "no_usable_snapshot") {
+      // The commands name the rig by its id: two rigs may share a name, and both commands take an id, which is never ambiguous.
+      const name = rig.rig.name;
+      const again = logicalIds.length === 1 ? `rig launch ${rigId} ${logicalIds[0]}` : "the same launch";
+      return { ...selected, message: `Rig ${name} has no usable snapshot, so ${logicalIds.join(", ")} can't be launched from one yet. `
+        + `Take one with: rig snapshot ${rigId}, then run ${again} again.` };
+    }
     if (!selected.ok) return selected;
     const { snapshot, selection: snapshotSelection } = selected;
     const resumePeriodicCarry = opts.namedAgent === true && carriesDownSeatResumeSources(snapshot.kind)
@@ -1519,6 +1584,8 @@ export class RestoreOrchestrator {
     warnings?: string[],
     preserveStoppedCurrent = false,
   ): Promise<RestoreNodeResult> {
+    // #4475 r2: the early catalog scan's rejection notes, exactly as added to `warnings`.
+    let earlyRejections: string[] = [];
     // `--cwd`: the seat launches, resumes and gets its guidance and checkpoint in the given directory, for this run only.
     if (opts?.cwdOverride) entry = { ...entry, node: { ...entry.node, cwd: opts.cwdOverride } };
     // Compare against the live logical target without changing saved post-launch inputs.
@@ -1920,6 +1987,10 @@ export class RestoreOrchestrator {
         if (node.runtime === "codex") {
           try {
             const catalog = writeSeatSkillCatalog(seatSkills);
+            // A file the scan can't index is named here, for a restore that never reaches startup's own catalog write
+            // (a legacy resume, an early failure). When that write runs, its notes replace these (#4475 r2).
+            earlyRejections = seatSkillRejectionNotes(catalog).map((note) => `Restore: ${note}`);
+            warnings?.push(...earlyRejections);
             if (catalog.kept) warnings?.push(`Restore: ${seatCatalogKeptNote(catalog)}; the updated catalog was not sent`);
             else if (followsSources) restoredSkillCatalog = catalog.path;
           } catch (error) {
@@ -2002,7 +2073,7 @@ export class RestoreOrchestrator {
     // A fresh replacement refused for a shutdown undoes its own shells, and says how here.
     const shutdownRollback: { outcome?: ShutdownRollback } = {};
     const restored = await this.postLaunchRestore(entry, rigId, data, launchResult.sessionName, launchResult,
-      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation,
+      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation, ...(earlyRejections.length ? { earlyCatalogRejections: earlyRejections } : {}),
         ...(beforeNativeDispatch ? { beforeNativeDispatch, shutdownRollback } : {}) }, warnings, priorState, seatRehydration, resumeSession,
       activityHookGaps, restoredSkillCatalog);
     if (refusedBeforeNative) {
@@ -2392,7 +2463,9 @@ export class RestoreOrchestrator {
       onSessionLaunched?: (nodeId: string, sessionId: string) => void;
       /** #2940: set by a fresh replacement refused for a shutdown, which undoes its own shells (the provisional one it
        *  retired and its replacement's), so the caller doesn't stop the retired shell again. */
-      shutdownRollback?: { outcome?: ShutdownRollback } },
+      shutdownRollback?: { outcome?: ShutdownRollback };
+      /** #4475 r2: the early catalog scan's rejection notes, exactly as added to `warnings`. */
+      earlyCatalogRejections?: string[] },
     warnings?: string[],
     priorState?: { binding: import("./types.js").Binding | null; sessions: PriorSession[] },
     seatRehydration?: SeatSkillRehydration,
@@ -2913,6 +2986,8 @@ export class RestoreOrchestrator {
                 onSessionLaunched?.(launchResult.session.nodeId, sessionId);
               } } : {}) });
           if (fresh.warnings?.length) warnings?.push(...fresh.warnings);
+          // The delegated launch ran its own startup, whose final scan's notes are in its warnings.
+          dropEarlyCatalogRejections(warnings, opts?.earlyCatalogRejections, fresh.seatCatalogScanned);
           // The replacement's own outcome, also when it applied the limit (no notice): the retired provisional shell's
           // notice no longer describes the seat (the key is set either way, so the caller doesn't fall back to it).
           const limits = { processLimits: fresh.processLimits };
@@ -3087,6 +3162,7 @@ export class RestoreOrchestrator {
               ...(beforeNative ? { beforeNativeLaunch: () => beforeNative(launchResult.session.id, launchResult.binding.id) } : {}),
             });
             warnings?.push(...(startupResult.warnings ?? []));
+            dropEarlyCatalogRejections(warnings, opts?.earlyCatalogRejections, startupResult.seatCatalogScanned);
             // #3039: the blocks the resumed launch actually sent, by the adapter's own record, are the ones the check after the
             // launch doesn't look for in the repository file.
             const carriedIds = new Set((launchGuidance ?? []).map((f) => f.path));

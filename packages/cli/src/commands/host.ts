@@ -20,16 +20,16 @@
 // for display.
 
 import { Command } from "commander";
-import { existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
-import { getOpenRigHome } from "../openrig-compat.js";
-import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, type HostEntry, type HttpHostEntry, type RegistryEntry } from "../host-registry.js";
+import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigUrl } from "../openrig-compat.js";
+import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
 import { headersFileOpenToOthers, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
-import { DaemonClient, operatorAuthHeaders } from "../client.js";
+import { DaemonClient, RemoteOutcomeUnconfirmedError, homeDaemonUrl, operatorAuthHeaders, unconfirmedAnswer } from "../client.js";
 import { readOwnHostName, readSelectedHost } from "../host-selection.js";
 import { parseFeedHostSubscriptionKey } from "../config-store.js";
 
@@ -181,7 +181,13 @@ function defaultDoctorDeps(): DoctorDeps {
     run: (host, argv) => runCrossHostCommand(host, argv),
     httpGet: async (url, headers, redirect) => {
       const res = await fetch(url, { headers, ...(redirect ? { redirect } : {}), signal: AbortSignal.timeout(10_000) });
-      return { status: res.status, body: await res.text() };
+      const body = await res.text();
+      // A 202 unconfirmed (a relay whose channel dropped in flight) is no answer: thrown like the remote client's, never a pass.
+      if (res.status === 202) {
+        let parsed: unknown = null; try { parsed = JSON.parse(body); } catch { /* not JSON */ }
+        if (unconfirmedAnswer(res.status, parsed)) throw new RemoteOutcomeUnconfirmedError(parsed);
+      }
+      return { status: res.status, body };
     },
     httpPost: async (url, body) => {
       const res = await fetch(url, {
@@ -588,12 +594,13 @@ function renderRows(rows: CheckRow[], json: boolean | undefined): void {
   }
 }
 
-function authPointer(h: HostEntry): string {
+function authPointer(h: HostEntry | ReverseHostEntry): string {
   if (h.transport === "ssh") return "ssh-key";
   return h.bearer_env ? `env:${h.bearer_env}` : h.bearer_file ? `file:${h.bearer_file}` : "—";
 }
 
 /** The entry's kind as list and the write verbs print it: its transport, or `pull` for a pull receiver (#3269). */
+
 function entryKind(e: RegistryEntry): string {
   return isPullReceiverEntry(e) ? "pull" : e.transport;
 }
@@ -630,6 +637,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .command("add")
     .description("Add a host entry (validated with the registry loader's own rules)")
     .requiredOption("--id <id>", "Unique host id")
+    .option("--host-id <hostId>", "Declared self id of a pull receiver (with no transport)")
     .option("--transport <transport>", "ssh or http (required, unless --queue-delivery pull adds a pull receiver)")
     .option("--target <target>", "SSH target (DNS name, ssh-config alias, or IP) — ssh transport")
     .option("--user <user>", "SSH user — ssh transport")
@@ -643,14 +651,20 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--notes <text>", "Free-form operator note")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action((opts: { id: string; transport?: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
+    .action((opts: { id: string; hostId?: string; transport?: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
       // A pull receiver (#3269) has no transport: it is never called. Every other entry still needs one.
       if (opts.transport === undefined && opts.queueDelivery !== "pull") {
         console.error("--transport <ssh|http> is required, or pass --queue-delivery pull with no --transport to add a pull receiver");
         process.exitCode = 1;
         return;
       }
+      if (opts.hostId !== undefined && opts.transport !== undefined) {
+        console.error("--host-id is for a pull receiver (pass --queue-delivery pull with no --transport)");
+        process.exitCode = 1;
+        return;
+      }
       const rawEntry: Record<string, unknown> = { id: opts.id };
+      if (opts.hostId !== undefined) rawEntry["hostId"] = opts.hostId;
       if (opts.transport !== undefined) rawEntry["transport"] = opts.transport;
       if (opts.target !== undefined) rawEntry["target"] = opts.target;
       if (opts.user !== undefined) rawEntry["user"] = opts.user;
@@ -679,7 +693,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         return;
       }
       console.log(`Added host '${res.entry.id}' (${res.entry.transport}) to ${res.path}`);
-      printHostNextSteps(res.entry);
+      if (!isReverseEntry(res.entry)) printHostNextSteps(res.entry);
     });
 
   cmd
@@ -784,6 +798,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .command("edit")
     .description("Edit a host entry (id and transport stay fixed; an empty string clears an optional field)")
     .argument("<id>", "A registered host id")
+    .option("--host-id <hostId>", "Declared self id of a pull receiver (empty string clears the value)")
     .option("--target <target>", "SSH target — ssh transport")
     .option("--user <user>", "SSH user — ssh transport (empty string clears the value)")
     .option("--url <url>", "Remote daemon base URL — http transport")
@@ -795,8 +810,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action(async (id: string, opts: { target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
+    .action(async (id: string, opts: { hostId?: string; target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
       const changes: Record<string, unknown> = {};
+      if (opts.hostId !== undefined) changes["hostId"] = opts.hostId;
       if (opts.target !== undefined) changes["target"] = opts.target;
       if (opts.user !== undefined) changes["user"] = opts.user;
       if (opts.url !== undefined) changes["url"] = opts.url;
@@ -843,11 +859,32 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
 
   cmd
     .command("remove")
-    .description("Remove a host entry (deletes only the registry entry — credential files, the learned identity and the selection stay as they are)")
+    .description("Remove a host entry, and the token file rig host pair wrote for it (other credential files, the learned identity and the selection stay as they are)")
     .argument("<id>", "A registered host id")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action((id: string, opts: { json?: boolean }) => {
+    .action(async (id: string, opts: { json?: boolean }) => {
+      // A machine that dials in is forgotten through this daemon, which also closes its live channel at once and deletes the token
+      // file pairing wrote (so pairing it again starts clean). Every other entry is edited here, as before.
+      const loaded = loadHostRegistry();
+      const reverse = loaded.ok ? loaded.registry.reverseHosts?.find((r) => r.id === id.trim()) : undefined;
+      if (reverse) {
+        // The entry was read from this home's registry, so this home's daemon removes it. OPENRIG_URL naming another daemon would remove
+        // that daemon's entry of the same id (its channel and credential with it) and leave this one: said, and nothing is removed.
+        const own = homeDaemonUrl(), selected = readOpenRigUrl();
+        if (selected && normalizeOpenRigUrl(selected) !== normalizeOpenRigUrl(own)) {
+          console.error(`'${reverse.id}' is in this home's host registry (${defaultHostRegistryPath()}), whose daemon is ${own}, but OPENRIG_URL points at ${selected}. Removing it there would remove that daemon's '${reverse.id}' and leave this one. Nothing was removed. Unset OPENRIG_URL to remove it here, or run rig host remove where that daemon's home is.`);
+          process.exitCode = 1;
+          return;
+        }
+        let r: { status: number; data: { ok?: boolean; error?: string; message?: string; tokenFileRemoved?: boolean; path?: string } };
+        try { r = await new DaemonClient(own).post("/api/hosts/remove", { id: reverse.id }, { headers: operatorAuthHeaders() }); }
+        catch (err) { console.error(`${(err as Error).message}. Couldn't confirm whether '${reverse.id}' was removed. Check rig host list before trying again; this daemon removes machines that dial in and closes their live channels.`); process.exitCode = 1; return; }
+        if (r.status !== 200 || !r.data?.ok) { console.error(r.data?.message ?? r.data?.error ?? `remove failed (HTTP ${r.status})`); process.exitCode = 1; return; }
+        if (opts.json) { console.log(JSON.stringify({ ok: true, entry: reverse, tokenFileRemoved: r.data.tokenFileRemoved ?? false })); return; }
+        console.log(`Forgot '${reverse.id}' (a machine that dials in): its live channel is closed${r.data.tokenFileRemoved ? " and its pairing token file deleted" : ""}. To link it again: rig host dial-home on that machine, with a new attempt from here.`);
+        return;
+      }
       const res = removeHostEntry(id.trim());
       if (!res.ok) {
         console.error(res.error);
@@ -855,11 +892,14 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         return;
       }
       const wasSelected = readSelectedHost() === res.entry.id;
+      // The token file pairing wrote goes with the entry, as the daemon's remove does, so rig host pair to the same machine starts clean.
+      const token = removePairingTokenFile(res.entry as { id: string; bearer_file?: string });
       if (opts.json) {
-        console.log(JSON.stringify({ ok: true, path: res.path, entry: res.entry, wasSelected }));
+        console.log(JSON.stringify({ ok: true, path: res.path, entry: res.entry, wasSelected, ...(token ? { tokenFileRemoved: token.removed } : {}) }));
         return;
       }
-      console.log(`Removed host '${res.entry.id}' (${entryKind(res.entry)}) from ${res.path}`);
+      console.log(`Removed host '${res.entry.id}' (${entryKind(res.entry)}) from ${res.path}${token?.removed ? `, and deleted the token file pairing wrote (${token.path})` : ""}`);
+      if (token && !token.removed) console.log(`note: the token file pairing wrote (${token.path}) couldn't be deleted; delete it before pairing this machine again.`);
       if (wasSelected) console.log(`note: '${res.entry.id}' was the selected host — the selection still points at '${res.entry.id}' and was NOT changed. Pick another: rig host select <id>`);
     });
 
@@ -1030,6 +1070,14 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         process.exitCode = 1;
         return;
       }
+      // The file's ownership marker, as the daemon's pairing writes it: without it, rig host remove leaves the file behind and pairing
+      // this id again refuses. A marker that can't be written undoes this pairing's own file, so nothing half-paired stays.
+      try { recordPairingTokenFile(tokenPath); } catch (err) {
+        rmSync(tokenPath, { force: true });
+        console.error(`pairing approved, but its token file's ownership marker couldn't be written (${(err as Error).message}). The token file (created by this request) was removed, so nothing persisted; pair again.`);
+        process.exitCode = 1;
+        return;
+      }
       const added = addHostEntry({
         id,
         transport: "http",
@@ -1039,6 +1087,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       });
       if (!added.ok) {
         rmSync(tokenPath, { force: true });
+        rmSync(`${tokenPath}.paired`, { force: true });
         console.error(`pairing approved but the registry write failed: ${added.error}. The token file (created by this request) was removed — nothing persisted.`);
         process.exitCode = 1;
         return;
@@ -1048,11 +1097,97 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         return;
       }
       console.log(`Paired. Host '${id}' registered (${targetBase}, bearer_file ${tokenPath}).`);
-      if (!isPullReceiverEntry(added.entry)) printHostNextSteps(added.entry);
+      if (!isPullReceiverEntry(added.entry) && !isReverseEntry(added.entry)) printHostNextSteps(added.entry);
     });
 
   // The explicit decision on a pairing request made to THIS host: run by the agent that reads the person's answer, or by
   // a person at a terminal here. One decision per request; the daemon records who made it.
+  // this machine links to a home that can't reach it, and dials that home from then on (this daemon holds the channel).
+  cmd
+    .command("dial-home")
+    .description("Link this machine to a home machine that can't reach it: this machine dials the home machine and keeps the link through restarts")
+    .argument("[address]", "The home machine's reachable HTTP(S) dial address; use dialUrl from its link attempt when supplied")
+    .option("--attempt <id>", "The link attempt's ID, made on the home machine (single use, 10 minutes)")
+    .option("--status", "Show this machine's link to its home machine")
+    .option("--remove", "Stop dialing and forget the home machine (the home machine forgets this machine separately)")
+    .addHelpText("after", `
+The home machine is the other OpenRig machine this one links to. Its daemon must have reverse-channel support enabled (OPENRIG_REVERSE_CHANNEL=1).
+
+On the home daemon, create an attempt with POST /api/hosts/reverse-attempts and JSON {"id":"office","requester":"home"}. Here, office is the name for this machine in the home's host list; home is the name shown on the pairing request. Use that daemon's operator bearer token if configured.
+
+The response gives the attempt ID. When OPENRIG_REVERSE_DIAL_URL is configured on the home daemon, it also gives dialUrl and the complete command. Otherwise, use the home's reachable HTTP(S) address.
+
+Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.`)
+    .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN)")
+    .option("--json", "JSON output")
+    .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean }) => {
+      type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
+        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number };
+      const client = new DaemonClient();
+      const say = (st: State): string => {
+        switch (st.state) {
+          case "connected": return `Linked to ${st.homeUrl} as '${st.hostId}': connected since ${st.since}.${st.bufferedBytes ? ` ${st.bufferedBytes} bytes are waiting to be sent.` : ""}`;
+          case "connecting": return `Linked to ${st.homeUrl} as '${st.hostId}': connecting.`;
+          case "waiting": return `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
+          case "refused": return `The home machine (${st.homeUrl}) refused this machine's last dial (HTTP 401). If this machine was forgotten there or its operator token changed, link it again with a new attempt made on the home machine.`;
+          case "no-token": return `Linked to ${st.homeUrl}, but not dialing: this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so it has no grant to present.`;
+          case "linking": return st.code ? `Waiting for approval on this machine: if the home machine shows code ${st.code}, approve it with rig host approve ${st.code}.` : `Connecting to ${st.homeUrl}…`;
+          default: return st.config ? `Linked to ${st.config.homeUrl}, not dialing right now.` : "This machine isn't linked to a home machine.";
+        }
+      };
+      try {
+        if (opts.remove) {
+          const r = await client.delete<State>("/api/hosts/dial-home", { headers: operatorAuthHeaders(opts.bearer) });
+          if (r.status !== 200) { console.error(r.data?.message ?? r.data?.error ?? `HTTP ${r.status}`); process.exitCode = 1; return; }
+          console.log(opts.json ? JSON.stringify(r.data) : r.data.removed ? "Stopped dialing and forgot the home machine. The home machine still lists this machine until it's forgotten there." : "This machine wasn't linked to a home machine.");
+          return;
+        }
+        if (opts.status || !homeUrl) {
+          const r = await client.get<State>("/api/hosts/dial-home");
+          console.log(opts.json ? JSON.stringify(r.data) : say(r.data));
+          return;
+        }
+        if (!opts.attempt) { console.error("Give the link attempt's ID from the home machine: rig host dial-home <address> --attempt <id>"); process.exitCode = 1; return; }
+        // The attempt identifies this link; client and daemon clocks need not agree.
+        const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim() }, { headers: operatorAuthHeaders(opts.bearer) });
+        if (started.status === 401) { console.error("Operator authentication failed (HTTP 401). Use this daemon's operator bearer token via OPENRIG_AUTH_BEARER_TOKEN or --bearer <token>."); process.exitCode = 1; return; }
+        if (started.status !== 202) { console.error(started.data?.message ?? started.data?.error ?? `HTTP ${started.status}`); process.exitCode = 1; return; }
+        // Follow it to its end: the person approves the code on this machine; the attempt expires after 10 minutes.
+        let shownCode: string | null = null;
+        const until = Date.now() + 11 * 60_000;
+        for (;;) {
+          const r = await client.get<State>("/api/hosts/dial-home");
+          const st = r.data;
+          if (st.state === "linking") {
+            if (st.code && st.code !== shownCode && !opts.json) { shownCode = st.code; console.log(say(st)); }
+          } else {
+            const outcome = st.lastLink?.attempt === opts.attempt.trim() ? st.lastLink.outcome : "unknown";
+            if (opts.json) console.log(JSON.stringify(st));
+            else if (outcome === "approved") console.log(`Approved. ${say(st)}`);
+            else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."
+              : outcome === "expired" ? "The attempt expired before it was approved. Make a new one on the home machine."
+              : outcome === "unknown" ? "This link's outcome isn't known. Check rig host dial-home --status before trying again."
+              : `The link didn't complete (${outcome}). If the attempt is still open on the home machine, try again; otherwise make a new one there.`);
+            if (outcome !== "approved") process.exitCode = 1;
+            return;
+          }
+          if (Date.now() > until) { console.error("Still waiting after 11 minutes; check rig host dial-home --status."); process.exitCode = 1; return; }
+          await new Promise((res) => setTimeout(res, 1_500));
+        }
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exitCode = 1;
+      }
+    });
+
+  // What approving hands over, said in the help (never a second prompt): the facts of today's pairing grant.
+  const APPROVE_HELP = `
+Approving hands this host's operator token to the requesting machine, when it next checks. OpenRig on that machine can then use
+this host's operator-protected routes: read its rigs, agents, conversations and queue; act on queue items; and start, stop and
+configure its rigs and agents. It can also send to its agents and open their terminals, unless this host runs with its own,
+separate terminal token. The request's name and machine details are the requesting machine's own description, not a checked
+identity; match the pairing code to the one shown where you asked. To end it, remove the entry on the requesting machine, or change
+this host's operator token.`;
   for (const decision of ["approve", "deny"] as const) {
     cmd
       .command(decision)
@@ -1062,6 +1197,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       .argument("<request>", "The pairing code, or the request's approval row id")
       .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN); pairing targets always have one")
       .option("--json", "JSON output")
+      .addHelpText("after", decision === "approve" ? APPROVE_HELP : "")
       .action(async (request: string, opts: { bearer?: string; json?: boolean }) => {
         type Decided = { ok?: boolean; error?: string; message?: string; code?: string; requester?: string; by?: string };
         // The decision is gated by the operator bearer (OPENRIG_AUTH_BEARER_TOKEN), as rig queue resolve and rig mode are.
@@ -1123,6 +1259,16 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       );
       // #3269: pull receivers list after the transport entries. They have no address, so they are never probed.
       const pullReceivers = loaded.registry.pullReceivers ?? [];
+      // machines that dial in list after those. They have no address either; their status is their channel's, which only this
+      // machine's daemon knows (connected / down / refused / never-connected), read from it with a short bound ("unknown" without it).
+      const reverseHosts = loaded.registry.reverseHosts ?? [];
+      const linkStates = new Map<string, string>();
+      if (reverseHosts.length) {
+        try {
+          const r = await new DaemonClient().get<{ hosts?: Array<{ id: string; link?: { state?: string } }> }>("/api/hosts", { timeoutMs: 3_000 });
+          for (const h of r.data?.hosts ?? []) if (h.link?.state) linkStates.set(h.id, h.link.state);
+        } catch { /* the daemon isn't answering: "unknown" below */ }
+      }
       if (opts.json) {
         // Entries as validated: bearer fields are NAMES by construction.
         // ADDITIVE ONLY (the shipped bare-array shape is a contract —
@@ -1138,6 +1284,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         const rows: Array<{ entry: RegistryEntry; transport: string; status: string }> = [
           ...loaded.registry.hosts.map((h, i) => ({ entry: h as RegistryEntry, transport: h.transport, status: statuses[i]! })),
           ...pullReceivers.map((p) => ({ entry: p as RegistryEntry, transport: "pull", status: "pull" })),
+          ...reverseHosts.map((r) => ({ entry: r as RegistryEntry, transport: "reverse", status: linkStates.get(r.id) ?? "unknown" })),
         ];
         console.log(JSON.stringify(rows.map(({ entry: h, transport, status }) => ({
           ...h,
@@ -1150,7 +1297,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         }))));
         return;
       }
-      if (loaded.registry.hosts.length === 0 && pullReceivers.length === 0) {
+      if (loaded.registry.hosts.length === 0 && pullReceivers.length === 0 && reverseHosts.length === 0) {
         console.log(`No hosts registered in ${registryPath}. Pair one from a single address: rig host pair <url> (advanced/manual path: rig host add --id <id> --transport <ssh|http> ...)`);
         return;
       }
@@ -1172,6 +1319,8 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       const tableRows = [
         ...loaded.registry.hosts.map((h, i) => ({ entry: h as RegistryEntry, transport: transportCells[i]!, target: hostDisplayTarget(h), status: statuses[i]!, auth: authPointer(h) })),
         ...pullReceivers.map((p) => ({ entry: p as RegistryEntry, transport: "pull", target: "-", status: "pull", auth: "-" })),
+        ...reverseHosts.map((r) => ({ entry: r as RegistryEntry, transport: "reverse", target: "(dials in)", status: linkStates.get(r.id) ?? "unknown",
+          auth: r.bearer_file ? `file:${r.bearer_file}` : r.bearer_env ? `env:${r.bearer_env}` : "-" })),
       ];
       console.log(`${pad("", 2)}${pad("ID", 20)} ${pad("HOST-ID", 18)} ${pad("TRANSPORT", transportWidth)} ${pad("TARGET", 30)} ${pad("STATUS", 12)} ${pad("AUTH", 24)} NOTES`);
       for (const row of tableRows) {

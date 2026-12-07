@@ -144,11 +144,14 @@ describe("cross-host queue writes wait for the daemon's answer", () => {
     expect(all).toContain("queue request got no answer in time (routing to host 'vps-b')");
     expect(all).not.toContain("queue transport failure");
     expect(all).toContain("The write outcome is INDETERMINATE");
-    // The final timeout error carries the same-ID instruction itself, not only the request line printed before the write.
+    // The final timeout error carries the same check-first instruction as the read-back note.
     const id = /Queue create request ID: (qitem-\d{14}-[0-9a-f]{16})/.exec(all)?.[1];
     expect(id).toBeDefined();
     expect(thrown).toBeInstanceOf(DaemonTimeoutError);
-    expect((thrown as Error).message).toContain(`repeat the same create with --id '${id}' and unchanged source, destination, body and options`);
+    const advice = `check that host first, then retry with the same --id '${id}' only if it isn't there`;
+    expect(all).toContain(advice);
+    expect((thrown as Error).message).toContain(advice);
+    expect((thrown as Error).message).toContain("Keep the source, destination, body and options unchanged.");
   });
 
   // A handoff's lost answer leaves the source row, on the daemon the command used, as the thing to read: its successor is

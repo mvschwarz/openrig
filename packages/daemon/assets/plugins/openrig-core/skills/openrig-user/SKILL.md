@@ -32,8 +32,8 @@ external or irreversible boundaries — public push / PR / publish, and destruct
 ## Running `rig` in Claude Code's Bash tool
 
 Run one plain `rig` command per Bash tool call, without shell variable assignments, command
-substitutions (`$(...)`) or loops. Put queue-row text in a file and pass `--body-file` with its
-literal absolute path. A compound command can stop at a permission prompt even when `Bash(rig:*)`
+substitutions (`$(...)`) or loops. Put message and queue-row text in a file and pass it with its file flag
+(`--body-file`, `--note-file`, `--text-file`) and its literal absolute path. A compound command can stop at a permission prompt even when `Bash(rig:*)`
 is allowed, with nobody at the seat to answer. Prepare the file in a separate tool call, then run
 the `rig` command by itself. The send and queue examples below show this shape.
 
@@ -56,6 +56,15 @@ Example:
 
 ```bash
 rig send dev-reviewer@example-project "The import report is ready; the durable handoff names its evidence." --verify
+```
+
+For a message with backticks, `$(...)`, quotes or several lines, write it to a file and pass `--text-file <path>`
+(or `--text-file -` for stdin) instead of the text argument. Inside double quotes the shell runs backticks and
+`$(...)` as commands before `rig` starts, while text read from a file is never parsed by a shell. With `--to`, `--pod`
+or `--rig`, `--text-file` takes the message argument's place.
+
+```bash
+rig send dev-reviewer@example-project --text-file /tmp/review-ready.md --verify
 ```
 
 ### `rig queue create --destination <Y> --tags <...> --body-file <path>` — durable work item
@@ -99,6 +108,9 @@ rig queue handoff <qitem-id> \
   --tags "project:example-project,mission:data-import,slice:import-report" \
   --body-file /tmp/import-report-handoff.md
 ```
+
+A transition note longer than a short line goes through `--note-file <path>` the same way (`block`, `update` and
+`handoff-and-complete` take it too). Only one of the body and the note can read stdin (`-`).
 
 ### After a queue write — use the response; read back only when it doesn't show what you need
 
@@ -177,6 +189,10 @@ process does not require.
   → use `--body-file /tmp/<descriptive-name>.txt` (or `-` for stdin), the
   corruption-safe surface. The body parser does not tolerate raw backticks or
   flag-like tokens inline.
+- Putting backticks or `$(...)` in a double-quoted note, reason or message
+  (`--note`, `--reason`, a `rig send` argument) → the shell runs them as
+  commands before `rig` starts. Use `--note-file`, `--reason-file` or
+  `--text-file` with a path (or `-` for stdin).
 
 ## Runtime-Gated Coordination Primitives
 
@@ -864,6 +880,7 @@ rig send <session> "message" --raw
 rig send <session> "message" --dangerously-interact --reason "<why>"
 rig send <session> "message" --host <id>
 rig send <session> "message" --json
+rig send <session> --text-file <path|->
 ```
 
 **The send-guard (v0.4.0) — the default is SAFE.** A default `rig send` is guarded: it will NOT submit into an interactive prompt / permission block on the target pane. That includes Claude's MCP server approval menu (`N new MCP servers found in .mcp.json`, ending `Space to select · Enter to confirm · Esc to reject all`) while it is the current screen: the send is refused with reason `target_needs_input` and `Refused: '<session>' is at an interactive prompt (selection_prompt). A message must not select or approve it. … No text was sent.` Approving or rejecting those servers is the person's call; `--dangerously-interact` drives it only deliberately. Flags:
@@ -946,6 +963,7 @@ rig broadcast --rig <name> "message"
 rig broadcast --pod <name> "message"
 rig broadcast "message"
 rig broadcast --rig <name> "message" --json
+rig broadcast --rig <name> --text-file <path|->
 ```
 
 **Use `rig broadcast` sparingly — prefer `rig send` fan-out.** Without `--rig` or `--pod`, broadcast targets
@@ -990,6 +1008,7 @@ working:
 
 ```bash
 rig stream emit --source <your-session> --body "what you noticed"
+rig stream emit --source <your-session> --body-file <path|->
 ```
 
 That's the whole reflex. **Don't** decide where it goes or who it's for — the intake router triages
