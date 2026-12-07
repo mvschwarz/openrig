@@ -2947,6 +2947,56 @@ describe("StartupOrchestrator", () => {
     return { seed, submit };
   }
 
+  // #4527: a seat that never started resumes as usual and starts fresh only on its runtime's own report that the
+  // conversation doesn't exist. The runtime looks in the home it actually uses, so nothing here reads a home.
+  describe("#4527 freshOnMissingConversation", () => {
+    const missing = { ok: false as const, error: "Claude resume failed: no conversation found for the requested session",
+      recovery: "retry_fresh" as const, missingConversation: true as const };
+    async function start(first: Awaited<ReturnType<RuntimeAdapter["launchHarness"]>>, freshOnMissingConversation: boolean) {
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValue({ ok: true });
+      launch.mockResolvedValueOnce(first);
+      const result = await createOrchestrator().startNode(makeInput(seed, {
+        isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }), ...(freshOnMissingConversation ? { freshOnMissingConversation } : {}),
+      }));
+      return { result, launch };
+    }
+
+    it("starts fresh when the runtime reports the conversation missing, with no earlier-session recap", async () => {
+      const { result, launch } = await start(missing, true);
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(launch.mock.calls[0]![1].resumeToken).toBe("assigned-id");
+      expect(launch.mock.calls[1]![1].resumeToken).toBeUndefined();
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "fresh", freshAfterMissingConversation: true });
+      expect((result.warnings ?? []).filter(w => w.includes("earlier-session recap"))).toEqual([]);
+    });
+
+    it("resumes when the runtime finds the conversation, in whatever home it keeps it (a launch wrapper's, say)", async () => {
+      // A managed Claude resume that worked returns the identity it resumed.
+      const { result, launch } = await start({ ok: true, resumeToken: "assigned-id", resumeType: "claude_id" }, true);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "resumed" });
+      expect(result).not.toHaveProperty("freshAfterMissingConversation");
+    });
+
+    it.each([
+      ["the pane went back to its shell", { ok: false as const, error: "Claude resume failed: pane returned to shell instead of entering Claude", recovery: "retry_fresh" as const }],
+      ["the runtime needs a sign-in", { ok: false as const, error: "Claude needs sign-in", recovery: "attention_required" as const }],
+      ["the launch fails outright", { ok: false as const, error: "tmux send failed" }],
+    ])("doesn't start fresh when %s", async (_case, failure) => {
+      const { result, launch } = await start(failure, true);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(result.ok).toBe(false);
+    });
+
+    it("without it, a missing conversation fails as before", async () => {
+      const { result, launch } = await start(missing, false);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ ok: false, missingConversation: true });
+    });
+  });
+
   describe.each(["fresh", "fresh-fallback"] as const)("%s lean proof boundary", (mode) => {
     const launchInput = mode === "fresh-fallback"
       ? { isRestore: true, resumeToken: "stale-token", allowFreshFallback: true }

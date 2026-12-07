@@ -58,6 +58,7 @@ import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-obse
 import { observeClaudePermission, observeCodexSandbox, observePiResourceTrust, observeOmpApprovalMode, type AppliedLaunchObservation } from "../src/domain/permission-drift.js";
 import { SeatIdentityReconciler } from "../src/domain/seat-identity-reconciler.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { recordStopBeforeStart } from "../src/domain/seat-stop-before-start.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { createHash } from "node:crypto";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -5282,6 +5283,48 @@ describe("RestoreOrchestrator", () => {
       }
       else expect(tmux.killSession).toHaveBeenCalled();
     }
+  });
+
+  // #4527: the same launch for a seat stopped before it ever started. Its runtime's own "no conversation found" is enough:
+  // the seat is started fresh in that launch and says so after the fact, instead of waiting for a decision. The case above,
+  // a seat with no stop before start on record, is its control.
+  it("pod-aware missing conversation of a seat stopped before it ever started starts it fresh, and says so after", async () => {
+    const rig = rigRepo.createRig("test-rig");
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-claude-never", rig.id, "Dev");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", podId: "pod-claude-never" });
+    const session = sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", "assigned-claude-id", "scrape");
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)").run(node.id, "[]", "[]", "[]", "claude-code");
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+    expect(recordStopBeforeStart(db, node.id, "held at the trust prompt", "operator")).not.toBeNull();
+
+    const launchHarness = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-claude-id", resumeType: "claude_id" });
+    const mockAdapter = {
+      runtime: "claude-code",
+      listInstalled: vi.fn(async () => []),
+      project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })),
+      checkReady: vi.fn(async () => ({ ready: true })),
+      launchHarness,
+    };
+    const result = await createOrchestrator().launchSingleNode(rig.id, node.logicalId, { snapshotId: snap.id, adapters: { "claude-code": mockAdapter } });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(launchHarness).toHaveBeenCalledTimes(2);
+    expect(launchHarness.mock.calls[0]![1].resumeToken).toBe("assigned-claude-id");
+    expect(launchHarness.mock.calls[1]![1].resumeToken).toBeUndefined();
+    const nodeResult = result.launched!.find((n) => n.nodeId === node.id)!;
+    expect(nodeResult.status).toBe("fresh-primed");
+    expect(nodeResult.error).toBeUndefined();
+    expect(result.warnings).toContain("dev.impl was stopped before it ever started, and its runtime found no conversation to resume, so it was started fresh.");
+    const running = db.prepare("SELECT status FROM sessions WHERE node_id = ? AND status = 'running'").all(node.id);
+    expect(running).toHaveLength(1);
   });
 
   // The blank attempt's terminal stop isn't confirmed (tmux refused, or the call threw): the session may still be running,

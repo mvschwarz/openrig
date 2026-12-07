@@ -30,7 +30,7 @@ import { NO_TERMINAL_LAUNCH_CODES, NOTHING_STOPPED_LAUNCH_CODES, type NodeLaunch
 import { noticeLine, type TmuxAdapter } from "../adapters/tmux.js";
 import type { ClaudeResumeAdapter } from "../adapters/claude-resume.js";
 import type { CodexResumeAdapter } from "../adapters/codex-resume.js";
-import { seatAccountHome, seatRuntimeHome } from "./seat-runtime-home.js";
+import { seatRuntimeHome } from "./seat-runtime-home.js";
 import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
 import type { PiResumeAdapter } from "../adapters/pi-resume.js";
 import type { OmpTuiResumeAdapter } from "../adapters/omp-tui-resume.js";
@@ -132,8 +132,6 @@ import { seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode, type Seat
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { readRestorePoolState } from "./seat-pool-slots.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
-import { runtimeOfRow, seatNativeRecord } from "./native-session-history.js";
-import { latestRuntimeHomeRecord } from "./seat-runtime-home-record.js";
 export { resolveActiveSnapshotSession } from "./active-occupant.js";
 export type { ActiveSnapshotSessionResolution } from "./active-occupant.js";
 
@@ -1128,21 +1126,21 @@ export class RestoreOrchestrator {
       const planEntry = { node: liveChoice ? { ...node, cwd: liveChoice.cwd, model: liveChoice.model,
         effort: currentEffort?.effective ?? null, effortChoice: currentEffort?.choice ?? null } : node };
       // #4527: a seat stopped before its first start can hold an id with no conversation behind it (a Claude seat's is
-      // assigned at launch), and resuming that id fails. Such a seat starts fresh, as the advice for it says, but only when
-      // the records show there's nothing to resume (neverStartedWithoutConversation). A history someone selected keeps
-      // its resume. If the records can't be read, the launch goes on as recorded and says so.
-      let neverStartedFresh = false;
+      // assigned at launch), and resuming that id fails. Such a seat still resumes as usual, so a conversation it did start,
+      // in whatever home, resumes; it starts fresh only when its runtime itself reports the conversation doesn't exist. A
+      // seat that started once keeps today's resume, and so does one with no stop on record (a rig brought from another
+      // machine), and a history someone selected. If the records can't be read, the launch goes on as recorded and says so.
+      let neverStarted = false;
       if (!opts.selectedHistory) {
         try {
-          neverStartedFresh = this.neverStartedWithoutConversation(node.id, snapshot.data.sessions);
+          neverStarted = !seatEverStarted(this.db, node.id) && stopBeforeStart(this.db, node.id) !== null;
         } catch (err) {
           subsetWarnings.push(`${node.logicalId}: couldn't read whether it ever started (${err instanceof Error ? err.message : String(err)}), so it's launched as recorded.`);
         }
       }
-      if (neverStartedFresh) subsetWarnings.push(`${node.logicalId} was stopped before it ever started and has no conversation to resume, so it's being started fresh.`);
       const result = await this.restoreNodeWithCompensation(
         planEntry, rigId, snapshot.id, snapshot.data, { adapters: opts?.adapters, fsOps: opts?.fsOps, selectedHistory: opts.selectedHistory, resumePeriodicCarry, followCurrentSession, requireCurrentOccupant: opts.requireCurrentOccupant,
-          ...(neverStartedFresh ? { freshLogicalIds: [node.logicalId] } : {}),
+          ...(neverStarted ? { freshOnMissingConversation: true } : {}),
           ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings,
       );
       launched.push(result);
@@ -1549,7 +1547,7 @@ export class RestoreOrchestrator {
     rigId: string,
     snapshotId: string,
     data: SnapshotData,
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean },
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean },
     warnings?: string[],
     preserveStoppedCurrent = false,
   ): Promise<RestoreNodeResult> {
@@ -2410,35 +2408,6 @@ export class RestoreOrchestrator {
     return { ok: true };
   }
 
-  /** #4527: whether a seat has nothing to resume because it never started. All of these must hold:
-   *  - none of its sessions ever reached a ready startup (migration 207);
-   *  - a stop before its first start is in force (migration 206);
-   *  - the home its records are read in is the one its sessions ran with. No session records its home, so this holds only
-   *    when nothing can have moved it: no launch wrapper (it can set any home), no account-home slot (a runtime switch
-   *    writes one without a record), and no runtime home ever recorded for the seat. Left uncovered: an edit to the
-   *    seat's declared env, or the daemon's own home variable, between its launch and now;
-   *  - it recorded at least one native id, and every one (on its own session rows and the snapshot's) is a Claude or
-   *    Codex id whose record that home says is absent.
-   *  A startup can create a conversation before ready (a native hook records its id), so a record that's there, or one
-   *  that can't be read, keeps the resume. Throws when the records can't be read. */
-  private neverStartedWithoutConversation(nodeId: string, snapshotSessions: Session[]): boolean {
-    if (seatEverStarted(this.db, nodeId) || stopBeforeStart(this.db, nodeId) === null) return false;
-    if (readSeatLaunchWrapper(this.db, nodeId)?.length || latestRuntimeHomeRecord(this.db, nodeId)) return false;
-    const rows = this.db.prepare("SELECT resume_type, resume_token, agent_app FROM sessions WHERE node_id = ?")
-      .all(nodeId) as Array<{ resume_type: string | null; resume_token: string | null; agent_app: string | null }>;
-    const ids = new Map<string, { runtime: string | null; token: string }>();
-    for (const id of [
-      ...rows.map(row => ({ type: row.resume_type, token: row.resume_token?.trim(), app: row.agent_app })),
-      ...snapshotSessions.filter(row => row.nodeId === nodeId).map(row => ({ type: row.resumeType, token: row.resumeToken?.trim(), app: null })),
-    ]) {
-      const runtime = runtimeOfRow(id.type, id.app);
-      if (id.token) ids.set(`${runtime}\0${id.token}`, { runtime, token: id.token });
-    }
-    return ids.size > 0 && [...ids.values()].every(({ runtime, token }) =>
-      (runtime === "claude-code" || runtime === "codex") && !seatAccountHome(this.db, nodeId, runtime)
-        && seatNativeRecord(this.db, nodeId, runtime, token) === "absent");
-  }
-
   /** The one-seat command a restore reason names for a seat left awaiting a decision. */
   private freshSeatCommand(rigId: string, data: SnapshotData, logicalId: string): string {
     return freshSeatLaunchCommand(logicalId, this.rigRepo.getRig(rigId)?.rig.name ?? data.rig.name);
@@ -2457,7 +2426,7 @@ export class RestoreOrchestrator {
     sessionName: string,
     launchResult?: { ok: true; sessionName: string; session: import("./types.js").Session; binding: import("./types.js").Binding;
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice },
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeLaunch?: ClaudeContinuationLaunch; claudeLauncher?: NonNullable<NodeBinding["claudeLauncher"]>; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeLaunch?: ClaudeContinuationLaunch; claudeLauncher?: NonNullable<NodeBinding["claudeLauncher"]>; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
       onSessionLaunched?: (nodeId: string, sessionId: string) => void;
       /** #2940: set by a fresh replacement refused for a shutdown, which undoes its own shells (the provisional one it
        *  retired and its replacement's), so the caller doesn't stop the retired shell again. */
@@ -3157,6 +3126,9 @@ export class RestoreOrchestrator {
               resumeType: (isPodAware && resumeRequested) ? resumeType ?? undefined : undefined,
               sessionName: sessionName,
               allowFreshFallback: !(isPodAware && resumeRequested),
+              // #4527: a seat that never started resumes as usual, and starts fresh only on its runtime's own report that the
+              // conversation doesn't exist, wherever the runtime looked for it.
+              ...(isPodAware && resumeRequested && opts?.freshOnMissingConversation ? { freshOnMissingConversation: true } : {}),
               ...(beforeNative ? { beforeNativeLaunch: () => beforeNative(launchResult.session.id, launchResult.binding.id) } : {}),
             });
             warnings?.push(...(startupResult.warnings ?? []));
@@ -3170,7 +3142,11 @@ export class RestoreOrchestrator {
               const nativeContinuityProved = isPodAware
                 && resumeRequested
                 && this.launchedSessionMatchesSnapshotResume(launchResult.session.id, resumeType, resumeToken);
-              if (isPodAware && resumeRequested && startupResult.continuityOutcome === "fresh" && !nativeContinuityProved) {
+              if (startupResult.freshAfterMissingConversation) {
+                warnings?.push(`${node.logicalId} was stopped before it ever started, and its runtime found no conversation to resume, so it was started fresh.`);
+              }
+              if (isPodAware && resumeRequested && startupResult.continuityOutcome === "fresh" && !nativeContinuityProved
+                && !startupResult.freshAfterMissingConversation) {
                 // OPR.0.3.4.2 (B): the runtime POSITIVELY reported fresh
                 // continuity and native continuity is unproven — a confirmed
                 // blank agent (precision guard trigger (ii)). Roll back to

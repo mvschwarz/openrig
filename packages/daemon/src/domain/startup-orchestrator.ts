@@ -242,6 +242,10 @@ export interface StartupInput {
   skipHarnessLaunch?: boolean;
   /** Allow runtime adapter retry_fresh fallback when native resume data is stale. */
   allowFreshFallback?: boolean;
+  /** #4527: even where `allowFreshFallback` is false, start fresh when the runtime itself reports that the conversation to
+   *  resume doesn't exist (`missingConversation`), and only then. For a seat that never started, whose recorded id may have
+   *  nothing behind it. No earlier-session recap is sent: there was no conversation to recap. */
+  freshOnMissingConversation?: boolean;
   /** An explicit fresh start that asked for an earlier session's recap: the native id Core recorded for that session. The
    *  recap goes in as the last startup input. A resume that falls back to fresh gets the recap of the conversation it
    *  couldn't resume without this. */
@@ -289,6 +293,9 @@ export type StartupResult = {
   | { ok: true; startupStatus: "ready"; continuityOutcome: "resumed" | "fresh" | "forked" | "rebuilt"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] };
     /** OPR.0.7.0.13 (router): what happened to the one-line bootstrap at this start, when the seat has one. */
     routerLine?: RouterLineWriteResult;
+    /** #4527: this fresh start followed the runtime's own report that the conversation to resume doesn't exist, under
+     *  `freshOnMissingConversation`. */
+    freshAfterMissingConversation?: true;
     /** Codex (#1524): the native process the managed resume was proven on, carried to restore's join. */
     resumedProcess?: { pid: number; startedAt: string } }
   // `evidence` carries the last-N pane lines for `attention_required`
@@ -796,6 +803,7 @@ export class StartupOrchestrator {
       catch (err) { errors.push(`Couldn't record the community harness selection: ${(err as Error).message}`); return this.fail(input, "failed", errors); }
     }
 
+    let freshAfterMissingConversation = false;
     if (!input.skipHarnessLaunch) {
       try {
         let launchResumeToken = input.resumeToken;
@@ -904,13 +912,17 @@ export class StartupOrchestrator {
             break;
           }
 
+          // #4527: only the runtime's own "no such conversation" lifts a disallowed fallback, never another retry_fresh.
+          const missingAllowed = input.allowFreshFallback === false && input.freshOnMissingConversation === true
+            && launchResult.missingConversation === true;
           const shouldRetryFresh =
             !!launchResumeToken && !input.firstInputPassed
-            && input.allowFreshFallback !== false
+            && (input.allowFreshFallback !== false || missingAllowed)
             && launchResult.recovery === "retry_fresh"
             && !attemptedFreshFallback;
 
           if (shouldRetryFresh) {
+            freshAfterMissingConversation = missingAllowed;
             launchResumeToken = undefined;
             continuityOutcome = "fresh";
             attemptedFreshFallback = true;
@@ -1177,7 +1189,7 @@ export class StartupOrchestrator {
     // `rig seat continue` of a fresh start brings back a recap the first attempt held, and types it this once.
     const startsFresh = !input.skipHarnessLaunch || input.continueFreshStartup === true;
     const recap = startsFresh && continuityOutcome === "fresh"
-      ? await this.sendPredecessorRecap(deliveryInput, input.resumeToken?.trim()
+      ? await this.sendPredecessorRecap(deliveryInput, input.resumeToken?.trim() && !freshAfterMissingConversation
         ? { nativeId: input.resumeToken.trim(), runtime: input.adapter.runtime, why: "fallback" as const }
         : input.predecessorRecap ? { nativeId: input.predecessorRecap.nativeId, runtime: input.predecessorRecap.runtime,
           why: input.predecessorRecap.why ?? "requested" as const } : null)
@@ -1309,7 +1321,8 @@ export class StartupOrchestrator {
       : undefined;
     this.eventBus.emit({ type: "node.startup_ready", rigId: input.rigId, nodeId: input.nodeId, ...(submission ? { submission } : {}) });
 
-    return { ok: true, startupStatus: "ready", continuityOutcome, ...(submission ? { submission } : {}), ...(routerLine ? { routerLine } : {}), ...(resumedProcess ? { resumedProcess } : {}) };
+    return { ok: true, startupStatus: "ready", continuityOutcome, ...(submission ? { submission } : {}), ...(routerLine ? { routerLine } : {}), ...(resumedProcess ? { resumedProcess } : {}),
+      ...(freshAfterMissingConversation ? { freshAfterMissingConversation: true as const } : {}) };
   }
 
   /** A failed attempt can continue only when it stopped before sending context, or when the runtime positively refused

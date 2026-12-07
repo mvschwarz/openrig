@@ -278,106 +278,42 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     expect(result.code).toBe("rig_not_found");
   });
 
+  // #4527: a seat stopped before it ever started still resumes as usual, so a conversation it did start, in whatever home,
+  // resumes. The launch only lets it fall back to fresh on its runtime's own "no such conversation" report
+  // (startup-orchestrator.test.ts covers that decision); nothing here reads a home or a record.
   describe("#4527 a seat stopped before it ever started", () => {
-    // The Claude seat's runtime home: its conversation records live under projects/.
-    let home: string;
-    beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), "launch-4527-")); vi.stubEnv("CLAUDE_CONFIG_DIR", home); });
-    afterEach(() => { vi.unstubAllEnvs(); fs.rmSync(home, { recursive: true, force: true }); });
-
-    const note = "dev.driver was stopped before it ever started and has no conversation to resume, so it's being started fresh.";
-    /** A conversation record in the seat's Claude home. */
-    const writeRecord = (id: string) => {
-      fs.mkdirSync(path.join(home, "projects", "-work"), { recursive: true });
-      fs.writeFileSync(path.join(home, "projects", "-work", `${id}.jsonl`), "{}\n");
-    };
     /** The driver seat: the id a launch assigned it (on its session row), and the two records. */
-    function seedSeat(seat: { started?: boolean; stopped?: boolean; assignedId?: string | null }) {
+    function seedSeat(seat: { started?: boolean; stopped?: boolean }) {
       const { rigId, nodeIds } = seedPodAwareRig();
       seedSnapshot(rigId, nodeIds);
-      if (seat.assignedId !== null) {
-        const session = sessionRegistry.registerSession(nodeIds[0]!, "dev-driver@test-rig");
-        sessionRegistry.updateResumeToken(session.id, "claude_id", seat.assignedId ?? "assigned-id");
-        sessionRegistry.updateStatus(session.id, "exited");
-      }
+      const session = sessionRegistry.registerSession(nodeIds[0]!, "dev-driver@test-rig");
+      sessionRegistry.updateResumeToken(session.id, "claude_id", "assigned-id");
+      sessionRegistry.updateStatus(session.id, "exited");
       if (seat.stopped !== false) expect(recordStopBeforeStart(db, nodeIds[0]!, "held at the trust prompt", "operator")).not.toBeNull();
       if (seat.started) db.prepare("INSERT INTO seats_started (node_id) VALUES (?)").run(nodeIds[0]);
       const restore = vi.spyOn(orchestrator as any, "restoreNodeWithCompensation")
         .mockImplementation(async (entry: any) => ({ nodeId: entry.node.id, logicalId: entry.node.logicalId, status: "resumed" }));
       return { rigId, nodeIds, restore };
     }
-    const freshOf = (restore: { mock: { calls: unknown[][] } }, call = 0) =>
-      (restore.mock.calls[call]![4] as { freshLogicalIds?: string[] }).freshLogicalIds;
+    const optsOf = (restore: { mock: { calls: unknown[][] } }, call = 0) =>
+      restore.mock.calls[call]![4] as { freshLogicalIds?: string[]; freshOnMissingConversation?: boolean };
 
-    it("starts fresh when its assigned id has no conversation record (the original case)", async () => {
+    it("resumes as usual, and may start fresh only on its runtime's own missing-conversation report (the original case)", async () => {
       const { rigId, restore } = seedSeat({});
       const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
-      expect(freshOf(restore)).toEqual(["dev.driver"]);
-      expect(result.warnings).toContain(note);
+      expect(optsOf(restore)).toMatchObject({ freshOnMissingConversation: true });
+      expect(optsOf(restore).freshLogicalIds).toBeUndefined();
+      // Nothing is said before the outcome: the restore reports a fresh start once it happened.
+      expect((result.warnings ?? []).filter(w => w.includes("started fresh"))).toEqual([]);
     });
 
     it.each([
-      ["its startup created the conversation before ready (the record is there)", () => writeRecord("assigned-id")],
-      ["its conversation record can't be read", () => fs.writeFileSync(path.join(home, "projects"), "not a folder")],
-    ])("keeps the resume when %s", async (_case, arrange) => {
-      const { rigId, restore } = seedSeat({});
-      arrange();
-      const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
-      expect(freshOf(restore)).toBeUndefined();
-      expect(result.warnings ?? []).not.toContain(note);
-    });
-
-    it("keeps the resume when a native hook recorded an id whose conversation exists, beside the snapshot's id that has none", async () => {
-      const { rigId, nodeIds, restore } = seedSeat({ assignedId: "hook-recorded-id" });
-      // The snapshot was taken before the hook: its row still carries the id assigned at launch.
-      const snap = snapshotRepo.getLatestSnapshot(rigId)!;
-      const data = { ...snap.data, sessions: snap.data.sessions.map((row, i) => i === 0 ? { ...row, resumeType: "claude_id", resumeToken: "assigned-id" } : row) };
-      db.prepare("UPDATE snapshots SET data = ? WHERE id = ?").run(JSON.stringify(data), snap.id);
-      writeRecord("hook-recorded-id");
-      await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
-      expect(restore).toHaveBeenCalledOnce();
-      expect(restore.mock.calls[0]![0]).toMatchObject({ node: { id: nodeIds[0] } });
-      expect(freshOf(restore)).toBeUndefined();
-    });
-
-    // Absent in today's home isn't absent everywhere: the conversation is in another home, which this check doesn't read.
-    it.each([
-      ["a launch wrapper (it can set another home)", (nodeId: string, other: string) =>
-        db.prepare("UPDATE nodes SET launch_wrapper = ? WHERE id = ?").run(JSON.stringify(["env", `CLAUDE_CONFIG_DIR=${other}`]), nodeId)],
-      ["an account-home slot moved to a new home (a runtime switch writes one without a record)", (nodeId: string, other: string) => {
-        // The conversation stays in the home the seat launched with (the stubbed one); the slot now names an empty one.
-        fs.cpSync(path.join(other, "projects"), path.join(home, "projects"), { recursive: true });
-        db.prepare("UPDATE nodes SET account_home = ? WHERE id = ?").run(path.join(other, "new-slot"), nodeId);
-      }],
-      ["a runtime home recorded since its launch", (nodeId: string, other: string) =>
-        db.prepare(`INSERT INTO seat_runtime_home_records (operation_id, node_id, runtime, revision, home, slot, previous_home,
-          previous_source, request_hash, reason, created_at) VALUES ('op-1', ?, 'claude-code', 1, ?, 'member_env', ?, 'native_default', 'h', 'moved', ?)`)
-          .run(nodeId, home, other, new Date().toISOString())],
-    ] as const)("keeps the resume for a seat with %s, whose conversation is in that other home", async (_case, arrange) => {
-      const { rigId, nodeIds, restore } = seedSeat({});
-      const other = fs.mkdtempSync(path.join(os.tmpdir(), "launch-4527-other-"));
-      try {
-        fs.mkdirSync(path.join(other, "projects", "-work"), { recursive: true });
-        fs.writeFileSync(path.join(other, "projects", "-work", "assigned-id.jsonl"), "{}\n");
-        arrange(nodeIds[0]!, other);
-        const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
-        expect(freshOf(restore)).toBeUndefined();
-        expect(result.warnings ?? []).not.toContain(note);
-        // Kept by the rule, not by a read that failed.
-        expect((result.warnings ?? []).filter(w => w.includes("couldn't read whether it ever started"))).toEqual([]);
-      } finally {
-        fs.rmSync(other, { recursive: true, force: true });
-      }
-    });
-
-    it.each([
-      ["no id is recorded", { assignedId: null }],
       ["it started once", { started: true }],
       ["no stop is on record (as a rig brought from another machine)", { stopped: false }],
-    ] as const)("keeps the resume when %s", async (_case, seat) => {
+    ] as const)("keeps today's launch when %s", async (_case, seat) => {
       const { rigId, restore } = seedSeat(seat);
-      const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
-      expect(freshOf(restore)).toBeUndefined();
-      expect(result.warnings ?? []).not.toContain(note);
+      await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
+      expect(optsOf(restore).freshOnMissingConversation).toBeUndefined();
     });
 
     it("launches as recorded and reports it when the start records can't be read, and still launches the next seat", async () => {
@@ -389,7 +325,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       }) as unknown as typeof db.prepare);
       const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver", "dev.guard"]);
       expect(restore).toHaveBeenCalledTimes(2);
-      expect([freshOf(restore, 0), freshOf(restore, 1)]).toEqual([undefined, undefined]);
+      expect([optsOf(restore, 0).freshOnMissingConversation, optsOf(restore, 1).freshOnMissingConversation]).toEqual([undefined, undefined]);
       expect(result.warnings).toContain("dev.driver: couldn't read whether it ever started (database disk image is malformed), so it's launched as recorded.");
     });
   });
