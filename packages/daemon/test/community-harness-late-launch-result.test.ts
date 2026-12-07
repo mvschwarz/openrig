@@ -94,6 +94,16 @@ describe("a community harness whose launch result arrives after the launch wait"
       expect(identity()).toEqual({ resume_type: "community:synth", resume_token: "chat-late", resume_provenance: "launcher" });
     });
 
+  it("keeps a token recorded while the refresh's session list was stale", async () => {
+    const report = await launch();
+    const stale = app.sessionRegistry.getLatestLiveSessions(rigId);
+    const sessionId = (db.prepare("SELECT id FROM sessions ORDER BY id DESC LIMIT 1").get() as { id: string }).id;
+    app.sessionRegistry.updateResumeToken(sessionId, "community:synth", "chat-hook", "hook");
+    report("chat-late");
+    await new ResumeMetadataRefresher({ sessionRegistry: app.sessionRegistry, tmuxAdapter: tmux }).refresh(stale, { fillNullOnly: true });
+    expect(identity()).toEqual({ resume_type: "community:synth", resume_token: "chat-hook", resume_provenance: "hook" });
+  });
+
   it("never takes a replaced agent's late record", async () => {
     const replaced = await launch();
     const current = await launch(true);

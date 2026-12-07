@@ -733,6 +733,19 @@ export class SessionRegistry {
     return true;
   }
 
+  /** #4551: a late launcher record, written only while the session still has no conversation, so a token recorded meanwhile
+   *  (a hook, say) is kept. */
+  fillLauncherReportedToken(sessionId: string, type: string, token: string): boolean {
+    if (typeof token !== "string" || token.trim().length === 0) return false;
+    return this.db
+      .prepare(
+        "UPDATE sessions SET resume_type = ?, resume_token = ?, resume_provenance = 'launcher', " +
+          "resume_last_verified = NULL, resume_last_probe_status = NULL, " +
+          `${CLEAR_ROTATION_ON_TOKEN_CHANGE} WHERE id = ? AND (resume_token IS NULL OR resume_token = '')`,
+      )
+      .run(type, token, token, token, sessionId).changes > 0;
+  }
+
   /** #4551: the result file of this session's community launch whose launcher hadn't reported within the launch wait. */
   recordLaunchResultFile(sessionId: string, file: string): void {
     if (sessionLaunchResultFileSelect(this.db, "sessions") === "NULL") return;

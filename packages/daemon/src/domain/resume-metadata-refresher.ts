@@ -176,7 +176,7 @@ export class ResumeMetadataRefresher {
         // session's own launch attempt is read, through the same checks, and only into an empty token.
         const file = session.resumeToken ? null : this.sessionRegistry.getLaunchResultFile(session.sessionId);
         const read = file ? readLaunchResult(launchAttemptAt(file), harness) : undefined;
-        if (read?.ok) this.sessionRegistry.recordLauncherReportedToken(session.sessionId, `community:${harness}`, read.nativeRef);
+        if (read?.ok) this.sessionRegistry.fillLauncherReportedToken(session.sessionId, `community:${harness}`, read.nativeRef);
         continue;
       }
       if (session.runtime === "codex") {
