@@ -223,10 +223,10 @@ async function activateLegacyScrubbedRow(method: LegacyActivationMethod) {
     destinationSession: surviving.destinationSession, body: "unrelated live work", nudge: false,
   };
   const local = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
-  const post = (input: typeof retryInput, relay?: string) => app.request("/api/queue/create", {
+  const post = (input: typeof retryInput, relay?: string, extraHeaders: Record<string, string> = {}) => app.request("/api/queue/create", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-OpenRig-Session": input.sourceSession,
-      ...(relay ? { "X-OpenRig-Relay": relay, "X-OpenRig-Provenance": "transport:v1" } : {}) },
+      ...(relay ? { "X-OpenRig-Relay": relay, "X-OpenRig-Provenance": "transport:v1" } : {}), ...extraHeaders },
     body: JSON.stringify(input),
   }, relay ? undefined : local);
   const queueIds = () => destination.prepare("SELECT qitem_id FROM queue_items ORDER BY qitem_id").pluck().all();
@@ -380,9 +380,61 @@ it.each(legacyMethods.flatMap(method => [null, LOCAL_CREATE_ORIGIN_DIGEST].map(d
   },
 );
 
-it.each(legacyMethods)("refuses a third sender when the recorded holder and marker origin match after %s", async (method) => {
-  const { retryInput, post, writes } = await activateLegacyScrubbedRow(method);
+it.each(legacyMethods)("delivers distinct work from a third sender when the recorded holder and marker origin match after %s", async (method) => {
+  const { repo, surviving, retryInput, post, queueIds } = await activateLegacyScrubbedRow(method);
   recordItemOrigin(destination, retryInput.qitemId, "staged-sender", null);
+
+  setSelfHostId("target");
+  try {
+    const distinctInput = { ...retryInput, sourceSession: "a@old@third-sender", body: "distinct work" };
+    const distinct = await post(distinctInput, "third-sender");
+    expect.soft(distinct.status).toBe(201);
+    expect.soft(distinct.headers.get("X-OpenRig-Queue-Created")).toBe("1");
+    const distinctRow = await distinct.json();
+    expect.soft(distinctRow).toMatchObject({ body: "distinct work" });
+    expect.soft(distinctRow.qitemId).not.toBe("qitem-live");
+    const duplicate = await post(distinctInput, "third-sender");
+    expect.soft(duplicate.status).toBe(201);
+    expect.soft(duplicate.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+    expect.soft(await duplicate.json()).toMatchObject({ qitemId: distinctRow.qitemId, body: "distinct work" });
+    expect.soft(repo.getById("qitem-live")).toEqual(surviving);
+    expect.soft(queueIds()).toHaveLength(2);
+  } finally {
+    setSelfHostId(null);
+  }
+});
+
+// The sender must differ from the recorded holder and from the marker origin, and be known. Each refusal leaves the work state equal.
+it.each(legacyMethods.flatMap(method => [
+  { method, name: "names the recorded holder and marker origin", holder: "staged-sender", relay: "staged-sender" },
+  { method, name: "names the marker origin while another host holds the row", holder: "row-sender", relay: "staged-sender" },
+  { method, name: "names the holder while the marker origin differs", holder: "row-sender", relay: "row-sender" },
+  { method, name: "is unknown while the holder and marker origin match", holder: "staged-sender", relay: null },
+]))(
+  "refuses a sender that $name after $method",
+  async ({ method, holder, relay }) => {
+    const { retryInput, post, writes } = await activateLegacyScrubbedRow(method);
+    recordItemOrigin(destination, retryInput.qitemId, holder, null);
+    const before = writes();
+
+    setSelfHostId("target");
+    try {
+      const response = relay
+        ? await post({ ...retryInput, sourceSession: `a@old@${relay}` }, relay)
+        : await post({ ...retryInput, sourceSession: "a@old@third-sender" }, "third-sender", { "X-OpenRig-Origin-Unknown": "true" });
+      expect.soft(response.status).toBe(409);
+      expect.soft(await response.json()).toMatchObject({ error: "qitem_erased" });
+      expect.soft(writes()).toEqual(before);
+    } finally {
+      setSelfHostId(null);
+    }
+  },
+);
+
+it.each(legacyMethods)("refuses a third sender when the marker origin is not recorded after %s", async (method) => {
+  const { retryInput, post, writes } = await activateLegacyScrubbedRow(method);
+  recordItemOrigin(destination, retryInput.qitemId, "row-sender", null);
+  destination.prepare("UPDATE queue_erased_ids SET origin_host_id = NULL WHERE qitem_id = ?").run(retryInput.qitemId);
   const before = writes();
 
   setSelfHostId("target");

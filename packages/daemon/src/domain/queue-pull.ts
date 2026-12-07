@@ -595,8 +595,9 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
       && !db.prepare("SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ?").get(qitemId);
     if (provenLocalRetry) return { kind: "retry-scrubbed-local" };
 
+    // The holder and the marker origin may name the same host: the sender only has to differ from both.
     const provenDistinct = !sender.keepsId && S !== null && holderHere !== null && marker.origin !== null
-      && S !== holderHere && S !== marker.origin && holderHere !== marker.origin;
+      && S !== holderHere && S !== marker.origin;
     if (!provenDistinct) return erasedDuplicateRefusal(qitemId, qitemId);
     // Proven distinct work uses the ordinary receipt path. A retry of that delivery keeps its id.
   }
