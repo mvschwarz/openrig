@@ -39,7 +39,7 @@ export const failing = (report: Report) => report.results.filter((r) => r.status
 export function scaledClock(factor = 4): { args: string[]; env: NodeJS.ProcessEnv } {
   return {
     args: ["--pass-env", "NODE_OPTIONS", "--pass-env", "OPENRIG_TEST_CLOCK_SCALE", "--pass-env", "OPENRIG_TEST_CLOCK_EPOCH"],
-    env: { ...process.env, NODE_OPTIONS: `--require=${SCALED_CLOCK}`, OPENRIG_TEST_CLOCK_SCALE: String(factor), OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()) },
+    env: { ...process.env, NODE_OPTIONS: `--require "${SCALED_CLOCK}"`, OPENRIG_TEST_CLOCK_SCALE: String(factor), OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()) },
   };
 }
 
