@@ -940,8 +940,9 @@ export class StartupOrchestrator {
             && !!launchResumeToken && !input.firstInputPassed && launchResult.recovery === "retry_fresh"
             ? input.freshOnMissingConversation?.() : undefined;
           if (freshStart) {
+            // A fresh start, never a restore: its actions run in the fresh-start context, non-idempotent ones included.
             const fresh = await this.startNodeWithWarnings({ ...input, ...freshStart, resumeToken: undefined, resumeType: undefined,
-              preserveStartupContext: false, freshOnMissingConversation: undefined }, warnings, scan);
+              isRestore: false, preserveStartupContext: false, freshOnMissingConversation: undefined }, warnings, scan);
             return fresh.ok ? { ...fresh, freshAfterMissingConversation: true as const } : fresh;
           }
           const shouldRetryFresh =

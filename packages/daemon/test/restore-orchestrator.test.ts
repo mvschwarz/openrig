@@ -5398,6 +5398,74 @@ describe("RestoreOrchestrator", () => {
     expect(vi.mocked(tmux.sendText).mock.calls.map((call) => call[1])).toContain("the seat's role text");
   });
 
+  // #4527 (thread AqoHf): a never-started seat with a resume token but no saved startup context. Its resume's plan is an
+  // empty stand-in, not the seat's fresh-start context, so a missing conversation isn't answered with an empty fresh start:
+  // it stays the resume's failure, and the seat waits for a decision.
+  it("a never-started seat with no saved startup context isn't started fresh from an empty plan", async () => {
+    const rig = rigRepo.createRig("test-rig");
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-claude-never-noctx", rig.id, "Dev");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", podId: "pod-claude-never-noctx" });
+    const session = sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", "assigned-claude-id", "scrape");
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+    expect(recordStopBeforeStart(db, node.id, "held at the trust prompt", "operator")).not.toBeNull();
+
+    const launchHarness = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-claude-id", resumeType: "claude_id" });
+    const mockAdapter = { runtime: "claude-code", listInstalled: vi.fn(async () => []), project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), checkReady: vi.fn(async () => ({ ready: true })), launchHarness };
+    const result = await createOrchestrator().launchSingleNode(rig.id, node.logicalId, { snapshotId: snap.id, adapters: { "claude-code": mockAdapter } });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(launchHarness).toHaveBeenCalledOnce();
+    const nodeResult = result.launched!.find((n) => n.nodeId === node.id)!;
+    expect(nodeResult.status).toBe("awaiting-decision");
+    expect(result.warnings).toContain("dev.impl's runtime found no conversation to resume, and it wasn't started fresh: it has no saved startup context to start from.");
+    expect(result.warnings).not.toContain("dev.impl was stopped before it ever started, and its runtime found no conversation to resume, so it was started fresh.");
+  });
+
+  // #4527 (thread A0rfC): the fresh start decides where its guidance goes as a fresh launch does. A saved null is asked
+  // again, so a runtime that takes guidance at launch (Codex's launch instructions) isn't sent to the repository file;
+  // a saved file name stays.
+  it.each([
+    ["a saved null is decided again", null, true],
+    ["a saved file name is kept", "CLAUDE.md", false],
+  ] as const)("the fresh start of a never-started seat decides its guidance place as a fresh launch does: %s", async (_label, saved, askedFresh) => {
+    const rig = rigRepo.createRig("test-rig");
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-claude-never-guide", rig.id, "Dev");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", podId: "pod-claude-never-guide" });
+    const session = sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", "assigned-claude-id", "scrape");
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime, guidance_file) VALUES (?, '[]', '[]', '[]', 'claude-code', ?)")
+      .run(node.id, saved);
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+    expect(recordStopBeforeStart(db, node.id, "held at the trust prompt", "operator")).not.toBeNull();
+
+    const launchHarness = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-claude-id", resumeType: "claude_id" });
+    const guidanceFileFor = vi.fn((_binding: unknown, _opts: { resuming: boolean; resumingConversation?: boolean }) => ({ file: null, launchInstructions: true }));
+    const mockAdapter = { runtime: "claude-code", listInstalled: vi.fn(async () => []), project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), checkReady: vi.fn(async () => ({ ready: true })), launchHarness, guidanceFileFor };
+    const result = await createOrchestrator().launchSingleNode(rig.id, node.logicalId, { snapshotId: snap.id, adapters: { "claude-code": mockAdapter } });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(launchHarness).toHaveBeenCalledTimes(2);
+    expect(result.launched!.find((n) => n.nodeId === node.id)!.status).toBe("fresh-primed");
+    const freshAsks = guidanceFileFor.mock.calls.filter((call) => call[1].resuming === false);
+    expect(freshAsks).toHaveLength(askedFresh ? 1 : 0);
+    if (askedFresh) expect((freshAsks[0]![0] as { guidanceFile?: string | null }).guidanceFile).toBeUndefined();
+  });
+
   // The blank attempt's terminal stop isn't confirmed (tmux refused, or the call threw): the session may still be running,
   // so its session record and binding are left as they are and the seat needs attention, not "no session is running".
   it.each([

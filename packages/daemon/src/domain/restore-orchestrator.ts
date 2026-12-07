@@ -3250,8 +3250,14 @@ export class RestoreOrchestrator {
               // #4527: a seat that never started resumes as usual, and starts fresh only on its runtime's own report that the
               // conversation doesn't exist, wherever the runtime looked for it. That fresh start gets the seat's fresh-start
               // context, as a fresh launch of it has: the saved plan, files and actions this resume replays none of, and the
-              // binding without the guidance only a resumed launch carries.
+              // binding without the guidance only a resumed launch carries, its guidance place decided again unless it names a file.
               ...(isPodAware && resumeRequested && opts?.freshOnMissingConversation ? { freshOnMissingConversation: () => {
+                // With no saved startup context, the plan here is only the resume's empty stand-in, not the seat's fresh-start
+                // context, so nothing starts fresh from it: the missing conversation stays this resume's failure.
+                if (!startupCtx) {
+                  warnings?.push(`${node.logicalId}'s runtime found no conversation to resume, and it wasn't started fresh: it has no saved startup context to start from.`);
+                  return null;
+                }
                 const fresh = startupInputs(false, false);
                 if (!fresh.ok) {
                   warnings?.push(`${node.logicalId}'s runtime found no conversation to resume, and it wasn't started fresh: its required startup files are missing (${fresh.missingRequired.map((f) => f.path).join(", ")}).`);
@@ -3259,6 +3265,9 @@ export class RestoreOrchestrator {
                 }
                 const freshBinding: Partial<typeof binding> = { ...binding };
                 delete freshBinding.guidanceLaunchInstructions;
+                // A saved null (the repository file, or an older snapshot's no record) is decided again, as a fresh launch
+                // decides it, so a runtime that takes guidance at launch is asked; a named file is kept.
+                if (freshBinding.guidanceFile === null) delete freshBinding.guidanceFile;
                 return { binding: freshBinding as import("./runtime-adapter.js").NodeBinding, plan: fresh.plan, resolvedStartupFiles: fresh.filteredFiles,
                   startupActions: fresh.sourceActions, ...(fresh.replaySkip ? { replaySkip: fresh.replaySkip } : {}), refreshClaudeFragments: true };
               } } : {}),

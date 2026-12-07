@@ -2981,6 +2981,26 @@ describe("StartupOrchestrator", () => {
       expect((result.warnings ?? []).filter(w => w.includes("earlier-session recap"))).toEqual([]);
     });
 
+    // Thread AqoHq: the fresh start runs in the fresh-start context, not the restore it began as, so an action that applies
+    // only to a fresh start, or isn't idempotent, still runs.
+    it("runs the fresh start as a fresh start: fresh-only and non-idempotent actions run", async () => {
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValue({ ok: true });
+      launch.mockResolvedValueOnce(missing);
+      const result = await createOrchestrator().startNode(makeInput(seed, {
+        isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }),
+        freshOnMissingConversation: () => ({ ...freshInputs(), startupActions: [
+          makeAction({ type: "send_text", value: "fresh-only text", appliesOn: ["fresh_start"] }),
+          makeAction({ type: "send_text", value: "once-only text", idempotent: false }),
+        ] }),
+      }));
+      expect(result).toMatchObject({ ok: true, freshAfterMissingConversation: true });
+      const sent = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
+      expect(sent).toContain("fresh-only text");
+      expect(sent).toContain("once-only text");
+    });
+
     it("resumes when the runtime finds the conversation, in whatever home it keeps it (a launch wrapper's, say), replaying nothing", async () => {
       // A managed Claude resume that worked returns the identity it resumed.
       const { result, launch, freshOnMissingConversation } = await start({ ok: true, resumeToken: "assigned-id", resumeType: "claude_id" }, true);
