@@ -3259,6 +3259,9 @@ Examples:
         if ("error" in target) return emitHostResolutionError(target, useJson);
         const params = seatScope(target.remote !== undefined);
         if (!params) return;
+        if (opts.mine && !opts.owned && !params.has("as")) {
+          console.error("Warning: --mine could not identify a seat: neither OPENRIG_SESSION_NAME nor RIGGED_SESSION_NAME is set, so this page is not filtered by caller identity. Set one to a canonical seat@rig address, or use --source <session> or --destination <session>.");
+        }
         const res = await target.client.get<unknown>(`/api/queue/list?${params.toString()}`, target.options);
         if (res.status < 400 && tags.length > 0 && Array.isArray(res.data)) {
           const ignored = res.data.some((value) => {
