@@ -42,17 +42,19 @@ export async function checkClaudeSeat(input: ProviderPrecheckInput, seat: Claude
     ? `the CLAUDE_CODE_OAUTH_TOKEN from ${found.instead.map((c) => `${c.source} (${c.remedy})`).join("; ")}` : null;
   const claude: ClaudeSwitchView = { ...(ref?.kind ? { credentialKind: ref.kind } : {}), label: ref?.label ?? STORED_LOGIN, tokenFile: ref?.tokenFile ?? null, checked: found.checked, notChecked: found.notChecked,
     ...(instead ? { instead } : {}) };
-  // A running seat is relaunched in its own pane, whose tmux session the relaunch reads for the seat's identity before it
-  // stages the token step. The takeover doesn't change that session, so a missing or other seat's identity can be seen now,
-  // before the seat's process is ended. It's what this read found, reported only: the switch goes ahead, and the launch
-  // checks again and reports what its token step did. A session that couldn't be read now is said too, so it doesn't read as fine.
-  if (seat.running && ref && ref.kind !== "api-key" && tokenStepProblem) {
-    const read = await tokenStepProblem(input.seat, seat.nodeId);
-    if (read) claude.warnings = ["problem" in read ? claudeSeatTokenStepForecastNotice(ref, read.problem) : claudeSeatTokenStepUncheckedNotice(ref)];
-  }
+  // Refused first: a switch that relaunches nothing has nothing to forecast, so it reads nothing.
   if (found.conflicts.length) {
     return refuse("credential_outranks_token", "Claude Code would use these instead, so nothing changed: "
       + `${found.conflicts.map((c) => `${c.name} (${c.source}; ${c.remedy})`).join("; ")}.`, claude);
+  }
+  // A running seat is relaunched in its own pane. Its classic launch reads that pane's tmux session for the seat's identity
+  // before it stages the token step; the takeover doesn't change that session, so a missing or other seat's identity can be
+  // seen now, before the seat's process is ended. It's what this read found, reported only: the switch goes ahead, and the
+  // launch checks again and reports what its token step did. A session that couldn't be read now is said too, so it doesn't
+  // read as fine. `tokenStepProblem` says nothing for a relaunch that takes the managed launch, which doesn't read it.
+  if (seat.running && ref && ref.kind !== "api-key" && tokenStepProblem) {
+    const read = await tokenStepProblem(input.seat, seat.nodeId);
+    if (read) claude.warnings = ["problem" in read ? claudeSeatTokenStepForecastNotice(ref, read.problem) : claudeSeatTokenStepUncheckedNotice(ref)];
   }
   if (seat.pristine) return { ok: true, verdict: { safe: true, claude }, ref, instead };
   if (!seat.running && nextLaunch) {

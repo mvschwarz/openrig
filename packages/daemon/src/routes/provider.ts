@@ -17,6 +17,8 @@ import { resolveActiveSnapshotSession } from "../domain/active-occupant.js";
 import { followCurrentSeatSession } from "../domain/rehydrate-eligibility.js";
 import { readClaudeSeatTokenRef } from "../domain/claude-seat-token.js";
 import { claudeTokenStepSessionProblem } from "../domain/seat-launch-environment.js";
+import { NativePermissionStore } from "../domain/native-permission-store.js";
+import type { NodeBinding } from "../domain/runtime-adapter.js";
 import type { EventBus } from "../domain/event-bus.js";
 import { processArgv, verifyClaudePaneRuntime, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { emittedEffortFromArgv, readSeatEffort, type LaunchEffortSelection } from "../domain/seat-effort.js";
@@ -202,11 +204,23 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
       return guard ? guard.lifecycle([nodeId], fn) : fn();
     },
     tokenStepProblem: async (seat, nodeId) => {
+      // Only the classic launch reads the tmux session's identity before it stages the token step. A relaunch whose binding
+      // carries a Claude permission mode takes the managed launch, which stages the step from the seat's recorded binding
+      // and doesn't read the session, so there's nothing to forecast for it. The binding is built as the relaunch builds it:
+      // restore's posture for the seat, then the seat's permission choice (StartupOrchestrator's apply). A choice that can't
+      // be read leaves it to the relaunch, as an unreadable session does.
+      const row = rigRepo.db.prepare("SELECT n.rig_id, b.tmux_session FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.id = ?")
+        .get(nodeId) as { rig_id: string; tmux_session: string | null } | undefined;
+      const restore = c.get("restoreOrchestrator" as never) as Pick<RestoreOrchestrator, "resolveRestorePosture"> | undefined;
+      try {
+        const launchPosture = row && restore?.resolveRestorePosture ? restore.resolveRestorePosture(nodeId, row.rig_id) : undefined;
+        const planned = new NativePermissionStore(rigRepo.db).apply({ nodeId, ...(launchPosture ? { launchPosture } : {}) } as NodeBinding, "claude-code");
+        if (planned.permissionMode !== undefined) return null;
+      } catch { return { unchecked: true }; }
       // No tmux adapter reads as unchecked: the relaunch's own launch decides.
       const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
       // The session the relaunch's launch reads: the seat's bound one, which is its own name.
-      const bound = rigRepo.db.prepare("SELECT tmux_session FROM bindings WHERE node_id = ?").get(nodeId) as { tmux_session: string | null } | undefined;
-      return claudeTokenStepSessionProblem(tmux, bound?.tmux_session ?? seat, nodeId);
+      return claudeTokenStepSessionProblem(tmux, row?.tmux_session ?? seat, nodeId);
     },
     relaunchInPane: async (rigId, logicalId, snapshotId, relaunchOpts) => {
       const restore = c.get("restoreOrchestrator" as never) as RestoreOrchestrator | undefined;

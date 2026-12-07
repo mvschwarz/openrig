@@ -465,6 +465,23 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
   // change it, so what a read finds can be said before the seat's process is ended. It's said, and the switch still goes ahead.
   const NO_IDENTITY = "the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset), so the pane wasn't proven to be this seat's";
 
+  // #4583: a refusal on credential precedence relaunches nothing, so it reads nothing; an admitted running subscription
+  // switch reads the session once.
+  it("a precedence refusal reads no session, at precheck and at the switch; an admitted one reads it once", async () => {
+    const conflicts = [{ name: "ANTHROPIC_API_KEY", source: "the daemon's environment", remedy: "remove it from the daemon's allowlist" }];
+    const file = tokenFile();
+    const pre = harness({ precedence: { ...CLEAR, conflicts }, tokenStepProblem: NO_IDENTITY });
+    expect(await pre.svc.precheck({ seat: SEAT, toAccount: "work", tokenFile: file }, pre.seatRestart, pre.claudeSeat))
+      .toMatchObject({ safe: false });
+    const sw = harness({ precedence: { ...CLEAR, conflicts }, tokenStepProblem: NO_IDENTITY });
+    expect(await sw.svc.switchAccount({ ...to("work", file), forceUnsafe: true }, sw.seatRestart, sw.claudeSeat))
+      .toMatchObject({ outcome: "failed_safely", reasons: ["credential_outranks_token"] });
+    for (const h of [pre, sw]) expect(h.calls.filter((call) => call.startsWith("token step"))).toEqual([]);
+    const admitted = harness({ tokenStepProblem: NO_IDENTITY });
+    await admitted.svc.precheck({ seat: SEAT, toAccount: "work", tokenFile: file }, admitted.seatRestart, admitted.claudeSeat);
+    expect(admitted.calls.filter((call) => call.startsWith("token step"))).toEqual([`token step ${SEAT} node-a`]);
+  });
+
   it("precheck says a running seat's pane session can't take the token step, before anything is touched, and stays safe", async () => {
     const h = harness({ tokenStepProblem: NO_IDENTITY });
     const file = tokenFile();
