@@ -303,7 +303,7 @@ export class ClaudeInPlaceRestart {
     if (!input.fingerprint) {
       return { ok: false, code: "plan_required", plan: { ...report, message: "The plan a restart would run." },
         message: "A Claude seat's restart takes the fingerprint of the plan it was shown; nothing was stopped.",
-        guidance: "rig seat restart <seat> --keep-conversation shows this plan and passes its fingerprint." };
+        guidance: "rig seat restart <seat> --keep-conversation --reason <text> shows this plan and passes its fingerprint." };
     }
     if (report.fingerprint !== input.fingerprint) {
       return { ok: false, code: "plan_changed", plan: { ...report, message: "The plan now." },
