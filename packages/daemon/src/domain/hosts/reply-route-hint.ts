@@ -30,10 +30,11 @@ function commandReplyLines(sender: string): Array<{ line: string; command: Reply
 }
 
 /** The line for a message whose sending machine shows the sender this seat's conversation (Talk, `readsBack`): an answer
- *  here reaches them, so it says to answer here; the missing route and its setup come after, as a note. */
+ *  here reaches them, so it says to answer here; the missing route comes after, as a note. It names no setup: a machine
+ *  that dials home has no address here for `rig host add` to use. */
 function answerHereLine(command: ReplyCommand, sender: string, host: string): string {
   const unsent = command === "queue-create" ? `a queue create to ${sender}` : `rig send to ${sender}`;
-  return `↩ Answer here, in this conversation: the machine this came from (${host}) shows it to ${sender}. This machine has no reply route to ${host}, so ${unsent} can't be sent from here; a route isn't needed to answer (to add one later: rig host add).`;
+  return `↩ Answer here, in this conversation: the machine this came from (${host}) shows it to ${sender}. This machine has no reply route to ${host}, so ${unsent} can't be sent from here; a route isn't needed to answer.`;
 }
 
 function noRouteLine(command: ReplyCommand, sender: string, host: string): string {

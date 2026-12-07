@@ -79,7 +79,7 @@ describe("a message whose sending machine shows the sender this conversation (Ta
     const sent = envelope(PERSON);
     const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: MISSING, readsBack: true });
     expect(withoutLastLine(r.delivered)).toBe(withoutLastLine(sent));
-    expect(lastLine(r.delivered)).toBe(`↩ Answer here, in this conversation: the machine this came from (${HOME}) shows it to ${PERSON}. This machine has no reply route to ${HOME}, so a queue create to ${PERSON} can't be sent from here; a route isn't needed to answer (to add one later: rig host add).`);
+    expect(lastLine(r.delivered)).toBe(`↩ Answer here, in this conversation: the machine this came from (${HOME}) shows it to ${PERSON}. This machine has no reply route to ${HOME}, so a queue create to ${PERSON} can't be sent from here; a route isn't needed to answer.`);
     expect(r.exactText).toBe(MESSAGE);
   });
 
@@ -87,6 +87,13 @@ describe("a message whose sending machine shows the sender this conversation (Ta
     const r = await deliver({ sender: AGENT, text: envelope(AGENT), exactText: MESSAGE, reg: MISSING, readsBack: true });
     expect(lastLine(r.delivered)).toContain(`↩ Answer here, in this conversation: the machine this came from (${HOME}) shows it to ${AGENT}.`);
     expect(lastLine(r.delivered)).toContain(`so rig send to ${AGENT} can't be sent from here`);
+  });
+
+  it("from a machine that dials home (a pull receiver here, no address), it names no setup that couldn't reach it", async () => {
+    const r = await deliver({ sender: AGENT, text: envelope(AGENT), exactText: MESSAGE, readsBack: true,
+      reg: registry({ hosts: [], pullReceivers: [{ id: "home", hostId: HOME, queue_delivery: "pull" }] }) });
+    expect(lastLine(r.delivered)).toBe(`↩ Answer here, in this conversation: the machine this came from (${HOME}) shows it to ${AGENT}. This machine has no reply route to ${HOME}, so rig send to ${AGENT} can't be sent from here; a route isn't needed to answer.`);
+    expect(lastLine(r.delivered)).not.toContain("rig host add");
   });
 
   it("keeps the line when a route home exists, or the route can't be read", async () => {
