@@ -138,6 +138,10 @@ export class DraftAwareDelivery {
       "invalid_wait_for_idle", "invalid_dangerously_interact", "dangerously_interact_requires_reason", "prompt_override_audit_unavailable",
       "transport_unavailable", "session_missing", "tmux_unavailable"].includes(result.reason ?? "");
     const noWrite = !result.ok && !inputWritten && preInputRefusal;
+    // A queue wake that is no longer applicable (its row closed or moved, or a handoff notice a scrub blanked) is the queue's to settle
+    // again, whichever way the attempt ended: refused at the write (draft_wake_superseded), or held first because the input was busy,
+    // which comes back before the write's own check. It takes no sender's place either way (#4419).
+    const obsoleteWake = noWrite && !!opts.queueWake && (result.reason === "draft_wake_superseded" || this.wakeApplicable?.(entries) === false);
     // A plain message from an agent or a person, held only for a draft in the input, is typed once the input is clear. A
     // queue wake has its own retry, and OpenRig's own senders (the daemon, a watchdog, a notice) their own schedules, so
     // neither is. It keeps its own outcome while the seat's held quota has room; at a full quota it takes its sender's
@@ -185,9 +189,9 @@ export class DraftAwareDelivery {
             this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?").run(JSON.stringify({ ...receipt, result }), id);
           }
           // Settled as held: only now does it take its sender's place (#2430); a delivered attempt never absorbs held ones. A queue wake
-          // refused as no longer applicable (draft_wake_superseded: a closed row, a scrubbed notice) takes no place: it neither absorbs the
-          // sender's other held messages nor is absorbed by them, since the queue settles it again on its own (#4419).
-          if (state === "retained" && result.reason !== "draft_wake_superseded") for (const id of receipt.ids) this.outbox.coalesceSettled(id, receipt.ids);
+          // that is no longer applicable (a closed row, a scrubbed notice) takes no place: it neither absorbs the sender's other held
+          // messages nor is absorbed by them, since the queue settles it again on its own (#4419).
+          if (state === "retained" && !obsoleteWake) for (const id of receipt.ids) this.outbox.coalesceSettled(id, receipt.ids);
         })();
       } catch { recorded = false; }
     }

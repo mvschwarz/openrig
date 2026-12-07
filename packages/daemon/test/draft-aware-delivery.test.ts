@@ -15,6 +15,7 @@ import { attachDraftHeldReoffer, createDraftHeldReoffer } from "../src/domain/dr
 import { HOOK_BRIDGE_LIVE_BOUND_MS, HookBridge } from "../src/domain/hook-bridge.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -1521,6 +1522,69 @@ describe("supported seat and queue integration", () => {
     expect(f.guarded.lookup(id)).toMatchObject({ state: "held", reason: "draft_wake_superseded" });
     expect(f.outbox.getById("held-earlier")).toMatchObject({ deliveryState: "retained", body: "earlier held request" });
     expect(f.outbox.coalescedInto(id)).toEqual([]);
+  });
+
+  describe("a queue wake that is no longer applicable when the input is busy or the write is refused", () => {
+    /** A handoff's notice to the seat's holder, staged by a repository with no transport so that nothing sends it yet. The row is canceled,
+     *  the notice is from orch@test, and an unrelated message from the same sender is held at the seat, older or newer than the notice. */
+    const stagedNotice = async (f: ReturnType<typeof fixture>, order: "unrelated-older" | "unrelated-newer") => {
+      const unrelated = () => f.outbox.retain({ outboxId: "held-unrelated", senderSession: "orch@test", destinationSession: "worker@test", body: "unrelated request" }, f.guard.target("worker@test"));
+      const staging = new QueueRepository(f.db, new EventBus(f.db), { loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+      staging.attachOutbox(f.outbox);
+      const item = await staging.create({ sourceSession: "orch@test", destinationSession: "worker@test", body: "carry the potato", nudge: false });
+      staging.update({ qitemId: item.qitemId, actorSession: "other@test", state: "canceled", transitionNote: "set to canceled" });
+      if (order === "unrelated-older") unrelated();
+      staging.recordKeptHandoff({ source: staging.getById(item.qitemId)!, fromSession: "orch@test", toSession: "flatseat", successorId: "qitem-successor-1", hostId: "vps-b", receiver: "", boundary: 0 });
+      if (order === "unrelated-newer") unrelated();
+      const [notice] = f.db.prepare("SELECT outbox_id AS id FROM outbox_entries WHERE outbox_id LIKE 'wake-intent-claim-overridden-%'").all() as Array<{ id: string }>;
+      expect(f.outbox.getById(notice!.id)).toMatchObject({ deliveryState: "pending" });
+      const scrub = () => eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: item.qitemId, action: "scrub" }] }, apply: true, nowIso: "2026-12-03T00:00:00.000Z" });
+      return { noticeId: notice!.id, qitemId: item.qitemId, scrub };
+    };
+
+    it.each(["unrelated-older", "unrelated-newer"] as const)("a scrubbed handoff notice meeting a busy input does not coalesce with the sender's other held message (%s)", async order => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const staged = await stagedNotice(f, order);
+      f.bodies.a = "a draft in progress";
+      let scrubbed = false;
+      // The scrub lands after the send claimed the notice and before the guard's answer: as the guard reads the composer.
+      const spy = vi.spyOn(f.tmux, "captureComposerSnapshot");
+      const read = spy.getMockImplementation()!;
+      spy.mockImplementation(async (...args) => {
+        const claimed = (f.db.prepare("SELECT delivery_state AS s FROM outbox_entries WHERE outbox_id = ?").get(staged.noticeId) as { s: string }).s === "sending";
+        if (claimed && !scrubbed) { scrubbed = true; await staged.scrub(); }
+        return read(...args);
+      });
+      await f.repo.drainPendingWakeIntents();
+      expect(scrubbed).toBe(true);
+      expect(f.writes).toEqual([]);
+      // The unrelated message is still held as it was, retired into nothing; the notice went back to be written again from its record.
+      expect(f.outbox.getById("held-unrelated")).toMatchObject({ deliveryState: "retained", body: "unrelated request" });
+      expect(f.outbox.coalescedInto("held-unrelated")).toEqual([]);
+      expect(f.outbox.coalescedInto(staged.noticeId)).toEqual([]);
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "pending" });
+      // The next pass, with the input clear, writes it from the record: the successor, and not the name the scrub removed.
+      f.bodies.a = "";
+      await f.repo.drainPendingWakeIntents();
+      expect(f.submissions).toHaveLength(1);
+      expect(f.submissions[0]).toContain("qitem-successor-1");
+      expect(f.submissions[0]).not.toContain("flatseat");
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "delivered" });
+      expect(f.outbox.getById("held-unrelated")).toMatchObject({ deliveryState: "retained", body: "unrelated request" });
+    });
+
+    it.each(["unrelated-older", "unrelated-newer"] as const)("a current handoff notice held for a busy input still coalesces with the sender's other held message, as any held wake does (%s)", async order => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const staged = await stagedNotice(f, order);
+      f.bodies.a = "a draft in progress";
+      await f.repo.drainPendingWakeIntents();
+      const newest = order === "unrelated-older" ? staged.noticeId : "held-unrelated";
+      const oldest = order === "unrelated-older" ? "held-unrelated" : staged.noticeId;
+      expect(f.outbox.getById(newest)).toMatchObject({ deliveryState: "retained" });
+      expect(f.outbox.getById(oldest)).toMatchObject({ deliveryState: "retired" });
+      expect(f.outbox.coalescedInto(newest)).toEqual([oldest]);
+    });
+
   });
 
   it.each([false, true])("coalesced wakes preserve every original ID and body (held: %s)", async held => {
