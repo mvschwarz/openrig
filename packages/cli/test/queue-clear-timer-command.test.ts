@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
@@ -19,17 +20,20 @@ import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../../daemon/src/domain/watchdog-jobs-repository.js";
 import { queueRoutes } from "../../daemon/src/routes/queue.js";
 
+// The listener takes an OS-assigned port so concurrent runs of this file cannot collide; the hoisted holder
+// lets the lifecycle mock read that port once it is known.
+const listener = vi.hoisted(() => ({ port: 0 }));
 vi.mock("../src/daemon-lifecycle.js", async () => ({
   ...await vi.importActual("../src/daemon-lifecycle.js"),
-  getDaemonStatus: vi.fn(async () => ({ state: "running", healthy: true, port: 42328 })),
-  getDaemonUrl: vi.fn(() => "http://127.0.0.1:42328"),
+  getDaemonStatus: vi.fn(async () => ({ state: "running", healthy: true, port: listener.port })),
+  getDaemonUrl: vi.fn(() => `http://127.0.0.1:${listener.port}`),
 }));
 const OWNER = "timer-owner@fixture";
 let activeRepo: QueueRepository;
 let activeBus: EventBus;
 let afterRead: (() => void) | undefined;
 let server: ReturnType<typeof serve>;
-// Keep one listener for the file: closing and reopening the same reserved port between cases leaves fetch's
+// Keep one listener for the file: closing and reopening a listener between cases leaves fetch's
 // keepalive pool pointing at the previous server. Every case still gets its own database and domain objects.
 beforeAll(async () => {
   const app = new Hono<any>();
@@ -39,8 +43,9 @@ beforeAll(async () => {
   });
   app.get("/healthz", c => c.json({ status: "ok", pid: process.pid }));
   app.route("/api/queue", queueRoutes());
-  server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 42328 });
+  server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
   await new Promise<void>((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
+  listener.port = (server.address() as AddressInfo).port;
 });
 afterAll(async () => {
   server.closeAllConnections();
@@ -65,7 +70,7 @@ const command = async (id: string, client: unknown, json = true) => {
 async function builtCommand(id: string): Promise<{ code: number; output: string }> {
   const home = await mkdtemp(join(tmpdir(), "clear-timer-cli-"));
   try {
-    await writeFile(join(home, "daemon.json"), JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: 42328,
+    await writeFile(join(home, "daemon.json"), JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: listener.port,
       db: join(home, "openrig.sqlite"), startedAt: new Date().toISOString() }));
     const env = { ...process.env, OPENRIG_HOME: home, OPENRIG_SESSION_NAME: OWNER };
     for (const name of ["TMUX", "TMUX_PANE", "OPENRIG_URL", "RIGGED_URL", "OPENRIG_DB", "RIGGED_DB", "OPENRIG_DAEMON_BEARER"]) delete env[name];
@@ -140,7 +145,7 @@ describe("clear-timer command and HTTP contract", () => {
         wakeAfterSeconds: 900, wakeMaxSeconds: 3600, transitionNote: "continuation: newer wait" });
     };
     try {
-      const client = new DaemonClient("http://127.0.0.1:42328", { sessionName: OWNER });
+      const client = new DaemonClient(`http://127.0.0.1:${listener.port}`, { sessionName: OWNER });
       if (phase === "retirement-error") vi.spyOn(WatchdogJobsRepository.prototype, "markTerminal").mockImplementation(() => { throw new Error("injected retirement failure"); });
       const result = phase === "armed" ? await builtCommand(qitemId) : await command(qitemId, client);
       if (phase === "retirement-error") {

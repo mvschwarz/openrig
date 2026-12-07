@@ -3,7 +3,7 @@
 // `rig watchdog list` and `status` with its code and field, and the other jobs keep running. Evaluating it again cost a
 // full evaluation on every pass while the spec stayed the same (2,357 such jobs kept a daemon's main thread busy); now a
 // pass leaves it out until its spec changes. Any other error is still retried on each pass.
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -13,6 +13,8 @@ import { WatchdogPolicyEngine, parseWatchdogSpec } from "../src/domain/watchdog-
 import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
 import { updateWatchdogJob } from "../src/domain/watchdog-job-update.js";
 import { watchdogRoutes } from "../src/routes/watchdog.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("a watchdog job whose stored spec can't be used", () => {
@@ -24,6 +26,8 @@ describe("a watchdog job whose stored spec can't be used", () => {
   let errors: unknown[];
   let parsed: string[];
   let clock: number;
+  // Runs inside an evaluation, as it parses its job's spec: work done "during an earlier job's evaluation".
+  let onParse: ((specYaml: string) => void) | undefined;
 
   beforeEach(() => {
     db = createAllMigrationsTestDb();
@@ -34,6 +38,7 @@ describe("a watchdog job whose stored spec can't be used", () => {
     errors = [];
     parsed = [];
     clock = Date.now();
+    onParse = undefined;
   });
   afterEach(() => db.close());
 
@@ -45,12 +50,17 @@ describe("a watchdog job whose stored spec can't be used", () => {
   const store = (jobId: string, specYaml: string) =>
     db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?").run(specYaml, jobId);
 
-  function setup() {
+  // With a queue, the engine reads park timers through it as the daemon does (startup.ts).
+  function setup(queue?: QueueRepository) {
     const engine = new WatchdogPolicyEngine({
       jobsRepo, historyLog: log, eventBus: bus, now: () => new Date(clock),
       deliver: async (req) => { deliveries.push(req); return { status: "ok" }; },
       // Each evaluation parses its job's spec first, so the specs parsed are the evaluations made.
-      parseSpec: (specYaml) => { parsed.push(specYaml); return parseWatchdogSpec(specYaml); },
+      parseSpec: (specYaml) => { parsed.push(specYaml); onParse?.(specYaml); return parseWatchdogSpec(specYaml); },
+      ...(queue ? {
+        resolvePreDeliveryTerminalReason: ({ jobId }: { jobId: string }) => queue.resolveWatchdogPreDeliveryTerminalReason(jobId),
+        resolveQueueWait: (input: { jobId: string }) => queue.evaluateWaitReminder(input),
+      } : {}),
     });
     const scheduler = new WatchdogScheduler({ jobsRepo, policyEngine: engine, now: () => new Date(clock),
       onTickError: (err) => errors.push(err) });
@@ -69,7 +79,7 @@ describe("a watchdog job whose stored spec can't be used", () => {
     const listed = async () => (await (await app.request("/api/watchdog/list")).json()) as Array<Record<string, unknown>>;
     const status = async (jobId: string) =>
       (await (await app.request(`/api/watchdog/${jobId}/status`)).json()) as Record<string, unknown>;
-    return { passes, listed, status };
+    return { passes, listed, status, engine };
   }
   const reaching = (target: string) => deliveries.filter((d) => d.targetSession === target).length;
 
@@ -194,6 +204,156 @@ describe("a watchdog job whose stored spec can't be used", () => {
     await passes(1);
     expect(reaching("bad@rig")).toBe(1);
     expect((await listed()).find((j) => j.jobId === bad.jobId)).not.toHaveProperty("invalid");
+  });
+
+  it("a park timer its policy refuses is still retired once its row is transferred to another host, as its evaluation retired it", async () => {
+    const queue = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    queue.attachOutbox(new OutboxHandler(db));
+    queue.attachWatchdogJobsRepository(jobsRepo);
+    const row = await queue.create({ sourceSession: "orch@rig", destinationSession: "owner@rig", body: "work", nudge: false });
+    await queue.update({ qitemId: row.qitemId, actorSession: "owner@rig", state: "blocked", blockedOn: "external:cooldown",
+      wakeAfterSeconds: 60 });
+    const timer = (db.prepare("SELECT wake_ref FROM queue_transition_wakes WHERE qitem_id = ? AND wake_kind = 'timer'")
+      .get(row.qitemId) as { wake_ref: string }).wake_ref;
+    // An empty message, as an older version or a hand edit leaves it (a park refuses one today): the reminder policy refuses it.
+    const emptyMessage = "target: { session: owner@rig }\nmessage: \"\"\n";
+    store(timer, emptyMessage);
+    const { passes, status } = setup(queue);
+
+    await passes(2);
+    expect((await status(timer)).invalid).toMatchObject({ code: "policy_spec_invalid", field: "message", count: 2 });
+    expect(jobsRepo.getById(timer)?.state).toBe("active");
+
+    // Transferred to another host: the row keeps its state and its wait here, and its timer wakes no one.
+    db.prepare(`INSERT INTO queue_transfer_ledger (record_id, side, kind, transfer_id, archive_digest, origin_host_id,
+      origin_minted_at, destination_host_id, authorization_digest, mapping_digest, actor, recorded_at)
+      VALUES ('rel-work', 'origin', 'relinquished', 'xfer-1', 'digest', 'origin', 'minted', 'target', 'auth', 'map', 'operator', '1')`).run();
+    db.prepare(`INSERT INTO queue_transfer_relinquished (qitem_id, record_id, archive_digest, destination_host_id, source_state)
+      VALUES (?, 'rel-work', 'digest', 'target', 'blocked')`).run(row.qitemId);
+    await passes(1);
+
+    expect(jobsRepo.getById(timer)).toMatchObject({ state: "terminal", terminalReason: "park_timer_target_terminal" });
+    expect(log.listForJob(timer, 5)[0]).toMatchObject({ outcome: "terminal", skipReason: "park_timer_target_terminal" });
+    expect((await status(timer)).invalid).toBeUndefined();
+    // Retired without being evaluated again: its spec was parsed only on the pass that found the problem.
+    expect(parsed.filter((s) => s === emptyMessage)).toHaveLength(1);
+    expect(reaching("owner@rig")).toBe(0);
+    expect(errors).toHaveLength(1);
+  });
+
+  it("a failure reading whether a passed-over job is still needed is reported for that job, and the pass goes on", async () => {
+    const queue = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    const bad = register("bad@rig");
+    store(bad.jobId, "target: { session: bad@rig }\nmessage: \"\"\n");
+    const good = register("good@rig");
+    // The passed-over job comes first in the pass, so the job after it shows whether the pass went on.
+    db.prepare("UPDATE watchdog_jobs SET registered_at = ? WHERE job_id = ?").run("2026-01-01T00:00:00.000Z", bad.jobId);
+    db.prepare("UPDATE watchdog_jobs SET registered_at = ? WHERE job_id = ?").run("2026-01-02T00:00:00.000Z", good.jobId);
+    const fault = new Error("queue read failed");
+    let failing = false;
+    const read = queue.resolveWatchdogPreDeliveryTerminalReason.bind(queue);
+    vi.spyOn(queue, "resolveWatchdogPreDeliveryTerminalReason").mockImplementation((jobId) => {
+      if (failing && jobId === bad.jobId) throw fault;
+      return read(jobId);
+    });
+    const { passes, engine } = setup(queue);
+    const heldFlushes = vi.spyOn(engine, "deliverHeldReminders");
+
+    await passes(1);
+    expect(reaching("good@rig")).toBe(1);
+    expect(errors).toHaveLength(1);
+
+    failing = true;
+    await passes(1);
+
+    // The pass didn't reject: the failure was reported for the bad job, the next job delivered, and held reminders went.
+    expect(errors).toHaveLength(2);
+    expect(errors[1]).toBe(fault);
+    expect(reaching("good@rig")).toBe(2);
+    expect(heldFlushes).toHaveBeenCalledTimes(2);
+    expect(jobsRepo.getById(bad.jobId)?.state).toBe("active");
+  });
+
+  // A parked row's timer, its message emptied the way an older version or a hand edit leaves it, so its policy refuses it.
+  async function emptyMessageParkTimer(queue: QueueRepository, owner: string) {
+    const row = await queue.create({ sourceSession: "orch@rig", destinationSession: owner, body: "work", nudge: false });
+    await queue.update({ qitemId: row.qitemId, actorSession: owner, state: "blocked", blockedOn: "external:cooldown", wakeAfterSeconds: 60 });
+    const timer = (db.prepare("SELECT wake_ref FROM queue_transition_wakes WHERE qitem_id = ? AND wake_kind = 'timer'")
+      .get(row.qitemId) as { wake_ref: string }).wake_ref;
+    store(timer, `target: { session: ${owner} }\nmessage: ""\n`);
+    return { row, timer };
+  }
+  const queueFor = () => {
+    const queue = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    queue.attachOutbox(new OutboxHandler(db));
+    queue.attachWatchdogJobsRepository(jobsRepo);
+    return queue;
+  };
+  // What a row's park ending does in one step: the row leaves its park and its timer ends with the park's reason.
+  const endPark = (qitemId: string, timer: string) => {
+    db.prepare("UPDATE queue_items SET state = 'done', blocked_on = NULL WHERE qitem_id = ?").run(qitemId);
+    jobsRepo.markTerminal(timer, "park_ended:done");
+  };
+  const terminalRows = (jobId: string) => log.listForJob(jobId, 20).filter((h) => h.outcome === "terminal");
+
+  it("a park that ends while an earlier job is evaluated keeps its own ending; the pass doesn't retire it again", async () => {
+    const queue = queueFor();
+    const good = register("good@rig");
+    db.prepare("UPDATE watchdog_jobs SET registered_at = ? WHERE job_id = ?").run("2026-01-01T00:00:00.000Z", good.jobId);
+    const { row, timer } = await emptyMessageParkTimer(queue, "owner@rig");
+    const { passes } = setup(queue);
+    await passes(1);
+    expect((errors[0] as Error).message).toContain(`watchdog job ${timer} (periodic-reminder) can't be used: policy_spec_invalid (message)`);
+
+    // The pass lists both jobs; while it evaluates the first, the second one's park ends.
+    onParse = (specYaml) => { if (specYaml.includes("good@rig") && jobsRepo.getById(timer)?.state === "active") endPark(row.qitemId, timer); };
+    await passes(1);
+
+    expect(jobsRepo.getById(timer)).toMatchObject({ state: "terminal", terminalReason: "park_ended:done" });
+    expect(terminalRows(timer)).toEqual([]);
+    expect(reaching("good@rig")).toBe(2);
+  });
+
+  it("passing over a job that ended after the pass's list was read leaves the job's own ending", async () => {
+    const queue = queueFor();
+    const { row, timer } = await emptyMessageParkTimer(queue, "owner@rig");
+    const { passes, engine } = setup(queue);
+    await passes(1);
+    const listed = jobsRepo.getById(timer)!;
+    endPark(row.qitemId, timer);
+
+    // The job as the pass listed it, still active there, now ended in the store.
+    engine.passOverInvalidSpec(listed);
+
+    expect(jobsRepo.getById(timer)).toMatchObject({ state: "terminal", terminalReason: "park_ended:done" });
+    expect(terminalRows(timer)).toEqual([]);
+  });
+
+  it("passing over jobs whose policy refused their spec takes an event-loop turn before each one's queue check", async () => {
+    const queue = queueFor();
+    const ids = ["one", "two", "three"].map((name, i) => {
+      const job = register(`${name}@rig`);
+      store(job.jobId, `target: { session: ${name}@rig }\nmessage: ""\n`);
+      db.prepare("UPDATE watchdog_jobs SET registered_at = ? WHERE job_id = ?").run(`2026-01-0${i + 1}T00:00:00.000Z`, job.jobId);
+      return job.jobId;
+    });
+    const order: string[] = [];
+    let measuring = false;
+    const read = queue.resolveWatchdogPreDeliveryTerminalReason.bind(queue);
+    vi.spyOn(queue, "resolveWatchdogPreDeliveryTerminalReason").mockImplementation((jobId) => {
+      if (measuring) { order.push(jobId); setImmediate(() => order.push("turn")); }
+      return read(jobId);
+    });
+    const { passes, status } = setup(queue);
+    await passes(1);
+    expect(errors).toHaveLength(3);
+
+    measuring = true;
+    await passes(1);
+
+    // Each check ran on its own turn, not all of them back to back. The jobs stay listed as invalid, counted twice.
+    expect(order.slice(0, 5)).toEqual([ids[0], "turn", ids[1], "turn", ids[2]]);
+    for (const id of ids) expect((await status(id)).invalid).toMatchObject({ code: "policy_spec_invalid", count: 2 });
   });
 
   it("any other evaluation error is still logged and retried on each pass, as before", async () => {

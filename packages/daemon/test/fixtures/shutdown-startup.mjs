@@ -25,7 +25,7 @@ export async function createDaemon({ dbPath }) {
   const mode = process.env.S15_CASE;
   const scheduler = new WatchdogScheduler({ tickIntervalMs: 60000,
     jobsRepo: { listActive: () => [{ jobId: 'private-job', lastEvaluationAt: null }] },
-    policyEngine: { evaluate: () => mode === 'watchdog-pending' ? new Promise(() => {}) : Promise.resolve(), passesOverInvalidSpec: () => false },
+    policyEngine: { evaluate: () => mode === 'watchdog-pending' ? new Promise(() => {}) : Promise.resolve(), invalidSpecPassOver: () => null },
   });
   scheduler.start(); if (mode === 'watchdog-pending') void scheduler.runTickNow();
   let recorder;
