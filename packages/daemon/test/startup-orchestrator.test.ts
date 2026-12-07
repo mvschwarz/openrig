@@ -170,7 +170,7 @@ describe("StartupOrchestrator", () => {
     };
   }
 
-  it.each(["ready", "process-only", "different-id", "rejected", "earlier-rejection", "generation-changed"] as const)(
+  it.each(["ready", "marker-scrolled-out", "marker-unavailable", "process-only", "different-id", "rejected", "earlier-rejection", "generation-changed"] as const)(
     "records what a later Claude start proves about a zero-turn fork (%s)", async outcome => {
       const earlier = seedSession();
       const name = "r01-impl";
@@ -191,7 +191,8 @@ describe("StartupOrchestrator", () => {
         const generation = sessionRegistry.currentOccupantTenure(earlier.nodeId)?.generationUuid;
         const typed = "( . '/fixture/current-launch' )";
         const rejected = outcome === "different-id" || outcome === "rejected";
-        const hasInput = outcome === "ready" || outcome === "earlier-rejection" || outcome === "generation-changed";
+        const missingMarker = outcome === "marker-scrolled-out" || outcome === "marker-unavailable";
+        const hasInput = outcome === "ready" || outcome === "earlier-rejection" || outcome === "generation-changed" || missingMarker;
         const screen = hasInput
           ? ["Claude Code v2.1.320", "────────────────────", "❯ ", "────────────────────", "  ? for shortcuts"].join("\n")
           : rejected ? `No conversation found with session ID: ${outcome === "rejected" ? nativeId : earlierId}` : "";
@@ -200,10 +201,11 @@ describe("StartupOrchestrator", () => {
             if (outcome === "generation-changed") sessionRegistry.mintOccupantTenure(earlier.nodeId, "initial");
             return { ok: true as const };
           }),
-          stagedLaunchTypedLine: () => typed,
+          stagedLaunchTypedLine: () => outcome === "marker-unavailable" ? undefined : typed,
           stagedLaunchUnread: () => false,
           getPaneCommand: async () => rejected ? "zsh" : "claude",
-          capturePaneContent: async () => `${outcome === "earlier-rejection" ? `No conversation found with session ID: ${nativeId}\n` : ""}$ ${typed}\n${screen}`,
+          capturePaneContent: async () => missingMarker ? screen
+            : `${outcome === "earlier-rejection" ? `No conversation found with session ID: ${nativeId}\n` : ""}$ ${typed}\n${screen}`,
         });
         const startedAt = "Fri Dec 4 09:00:00 2026";
         const argv = ["claude", "--resume", nativeId];

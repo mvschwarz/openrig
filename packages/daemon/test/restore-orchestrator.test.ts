@@ -8018,6 +8018,35 @@ describe("RestoreOrchestrator", () => {
       expect(binding?.tmuxSession).toBe("r99-worker");
     });
 
+    it.each([false, true])("(B) reports what Claude proved after a fork resume rolls back (exact rejection: %s)", async (rejected) => {
+      const nativeId = "11111111-1111-4111-8111-111111111111";
+      const snap = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: nativeId, withBinding: "worker" });
+      const fork = snap.data.sessions[0]!;
+      sessionRegistry.setContinuity(fork.id, "forked");
+      const tmux = mockTmux();
+      const claude = mockClaudeResume({ ok: false, code: "retry_fresh", message: "Claude resume could not be verified",
+        ...(rejected ? { claudeReopenRejected: true } : {}) });
+
+      const result = await createOrchestrator2(tmux, claude).restore(snap.id);
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const node = result.result.nodes[0]!;
+      expect(node).toMatchObject({ status: "awaiting-decision", stage: "resume_rolled_back" });
+      expect(claude.resume).toHaveBeenCalledTimes(1);
+      expect(tmux.killSession).toHaveBeenCalledTimes(1);
+      expect(db.prepare("SELECT resume_token, fork_reopen_result FROM sessions WHERE id = ?").get(fork.id))
+        .toEqual({ resume_token: nativeId, fork_reopen_result: rejected ? "unavailable" : "unknown" });
+      if (rejected) {
+        expect(node.error).toContain("Claude reported that it could not reopen this fork");
+      } else {
+        expect(node.error).toContain("could not confirm that Claude reopened this fork");
+        expect(node.error).toMatch(/Retry.*inspect/i);
+        expect(node.error).not.toContain("unresumable");
+      }
+    });
+
     it("(B) POST-LAUNCH rollback with NO prior binding: launched binding is CLEARED, nothing points at the killed session", async () => {
       // Guard BLOCKING dc16061c: priorState.binding === null. The launch
       // created a binding; rollback must remove it — a binding left pointing

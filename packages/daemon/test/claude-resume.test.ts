@@ -487,6 +487,29 @@ describe("ClaudeResumeAdapter", () => {
         .toMatchObject({ ok: false, code });
     });
 
+    it.each(["visible", "scrolled out", "unavailable"])("keeps fork reopen evidence tied to the launch marker (%s)", async (marker) => {
+      const nativeId = "11111111-1111-4111-8111-111111111111";
+      const tmux = mockTmux({ getPanePid: async () => 4321,
+        capturePaneContent: async () => marker === "visible" ? `$ ${typedLaunch}\n${DRAWN_CLAUDE}` : DRAWN_CLAUDE });
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      tmux.stagedLaunchUnread = () => false;
+      tmux.stagedLaunchTypedLine = () => marker === "unavailable" ? undefined : typedLaunch;
+      const startedAt = "Sat Jan 1 12:00:00 2000";
+      const adapter = new ClaudeResumeAdapter(tmux, { maxWaitMs: 0,
+        seatLaunchEnvironment: { command: async (_session: string, command: string) => command } as never,
+        listProcesses: async () => [
+          { pid: 4321, ppid: 1, pgid: 4321, tpgid: 4400, command: "-zsh", executableName: "zsh", startedAt },
+          { pid: 4400, ppid: 4321, pgid: 4400, tpgid: 4400, command: `claude --resume ${nativeId}`, executableName: "claude", startedAt },
+        ] });
+      const args: Parameters<ClaudeResumeAdapter["resume"]> = ["worker", "claude_id", nativeId, "/repo"];
+      args[22] = true; // observeClaudeReopen
+      const result = await adapter.resume(...args);
+
+      expect(result.ok).toBe(true);
+      if (marker === "visible") expect(result).toMatchObject({ claudeReopenReady: true });
+      else expect(result).not.toHaveProperty("claudeReopenReady");
+    });
+
     it("retains positive returned-to-shell refusal", async () => {
       // Positive: the pane's own shell owns the foreground, alone in its group, in both samples.
       const adapter = new ClaudeResumeAdapter(mockTmux({

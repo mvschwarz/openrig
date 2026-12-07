@@ -265,8 +265,11 @@ export class ClaudeResumeAdapter {
     const unread = () => this.tmux.stagedLaunchUnread?.(tmuxSessionName) === true;
     const rejection = (content: string) => fork && claudeForkRejection(content, fork.typedLine, unread(), resumeToken)
       ? { claudeReopenRejected: true as const } : {};
-    const readyFrame = (content: string) => fork !== undefined && !unread()
-      && hasClaudeDrawnInput((fork.typedLine ? outputAfterStagedLaunch(content, fork.typedLine) : null) ?? content);
+    const readyFrame = (content: string) => {
+      if (!fork?.typedLine?.trim() || unread()) return false;
+      const screen = outputAfterStagedLaunch(content, fork.typedLine);
+      return screen !== null && hasClaudeDrawnInput(screen);
+    };
     const observedReady = async (content: string): Promise<ResumeResult> => {
       if (!readyFrame(content)) return { ok: true };
       const process = await observeClaudeResumeLaunch({ target: tmuxSessionName, tmux: this.tmux,

@@ -1133,8 +1133,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const rejection = (content: string) => fork && claudeForkRejection(content, fork.typedLine, unread(), fork.nativeId)
       ? { claudeReopenRejected: true as const } : {};
     const observedReady = async (content: string): Promise<HarnessLaunchResult> => {
-      if (!fork || unread()) return { ok: true };
-      const screen = (fork.typedLine ? outputAfterStagedLaunch(content, fork.typedLine) : null) ?? content;
+      if (!fork?.typedLine?.trim() || unread()) return { ok: true };
+      const screen = outputAfterStagedLaunch(content, fork.typedLine);
+      if (screen === null) return { ok: true };
       const current = await this.assessManagedProbe(binding, null, screen, { requireCurrentLaunch: true });
       return current.status === "resumed" && !current.foregroundOnly
         ? { ok: true, claudeReopenReady: true } : { ok: true };
