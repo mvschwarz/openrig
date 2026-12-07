@@ -21,13 +21,13 @@ import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delive
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { resolveExpectedConversation } from "../src/domain/expected-conversation.js";
 import { readProcessTable } from "../src/domain/process-table.js";
-import { sessionAdminRoutes } from "../src/routes/sessions.js";
+import { nodesRoutes, sessionAdminRoutes } from "../src/routes/sessions.js";
 import { transportRoutes } from "../src/routes/transport.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { eventsRoute } from "../src/routes/events.js";
 import { restoreProc, serveFakeProc } from "./helpers/fake-proc.js";
 import { recoverFailure, recoveryId, readEvents } from "../../../docs/reference/claude-stopfailure-recovery/recovery.mjs";
-import type { PersistedEvent } from "../src/domain/types.js";
+import type { PersistedEvent, SeatActivity } from "../src/domain/types.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222";
@@ -95,23 +95,26 @@ function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = fal
   const queue = recipe ? new QueueRepository(db, eventBus) : undefined;
   const outbox = recipe ? new OutboxHandler(db) : undefined;
   if (recipe) registry.registerSession(repo.addNode(rig.id, "team.owner", { runtime: "terminal" }).id, recoveryOwner);
+  let motion: SeatActivity | null = null;
   const app = new Hono(); app.use("*", async (c, next) => {
     for (const [key, value] of Object.entries({ db, rigRepo: repo, sessionRegistry: registry, tmuxAdapter: tmux, contextUsageStore: store, sessionTransport: transport })) c.set(key as never, value as never);
     if (recipe) {
-      for (const [key, value] of Object.entries({ eventBus, queueRepo: queue, outboxHandler: outbox })) c.set(key as never, value as never);
+      for (const [key, value] of Object.entries({ eventBus, queueRepo: queue, outboxHandler: outbox, agentActivityStore: activities,
+        seatActivityService: { getSeatActivity: () => motion } })) c.set(key as never, value as never);
     }
     await next();
   }); app.route("/api/sessions", sessionAdminRoutes); app.route("/api/transport", transportRoutes());
-  if (recipe) { app.route("/api/queue", queueRoutes()); app.route("/api/events", eventsRoute); }
+  if (recipe) { app.route("/api/queue", queueRoutes()); app.route("/api/events", eventsRoute); app.route("/api/rigs/:rigId/nodes", nodesRoutes); }
   const expected = { nodeId: node.id, sessionName, runtime, nativeId: A };
   const readUrl = () => `/api/sessions/${sessionName}/generation-record-expected?` + new URLSearchParams({ expectedNodeId: node.id, expectedRuntime: runtime, expectedNativeId: A, sinceBytes: "0" });
   return { root, db, registry, node, tmux, guard, transport, app, expected, commands, store, records, readUrl, processes: rows, before, observedAt,
-    rigId: rig.id, recoveryOwner, outbox, queue, latestActivity: () => activities.getLatestForNode({ nodeId: node.id, sessionName, order: "source" }),
+    rigId: rig.id, recoveryOwner, outbox, queue,
+    motion: () => { motion = { paneId: "%1", isActiveWithinWindow: true, silenceWindowSeconds: 10, lastObservedAt: observedAt, lastActivityAt: observedAt }; },
     restartTransport: () => { activities = activityStore(); transport = createTransport(); },
-    report: (hookEvent: string, sourceSequence: number, subtype?: string, occurredAt = new Date(Date.parse(observedAt) + sourceSequence).toISOString()) => {
+    report: (hookEvent: string, sourceSequence: number, subtype?: string, occurredAt = new Date(Date.parse(observedAt) + sourceSequence).toISOString(), hookAgentId?: string) => {
       const occupantGeneration = registry.currentOccupantTenure(node.id)!.generationUuid;
       const recorded = activities.recordHookEvent({ sessionName, nodeId: node.id, generation: occupantGeneration, runtime,
-        hookEvent, sourceSequence, occurredAt, subtype });
+        hookEvent, sourceSequence, occurredAt, subtype, hookAgentId });
       if (!recorded.ok) throw new Error(recorded.error);
       return { eventSeq: recorded.event.seq, occupantGeneration };
     },
@@ -252,6 +255,34 @@ describe("an expected activity on conditional input", () => {
     expect(enters(f)).toHaveLength(1);
   });
 
+  it("stops a wake when a later main conversation event is followed by a subagent notification", async () => {
+    const f = fixture();
+    const original = f.report("StopFailure", 1, "server_error");
+    f.report("UserPromptSubmit", 2);
+    f.report("Notification", 3, "idle_prompt", undefined, "subagent-1");
+    const response = await post(f, original);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ reason: "expected_activity_superseded", inputPhase: "not_reached" });
+    expect(pastes(f)).toHaveLength(0);
+    expect(enters(f)).toHaveLength(0);
+  });
+
+  it("can retry an activity-bound ID after a before-input failure, but cannot replay a successful retry", async () => {
+    const f = fixture();
+    const original = f.report("StopFailure", 1, "server_error");
+    const census = vi.spyOn(ProcessCensus.prototype, "list").mockResolvedValueOnce([]);
+    expect(await (await post(f, original)).json()).toMatchObject({ inputPhase: "not_reached", sent: false });
+    expect(pastes(f)).toHaveLength(0);
+    census.mockImplementation(async () => f.processes());
+    f.restartTransport();
+    const retry = await post(f, original);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ activityCondition: "matched" });
+    expect(await (await post(f, original)).json()).toMatchObject({ reason: "delivery_already_attempted" });
+    expect(pastes(f)).toHaveLength(1);
+    expect(enters(f)).toHaveLength(1);
+  });
+
   it.each(["expired", "unreadable"])("leaves terminal checks in charge when the named activity is %s", async kind => {
     const f = fixture();
     const original = f.report("StopFailure", 1, "server_error", kind === "expired" ? "2020-01-01T00:00:00.000Z" : undefined);
@@ -313,24 +344,35 @@ describe("the opt-in Claude StopFailure recovery recipe", () => {
     const config = { eventLogId: "test-log", rigId: f.rigId, senderSession: f.recoveryOwner,
       seats: { [sessionName]: { logicalId: "team.worker", recoveryOwner: f.recoveryOwner } }, wake };
     const checkpoint = { eventLogId: config.eventLogId, cursor: 0, attempts: {} };
+    let saved = structuredClone(checkpoint);
     const requests: string[] = [];
     let stopped = false;
     let loseCreateReply = false;
+    let loseSendReply = false;
+    let failSeatRead = false;
+    let failNote = false;
+    let paneReading = false;
+    let missingHook = false;
     const request = async (path: string, body?: unknown) => {
       requests.push(path);
-      // Simulate observations of the pane. Events, the queue, receipt custody and terminal send use their real routes.
-      if (path.startsWith(`/api/rigs/${f.rigId}/nodes/`)) return { ok: true, status: 200, body: {
-        nodeId, canonicalSessionName: sessionName, runtime: "claude-code", attachmentType: "tmux", sessionStatus: stopped ? "exited" : "running",
-        lifecycleState: stopped ? "detached" : "running", intentionallyStopped: stopped, agentActivity: f.latestActivity(),
-      } };
+      const detail = path.startsWith(`/api/rigs/${f.rigId}/nodes/`);
+      if (detail && failSeatRead) return { ok: false, status: 500, body: { error: "temporary read failure" } };
+      if (failNote && path.endsWith("/update")) return { ok: false, status: 500, body: { error: "temporary note failure" } };
       if (path === "/api/transport/capture") return { ok: true, status: 200, body: { inputBox: { status: "empty", confidence: "high" } } };
       if (path.startsWith("/api/seat/status/")) return { ok: true, status: 200, body: { inputRoute: "typed", typingGuard: { effectiveMode: "draft-aware", pending: false } } };
       const response = await f.app.request(path, { headers: { "X-OpenRig-Session": config.senderSession, "Content-Type": "application/json" },
         ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }) });
       if (path === "/api/queue/create" && loseCreateReply) throw new Error("lost create receipt");
-      return { ok: response.ok, status: response.status, body: await response.json(), created: response.headers.get("X-OpenRig-Queue-Created") === "1" };
+      if (path === "/api/transport/send-expected" && loseSendReply) throw new Error("lost send receipt");
+      const result = await response.json();
+      if (detail && response.ok) {
+        if (stopped) Object.assign(result, { sessionStatus: "exited", lifecycleState: "detached", intentionallyStopped: true });
+        if (paneReading) result.agentActivity = { state: "idle", reason: "idle_prompt", evidenceSource: "pane_heuristic" };
+        if (missingHook) result.latestHookActivity = null;
+      }
+      return { ok: response.ok, status: response.status, body: result, created: response.headers.get("X-OpenRig-Queue-Created") === "1" };
     };
-    const handle = () => recoverFailure(config, checkpoint, { request, save: async () => {}, report: () => {} });
+    const handle = () => recoverFailure(config, checkpoint, { request, save: async (state: typeof checkpoint) => { saved = structuredClone(state); }, report: () => {} });
     const read = async (sequence: number): Promise<PersistedEvent> => {
       const response = await f.app.request(`/api/events?rigId=${f.rigId}`, { headers: { "Last-Event-ID": String(sequence - 1) } });
       for await (const event of readEvents(response)) if (event.seq === sequence) return event;
@@ -339,7 +381,11 @@ describe("the opt-in Claude StopFailure recovery recipe", () => {
     const failure = async (order: number) => await read(f.report("StopFailure", order, "server_error").eventSeq);
     const id = (event: PersistedEvent) => recoveryId(config.eventLogId, event);
     return { f, requests, handle, read, failure, id, checkpoint, request,
-      stop: () => { stopped = true; }, loseCreateReply: () => { loseCreateReply = true; } };
+      stop: () => { stopped = true; }, loseCreateReply: () => { loseCreateReply = true; },
+      loseSendReply: () => { loseSendReply = true; }, failSeatRead: (fail: boolean) => { failSeatRead = fail; },
+      failNote: (fail: boolean) => { failNote = fail; }, usePaneReading: () => { paneReading = true; },
+      hideLatestHook: () => { missingHook = true; },
+      resume: () => Object.assign(checkpoint, structuredClone(saved)) };
   }
 
   it("wakes the same conversation once, records a later Stop, and routes a repeat after the first row closed", async () => {
@@ -391,6 +437,68 @@ describe("the opt-in Claude StopFailure recovery recipe", () => {
     await t.handle()(newer);
     expect(t.f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
     expect(t.f.outbox!.getById(t.id(newer))?.deliveryState).toBe("delivered");
+  });
+
+  it("can replay an eligible failure after a transient node detail error", async () => {
+    const t = lab();
+    const event = await t.failure(1);
+    t.failSeatRead(true);
+    await expect(t.handle()(event)).rejects.toThrow("HTTP 500");
+    t.resume();
+    expect(t.checkpoint.cursor).toBe(0);
+    t.failSeatRead(false);
+    await t.handle()(event);
+    expect(t.f.queue!.getById(t.id(event))?.qitemId).toBe(t.id(event));
+    expect(t.f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
+  });
+
+  it.each(["pane", "motion"])("finds the current failed hook beneath the %s activity projection", async signal => {
+    const t = lab();
+    if (signal === "pane") t.usePaneReading();
+    else t.f.motion();
+    const event = await t.failure(1);
+    const detail = await t.request(`/api/rigs/${t.f.rigId}/nodes/${t.f.node.logicalId}`);
+    expect(detail.body.agentActivity.reason).toBe(signal === "pane" ? "idle_prompt" : "window_activity_motion");
+    await t.handle()(event);
+    expect(t.f.queue!.getById(t.id(event))?.qitemId).toBe(t.id(event));
+    // Motion still reserves an active pane for the owner to inspect.
+    expect(t.requests.filter(path => path === "/api/transport/send-expected")).toHaveLength(signal === "pane" ? 1 : 0);
+  });
+
+  it("does not revive a missing hook from the earlier pane projection", async () => {
+    const t = lab();
+    const event = await t.failure(1);
+    t.hideLatestHook();
+    await t.handle()(event);
+    expect(t.f.queue!.getById(t.id(event))).toBeNull();
+    expect(t.requests).not.toContain("/api/transport/send-expected");
+  });
+
+  it("persists the released wake before a queue note that can fail", async () => {
+    const t = lab();
+    const old = await t.failure(1);
+    let later: number | undefined;
+    t.f.onLoad(() => { later ??= t.f.report("StopFailure", 2, "server_error").eventSeq; });
+    t.failNote(true);
+    await expect(t.handle()(old)).rejects.toThrow("HTTP 500");
+    t.failNote(false);
+    t.resume();
+    await t.handle()(old);
+    await t.handle()(await t.read(later!));
+    expect(t.f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
+  });
+
+  it("keeps the generation's wake budget spent when the send reply is lost", async () => {
+    const t = lab();
+    const old = await t.failure(1);
+    let later: number | undefined;
+    t.f.onLoad(() => { later ??= t.f.report("StopFailure", 2, "server_error").eventSeq; });
+    t.loseSendReply();
+    await t.handle()(old);
+    t.resume();
+    await t.handle()(await t.read(later!));
+    expect(t.requests.filter(path => path === "/api/transport/send-expected")).toHaveLength(1);
+    expect(t.f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(0);
   });
 
   it.each(["stopped", "newer activity", "old occupant", "unmapped"])("creates no recovery row or input for %s", async reason => {

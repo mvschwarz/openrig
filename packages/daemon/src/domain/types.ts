@@ -1202,6 +1202,8 @@ export interface NodeDetailCompactSpec {
 }
 
 export interface NodeDetailEntry extends NodeInventoryEntry {
+  /** Last recorded runtime hook before pane and motion enrichment. Check its freshness and occupant provenance before use. */
+  latestHookActivity?: AgentActivity | null;
   /** W3 opt-in single-seat diagnostic; never populated on inventory lists. */
   permissionDrift?: import("./permission-drift.js").PermissionDriftDiagnostic | null;
   binding: Binding | null;

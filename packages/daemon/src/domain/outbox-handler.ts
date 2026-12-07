@@ -225,7 +225,9 @@ export class OutboxHandler {
 
   /** Once an activity-bound request may have written input, this ID never starts another attempt. */
   claimExpectedActivityDelivery(outboxId: string): boolean {
-    return this.db.prepare("UPDATE outbox_entries SET delivery_state='sending' WHERE outbox_id=? AND delivery_state IN ('pending','retained')")
+    return this.db.prepare(`UPDATE outbox_entries SET delivery_state='sending' WHERE outbox_id=?
+      AND delivery_state IN ('pending','retained','failed')
+      AND json_extract(guard_delivery,'$.runner') IS NULL AND json_extract(guard_delivery,'$.nativeRequestId') IS NULL`)
       .run(outboxId).changes === 1;
   }
 

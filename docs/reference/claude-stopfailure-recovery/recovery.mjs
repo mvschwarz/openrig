@@ -28,13 +28,19 @@ export async function* readEvents(response) {
 
 export function recoverFailure(config, checkpoint, { request, save, report = console.log }) {
   const rowPath = id => `/api/queue/${segment(id)}`;
-  const readSeat = (seat, event) => request(`/api/rigs/${segment(config.rigId)}/nodes/${segment(seat.logicalId)}`)
-    .then(({ body }) => body?.nodeId === event.nodeId && body.canonicalSessionName === event.sessionName ? body : null);
+  const readSeat = async (seat, event) => {
+    const { ok, status, body } = await request(`/api/rigs/${segment(config.rigId)}/nodes/${segment(seat.logicalId)}`);
+    if (!ok) throw new Error(`Seat detail for ${seat.logicalId} returned HTTP ${status}`);
+    if (typeof body?.nodeId !== "string") throw new Error(`Seat detail for ${seat.logicalId} has no node identity`);
+    return body.nodeId === event.nodeId && body.canonicalSessionName === event.sessionName ? body : null;
+  };
   const live = seat => seat?.runtime === "claude-code" && seat?.attachmentType === "tmux" && seat.sessionStatus === "running"
     && seat.lifecycleState === "running" && !seat.intentionallyStopped && !seat.stopRequested;
-  const current = (seat, event) => seat?.agentActivity?.eventSeq === event.seq
-    && seat.agentActivity.generation === event.activity.generation && seat.agentActivity.generationProvenance === "resolved"
-    && seat.agentActivity.stale === false;
+  const current = (seat, event) => {
+    const hook = seat?.latestHookActivity === undefined ? seat?.agentActivity : seat.latestHookActivity;
+    return hook?.eventSeq === event.seq && hook.generation === event.activity.generation
+      && hook.generationProvenance === "resolved" && hook.stale === false;
+  };
   const note = async (id, transitionNote) => {
     const response = await request(`${rowPath(id)}/update`, { transitionNote });
     if (!response.ok) throw new Error(`Queue note for ${id} returned HTTP ${response.status}`);
@@ -133,6 +139,7 @@ export function recoverFailure(config, checkpoint, { request, save, report = con
     const result = reply?.body;
     if (result?.reason === "expected_activity_superseded" && result.inputPhase === "not_reached") {
       delete checkpoint.attempts[sessionName];
+      await save(checkpoint);
       await note(id, "A newer event superseded this failed turn before any input was written. No recovery was asserted. A newer failure can receive its own wake.");
       return advance(event);
     }

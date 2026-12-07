@@ -547,9 +547,14 @@ export class AgentActivityStore {
     if (!named) return "unchecked";
     if (expected.occupantGeneration !== generation) return "occupant_changed";
     const latest = this.latestBySourceOrder(identity.nodeId, sessionName);
-    const current = latest && usable(latest.payload, generation);
-    if (!latest || !current) return "unchecked";
-    if (latest.seq === expected.eventSeq) return "matched";
+    if (!latest) return "unchecked";
+    const latestOrder = usable(latest.payload, generation);
+    if (latestOrder && latest.seq === expected.eventSeq) return "matched";
+    // An unrelated hook can obscure the latest main-session activity without disproving it.
+    const newestUsable = !latestOrder && this.latestBySourceOrder(identity.nodeId, sessionName,
+      payload => usable(payload, generation) !== undefined);
+    const current = latestOrder || (newestUsable && usable(newestUsable.payload, generation));
+    if (!current) return "unchecked";
     // Emitter order can differ from acceptance order. An order tie alone cannot prove a different event came later.
     return current.at > named.at || (current.at === named.at && current.sequence > named.sequence)
       ? "superseded" : "unchecked";
@@ -626,9 +631,10 @@ export class AgentActivityStore {
    *  SOURCE_ORDER_WINDOW records to arrive are ordered, and the session is chosen from those: a runner's heartbeat grows
    *  the history without bound, and a late post can't be behind more than the few still in flight. Filtering the session
    *  before the window would make SQLite walk a new session's whole earlier history. Read once per seat on a restart. */
-  private latestBySourceOrder(nodeId: string, sessionName: string | null): { seq: number; payload: ReturnType<typeof parseActivityPayload> } | null {
+  private latestBySourceOrder(nodeId: string, sessionName: string | null,
+    accept?: (payload: ReturnType<typeof parseActivityPayload>) => boolean): { seq: number; payload: ReturnType<typeof parseActivityPayload> } | null {
     try {
-      const row = this.db.prepare(`
+      const rows = this.db.prepare(`
         SELECT payload, seq FROM (
           SELECT payload, seq FROM events
           WHERE node_id = ? AND type = 'agent.activity'
@@ -636,8 +642,12 @@ export class AgentActivityStore {
         WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
         ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
           COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC
-        LIMIT 1`).get(nodeId, sessionName, sessionName) as (EventPayloadRow & { seq: number }) | undefined;
-      return row ? { seq: row.seq, payload: parseActivityPayload(row.payload) } : null;
+        ${accept ? "" : "LIMIT 1"}`).iterate(nodeId, sessionName, sessionName) as IterableIterator<EventPayloadRow & { seq: number }>;
+      for (const row of rows) {
+        const payload = parseActivityPayload(row.payload);
+        if (!accept || accept(payload)) return { seq: row.seq, payload };
+      }
+      return null;
     } catch { return null; } // An unreadable window cannot prove which activity is current.
   }
 
