@@ -35,10 +35,31 @@ function extractText(content: unknown, codex = false): string {
   return "";
 }
 
-/** Codex user messages that carry the context Codex adds itself (the AGENTS.md instructions and the environment), not
- *  something a person or agent typed. Codex adds them at the start and again after a compaction, just before the last
- *  real user message, so they would otherwise fill a recap. */
-const CODEX_CONTEXT_PREFIXES = ["# AGENTS.md instructions for ", "<environment_context>"];
+/** The context Codex adds to a user message itself (the AGENTS.md instructions and the environment), not something a person
+ *  or agent typed. Codex adds it at the start and again after a compaction, just before the last real user message, so it
+ *  would otherwise fill a recap. A rollout labels each content block's origin (`content_item_kinds`, one per block): a block
+ *  labelled as this context is left out, and any other label is kept. A record without labels leaves out only a whole block
+ *  between Codex's own start and end markers for that context. Typed text that merely starts like one is kept. */
+const CODEX_CONTEXT_KINDS = new Set(["agents_md.instructions", "environments.environment_context"]);
+const CODEX_CONTEXT_MARKERS: ReadonlyArray<readonly [string, string]> = [
+  ["# AGENTS.md instructions", "</INSTRUCTIONS>"],
+  ["<environment_context>", "</environment_context>"],
+];
+
+/** A Codex user message's content without the blocks Codex added as context. */
+function withoutCodexContext(content: unknown, metadata: unknown): unknown {
+  if (!Array.isArray(content)) return content;
+  const kinds = (metadata as { content_item_kinds?: unknown } | null | undefined)?.content_item_kinds;
+  const labels = Array.isArray(kinds) && kinds.length === content.length ? kinds : null;
+  return content.filter((block, i) => {
+    const text = block && typeof block === "object" ? (block as { text?: unknown }).text : undefined;
+    if (typeof text !== "string") return true;
+    const label = labels?.[i];
+    if (typeof label === "string") return !CODEX_CONTEXT_KINDS.has(label);
+    const trimmed = text.trim();
+    return !CODEX_CONTEXT_MARKERS.some(([start, end]) => trimmed.startsWith(start) && trimmed.endsWith(end));
+  });
+}
 
 /** Interpret ONE parsed JSONL object as an exchange, or null if it carries no user-visible message
  *  (metadata, thinking/tool_use-only, unrecognized shape), or is text the harness added rather than a turn. */
@@ -55,10 +76,10 @@ export function toExchange(obj: unknown): JsonlExchange | null {
     return content.length > 0 ? { role: msg.role, content } : null;
   }
   // codex rollout: {payload:{type:"message", role, content}}; developer and system messages are Codex's own instructions.
-  const payload = o.payload as { type?: unknown; role?: unknown; content?: unknown } | undefined;
+  const payload = o.payload as { type?: unknown; role?: unknown; content?: unknown; internal_chat_message_metadata_passthrough?: unknown } | undefined;
   if (payload && payload.type === "message" && (payload.role === "user" || payload.role === "assistant")) {
-    const content = extractText(payload.content, true);
-    if (payload.role === "user" && CODEX_CONTEXT_PREFIXES.some((prefix) => content.trimStart().startsWith(prefix))) return null;
+    const content = extractText(payload.role === "user"
+      ? withoutCodexContext(payload.content, payload.internal_chat_message_metadata_passthrough) : payload.content, true);
     return content.length > 0 ? { role: payload.role, content } : null;
   }
   return null;

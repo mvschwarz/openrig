@@ -110,21 +110,59 @@ describe("parseJsonlExchanges — claude-projects role/content shape", () => {
     ]);
   });
 
+  // A Codex rollout message: its blocks, each with the origin label Codex writes beside it (content_item_kinds), or none.
+  const AGENTS = "# AGENTS.md instructions for /w\n\n<INSTRUCTIONS>\nOpenRig default culture\n</INSTRUCTIONS>";
+  const ENVIRONMENT = "<environment_context>\n  <cwd>/w</cwd>\n</environment_context>";
+  const codex = (role: string, blocks: Array<[string, string?]>, labelled = true) => ({ type: "response_item", payload: {
+    type: "message", role, content: blocks.map(([text]) => ({ type: role === "assistant" ? "output_text" : "input_text", text })),
+    ...(labelled && role === "user" ? { internal_chat_message_metadata_passthrough: { content_item_kinds: blocks.map(([, kind]) => kind ?? "user.text") } } : {}),
+  } });
+
   it("leaves out Codex's own instructions and the context it re-adds after a compaction", () => {
-    const item = (role: string, text: string) => ({ type: "response_item", payload: { type: "message", role, content: [{ type: role === "assistant" ? "output_text" : "input_text", text }] } });
     const p = fixture([
-      item("developer", "<permissions instructions>\nFilesystem sandboxing"),
-      item("user", "# AGENTS.md instructions for /w\n\n<INSTRUCTIONS>\nOpenRig default culture"),
-      item("user", "<environment_context>\n  <cwd>/w</cwd>\n</environment_context>"),
-      item("user", "remember the word HERON"),
-      item("assistant", "Noted: HERON."),
-      item("user", "# AGENTS.md instructions for /w\n\n<INSTRUCTIONS>\nOpenRig default culture"),
-      item("user", "what was the word?"),
+      codex("developer", [["<permissions instructions>\nFilesystem sandboxing"]]),
+      codex("user", [[AGENTS, "agents_md.instructions"], [ENVIRONMENT, "environments.environment_context"]]),
+      codex("user", [["remember the word HERON"]]),
+      codex("assistant", [["Noted: HERON."]]),
+      codex("user", [[AGENTS, "agents_md.instructions"]]),
+      codex("user", [["what was the word?"]]),
     ]);
     expect(parseJsonlExchanges(p, 6)).toEqual([
       { role: "user", content: "remember the word HERON" },
       { role: "assistant", content: "Noted: HERON." },
       { role: "user", content: "what was the word?" },
+    ]);
+  });
+
+  // What a person or agent typed stays, even when it starts like Codex's context: Codex labels it user.text. A block
+  // labelled as context is left out of a message that also holds typed text, and a label this reader doesn't know is kept.
+  it("keeps typed text that starts like Codex's context, and leaves out only the blocks labelled as context", () => {
+    const p = fixture([
+      codex("user", [["# AGENTS.md instructions for /work\nPlease explain whether this heading is correct."]]),
+      codex("user", [["<environment_context>\nWhy does this tag appear in my transcript?"]]),
+      codex("user", [[ENVIRONMENT, "environments.environment_context"], ["Remember the release must preserve the old conversation."]]),
+      codex("user", [[ENVIRONMENT, "some.future_kind"]]),
+    ]);
+    expect(parseJsonlExchanges(p, 6)).toEqual([
+      { role: "user", content: "# AGENTS.md instructions for /work\nPlease explain whether this heading is correct." },
+      { role: "user", content: "<environment_context>\nWhy does this tag appear in my transcript?" },
+      { role: "user", content: "Remember the release must preserve the old conversation." },
+      { role: "user", content: ENVIRONMENT },
+    ]);
+  });
+
+  // An older rollout carries no labels: only a whole block between Codex's own start and end markers is its context.
+  it("in a rollout without labels, leaves out only whole context blocks", () => {
+    const p = fixture([
+      codex("user", [[AGENTS], [ENVIRONMENT]], false),
+      codex("user", [["# AGENTS.md instructions for /work\nPlease explain whether this heading is correct."]], false),
+      codex("user", [["<environment_context>\nWhy does this tag appear in my transcript?"]], false),
+      codex("user", [[ENVIRONMENT], ["and the typed part"]], false),
+    ]);
+    expect(parseJsonlExchanges(p, 6)).toEqual([
+      { role: "user", content: "# AGENTS.md instructions for /work\nPlease explain whether this heading is correct." },
+      { role: "user", content: "<environment_context>\nWhy does this tag appear in my transcript?" },
+      { role: "user", content: "and the typed part" },
     ]);
   });
 });
