@@ -1,6 +1,6 @@
 // #161, real timers: the batch yields to the real event loop between transcript writes, so fake timers would skew
 // these. A fake tmux with a fixed latency per exec sits behind the real TmuxAdapter.
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -55,6 +55,13 @@ function start(t: ReturnType<typeof fakeTmux>, names: string[]) {
   return (n: string) => fs.readFileSync(path.join(root, n), "utf8");
 }
 
+/** Waits for every named seat's transcript to hold its pane text. A transcript not yet written reads as a failure to retry. */
+const transcriptsHold = (read: (n: string) => string, names: string[]) =>
+  vi.waitFor(() => { for (const n of names) expect(read(n)).toBe(`${n} text\n`); }, { timeout: 15_000, interval: 50 });
+/** Waits until rotation has started its second round, so the calls recorded before it are the whole first round. */
+const firstRoundOver = (t: ReturnType<typeof fakeTmux>) =>
+  vi.waitFor(() => expect(t.calls.indexOf("list-windows", 1)).toBeGreaterThan(0), { timeout: 15_000, interval: 50 });
+
 it("a seat that exited on its own and keeps rotating leaves its chunk-mates inside the deadline at 2.6s per exec", async () => {
   const t = fakeTmux(2600);
   const names = Array.from({ length: 8 }, (_, i) => `gone-${i}@rig`);
@@ -94,7 +101,7 @@ async function chainErrorRound(prefix: string, prepare: (t: ReturnType<typeof fa
   t.state.chainError = "unknown command: display-message";
   prepare(t, names[0]!);
   const read = start(t, names);
-  await sleep(3000);
+  await transcriptsHold(read, names.filter((n) => !t.state.listedOnly.has(n) && t.sessions.get(n) !== ""));
   return { names, read };
 }
 
@@ -115,7 +122,7 @@ it("a session gone between the listing and the chain is isolated, and the other 
   t.sessions.delete(names[5]!);
   t.state.listedOnly.add(names[5]!);
   const read = start(t, names);
-  await sleep(3000);
+  await transcriptsHold(read, names.filter((_, i) => i !== 5));
   for (const n of names.filter((_, i) => i !== 5)) expect(read(n), n).toBe(`${n} text\n`);
 }, 30_000);
 
@@ -126,7 +133,8 @@ it("a chain error while the listing fails too leaves the chunk to per-target rea
   t.state.chainError = "unknown command: display-message";
   t.state.listError = "list-sessions: lost server reply";
   const read = start(t, names);
-  await sleep(3000);
+  await transcriptsHold(read, names);
+  await firstRoundOver(t);
   for (const n of names) expect(read(n), n).toBe(`${n} text\n`);
   const firstRound = t.calls.slice(1, t.calls.indexOf("list-windows", 1));
   expect(firstRound.filter((c) => c === "display-message")).toHaveLength(1);
@@ -155,7 +163,8 @@ it("an error only the chained form hits leaves the chunk out: every seat gets it
   for (const n of names) t.sessions.set(n, `${n} text\n`);
   t.state.chainError = "unknown command: display-message";
   const read = start(t, names);
-  await sleep(3000);
+  await transcriptsHold(read, names);
+  await firstRoundOver(t);
   for (const n of names) expect(read(n)).toBe(`${n} text\n`);
   // Per round, after the activity read: the failed chain, its listing, then the 24 per-target reads main makes.
   const firstRound = t.calls.slice(1, t.calls.indexOf("list-windows", 1));

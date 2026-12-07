@@ -4,21 +4,16 @@ import { SCALED_CLOCK, check, failing, hasTmux } from "./helpers/runner-conforma
 describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // The optional working beat (section 4): a runner that beats in a quiet turn keeps 3b's promises, and each way of
   // breaking one is caught by the check that names it. Case 3b's three launches take about 90 s, so it gets a longer bound.
-  // The passing run stays at real speed, the default-path control. The others run on a clock 4 times faster that the check,
-  // the double and its fake agent all read (scaled-clock.cjs), so each window, beat and bound keeps its value in scaled
-  // time; a passing run on that clock shows it fails nothing a good runner does.
+  // The real-speed passing control lives in runner-conformance-beat-real.test.ts, in the parallel pool. These run on a clock
+  // 4 times faster that the check, the double and its fake agent all read (scaled-clock.cjs), so each window, beat and bound
+  // keeps its value in scaled time; a passing run on that clock shows it fails nothing a good runner does. They run together
+  // in this file's own group so no other file's CPU work lands inside their timing windows.
   const CASE_3B_MS = 170_000;
   const scaled = () => ({
     args: ["--pass-env", "NODE_OPTIONS", "--pass-env", "OPENRIG_TEST_CLOCK_SCALE", "--pass-env", "OPENRIG_TEST_CLOCK_EPOCH"],
     env: { ...process.env, NODE_OPTIONS: `--require=${SCALED_CLOCK}`, OPENRIG_TEST_CLOCK_SCALE: "4", OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()) },
   });
-  it("passes 3b for a runner that beats through a quiet turn, stops while a person is asked, and resolves before beating again", async () => {
-    const { code, report } = await check(["--cases", "3b"], " --beat", [], CASE_3B_MS);
-    expect(failing(report)).toEqual([]);
-    expect(report.results.map((r) => [r.id, r.status])).toEqual([["3b", "pass"]]);
-    expect(code).toBe(0);
-  }, CASE_3B_MS + 10_000);
-  it("passes 3b on the scaled clock for the same runner", async () => {
+  it.concurrent("passes 3b on the scaled clock for the same runner", async () => {
     const clock = scaled();
     const { code, report } = await check(["--cases", "3b", ...clock.args], " --beat", [], CASE_3B_MS, clock.env);
     expect(failing(report)).toEqual([]);

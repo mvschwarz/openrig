@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { Hono } from "hono";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
@@ -6,6 +7,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { QUEUE_TRANSFER_MAX_BYTES, sealQueueTransfer } from "../src/domain/queue-transfer-format.js";
 import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
@@ -14,6 +16,7 @@ import { QueueTransferStaging } from "../src/domain/queue-transfer-staging.js";
 import { QueueTransferActivation } from "../src/domain/queue-transfer-activation.js";
 import { AUTHORIZATION_KIND, parseAuthorization } from "../src/domain/queue-transfer-records.js";
 import { replayTransfer } from "../src/domain/queue-transfer-recovery.js";
+import { queueRoutes } from "../src/routes/queue.js";
 
 let source: Database.Database;
 let destination: Database.Database;
@@ -37,8 +40,7 @@ async function stagedErasure(markerKind?: "staged-pull") {
     .toEqual({ origin_host_id: "staged-sender", record_kind: markerKind ?? null });
 }
 
-function snapshot() {
-  const archiveText = buildQueueTransfer(source, { kind: "host" }).archive;
+function snapshot(archiveText = buildQueueTransfer(source, { kind: "host" }).archive) {
   const archive = parseQueueTransfer(archiveText);
   const authorization = parseAuthorization({ kind: AUTHORIZATION_KIND, operationId: "transfer-live-and-marker", archiveDigest: archive.digest, origin: archive.origin,
     destination: { hostId: "target", authorizedAt: "3", seatMapping: archive.rows.length ? [{ from: "b@old", to: "daemon@kernel" }] : [] },
@@ -82,6 +84,78 @@ it.each([
     expect(replayTransfer(destination, activated)).toMatchObject({ restore: "incomplete", missingRows: ["qitem-live"] });
     expect(repo.getById("qitem-live")?.body).toBe("unrelated live work");
   }
+});
+
+it("transfers a scrubbed queue row and keeps the erased stage's marker on the staging host", async () => {
+  source.exec(`INSERT INTO queue_pull_staged (qitem_id, receiver, source_session, destination_session, payload, digest, staged_at)
+    VALUES ('qitem-live', 'receiver', 'a@old@origin', 'b@old', '{"create":{"body":"staged work"}}', 'sha256:x', '2026-12-01T00:00:00Z')`);
+  const nowIso = "2026-12-07T00:00:00Z";
+  const report = await eraseQueue(source, { apply: true, nowIso,
+    scope: { kind: "ids", entries: [{ qitemId: "qitem-live", action: "scrub" }] } });
+  expect(report.error).toBeUndefined();
+  expect(source.prepare("SELECT 1 FROM queue_pull_staged").get()).toBeUndefined();
+
+  const input = snapshot();
+  expect(JSON.parse(input.archiveText).format).toBe("openrig.queue-transfer/v2");
+  expect(input.archive.erasedIds).toEqual([]);
+  expect(input.archive.erasedIdRows).toEqual([]);
+  expect(input.archive.rows).toEqual([expect.objectContaining({ qitemId: "qitem-live", state: "pending",
+    wire: expect.objectContaining({ contentErasedAt: nowIso, body: "" }) })]);
+  const imported = new QueueTransferStaging(destination).import(input.archiveText);
+  expect(imported.stage).not.toBeNull();
+  const origin = new QueueTransferSource(new QueueRepository(source, new EventBus(source)));
+  // An older archive can carry the stage marker. Require a fresh export before issuing a receipt.
+  const legacy = snapshot(sealQueueTransfer({ ...JSON.parse(input.archiveText), format: "openrig.queue-transfer/v3",
+    erasedIds: [{ qitemId: "qitem-live", erasedAt: nowIso, reason: "erase-by-id", originHostId: "origin" }] }, QUEUE_TRANSFER_MAX_BYTES));
+  expect(() => origin.relinquish(legacy)).toThrow(expect.objectContaining({ code: "archive_stale",
+    detail: expect.objectContaining({ changed: ["qitem-live"], next: expect.stringContaining("Re-export") }) }));
+  expect(source.prepare("SELECT 1 FROM queue_transfer_relinquished").get()).toBeUndefined();
+  const relinquished = origin.relinquish(input);
+  expect(relinquished.fenced).toEqual(["qitem-live"]);
+  const eventBus = new EventBus(destination);
+  const repo = new QueueRepository(destination, eventBus);
+  repo.attachOutbox(new OutboxHandler(destination));
+  const activated = new QueueTransferActivation(repo).activate({ importId: imported.stage!.importId, authorization: input.authorization,
+    receipt: relinquished.receipt, actor: input.actor });
+  expect(activated.rows).toMatchObject({ total: 1, created: 1, runnable: [], erased: ["qitem-live"] });
+  expect(repo.getById("qitem-live")).toMatchObject({ body: "", state: "pending", contentErasedAt: nowIso });
+  const marker = "SELECT origin_host_id, record_kind FROM queue_erased_ids WHERE qitem_id = 'qitem-live'";
+  expect(source.prepare(marker).get()).toEqual({ origin_host_id: "origin", record_kind: "staged-pull" });
+  expect(destination.prepare(marker).get()).toBeUndefined();
+  expect(replayTransfer(destination, activated)).toMatchObject({ restore: "complete" });
+  const transferred = repo.getById("qitem-live")!;
+  const create = { qitemId: transferred.qitemId, sourceSession: transferred.sourceSession,
+    destinationSession: transferred.destinationSession, body: "different content", nudge: false };
+  await expect(repo.create(create)).resolves.toMatchObject({ qitemId: "qitem-live", body: "", contentErasedAt: nowIso });
+  await expect(repo.create({ ...create, destinationSession: "other@kernel" })).rejects.toMatchObject({ code: "qitem_id_reuse" });
+
+  const app = new Hono<{ Variables: { db: Database.Database; queueRepo: QueueRepository; eventBus: EventBus } }>();
+  app.use("*", async (c, next) => {
+    c.set("db", destination);
+    c.set("queueRepo", repo);
+    c.set("eventBus", eventBus);
+    await next();
+  });
+  app.route("/api/queue", queueRoutes());
+  const post = (destinationSession: string) => app.request("/api/queue/create", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-OpenRig-Session": create.sourceSession },
+    body: JSON.stringify({ ...create, destinationSession }),
+  }, { incoming: { socket: { remoteAddress: "127.0.0.1" } } });
+  setSelfHostId("target");
+  try {
+    const retry = await post(create.destinationSession);
+    expect(retry.status).toBe(201);
+    expect(retry.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+    expect(await retry.json()).toMatchObject({ qitemId: "qitem-live", body: "", contentErasedAt: nowIso });
+    const conflict = await post("other@kernel");
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ error: "qitem_id_reuse" });
+  } finally {
+    setSelfHostId(null);
+  }
+  expect(destination.prepare("SELECT qitem_id FROM queue_items").pluck().all()).toEqual(["qitem-live"]);
+  expect(repo.getById("qitem-live")).toEqual(transferred);
 });
 
 it.each(["row", "marker"])("relinquishment detects a changed %s without conflating same-id records", async (changed) => {

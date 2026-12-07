@@ -1033,6 +1033,38 @@ it("set-input-route posts the explicit seat choice and validates unsupported rou
 });
 
 
+it("set-wake-window posts whole seconds and the reason, refuses others locally, and wake-window reads the setting", async () => {
+  const calls: Array<{ path: string; body: unknown }> = [];
+  const deps = makeDeps({ status: 200, data: { ok: true, windowSeconds: 3 } }, calls);
+  await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "3", "--reason", "bursts", "--json"], { from: "user" }));
+  await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "0", "--reason", "off again"], { from: "user" }));
+  await captureLogs(() => makeCommand(deps).parseAsync(["seat", "wake-window", "dev@rig", "--json"], { from: "user" }));
+  expect(calls).toEqual([
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 3, reason: "bursts" } },
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 0, reason: "off again" } },
+    { path: "/api/seat/wake-window/dev%40rig", body: undefined },
+  ]);
+  calls.length = 0;
+  for (const seconds of ["21", "1.5", "three"]) {
+    const result = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", seconds, "--reason", "no"], { from: "user" }));
+    expect(result.exitCode).toBe(1);
+  }
+  expect(calls).toEqual([]);
+});
+
+it("set-wake-window sets and turns off a window without --reason, posting no reason", async () => {
+  const calls: Array<{ path: string; body: unknown }> = [];
+  const deps = makeDeps({ status: 200, data: { ok: true, windowSeconds: 3 } }, calls);
+  const set = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "3", "--json"], { from: "user" }));
+  const off = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "0"], { from: "user" }));
+  expect(set.exitCode).not.toBe(1);
+  expect(off.exitCode).not.toBe(1);
+  expect(calls).toEqual([
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 3 } },
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 0 } },
+  ]);
+});
+
 it("seat cancel posts an immutable explicit native target and request ID without a status re-resolution", async () => {
   const calls: Array<{ path: string; body: unknown }> = [];
   const deps = makeDeps({ status: 202, data: { receipt: { stage: "pending" } } }, calls);

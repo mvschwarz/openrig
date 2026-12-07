@@ -126,8 +126,8 @@ export function printWorkflowAdvisories(advisories: string[] | undefined): void 
 
 /** The scope flags shared by `workflow instantiate` and `workflow run`, as the `scope` object the daemon takes. What the
  *  CLI can check without the daemon (id shapes, reserved or contradicting tags) is refused here as a usage error, using
- *  the daemon's own normalizer. What only the daemon can check (an unknown --project) is not: the daemon creates the
- *  instance unscoped and says so in the response advisories, which both verbs print. */
+ *  the daemon's own normalizer. The daemon checks the project catalog. An unknown project yields an advisory and an
+ *  unscoped instance on the unkeyed route, or a scope error on a fresh keyed request. */
 function workflowScopeBody(
   opts: { project?: string; mission?: string; slice?: string; tags?: string },
   command: { error: (message: string, options?: { code?: string }) => never },
@@ -328,7 +328,7 @@ line it prints, then rig workflow show WF01ABC to confirm the adoption.
     .option("--entry-owner <session>", "Override default entry-step owner")
     .option("--rig <name>", "Bind the instance to this rig (overrides the spec's target.rig default; roles resolve to seats on this rig)")
     .option("--pod <name>", "Bind role selection and {pod} targets to a pod on the bound rig")
-    .option("--project <id>", "Catalogued project this run works for; stamped as project:<id> on every packet it creates. A project the daemon does not know creates the instance UNSCOPED, with an advisory naming it")
+    .option("--project <id>", "Catalogued project stamped as project:<id> on every packet. An unknown project creates an UNSCOPED instance with an advisory on an unkeyed start. On a new --operation-key request, the daemon rejects an unknown project before creating an instance")
     .option("--mission <id>", "Mission this run works for; stamped as mission:<id> on every packet")
     .option("--slice <id>", "Slice this run works for; stamped as slice:<id> on every packet. They show on the slice's Queue tab when the Projects view is scoped to the same project, so pass --project too")
     .option("--tags <tags>", "Comma-separated tags stamped on every packet (composes with --project/--mission/--slice; workflow-owned tags are refused)")
