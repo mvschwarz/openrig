@@ -20,22 +20,23 @@ it("keeps kill on the shell builtin when PATH has no kill executable", async () 
 
 it.each(["argv", "shell"] as const)("kills a stalled %s client and releases the next operation for that seat", async mode => {
   const home = mkdtempSync(join(tmpdir(), "openrig-tmux-deadline-"));
-  const pidFile = join(home, "child.json"), calls = join(home, "calls"), script = join(home, "client.cjs");
+  const pidFile = join(home, "child.json"), calls = join(home, "calls");
   const seat = "deadline-worker@fixture";
   // Exercise both -s meanings.
   const stalled = mode === "argv" ? ["tmux", "list-panes", "-s", "-t", seat] : ["tmux", "set-option", "-s", "exit-empty", "off"];
   const execute = (argv: string[]) => mode === "argv"
     ? execArgvCommand(argv) : execTmuxCommand(`tmux ${argv.slice(1).map(shellQuote).join(" ")}`);
-  writeFileSync(script, `const fs = require("node:fs");
-fs.appendFileSync(${JSON.stringify(calls)}, process.argv[2] + "\\n");
-if (process.argv[2] === ${JSON.stringify(stalled[1])}) {
-  process.on("SIGTERM", () => {});
-  fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ pid: process.pid, owner: ${JSON.stringify(home)} }));
-  setInterval(() => {}, 1000);
-  setTimeout(() => process.exit(99), 60000); // Last-resort cleanup if the test process is interrupted.
-} else process.stdout.write("next operation completed\\n");
-`);
-  writeFileSync(join(home, "tmux"), `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(script)} "$@"\n`, { mode: 0o755 });
+  // A plain shell client, not a node process: the deadline covers the client's whole life, and a node start can take
+  // seconds under parallel contention, longer than the injected deadline. Ignoring SIGTERM survives the exec into sleep.
+  writeFileSync(join(home, "tmux"), `#!/bin/sh
+echo "$1" >> ${shellQuote(calls)}
+if [ "$1" = ${shellQuote(stalled[1]!)} ]; then
+  trap '' TERM
+  printf '{"pid":%s,"owner":%s}' "$$" ${shellQuote(JSON.stringify(home))} > ${shellQuote(pidFile)}
+  exec sleep 60
+fi
+echo "next operation completed"
+`, { mode: 0o755 });
   vi.stubEnv("PATH", `${home}:${process.env.PATH ?? ""}`);
   expect(TMUX_EXEC_TIMEOUT_MS).toBe(30_000);
   setTmuxExecTimeoutMs(DEADLINE_MS);
