@@ -4,9 +4,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
@@ -14,6 +11,7 @@ import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
 import { updateWatchdogJob } from "../src/domain/watchdog-job-update.js";
 import { watchdogRoutes } from "../src/routes/watchdog.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("a watchdog job whose stored spec can't be used", () => {
   let db: Database.Database;
@@ -25,8 +23,7 @@ describe("a watchdog job whose stored spec can't be used", () => {
   let clock: number;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     jobsRepo = new WatchdogJobsRepository(db);
     log = new WatchdogHistoryLog(db);

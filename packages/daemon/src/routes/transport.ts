@@ -13,6 +13,27 @@ import type { QueueRepository, QueueDestinationAdvisory } from "../domain/queue-
 import { wrapPaneEnvelope } from "../lib/pane-envelope.js";
 import { isBoundTerminalSeat } from "../domain/terminal-seat.js";
 import { physicalSessionName } from "../domain/session-registry.js";
+import { isIssuedConversationAddress } from "../domain/issued-conversation-address.js";
+import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
+import { captureRemoteSeat, sendToRemoteSeat, type TalkDeps } from "../domain/hosts/remote-talk.js";
+import { loadHostRegistry, type HostRegistryLoadResult } from "../domain/hosts/hosts-registry-reader.js";
+import { loadLearnedHostBindings, type LearnedHostBindingsFile } from "../domain/hosts/learned-host-bindings.js";
+import { correctReplyRouteHint } from "../domain/hosts/reply-route-hint.js";
+
+/** A registered machine a request names with `host`, other than this one; null for this machine or none. */
+function remoteHost(value: unknown): string | null {
+  const host = typeof value === "string" ? value.trim() : "";
+  return host && !resolvesToLocalHost(host) ? host : null;
+}
+
+/** The registry and fetch a remote send or capture uses: the same context the mission-control forward reads, so tests and
+ *  the daemon inject them in one place. */
+function talkDeps(c: Context): TalkDeps {
+  return {
+    loadRegistry: c.get("hostRegistryLoader" as never) as TalkDeps["loadRegistry"],
+    fetchImpl: c.get("remoteFetchImpl" as never) as typeof fetch | undefined,
+  };
+}
 
 // S2 (OPR.0.5.4.3) — the sender-side half of two-ended honesty: appended to any
 // unattributed delivery's success payload and surfaced by the CLI renderers.
@@ -84,6 +105,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** Set by a client that relayed this send from another host (`rig send --host`, MCP `rig_send` with a host): the
        *  caller's conversation isn't on this host. It changes only the unsigned-sender notice below. */
       fromAnotherHost?: boolean;
+      /** A registered machine whose seat this send is for (Talk): this daemon sends it there as `rig send --host` would.
+       *  Absent, or naming this machine, it's an ordinary local send. */
+      host?: string;
     }>();
 
     let expectedIdentity: ExpectedConversation | undefined;
@@ -152,6 +176,21 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     const switchHeld = runtimeSwitchCustodyRefusal(db, derivedActor, c.req.header(OCCUPANT_GENERATION_HEADER));
     if (switchHeld) return c.json(switchHeld.body, switchHeld.status);
 
+    // Talk: a seat on another registered machine. That machine's own route delivers it, so its guards and outcomes decide;
+    // the local-only modes (an expected-identity send, an Enter-only retry, a delivery id) aren't carried there.
+    const host = remoteHost(body.host);
+    if (host) {
+      if (expectedIdentity || body.submitOnly || body.deliveryId !== undefined) {
+        return c.json({ ok: false, host, reason: "remote_send_unsupported_option",
+          error: "A send to another machine's seat takes a plain message: expectedIdentity, submitOnly and deliveryId apply to this machine's seats only. No text was sent." }, 400);
+      }
+      const reply = await sendToRemoteSeat({ host, session: body.session, text: body.text, sender: derivedActor,
+        senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
+        force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
+        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true }, talkDeps(c));
+      return c.json(reply.body, reply.status);
+    }
+
     const resolved = await transport.resolveSessions({ session: body.session });
     if (!resolved.ok) {
       // Status is best-effort teaching only after transport finds no receiver.
@@ -211,7 +250,15 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     }
     const sendStartedAt = new Date().toISOString();
 
-    const result = await transport.send(body.session, body.text ?? "", {
+    // A message from another machine: its reply line was rendered there. When this machine knows it has no route for
+    // the command that line shows, only that line changes to say so (reply-route-hint.ts); the rest is delivered as sent.
+    const text = correctReplyRouteHint({
+      text: body.text ?? "", exactText, sender: derivedActor, fromAnotherHost: body.fromAnotherHost, selfHostId: getSelfHostId(),
+      loadRegistry: (c.get("hostRegistryLoader" as never) as (() => HostRegistryLoadResult) | undefined) ?? loadHostRegistry,
+      loadBindings: (c.get("hostBindingsLoader" as never) as (() => LearnedHostBindingsFile) | undefined) ?? loadLearnedHostBindings,
+    });
+
+    const result = await transport.send(body.session, text, {
       deliveryId: body.deliveryId,
       expectedIdentity,
       verify: body.verify,
@@ -306,7 +353,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
           const entry = outbox.record({
             senderSession: derivedActor,
             destinationSession: body.session,
-            body: result.envelopeOmitted && exactText !== undefined ? exactText : body.text,
+            body: result.envelopeOmitted && exactText !== undefined ? exactText : text,
             ...sendIdentity,
           });
           // The input was dispatched successfully; mark its audit row as broadcast does.
@@ -353,7 +400,18 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       lines?: number;
       inputBox?: boolean;
       readable?: { width?: unknown; height?: unknown };
+      /** A registered machine whose seat to capture (Talk's "screen now"): that machine's own route answers. */
+      host?: string;
     }>();
+    const host = remoteHost(body.host);
+    if (host) {
+      if (!body.session || body.rig || body.pod) {
+        return c.json({ ok: false, host, error: "A capture on another machine takes one session (no rig or pod fan-out)." }, 400);
+      }
+      const { host: _host, ...forward } = body;
+      const reply = await captureRemoteSeat(host, forward as Record<string, unknown>, talkDeps(c));
+      return c.json(reply.body, reply.status);
+    }
     // Read an agent seat's input box only when the request asks: `rig capture` and the MCP tool do; send --verify and
     // walk read only the pane text. The same readers learn when a pane is too small to show a prompt.
     const inputBox = body.inputBox === true;

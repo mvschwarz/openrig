@@ -4,7 +4,7 @@ import { Hono } from "hono";
 import { shellQuote } from "../adapters/shell-quote.js";
 import type Database from "better-sqlite3";
 import type { ClaudeCompactionEnforcer, ManualCompactionOutcome } from "../domain/claude-compaction-enforcer.js";
-import type { ContextUsageStore } from "../domain/context-usage-store.js";
+import { compactionBasisPercentage, type ContextUsageStore } from "../domain/context-usage-store.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import type { PiCompactionService } from "../domain/pi-compaction-service.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
@@ -162,7 +162,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const usage = usageStore.getForNode(row.node_id, sessionName);
     const input = {
       nodeId: row.node_id, sessionName, runtime: row.runtime, cwd: row.cwd,
-      usedPercentage: usage.availability === "known" ? usage.usedPercentage : null,
+      usedPercentage: usage.availability === "known" ? compactionBasisPercentage(usage) : null,
       transcriptPath: usage.transcriptPath, sessionId: usage.sessionId,
     };
     // This is the OPERATOR's manual-trigger verb (bearer-auth'd); the resulting sequence is

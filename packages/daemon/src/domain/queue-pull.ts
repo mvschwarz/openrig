@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type Database from "better-sqlite3";
 import { QueueRepositoryError, type QueueCreateInput, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
+import { QueueTransitionLog, REPLY_LINKED_NOTE_ACTOR, REPLY_LINKED_NOTE_PREFIX } from "./queue-transition-log.js";
 
 /**
  * #3269 — queue delivery pulled over SSH.
@@ -187,7 +188,9 @@ export function stagePull(
     // host's origin or none stops staging.
     const marker = erasedMarker(db, input.qitemId);
     const self = selfHostIdOf(db);
-    if ((!existing || existing.accepted_at === null) && marker && (marker.origin === null || self === null || marker.origin === self)) {
+    // A waiting stage that a queue row's marker doesn't hide (#4345) keeps its retry answer; a new stage is still refused.
+    const hidesExisting = !existing || erasedKind(db, input.qitemId) !== "queue-row";
+    if ((!existing || existing.accepted_at === null) && marker && hidesExisting && (marker.origin === null || self === null || marker.origin === self)) {
       throw new QueueRepositoryError("qitem_erased", `qitem ${input.qitemId} was erased on this host; it is not staged again`, { qitemId: input.qitemId });
     }
     // A queue row's id isn't staged (the create route refuses the reverse), so an erasure or a ledger replay by id meets
@@ -412,10 +415,12 @@ export function selfHostIdOf(db: Database.Database): string | null {
 /**
  * #3269: the erased-id marker that hides a waiting staged item on its sender: one with this host's origin, or with none
  * (a marker from before origins, or origins that met under one id). Another sender's erased row under the same id
- * doesn't hide this host's own item. With this host's id unknown, any marker hides it. One positional parameter: this
- * host's id.
+ * doesn't hide this host's own item. With this host's id unknown, any marker hides it. A marker that says it was a
+ * queue row (#4345) never hides it: that erasure was of other work under the same id. A marker whose kind isn't known
+ * keeps this rule. One positional parameter: this host's id.
  */
 const ERASED_FOR_STAGED = `EXISTS (SELECT 1 FROM queue_erased_ids e WHERE e.qitem_id = queue_pull_staged.qitem_id
+  AND (e.record_kind IS NULL OR e.record_kind <> 'queue-row')
   AND (e.origin_host_id IS NULL OR e.origin_host_id = COALESCE(?, e.origin_host_id)))`;
 
 function erasedForStaged(db: Database.Database, qitemId: string): boolean {
@@ -429,6 +434,28 @@ function erasedMarker(db: Database.Database, qitemId: string): { origin: string 
     return row ? { origin: row.origin } : undefined;
   } catch (err) {
     if (err instanceof Error && /no such table: queue_erased_ids/.test(err.message)) return undefined;
+    throw err;
+  }
+}
+
+/** Whether queue erasure deleted this sender's item under its own id here (#4345): the erased-id marker names it as the
+ *  origin. A database without the table, or from before markers had origins, has none to name. */
+export function erasedFromSender(db: Database.Database, qitemId: string, senderHostId: string): boolean {
+  try {
+    return erasedMarker(db, qitemId)?.origin === senderHostId;
+  } catch (err) {
+    if (err instanceof Error && /no such column: origin_host_id/.test(err.message)) return false;
+    throw err;
+  }
+}
+
+/** What the erased-id marker for an id says was erased (#4345): `queue-row`, `staged-pull`, or null when it doesn't say
+ *  or there is none. A database from before the column has none. */
+function erasedKind(db: Database.Database, qitemId: string): string | null {
+  try {
+    return (db.prepare(`SELECT record_kind AS kind FROM queue_erased_ids WHERE qitem_id = ?`).get(qitemId) as { kind: string | null } | undefined)?.kind ?? null;
+  } catch (err) {
+    if (err instanceof Error && /no such (table: queue_erased_ids|column: record_kind)/.test(err.message)) return null;
     throw err;
   }
 }
@@ -453,10 +480,14 @@ type AcceptInput = {
   remoteQitemId: string;
   digest: string;
   create: Omit<QueueCreateInput, "qitemId">;
+  /** The sender's replyTo, when it mapped to nothing here and the item is a human update (#4345): recorded with the row,
+   *  so the reply is linked once this sender's receipt for that id is written. */
+  unresolvedReplyTo?: string;
   now?: Date;
 };
 
-type PriorUse = { answer: PullAcceptResult } | { possibleDuplicateOf: string[] };
+/** `adopted`: the answer is a row this sender pushed with the id and the same payload, which becomes this item here. */
+type PriorUse = { answer: PullAcceptResult; adopted?: string } | { possibleDuplicateOf: string[] };
 
 /**
  * What this host already holds under a pulled item's remote id, read in one transaction.
@@ -494,7 +525,12 @@ function priorUse(repo: QueueRepository, input: AcceptInput): PriorUse {
   if (row) {
     const origin = itemOrigin(repo.db, id);
     if (sender !== null && origin?.senderHostId === sender) {
-      return { answer: origin.digest === input.digest ? { outcome: "already-accepted", localQitemId: row.qitem_id } : {
+      // Only a row kept under its sender's id is adopted: one a receipt already names (a push moved to this id) keeps it.
+      if (origin.digest === input.digest) {
+        const named = !!repo.db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ?`).get(row.qitem_id);
+        return { answer: { outcome: "already-accepted", localQitemId: row.qitem_id }, ...(named ? {} : { adopted: row.qitem_id }) };
+      }
+      return { answer: {
         outcome: "conflict",
         localQitemId: row.qitem_id,
         message: `the same sender (${sender}) pushed item ${id} here before as ${row.qitem_id}, with a different payload; ${stays}`,
@@ -648,6 +684,30 @@ export function senderLocalItem(db: Database.Database, qitemId: string, senderHo
   return receipt ? { localQitemId: receipt.localQitemId, present: has(receipt.localQitemId) } : null;
 }
 
+/**
+ * #4345: items here under an id that may be this item from the same machine after its host id changed, named for
+ * information only. `declaredSender` is the host id a registry entry declares for this item's sender (a pull from an
+ * entry whose sender reported another id): that host's own item under the id. `pullEntries` are the registry entries
+ * that declare this item's sender (a push): items pulled under the id through them from a sender that reported another
+ * id. A declared hostId doesn't prove that two items are the same work (a stale entry can point at another machine), so
+ * nothing is merged, acknowledged or refused because of it. Only rows still here, other than `except`.
+ */
+export function possibleMatchesUnderId(db: Database.Database, qitemId: string, except: string,
+  match: { declaredSender: string } | { sender: string; pullEntries: string[] }): string[] {
+  const has = (id: string) => !!db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ?`).get(id);
+  let ids: string[];
+  if ("declaredSender" in match) {
+    const own = senderLocalItem(db, qitemId, match.declaredSender);
+    ids = own ? [own.localQitemId, ...(own.ambiguousWith ? [own.ambiguousWith] : [])] : [];
+  } else {
+    const entries = new Set(match.pullEntries);
+    ids = receiptsUnderId(db, qitemId)
+      .filter((r) => entries.has(r.senderEntry) && r.senderHostId !== null && r.senderHostId !== match.sender)
+      .map((r) => r.localQitemId);
+  }
+  return [...new Set(ids)].filter((id) => id !== except && has(id));
+}
+
 /** The advisory a by-id write answers with (#3269): the id it wrote when that isn't the id asked for, or the other items
  *  that arrived under the id asked for. */
 export interface ByIdWriteAdvisory { code: "qitem_id_reassigned" | "other_items_under_id"; message: string; localQitemId?: string; localQitemIds?: string[] }
@@ -698,10 +758,10 @@ export function byIdWriteTarget(db: Database.Database, qitemId: string, sender: 
     message: `Other items sent with ${qitemId} are here as ${others.join(", ")}; this write went to the row ${qitemId}${holder ? `, ${sender}'s own` : sender ? `, which can't be shown to be ${sender}'s` : ""}. If you meant one of them, act on it by its id here, on this host.` } };
 }
 
-function receiptsUnderId(db: Database.Database, qitemId: string): Array<{ localQitemId: string; senderHostId: string | null }> {
+function receiptsUnderId(db: Database.Database, qitemId: string): Array<{ localQitemId: string; senderHostId: string | null; senderEntry: string }> {
   try {
-    return db.prepare(`SELECT local_qitem_id AS localQitemId, sender_host_id AS senderHostId FROM queue_pull_receipts WHERE remote_qitem_id = ? ORDER BY accepted_at, local_qitem_id`)
-      .all(qitemId) as Array<{ localQitemId: string; senderHostId: string | null }>;
+    return db.prepare(`SELECT local_qitem_id AS localQitemId, sender_host_id AS senderHostId, sender_entry AS senderEntry FROM queue_pull_receipts WHERE remote_qitem_id = ? ORDER BY accepted_at, local_qitem_id`)
+      .all(qitemId) as Array<{ localQitemId: string; senderHostId: string | null; senderEntry: string }>;
   } catch (err) {
     if (err instanceof Error && /no such table: queue_pull_receipts/.test(err.message)) return [];
     throw err;
@@ -745,11 +805,22 @@ export function samePushDecision(a: PushDecision, b: PushDecision): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-/** Records a pushed item moved to a new local id: its receipt (sender's id -> local id), and its sender when known. */
-export function recordPushReceipt(db: Database.Database, localQitemId: string, remoteQitemId: string, senderHostId: string | null, digest: string, now: Date = new Date()): void {
+/** Records a pushed item moved to a new local id: its receipt (sender's id -> local id), and its sender when known. The
+ *  receipt names this sender's item, so earlier replies pulled from the sender that name it are linked (#4345); `replyTo`
+ *  is the pushed item's own, as mapped here. */
+export function recordPushReceipt(db: Database.Database, localQitemId: string, remoteQitemId: string, senderHostId: string | null, digest: string, now: Date = new Date(),
+  replyTo: string | null = null): void {
   db.prepare(`INSERT INTO queue_pull_receipts (local_qitem_id, sender_entry, remote_qitem_id, digest, sender_host_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)`)
     .run(localQitemId, PUSH_RECEIPT_ENTRY, remoteQitemId, digest, senderHostId, now.toISOString());
   if (senderHostId !== null) recordItemOrigin(db, localQitemId, senderHostId, digest, now);
+  linkEarlierReplies(db, senderHostId, remoteQitemId, localQitemId, replyTo);
+}
+
+/** A pushed item kept under its sender's id: its origin names that sender, so earlier replies pulled from that sender
+ *  that wait for this id are linked to it, as a receipt would link them (#4345). Called inside the create's transaction,
+ *  only when the sender is proven (the daemon that relayed the push, or the one that minted its id). */
+export function linkRepliesToPushedItem(db: Database.Database, qitemId: string, senderHostId: string, replyTo: string | null): void {
+  linkEarlierReplies(db, senderHostId, qitemId, qitemId, replyTo);
 }
 
 /** A new local id for an item that moves off its sender's id. */
@@ -806,12 +877,74 @@ function fromReceipt(receipt: PullReceipt, digest: string): PullAcceptResult {
 }
 
 /**
+ * A human update this sender's pull delivered before the item it answers was dropped from its replyTo, tagged
+ * `pull-reply-to-unresolved:<id>`, and recorded as waiting for that id (#4345). When this sender's receipt for the id is
+ * written (a pull that accepts it, or adopts the row this sender pushed with it, or a push of it moved to a new id), the
+ * waiting replies are linked to it in that transaction, and their records go. So are they when this sender pushes the
+ * item under its own id (linkRepliesToPushedItem). Only replies this sender's own pulls recorded are linked, never from
+ * an equal id or from tags. A row the item's own reply chain already reaches is left unlinked, so no link closes a cycle
+ * (the item itself included); `itemReplyTo` is the item's own replyTo when its row isn't written yet. Each link adds a
+ * note to the reply's history, in its current state, so the history shows when it gained its parent; readers that list
+ * state changes skip it (replyLinkedNoteSql). Nothing is sent:
+ * the note wakes and notifies no one, the notification the reply already got stays as it was, and the tag stays as the
+ * record that the reply arrived first. A database without the table links nothing.
+ */
+function linkEarlierReplies(db: Database.Database, senderHostId: string | null, remoteQitemId: string, localQitemId: string,
+  itemReplyTo: string | null = null): void {
+  if (senderHostId === null) return;
+  try {
+    const waiting = db.prepare(`SELECT local_qitem_id FROM queue_pull_unresolved_replies WHERE sender_host_id = ? AND remote_parent_id = ?`)
+      .all(senderHostId, remoteQitemId) as Array<{ local_qitem_id: string }>;
+    if (waiting.length === 0) return;
+    // The item's reply chain, read once; each waiting reply is then written by its own key.
+    const chain = new Set((db.prepare(
+      `WITH RECURSIVE chain(id) AS (
+         SELECT value FROM json_each(?)
+         UNION SELECT q.reply_to FROM queue_items q JOIN chain ON q.qitem_id = chain.id WHERE q.reply_to IS NOT NULL)
+       SELECT id FROM chain`,
+    ).all(JSON.stringify(itemReplyTo ? [localQitemId, itemReplyTo] : [localQitemId])) as Array<{ id: string }>).map((row) => row.id));
+    const link = db.prepare(`UPDATE queue_items SET reply_to = ? WHERE qitem_id = ? AND reply_to IS NULL AND human_intent = 'update'`);
+    const done = db.prepare(`DELETE FROM queue_pull_unresolved_replies WHERE local_qitem_id = ?`);
+    const stateOf = db.prepare(`SELECT state FROM queue_items WHERE qitem_id = ?`);
+    let history: QueueTransitionLog | null = null;
+    for (const { local_qitem_id: replyId } of waiting) {
+      if (chain.has(replyId) || link.run(localQitemId, replyId).changes === 0) continue;
+      done.run(replyId);
+      const { state } = stateOf.get(replyId) as { state: string };
+      (history ??= new QueueTransitionLog(db)).append({ qitemId: replyId, state, actorSession: REPLY_LINKED_NOTE_ACTOR,
+        transitionNote: `${REPLY_LINKED_NOTE_PREFIX} ${localQitemId}, which arrived after it (the sender's ${remoteQitemId}); nothing was sent` });
+    }
+  } catch (err) {
+    if (err instanceof Error && /no such table: queue_pull_unresolved_replies/.test(err.message)) return;
+    throw err;
+  }
+}
+
+/**
+ * What this host already holds under a pulled item's id, in the transaction that answers it. A row this sender pushed
+ * that is adopted as this item gets this sender's pull receipt there too (#4345), so the answer and the receipt always
+ * agree: a retry after a lost acknowledgement finds that acceptance from the receipt even once the row is erased, and
+ * nothing is made again.
+ */
+function settlePriorUse(repo: QueueRepository, input: AcceptInput): PriorUse {
+  const prior = priorUse(repo, input);
+  if ("answer" in prior && prior.adopted !== undefined) {
+    repo.db.prepare(
+      `INSERT INTO queue_pull_receipts (local_qitem_id, sender_entry, remote_qitem_id, digest, sender_host_id, accepted_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(prior.adopted, input.senderEntry, input.remoteQitemId, input.digest, input.senderHostId, (input.now ?? new Date()).toISOString());
+    linkEarlierReplies(repo.db, input.senderHostId, input.remoteQitemId, prior.adopted);
+  }
+  return prior;
+}
+
+/**
  * Accept one pulled item with the ordinary queue create (its validation, event and wake). The receipt is inserted inside
  * the create's own transaction, before the row, so both commit or neither does. An item this sender delivered before
  * (a receipt, or a row it pushed) makes no row and no notification, and the caller acknowledges again.
  */
 export async function acceptPulledItem(repo: QueueRepository, input: AcceptInput): Promise<PullAcceptResult> {
-  const prior = repo.db.transaction(() => priorUse(repo, input))();
+  const prior = repo.db.transaction(() => settlePriorUse(repo, input))();
   if ("answer" in prior) return prior.answer;
   const localQitemId = newPulledQitemId();
   let created: boolean | undefined;
@@ -825,6 +958,18 @@ export async function acceptPulledItem(repo: QueueRepository, input: AcceptInput
         `INSERT INTO queue_pull_receipts (local_qitem_id, sender_entry, remote_qitem_id, digest, sender_host_id, accepted_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
       ).run(localQitemId, input.senderEntry, input.remoteQitemId, input.digest, input.senderHostId, (input.now ?? new Date()).toISOString());
+      // A reply naming its own id would wait for itself, and one whose parent this sender's receipt already names (a parent
+      // that is gone) for a receipt never written again; a database without the table records nothing.
+      if (input.unresolvedReplyTo !== undefined && input.senderHostId !== null && input.unresolvedReplyTo !== input.remoteQitemId
+        && !getPullReceipt(repo.db, input.senderHostId, input.unresolvedReplyTo)) {
+        try {
+          repo.db.prepare(`INSERT INTO queue_pull_unresolved_replies (local_qitem_id, sender_host_id, remote_parent_id) VALUES (?, ?, ?)`)
+            .run(localQitemId, input.senderHostId, input.unresolvedReplyTo);
+        } catch (err) {
+          if (!(err instanceof Error && /no such table: queue_pull_unresolved_replies/.test(err.message))) throw err;
+        }
+      }
+      linkEarlierReplies(repo.db, input.senderHostId, input.remoteQitemId, localQitemId, input.create.replyTo ?? null);
     }, (value) => { created = value; });
     if (created !== true) {
       // A primary-key absorb returned some other row: nothing of ours was written (the receipt rolled back with it).
@@ -834,7 +979,7 @@ export async function acceptPulledItem(repo: QueueRepository, input: AcceptInput
   } catch (err) {
     if (err instanceof PriorUseChanged) {
       // Decided again from what is there now; the next pull retries an item this call didn't settle.
-      const now = repo.db.transaction(() => priorUse(repo, input))();
+      const now = repo.db.transaction(() => settlePriorUse(repo, input))();
       if ("answer" in now) return now.answer;
       throw new QueueRepositoryError("pull_local_id_collision", `what this host holds under ${input.remoteQitemId} changed during the accept; nothing was accepted, retry the pull`);
     }

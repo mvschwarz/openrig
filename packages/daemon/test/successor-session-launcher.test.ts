@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { SuccessorSessionLauncher } from "../src/domain/successor-session-launcher.js";
 import { resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -55,7 +56,7 @@ describe("SuccessorSessionLauncher", () => {
   }
 
   function launcher(tmuxOptionDefaults?: TmuxOptionDefaultsApplier): SuccessorSessionLauncher {
-    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv } as unknown as TmuxAdapter;
+    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
     return new SuccessorSessionLauncher(tmux, discoveryRepo, {
       sessionEnv: { OPENRIG_HOME: "/home", HOME: "/daemon-home", CODEX_HOME: "/daemon-codex" },
       newId: () => "01ABCDEFG",
@@ -82,7 +83,7 @@ describe("SuccessorSessionLauncher", () => {
     isPaneDead.mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(false)
       .mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValue(true);
     const tmux = { deliveryGuard: { maybeTarget: (name: string) => resolveGuardTarget(db, name) }, createSession, listPanes, killSession, respawnPane, setRemainOnExit,
-      signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv } as unknown as TmuxAdapter;
+      signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
     const subject = new SuccessorSessionLauncher(tmux, discoveryRepo, { newId: () => "01ABCDEFG",
       runtimeAdapters: { codex: fakeAdapter("codex") }, sleep: async () => {}, exitPollMs: 1, exitTimeoutMs: 5 });
     const result = await subject.createSuccessor({ node: { id: "live", runtime: "codex", cwd: "/w" }, departingSessionName: "dev-live@rig" });
@@ -99,7 +100,7 @@ describe("SuccessorSessionLauncher", () => {
 
   it("does not cut over when the selected pane disagrees with the managed binding", async () => {
     const tmux = { deliveryGuard: { maybeTarget: () => ({ session: "dev-live@rig", pane: "%8" }) }, listPanes,
-      respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv } as unknown as TmuxAdapter;
+      respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
     const subject = new SuccessorSessionLauncher(tmux, discoveryRepo, { runtimeAdapters: { codex: fakeAdapter("codex") } });
     const result = await subject.createSuccessor({ node: { id: "live", runtime: "codex", cwd: "/w" }, departingSessionName: "dev-live@rig" });
     expect(result).toMatchObject({ ok: false, code: "pane_unresolved", replacementStarted: false });
@@ -115,7 +116,7 @@ describe("SuccessorSessionLauncher", () => {
     });
     const runtime = { ...fakeAdapter("codex"), preflightLaunch };
     const tmux = { listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead,
-      getDefaultShell, getPaneCommand, getSessionEnv } as unknown as TmuxAdapter;
+      getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
     const guarded = new SuccessorSessionLauncher(tmux, discoveryRepo, { runtimeAdapters: { codex: runtime } });
     const onReplacementStarted = vi.fn();
     const result = await guarded.createSuccessor({ node: { id: "node-1", runtime: "codex", cwd: "/w" },
@@ -134,7 +135,7 @@ describe("SuccessorSessionLauncher", () => {
     const preflightLaunch = vi.fn(async () => ({ ok: true as const, warnings: ["policy not verified: native read timed out"] }));
     const runtime = { ...fakeAdapter("codex"), preflightLaunch };
     const tmux = { listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead,
-      getDefaultShell, getPaneCommand, getSessionEnv } as unknown as TmuxAdapter;
+      getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
     const guarded = new SuccessorSessionLauncher(tmux, discoveryRepo, { runtimeAdapters: { codex: runtime } });
     signalPaneProcess.mockImplementation(async () => {
       expect(preflightLaunch).toHaveBeenCalledTimes(1);
@@ -200,7 +201,7 @@ describe("SuccessorSessionLauncher", () => {
       node: { id: "node-1", runtime, cwd: "/w", seatProjectDir: "/w" }, departingSessionName: "dev-impl@rig",
     });
     expect(res.ok).toBe(true);
-    expect(respawnPane.mock.calls[0]![2].env).toMatchObject({ OPENRIG_NODE: process.execPath });
+    expect(respawnPane.mock.calls[0]![2].env).toMatchObject({ OPENRIG_NODE: durableNodeExecutable() });
   });
 
   it("a seat that declares no env clears its managed list including a tracked one-off key", async () => {
@@ -333,7 +334,7 @@ describe("SuccessorSessionLauncher", () => {
   });
 
   it("carries the supplied generation exactly and never lets ambient session env override it", async () => {
-    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv } as unknown as TmuxAdapter;
+    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
     const subject = new SuccessorSessionLauncher(tmux, discoveryRepo, {
       sessionEnv: { OPENRIG_OCCUPANT_GENERATION: "stale-ambient-generation" },
       newId: () => "01ABCDEFG",
@@ -590,7 +591,7 @@ describe("SuccessorSessionLauncher", () => {
     afterEach(() => vi.useRealTimers());
 
     function timedLauncher(timeoutMs?: number, readinessSettings?: Pick<SettingsStore, "resolveOne">): SuccessorSessionLauncher {
-      const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv } as unknown as TmuxAdapter;
+      const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
       return new SuccessorSessionLauncher(tmux, discoveryRepo, {
         runtimeAdapters: { codex: fakeAdapter("codex") },
         readinessTimeoutMs: timeoutMs ?? (readinessSettings ? undefined : 30_000),
@@ -702,6 +703,33 @@ describe("SuccessorSessionLauncher", () => {
       expect(discoveryRepo.listDiscovered()).toHaveLength(0);
       expect(killSession).not.toHaveBeenCalled();
     });
+
+    it("#4347: a successor whose launch script is still present says its run is unconfirmed, with the pane's last lines", async () => {
+      const stagedLaunchUnread = vi.fn(() => true);
+      const capturePaneContent = vi.fn(async () => "Update now? [Y/n] /\nbash: bin/sh: No such file or directory\nready$ \n");
+      const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand,
+        getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}), stagedLaunchUnread, capturePaneContent } as unknown as TmuxAdapter;
+      const launcher = new SuccessorSessionLauncher(tmux, discoveryRepo, { runtimeAdapters: { codex: fakeAdapter("codex") }, readinessTimeoutMs: 30_000,
+        sleep: async (ms) => { vi.setSystemTime(Date.now() + ms); } });
+      // A readiness reason that ends a sentence, as real ones do: the diagnosis follows without a doubled period.
+      checkReady.mockImplementation(async () => ({ ready: false, reason: "Waiting to confirm the new Claude process in this pane." }));
+
+      const res = await launcher.createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
+
+      const session = (stagedLaunchUnread.mock.calls[0] as unknown[] | undefined)?.[0];
+      expect(typeof session).toBe("string");
+      expect(res).toMatchObject({ ok: false, step: "start_agent", code: "successor_not_ready",
+        message: "Successor did not become a ready agent: readiness timeout after 30s: Waiting to confirm the new Claude process in this pane. OpenRig typed its launch line, "
+          + "and its launch script is still present, so OpenRig hasn't confirmed the pane's shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script may have run and failed to remove itself. The pane's last lines: \"Update now? [Y/n] /\" / "
+          + `"bash: bin/sh: No such file or directory" / "ready$". Look at the pane with rig capture ${String(session)}.` });
+
+      // An attention code means the agent ran: nothing is said about the launch line.
+      stagedLaunchUnread.mockClear();
+      checkReady.mockImplementation(async () => ({ ready: false, code: "trust_gate", reason: "trust prompt" }));
+      const attention = await launcher.createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
+      expect(attention).toMatchObject({ code: "successor_attention_required", message: "Successor did not become a ready agent: trust prompt" });
+      expect(stagedLaunchUnread).not.toHaveBeenCalled();
+    });
   });
 
   it("checkReady THROWS (adapter/socket error) → structured start_agent failure, preserved seat NOT killed, no candidate", async () => {
@@ -738,7 +766,7 @@ describe("SuccessorSessionLauncher", () => {
 
   // 0.7.24: with no adapter the launch was refused only after the retiree had ended. It is known before, so it's refused there.
   it.each(["codex", "synth", null])("no runtime adapter for the seat's runtime (%s) → refused before the retiree is touched", async runtime => {
-    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv } as unknown as TmuxAdapter;
+    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
     const noAdapter = new SuccessorSessionLauncher(tmux, discoveryRepo, { newId: () => "01ABCDEFG", runtimeAdapters: {}, exitPollMs: 1, exitTimeoutMs: 5 });
     const onReplacementStarted = vi.fn();
     const res = await noAdapter.createSuccessor({ node: { id: "n", runtime, cwd: "/w" }, departingSessionName: "a@r", onReplacementStarted });

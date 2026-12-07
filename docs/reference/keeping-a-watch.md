@@ -159,6 +159,7 @@ Answer from the records, so a second reader would give the same list.
 | The person says | Do |
 |---|---|
 | **"Check every 2 hours instead"** | Re-arm with the new interval and a note saying what changed: `rig queue block <task> --on external:<what> --wake-after 2h --note "<person's words>"` |
+| **"Keep waiting, but stop the timer"** (wait on the event alone) | `rig queue clear-timer <task>`. The task stays set aside on `external:<what>` with its body and history, nothing is resumed, and only that task's own timer is cleared. Nothing wakes it on a timer after that, so check it yourself when the event comes |
 | **"Watch Y instead"** (what's checked changes) | A task's body can't be edited. Create the new watch, then retire the old one: `rig queue update <old> --state canceled --closure-reason superseded --closure-target <new> --note "<person's words>"` |
 | **"Stop watching that"** | `rig queue update <task> --state canceled --note "<person's words>"`. Leaving the set-aside state retires its timer. A plain cancel takes no other closure fields |
 
@@ -299,8 +300,11 @@ Unknown: not said yet.
   handed off or stopped, and a held-back wake doesn't use it up. Once this task's park has ended, though,
   a failure before input to that task is retried only up to `queue.wake_retry_cap` times (a permanent
   transport failure ends it at once), and then the timer ends. None of this is a delivery guarantee.
-- **Transcript bytes as "usage".** `context-usage-threshold` measures an agent's transcript, not an account's
-  allowance. For an allowance, see "A usage warning" above.
+- **An agent's context as "usage".** `context-usage-threshold` measures an agent's own context, not an account's
+  allowance: its transcript bytes, or the tokens or percent of its context window in its usage samples
+  (`--threshold-tokens`, `--threshold-percent`). On Claude Code 2.1.336 and later the percent is a share of the
+  model's full window, so where Claude's auto-compact window is smaller it reads lower, and fires later, than Claude's
+  own compaction figure. For an allowance, see "A usage warning" above.
 
 ## Recurring reminders for agents
 

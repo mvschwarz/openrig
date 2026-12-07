@@ -351,6 +351,52 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     expect(all).not.toContain("couldn't read this daemon's host id");
   });
 
+  // #4345: without a host id on the forwarding daemon the forward may carry no relay header, so the receiver can't be
+  // relied on to match a retry. The advice is to check first, and nothing is refused.
+  describe("a forwarded create whose daemon has no readable host id gives check-first advice", () => {
+    beforeEach(() => fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`));
+    it.each([
+      ["reports no host id", { status: 200, data: {} }],
+      ["has a host id this CLI couldn't read", { status: 503, data: {} }],
+    ])("a daemon that %s", async (_case, health) => {
+      await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], { [`${LOCAL}/healthz`]: health, [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW } });
+      const all = stderr.join("\n");
+      expect(all).toContain("a retry may deliver it again: check that host first");
+      expect(all).toContain(`retry with the same --id '${ID}' only if it isn't there`);
+      expect(all).not.toContain("can't match a retry");
+      expect(all).not.toContain(`Retry with the same --id`);
+      expect(process.exitCode).toBe(2);
+    });
+
+    // The advice doesn't wait for a read-back target: a forward whose registry entry is missing gets it too.
+    it.each([
+      ["reports no host id", { status: 200, data: {} }],
+      ["has a host id this CLI couldn't read", { status: 503, data: {} }],
+    ])("a forward whose host isn't in this CLI's registry, from a daemon that %s, gives it anyway", async (_case, health) => {
+      fs.rmSync(path.join(home, "hosts.yaml"), { force: true });
+      const { calls } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], { [`${LOCAL}/healthz`]: health });
+      expect(calls.filter((call) => call.method === "post")).toHaveLength(1);
+      const all = stderr.join("\n");
+      expect(all).toContain("couldn't read the row back from host 'vps-b'");
+      expect(all).toContain("a retry may deliver it again: check that host first");
+      expect(all).not.toContain("Retry with the same --id");
+    });
+
+    it("a forward whose host isn't in the registry, from a daemon with a host id that names this seat, keeps the plain retry advice", async () => {
+      fs.rmSync(path.join(home, "hosts.yaml"), { force: true });
+      await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], { [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } } });
+      const all = stderr.join("\n");
+      expect(all).toContain("couldn't read the row back from host 'vps-b'");
+      expect(all).toContain(`Retry with the same --id '${ID}'.`);
+      expect(all).not.toContain("check that host first");
+    });
+
+    it("a local create under a daemon with no host id keeps the plain retry advice: the same daemon matches its own row", async () => {
+      await run("dev@rig-b", [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)], { [`${LOCAL}/healthz`]: { status: 200, data: {} } });
+      expect(stderr.join("\n")).toContain(`Retry with the same --id '${ID}'.`);
+    });
+  });
+
   // #3269 (advisor-lead, round 4): one rule. A lost create is reported as there only on positive proof for this exact
   // write: the by-sender route names this sender's item, and every field this create sent that the daemon stores
   // unchanged is equal. Every other answer leaves the outcome unknown, with the retry by the same id.
@@ -358,6 +404,27 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     const BY_SENDER_READ = `${REMOTE}/api/queue/by-sender/${ID}?sender=host-a`;
     const SENT = { ...REMOTE_ROW, summary: "s", priority: "routine", senderQitemId: ID };
     beforeEach(() => fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`));
+    // #4345: the receiver's own answer that the row has no recorded sender (a request relayed by a proxy to this home's own
+    // daemon, say): a retry isn't matched to it there, whatever host id the daemon reported.
+    it.each(["sender-unrecorded", "cross-host-unrecorded"])("the receiver answering %s gives check-first advice, whatever the health id says", async (rowUnderId) => {
+      await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], {
+        [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
+        [BY_SENDER_READ]: { status: 404, data: { error: "qitem_not_found", rowUnderId } },
+      });
+      const all = stderr.join("\n");
+      expect(all).toContain("work whose sender wasn't recorded");
+      expect(all).toContain("a retry may deliver it again: check that host first");
+      expect(all).not.toContain("Retry with the same --id");
+    });
+
+    it("a receiver that reports no row yet keeps the plain retry advice for a sender it recorded", async () => {
+      await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], {
+        [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
+        [BY_SENDER_READ]: { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } },
+      });
+      expect(stderr.join("\n")).toContain(`Retry with the same --id '${ID}'.`);
+    });
+
     it.each<[string, Reply, "there" | "unknown", string]>([
       ["200 naming this sender's item, every field equal", { status: 200, data: SENT }, "there", `An equal create from this sender is there: row ${ID}`],
       ["200 naming another seat's item on the same sender host", { status: 200, data: { ...SENT, sourceSession: "other@rig-a@host-a" } }, "unknown", "isn't this create (its source differs)"],
@@ -576,7 +643,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
 
   describe("with the real client's sender", () => {
     type Request = { method: string; path: string; sender: string | null };
-    async function runReal(reply: (method: string, url: URL) => Response): Promise<{ requests: Request[]; error: unknown }> {
+    async function runReal(reply: (method: string, url: URL) => Response, extra: string[] = []): Promise<{ requests: Request[]; error: unknown }> {
       const requests: Request[] = [];
       const fetchImpl: typeof fetch = async (input, init) => {
         const url = new URL(String(input));
@@ -592,7 +659,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       program.exitOverride();
       let error: unknown = null;
       try {
-        await program.parseAsync(["node", "rig", "queue", "create", "--destination", "dev@rig-b", "--body", "b", "--summary", "s", "--id", ID, "--json"]);
+        await program.parseAsync(["node", "rig", "queue", "create", "--destination", "dev@rig-b", "--body", "b", "--summary", "s", "--id", ID, "--json", ...extra]);
       } catch (err) { error = err; }
       return { requests, error };
     }
@@ -617,6 +684,42 @@ describe("a queue create that got no answer is read back once by its ID", () => 
         // #3269: a daemon without the by-sender route never confirms a lost create (a mixed-version limit).
         expect(error).not.toBeNull();
         expect(stderr.join("\n")).toContain(`Row ${ID} there matches this create's destination, source and body`);
+      });
+
+      // #4345: with no host id to compare the seat's host with, the endpoint can't be shown to be local: check first.
+      it.each([
+        ["reports no id", () => Response.json({})],
+        ["has unreadable health", () => Response.json({}, { status: 503 })],
+      ])("a create naming its host, sent to a daemon that %s, gives check-first advice", async (_label, health) => {
+        const { requests, error } = await runReal((method, url) => {
+          if (url.pathname === "/healthz") return health();
+          if (method === "POST") throw new TypeError("connection lost");
+          return Response.json({ error: "qitem_not_found", rowUnderId: "sender-unrecorded" }, { status: 404 });
+        });
+        expect(error).not.toBeNull();
+        expect(requests.filter((req) => req.method === "POST")).toEqual([expect.objectContaining({ sender: "lead@rig-a@host-a" })]);
+        const all = stderr.join("\n");
+        expect(all).toContain("a retry may deliver it again: check that host first");
+        expect(all).not.toContain("Retry with the same --id");
+      });
+
+      // #4345: no seat, and the endpoint isn't shown to be this home's own daemon: its retry isn't matched there.
+      it.each([
+        ["reports no id", () => Response.json({})],
+        ["reports another host id", () => Response.json({ selfHostId: "host-b" })],
+      ])("a create with no seat, sent to a daemon that %s, gives check-first advice", async (_case, health) => {
+        vi.stubEnv("OPENRIG_SESSION_NAME", undefined);
+        const { requests, error } = await runReal((method, url) => {
+          if (url.pathname === "/healthz") return health();
+          if (method === "POST") throw new TypeError("connection lost");
+          return Response.json({ error: "qitem_not_found", rowUnderId: "sender-unrecorded" }, { status: 404 });
+        }, ["--source", "operator@external"]);
+        expect(error).not.toBeNull();
+        expect(requests.filter((req) => req.method === "POST")).toEqual([expect.objectContaining({ sender: null })]);
+        const all = stderr.join("\n");
+        expect(all).toContain("This create named no sender seat");
+        expect(all).toContain("a retry may deliver it again: check that host first");
+        expect(all).not.toContain("Retry with the same --id");
       });
 
       it("a daemon with the by-sender route never gives its own row under this id to a create sent straight to it", async () => {
@@ -664,6 +767,19 @@ describe("a queue create that got no answer is read back once by its ID", () => 
         expect(error).not.toBeNull();
         expect(stderr.join("\n")).toContain(`isn't this create (its source differs)`);
       });
+    });
+
+    it("a local create with no seat, to this home's own daemon, keeps the plain retry advice", async () => {
+      vi.stubEnv("OPENRIG_SESSION_NAME", undefined);
+      const { error } = await runReal((method, url) => {
+        if (url.pathname === "/healthz") return Response.json({ selfHostId: "host-a" });
+        if (method === "POST") throw new TypeError("connection lost");
+        return Response.json({ error: "qitem_not_found", rowUnderId: "none" }, { status: 404 });
+      }, ["--source", "operator@external"]);
+      expect(error).not.toBeNull();
+      const all = stderr.join("\n");
+      expect(all).toContain(`Retry with the same --id '${ID}'.`);
+      expect(all).not.toContain("check that host first");
     });
 
     it.each([

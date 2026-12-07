@@ -37,7 +37,7 @@ function extractText(content: unknown, codex = false): string {
 
 /** Interpret ONE parsed JSONL object as an exchange, or null if it carries no user-visible message
  *  (metadata, thinking/tool_use-only, unrecognized shape). */
-function toExchange(obj: unknown): JsonlExchange | null {
+export function toExchange(obj: unknown): JsonlExchange | null {
   if (!obj || typeof obj !== "object") return null;
   const o = obj as Record<string, unknown>;
   // claude-projects: {type:"user"|"assistant", message:{role, content}}

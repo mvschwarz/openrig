@@ -127,7 +127,7 @@ describe("SeatHandoverService", () => {
 
   function tmux(): TmuxAdapter {
     return { hasSession, createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, sendText, sendKeys, capturePaneScreen, getDefaultShell, getPaneCommand,
-      getSessionEnv: async () => undefined } as unknown as TmuxAdapter;
+      getSessionEnv: async () => undefined, setSessionEnv: async () => {}, unsetSessionEnv: async () => {} } as unknown as TmuxAdapter;
   }
 
   function codexAdapter(): RuntimeAdapter {
@@ -922,6 +922,16 @@ describe("SeatHandoverService", () => {
     const row = db.prepare("SELECT continuity_outcome, handover_result FROM nodes WHERE id = ?").get(node.id) as Record<string, string | null>;
     expect(row.handover_result).toBe("complete");
     expect(row.continuity_outcome).toBe("fresh");
+  });
+
+  it("a committed handover takes a snapshot that names the successor, so a relaunch right after it resumes the successor's conversation", async () => {
+    const { rig, node } = seedSeat({ runtime: "codex" });
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "fresh", operator: "orch-lead@seat-rig" });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    const snapshot = db.prepare("SELECT kind, data FROM snapshots WHERE rig_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(rig.id) as { kind: string; data: string } | undefined;
+    expect(snapshot?.kind).toBe("handover");
+    const successor = db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(node.id) as { id: string };
+    expect(JSON.parse(snapshot!.data).activeSessionIdByNode?.[node.id]).toBe(successor.id);
   });
 
   it("a failed handover commit leaves its carried reservation unregistered and non-mismatch", async () => {

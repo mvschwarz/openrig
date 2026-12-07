@@ -507,22 +507,24 @@ export function seatLifecycleService(c: { get(key: never): unknown }): SeatLifec
     transcripts: (c.get("contextUsageStore" as never) as ContextUsageStore | undefined) ?? undefined,
     piRecords: (c.get("currentModelReader" as never) as import("../domain/model-divergence/current-model-reader.js").CurrentModelReader | undefined) ?? undefined,
     humanRegistry: queueRepo ? () => queueRepo.humanRegistry() : undefined,
+    hookBridge: (c.get("hookBridge" as never) as import("../domain/hook-bridge.js").HookBridge | undefined) ?? undefined,
   });
 }
 
 function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
   if (code === "seat_ref_required" || code === "missing_model" || code === "missing_reason" || code === "fresh_required"
     || code === "missing_effort" || code === "invalid_effort" || code === "invalid_policy" || code === "invalid_statusline_throttle"
-    || code === "missing_cwd" || code === "invalid_cwd" || code === "invalid_expectation" || code === "invalid_stop_precondition"
+    || code === "missing_cwd" || code === "invalid_cwd" || code === "invalid_launch_wrapper" || code === "invalid_expectation" || code === "invalid_stop_precondition"
     || code === "missing_permissions_to" || code === "permissions_to_not_a_person"
-    || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id") return 400;
+    || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id"
+    || code === "plan_required") return 400;
   if (code === "seat_not_found") return 404;
   if (code === "tmux_probe_failed") return 502;
   // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry (409).
   if (code === "process_limits_unsupported" || code === "process_limits_setup" || code === "process_limits_invalid") return 422;
   if (code === "launch_unavailable" || code === "runtime_adapter_missing" || code === "launch_failed" || code === "startup_failed"
     || code === "effort_unavailable" || code === "statusline_throttle_unavailable" || code === "cwd_check_failed" || code === "cwd_persistence_failed"
-    || code === "permissions_to_unavailable" || code === "runtime_home_unavailable") return 500;
+    || code === "permissions_to_unavailable" || code === "runtime_home_unavailable" || code === "launch_wrapper_persistence_failed") return 500;
   // seat_ambiguous / session_live / session_not_live / no_session / claimed_session /
   // nothing_to_clean — state conflicts, not client syntax errors.
   return 409;
@@ -622,6 +624,20 @@ seatRoutes.post("/set-cwd/:seatRef", async (c) => {
   });
   return c.json(result, result.ok ? 200 : seatLifecycleStatus(result.code));
 });
+
+const setLaunchWrapperHandler = async (c: Context) => {
+  const value: unknown = await c.req.json().catch(() => null);
+  const body = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const result = await seatLifecycleService(c).setLaunchWrapper({
+    ...settingTarget(c),
+    argv: body.clear === true ? [] : body.wrapper !== undefined ? body.wrapper : body.argv,
+    reason: typeof body.reason === "string" ? body.reason : "",
+    operator: transportSenderSession(c) ?? (typeof body.operator === "string" ? body.operator : null),
+  });
+  return c.json(result, result.ok ? 200 : seatLifecycleStatus(result.code));
+};
+seatRoutes.post("/set-launch-wrapper/:seatRef", setLaunchWrapperHandler);
+seatRoutes.post("/set-launch-wrapper/node/:nodeId", setLaunchWrapperHandler);
 
 // A seat's runtime home and what a recording is made against; read only.
 seatRoutes.get("/runtime-home/:seatRef", (c) => {
@@ -732,6 +748,7 @@ seatRoutes.post("/launch/:seatRef", async (c) => {
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     stop: body["stop"] === true,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
+    recap: body["recap"] === true,
   });
   if (result.ok) return c.json(result);
   return c.json(result, seatLifecycleStatus(result.code));
@@ -751,6 +768,9 @@ seatRoutes.post("/restart/:seatRef", async (c) => {
     seatRef: c.req.param("seatRef")!,
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
+    // #3766, a Claude seat: the fingerprint of the plan the caller showed, and --restart-anyway. Codex seats ignore both.
+    fingerprint: typeof body["fingerprint"] === "string" ? body["fingerprint"] : null,
+    restartAnyway: body["restartAnyway"] === true,
   });
   return result.ok ? c.json(result) : c.json(result, seatLifecycleStatus(result.code));
 });

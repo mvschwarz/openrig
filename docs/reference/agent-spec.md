@@ -387,7 +387,7 @@ version.
 Recognized runtime resource types:
 - `claude_settings_fragment` — merge a JSON object into `<cwd>/.claude/settings.local.json`.
 - `claude_mcp_fragment` — merge a JSON object into `<cwd>/.mcp.json`.
-- `claude_activity_hooks` — reconcile OpenRig's activity hooks into `<cwd>/.claude/settings.local.json`.
+- `claude_activity_hooks` — add OpenRig's activity hooks to each managed Claude launch's own settings, not `<cwd>/.claude/settings.local.json`.
 - `codex_config_fragment` — upsert a TOML fragment into `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) inside an OpenRig-managed block.
 
 Unknown runtime resource types are still copied to the Claude or Codex runtime extension directory for agent-visible context.
@@ -502,8 +502,9 @@ Source file symlinks are dereferenced, including links to files outside the skil
 Codex launch projection. The seat receives an ordinary file containing the target's bytes. A broken link or a link to
 a directory makes the source unreadable and keeps the saved copy; links in the seat's destination remain protected.
 
-Only a restore does this; a running seat isn't changed, and neither is a Codex seat restarted in place. A Claude seat
-loads its seat plugin when its session starts, so it sees the new copies. A Codex seat with following skills receives
+Only a restore does this; a running seat isn't changed, and neither is a Codex or Claude Code seat restarted in place
+(`rig seat restart --keep-conversation`). After a restore, a Claude seat loads its seat plugin when its session starts,
+so it sees the new copies. A Codex seat with following skills receives
 its rebuilt catalog after its resumed session is ready. The catalog lists the skills actually present, replaces its
 earlier OpenRig skill list, and asks it to read current skill files before using them. This includes newly selected
 skills and the removal of the last following skill. An edited or linked catalog is kept and not sent, with a warning;

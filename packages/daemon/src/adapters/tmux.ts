@@ -309,6 +309,12 @@ function isPaneAbsenceError(err: unknown): boolean {
   return msg.includes("can't find pane") || msg.includes("pane not found") || msg.includes("no such pane");
 }
 
+function isWindowAbsenceError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return msg.includes("can't find window") || msg.includes("window not found") || msg.includes("no such window");
+}
+
 // Post-reboot the tmux socket file at /tmp/tmux-<uid>/<name> is gone, so
 // `tmux has-session` exits non-zero with a transport-absent message rather than
 // a server/session-absent message. probeSession() classifies this class as
@@ -2076,6 +2082,44 @@ export class TmuxAdapter {
   }
 
   /**
+   * The same classified answer for one pane (`%N`) or window (`@N`). A pane or window outlives the session that made
+   * it when it's also linked into another session, so a session's absence doesn't say whether its pane or window is
+   * gone; only this does. `list-panes` is the read, because `display-message` prints an empty value, and exits 0, for
+   * a pane or window that doesn't exist. `absent` needs tmux's own can't-find answer; no server or socket is
+   * `transport_unavailable`, which proves nothing either way. Anything else rethrows.
+   * With the server the id was read on (pid and start time), tmux checks the server and reads the id in one command:
+   * another server can't show that id gone, so it answers `transport_unavailable`, never `absent`.
+   */
+  async probeTarget(target: string, server?: { pid: string; start: string }): Promise<SessionProbe> {
+    if (!/^[%@]\d+$/.test(target)) throw new Error(`probeTarget takes a pane (%N) or window (@N) id, not '${target}'`);
+    const startedIn = this.readServerEpoch();
+    const changed = "openrig-probe-server-changed";
+    try {
+      const out = await this.run(server
+        ? ["tmux", "if-shell", "-F", `#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}`,
+          `list-panes -t '${target}'`, `display-message -p ${changed}`]
+        : ["tmux", "list-panes", "-t", target, "-F", "#{pane_id}"],
+        server ? undefined : `tmux list-panes -t ${shellQuote(target)} -F "#{pane_id}"`);
+      this.noteServer({ reachable: true }, startedIn);
+      if (server && out.includes(changed)) {
+        return { state: "transport_unavailable", cause: `the tmux server that held ${target} was replaced, so this one can't show whether it's gone` };
+      }
+      return { state: "present" };
+    } catch (err) {
+      const error = tmuxReportedError(err);
+      if (isPaneAbsenceError(error) || isWindowAbsenceError(error)) {
+        this.noteServer({ reachable: true }, startedIn); // the server answered: the pane or window is what is missing
+        return { state: "absent" };
+      }
+      if (isNoServerError(error) || isTmuxTransportAbsentError(error)) {
+        this.noteServer({ reachable: false, cause: serverDiagnostic(error) }, startedIn);
+        return { state: "transport_unavailable", cause: (error as Error).message };
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Collapsed presence view. Kept for the consumers outside the bound
    * send/capture/nudge/walk resolution path (OPR.0.5.4.2 mini-req 6 — their
    * adoption of the classification is a named follow-on). Callers that must
@@ -3042,12 +3086,14 @@ export class TmuxAdapter {
    *  for that pane, that the pid is still the process the caller observed (a reused pid, or another occupant, is refused);
    *  the guard's synchronous check runs last, right before the `kill`. */
   async signalPaneRuntime(paneTarget: string, pid: number, signal: "TERM" | "KILL",
-    stillThatProcess: (pane: string) => Promise<boolean>): Promise<TmuxResult> {
+    stillThatProcess: (pane: string) => Promise<boolean>, onAttempt?: () => void): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
       if (!await stillThatProcess(pane)) {
         return { ok: false, code: "process_changed", message: `pid ${pid} is no longer the agent observed in pane ${pane}; nothing was signalled.` };
       }
       beforeWrite();
+      // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
+      onAttempt?.();
       return this.signalPid(pid, signal);
     });
   }
@@ -3316,12 +3362,22 @@ export class TmuxAdapter {
     }
   }
 
-  /** Stop pipe-pane on a session. */
-  async stopPipePane(sessionName: string): Promise<TmuxResult> {
+  /** Stop pipe-pane on a session or pane. With the pane's server (pid and start time, as `paneTerminal` reads them), tmux
+   *  checks the server and stops in one command, so a pane id that a replaced server gave another session's pane is left
+   *  alone. The check reads the server itself, not the pane, so another server answers `guard_target_changed` whether or
+   *  not it has a pane with that id. */
+  async stopPipePane(sessionName: string, server?: { pid: string; start: string }): Promise<TmuxResult> {
     const target = exactTarget(sessionName, "pane");
+    const changed = "openrig-stop-target-changed";
+    const argv = server
+      ? ["tmux", "if-shell", "-F", `#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}`,
+        `pipe-pane -t '${target}'`, `display-message -p ${changed}`]
+      : ["tmux", "pipe-pane", "-t", target];
     try {
-      await this.run(["tmux", "pipe-pane", "-t", target],
-        `tmux pipe-pane -t ${shellQuote(target)}`);
+      const out = await this.run(argv, server ? undefined : `tmux pipe-pane -t ${shellQuote(target)}`);
+      if (server && out.includes(changed)) {
+        return { ok: false, code: "guard_target_changed", message: `${target} is no longer that pane on the tmux server it was read from (the server may have been replaced); its pipe was left alone.` };
+      }
       return { ok: true };
     } catch (err) {
       return classifyWriteError(err);

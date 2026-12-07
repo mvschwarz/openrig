@@ -13,7 +13,7 @@ import {
   shortQitemTail,
 } from "../lib/activity-visuals.js";
 import type { AgentActivitySummary, CurrentQitemSummary, SeatIdentityVerdictSummary } from "../hooks/useNodeInventory.js";
-import { ContextUsageRing } from "./ContextUsageRing.js";
+import { ContextUsageRing, contextUsageTextClass } from "./ContextUsageRing.js";
 import { ActivityRing } from "./topology/ActivityRing.js";
 import { getActivityCardClasses, getActivityCardSignal } from "./topology/activity-card-visuals.js";
 import { TerminalPreviewPopover } from "./topology/TerminalPreviewPopover.js";
@@ -51,6 +51,7 @@ interface RigNodeData {
   } | null;
   contextUsedPercentage?: number | null;
   contextConfiguredBudget?: ConfiguredContextBudget | null;
+  contextCompactionUsedPercentage?: number | null;
   contextFresh?: boolean;
   contextAvailability?: string;
   contextTotalInputTokens?: number | null;
@@ -240,6 +241,7 @@ export function RigNode({ data }: { data: RigNodeData }) {
               exhaustion?" (right ring, hollow). */}
           <ContextUsageRing
             configuredBudget={data.contextConfiguredBudget}
+            compactionPercent={data.contextCompactionUsedPercentage}
             percent={data.contextUsedPercentage}
             fresh={data.contextFresh}
             availability={data.contextAvailability}
@@ -257,22 +259,23 @@ export function RigNode({ data }: { data: RigNodeData }) {
           percent={data.contextUsedPercentage}
           availability={data.contextAvailability}
           fresh={data.contextFresh}
+          compactionPercent={data.contextCompactionUsedPercentage}
         />
 
         {/* Context usage — prominent big number */}
         <div className="flex items-end justify-between gap-3 pt-0.5">
-          {data.contextAvailability === "known" && typeof data.contextUsedPercentage === "number" ? (
+          {data.contextAvailability === "known" && (typeof data.contextUsedPercentage === "number" || typeof data.contextCompactionUsedPercentage === "number") ? (
             <div
-              className={`font-mono text-base font-bold leading-none ${
-                data.contextUsedPercentage >= 80 ? "text-red-600" :
-                data.contextUsedPercentage >= 60 ? "text-amber-600" :
-                "text-green-700"
-              }${!data.contextFresh ? " opacity-50" : ""}`}
+              className={`font-mono text-base font-bold leading-none ${contextUsageTextClass(data.contextUsedPercentage, data.contextFresh === true, data.contextAvailability, data.contextCompactionUsedPercentage)}`}
               data-testid="context-badge"
               title={data.contextFresh ? "Context usage (fresh)" : "Context usage (stale sample)"}
             >
-              {data.contextUsedPercentage}%
-              {data.contextConfiguredBudget && <span className="ml-1 text-on-surface-variant font-normal" title={configuredBudgetLabel(data.contextConfiguredBudget)}>
+              {typeof data.contextUsedPercentage === "number" ? `${data.contextUsedPercentage}%` : "?"}
+              {typeof data.contextCompactionUsedPercentage === "number" && data.contextCompactionUsedPercentage !== data.contextUsedPercentage ? (
+                <span className="ml-1 text-on-surface-variant font-normal" title="Claude's percentage of its auto-compact window">
+                  / {data.contextCompactionUsedPercentage}% compaction
+                </span>
+              ) : data.contextConfiguredBudget && <span className="ml-1 text-on-surface-variant font-normal" title={configuredBudgetLabel(data.contextConfiguredBudget)}>
                 / {data.contextConfiguredBudget.usedPercentage == null ? "?" : `${data.contextConfiguredBudget.usedPercentage}%`} budget
               </span>}
             </div>

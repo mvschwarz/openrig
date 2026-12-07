@@ -2519,6 +2519,8 @@ describe("StartupOrchestrator", () => {
       ok: true,
       startupStatus: "ready",
       continuityOutcome: "fresh",
+      // The conversation it couldn't resume has no record here, so no recap was sent, and the result says so.
+      warnings: [expect.stringContaining("No earlier-session recap was sent")],
     });
     expect(sendText).toHaveBeenNthCalledWith(
       1,
@@ -2527,6 +2529,244 @@ describe("StartupOrchestrator", () => {
     );
     expect(sendText.mock.calls[0]?.[1]).not.toContain("readiness for an assignment");
     expect(sendText).toHaveBeenNthCalledWith(2, "r01-impl", "/rename impl");
+    expect(sendText).toHaveBeenCalledTimes(2);
+  });
+
+  // A fresh session that should know what came before gets the earlier session's recap, read from that session's own
+  // record, as its last startup input; its row records only what was seen of the send (migration 210).
+  describe("an earlier session's recap on a fresh start", () => {
+    let codexHome: string;
+    let savedCodexHome: string | undefined;
+    beforeEach(() => {
+      savedCodexHome = process.env.CODEX_HOME;
+      codexHome = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "recap-codex-"));
+      process.env.CODEX_HOME = codexHome;
+    });
+    afterEach(() => {
+      if (savedCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = savedCodexHome;
+      nodeFs.rmSync(codexHome, { recursive: true, force: true });
+    });
+    const rollout = (thread: string) => {
+      const dir = nodePath.join(codexHome, "sessions", "2026", "12", "04");
+      nodeFs.mkdirSync(dir, { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(dir, `rollout-2026-12-04T10-00-00-${thread}.jsonl`), [
+        { type: "session_meta", payload: { id: thread } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "earlier question about the parser" }] } },
+        { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "earlier answer: it skips blank lines" }] } },
+      ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+    };
+    const row = (sessionId: string) => db.prepare("SELECT continuity, recap FROM sessions WHERE id = ?").get(sessionId) as { continuity: string | null; recap: string | null };
+    const codexFallback = () => mockAdapter({ runtime: "codex", launchHarness: vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "saved session missing", recovery: "retry_fresh" })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-token", resumeType: "codex_id" }) });
+
+    it("gives a resume that fell back to fresh the recap of the conversation it couldn't resume, last, and says it's a new session", async () => {
+      rollout("stale-token");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: codexFallback(), isRestore: true, resumeToken: "stale-token", resumeType: "codex_id",
+        startupActions: [makeIdentityAction()],
+      }));
+      expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "fresh" });
+      const sent = sendText.mock.calls.map((c) => c[1]);
+      expect(sent[0]).toContain("dev-impl@test-rig");
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).toContain("couldn't be resumed, so this is a new session");
+      expect(sent[1]).toContain("user: earlier question about the parser");
+      expect(sent[1]).toContain("assistant: earlier answer: it skips blank lines");
+      // Codex's input box isn't read: submitted, not seen consumed.
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "accepted" });
+    });
+
+    it("sends no recap to a resume that resumed, and records none", async () => {
+      rollout("kept-token");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex", launchHarness: vi.fn().mockResolvedValue({ ok: true as const, resumeToken: "kept-token", resumeType: "codex_id" }) }),
+        isRestore: true, resumeToken: "kept-token", resumeType: "codex_id", startupActions: [makeIdentityAction()],
+      }));
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "resumed" });
+      expect(sendText.mock.calls.map((c) => c[1]).join("\n")).not.toContain("recap of the earlier one");
+      expect(row(seed.sessionId)).toEqual({ continuity: "resumed", recap: "none" });
+    });
+
+    it("explains a fallback whose earlier record is gone, sends nothing for it, and records none", async () => {
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: codexFallback(), isRestore: true, resumeToken: "stale-token", resumeType: "codex_id", startupActions: [makeIdentityAction()],
+      }));
+      expect(result.warnings).toEqual([expect.stringContaining("No earlier-session recap was sent: its record is no longer in the seat's runtime home")]);
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "none" });
+    });
+
+    it("gives an explicit fresh start the recap it asked for, saying it was started fresh on request", async () => {
+      rollout("thread-before");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, _t: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex" }), predecessorRecap: { nativeId: "thread-before", runtime: "codex" },
+        startupActions: [makeIdentityAction()],
+      }));
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "fresh" });
+      expect(sendText.mock.calls.at(-1)?.[1]).toContain("This is a new session, started fresh on request.");
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "accepted" });
+    });
+
+    it("records a recap whose send failed as unconfirmed, and never resends it", async () => {
+      rollout("thread-before");
+      const seed = seedSession();
+      const sendText = vi.fn(async (_s: string, text: string) => text.includes("recap of the earlier one")
+        ? { ok: false as const, code: "send_failed", message: "pane went away" } : { ok: true as const });
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex" }), predecessorRecap: { nativeId: "thread-before", runtime: "codex" },
+        startupActions: [makeIdentityAction()],
+      }));
+      expect(result.warnings).toEqual([expect.stringContaining("The earlier-session recap may not have been submitted")]);
+      expect(sendText.mock.calls.filter((c) => c[1].includes("recap of the earlier one"))).toHaveLength(1);
+      expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "unconfirmed" });
+    });
+
+    // The recap is a startup input like any other, so a refused turn holds it or leaves it staged, the start reads
+    // as owed rather than ready, and "consumed" comes only from the recap's own send. Real Claude readiness reads the frames.
+    describe("on Claude, through the same refusal accounting as every startup input", () => {
+      let claudeHome: string;
+      let savedClaudeHome: string | undefined;
+      beforeEach(() => {
+        savedClaudeHome = process.env.CLAUDE_CONFIG_DIR;
+        claudeHome = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "recap-claude-"));
+        process.env.CLAUDE_CONFIG_DIR = claudeHome;
+        const dir = nodePath.join(claudeHome, "projects", "-fixture");
+        nodeFs.mkdirSync(dir, { recursive: true });
+        nodeFs.writeFileSync(nodePath.join(dir, "claude-before.jsonl"), [
+          { type: "user", sessionId: "claude-before", message: { role: "user", content: "earlier question about the parser" } },
+          { type: "assistant", sessionId: "claude-before", message: { role: "assistant", content: [{ type: "text", text: "earlier answer: it skips blank lines" }] } },
+        ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+      });
+      afterEach(() => {
+        if (savedClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedClaudeHome;
+        nodeFs.rmSync(claudeHome, { recursive: true, force: true });
+      });
+      const RECAP = "recap of the earlier one";
+      const readyEvents = (nodeId: string) => db.prepare("SELECT count(*) AS n FROM events WHERE node_id = ? AND type = 'node.startup_ready'").get(nodeId);
+      /** A Claude seat in a pane. `refuseFromCheck`: the login refusal shows from that readiness check after the first submit
+       *  on (1 = the first one). `refuseOnRecapPaste`: it arrives as the recap is pasted, before its Enter. */
+      function claudeSeat(refuse: { refuseFromCheck?: number; refuseOnRecapPaste?: boolean } = {}) {
+        const typed: string[] = [], submitted: string[] = [];
+        let refusal = false, composer = "", checksAfterSubmit = 0, resolved = false;
+        const frame = () => `${submitted.length ? "❯ First startup turn\n" : ""}${refusal
+          ? "● Login expired · Please run /login\n\n✻ Worked for 0s · done 7:22 PM\n" : ""}────────────────────\n❯ ${composer}\n────────────────────\n⏵⏵ accept edits on (shift+tab to cycle)\n`;
+        const t = mockTmux({
+          getPaneCommand: vi.fn(async () => "claude"),
+          capturePaneContent: vi.fn(async () => frame()),
+          sendText: vi.fn(async (_session: string, text: string) => {
+            typed.push(text); composer = text;
+            if (refuse.refuseOnRecapPaste && text.includes(RECAP)) refusal = true;
+            return { ok: true as const };
+          }),
+          sendKeys: vi.fn(async () => { submitted.push(composer); composer = ""; return { ok: true as const }; }),
+        });
+        const real = new ClaudeCodeAdapter({ tmux: t, sleep: async () => {}, fsOps: {
+          readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {}, listFiles: () => [],
+        } });
+        const adapter = mockAdapter({ runtime: "claude-code", checkReady: vi.fn(async (binding) => {
+          if (!resolved && refuse.refuseFromCheck !== undefined && submitted.length > 0 && ++checksAfterSubmit >= refuse.refuseFromCheck) refusal = true;
+          return real.checkReady(binding);
+        }) });
+        /** The person signs in again: the refusal is gone and doesn't come back. */
+        const resolve = () => { resolved = true; refusal = false; };
+        return { typed, submitted, adapter, orchestrator: createOrchestrator({ tmux: t }), composer: () => composer, resolve };
+      }
+      const start = (seat: ReturnType<typeof claudeSeat>, seed: ReturnType<typeof seedSession>, recap = true) =>
+        seat.orchestrator.startNode(makeInput(seed, { adapter: seat.adapter, startupActions: [makeIdentityAction()],
+          ...(recap ? { predecessorRecap: { nativeId: "claude-before", runtime: "claude-code" } } : {}) }));
+
+      it("reads consumed only when its own send was seen to clear the input box, and the seat starts", async () => {
+        const seed = seedSession(), seat = claudeSeat();
+        const result = await start(seat, seed);
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "fresh" });
+        expect(seat.submitted.at(-1)).toContain(RECAP);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "consumed" });
+      });
+
+      it("types nothing and never reads consumed when the refusal is first seen at the recap's own check, and the start is owed", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 1 });
+        const result = await start(seat, seed);
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toEqual([]);
+        expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
+        expect(row(seed.sessionId).recap).not.toBe("consumed");
+      });
+
+      it("never marks a start ready on an earlier input's confirmation when the refusal arrives after another readiness check", async () => {
+        // The bug's own order: the earlier input was seen to clear, a check read the seat healthy, then the refusal showed.
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 2 });
+        const result = await start(seat, seed);
+        expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
+        expect(row(seed.sessionId).recap).not.toBe("consumed");
+        expect(seat.typed.filter((t) => t.includes(RECAP)).length).toBeLessThanOrEqual(1);
+      });
+
+      it("leaves a recap pasted into a refused turn staged, without Enter or a replay, and the start is owed", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseOnRecapPaste: true });
+        const result = await start(seat, seed);
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toHaveLength(1);
+        expect(seat.submitted.some((s) => s.includes(RECAP))).toBe(false);
+        expect(seat.composer()).toContain(RECAP);
+        expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect((result.ok ? [] : result.errors).join(" ")).toContain("OpenRig pasted the next startup input");
+        expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
+        expect(row(seed.sessionId).recap).not.toBe("consumed");
+        // A staged recap may still be in the input box: no continuation is offered, so nothing can replay it blindly.
+        expect(seat.orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toBeNull();
+      });
+
+      it("keeps a recap held at its own check for the offered continuation, which types it once and records what it saw", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 1 });
+        const first = await start(seat, seed);
+        expect(first).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toEqual([]);
+        // The failed attempt's row records nothing: its continuity and recap are stamped only by a start that reaches ready.
+        expect(row(seed.sessionId)).toEqual({ continuity: null, recap: null });
+        const pending = seat.orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId);
+        expect(pending).toMatchObject({ mode: "fresh", predecessorRecap: { nativeId: "claude-before", runtime: "claude-code", why: "requested" } });
+        seat.resolve();
+        // As rig seat continue starts it (SeatLifecycleService.continueStartupUnchecked): the same occupant, no launch.
+        const continued = await seat.orchestrator.startNode(makeInput(seed, { adapter: seat.adapter, startupActions: [makeIdentityAction()],
+          skipHarnessLaunch: true, continueFreshStartup: true, ...(pending?.mode === "fresh" && pending.predecessorRecap ? { predecessorRecap: pending.predecessorRecap } : {}) }));
+        expect(continued).toMatchObject({ ok: true, startupStatus: "ready" });
+        expect(seat.typed.filter((t) => t.includes(RECAP))).toHaveLength(1);
+        expect(seat.submitted.filter((t) => t.includes(RECAP))).toHaveLength(1);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "consumed" });
+      });
+
+      it("continues a fresh start that held no recap without typing one", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 1 });
+        const first = await start(seat, seed, false);
+        expect(first).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        const pending = seat.orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId);
+        expect(pending).toMatchObject({ mode: "fresh" });
+        expect(pending).not.toHaveProperty("predecessorRecap");
+        seat.resolve();
+        const continued = await seat.orchestrator.startNode(makeInput(seed, { adapter: seat.adapter, startupActions: [makeIdentityAction()],
+          skipHarnessLaunch: true, continueFreshStartup: true }));
+        expect(continued).toMatchObject({ ok: true, startupStatus: "ready" });
+        expect(seat.typed.join("\n")).not.toContain(RECAP);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "none" });
+      });
+
+      it("sends no recap to an explicit fresh start that didn't ask for one, and records none", async () => {
+        const seed = seedSession(), seat = claudeSeat();
+        const result = await start(seat, seed, false);
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+        expect(seat.typed.join("\n")).not.toContain(RECAP);
+        expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "none" });
+      });
+    });
   });
 
   it("issues a selected startup challenge (oriented=missing, challenge in prompt)", async () => {
@@ -3008,6 +3248,7 @@ describe("StartupOrchestrator", () => {
       ok: true,
       startupStatus: "ready",
       continuityOutcome: "fresh",
+      warnings: [expect.stringContaining("No earlier-session recap was sent")],
     });
     expect(launchHarness).toHaveBeenCalledTimes(2);
     expect(launchHarness.mock.calls[0]![1]).toEqual({
@@ -3299,6 +3540,27 @@ describe("StartupOrchestrator", () => {
     }
   });
 
+  for (const unread of [true, false]) {
+    it(`#4347: a readiness timeout ${unread ? "whose launch script is still present says its run is unconfirmed, with the pane's last lines" : "whose launch script is gone says only the timeout"}`, async () => {
+      // A readiness reason that ends a sentence, as real ones do: the diagnosis follows without a doubled period.
+      const reason = "Waiting to confirm the new Claude process in this pane.";
+      const screen = "Update now? [Y/n] /\nbash: bin/sh: No such file or directory\nready$ \n";
+      const seed = seedSession();
+      const stagedLaunchUnread = vi.fn(() => unread);
+      const orch = createOrchestrator({ tmux: mockTmux({ stagedLaunchUnread, capturePaneContent: vi.fn(async () => screen) } as Partial<TmuxAdapter>) });
+      const adapter = mockAdapter({ checkReady: vi.fn(async () => ({ ready: false, reason })) });
+      const result = await orch.startNode(makeInput(seed, { adapter, readinessTimeoutMs: 100 }));
+      expect(result.ok).toBe(false);
+      const session = (stagedLaunchUnread.mock.calls[0] as unknown[] | undefined)?.[0];
+      expect(typeof session).toBe("string");
+      const timeout = `Readiness timeout after 0.1s — harness did not become interactive: ${reason}`;
+      if (!result.ok) expect(result.errors).toEqual([unread
+        ? `${timeout} OpenRig typed its launch line, and its launch script is still present, so OpenRig hasn't confirmed the pane's shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script may have run and failed to remove itself. `
+          + `The pane's last lines: "Update now? [Y/n] /" / "bash: bin/sh: No such file or directory" / "ready$". Look at the pane with rig capture ${String(session)}.`
+        : timeout]);
+    });
+  }
+
   it("readiness blocker fails immediately with the blocker reason instead of a timeout", async () => {
     const seed = seedSession();
     const adapter = mockAdapter({
@@ -3443,5 +3705,247 @@ describe("StartupOrchestrator", () => {
       expect(adapter.deliverStartup).not.toHaveBeenCalled();
       expect(adapter.launchHarness).not.toHaveBeenCalled();
     });
+  });
+});
+
+// #3766: a fresh launch of a seat whose launch fence applies (it was restarted in place, same occupant) publishes the
+// pane's one foreground Claude as the fence's process; the launch path is the only producer of that evidence.
+describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", () => {
+  const OLD = { pid: 300, startedAt: "Tue Dec  1 02:00:00 2026" };
+  const FRESH = "Tue Dec  1 03:00:00 2026";
+  let db: Database.Database;
+  let sessions: SessionRegistry;
+  afterEach(() => { db.close(); });
+
+  async function launchFresh(opts: { fenced: boolean; rows: () => Array<Record<string, unknown>> }) {
+    db = createFullTestDb();
+    sessions = new SessionRegistry(db);
+    const rigs = new RigRepository(db);
+    const node = rigs.addNode(rigs.createRig("test-rig").id, "impl", { runtime: "claude-code" });
+    const session = sessions.registerSession(node.id, "r01-impl");
+    sessions.updateStatus(session.id, "running");
+    if (opts.fenced) {
+      // As an in-place restart leaves it: fenced for this occupant, required for the restart's replacement.
+      sessions.enterLaunchFence(node.id, sessions.currentOccupantTenure(node.id)?.generationUuid ?? null);
+      sessions.recordFreshLaunchProcess(session.id, OLD);
+      expect(sessions.launchFence(node.id)).toMatchObject({ state: "required", process: OLD });
+    }
+    const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: mockTmux(),
+      readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
+      sleep: async () => {}, listProcesses: async () => opts.rows() as never });
+    const result = await orchestrator.startNode({ rigId: node.rigId, nodeId: node.id, sessionId: session.id, binding: makeBinding(),
+      adapter: mockAdapter(), plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false });
+    expect(result.ok).toBe(true);
+    const row = db.prepare("SELECT resume_launch_token, resume_launch_process FROM sessions WHERE id = ?").get(session.id) as Record<string, string | null>;
+    return { fence: sessions.launchFence(node.id), row };
+  }
+  // The pane (pid 4242) runs the fresh Claude directly, in the foreground.
+  const freshClaude = () => [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "claude", command: "/opt/bin/claude", startedAt: FRESH }];
+
+  it("one foreground Claude: the fence is required for it, with no token", async () => {
+    const { fence, row } = await launchFresh({ fenced: true, rows: freshClaude });
+    expect(fence).toMatchObject({ state: "required", process: { pid: 4242, startedAt: FRESH } });
+    expect(JSON.parse(row.resume_launch_process!)).toEqual({ pid: 4242, startedAt: FRESH });
+    expect(row.resume_launch_token).toBeNull();
+  });
+
+  it("a launch whose Claude can't be observed leaves the fence pending", async () => {
+    const { fence } = await launchFresh({ fenced: true, rows: () => [] });
+    expect(fence).toMatchObject({ state: "pending", process: null });
+  });
+
+  it("an unfenced seat records nothing", async () => {
+    const { fence, row } = await launchFresh({ fenced: false, rows: freshClaude });
+    expect(fence).toBeNull();
+    expect(row.resume_launch_process).toBeNull();
+  });
+});
+
+// #3766 slice 03: every Claude launch (classic, managed, restore and fork all come through startNode) records what it
+// started: the launched process, the installation's launcher, the file it selected and that file's version then.
+describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
+  // ps start times: one after the files these tests write, one before them.
+  const STARTED = "Fri Jan  1 00:00:00 2100";
+  const BEFORE_FILES = "Tue Dec  1 00:00:00 2026";
+  let db: Database.Database;
+  let root: string;
+  afterEach(() => { db.close(); nodeFs.rmSync(root, { recursive: true, force: true }); });
+
+  async function launch(opts: { rows: Array<Record<string, unknown>>; argv?: string[]; env?: Record<string, string>;
+    launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    version?: string | null; resumeToken?: string; launchedProcess?: { pid: number; startedAt: string };
+    /** Runs while `--version` reads its file: an update landing then. */
+    duringRead?: (file: string) => void }) {
+    db = createFullTestDb();
+    const sessions = new SessionRegistry(db);
+    const rigs = new RigRepository(db);
+    const node = rigs.addNode(rigs.createRig("test-rig").id, "impl", { runtime: "claude-code" });
+    const session = sessions.registerSession(node.id, "r01-impl");
+    sessions.updateStatus(session.id, "running");
+    const versionsRead: string[] = [];
+    const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: mockTmux(),
+      readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
+      sleep: async () => {}, listProcesses: async () => opts.rows as never,
+      claudeLaunchIo: { readLaunch: async () => (opts.argv ? { argv: opts.argv, env: opts.env ?? {} } : null),
+        readVersion: async (file) => { versionsRead.push(file); opts.duringRead?.(file); return opts.version === undefined ? "2.1.301" : opts.version; } } });
+    const adapter = mockAdapter({ launchHarness: vi.fn(async (_binding, o) => ({ ok: true as const,
+      ...(o.resumeToken ? { resumeToken: o.resumeToken, resumeType: "claude_id" } : {}),
+      ...(opts.launchedExecutable ? { launchedExecutable: opts.launchedExecutable } : {}),
+      ...(opts.launchedProcess ? { launchedProcess: opts.launchedProcess } : {}) })) });
+    const result = await orchestrator.startNode({ rigId: node.rigId, nodeId: node.id, sessionId: session.id, binding: makeBinding(),
+      adapter, plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false, ...(opts.resumeToken ? { resumeToken: opts.resumeToken } : {}) });
+    expect(result.ok).toBe(true);
+    return { record: sessions.claudeLaunch(session.id), versionsRead };
+  }
+  /** The pane's Claude; a native one's OS name is its version file's. It started after the test's files were written,
+   *  unless `startedAt` says otherwise. */
+  const paneClaude = (command: string, executablePath?: string, startedAt = STARTED) =>
+    [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: nodePath.basename(command.split(" ")[0]!), command, startedAt,
+      ...(executablePath ? { executablePath } : {}) }];
+  /** A native installation: version files and the stable launcher symlinked to one of them. */
+  function native(selected: "2.1.300" | "2.1.301") {
+    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
+    const v = (name: string) => { const at = nodePath.join(root, "versions", name); nodeFs.mkdirSync(nodePath.dirname(at), { recursive: true });
+      nodeFs.writeFileSync(at, "\x7fELF", { mode: 0o755 }); return at; };
+    const V300 = v("2.1.300"), V301 = v("2.1.301");
+    nodeFs.mkdirSync(nodePath.join(root, "bin"));
+    const stable = nodePath.join(root, "bin", "claude");
+    nodeFs.symlinkSync(selected === "2.1.300" ? V300 : V301, stable);
+    return { V300, V301, stable, PATH: `${nodePath.join(root, "bin")}:/usr/bin` };
+  }
+
+  it("classic (a bare `claude` its pane's shell ran): the launcher on the process's own PATH, the file it selects, its version", async () => {
+    const n = native("2.1.301");
+    const { record, versionsRead } = await launch({ rows: paneClaude("claude", n.V301), argv: ["claude"], env: { PATH: n.PATH } });
+    expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable, launcherHow: "the launch typed `claude`, looked up on its own PATH",
+      executable: n.V301, version: "2.1.301", by: "startup" });
+    expect(versionsRead).toEqual([n.V301]);
+  });
+
+  it("classic, through a wrapper on its PATH that execs a pinned Claude: the wrapper is the launcher; the version is the running file's", async () => {
+    const n = native("2.1.301");
+    const pinned = nodePath.join(root, "pinned-2.1.300", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(pinned));
+    nodeFs.writeFileSync(pinned, "\x7fELF", { mode: 0o755 });
+    const wrapper = nodePath.join(root, "wrap", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(wrapper));
+    nodeFs.writeFileSync(wrapper, `#!/bin/sh\nexec ${pinned} "$@"\n`, { mode: 0o755 });
+    const { record, versionsRead } = await launch({ rows: paneClaude(pinned, pinned), argv: [pinned], env: { PATH: `${nodePath.dirname(wrapper)}:${n.PATH}` }, version: "2.1.300" });
+    expect(record).toMatchObject({ launcher: wrapper, executable: wrapper, version: "2.1.300", launcherHow: "the launch typed `claude`, looked up on its own PATH" });
+    expect(versionsRead).toEqual([pinned]);
+  });
+
+  it("managed (and a resume): the launch's own launcher and the file it ran", async () => {
+    const n = native("2.1.300");
+    const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
+      launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable } });
+    expect(record).toMatchObject({ launcher: n.stable, executable: n.V300, version: "2.1.300", launcherHow: expect.stringContaining("on its PATH") });
+  });
+
+  // dev-review's slice 03 must-fix: only the file Claude runs is known, so no launcher is recorded (a restart then reports
+  // the launcher unknown rather than comparing a version file with itself).
+  it("its environment unreadable (no PATH lookup): no launcher, only the file it runs and that file's version", async () => {
+    const n = native("2.1.300");
+    const { record } = await launch({ rows: paneClaude("claude", n.V300), version: "2.1.300" });
+    expect(record).toMatchObject({ launcher: null, launcherHow: expect.stringContaining("not a launcher"), executable: n.V300, version: "2.1.300" });
+  });
+
+  // dev-review2's slice 03 must-fix: a kept pane's relaunch names the running Claude's resolved file; that is never the
+  // installation's launcher, version file or not. A launcher carried forward with it is recorded, as reconstructed.
+  it("a kept pane's relaunch: its resolved file is no launcher; a launcher carried forward is recorded as given", async () => {
+    const n = native("2.1.300");
+    const exe = nodePath.join(root, "lib", "claude-code", "bin", "claude.exe");
+    nodeFs.mkdirSync(nodePath.dirname(exe), { recursive: true });
+    nodeFs.writeFileSync(exe, "\x7fELF", { mode: 0o755 });
+    expect((await launch({ rows: paneClaude("claude", exe), version: "2.1.333", launchedExecutable: { path: exe, isScript: false } })).record)
+      .toMatchObject({ launcher: null, launcherHow: expect.stringContaining("named only the file it runs"), executable: exe, version: "2.1.333" });
+    db.close();
+    expect((await launch({ rows: paneClaude(n.V300, n.V300), version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false,
+      launcher: n.stable, launcherHow: "reconstructed when the pane was kept", launcherReconstructed: true } })).record)
+      .toMatchObject({ launcher: n.stable, launcherHow: "reconstructed when the pane was kept", launcherReconstructed: true, executable: n.V300, version: "2.1.300" });
+  });
+
+  // The re-checks' shared must: "file, not launcher" by structure, where a path is named. A Homebrew cask's resolved file
+  // is named `claude`, not a version: a classic launch whose PATH has no `claude` and whose command line names that file
+  // records no launcher. A plain `claude` its PATH lookup finds is the launcher, though it is the file it runs: its updater
+  // replaces it in place.
+  it("Homebrew's cask file named on the command line is no launcher; a plain `claude` found on its PATH is one", async () => {
+    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
+    const cask = nodePath.join(root, "Caskroom", "claude-code", "2.1.300", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(cask), { recursive: true });
+    nodeFs.writeFileSync(cask, "\x7fELF", { mode: 0o755 });
+    expect((await launch({ rows: paneClaude(cask, cask), argv: [cask], env: { PATH: "/nonexistent" }, version: "2.1.300" })).record)
+      .toMatchObject({ launcher: null, launcherHow: expect.stringContaining("only the file it runs"), executable: cask, version: "2.1.300" });
+    db.close();
+    const onPath = nodePath.join(root, "bin", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(onPath));
+    nodeFs.writeFileSync(onPath, "\x7fELF", { mode: 0o755 });
+    expect((await launch({ rows: paneClaude("claude", onPath), argv: ["claude"], env: { PATH: nodePath.dirname(onPath) }, version: "2.1.300" })).record)
+      .toMatchObject({ launcher: onPath, executable: onPath, version: "2.1.300" });
+  });
+
+  // dev-review2's re-check gap C: a resume's record is the process its readiness pinned, seen once more; another process
+  // in the pane by the time of the record (or the same pid started again) records nothing.
+  it("a resume records only the process its readiness pinned", async () => {
+    const n = native("2.1.300");
+    const resume = (launchedProcess: { pid: number; startedAt: string }) => launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t",
+      version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable }, launchedProcess });
+    expect((await resume({ pid: 4242, startedAt: STARTED })).record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable });
+    db.close();
+    expect((await resume({ pid: 4243, startedAt: STARTED })).record).toBeNull();
+    db.close();
+    expect((await resume({ pid: 4242, startedAt: BEFORE_FILES })).record).toBeNull();
+  });
+
+  it("a launch that named only a version-specific file records no launcher", async () => {
+    const n = native("2.1.300");
+    const { record } = await launch({ rows: paneClaude(n.V300, n.V300), version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false } });
+    expect(record).toMatchObject({ launcher: null, launcherHow: expect.stringContaining("named only the file it runs"), executable: n.V300, version: "2.1.300" });
+    db.close();
+    // A backstop: a version file given as the launcher is no launcher either.
+    expect((await launch({ rows: paneClaude(n.V300, n.V300), version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false, launcher: n.V300 } })).record)
+      .toMatchObject({ launcher: null, executable: n.V300 });
+  });
+
+  // dev-review's slice 03 should-fix: the version is the running process's only for the file it runs, unchanged since it
+  // started; an update landing between the launch and the record would otherwise be recorded as the running version.
+  it("its launcher repointed by the time of the record: the new file isn't the one it runs, so no version is recorded", async () => {
+    const n = native("2.1.301");
+    const { record, versionsRead } = await launch({ rows: paneClaude("claude", n.V300), argv: ["claude"], env: { PATH: n.PATH } });
+    expect(record).toMatchObject({ launcher: n.stable, executable: n.V301, version: null, versionNote: expect.stringContaining(`the process runs ${n.V300}`) });
+    expect(versionsRead).toEqual([]);
+  });
+
+  it("npm: the script its runtime runs, credited only when unchanged since the process started", async () => {
+    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
+    const cli = nodePath.join(root, "lib", "node_modules", "@anthropic-ai", "claude-code", "cli.js");
+    nodeFs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+    nodeFs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+    // Claude Code under node titles itself `claude`; the OS's file for it is node's.
+    const rows = (startedAt: string) => paneClaude("claude --resume t", "/usr/local/bin/node", startedAt);
+    const launched = { path: cli, isScript: true, launcher: nodePath.join(root, "bin", "claude") };
+    expect((await launch({ rows: rows(STARTED), launchedExecutable: launched })).record).toMatchObject({ executable: cli, version: "2.1.301" });
+    db.close();
+    // Replaced in place after the process started: the file's version now isn't the running one's.
+    expect((await launch({ rows: rows(BEFORE_FILES), launchedExecutable: launched })).record)
+      .toMatchObject({ executable: cli, version: null, versionNote: expect.stringContaining("changed after the process started") });
+  });
+
+  // dev-review's round-2 should-fix: the file is checked across the read too, as the restart's replacement is, since this
+  // record's version is the restart's version before.
+  it("its file replaced while its --version is read: that version isn't credited", async () => {
+    const n = native("2.1.301");
+    const replace = (file: string) => { const next = `${file}.new`; nodeFs.writeFileSync(next, "\x7fELF-new", { mode: 0o755 }); nodeFs.renameSync(next, file); };
+    const { record, versionsRead } = await launch({ rows: paneClaude("claude", n.V301), argv: ["claude"], env: { PATH: n.PATH }, duringRead: replace });
+    expect(versionsRead).toEqual([n.V301]);
+    expect(record).toMatchObject({ executable: n.V301, version: null, versionNote: expect.stringContaining("changed while its --version was read") });
+  });
+
+  it("an unreadable version is recorded as unknown; an unobserved launch records nothing", async () => {
+    const n = native("2.1.300");
+    expect((await launch({ rows: paneClaude(n.stable, n.V300), version: null, launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable } })).record)
+      .toMatchObject({ launcher: n.stable, version: null });
+    db.close();
+    expect((await launch({ rows: [] })).record).toBeNull();
   });
 });

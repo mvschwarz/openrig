@@ -4,9 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { parse } from "yaml";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createTestApp } from "./helpers/test-app.js";
 import { computeIntegrity, isSensitivePath, verifyIntegrity } from "../src/domain/bundle-integrity.js";
 import { pack, unpack } from "../src/domain/bundle-archive.js";
@@ -14,6 +11,7 @@ import { normalizeLegacyBundleManifest, serializeLegacyBundleManifest, validateL
 import { PodBundleSourceResolver } from "../src/domain/bundle-source-resolver.js";
 import { stringify } from "yaml";
 import { LOGIN_FILES, author, existingArchive, expectLoginMessage, integrityFs, put } from "./helpers/bundle-login-fixture.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // This policy test crosses the real archive/bootstrap boundary, with provider checks explicitly inert.
 vi.mock("../src/domain/rigspec-preflight.js", async original => ({
@@ -24,7 +22,7 @@ describe("known harness login paths in selected bundle content", () => {
   let root: string, db: Database.Database, harness: ReturnType<typeof createTestApp>;
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-login-"));
-    db = createDb(); migrate(db, ALL_MIGRATIONS); harness = createTestApp(db);
+    db = createAllMigrationsTestDb(); harness = createTestApp(db);
   });
   afterEach(() => { vi.restoreAllMocks(); db.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const post = (url: string, body: unknown) => harness.app.request(`/api/bundles/${url}`, {

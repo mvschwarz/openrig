@@ -81,33 +81,88 @@ current Claude session. A visible custom status line alone does not verify
 collection or end-to-end adoption/handover recovery. The wrapper above suppresses
 collector errors; remove its stderr redirection temporarily when diagnosing it.
 
-## Raw context and configured budget
+## Context percentage, Claude's compaction figure and configured budget
 
-Claude's raw percentage measures input tokens against the full model context
-window. `rig ps --nodes` also shows a configured-budget percentage when the
+OpenRig's context percentage for a Claude seat (`contextUsage.usedPercentage`,
+called raw usage here) measures input tokens against the full model context
+window, on every Claude Code version:
+
+- Before Claude Code 2.1.336, the status line's `used_percentage` is that
+  measure, and OpenRig takes it as sent. It does the same when the version is
+  missing or unreadable.
+- From 2.1.336, Claude's
+  [`used_percentage` counts against the auto-compact window](https://code.claude.com/docs/en/statusline),
+  or against the full window when auto-compact is off. OpenRig computes raw usage
+  from `total_input_tokens / context_window_size` as a whole percentage, and keeps
+  Claude's figure beside it as `contextUsage.compactionUsedPercentage`. If either
+  token field is missing, raw usage reads as unknown and Claude's figure is kept.
+
+Claude has already applied its own settings to that figure, so a window set
+through `autoCompactWindow` shows in it. `rig ps --nodes`, the graph badge and its
+context ring show it beside raw usage (`18% / 69% compaction`); `rig ps` and the
+badge leave it out when the two are equal. Seat context details and
+`rig whoami --full` show it whenever it is reported. Claude reports a percentage
+only, not the window's token count. Before 2.1.336 a window set only through
+`autoCompactWindow`, `/autocompact` or `--autocompact` remains unknown.
+
+`rig ps --nodes` also shows a configured-budget percentage when the
 collector sees `CLAUDE_CODE_AUTO_COMPACT_WINDOW` as a plain integer from 100,000
 to 1,000,000 tokens. The graph badge, its context ring, and seat context details
 show the same sampled budget. For example, 150,000 input tokens in a 1M window
-with a 200,000-token budget reads as 15% raw and 75% budget.
+with a 200,000-token budget reads as 15% raw and 75% budget. Where Claude's
+compaction figure differs from raw usage, `rig ps` and the graph badge show it in
+place of the budget percentage.
 
 The budget is capped at the reported model window. It is a configured limit,
 not an observed compaction trigger or countdown; OpenRig subtracts no fixed
-reserve. OpenRig deliberately leaves other native settings, defaults, suffix
-values such as `200k`, and out-of-range values unknown. Suffix support depends on
-the Claude version; settings can change during a session. OpenRig does not
-inspect native settings files to guess a limit. In particular, a budget set only
-through `autoCompactWindow`, `/autocompact` or `--autocompact` remains unknown.
-The CLI omits a budget footer when no budget is known; JSON and seat context
-details retain the unknown state. See Claude's
+reserve. The configured budget deliberately leaves other native settings,
+defaults, suffix values such as `200k`, and out-of-range values unknown. Suffix
+support depends on the Claude version; settings can change during a session.
+OpenRig does not inspect native settings files to guess a limit. The CLI omits the
+footer when there is neither a budget nor a differing compaction figure; JSON and
+seat context details retain the unknown budget. See Claude's
 [auto-compaction settings](https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction).
 
 The ratio uses current input, cache-read and cache-creation tokens, excluding
 output. Missing, invalid or all-zero current usage leaves the ratio unknown,
 including immediately after compaction. Budget data shares the raw sample's
-freshness and session/occupant checks. Existing watchdog thresholds, filters,
-health colors and compaction automation continue to use the raw percentage.
-JSON exposes the additional value as `contextUsage.configuredBudget`, with
-`tokens`, `usedPercentage` and `source`; older samples have no known budget.
+freshness and session/occupant checks. JSON exposes the additional value as
+`contextUsage.configuredBudget`, with `tokens`, `usedPercentage` and `source`;
+older samples have no known budget.
+
+Managed compaction, automatic or requested, reads Claude's compaction figure when
+a sample has one and raw usage otherwise, including when it compares usage with
+its threshold. The `warning` and `critical` context states follow the same figure:
+the `contextUsage.state` filter, the health summary counts, and the context colors
+in the graph and topology views. The main percentage shown stays raw usage, and so
+do the `contextUsage.percent` filter, the `context-usage-threshold` watchdog policy
+and context-pressure health findings. The configured budget drives none of these.
+
+### Where to set the managed compaction threshold
+
+On Claude Code 2.1.336 and later, `policies.claude_compaction.threshold_percent`
+is a percent of Claude's auto-compact window (of the full window when Claude's
+auto-compact is off), because managed compaction compares it with Claude's
+compaction figure. Claude compacts on its own about 33K tokens below that window.
+Claude Code's documentation gives about 367K tokens for a 400K window and about
+967K for 1M, which is about 92% and 97%.
+
+OpenRig's preparation turn, which writes the restore map before `/compact`, adds
+tokens of its own, so keep the threshold at least about 40K tokens below Claude's
+point. That margin is OpenRig's estimate, not a Claude figure. The default 80
+suits windows of 400K and larger: 80% of 400K is 320K, about 47K below Claude's
+point. `rig compact-plan` shows this room for each Claude seat (`thresholdRoom` in `--json`) and names
+the seats where it may be too small. On a 200K window, use about 60 or lower (120K, about 47K below). That
+figure is inferred: Claude's documentation doesn't give the 200K point, and the
+same 33K buffer would put it near 167K, about 83%. To compact later, raise Claude's `autoCompactWindow`
+rather than the threshold. When that window is already the model's full window,
+Claude caps it there, so raise the threshold instead, as long as it still leaves
+the room above (about 40K, OpenRig's estimate): on a 1M window, 90 moves the trigger
+from 800K to 900K, about 67K below the documented 967K point.
+
+Before 2.1.336, Claude's figure measured the full context window, so a threshold
+chosen then fires earlier on 2.1.336 and later whenever the auto-compact window is
+smaller than the full window.
 
 ## Claude usage-limit detection
 

@@ -57,12 +57,16 @@ Don't copy credentials into a project to get around them.
 > - **Starting OpenRig, for the coding agent you use** (paths are the usual defaults):
 >   - Codex: hooks, workspace trust and team-selected config fragments (including MCP) in the selected
 >     `CODEX_HOME/config.toml`, default `~/.codex/config.toml`. These affect other Codex sessions using that home.
+>     OpenRig's activity hooks go in `hooks.json` beside it instead when that file exists, unless your own hooks are
+>     only in `config.toml`; when that changes they move, keeping any you turned off and their trust.
 >     Activity hooks use a daemon-owned relay copy under `OPENRIG_HOME/runtime/assets/`. Existing hooks migrate
 >     once to that stable path; moving the same OpenRig version to another Node installation then leaves hook
 >     commands and trust records unchanged. The daemon refreshes the copy from its own shipped relay at startup.
->   - Claude Code: workspace trust in `~/.claude.json`, and activity hooks in the project's
->     `.claude/settings.local.json`, plus a status line unless you already have your own. `rig down` takes the hooks
->     and status line back out once no Claude seat uses that directory.
+>   - Claude Code: workspace trust in `~/.claude.json`, plus activity hooks and context collection in each managed
+>     launch's own settings, not your project's files; your own status line takes precedence. A Claude session that's
+>     already running and joins a team inside tmux (with `rig attach --self`, for example) gets OpenRig's status line
+>     in the project's `.claude/settings.local.json` instead, unless that file already sets your own. `rig down` takes
+>     OpenRig's entries back out of that file once no Claude seat uses that directory.
 >   - Discovery skills go in `~/.claude/skills` and `~/.agents/skills`.
 >   - Each seat's `CLAUDE.md` or `AGENTS.md` gets OpenRig's managed blocks (culture, identity, onboarding). One more
 >     line, pointing an agent at its seat skills, is added only on a yes: saved at setup, or set where the daemon runs
@@ -211,15 +215,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.27/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.27/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.27/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.27` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.30` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -245,11 +249,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.27/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.27/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
 Codex and may install a missing one, as described below. A failed step prints
@@ -402,12 +406,16 @@ While the kernel's other seats are running, `rig up kernel --existing` refuses
 (it restores only a kernel with no live session), so start one stopped seat with
 `rig launch kernel <logical id>` (`--plan` first). It restores that seat from the
 kernel snapshot that restore ranks first: the newest usable automatic one (taken
-before `rig down`, on the periodic schedule, or at a runtime switch), even when a
-manual one is newer, and otherwise the newest usable one. `--plan` names the
-snapshot it picked and any newer usable one, and `--snapshot-id <id>` picks one
-yourself. Under the default restore policy, which the kernel's seats keep, it
-resumes the seat's saved conversation; a seat it can't resume is reported as
-waiting for a decision, not as started.
+before `rig down`, on the periodic schedule, at a runtime switch, at a fresh launch
+or at a handover), even when a manual one is newer, and otherwise the newest usable
+one. `--plan` names the snapshot it picked and any newer usable one, but not the
+conversation the launch will resume. Under the default restore policy, which the
+kernel's seats keep, it resumes the seat's saved conversation, or the seat's current
+conversation when that snapshot predates it: the result names the one it followed
+(`followedCurrentSession`) and warns that the snapshot is older. A seat whose current
+conversation has no recorded id, or that it can't resume, is reported as waiting for
+a decision, not as started. `--snapshot-id <id>` picks a snapshot yourself, and the
+launch then resumes that snapshot's conversation, not a newer current one.
 `rig seat launch <seat> --fresh --reason "…"` instead starts a new conversation
 with no continuity source: use it only when you want a fresh occupant, since the
 seat's earlier conversation isn't carried.
@@ -916,8 +924,10 @@ rig seat set-runtime dev-review@starter --runtime claude-code --reason "Codex li
 
 The dry run shows the target's settings and where each comes from (an explicit
 option, the seat's agent spec for the target runtime, or the runtime's own
-default), what is cleared, and the costs below. Nothing changes until you run it
-without `--dry-run`.
+default), what is cleared, and the costs below. For a switch to Claude Code it also
+checks, by reading `claude --help`, that the installed Claude Code offers the selected
+permission mode, and names a blocker when it doesn't or can't tell; the real switch
+checks again before it launches. Nothing changes until you run it without `--dry-run`.
 
 Use `--runtime pi` to move a Claude Code or Codex seat to Pi; use `--runtime
 claude-code` or `--runtime codex` to move back. Pi uses a fresh managed state
@@ -1182,7 +1192,8 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   listener is up, it writes `daemon.json`, as `rig daemon start` does for the
   daemon it starts. So `rig status`, `rig daemon stop` and `rig crash-cart` read a
   supervised daemon as they read any other. After a clean stop, it removes that
-  record if it still matches its own publication. After a failed shutdown the
+  record if it still matches its own publication. A stop whose terminal-view cleanup
+  fails reports `failed`, not a clean stop, and writes no clean mark. After a failed shutdown the
   record stays, as `rig daemon stop` keeps it, so `rig status` still reads it.
 - **Don't also run `rig daemon start` against a supervised daemon.** While the
   supervised daemon runs, `rig daemon start` stops with `Daemon already running`.
@@ -1193,7 +1204,8 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   any other way (`rig daemon start` in a terminal, or `rig up`, `rig start` or
   `rig context` starting one) gets that shell's environment, bearer tokens
   included, not the unit's. `rig daemon status` says which bearer checks the
-  running daemon started with.
+  running daemon started with, the addresses it listens on, and whether one is
+  exposed without a bearer check or on a public address.
 - **Give the daemon its environment in the unit.** As the entry, it reads
   `OPENRIG_HOME`, `OPENRIG_PORT` (default 7433) and `OPENRIG_DB` (default
   `$OPENRIG_HOME/openrig.sqlite`) from its environment, not `daemon.port` or
@@ -1240,6 +1252,10 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
 A systemd user unit, `~/.config/systemd/user/openrig-daemon.service`. `ExecStart`
 names your `node` (`command -v node`) and the daemon entry inside the installed
 CLI, `$(npm root -g)/@openrig/cli/daemon/dist/index.js` for a global npm install.
+The entry takes no arguments; its environment sets it up. If its arguments include
+`--help` or `--version`, it answers and exits 0, starting no daemon. Any other
+argument is ignored with a warning on stderr, and the daemon starts from its
+environment as it would without it.
 
 ```ini
 [Unit]
@@ -1331,6 +1347,25 @@ For anything that watches the daemon, and for a script that starts it with
   Other commands print that check's message on stderr and exit 1, with nothing on
   stdout. Branch on `code`, and on the exit status: a missing result is not an empty
   fleet, and a timeout isn't proof the daemon is down.
+- **A request that never reached the daemon is sent again.** By default the CLI
+  sends a request again when it never reached the daemon (for example, the
+  connection was refused while the daemon restarted), and repeats a read whose
+  network route to the daemon was unreachable (`EHOSTUNREACH`, `ENETUNREACH`). It
+  makes up to 6 attempts, the first included, each after a random wait between
+  zero and a limit that starts at 1 second and doubles up to 30 seconds
+  (`transport.retry_attempts`, `transport.retry_base_ms` and
+  `transport.retry_cap_ms` change those numbers). All of it stays inside the
+  call's own time limit: 5 seconds unless the command sets another. A write that
+  may have reached the daemon is never sent again. Attempts and waits share that
+  one time limit: once it runs out, the call stops instead of starting a new
+  retry window. A command that finds no daemon when it starts still stops with
+  the check above. A refused connection can therefore take up to the call's
+  time limit to end as `daemon_unreachable`. Each retry prints a line on
+  stderr such as `[openrig] Daemon request retry: attempt 2/6, waiting 734ms.`,
+  and when the attempts or the time run out, a line such as
+  `[openrig] Gave up after 3 attempts over 5s; the last error follows.` comes
+  before the error. Turn it off with `rig config set transport.retry_enabled false`,
+  or with `OPENRIG_TRANSPORT_RETRY_ENABLED=false` in the command's environment.
 - **Restart after the process has exited.** After `rig daemon stop` or a SIGTERM,
   wait until the PID is gone and the port refuses connections, not for a fixed
   delay. The shutdown budget is 10 seconds, and `rig daemon stop` waits 12.
