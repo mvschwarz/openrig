@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import nodePath from "node:path";
 import type { TmuxAdapter } from "./tmux.js";
 import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
+import { SEAT_ENV_KEYS_VAR, parseSeatEnvKeys } from "../domain/seat-env.js";
 import type { OmpSeatLocation } from "../domain/omp-seat-location.js";
 import { observeOmpApprovalMode, type AppliedLaunchObservation } from "../domain/permission-drift.js";
 import {
@@ -38,6 +39,8 @@ export interface OmpSeatLauncherDeps {
   stateRoot: string;
   seatLocation?: (sessionName: string) => OmpSeatLocation;
   seatSkillsRootForSession?: (sessionName: string) => string | undefined;
+  /** Non-reserved env variable names declared in rig/member `env:` for this seat, forwarded from the pane shell. */
+  seatEnvKeys?: (nodeId: string | undefined, sessionName: string) => readonly string[];
   /** Absolute path to the seat extension the daemon ships (assets/omp/openrig-seat.js). */
   seatExtensionPath: string;
   seatLaunchEnvironment?: SeatLaunchEnvironment;
@@ -167,6 +170,19 @@ export class OmpSeatLauncher {
       // Not on the daemon's launch PATH: leave it to the pane's.
     }
     const selection = this.readPluginSelection(sessionName);
+    const declaredSeatEnvKeys = new Set<string>();
+    if (this.deps.seatEnvKeys) {
+      try {
+        for (const key of this.deps.seatEnvKeys(request.nodeId, sessionName)) declaredSeatEnvKeys.add(key);
+      } catch { /* Stored seat env unavailable; keep session marker names if present. */ }
+    }
+    if (typeof this.tmux.getSessionEnv === "function") {
+      try {
+        for (const key of parseSeatEnvKeys(await this.tmux.getSessionEnv(sessionName, SEAT_ENV_KEYS_VAR))) {
+          declaredSeatEnvKeys.add(key);
+        }
+      } catch { /* Unreadable session env leaves one-off names omitted. */ }
+    }
     const bare = buildOmpLaunchCommand({
       ompCommand,
       paths,
@@ -182,6 +198,7 @@ export class OmpSeatLauncher {
       forkRef: request.forkRef,
       contextSidecarPath: this.deps.contextSidecarPath?.(this.location(sessionName).canonicalSession),
       nodeExecutable: this.deps.nodeExecutable,
+      seatEnvKeys: [...declaredSeatEnvKeys],
     });
     // The seat launch environment puts the seat's identity and the paired `rig` in front; without it the pane's own
     // environment, which the node launcher already set, is what the command forwards.

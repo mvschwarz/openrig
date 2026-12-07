@@ -13,6 +13,7 @@ import { EnvironmentPlatform } from "./domain/environment-platform.js";
 import { OpenShellDriver } from "./adapters/openshell-driver.js";
 import { isBoundTerminalSeat } from "./domain/terminal-seat.js";
 import { seatRuntimeHomeBySession, seatAccountHome, effectiveRuntimeHome, type HomeRuntime } from "./domain/seat-runtime-home.js";
+import { SEAT_PROXY_CA_ENV_VARS } from "./domain/seat-env.js";
 import { recheckHeldNotices, recordedRecoveryInability, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, wireCompactionNoticeSeatRemoval } from "./domain/compaction-restore-notice.js";
 import { ClaudeTokenUsage, claudeTokenUsageReader } from "./domain/provider/claude-token-usage.js";
 import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
@@ -922,9 +923,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   tmuxAdapter.launchEnvironment = () => ({
     inheritTmuxEnvironment: tmuxOptionSettings.resolveOne("terminal.inherit_tmux_environment").value === true,
     // Reuse the selected auth/endpoint channel, not every daemon credential.
-    // Ordinary shell/config roots remain daemon-selected; seat overrides are merged by the adapter.
-    env: { ...Object.fromEntries(["LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR"]
-      .map(key => [key, process.env[key]])), ...launchSessionEnv },
+    // Ordinary shell/config roots and proxy/CA settings remain daemon-selected; seat overrides are merged by the adapter.
+    env: { ...Object.fromEntries([
+      "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+      "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR",
+      ...SEAT_PROXY_CA_ENV_VARS,
+    ].map(key => [key, process.env[key]])), ...launchSessionEnv },
     // #2030: on Linux, the daemon's runtime directory, with a session bus address that can't connect.
     runtimeDir: seatRuntimeDir(process.env),
   });
@@ -1116,6 +1120,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       const row = db.prepare(`SELECT n.id FROM sessions s JOIN nodes n ON n.id = s.node_id
         WHERE s.session_name = ? AND n.runtime = 'omp-tui' ORDER BY s.id DESC LIMIT 1`).get(sessionName) as { id: string } | undefined;
       return row ? seatSkillPathsForNode(db, row.id)?.skillsRoot : undefined;
+    },
+    seatEnvKeys: (nodeId, sessionName) => {
+      const resolvedNodeId = nodeId ?? (db.prepare(`SELECT n.id FROM sessions s JOIN nodes n ON n.id = s.node_id
+        WHERE s.session_name = ? AND n.runtime = 'omp-tui' ORDER BY s.id DESC LIMIT 1`).get(sessionName) as { id: string } | undefined)?.id;
+      return resolvedNodeId ? Object.keys(rigRepo.getEffectiveSeatEnv(resolvedNodeId)) : [];
     },
     tmux: tmuxAdapter,
     fsOps: ompFsOps,
