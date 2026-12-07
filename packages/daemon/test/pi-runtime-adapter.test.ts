@@ -1377,7 +1377,7 @@ describe("optional run authority preserves existing native dispatch", () => {
   it("rechecks the selected launch before a known-no-effect long-command retry", async () => {
     const finish = vi.fn(async () => {}), callback = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
     const sendShellCommand = vi.fn(async () => ({ ok: false as const, code: "launch_path_too_long", message: "not dispatched" }));
-    const adapter = new PiRuntimeAdapter({ tmux: mockTmux({ sendShellCommand }), fsOps: memFs(), stateRoot: STATE_ROOT,
+    const adapter = new PiRuntimeAdapter({ tmux: { ...mockTmux(), sendShellCommand } as unknown as TmuxAdapter, fsOps: memFs(), stateRoot: STATE_ROOT,
       runnerEntryPath: RUNNER, runnerGrants: async () => ({ grantId: "own", generation: "g", wrap: s => `wrapped ${s}`, dispatched: () => {}, finish }) });
     expect(await adapter.launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never,
       { name: SESSION, beforeNativeDispatch: callback })).toMatchObject({ ok: false, error: expect.stringContaining("selection changed") });

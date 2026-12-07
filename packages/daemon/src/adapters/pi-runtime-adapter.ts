@@ -326,8 +326,6 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     if (!binding.tmuxSession) {
       return { ok: false, error: `No tmux session bound — cannot launch the ${this.runtime === "pi" ? "Pi" : "OMP"} harness` };
     }
-    const changedSelection = () => ({ ok: false as const, error: "Selected history changed during runner launch preparation; no native command was sent.", recovery: "attention_required" as const });
-    if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return changedSelection();
     if (opts.resumeToken && opts.forkSource) {
       return { ok: false, error: "resumeToken and forkSource are mutually exclusive — pick one" };
     }

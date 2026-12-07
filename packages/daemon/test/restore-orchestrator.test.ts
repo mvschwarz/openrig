@@ -2181,7 +2181,7 @@ describe("RestoreOrchestrator", () => {
     (orch as any).claudeResume.canResume = vi.fn(() => false);
     (orch as any).codexResume.canResume = vi.fn(() => false);
     await (orch as any).attemptResume(node.id, "pi-session", "pi_session_file", "/s.jsonl", "/work", null, "zai/glm", "floor", "high");
-    expect(piResume).toHaveBeenCalledWith("pi-session", "pi_session_file", "/s.jsonl", "/work", "zai/glm", "floor", "high");
+    expect(piResume).toHaveBeenCalledWith("pi-session", "pi_session_file", "/s.jsonl", "/work", "zai/glm", "floor", "high", undefined, undefined);
   });
 
   it("nonexistent snapshot -> { ok: false, code: 'snapshot_not_found' }", async () => {
@@ -8853,12 +8853,13 @@ describe("RestoreOrchestrator", () => {
       const result = await orch.restore(snap.id);
       expect(result.ok).toBe(true);
 
-      // Pi resume: (sessionName, resumeType, resumeToken, cwd, model, resolvedPosture, effort, launchWrapper)
+      // Pi resume: (sessionName, resumeType, resumeToken, cwd, model, resolvedPosture, effort, launchWrapper, beforeNativeDispatch)
       const piCall = (piResume.resume as ReturnType<typeof vi.fn>).mock.calls[0]!;
       expect(piCall).toBeDefined();
-      expect(piCall).toHaveLength(8);
+      expect(piCall).toHaveLength(9);
       expect(piCall[6]).toBe("high");
       expect(piCall[7]).toEqual(["rtk", "--pi-wrap"]);
+      expect(piCall[8]).toBeTypeOf("function");
 
       // Codex resume: 7 base args + 7 tail args (effort, nonInterruptive, kernelAuthority, teamPermissionDefault, seatCodexHome, codexPermissions, beforeNativeDispatch) + launchWrapper at index 14
       const codexCall = (codexResume.resume as ReturnType<typeof vi.fn>).mock.calls[0]!;
