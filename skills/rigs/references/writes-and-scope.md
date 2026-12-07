@@ -136,12 +136,18 @@ start adds OpenRig's again. Write only the settings their purpose needs.
 
 **If Codex already rejects the config** (an earlier bare `enabled = false` table, say): this conversation can't repair
 it, because Codex rejects the file before you get a turn. Tell the person to fix it outside Codex, in an editor or a
-terminal: open the file the error names (`~/.codex/config.toml`, or `config.toml` in their `CODEX_HOME`). For each
-`[mcp_servers.exa]` and `[mcp_servers.context7]` table with neither a `url` nor a `command` line, add the `url` line
-above; leave a table that has either one as it is (a `url` beside a `command` is invalid too). If such a table sits
-inside OpenRig's managed block, move it, whole, below the block's `# END` line, or OpenRig's next Codex seat start
-replaces it and turns the server back on. Or delete their tables to let OpenRig's entries come back. Then they start
-Codex again.
+terminal: open the file the error names (`~/.codex/config.toml`, or `config.toml` in their `CODEX_HOME`) and check
+every `[mcp_servers.exa]` and `[mcp_servers.context7]` table, not only the one named, because Codex names one problem at
+a time:
+- **The same table twice** ("duplicate key"): delete OpenRig's copy, the one inside its managed block with only a `url`
+  line. If both copies are theirs, keep one.
+- **Neither a `url` nor a `command` line** ("invalid transport"): add the `url` line above.
+- **Both** ("url is not supported for stdio"): delete the `url` line. OpenRig's own tables have no `command`, so the
+  `command` and its `args` are theirs, and a `url` beside `args` is invalid too.
+- **A table of theirs inside OpenRig's managed block** (one with `enabled = false` or a `command`): move it, whole,
+  below the block's `# END` line, or OpenRig's next Codex seat start replaces it and turns the server back on.
+
+Leave any other table as it is. Or delete their tables to let OpenRig's entries come back. Then they start Codex again.
 
 **The optional conversation plugin after a setup they limited:** a limited setup they approved (a Codex config diff with
 no plugin or hook entries, say) is neither a yes to the optional openrig plugin for this conversation nor a no to hearing
