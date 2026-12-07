@@ -19,12 +19,16 @@ import { watchdogHistorySchema } from "../src/db/migrations/032_watchdog_history
 import { watchdogCompactionUnitsSchema } from "../src/db/migrations/214_watchdog_compaction_units.js";
 const SEAT = "dev-impl@seat-rig";
 describe("a count watchdog reads the node its target name addresses, as the target generation does (#4219)", () => {
-  it("an archived generation of the same address with the newest session row does not lend its compactions to the current seat", async () => {
+  const freshDb = () => {
     resetCompactionReadCache();
     const db = createFullTestDb();
-    for (const m of [watchdogHistorySchema, contextUsageWatchdogSchema, contextUsageWatchdogGenerationSchema, idleGateFiredConditionSchema, contextUsageWatchdogUnitsSchema, watchdogCompactionUnitsSchema]) { try { migrate(db, [m]); } catch (e) { console.log("D6C2 migrate", m.name, String(e).slice(0,120)); } }
+    for (const m of [watchdogHistorySchema, contextUsageWatchdogSchema, contextUsageWatchdogGenerationSchema, idleGateFiredConditionSchema, contextUsageWatchdogUnitsSchema, watchdogCompactionUnitsSchema]) migrate(db, [m]);
     db.exec("CREATE INDEX IF NOT EXISTS idx_events_node_type_seq ON events(node_id, type, seq)");
-    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    return { db, rigs: new RigRepository(db), sessions: new SessionRegistry(db) };
+  };
+
+  it("an archived generation of the same address with the newest session row does not lend its compactions to the current seat", async () => {
+    const { db, rigs, sessions } = freshDb();
     const start = (nodeId: string, claudeId: string) => { const s = sessions.registerSession(nodeId, SEAT); sessions.updateStatus(s.id, "running");
       db.prepare("UPDATE sessions SET resume_type='claude_id', resume_token=? WHERE id=?").run(claudeId, s.id);
       sessions.updateBinding(nodeId, { tmuxSession: SEAT, tmuxPane: "%1" }); return s.id; };
@@ -66,13 +70,6 @@ describe("a count watchdog reads the node its target name addresses, as the targ
     sessions.updateStatus(sessions.registerSession(node.id, sessionName).id, "running");
     sessions.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: name });
     return node;
-  };
-  const freshDb = () => {
-    resetCompactionReadCache();
-    const db = createFullTestDb();
-    for (const m of [watchdogHistorySchema, contextUsageWatchdogSchema, contextUsageWatchdogGenerationSchema, idleGateFiredConditionSchema, contextUsageWatchdogUnitsSchema, watchdogCompactionUnitsSchema]) migrate(db, [m]);
-    db.exec("CREATE INDEX IF NOT EXISTS idx_events_node_type_seq ON events(node_id, type, seq)");
-    return { db, rigs: new RigRepository(db), sessions: new SessionRegistry(db) };
   };
 
   it("an external-CLI seat addressed by its external session name reads its own compactions", () => {

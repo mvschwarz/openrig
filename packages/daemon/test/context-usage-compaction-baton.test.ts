@@ -83,6 +83,8 @@ describe("a count watchdog with a continuity action (cutover baton), once per la
     await tick(j.jobId);
     expect(batons()).toHaveLength(1);                     // the owed notice is retried; the baton is the same one
     expect(sent.length).toBeGreaterThanOrEqual(2);
+    const retry = (sent[1] as { continuityAction?: { launchKey?: string; occupantGeneration: string } }).continuityAction;
+    expect(retry).toMatchObject({ launchKey: "g1", occupantGeneration: "g2" });   // the adoption changed the generation, not the launch
     expect(repo.getByIdOrThrow(j.jobId).lastFiredCondition).toBeNull();   // a notice that failed or is held is not delivered
   });
 
@@ -97,6 +99,11 @@ describe("a count watchdog with a continuity action (cutover baton), once per la
     tenures([["g1", "initial"], ["g2", "adopt"], ["g3", "handover"]]);
     report(5, "own", "g3"); report(6, "own", "g3");
     await tick(j.jobId);
-    expect(batons()).toHaveLength(2);
+    // Each baton is named for its launch, not its generation: the first launch's key, then the new launch's.
+    expect(batons()).toEqual([`qitem-continuity-${j.jobId}-g1`, `qitem-continuity-${j.jobId}-g3`]);
+    // The action itself carries the launch key a count job's fire names, so a rename of that note cannot silently fall back
+    // to generation-keyed ids.
+    const actions = sent.map((r) => (r as { continuityAction?: { launchKey?: string; occupantGeneration: string } }).continuityAction);
+    expect(actions.map((a) => a?.launchKey)).toEqual(["g1", "g3"]);
   });
 });
