@@ -9,7 +9,10 @@
 // actually resume" probe is intentionally out of scope (heavy + must not
 // mutate live state); format validation is the safe, side-effect-free floor.
 
+import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
+
 export type ResumeType = "claude_id" | "codex_id" | "pi_session_file" | "omp_session_file" | "omp_tui_session_file";
+export type CommunityResumeType = `community:${string}`;
 
 export interface ResumeTokenValidationOk {
   ok: true;
@@ -123,4 +126,37 @@ export function validateResumeToken(
     return validateSessionFileToken(resumeType, token);
   }
   return validateIdShapedToken(resumeType, token);
+}
+
+export interface CommunityResumeTokenValidationOk {
+  ok: true;
+  resumeType: CommunityResumeType;
+  /** The trimmed token to persist. Internal value — never logged/echoed. */
+  token: string;
+}
+
+/** #4551 — format validation for a community harness's `community:<name>` resume token.
+ *  Matches `usableCommunityNativeRef` and preserves the same redaction guarantee as
+ *  built-in runtimes (the raw token never appears in any error message). */
+export function validateCommunityResumeToken(
+  runtime: string,
+  rawToken: unknown,
+): CommunityResumeTokenValidationOk | ResumeTokenValidationErr {
+  if (typeof rawToken !== "string") {
+    return { ok: false, error: "Resume token is missing or not a string." };
+  }
+  const token = rawToken.trim();
+  if (token.length === 0) {
+    return { ok: false, error: "Resume token is empty." };
+  }
+  if (token.length > 512) {
+    return { ok: false, error: "Resume token is too long (max 512 characters)." };
+  }
+  if (!usableCommunityNativeRef(token)) {
+    return {
+      ok: false,
+      error: "Resume token contains disallowed whitespace or control characters.",
+    };
+  }
+  return { ok: true, resumeType: `community:${runtime}`, token };
 }

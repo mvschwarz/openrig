@@ -40,7 +40,9 @@ import { launchStatusIsRunning } from "../domain/restore-orchestrator.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import type { MiddlewareHandler } from "hono";
 import type { EventBus } from "../domain/event-bus.js";
-import { validateResumeToken } from "../domain/resume-token-validation.js";
+import { validateCommunityResumeToken, validateResumeToken } from "../domain/resume-token-validation.js";
+import { isCommunityHarnessRuntime } from "../domain/built-in-runtimes.js";
+import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
 
@@ -797,8 +799,27 @@ sessionAdminRoutes.post("/:sessionName/resume-token", terminalAuthGuard(), async
   }
 
   // FR-2: validate per runtime; reject malformed. The error is redacted (it
-  // never contains the token value).
-  const validation = validateResumeToken(ctx.runtime, body["token"]);
+  // never contains the token value). Community harnesses with an installed
+  // preset declaring `resume: true` persist `community:<runtime>` (#4551).
+  let validation: { ok: true; resumeType: string; token: string } | { ok: false; error: string };
+  if (isCommunityHarnessRuntime(ctx.runtime)) {
+    const preset = loadCommunityHarnessPreset(ctx.runtime);
+    if (!preset.ok) {
+      return c.json({
+        error: "invalid_token",
+        message: `set-resume-token requires an installed community harness preset for "${ctx.runtime}" with resume enabled.`,
+      }, 422);
+    }
+    if (!preset.preset.resume) {
+      return c.json({
+        error: "invalid_token",
+        message: `Community harness "${ctx.runtime}" does not declare resume support (resume: true).`,
+      }, 422);
+    }
+    validation = validateCommunityResumeToken(ctx.runtime, body["token"]);
+  } else {
+    validation = validateResumeToken(ctx.runtime, body["token"]);
+  }
   if (!validation.ok) {
     return c.json({ error: "invalid_token", message: validation.error }, 422);
   }
