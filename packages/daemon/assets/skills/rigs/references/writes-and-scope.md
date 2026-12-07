@@ -38,7 +38,8 @@ in plain words, without pasting the config. They go in the selected Codex config
 *Example, from Codex:* "Before the team's Codex seats start, OpenRig writes these to `~/.codex/config.toml`: [the writes
 above, in plain words]. OK to go ahead? Separately: do you also want the optional openrig plugin for this conversation
 (`openrig@openrig-app`, not the team's `openrig-core@openrig`)? It would bring the team's questions and result in here
-between turns; without it they wait until you next write. It adds its marketplace and plugin entry to the same file and a
+between turns (on a Codex whose `codex queue` has `--resume`, such as 0.171.0; 0.162.1 still holds them until you next
+write); without it they wait until you next write. It adds its marketplace and plugin entry to the same file and a
 copy of the plugin under `plugins/cache`, and it works after you exit and resume this conversation and trust its two hooks.
 OpenRig's own seats leave it out, so its review stays here (Codex 0.151.0 or later, unless a managed Codex config turns it on)."
 
@@ -110,7 +111,8 @@ daemon's effective value. Hooks off still leaves the independent writes above.
 Don't edit OpenRig's installed files to change how it behaves: an edit they declined stays declined, and a later edit
 to the same files is that same edit, not a settings change. To keep
 exa and context7 off, Codex's own setting is a whole entry of theirs, with the server's `url` and `enabled = false`, in
-the same config:
+the same config, outside OpenRig's managed block (the lines between `# BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT` and
+its `# END` line):
 
 ```toml
 [mcp_servers.exa]
@@ -122,18 +124,24 @@ url = "https://mcp.context7.com/mcp"
 enabled = false
 ```
 
-Keep the `url` line. Codex needs a `url` or a `command` in every `[mcp_servers.<name>]` table: one with only
+Keep the `url` line. Codex needs exactly one of `url` or `command` in every `[mcp_servers.<name>]` table: one with only
 `enabled = false` is an invalid configuration, and Codex refuses to start or take a turn with it ("invalid transport",
-naming the line in `config.toml`), the person's own conversation included. OpenRig doesn't change a table of theirs or
-add its own for that server (with both of theirs there, its managed block holds only its BEGIN and END comment lines),
-so their entry is all Codex sees. If they remove their entries, the next Codex seat start adds OpenRig's again. Write
-only the settings their purpose needs.
+naming the line in `config.toml`), the person's own conversation included. If a Codex seat has already started, that
+managed block may hold OpenRig's own `[mcp_servers.exa]` or `[mcp_servers.context7]`: take that table out of the block
+in the same edit that adds theirs, because TOML doesn't allow a table twice and Codex would refuse the whole file. Don't
+put theirs inside the block either: OpenRig rewrites the block at the next Codex seat start. With a table of theirs
+there, OpenRig doesn't change it or add its own for that server (with both of theirs there, its managed block holds only
+its BEGIN and END comment lines), so their entry is all Codex sees. If they remove their entries, the next Codex seat
+start adds OpenRig's again. Write only the settings their purpose needs.
 
 **If Codex already rejects the config** (an earlier bare `enabled = false` table, say): this conversation can't repair
 it, because Codex rejects the file before you get a turn. Tell the person to fix it outside Codex, in an editor or a
-terminal: open the file the error names (`~/.codex/config.toml`, or `config.toml` in their `CODEX_HOME`), and add the
-`url` line above under each `[mcp_servers.exa]` and `[mcp_servers.context7]` that lacks one, or delete those tables to
-let OpenRig's entries come back. Then they start Codex again.
+terminal: open the file the error names (`~/.codex/config.toml`, or `config.toml` in their `CODEX_HOME`). For each
+`[mcp_servers.exa]` and `[mcp_servers.context7]` table with neither a `url` nor a `command` line, add the `url` line
+above; leave a table that has either one as it is (a `url` beside a `command` is invalid too). If such a table sits
+inside OpenRig's managed block, move it, whole, below the block's `# END` line, or OpenRig's next Codex seat start
+replaces it and turns the server back on. Or delete their tables to let OpenRig's entries come back. Then they start
+Codex again.
 
 **The optional conversation plugin after a setup they limited:** a limited setup they approved (a Codex config diff with
 no plugin or hook entries, say) is neither a yes to the optional openrig plugin for this conversation nor a no to hearing

@@ -308,6 +308,8 @@ function world(options: WorldOptions = {}) {
         fsOps: { homedir: os.tmpdir(), readFile: (p: string) => fs.readFileSync(p, "utf8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c),
           exists: fs.existsSync, mkdirp: (p: string) => { fs.mkdirSync(p, { recursive: true }); } },
         codexHome: configHome, activityRelayPath: path.join(configHome, "activity-relay.cjs"),
+        // Fixture-local, so the machine's own /etc/codex (a managed config naming a plugin, say) can't change the outcome.
+        codexSystemConfigDir: path.join(path.dirname(configHome), "codex-system"),
         resolveManagedConfigSettings: async () => ({ enabled: true, codexVersion: options.codexVersion ?? "0.155.1" }),
       })
     : options.realResumeBuilder
