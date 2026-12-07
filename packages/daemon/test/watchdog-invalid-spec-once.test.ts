@@ -26,6 +26,8 @@ describe("a watchdog job whose stored spec can't be used", () => {
   let errors: unknown[];
   let parsed: string[];
   let clock: number;
+  // Runs inside an evaluation, as it parses its job's spec: work done "during an earlier job's evaluation".
+  let onParse: ((specYaml: string) => void) | undefined;
 
   beforeEach(() => {
     db = createAllMigrationsTestDb();
@@ -36,6 +38,7 @@ describe("a watchdog job whose stored spec can't be used", () => {
     errors = [];
     parsed = [];
     clock = Date.now();
+    onParse = undefined;
   });
   afterEach(() => db.close());
 
@@ -53,7 +56,7 @@ describe("a watchdog job whose stored spec can't be used", () => {
       jobsRepo, historyLog: log, eventBus: bus, now: () => new Date(clock),
       deliver: async (req) => { deliveries.push(req); return { status: "ok" }; },
       // Each evaluation parses its job's spec first, so the specs parsed are the evaluations made.
-      parseSpec: (specYaml) => { parsed.push(specYaml); return parseWatchdogSpec(specYaml); },
+      parseSpec: (specYaml) => { parsed.push(specYaml); onParse?.(specYaml); return parseWatchdogSpec(specYaml); },
       ...(queue ? {
         resolvePreDeliveryTerminalReason: ({ jobId }: { jobId: string }) => queue.resolveWatchdogPreDeliveryTerminalReason(jobId),
         resolveQueueWait: (input: { jobId: string }) => queue.evaluateWaitReminder(input),
@@ -269,6 +272,88 @@ describe("a watchdog job whose stored spec can't be used", () => {
     expect(reaching("good@rig")).toBe(2);
     expect(heldFlushes).toHaveBeenCalledTimes(2);
     expect(jobsRepo.getById(bad.jobId)?.state).toBe("active");
+  });
+
+  // A parked row's timer, its message emptied the way an older version or a hand edit leaves it, so its policy refuses it.
+  async function emptyMessageParkTimer(queue: QueueRepository, owner: string) {
+    const row = await queue.create({ sourceSession: "orch@rig", destinationSession: owner, body: "work", nudge: false });
+    await queue.update({ qitemId: row.qitemId, actorSession: owner, state: "blocked", blockedOn: "external:cooldown", wakeAfterSeconds: 60 });
+    const timer = (db.prepare("SELECT wake_ref FROM queue_transition_wakes WHERE qitem_id = ? AND wake_kind = 'timer'")
+      .get(row.qitemId) as { wake_ref: string }).wake_ref;
+    store(timer, `target: { session: ${owner} }\nmessage: ""\n`);
+    return { row, timer };
+  }
+  const queueFor = () => {
+    const queue = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    queue.attachOutbox(new OutboxHandler(db));
+    queue.attachWatchdogJobsRepository(jobsRepo);
+    return queue;
+  };
+  // What a row's park ending does in one step: the row leaves its park and its timer ends with the park's reason.
+  const endPark = (qitemId: string, timer: string) => {
+    db.prepare("UPDATE queue_items SET state = 'done', blocked_on = NULL WHERE qitem_id = ?").run(qitemId);
+    jobsRepo.markTerminal(timer, "park_ended:done");
+  };
+  const terminalRows = (jobId: string) => log.listForJob(jobId, 20).filter((h) => h.outcome === "terminal");
+
+  it("a park that ends while an earlier job is evaluated keeps its own ending; the pass doesn't retire it again", async () => {
+    const queue = queueFor();
+    const good = register("good@rig");
+    db.prepare("UPDATE watchdog_jobs SET registered_at = ? WHERE job_id = ?").run("2026-01-01T00:00:00.000Z", good.jobId);
+    const { row, timer } = await emptyMessageParkTimer(queue, "owner@rig");
+    const { passes } = setup(queue);
+    await passes(1);
+    expect((errors[0] as Error).message).toContain(`watchdog job ${timer} (periodic-reminder) can't be used: policy_spec_invalid (message)`);
+
+    // The pass lists both jobs; while it evaluates the first, the second one's park ends.
+    onParse = (specYaml) => { if (specYaml.includes("good@rig") && jobsRepo.getById(timer)?.state === "active") endPark(row.qitemId, timer); };
+    await passes(1);
+
+    expect(jobsRepo.getById(timer)).toMatchObject({ state: "terminal", terminalReason: "park_ended:done" });
+    expect(terminalRows(timer)).toEqual([]);
+    expect(reaching("good@rig")).toBe(2);
+  });
+
+  it("passing over a job that ended after the pass's list was read leaves the job's own ending", async () => {
+    const queue = queueFor();
+    const { row, timer } = await emptyMessageParkTimer(queue, "owner@rig");
+    const { passes, engine } = setup(queue);
+    await passes(1);
+    const listed = jobsRepo.getById(timer)!;
+    endPark(row.qitemId, timer);
+
+    // The job as the pass listed it, still active there, now ended in the store.
+    engine.passOverInvalidSpec(listed);
+
+    expect(jobsRepo.getById(timer)).toMatchObject({ state: "terminal", terminalReason: "park_ended:done" });
+    expect(terminalRows(timer)).toEqual([]);
+  });
+
+  it("passing over jobs whose policy refused their spec takes an event-loop turn before each one's queue check", async () => {
+    const queue = queueFor();
+    const ids = ["one", "two", "three"].map((name, i) => {
+      const job = register(`${name}@rig`);
+      store(job.jobId, `target: { session: ${name}@rig }\nmessage: ""\n`);
+      db.prepare("UPDATE watchdog_jobs SET registered_at = ? WHERE job_id = ?").run(`2026-01-0${i + 1}T00:00:00.000Z`, job.jobId);
+      return job.jobId;
+    });
+    const order: string[] = [];
+    let measuring = false;
+    const read = queue.resolveWatchdogPreDeliveryTerminalReason.bind(queue);
+    vi.spyOn(queue, "resolveWatchdogPreDeliveryTerminalReason").mockImplementation((jobId) => {
+      if (measuring) { order.push(jobId); setImmediate(() => order.push("turn")); }
+      return read(jobId);
+    });
+    const { passes, status } = setup(queue);
+    await passes(1);
+    expect(errors).toHaveLength(3);
+
+    measuring = true;
+    await passes(1);
+
+    // Each check ran on its own turn, not all of them back to back. The jobs stay listed as invalid, counted twice.
+    expect(order.slice(0, 5)).toEqual([ids[0], "turn", ids[1], "turn", ids[2]]);
+    for (const id of ids) expect((await status(id)).invalid).toMatchObject({ code: "policy_spec_invalid", count: 2 });
   });
 
   it("any other evaluation error is still logged and retried on each pass, as before", async () => {

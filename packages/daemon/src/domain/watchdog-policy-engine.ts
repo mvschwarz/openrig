@@ -383,7 +383,7 @@ export class WatchdogPolicyEngine {
 
   /** Note that this job's stored spec failed to parse or evaluate. "new" the first time for this spec (the caller reports
    *  it), "known" after that, and null when the error isn't a spec problem. Nothing is stopped or changed: the scheduler
-   *  passes over the job until its spec changes (passesOverInvalidSpec). */
+   *  passes over the job until its spec changes (invalidSpecPassOver). */
   noteInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">, err: unknown): "new" | "known" | null {
     const problem = watchdogSpecProblem(err);
     if (!problem) return null;
@@ -403,27 +403,36 @@ export class WatchdogPolicyEngine {
     return { code: known.code, field: known.field, message: known.message, since: known.since, count: known.count };
   }
 
-  /** Whether a scheduler pass can leave this job out: its stored spec is unchanged since it was found unusable, so an
-   *  evaluation would fail the same way again. The pass still counts as one that found the problem, so list and status
-   *  read as before. A missing `target.session` isn't settled by the spec alone (the job's own target can supply it), so
-   *  that job is evaluated again on each pass, as is any job whose last failure wasn't a spec problem.
-   *
-   *  One thing an evaluation could still do needs no spec: a spec its policy refused had parsed, so the evaluation
-   *  reached the owning domain's check and was retired once that domain proved it no longer actionable (a park timer
-   *  whose every row was transferred). A passed-over job gets that check and is retired the same way. A spec that
-   *  doesn't parse never reached the check, so it isn't asked for. */
-  passesOverInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml" | "policy">): boolean {
+  /** Whether a scheduler pass can leave this job out, read from the in-memory record alone (a map lookup). Its stored spec
+   *  is unchanged since it was found unusable, so an evaluation would fail the same way again.
+   *  - "skip": its spec doesn't parse; only a changed spec can make it usable.
+   *  - "check": its policy refused a spec that parsed. One thing its evaluation could still do needs no spec: it reached
+   *    the owning domain's check and was retired once that domain proved it no longer actionable (a park timer whose every
+   *    row was transferred). So before it's left out it gets that check (passOverInvalidSpec), which reads that domain, and
+   *    the pass takes an event-loop turn first, as before an evaluation.
+   *  - null: evaluate it. That's any job with no known problem or a changed spec, one whose last failure wasn't a spec
+   *    problem, and one missing `target.session`, which the job's own target can supply. */
+  invalidSpecPassOver(job: Pick<WatchdogJob, "jobId" | "specYaml">): "skip" | "check" | null {
     const known = this.knownInvalidSpec(job);
-    if (!known || known.field === "target.session") return false;
+    if (!known || known.field === "target.session") return null;
+    return known.code === "policy_spec_invalid" ? "check" : "skip";
+  }
+
+  /** Leave out a job invalidSpecPassOver named, counting the pass as one that found its problem, so list and status read
+   *  as before. A "check" job whose owning domain proves it no longer actionable is retired instead, the way its
+   *  evaluation would have retired it, but only while it's still active: a pass works from a list read before earlier
+   *  jobs ran, and a job that ended meanwhile keeps its own ending. */
+  passOverInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml" | "policy">): void {
+    const known = this.knownInvalidSpec(job);
+    if (!known) return;
     const reason = known.code === "policy_spec_invalid" ? this.resolvePreDeliveryTerminalReason?.({ jobId: job.jobId }) : null;
     if (reason) {
       // Clear only after retire returns; failures retain the diagnostic. A later pass retries only if the job remains active.
-      this.retire(job, reason, this.now().toISOString());
+      if (this.jobsRepo.getById(job.jobId)?.state === "active") this.retire(job, reason, this.now().toISOString());
       this.invalidSpecs.delete(job.jobId);
-      return true;
+      return;
     }
     known.count += 1;
-    return true;
   }
 
   private knownInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">) {

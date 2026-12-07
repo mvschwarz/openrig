@@ -148,18 +148,21 @@ export class WatchdogScheduler {
       // Everything done for one job is inside its own error boundary, so a failure is that job's and the pass goes on.
       try {
         // A job whose unchanged stored spec is already known to be unusable would fail the same way again: the pass leaves
-        // it out (still counted, and still shown in list and status) until its spec changes, or retires it once its owning
-        // domain proves it no longer actionable (passesOverInvalidSpec, which reads that domain).
-        if (this.policyEngine.passesOverInvalidSpec(job)) continue;
+        // it out (still counted, and still shown in list and status) until its spec changes. One whose spec doesn't parse
+        // costs a map lookup. One whose policy refused its spec first gets its owning domain's check, which reads that
+        // domain and may retire it, so it takes its turn below like an evaluation (invalidSpecPassOver).
+        const passOver = this.policyEngine.invalidSpecPassOver(job);
+        if (passOver === "skip") { this.policyEngine.passOverInvalidSpec(job); continue; }
         // Let the event loop take a turn between jobs (the #2649 pattern): an evaluate that does its work without real I/O
         // resolves at once, and awaiting it only runs microtasks, so without this one pass over every due job held the
-        // loop, and no request was answered until it ended. A job stopped meanwhile isn't evaluated; order is unchanged.
+        // loop, and no request was answered until it ended. A job stopped or ended meanwhile is left alone; order is unchanged.
         if (evaluated) {
           await yieldToLoop();
           if (this.shuttingDown) return;
           if (this.jobsRepo.getById(job.jobId)?.state !== "active") continue;
         }
         evaluated = true;
+        if (passOver === "check") { this.policyEngine.passOverInvalidSpec(job); continue; }
         await this.policyEngine.evaluate(job, passStartedAt.toISOString(), pass);
       } catch (err) {
         // A stored spec the daemon can't read or use would fail the same way on every pass. It's reported once for that
