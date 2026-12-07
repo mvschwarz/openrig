@@ -2109,8 +2109,8 @@ resume the earlier one: check the pane with rig capture <seat> first.
 --plan starts no Codex process: the network override, --no-daemon and add-dirs are
 taken from the running Codex's own command line, not probed again. Building the
 command can create OpenRig's own seat-bin link, as every managed launch does.
-A restart that started under an earlier daemon run and never recorded a result is
-shown as staleRestart; it does not block a new restart.
+A restart that started and never recorded a result, and isn't running in this
+daemon, is shown as staleRestart; it does not block a new restart.
 Linux and macOS: the running Codex's arguments, Codex home and working directory are
 read from /proc on Linux, and on macOS from its launch record (KERN_PROCARGS2) and
 lsof, for a Codex running as the daemon's own user. Elsewhere, or when the OS gives no

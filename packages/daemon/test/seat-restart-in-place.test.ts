@@ -92,6 +92,8 @@ interface WorldOptions {
   historyCapture?: string;
   throwAt?: "signalPid" | "sendResumeCommand" | "readProcessAfter" | "signalPaneProcess" | "respawnPane" | "verifyResumeInPane" | "restorePaneOption";
   daemonStartedAt?: Date;
+  /** Awaited as the restart signals Codex: the restart is under way (#4628). */
+  onSignal?: () => Promise<void>;
   /** Only post-relaunch process observations; preflight and stop retain the existing table. */
   replacementRows?: (read: number, rows: NativeProcessRow[]) => NativeProcessRow[];
   replacementTiming?: { pollMs: number; timeoutMs: number };
@@ -222,6 +224,7 @@ function world(options: WorldOptions = {}) {
       : undefined,
     signalPid: async (pid: number, signal: string): Promise<TmuxResult> => {
       calls.push(`signalPid ${pid} ${signal}`);
+      await options.onSignal?.();
       maybeThrow("signalPid");
       // The launch script ends with Codex, so its sh exits too.
       if (!options.codexIgnoresSignals) { rows = rows.filter((row) => row.executableName !== "codex" && row.pid !== 150); paneCommand = rootShell; }
@@ -400,7 +403,7 @@ function world(options: WorldOptions = {}) {
   });
   const events = () => (db.prepare("SELECT type, payload FROM events WHERE type LIKE 'seat.restart_in_place%' ORDER BY seq").all() as Array<{ type: string; payload: string }>)
     .map((row) => ({ type: row.type, ...JSON.parse(row.payload) }));
-  return { db, service, node, session, calls, launches, proofHomes, builds, previews, launchGenerations, events, sessionRegistry, tmux, respawnOpts,
+  return { db, eventBus, service, node, session, calls, launches, proofHomes, builds, previews, launchGenerations, events, sessionRegistry, tmux, respawnOpts,
     wrapperBinDir: wrapperEnv?.binDir,
     replacementYields, get replacementReads() { return replacementReads; }, get relaunched() { return relaunched; },
     setRows: (next: NativeProcessRow[]) => { rows = next; },
@@ -770,10 +773,13 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     expect(w.calls).toEqual([]);
   });
 
-  it("refuses while an earlier restart has no recorded result, and a request that waited behind another", async () => {
+  // #4628: an earlier start with no recorded result, while no restart of the seat runs in this daemon, is a result that
+  // wasn't recorded, not a restart in flight: it is reported, not refused.
+  it("an earlier restart with no recorded result, and none running, is reported as stale, not refused", async () => {
     const w = world();
     w.db.prepare("INSERT INTO events (rig_id, node_id, type, payload) VALUES (?, ?, 'seat.restart_in_place_started', '{}')").run("r", w.node.id);
-    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "again" })).toMatchObject({ ok: false, code: "restart_in_progress" });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "again" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified",
+      staleRestart: { detail: expect.stringContaining("no restart of this seat is running in it") } });
   });
 
   it("refuses a direct-native pane whose remain-on-exit cannot be read (it could not be put back)", async () => {
@@ -1313,12 +1319,39 @@ describe("#1196 round 1: every exit after started records a result; stale starts
     expect(result).toMatchObject({ ok: true, outcome: "restarted_account_unverified", staleRestart: { oldPid: 77 } });
   });
 
-  it("a started restart under this daemon is still in flight: --plan and execute refuse", async () => {
+  // #4628: only a restart running in this daemon is in progress. A start under this daemon with no result and no restart
+  // running is reported as stale, as one from before the daemon started is.
+  it("a started restart under this daemon that isn't running in it is reported as stale, in --plan and execute, not refused", async () => {
     const w = world({ daemonStartedAt: new Date("2026-10-12T21:00:00Z") });
     startedAt(w, "2026-10-12 21:00:05");
-    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "restart_in_progress" });
-    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x" })).toMatchObject({ ok: false, code: "restart_in_progress" });
-    expect(w.calls).toEqual([]);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, staleRestart: {
+      startedAt: "2026-10-12T21:00:05.000Z", oldPid: 77, pane: "%1", detail: expect.stringContaining("under this daemon") } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified", staleRestart: { oldPid: 77 } });
+  });
+
+  it("a restart running in this daemon is in progress to --plan until it records its result (#4628)", async () => {
+    const during: unknown[] = [];
+    const w = world({ onSignal: async () => { during.push(await w.service.restartInPlace({ seatRef: SEAT, plan: true })); } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(during).toEqual([expect.objectContaining({ ok: false, code: "restart_in_progress" })]);
+    const after = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(after).toMatchObject({ ok: true, lastRestart: { outcome: "restarted_account_unverified" } });
+    expect(after).not.toHaveProperty("staleRestart");
+  });
+
+  // #4628, the issue's case: the finished event's write fails, so the journal keeps an unmatched start under this daemon.
+  // The restart isn't running any more, so the seat can be planned and restarted again, its lost result reported.
+  it("after a restart whose finished event couldn't be written, the seat isn't refused as in progress (#4628)", async () => {
+    const w = world();
+    const persist = w.eventBus.persistWithinTransaction.bind(w.eventBus);
+    w.eventBus.persistWithinTransaction = ((event: { type: string }) => {
+      if (event.type === "seat.restart_in_place_finished") throw new Error("injected write failure");
+      return persist(event as never);
+    }) as typeof w.eventBus.persistWithinTransaction;
+    await expect(w.service.restartInPlace({ seatRef: SEAT, reason: "x" })).rejects.toThrow("injected write failure");
+    w.eventBus.persistWithinTransaction = persist;
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true,
+      staleRestart: { detail: expect.stringContaining("no restart of this seat is running in it") } });
   });
 
   it("--plan shows the last recorded result", async () => {
