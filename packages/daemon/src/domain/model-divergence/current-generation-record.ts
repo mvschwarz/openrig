@@ -384,7 +384,7 @@ export async function resolveLiveCodexThreadId(
   const panePid = await deps.getPanePid(sessionTarget);
   if (!panePid) return { ok: false, reason: `no live pane pid for ${sessionTarget}` };
   const processes = await deps.listProcesses();
-  const codexPids = findDescendants(processes, panePid, isCodexRuntimeCommand);
+  const codexPids = findDescendants(processes, panePid, (command, row) => row.platform === "win32" ? nativeExecutableIs(row, "codex") : isCodexRuntimeCommand(command));
   if (codexPids.length === 0) return { ok: false, reason: `no codex process under the live pane of ${sessionTarget}` };
   const ids = new Set<string>();
   const readStarts = new Map<number, string | undefined>();

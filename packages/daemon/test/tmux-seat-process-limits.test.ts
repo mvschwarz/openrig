@@ -589,6 +589,8 @@ describe("a positive inability: the fresh launch is not started, process_limits_
 });
 
 describe("Windows Job commit memory", () => {
+  // Simulated win32 on another host: the Windows environment provides SystemRoot.
+  beforeEach(() => { vi.stubEnv("SystemRoot", "C:\\Windows"); });
   it("requires a started receipt and verified member before accepting a fresh launch", async () => {
     Object.defineProperty(process, "platform", { value: "win32" });
     const h = makeAdapter({ limits: { "node-a": { memoryMax: 268435456 } } });

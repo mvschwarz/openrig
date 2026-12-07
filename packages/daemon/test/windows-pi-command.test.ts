@@ -16,7 +16,7 @@ describe("Windows Pi executable resolution", () => {
     expect(observed).toEqual({ home, configured: home, selected: true, other: false, hook: false });
   });
 
-  it("resolves a standard npm shim without evaluating cmd.exe", () => {
+  it.runIf(process.platform === "win32")("resolves a standard npm shim without evaluating cmd.exe", () => {
     const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), "pi-resolve-")));
     const pkg = path.join(dir, "node_modules", "@earendil-works", "pi-coding-agent");
     try {
