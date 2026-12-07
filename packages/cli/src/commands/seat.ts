@@ -9,6 +9,7 @@ import type { StatusDeps } from "./status.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { localSelfHostId, originFor, runOnSshHost, type RunOnHostDeps } from "../lib/run-on-host.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
+import { rigIdForHandle } from "../rig-handle.js";
 import { seatLaunchAdditionLines, type SeatLaunchAdditionsView } from "../seat-launch-additions-lines.js";
 
 export type SeatDeps = StatusDeps;
@@ -643,7 +644,7 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
     if (result.status >= 400) process.exitCode = result.status >= 500 ? 2 : 1;
   };
   cmd.command("history")
-    .requiredOption("--rig <id>", "Exact rig ID")
+    .requiredOption("--rig <rig>", "Rig name or ID")
     .requiredOption("--node-id <id>", "Exact durable node ID")
     .option("--snapshot-id <id>", "Validate a reference returned by this list")
     .option("--history-session-id <id>", "Validate a reference returned by this list")
@@ -658,7 +659,19 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
       const deps = getDeps(); const daemon = await getDaemonStatus(deps.lifecycleDeps, { cleanupStaleState: false });
       if (!daemonStatusGuard(daemon, { json: opts.json })) return;
       const client = deps.clientFactory(getDaemonUrl(daemon));
-      const path = `/api/startup/${encodeURIComponent(opts.rig)}/nodes/${encodeURIComponent(opts.nodeId)}/history`;
+      // The daemon reads this route by rig ID only, and answers any miss as an unavailable seat.
+      // So a rig name resolves here, and a shared or unknown name stops with what is actually wrong.
+      const target = await rigIdForHandle(client, opts.rig);
+      if (!target.ok || !target.known) {
+        const refusal = target.ok
+          ? { ok: false, code: "rig_not_found", message: `No active rig is named '${opts.rig}', and no rig has that ID. rig ps --json lists each rig's name and ID.` }
+          : { ok: false, code: "rig_ambiguous", message: target.message, candidates: target.candidates };
+        if (opts.json) console.log(JSON.stringify(refusal, null, 2));
+        else console.error(refusal.message);
+        process.exitCode = 1;
+        return;
+      }
+      const path = `/api/startup/${encodeURIComponent(target.id)}/nodes/${encodeURIComponent(opts.nodeId)}/history`;
       const response = opts.snapshotId && opts.historySessionId
         ? await client.post<Record<string, unknown>>(`${path}/validate`, { snapshotId: opts.snapshotId, historySessionId: opts.historySessionId }, { headers: terminalAuthHeaders() })
         : await client.get<Record<string, unknown>>(path, { headers: terminalAuthHeaders() });
