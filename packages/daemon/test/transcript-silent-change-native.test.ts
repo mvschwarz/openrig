@@ -87,7 +87,14 @@ async function seat(name: string, opts: { history: number; screen: string; listi
   if (opts.noActivityHints) Object.defineProperty(adapter, "readAllSessionWindowActivity", { value: undefined });
   await run("new-session", "-d", "-s", name, "-x", "100", "-y", "20", "sh", "-c", `${opts.screen}; exec sleep 100000`);
   // The screen has been printed once the shell has exec'd into the long sleep.
-  await vi.waitFor(async () => expect((await run("display-message", "-p", "-t", `=${name}:`, "#{pane_current_command}")).trim()).toBe("sleep"), { timeout: 10_000, interval: 25 });
+  try {
+    await vi.waitFor(async () => expect((await run("display-message", "-p", "-t", `=${name}:`, "#{pane_current_command}")).trim()).toBe("sleep"), { timeout: 10_000, interval: 25 });
+  } catch (error) {
+    // The caller registers the seat for cleanup only after this returns.
+    await run("kill-server").catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
   const db = createFullTestDb();
   const rigRepo = new RigRepository(db), reg = new SessionRegistry(db);
   const node = rigRepo.addNode(rigRepo.createRig("r").id, `dev.${name}`, { runtime: "claude-code" });

@@ -130,18 +130,24 @@ async function idleSeat(name: string, opts = { lines: 1000, pollIntervalMs: 1000
   const { run, adapter, captures } = server(name);
   const root = mkdtempSync(join(tmpdir(), `skip-${name}-`));
   const file = join(root, "seat.log");
-  await run("new-session", "-d", "-s", "seat", "-x", "100", "-y", "20", "sh", "-c", "seq 1 30; exec cat");
+  const done = async () => { stopTranscriptRotation("seat"); await run("kill-server").catch(() => {}); rmSync(root, { recursive: true, force: true }); };
   const pane = () => run("capture-pane", "-p", "-t", "=seat:", "-S", "-1000");
-  await vi.waitFor(async () => expect(await pane()).toMatch(/^30$/m), { timeout: 10_000, interval: 25 });
-  startTranscriptRotation(adapter, "seat", file, opts, () => opts);
-  await untilIdle(); // the ticks after the first capture are skips
+  try {
+    await run("new-session", "-d", "-s", "seat", "-x", "100", "-y", "20", "sh", "-c", "seq 1 30; exec cat");
+    await vi.waitFor(async () => expect(await pane()).toMatch(/^30$/m), { timeout: 10_000, interval: 25 });
+    startTranscriptRotation(adapter, "seat", file, opts, () => opts);
+    await untilIdle(); // the ticks after the first capture are skips
+  } catch (error) {
+    // The caller's try/finally starts only once this returns, so a setup that times out must release the server itself.
+    await done();
+    throw error;
+  }
   const landsWithin = async (ms: number) => {
     const until = Date.now() + ms;
     const read = () => { try { return readFileSync(file, "utf8"); } catch { return null; } };
     while (Date.now() < until) { if (read() === await pane()) return true; await wait(100); }
     return false;
   };
-  const done = async () => { stopTranscriptRotation("seat"); await run("kill-server").catch(() => {}); rmSync(root, { recursive: true, force: true }); };
   return { run, file, pane, landsWithin, captures, done };
 }
 
