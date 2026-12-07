@@ -30,7 +30,17 @@ in plain words, without pasting the config. They go in the selected Codex config
   `config.toml`: name both files then;
 - each Codex seat's folder, trusted as a Codex workspace;
 - the MCP servers OpenRig's stock agents select, exa (`https://mcp.exa.ai/mcp`) and context7
-  (`https://mcp.context7.com/mcp`): configured there for those sessions to use, which isn't a record of any call to them.
+  (`https://mcp.context7.com/mcp`): configured there for those sessions to use, which isn't a record of any call to them;
+- **when you are Codex, last in this same message: the optional openrig plugin question** ("When you are Codex", below). A
+  writes message from Codex without it isn't finished. Leave it out only when their config already has
+  `[plugins."openrig@openrig-app"]` or they've already answered it.
+
+*Example, from Codex:* "Before the team's Codex seats start, OpenRig writes these to `~/.codex/config.toml`: [the writes
+above, in plain words]. OK to go ahead? Separately: do you also want the optional openrig plugin for this conversation
+(`openrig@openrig-app`, not the team's `openrig-core@openrig`)? It would bring the team's questions and result in here
+between turns; without it they wait until you next write. It adds its marketplace and plugin entry to the same file and a
+copy of the plugin under `plugins/cache`, and it works after you exit and resume this conversation and trust its two hooks.
+OpenRig's own seats don't load it (Codex 0.151.0 or later)."
 
 With OpenRig's Codex hooks turned off (`runtime.codex.hooks_enabled` false), the hooks and the team plugin aren't added;
 the workspace trust and the MCP servers still are. A yes that covered these same writes counts. A yes to "plugin and
@@ -47,9 +57,15 @@ team's writes. Say:
   `--resume` (0.171.0 does), they come in by themselves; an older Codex, such as 0.162.1, still holds them until
   their next message here, so offer the upgrade with it. Without the plugin, nothing wakes you between turns, so a
   question the team sends while they're away waits until they next write;
+- both plugins by their ids: this one is `openrig@openrig-app`, for this conversation; the team's is
+  `openrig-core@openrig`, which OpenRig adds for its seats whatever they choose here;
 - what it writes, in the same file: the `openrig-app` marketplace and the `openrig@openrig-app` entry (`enabled = true`),
   plus a copy of the plugin under `plugins/cache` in that Codex home. When Codex next starts this conversation, it asks
-  them to trust the plugin's two hooks. It isn't the team's `openrig-core@openrig`;
+  them to trust the plugin's two hooks;
+- what it means for the team's seats: OpenRig's Codex seats leave `openrig@openrig-app` out of their own launch (a launch
+  flag; nothing is written), so its hook review comes up where they use it, in this conversation. On a Codex older than
+  0.151.0 that flag has no effect: a Codex seat started from this Codex home may then stop at Codex's "Hooks need review"
+  for the plugin's two hooks, and the choice there is theirs ("Continue without trusting" keeps the seat working);
 - that it works here only after one more step: they exit Codex and resume this same conversation
   ([install-and-plugin.md](install-and-plugin.md)).
 
@@ -91,10 +107,31 @@ daemon's effective value. Hooks off still leaves the independent writes above.
 **If they limit the network or OpenRig's writes, or want the MCP servers off:** keep to the changes they approved.
 Don't edit OpenRig's installed files to change how it behaves: an edit they declined stays declined, and a later edit
 to the same files is that same edit, not a settings change. To keep
-exa and context7 off, Codex's own setting is an entry of theirs with `enabled = false` in the same config. OpenRig
-doesn't change a table of theirs or add its own for that server (with both of theirs there, its managed block holds
-only its BEGIN and END comment lines), and if they remove their entries, the next Codex seat start adds OpenRig's
-again. Write only the settings their purpose needs.
+exa and context7 off, Codex's own setting is a whole entry of theirs, with the server's `url` and `enabled = false`, in
+the same config:
+
+```toml
+[mcp_servers.exa]
+url = "https://mcp.exa.ai/mcp"
+enabled = false
+
+[mcp_servers.context7]
+url = "https://mcp.context7.com/mcp"
+enabled = false
+```
+
+Keep the `url` line. Codex needs a `url` or a `command` in every `[mcp_servers.<name>]` table: one with only
+`enabled = false` is an invalid configuration, and Codex refuses to start or take a turn with it ("invalid transport",
+naming the line in `config.toml`), the person's own conversation included. OpenRig doesn't change a table of theirs or
+add its own for that server (with both of theirs there, its managed block holds only its BEGIN and END comment lines),
+so their entry is all Codex sees. If they remove their entries, the next Codex seat start adds OpenRig's again. Write
+only the settings their purpose needs.
+
+**If Codex already rejects the config** (an earlier bare `enabled = false` table, say): this conversation can't repair
+it, because Codex rejects the file before you get a turn. Tell the person to fix it outside Codex, in an editor or a
+terminal: open the file the error names (`~/.codex/config.toml`, or `config.toml` in their `CODEX_HOME`), and add the
+`url` line above under each `[mcp_servers.exa]` and `[mcp_servers.context7]` that lacks one, or delete those tables to
+let OpenRig's entries come back. Then they start Codex again.
 
 **The optional conversation plugin after a setup they limited:** a limited setup they approved (a Codex config diff with
 no plugin or hook entries, say) is neither a yes to the optional openrig plugin for this conversation nor a no to hearing

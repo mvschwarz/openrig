@@ -49,6 +49,9 @@ interface CodexResumeOptions {
   upgradeCorePlugin?: (tmuxSessionName: string, codexHome?: string) => Promise<void>;
   /** Process rows for the idle-shell check; defaults to the OS listing. */
   listProcesses?: NativeProcessLister;
+  /** The launch override that leaves the person's conversation plugin out of the resumed seat, for the Codex home it
+   *  resumes in (`CodexRuntimeAdapter.conversationPluginOff`). Absent: none is added. */
+  conversationPluginOff?: (codexHome?: string) => Promise<{ arg: string; warning?: string }>;
 }
 
 export class CodexResumeAdapter {
@@ -142,8 +145,9 @@ export class CodexResumeAdapter {
     const posture = choice ? profileArg + choice.args : codexPostureArg(profileArg, process.env, resolvedPosture);
     const appliedLaunch = choice ? choice.observation : observeCodexSandbox(posture);
     if (policyWarning) appliedLaunch.reason = policyWarning;
+    const conversationPlugin = await this.options.conversationPluginOff?.(codexHome) ?? { arg: "" };
     const postureArg = posture + operationalLaunchArg("codex", choice ? { nonInterruptive }
-      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture });
+      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture }) + conversationPlugin.arg;
     const readNetworkDefault = this.options.readNetworkDefault;
     const networkArg = choice ? "" : await codexNetworkDefaultArg(seatCodexHome && readNetworkDefault ? ((dir: string) => readNetworkDefault(dir, seatCodexHome)) : readNetworkDefault,
       appliedLaunch, cwd, tmuxSessionName);
@@ -184,7 +188,8 @@ export class CodexResumeAdapter {
 
     const result = await this.verifyResume(tmuxSessionName);
     const launchFacts = daemonSupport ? { ...appliedLaunch, daemonOptOut: daemonSupport.kind === "supported" } : appliedLaunch;
-    return result.ok ? { ...result, appliedLaunch: launchFacts, ...(policyWarning ? { warnings: [policyWarning] } : {}) } : result;
+    const notes = [policyWarning, conversationPlugin.warning].filter((note): note is string => !!note);
+    return result.ok ? { ...result, appliedLaunch: launchFacts, ...(notes.length ? { warnings: notes } : {}) } : result;
   }
 
   // Mirrors ClaudeResumeAdapter.verifyResume: poll the pane, run the native

@@ -51,8 +51,9 @@ import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import {
-  CODEX_CORE_MARKETPLACE, CODEX_CORE_PLUGIN, CODEX_CORE_PLUGIN_KEY, CODEX_MARKETPLACE_MANIFEST_PATH,
-  codexCoreMarketplaceManifest, codexCorePluginEnablement, codexReadableConfigLayers, recordedMarketplaceSource, userLayerEnablesCorePlugin,
+  CODEX_CONVERSATION_PLUGIN_KEY, CODEX_CONVERSATION_PLUGIN_OFF, CODEX_CORE_MARKETPLACE, CODEX_CORE_PLUGIN, CODEX_CORE_PLUGIN_KEY,
+  CODEX_MARKETPLACE_MANIFEST_PATH, codexConfigNamesConversationPlugin, codexCoreMarketplaceManifest, codexCorePluginEnablement,
+  codexHonoursPluginOverride, codexReadableConfigLayers, recordedMarketplaceSource, userLayerEnablesCorePlugin,
   type CodexConfigLayerRead,
 } from "../domain/codex-core-plugin-install.js";
 
@@ -1739,7 +1740,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const appliedLaunch: AppliedLaunchObservation = memberChoice?.observation ?? (envelope ? observeCodexEnvelope(envelope) : observeCodexSandbox(posture));
     if (decision && !decision.verified) appliedLaunch.reason = codexPolicyWarning(decision.reason);
     // The seat's envelope is not full access, so a policy's full_bypass extras don't follow it.
-    const postureArg = posture + operationalLaunchArg(this.runtime, memberChoice ? { ...binding, kernelAuthority: false, launchPosture: undefined } : binding);
+    // The person's conversation plugin stays out of this seat's process (fresh, fork and resume alike).
+    const conversationPlugin = await this.conversationPluginOff(home);
+    if (conversationPlugin.warning) warnings.push(conversationPlugin.warning);
+    const postureArg = posture + operationalLaunchArg(this.runtime, memberChoice ? { ...binding, kernelAuthority: false, launchPosture: undefined } : binding)
+      + conversationPlugin.arg;
 
     if (running) {
       // The running Codex already loaded its profile; drift in -p is the caller's to compare.
@@ -2355,6 +2360,30 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
 
     this.writeCodexConfig(configPath, content);
+  }
+
+  /**
+   * The launch override that leaves the person's conversation plugin (`openrig@openrig-app`) out of a managed seat's Codex
+   * process, when a config layer of the seat's Codex home names it; nothing otherwise. The person's file, cache, trust
+   * and conversation are left as they are. On a Codex older than 0.151.0 the override is ignored, and the warning says
+   * what the person may then see. Restore's resume path reaches it through `CodexResumeOptions.conversationPluginOff`.
+   */
+  async conversationPluginOff(home?: string): Promise<{ arg: string; warning?: string }> {
+    const codexHome = nodePath.dirname(this.resolveCodexConfigPath(home));
+    const layers: CodexConfigLayerRead[] = codexReadableConfigLayers(codexHome, this.codexSystemConfigDir).map((layer) => {
+      try {
+        if (!this.fs.exists(layer.path)) return { ...layer, state: "absent" as const };
+        return { ...layer, state: "read" as const, content: this.fs.readFile(layer.path) };
+      } catch (error) { return { ...layer, state: "unreadable" as const, reason: (error as Error).message }; }
+    });
+    if (!codexConfigNamesConversationPlugin(layers)) return { arg: "" };
+    const arg = ` -c ${shellQuote(CODEX_CONVERSATION_PLUGIN_OFF)}`;
+    let version: string | undefined;
+    try { version = (await this.resolveManagedConfigSettings?.())?.codexVersion; } catch { version = undefined; }
+    if (!version || codexHonoursPluginOverride(version)) return { arg };
+    return { arg, warning: `Codex ${version.trim()} can't leave your conversation plugin ${CODEX_CONVERSATION_PLUGIN_KEY} out of this seat `
+      + `(that needs Codex 0.151.0 or later), so the seat may stop at Codex's "Hooks need review" for that plugin's two hooks. `
+      + `The choice there is yours: "Continue without trusting" keeps the seat working, and the team's delivery doesn't use those hooks.` };
   }
 
   private resolveCodexConfigPath(home: string | undefined = this.codexHome): string {

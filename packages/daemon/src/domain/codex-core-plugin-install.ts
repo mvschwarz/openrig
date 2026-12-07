@@ -19,6 +19,37 @@ export const CODEX_CORE_MARKETPLACE = "openrig";
 export const CODEX_CORE_PLUGIN = "openrig-core";
 export const CODEX_CORE_PLUGIN_KEY = `${CODEX_CORE_PLUGIN}@${CODEX_CORE_MARKETPLACE}`;
 
+// The optional conversation plugin a person adds to their own Codex conversation (the rigs skill's offer). It brings the
+// team's questions and results into THAT conversation; a managed seat has its own delivery through openrig-core, and the
+// plugin's hooks do nothing in a seat. Loaded there, its hook review stops the seat at startup. So a managed launch
+// leaves it out of its own Codex process with a launch override, never a config edit. Codex 0.151.0 and later read
+// plugin enablement from the merged config, where `-c` outranks the user config, and the startup hook review lists only
+// enabled plugins' hooks; an older Codex accepts the override and ignores it. Codex splits override keys on every dot,
+// even inside quotes, so the id (which has none) stays unquoted, and `.enabled` stays: `plugins.<id>=false` would replace
+// the plugin's table.
+export const CODEX_CONVERSATION_PLUGIN_KEY = "openrig@openrig-app";
+export const CODEX_CONVERSATION_PLUGIN_OFF = `plugins.${CODEX_CONVERSATION_PLUGIN_KEY}.enabled=false`;
+
+/** Whether a config layer OpenRig can read names the conversation plugin. Only then does a seat's launch turn it off:
+ *  naming a plugin the person never added could lead Codex to copy it into its plugin cache. A layer that can't be read
+ *  or parsed is passed over. */
+export function codexConfigNamesConversationPlugin(layers: CodexConfigLayerRead[]): boolean {
+  return layers.some((layer) => {
+    if (layer.state !== "read") return false;
+    try {
+      const plugins = (parseToml(layer.content) as Record<string, unknown>)["plugins"];
+      return isTable(plugins) && plugins[CODEX_CONVERSATION_PLUGIN_KEY] !== undefined;
+    } catch { return false; }
+  });
+}
+
+/** Codex 0.151.0 or later, where a `-c plugins.<id>.enabled` override reaches plugin loading. */
+export function codexHonoursPluginOverride(version: string): boolean {
+  const match = /^(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return false;
+  return parseInt(match[1]!, 10) > 0 || parseInt(match[2]!, 10) >= 151;
+}
+
 /** The config files Codex reads at fixed paths, lowest precedence first, as `{ name, path }`. */
 export function codexReadableConfigLayers(codexHome: string, systemDir = "/etc/codex"): Array<{ name: string; path: string }> {
   return [

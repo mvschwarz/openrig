@@ -347,7 +347,11 @@ resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
   applied launch but no token (`:466`). Every Codex launch, fresh, fork or resume,
   also carries `-c check_for_update_on_startup=false`, so a managed seat leaves Codex
   upgrades to the operator (`kernel-authority.ts:60`, added to the posture at
-  `codex-runtime-adapter.ts:363`).
+  `codex-runtime-adapter.ts:363`). When a config layer of the seat's Codex home names the
+  person's conversation plugin, the posture also carries
+  `-c plugins.openrig@openrig-app.enabled=false` (`conversationPluginOff`; restore's resume
+  reaches it through `CodexResumeOptions.conversationPluginOff`), so the seat neither loads it
+  nor stops at its hook review.
 - **Network default.** On the plain `-s workspace-write` floor,
   `domain/codex-network-default.ts` asks a one-shot `codex app-server` for the
   effective configuration; when it allows it, the launch adds
