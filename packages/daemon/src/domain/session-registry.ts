@@ -899,8 +899,9 @@ export class SessionRegistry {
 
   /** A fresh launch's process with the conversation its `--session-id` named, as the launch's own record observed it: the
    *  record a resume launch keeps (`resume_launch_process`), so a later `/clear` in that process re-anchors its rotation
-   *  (`recordHookSessionIdentity`). It never changes a launch fence: a fenced seat only gains the token on a published
-   *  record naming the same process, and a row armed for a resume launch keeps that launch's record. */
+   *  (`recordHookSessionIdentity`). It never changes a launch fence: a seat whose fence applies (`launchFence`, for its
+   *  current occupant) only gains the token on a published record naming the same process, and a row armed for a resume
+   *  launch keeps that launch's record. A fence left from an earlier occupant doesn't apply, so it doesn't hold this back. */
   recordFreshLaunchConversation(sessionId: string, token: string, process: ClaudeLaunchedProcess): void {
     if (!token.trim()) return;
     this.db.transaction(() => {
@@ -908,8 +909,7 @@ export class SessionRegistry {
         { node_id: string; resume_launch_token: string | null; resume_launch_process: string | null } | undefined;
       if (!row || row.resume_launch_token?.trim()) return;
       const current = launchedProcess(row.resume_launch_process);
-      if (current ? current.pid !== process.pid || current.startedAt !== process.startedAt
-        : this.hasLaunchFence() && this.db.prepare("SELECT 1 FROM seat_hook_bridge WHERE node_id = ? AND launch_fence IS NOT NULL").get(row.node_id)) return;
+      if (current ? current.pid !== process.pid || current.startedAt !== process.startedAt : this.launchFence(row.node_id)) return;
       this.db.prepare("UPDATE sessions SET resume_launch_process = ? WHERE id = ?")
         .run(JSON.stringify({ token: token.trim(), pid: process.pid, startedAt: process.startedAt }), sessionId);
     })();

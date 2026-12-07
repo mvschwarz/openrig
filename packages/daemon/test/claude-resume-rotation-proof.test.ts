@@ -257,6 +257,22 @@ describe("a fresh launch's recorded conversation (--session-id)", () => {
     expect(JSON.parse((other.db.prepare("SELECT resume_launch_process FROM sessions WHERE id = ?").get(other.session.id) as
       { resume_launch_process: string }).resume_launch_process)).toEqual({ token: T1, ...launchedClaude });
   });
+
+  // A launch fence (#3766) holds the record back only while it applies to the seat's current occupant. A fence an earlier
+  // occupant left (a handover has since registered another) doesn't apply, so the fresh launch's conversation is recorded.
+  it.each(["no fence", "an earlier occupant's fence", "an active fence with no process published", "an active fence that published this process"] as const)(
+    "with %s, the fresh launch's conversation is recorded unless an active fence holds it back", (mode) => {
+      const s = seat({ armed: false, launchWrite: false });
+      if (mode !== "no fence") s.registry.enterLaunchFence(s.node.id, s.generation);
+      if (mode === "an earlier occupant's fence") {
+        s.registry.mintOccupantTenure(s.node.id, "handover", "new-native");
+        expect(s.registry.launchFence(s.node.id)).toBeNull();
+      }
+      s.registry.recordResumeLaunch(s.session.id, null);
+      if (mode === "an active fence that published this process") s.registry.recordFreshLaunchProcess(s.session.id, launchedClaude);
+      s.registry.recordFreshLaunchConversation(s.session.id, T1, launchedClaude);
+      expect(s.registry.launchedConversation(s.session.id)).toBe(mode === "an active fence with no process published" ? null : T1);
+    });
 });
 
 describe("the relay forwards the evidence", () => {
