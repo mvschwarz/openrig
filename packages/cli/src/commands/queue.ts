@@ -3218,10 +3218,8 @@ Examples:
           emitHostResolutionError({ error: "host_scope_unsupported", message: `--host ${remote} lists another host's rows: --${opts.owned ? "owned" : "mine"} names this host's seat. Use --destination or --source with the address as that host stores it.` }, useJson);
           return null;
         }
-        if (!sessionName && (opts.owned || opts.mine)) {
-          const flag = opts.owned ? "--owned" : "--mine";
-          const filter = opts.owned ? "--destination <session>" : "--source <session> or --destination <session>";
-          console.error(`Cannot use ${flag}: checked OPENRIG_SESSION_NAME and RIGGED_SESSION_NAME, but neither caller seat identity is set. Set one to a canonical seat@rig address, or use ${filter}.`);
+        if (opts.owned && !sessionName) {
+          console.error("Cannot use --owned: checked OPENRIG_SESSION_NAME and RIGGED_SESSION_NAME, but neither caller seat identity is set. Set one to a canonical seat@rig address, or use --destination <session>.");
           process.exitCode = 1;
           return null;
         }
@@ -3261,6 +3259,9 @@ Examples:
         if ("error" in target) return emitHostResolutionError(target, useJson);
         const params = seatScope(target.remote !== undefined);
         if (!params) return;
+        if (opts.mine && !opts.owned && !params.has("as")) {
+          console.error("Warning: --mine could not identify a seat: neither OPENRIG_SESSION_NAME nor RIGGED_SESSION_NAME is set, so this page is not filtered by caller identity. Set one to a canonical seat@rig address, or use --source <session> or --destination <session>.");
+        }
         const res = await target.client.get<unknown>(`/api/queue/list?${params.toString()}`, target.options);
         if (res.status < 400 && tags.length > 0 && Array.isArray(res.data)) {
           const ignored = res.data.some((value) => {
