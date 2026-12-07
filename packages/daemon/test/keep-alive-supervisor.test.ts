@@ -1054,6 +1054,45 @@ describe("KeepAliveSupervisor (#2940)", () => {
     expect(racing).toHaveBeenCalledOnce();
     expect(budget()).toBeUndefined();
   });
+
+  describe("#888: a running seat whose agent exited into its shell", () => {
+    const startedAt = "Mon Nov 17 08:00:00 2026";
+    const shell = { pid: 100, ppid: 1, pgid: 100, tpgid: 100, executableName: "bash", command: "-bash", startedAt };
+    const claude = { pid: 101, ppid: 100, pgid: 101, tpgid: 101, executableName: "claude", command: "claude --resume t", startedAt };
+    /** The seat's session is present in tmux, bound to pane %1, whose process listing is given. */
+    function paneShows(rows: () => object[]) {
+      probes.set("dev-driver@r01", "present");
+      sessionRegistry.updateBinding(nodeId, { attachmentType: "tmux", tmuxSession: "dev-driver@r01", tmuxPane: "%1" });
+      const paneTmux = { ...tmux, getPaneCommand: async () => "bash", getPanePid: async () => 100 } as unknown as TmuxAdapter;
+      return { reconciler: new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: paneTmux, readProcesses: async () => processes,
+        listPaneProcesses: rows as never }) };
+    }
+
+    it("is relaunched in its own pane, as a fall within the attempt budget", async () => {
+      const launch = relaunches();
+      await supervisor(launch, paneShows(() => [shell])).runTickNow();
+      expect(launch).toHaveBeenCalledWith(rigId, "dev.driver", { keepAlive: anyShouldContinue, keepPane: true });
+      expect(budget()).toMatchObject({ attempts: 1, fallen_session_id: fallenId, exhausted_at: null });
+    });
+
+    it.each([
+      ["its agent still runs behind the same shell", () => [{ ...shell, tpgid: 101 }, claude]],
+      ["the process listing can't be read", () => { throw new Error("ps failed"); }],
+    ])("is left as it is when %s", async (_case, rows) => {
+      const launch = relaunches();
+      await supervisor(launch, paneShows(rows)).runTickNow();
+      expect(launch).not.toHaveBeenCalled();
+      expect(budget()).toBeUndefined();
+      expect(latestStatus()).toBe("running");
+    });
+
+    it("is left down when it was stopped on purpose", async () => {
+      sessionRegistry.markIntentionallyStopped(fallenId);
+      const launch = relaunches();
+      await supervisor(launch, paneShows(() => [shell])).runTickNow();
+      expect(launch).not.toHaveBeenCalled();
+    });
+  });
 });
 
 // #2940: daemon start's automatic restore isn't a person's start. These run the real restore, the real recipe-backed

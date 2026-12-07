@@ -90,6 +90,8 @@ export interface KeepAliveSupervisorDeps {
     launchSingleNode(rigId: string, logicalId: string, opts?: {
       adapters?: Record<string, RuntimeAdapter>; fsOps?: { exists(path: string): boolean };
       keepAlive?: boolean | { shouldContinue?: () => boolean };
+      /** #888: relaunch in the seat's own pane, whose agent exited into its shell. */
+      keepPane?: boolean;
     }): Promise<NarrowLaunchResult>;
     restoreInProgress?(rigId: string): boolean;
   };
@@ -291,7 +293,10 @@ export class KeepAliveSupervisor {
     if (!current || current.id !== latest.id || current.flag === 1) return;
 
     const open = !!budget && !budget.recovered_at && budget.attempts > 0;
-    if (current.status === "running") {
+    // #888: a running session whose agent has exited into its shell, with its terminal still there, is a fall too. It's
+    // relaunched in its own pane below (the pane and its scrollback stay), never in a new terminal beside it.
+    const exitedToShell = !!reconciled?.agentExited?.some((entry) => entry.sessionId === current.id);
+    if (current.status === "running" && !exitedToShell) {
       if (!budget || current.id !== budget.launched_session_id) return;
       // A session running is a recovered agent only once its harness's startup has completed. A bare shell (its harness
       // not started) or a startup still running recovers nothing and ends nothing: the incident and its budget stay as
@@ -332,7 +337,7 @@ export class KeepAliveSupervisor {
     // leaves it as it was above. An open incident's own failed launch counts as down whatever status it left, once the
     // reconcile proved it gone.
     const ownFailedLaunch = open && current.id === budget!.launched_session_id;
-    if (current.status !== "detached" && !ownFailedLaunch) return;
+    if (current.status !== "detached" && !ownFailedLaunch && !exitedToShell) return;
     // A retry needs positive absence. The reconcile covers this seat alone, so anything it couldn't settle on any of the
     // seat's sessions (a probe that proved nothing, a row tmux still shows, a recorded process still running or one the
     // process table couldn't check, an error) leaves the seat as it is. A claimed session is the exception: released, it
@@ -340,7 +345,7 @@ export class KeepAliveSupervisor {
     const claimed = this.claimedSessions(seat.nodeId);
     const unsettled = (entries?: ReadonlyArray<{ sessionId: string }>) => !!entries?.some((entry) => !claimed.has(entry.sessionId));
     if (unsettled(reconciled?.undetermined) || unsettled(reconciled?.unseen) || unsettled(reconciled?.errors)
-      || !reconciled?.provenAbsent?.includes(current.id)) return;
+      || (!exitedToShell && !reconciled?.provenAbsent?.includes(current.id))) return;
 
     if (budget && budget.attempts >= this.attempts) {
       this.markExhausted(seat, budget, undefined, budget.last_error ?? "the recovery attempts ran out");
@@ -358,7 +363,7 @@ export class KeepAliveSupervisor {
     try {
       result = await this.restoreOrchestrator.launchSingleNode(seat.rigId, seat.logicalId, {
         ...(this.adapters ? { adapters: this.adapters } : {}), ...(this.fsOps ? { fsOps: this.fsOps } : {}),
-        keepAlive: { shouldContinue: () => !this.stopping },
+        keepAlive: { shouldContinue: () => !this.stopping }, ...(exitedToShell ? { keepPane: true } : {}),
       });
     } catch (err) {
       thrown = err instanceof Error ? err.message : String(err);

@@ -1017,8 +1017,10 @@ export class RestoreOrchestrator {
         return { ok: false, code: "selection_changed", message: "The selected history or seat changed. Refresh the review." };
       }
       if (opts.keepPane) {
+        // followCurrentSession: a keep_alive relaunch in the seat's own pane (#888) resumes its current conversation, as its
+        // relaunch in a new terminal does. An explicit snapshot (a provider switch's) never follows.
         launched.push(await this.restoreNodeWithCompensation({ node }, rigId, snapshot.id, snapshot.data,
-          { adapters: opts.adapters, fsOps: opts.fsOps, keepPane: true, keepClaudeLaunch: opts.keepClaudeLaunch, resumePeriodicCarry,
+          { adapters: opts.adapters, fsOps: opts.fsOps, keepPane: true, keepClaudeLaunch: opts.keepClaudeLaunch, resumePeriodicCarry, followCurrentSession,
             ...(opts.keepEffort ? { keepEffort: opts.keepEffort } : {}), ...(opts.onLaunchEffort ? { onLaunchEffort: opts.onLaunchEffort } : {}),
             ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings));
         // The seat's own result goes with the refusal: it says whether the relaunch left anything behind.

@@ -613,3 +613,73 @@ describe("Reconciler", () => {
     expect(sessions[0]!.status).toBe("running");
   });
 });
+
+// #888: tmux showing a seat's session proves its terminal, not its agent. An agent that exited into the shell it was
+// started from, leaving that shell alone in its pane, is reported with positive proof asked for; the row is left as it is.
+describe("Reconciler: an agent exited into its shell (#888)", () => {
+  let db: Database.Database;
+  let sessionRegistry: SessionRegistry;
+  let rigId: string;
+  let nodeId: string;
+  let sessionId: string;
+  const startedAt = "Mon Dec  7 06:00:00 2026";
+  const shell = { pid: 100, ppid: 1, pgid: 100, tpgid: 100, executableName: "bash", command: "-bash", startedAt };
+  const codex = { pid: 101, ppid: 100, pgid: 101, tpgid: 101, executableName: "node", command: "node /usr/bin/codex resume t", startedAt };
+
+  beforeEach(() => {
+    db = createFullTestDb();
+    const rigRepo = new RigRepository(db);
+    sessionRegistry = new SessionRegistry(db);
+    const rig = rigRepo.createRig("r01");
+    const node = rigRepo.addNode(rig.id, "dev1-impl", { role: "worker", runtime: "codex" });
+    const session = sessionRegistry.registerSession(node.id, "r01-dev1-impl");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateStartupStatus(session.id, "ready");
+    sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: "r01-dev1-impl", tmuxPane: "%1" });
+    rigId = rig.id; nodeId = node.id; sessionId = session.id;
+  });
+  afterEach(() => { db.close(); });
+
+  /** The seat's session is present in tmux; its pane's foreground and process listing are given. */
+  function reconcile(pane: { command?: string; rows: () => object[] }, absenceProof: "positive" | null = "positive") {
+    const tmux = mockTmuxAdapter({ "r01-dev1-impl": true });
+    Object.assign(tmux, { getPaneCommand: async () => pane.command ?? "bash", getPanePid: async () => 100 });
+    return new Reconciler({ db, sessionRegistry, eventBus: new EventBus(db), tmuxAdapter: tmux,
+      listPaneProcesses: pane.rows as never }).reconcile(rigId, absenceProof ? { absenceProof } : undefined);
+  }
+  const status = () => sessionRegistry.getSessionsForRig(rigId)[0]!;
+
+  it("reports a running seat whose pane holds nothing but its shell, and leaves the session as it is", async () => {
+    const result = await reconcile({ rows: () => [shell] });
+    expect(result.agentExited).toEqual([{ sessionId, sessionName: "r01-dev1-impl", pane: "%1" }]);
+    expect(result).toMatchObject({ detached: 0, provenAbsent: [], undetermined: [], errors: [] });
+    expect(status()).toMatchObject({ status: "running", startupStatus: "ready" });
+  });
+
+  it.each([
+    ["its agent still runs behind the same shell", { rows: () => [{ ...shell, tpgid: 101 }, codex] }],
+    ["a job is suspended in the shell", { rows: () => [shell, { ...codex, pgid: 101, tpgid: 100 }] }],
+    ["the process listing can't be read", { rows: () => { throw new Error("ps failed"); } }],
+    ["tmux reads a non-shell foreground", { command: "node", rows: () => [shell] }],
+  ])("reports nothing when %s", async (_case, pane) => {
+    const result = await reconcile(pane);
+    expect(result.agentExited).toEqual([]);
+    expect(status().status).toBe("running");
+  });
+
+  it.each([
+    ["its startup hasn't completed", () => db.prepare("UPDATE sessions SET startup_status = 'pending' WHERE id = ?").run(sessionId)],
+    ["it was claimed, not launched by OpenRig", () => db.prepare("UPDATE sessions SET origin = 'claimed' WHERE id = ?").run(sessionId)],
+    ["it's a terminal seat", () => db.prepare("UPDATE nodes SET runtime = 'terminal' WHERE id = ?").run(nodeId)],
+    ["its binding names another pane's session", () => sessionRegistry.updateBinding(nodeId, { tmuxSession: "other", tmuxPane: "%1" })],
+  ])("reports nothing when %s", async (_case, arrange) => {
+    arrange();
+    expect((await reconcile({ rows: () => [shell] })).agentExited).toEqual([]);
+  });
+
+  it("reports nothing at boot, where positive proof isn't asked for", async () => {
+    const result = await reconcile({ rows: () => [shell] }, null);
+    expect(result.agentExited).toBeUndefined();
+    expect(status().status).toBe("running");
+  });
+});
