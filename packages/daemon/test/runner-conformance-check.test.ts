@@ -21,14 +21,33 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   }, 120_000);
 
   // The check's start-up bound is for how long a runner takes to start, which no clock speeds up. A runner that needs 3.5 s
-  // of real time to start would miss an 8 s bound read off a clock running 4 times faster (2 s of wall time).
+  // of real time to start would miss an 8 s bound read off a clock running 4 times faster (2 s of wall time). Each case that
+  // waits on something a runner does at start-up gets that bound: the handshake (1, 1b), reopening (6) and the unknown
+  // request the agent sends once started (8).
   it("gives a slow-starting runner its full start-up bound on the scaled clock", async () => {
     const clock = scaledClock();
-    const { code, report } = await check(["--cases", "1", ...clock.args], "", [], 90_000, clock.env, "sleep 3.5 && ");
+    const { code, report } = await check(["--cases", "1,1b,6,8", "--resume", ...clock.args], "", [], 90_000, clock.env, "sleep 3.5 && ");
     expect(failing(report)).toEqual([]);
-    expect(report.results.map((r) => [r.id, r.status])).toEqual([["1", "pass"]]);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["1", "pass"], ["1b", "pass"], ["6", "pass"], ["8", "pass"]]);
     expect(code).toBe(0);
-  }, 60_000);
+  }, 90_000);
+
+  // A runner that starts slowly and then breaks a start-up promise is still caught, by the check meant for it and not by an
+  // early timeout.
+  it.each([
+    ["record-on-failure", "1b", "no conversation in a launch record"],
+    ["new-on-resume", "6", "no new conversation starts"],
+  ])("catches %s from a slow-starting runner by its own check in case %s", async (broken, id, name) => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", id, "--resume", ...clock.args], ` --break ${broken}`, [], 90_000, clock.env, "sleep 3.5 && ");
+    const result = report.results.find((r) => r.id === id)!;
+    expect(result.status).toBe("fail");
+    const failed = result.checks.filter((c) => !c.ok);
+    expect(failed.map((c) => c.name)).toContainEqual(expect.stringContaining(name));
+    // Every failure is the break's own: none is a wait that gave up before the runner had started.
+    expect(failed.map((c) => c.name).filter((n) => /ends in an error or an exit|opens its conversation/.test(n))).toEqual([]);
+    expect(code).toBe(1);
+  }, 90_000);
 
   it("checks native-child wrapping and environment scrubbing when the runner declares wrapper support", async () => {
     const clock = scaledClock();

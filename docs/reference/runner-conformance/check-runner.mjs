@@ -311,7 +311,10 @@ const cases = {
     for (const [label, scenario] of [["initialize error", { initialize: "error" }], ["initialize exit", { initialize: "exit" }],
       ["session/new error", { newSession: "error" }], ["session/new exit", { newSession: "exit" }]]) {
       const h = await launch(`1b-${label.replace(/[^a-z]+/g, "-")}`, { scenario });
-      await waitFor(() => h.events("exit")[0] || h.log().some((e) => e.dir === "out" && e.msg.error), opts.waitMs);
+      // A runner that hasn't started within the start-up bound hasn't failed its handshake: the checks below mean nothing then.
+      if (!r.check(`${label}: the handshake ends in an error or an exit`,
+        await waitFor(() => h.events("exit")[0] || h.log().some((e) => e.dir === "out" && e.msg.error), opts.launchWaitMs),
+        "the agent neither errored nor exited")) continue;
       await sleep(scale(1500));
       const record = h.record();
       r.check(`${label}: no conversation in a launch record`, !record?.nativeRef, `record: ${JSON.stringify(record)}`);
@@ -710,7 +713,7 @@ const cases = {
     }
     {
       const h = await launch("6-missing", { scenario: { reopenError: "missing" }, env: { OPENRIG_RESUME_REF: "fake-gone" } });
-      const record = await waitFor(() => h.record());
+      const record = await waitFor(() => h.record(), opts.launchWaitMs);
       r.check("missing: the agent's own not-found is reported as error: missing", record?.error === "missing" && !record.nativeRef,
         `record: ${JSON.stringify(record)}`);
       await sleep(scale(800));
@@ -718,7 +721,7 @@ const cases = {
     }
     {
       const h = await launch("6-other", { scenario: { reopenError: "error" }, env: { OPENRIG_RESUME_REF: "fake-elsewhere" } });
-      await waitFor(() => reopenCalls(h)[0] && h.log().some((e) => e.dir === "out" && e.msg.error));
+      await waitFor(() => reopenCalls(h)[0] && h.log().some((e) => e.dir === "out" && e.msg.error), opts.launchWaitMs);
       await sleep(scale(2500));
       const record = h.record();
       r.check("other failure: not reported missing or resumed", !record || (record.error && record.error !== "missing" && !record.nativeRef),
@@ -773,9 +776,11 @@ const cases = {
   async "8"() {
     const r = result("8", "Unknown requests from the agent get -32601, and the runner carries on");
     const h = await launch("8", { scenario: { unknownRequest: true } });
+    // The agent sends the unknown request once the conversation is open, so the answer's window starts after start-up.
+    const opened = await ready(h);
     const answer = await waitFor(() => h.answerTo("fake/unknown_method"));
     r.check("the unknown request is answered -32601", answer?.msg.error?.code === -32601, `answer: ${JSON.stringify(answer?.msg ?? null)}`);
-    if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
+    if (!r.check("the runner opens its conversation", opened, "no launch record")) return r;
     h.paste(message(h, "still working?"));
     r.check("the next prompt still goes through", await waitFor(() => h.prompts().length === 1), "no prompt after the unknown request");
     return r;
