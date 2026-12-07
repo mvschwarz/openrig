@@ -3446,6 +3446,13 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     ["holds the matching block, with project_root_markers configured", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: "project_root_markers = [\".project-root\"]\n" }, true],
     ["holds the matching block, with project_doc_fallback_filenames configured", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: "project_doc_fallback_filenames = [\"TEAM_GUIDE.md\"]\n" }, true],
     ["holds the matching block, within Codex's 32 KiB with the repository root's AGENTS.md", { "/project/AGENTS.md": cultureBlock("Team culture."), "/.git": "", "/AGENTS.md": "# Root\n" }, false],
+    // Codex reads no project document in an untrusted project (0.164.0 agents_md.rs), and OpenRig keeps an inline or dotted
+    // projects entry as the person wrote it, so only a trust Codex is established to have lets the launch drop its copy.
+    ["holds the matching block, in a project the home config marks untrusted inline", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects = { "/project" = { trust_level = "untrusted" } }\n' }, true],
+    ["holds the matching block, in a project the home config marks untrusted with a dotted key", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects."/project".trust_level = "untrusted"\n' }, true],
+    ["holds the matching block, in a project whose inline entry names no trust level", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects = { "/project" = {} }\n' }, true],
+    ["holds the matching block, in a project the home config marks trusted inline", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects = { "/project" = { trust_level = "trusted" } }\n' }, false],
+    ["holds the matching block, in a project whose own table said untrusted (OpenRig trusts its seat's folder there)", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: '[projects."/project"]\ntrust_level = "untrusted"\n' }, false],
   ])("a fresh launch whose AGENTS.md %s carries that block: %s", async (_case, files, carried) => {
     const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.", ...files }) as CodexAdapterFsOps & { _store: Record<string, string> };
     const before = fs._store["/project/AGENTS.md"];
@@ -3481,6 +3488,27 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
     const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
     expect(sent).toContain("'/usr/bin/env' 'CODEX_HOME=/other-home' ");
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
+  // A padded profile name is selected trimmed at launch (prepareLaunch), so its config layer is read under that same name: the
+  // profile's project_doc_max_bytes keeps the block with the launch.
+  it("a padded profile's config layer is read as the launch selects it, so its document setting keeps the block with the launch", async () => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      "/project/AGENTS.md": `# Ours\n\n${cultureBlock("Team culture.")}`, [`${HOME}/limited.config.toml`]: "project_doc_max_bytes = 16\n" }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({
+      tmux, fsOps: fs, codexHome: HOME, listProcesses: () => [], sleep: async () => {},
+      resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.164.0" }),
+      verifyProfilePreflight: async (profile) => ({ ok: true, profile }),
+    });
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true, codexConfigProfile: " limited " } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
     const text = instructionsIn(sent);
     expect(text).toContain("How work flows here.");
     expect(text).toContain("Team culture.");
