@@ -504,6 +504,16 @@ describe("CodexRuntimeAdapter.launchHarness fork branch", () => {
     }
   });
 
+  it("keeps a captured fork's startup context pending when the Windows composer check fails", async () => {
+    const { tmux, adapter } = makeCodexAdapter("NEW-CODEX-THREAD-XYZ");
+    (tmux as { prepareWindowsCodexComposer?: unknown }).prepareWindowsCodexComposer = vi.fn(async () => ({ ok: false as const, message: "composer not ready" }));
+    const result = await adapter.launchHarness(makeBinding(), {
+      name: "dev-impl@test-rig",
+      forkSource: { kind: "native_id", value: "PARENT-THREAD-ABC" },
+    });
+    expect(result).toMatchObject({ ok: false, recovery: "attention_required", resumeToken: "NEW-CODEX-THREAD-XYZ", forkIdentityPending: true });
+  });
+
   it("refuses forkSource.kind=artifact_path", async () => {
     const { adapter } = makeCodexAdapter();
     const result = await adapter.launchHarness(makeBinding(), {

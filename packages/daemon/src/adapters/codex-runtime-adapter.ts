@@ -1606,8 +1606,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           forkIdentityPending: true,
         };
       }
+      // A captured child whose composer is not ready keeps its unsent context pending, as above: `rig seat continue`
+      // verifies this child before sending it.
       const composer = await this.tmux.prepareWindowsCodexComposer?.(binding.tmuxSession!);
-      if (composer && !composer.ok) return { ok: false, error: composer.message, recovery: "attention_required", resumeToken: threadId, resumeType: "codex_id" };
+      if (composer && !composer.ok) return { ok: false, error: composer.message, recovery: "attention_required", resumeToken: threadId, resumeType: "codex_id", forkIdentityPending: true };
       return { ok: true, resumeToken: threadId, resumeType: "codex_id", appliedLaunch, ...policyNotice };
     }
 
