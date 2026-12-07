@@ -370,7 +370,7 @@ async function worker(f: ReturnType<typeof fixture>, input: JudgeInput, crash: "
       fs.readdirSync = (...args) => {
         // Park on a blocking read of stdin, not SIGSTOP: a resume the test sends before this line runs waits in the
         // pipe, where an early SIGCONT would be lost and leave the worker stopped.
-        if (String(args[0]).split(String.fromCharCode(92)).join("/").endsWith("/proof/judgments") && ++reads === 2) pause(); fs.readSync(0, Buffer.alloc(1)); }
+        if (String(args[0]).split(String.fromCharCode(92)).join("/").endsWith("/proof/judgments") && ++reads === 2) pause();
         return originalRead(...args);
       }; syncBuiltinESMExports();
     }
