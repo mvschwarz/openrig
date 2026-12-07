@@ -344,3 +344,46 @@ it("leaves local seats out of an unrelated instance id", async () => {
   const projection = await healthScope("scope_type=instance&scope_id=/another-instance") as { turnResults?: { seats: unknown[] } };
   expect(projection.turnResults?.seats).toEqual([]);
 });
+
+it("stores a retried older report the failed post held back, without replacing the newer success", async () => {
+  const { post, health, notices } = fixture();
+  // Failure 1's post failed transiently: the daemon never received it. Success 2 arrived.
+  expect((await post(2, "stop", "first-run", "2099-12-03T08:00:10.000Z", "stop-2")).status).toBe(200);
+  expect(notices()).toEqual([]);
+  // The reporter's backlog retries failure 1: stored once as history, the current state stays the
+  //  success, and the recovered failure is noticed — with no notice for the success.
+  expect((await post(1, "error", "first-run", "2099-12-03T08:00:05.000Z", "fail-1")).status).toBe(200);
+  expect(notices()).toHaveLength(1);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "succeeded", episode: null, counts: { failed: 1, succeeded: 1 },
+  } }] } });
+  // A repeated retry of the same report changes nothing: no duplicate row, no second notice.
+  expect((await post(1, "error", "first-run", "2099-12-03T08:00:05.000Z", "fail-1")).status).toBe(200);
+  expect(notices()).toHaveLength(1);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: { history: { sampled: 2 } } }] } });
+});
+
+it.each([["success first", true], ["success late", false]] as const)(
+  "keeps the after-success episode stable through window rollover (%s)", async (_name, successFirst) => {
+  const { post, usage, health, notices } = fixture();
+  const stamp = (i: number) => new Date(Date.parse("2099-12-03T08:00:00.000Z") + i * 1000).toISOString();
+  expect((await post(1, "error", "first-run", stamp(1), "live-first")).status).toBe(200);
+  expect(notices()).toHaveLength(1);
+  const usageSuccess = () => usage("usage-stop", stamp(2), "stop");
+  if (successFirst) await usageSuccess();
+  expect((await post(2, "error", "first-run", stamp(3), "live-second")).status).toBe(200);
+  if (!successFirst) await usageSuccess();
+  expect(notices()).toHaveLength(2);
+  // Failures through sequence 36: the 32-row live window evicts the run's early failures while
+  //  the usage-only success stays visible. The second episode keeps ONE key — the notice count
+  //  stays 2 in both arrival orders, and the health read's episode never moves.
+  const episodes = new Set<unknown>();
+  for (let sequence = 3; sequence <= 36; sequence++) {
+    expect((await post(sequence, "error", "first-run", stamp(sequence), `entry-${sequence}`)).status).toBe(200);
+    expect(notices()).toHaveLength(2);
+    const seat = ((await health()) as { turnResults: { seats: Array<{ turnResults: { episode: unknown } }> } })
+      .turnResults.seats[0]!;
+    episodes.add(seat.turnResults.episode);
+  }
+  expect(episodes.size).toBe(1);
+});

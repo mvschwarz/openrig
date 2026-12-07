@@ -6,7 +6,7 @@ import { turnResultReporterSchema } from "../src/db/migrations/211_turn_result_r
 import { turnResultEntryIdSchema } from "../src/db/migrations/213_turn_result_entry_id.js";
 import { piUsageEntriesSchema } from "../src/db/migrations/107_pi_usage_entries.js";
 import { PiTurnResults } from "../src/adapters/pi-turn-results.js";
-import { classifyStopReason, readTurnResults, recordTurnResult } from "../src/domain/recent-turn-results.js";
+import { classifyStopReason, projectTurnResults, readTurnResults, recordTurnResult } from "../src/domain/recent-turn-results.js";
 
 const at = "2026-12-03T08:00:00.000Z";
 const setup = () => {
@@ -266,6 +266,48 @@ describe("recent turn results", () => {
       at: "2026-12-03T08:00:00.000Z", marker: "stop", entryId: "backwards-stop" });
     expect(readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z")).toMatchObject({
       state: "succeeded", episode: null, counts: { failed: 1, succeeded: 1 }, history: { sampled: 2 },
+    });
+  });
+
+  it("stores a retried older report the daemon never received, as history under the newer success", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    // The post for failure 1 failed transiently: only success 2 arrived, then the reporter's
+    //  backlog retried failure 1. The retry is stored once — below the success, so the current
+    //  state stays the success — and the recovered failure's episode is still noticed.
+    const retry = () => recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 1, source: "omp-extension",
+      at: "2026-12-03T08:00:05.000Z", marker: "error", reporterId: "run", entryId: "fail-1" });
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 2, source: "omp-extension",
+      at: "2026-12-03T08:00:10.000Z", marker: "stop", reporterId: "run", entryId: "stop-2" });
+    retry();
+    expect(readTurnResults(db, "node", "first")).toMatchObject({
+      state: "succeeded", episode: null, counts: { failed: 1, succeeded: 1 }, history: { sampled: 2 },
+    });
+    expect(projectTurnResults(db, "node", "first").failureEpisodes).toHaveLength(1);
+    // A repeated retry of the same report changes nothing: no duplicate row, no second episode.
+    retry();
+    expect(readTurnResults(db, "node", "first")).toMatchObject({ history: { sampled: 2 } });
+    expect(projectTurnResults(db, "node", "first").failureEpisodes).toHaveLength(1);
+  });
+
+  it("a retried older failure joins the episode its run already opened", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    // Failure 1 was never received; failures 2 and 3 arrived and opened one episode. The retry
+    //  lands inside that run and joins its key — still one episode, one notice.
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 2, source: "omp-extension",
+      at: "2026-12-03T08:00:10.000Z", marker: "error", reporterId: "run", entryId: "fail-2" });
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 3, source: "omp-extension",
+      at: "2026-12-03T08:00:15.000Z", marker: "error", reporterId: "run", entryId: "fail-3" });
+    const before = projectTurnResults(db, "node", "first");
+    expect(before.failureEpisodes).toHaveLength(1);
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 1, source: "omp-extension",
+      at: "2026-12-03T08:00:05.000Z", marker: "error", reporterId: "run", entryId: "fail-1" });
+    const after = projectTurnResults(db, "node", "first");
+    expect(after.failureEpisodes).toHaveLength(1);
+    expect(after.failureEpisodes[0]!.episode).toBe(before.failureEpisodes[0]!.episode);
+    expect(readTurnResults(db, "node", "first")).toMatchObject({
+      state: "failed", counts: { failed: 3 }, history: { sampled: 3 },
     });
   });
 });

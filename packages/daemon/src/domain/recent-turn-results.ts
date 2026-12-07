@@ -66,18 +66,89 @@ function episodeKeyOfRow(ordered: Row[], index: number, nodeId: string, generati
   return rowEpisodeKey(row, nodeId, generation);
 }
 
-/** Whether Pi's usage entries already show a successful turn after the last live report: a success
- * seen only by usage ends the episode exactly like a live one, so the next live failure must open a
- * fresh key instead of continuing the stored one across it. The read makes the same call for a
- * success that arrives after the later failure was already stored.
+/** The first successful turn Pi's usage entries show after `after`: a success seen only by usage
+ *  ends the episode exactly like a live one, so the next live failure must open a fresh key instead
+ *  of continuing the stored one across it. The write makes the same call for a success that arrives
+ *  after the later failure was already stored; the read re-keys what the write never saw.
  */
-function usageSuccessSince(db: Database.Database, nodeId: string, generation: string, after: string): boolean {
-  if (!hasPiUsageEntriesTable(db)) return false;
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'sessions'").get()) return false;
-  return Boolean(db.prepare(`SELECT 1 FROM pi_usage_entries WHERE node_id = ? AND occupant_generation = ?
+function usageSuccessSince(db: Database.Database, nodeId: string, generation: string, after: string): string | null {
+  if (!hasPiUsageEntriesTable(db)) return null;
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'sessions'").get()) return null;
+  return (db.prepare(`SELECT entry_timestamp AS at FROM pi_usage_entries WHERE node_id = ? AND occupant_generation = ?
     AND origin = 'own' AND kind = 'assistant'
     AND seat_session = (SELECT session_name FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1)
-    AND entry_timestamp > ? AND stop_reason = 'stop' LIMIT 1`).get(nodeId, generation, nodeId, after));
+    AND entry_timestamp > ? AND stop_reason = 'stop' ORDER BY entry_timestamp LIMIT 1`)
+    .get(nodeId, generation, nodeId, after) as { at: string } | undefined)?.at ?? null;
+}
+
+/** The stored row that opened an episode: its observed time is where the write starts looking for a
+ *  usage-only success, so a success sandwiched between the run's failures is found even after the
+ *  failures on both sides of it were stored. */
+function episodeStartAt(db: Database.Database, nodeId: string, generation: string, episode: number): string | null {
+  return (db.prepare(`SELECT observed_at AS at FROM seat_turn_results WHERE node_id = ? AND generation = ?
+    AND episode = ? ORDER BY sequence ASC LIMIT 1`).get(nodeId, generation, episode) as { at: string } | undefined)?.at ?? null;
+}
+
+/** The episode a failed report continues, or the fresh key that splits the run instead: the write
+ *  side of the split a usage-only success makes. When the stored episode runs across such a success
+ *  (it arrived after these failures were stored), the rows after it are re-keyed onto the identity
+ *  of their first failure — the same key the read derives for it — so the episode keeps ONE stable
+ *  id after the display window has evicted that row. */
+function episodeToContinue(db: Database.Database, nodeId: string, generation: string,
+  previous: { episode: number | null; at: string } | undefined, entryId: string | undefined, sequence: number): number {
+  const fresh = entryId ? episodeKey(nodeId, generation, entryId) : sequence;
+  if (previous?.episode == null) return fresh;
+  const successAt = usageSuccessSince(db, nodeId, generation,
+    episodeStartAt(db, nodeId, generation, previous.episode) ?? previous.at);
+  if (successAt === null) return previous.episode;
+  const split = db.prepare(`SELECT sequence, entry_id AS entryId FROM seat_turn_results WHERE node_id = ?
+    AND generation = ? AND episode = ? AND observed_at > ? ORDER BY sequence ASC LIMIT 1`)
+    .get(nodeId, generation, previous.episode, successAt) as { sequence: number; entryId: string | null } | undefined;
+  const episode = split ? (split.entryId ? episodeKey(nodeId, generation, split.entryId) : split.sequence) : fresh;
+  db.prepare(`UPDATE seat_turn_results SET episode = ? WHERE node_id = ? AND generation = ? AND episode = ?
+    AND observed_at > ?`).run(episode, nodeId, generation, previous.episode, successAt);
+  return episode;
+}
+
+/** Store one report the daemon never received — its post failed and the reporter's backlog held
+ *  it — retried after a newer report from the same reporter arrived: as history below that
+ *  reporter's next-newer row, so the newer state stays the current one, its failure still noticed.
+ *  A recovered failure of a run the newer rows already keyed joins that episode. Too old for the
+ *  display window it stays dropped as before: the window is the disclosed limit. */
+function storeRecoveredReport(db: Database.Database, report: Report & { outcome: Outcome }): void {
+  const { nodeId, generation, reporterId, sequence: reporterSequence, source, at, marker, outcome, entryId } = report;
+  const next = db.prepare(`SELECT sequence FROM seat_turn_results WHERE node_id = ? AND generation = ?
+    AND reporter_id = ? AND reporter_sequence > ? ORDER BY sequence ASC LIMIT 1`)
+    .get(nodeId, generation, reporterId, reporterSequence) as { sequence: number } | undefined;
+  if (!next) return;
+  if ((db.prepare(`SELECT COUNT(*) AS count FROM seat_turn_results WHERE node_id = ? AND generation = ?
+    AND sequence > ?`).get(nodeId, generation, next.sequence) as { count: number }).count >= LIMIT) return;
+  // The newer same-reporter row the recovery lands under: a failed row of the same run carries
+  // the episode that run already opened, and the recovered failure joins it.
+  const join = db.prepare(`SELECT episode FROM seat_turn_results WHERE node_id = ? AND generation = ?
+    AND sequence = ?`).get(nodeId, generation, next.sequence) as { episode: number | null } | undefined;
+  // Slide the rows from the insertion slot up one place, without reordering them: negate first,
+  // then flip back — the (node, generation, sequence) key stays unique throughout.
+  db.prepare(`UPDATE seat_turn_results SET sequence = -sequence WHERE node_id = ? AND generation = ? AND sequence >= ?`)
+    .run(nodeId, generation, next.sequence);
+  db.prepare(`UPDATE seat_turn_results SET sequence = 1 - sequence WHERE node_id = ? AND generation = ? AND sequence < 0`)
+    .run(nodeId, generation);
+  const below = db.prepare(`SELECT episode, observed_at AS at FROM seat_turn_results WHERE node_id = ? AND generation = ?
+    AND sequence < ? ORDER BY sequence DESC LIMIT 1`).get(nodeId, generation, next.sequence) as
+    { episode: number | null; at: string } | undefined;
+  const episode = join?.episode != null && !usageSuccessSince(db, nodeId, generation, at) ? join.episode
+    : outcome === "succeeded" ? null
+    : outcome === "failed"
+      ? below?.episode != null && !usageSuccessSince(db, nodeId, generation, below.at)
+        ? below.episode
+        : entryId ? episodeKey(nodeId, generation, entryId) : next.sequence
+    : below?.episode ?? null;
+  db.prepare(`INSERT INTO seat_turn_results (node_id, generation, sequence, source, observed_at, marker, episode,
+    reporter_id, reporter_sequence, entry_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(nodeId, generation, next.sequence, source, at, marker, episode, reporterId, reporterSequence, entryId ?? null);
+  db.prepare(`DELETE FROM seat_turn_results WHERE node_id = ? AND (generation <> ? OR sequence < COALESCE((
+    SELECT sequence FROM seat_turn_results WHERE node_id = ? AND generation = ? ORDER BY sequence DESC LIMIT 1 OFFSET ?), 0))`)
+    .run(nodeId, generation, nodeId, generation, LIMIT - 1);
 }
 
 export function recordTurnResult(db: Database.Database, report: Report): void {
@@ -89,7 +160,15 @@ export function recordTurnResult(db: Database.Database, report: Report): void {
       (Pick<Row, "sequence" | "episode" | "at"> & { reporterId: string; reporterSequence: number }) | undefined;
     const outcome = classifyStopReason(marker);
     if (!outcome) return;
-    if (previous?.reporterId === reporterId && reporterSequence <= previous.reporterSequence) return;
+    // The same event, delivered again (an idempotent retry of a report already stored): drop it.
+    // A lower sequence from the same reporter is NOT that — it is a report the daemon never
+    // received, retried after a newer one arrived — and is stored as history, not dropped.
+    if (db.prepare(`SELECT 1 FROM seat_turn_results WHERE node_id = ? AND generation = ?
+      AND reporter_id = ? AND reporter_sequence = ?`).get(nodeId, generation, reporterId, reporterSequence)) return;
+    if (previous?.reporterId === reporterId && reporterSequence < previous.reporterSequence) {
+      storeRecoveredReport(db, { ...report, outcome });
+      return;
+    }
     if (previous && previous.reporterId !== reporterId && (at < previous.at || db.prepare(`SELECT 1 FROM seat_turn_results
       WHERE node_id = ? AND generation = ? AND reporter_id = ?`).get(nodeId, generation, reporterId))) return;
     // Keep episode keys monotonic across reporters, including ones from before the migration.
@@ -97,14 +176,11 @@ export function recordTurnResult(db: Database.Database, report: Report): void {
     // One episode ends only at a successful turn, whichever source observed it — consecutive failed
     //  turns are one notice — and an entry id keys it by the turn's real identity. A success Pi's
     //  usage entries saw but no live report carried also ends the run's episode, so a failure after
-    //  it opens a fresh key instead of continuing the stored one across that success. A row with
-    //  no id keeps the sequence-based continuation it always had.
+    //  it opens a fresh key instead of continuing the stored one across that success (see
+    //  episodeToContinue). A row with no id keeps the sequence-based continuation it always had.
     const episode = outcome === "succeeded" ? null
-      : outcome === "failed"
-        ? previous?.episode != null && !usageSuccessSince(db, nodeId, generation, previous.at)
-          ? previous.episode
-          : entryId ? episodeKey(nodeId, generation, entryId) : sequence
-        : previous?.episode ?? null;
+      : outcome === "failed" ? episodeToContinue(db, nodeId, generation, previous, entryId, sequence)
+      : previous?.episode ?? null;
     db.prepare(`INSERT INTO seat_turn_results (node_id, generation, sequence, source, observed_at, marker, episode,
       reporter_id, reporter_sequence, entry_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(nodeId, generation, sequence, source, at, marker, episode, reporterId, reporterSequence, entryId ?? null);
@@ -183,11 +259,17 @@ export function projectTurnResults(db: Database.Database, nodeId: string, genera
   //  success was visible still carries the old key (recordTurnResult never saw the success), so
   //  the first failure AFTER a success opens a fresh key instead of restoring it.
   let afterSuccess = false;
+  // The episode the last success closed. The first failure after it re-keys only when its stored
+  //  key still IS the closed one — the write never saw that success. A key that differs is the
+  //  fresh one the write opened after seeing the success (or the re-key episodeToContinue already
+  //  persisted on the row): carried as-is, so the episode keeps ONE id after the window has
+  //  evicted the run's first failure.
+  let closedEpisode: number | null = null;
   const ordered = [...rows].reverse();
   const failureEpisodes: Array<{ episode: number; at: string }> = [];
   for (const [i, row] of ordered.entries()) {
     const outcome = classifyStopReason(row.marker);
-    if (outcome === "succeeded") { episode = null; afterSuccess = true; }
+    if (outcome === "succeeded") { closedEpisode = episode; episode = null; afterSuccess = true; }
     // One failure EPISODE ends at a successful turn: every failed turn in the run — each counted
     //  separately, whichever source observed it — shares ONE key, so consecutive failures send one
     //  notice and the live report and a usage reconcile converge on the same key. The key is the
@@ -200,7 +282,9 @@ export function projectTurnResults(db: Database.Database, nodeId: string, genera
       const stored = episodeKeyOfRow(ordered, i, nodeId, generation);
       // The fresh key after a success is the one recordTurnResult WOULD have stored had it seen
       //  the success: this row's own entry id, else its sequence.
-      const key: number = afterSuccess ? (row.entryId ? episodeKey(nodeId, generation ?? "", row.entryId) : row.sequence) : (episode ?? stored);
+      const key: number = afterSuccess && stored === closedEpisode
+        ? (row.entryId ? episodeKey(nodeId, generation ?? "", row.entryId) : row.sequence)
+        : (episode ?? stored);
       if (episode !== key) failureEpisodes.push({ episode: key, at: row.at });
       episode = key;
       afterSuccess = false;
