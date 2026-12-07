@@ -1,0 +1,140 @@
+// The machine's side of a reverse link: this daemon dials its home and holds the channel, with no sidecar and nothing for the
+// person to keep running. `rig host dial-home <home> --attempt <id>` asks this daemon to pair over the home's attempt connection; on
+// approval it saves where home is (dial-home.json under the OpenRig home: the home's URL and this machine's id there, no secret) and
+// starts the dialer, which then starts with this daemon every time. The credential is this daemon's own operator token, read at start:
+// the pairing grant the home holds. `--remove` stops it and forgets the file.
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { getOpenRigHome } from "../../openrig-compat.js";
+import { runReverseChannelDialer, type DialerEvent } from "./reverse-channel.js";
+import { runAttemptDial, type AttemptDialResult } from "./reverse-attempt.js";
+
+export interface DialHomeConfig { homeUrl: string; hostId: string; pairedAt: string }
+export type DialHomeState =
+  | { state: "off" }
+  | { state: "linking"; homeUrl: string; code: string | null; since: string; attempt: string }
+  | { state: "connecting"; homeUrl: string; hostId: string; since: string }
+  | { state: "connected"; homeUrl: string; hostId: string; since: string }
+  | { state: "waiting"; homeUrl: string; hostId: string; nextDialAt: string; failures: number }
+  | { state: "refused"; homeUrl: string; hostId: string; at: string; nextDialAt: string }
+  | { state: "no-token"; homeUrl: string; hostId: string };
+
+const HOME_URL = /^https?:\/\/[^\s/?#@]{1,260}(\/[^\s?#]*)?$/;
+const IDLE_MS = 45_000;   // the home pings every 15 s: three missed pings and this side redials
+
+export interface HomeDialerDeps {
+  home?: () => string;
+  /** This daemon's own operator token (OPENRIG_AUTH_BEARER_TOKEN): the pairing grant. */
+  token: string | null;
+  /** Where this daemon answers locally, once it listens. */
+  localUrl: () => string | null;
+  now?: () => number;
+  dial?: typeof runReverseChannelDialer;
+  attemptDial?: typeof runAttemptDial;
+  log?: (line: string) => void;
+}
+
+export class HomeDialer {
+  private running: AbortController | null = null;
+  private current: DialHomeState = { state: "off" };
+  private lastLink: { outcome: string; at: string; attempt: string } | null = null;
+  private socket: WebSocket | null = null;
+  constructor(private readonly deps: HomeDialerDeps) {}
+  private now() { return (this.deps.now ?? Date.now)(); }
+  private iso(t = this.now()) { return new Date(t).toISOString(); }
+  private file() { return join((this.deps.home ?? getOpenRigHome)(), "dial-home.json"); }
+
+  config(): DialHomeConfig | null {
+    try {
+      const c = JSON.parse(readFileSync(this.file(), "utf8")) as Partial<DialHomeConfig>;
+      return typeof c.homeUrl === "string" && HOME_URL.test(c.homeUrl) && typeof c.hostId === "string" && c.hostId ? { homeUrl: c.homeUrl, hostId: c.hostId, pairedAt: String(c.pairedAt ?? "") } : null;
+    } catch { return null; }
+  }
+
+  status(): DialHomeState & { lastLink?: { outcome: string; at: string; attempt: string }; bufferedBytes?: number } {
+    // What the channel holds that the home hasn't taken yet (the socket's own send buffer): the measure of a link slower than this
+    // machine's answers.
+    const buffered = this.current.state === "connected" && this.socket ? this.socket.bufferedAmount : undefined;
+    return { ...this.current, ...(this.lastLink ? { lastLink: this.lastLink } : {}), ...(buffered !== undefined ? { bufferedBytes: buffered } : {}) };
+  }
+
+  /** Starts the dialer from the saved file, if there is one (at daemon start, and after a link). */
+  start(): void {
+    const c = this.config();
+    if (!c || this.running) return;
+    if (!this.deps.token) { this.current = { state: "no-token", homeUrl: c.homeUrl, hostId: c.hostId }; this.deps.log?.("[dial-home] not dialing: this daemon has no operator token (OPENRIG_AUTH_BEARER_TOKEN), so it has no grant to present"); return; }
+    const localUrl = this.deps.localUrl();
+    if (!localUrl) return;
+    const ac = new AbortController();
+    this.running = ac;
+    this.current = { state: "connecting", homeUrl: c.homeUrl, hostId: c.hostId, since: this.iso() };
+    const onEvent = (e: DialerEvent) => {
+      if (this.running !== ac || ac.signal.aborted) return;
+      if (e.kind === "open") this.current = { state: "connected", homeUrl: c.homeUrl, hostId: c.hostId, since: this.iso() };
+      else if (e.kind === "closed") {
+        const next = this.iso(this.now() + e.delayMs);
+        this.current = e.refused ? { state: "refused", homeUrl: c.homeUrl, hostId: c.hostId, at: this.iso(), nextDialAt: next }
+          : { state: "waiting", homeUrl: c.homeUrl, hostId: c.hostId, nextDialAt: next, failures: e.failures };
+      }
+    };
+    void (this.deps.dial ?? runReverseChannelDialer)({ homeUrl: c.homeUrl, hostId: c.hostId, token: this.deps.token, localUrl, signal: ac.signal, idleTimeoutMs: IDLE_MS, onEvent,
+      onSocket: (ws) => { if (this.running === ac && !ac.signal.aborted) this.socket = ws; } })
+      .finally(() => { if (this.running === ac) { this.running = null; this.current = { state: "off" }; } });
+  }
+
+  stop(): void {
+    if (this.current.state === "linking") this.lastLink = { outcome: "closed", at: this.iso(), attempt: this.current.attempt };
+    this.running?.abort();
+    this.running = null;
+    this.socket = null;
+    this.current = { state: "off" };
+  }
+
+  /** Stops dialing and forgets where home is. */
+  remove(): boolean {
+    this.stop();
+    const had = existsSync(this.file());
+    rmSync(this.file(), { force: true });
+    return had;
+  }
+
+  /** Pairs over the home's attempt connection; on approval saves the file and starts the dialer. Resolves with the outcome. */
+  link(homeUrl: string, attempt: string): Promise<AttemptDialResult> {
+    if (!HOME_URL.test(homeUrl)) throw new Error("the home's address must be an http(s) URL");
+    if (!/^[A-Za-z0-9_-]{22}$/.test(attempt)) throw new Error("that isn't an attempt id from the home (22 letters, digits, '-' or '_')");
+    if (this.current.state === "linking") throw new Error("already linking; wait for that to finish");
+    if (!this.deps.token) throw new Error("this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so linking has nothing to hand over; start it with one, then link");
+    const localUrl = this.deps.localUrl();
+    if (!localUrl) throw new Error("this daemon isn't listening yet");
+    this.stop();
+    const ac = new AbortController();
+    this.running = ac;
+    this.current = { state: "linking", homeUrl, code: null, since: this.iso(), attempt };
+    return (async () => {
+      try {
+        const result = await (this.deps.attemptDial ?? runAttemptDial)({ homeUrl, attempt, localUrl, signal: ac.signal,
+          onCode: (code) => { if (this.running === ac && !ac.signal.aborted && this.current.state === "linking") this.current = { ...this.current, code }; } });
+        // Remove or a newer link owns the state now; this earlier approval must not recreate its saved link.
+        if (this.running !== ac || ac.signal.aborted) return { outcome: "closed" };
+        if (result.outcome === "approved" && result.hostId) {
+          const tmp = `${this.file()}.${randomBytes(4).toString("hex")}.tmp`;
+          writeFileSync(tmp, `${JSON.stringify({ homeUrl, hostId: result.hostId, pairedAt: this.iso() } satisfies DialHomeConfig, null, 2)}\n`, { mode: 0o600 });
+          renameSync(tmp, this.file());
+        }
+        this.lastLink = { outcome: result.outcome, at: this.iso(), attempt };
+        this.running = null;
+        this.current = { state: "off" };
+        this.start(); // A refused attempt leaves an earlier saved link as it was.
+        return result;
+      } catch (error) {
+        if (this.running !== ac || ac.signal.aborted) return { outcome: "closed" };
+        this.running = null;
+        this.lastLink = { outcome: "failed", at: this.iso(), attempt };
+        this.current = { state: "off" };
+        this.start();
+        throw error;
+      }
+    })();
+  }
+}

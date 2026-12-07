@@ -40,7 +40,7 @@ import { DraftAwareDelivery, type GuardedDeliverySummary, type QueueWakeFacts } 
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
-import { claudeResumeRotation, sessionCommunityHarnessSelect, type SessionRegistry } from "./session-registry.js";
+import { claudeResumeRotation, codexResumeRotation, sessionCommunityHarnessSelect, type SessionRegistry } from "./session-registry.js";
 import type { TmuxAdapter, TmuxResult } from "../adapters/tmux.js";
 import { tmuxUnsetWindowSizeCommand } from "../adapters/tmux-server.js";
 import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_OPTION, withWindowPin, type PinRelease } from "../terminal/window-pin.js";
@@ -54,7 +54,7 @@ import { isBoundTerminalSeat } from "./terminal-seat.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import { isShellForeground } from "./shell-classifier.js";
-import { observeClaudeDelivery, verifyCodexPaneProcess, type ClaudeDeliveryObservation, type ClaudeResumeRotation, type NativeProcessLister } from "./native-process-lineage.js";
+import { explainNativeRejection, listNativeProcesses, observeClaudeDelivery, verifyCodexPaneProcess, type ClaudeDeliveryObservation, type ClaudeResumeRotation, type NativeProcessLister } from "./native-process-lineage.js";
 import type { SlowOperationInstrumentation } from "./slow-op-recorder.js";
 import { hashSentText, type CaptureObserverSink, type CaptureSlot, type ObservationInput, type ObservedBinding } from "./capture-observer.js";
 import { isAttentionRequiredReadinessCode, type NodeBinding, type ReadinessOptions, type ReadinessResult, type PreparedInput } from "./runtime-adapter.js";
@@ -2002,9 +2002,9 @@ const SEAT_IDLE_SHAPES: {
     },
   },
   codex: {
-    // Empty-box hints: 0.160 product-path-idle.J/idle, and the captured 0.167 completed frame.
+    // Empty-box hints: 0.160 product-path-idle.J/idle, and the captured 0.167+ completed frames (with or without warnings).
     hints: [/^\? for shortcuts$/, /^\? for shortcuts\s+⚠ \d+ warnings? · f2 to view$/,
-      /^← for agents · \? for shortcuts\s+⚠ \d+ warnings? · f2 to view$/],
+      /^← for agents · \? for shortcuts(?:\s+⚠ \d+ warnings? · f2 to view)?$/],
     // The last non-blank row above the empty box: the completion row Codex adds when a turn completes
     // (after-enter-15s.J; its grammar is CODEX_COMPLETION_ROW above), or the greeting under the session header
     // before any turn (idle, product-path-idle.J, cleared-without-enter.J). A running or streaming turn draws rows
@@ -2682,7 +2682,7 @@ export class SessionTransport {
       pane: row?.binding_session === sessionName ? row?.pane ?? null : null,
       occupant: row?.binding_session === sessionName ? row?.occupant ?? null : null,
       resumeToken: row?.resume_token ?? null,
-      rotation: claudeResumeRotation(row),
+      rotation: row?.runtime === "codex" ? codexResumeRotation(row) : claudeResumeRotation(row),
     };
   }
 
@@ -3570,7 +3570,7 @@ export class SessionTransport {
     if (timeoutMs === undefined) return null;
     let meta: {
       runtime: string | null; attachmentType: string | null; nodeId: string | null;
-      pane: string | null; occupant: string | null; resumeToken: string | null;
+      pane: string | null; occupant: string | null; resumeToken: string | null; rotation: ClaudeResumeRotation | null;
     };
     let bound: GuardTarget;
     try {
@@ -3601,14 +3601,14 @@ export class SessionTransport {
     }
     const runtime = meta.runtime;
     if (runtime && runtime !== "terminal" && runtime !== "claude-code") {
-      const unverified = await this.unverifiedShellForeground(sessionName, runtime, meta.pane, meta.resumeToken);
+      const unverified = await this.unverifiedShellForeground(sessionName, runtime, meta.pane, meta.resumeToken, meta.rotation);
       if (unverified) {
         return { ok: false, failure: {
           ok: false,
           sessionName,
           sent: false,
           reason: "target_runtime_unverified",
-          error: `Refused: '${sessionName}' reports ${unverified} as the foreground command, but OpenRig could not verify its expected ${runtime} agent in the bound pane. The agent may still be running behind a wrapper. No text was sent. Delivery depends on verifying the bound pane and its input-owning agent; a live process alone is insufficient. Check what is running in the pane with rig capture <session>; if the agent has exited to its shell, start it again before resending.`,
+          error: `Refused: '${sessionName}' reports ${unverified} as the foreground command, but OpenRig could not verify its expected ${runtime} agent in the bound pane. The agent may still be running behind a wrapper. No text was sent. Delivery depends on verifying the bound pane and its input-owning agent; a live process alone is insufficient. Check what is running in the pane with rig capture <session>; if the agent has exited to its shell, start it again before resending.${runtime === "codex" ? await this.codexRefusalDetail(sessionName, meta.pane, meta.resumeToken, meta.rotation) : ""}`,
         } };
       }
     }
@@ -3707,6 +3707,16 @@ export class SessionTransport {
     const readTarget = sessionMeta.pane ?? sessionName;
     let runtimeAdvisory: string | undefined;
     const bindingChanged = () => JSON.stringify(this.getSessionMeta(sessionName)) !== JSON.stringify(sessionMeta);
+    // Claude sends read the binding again after the paste. A Codex send admitted on a rotation does too, so a second /clear
+    // that cleared the rotation while it waited cannot get this text submitted; other Codex sends are unchanged.
+    const rotationAdmitted = runtime === "codex" && sessionMeta.rotation !== null;
+    const rechecksBinding = runtime === "claude-code" || rotationAdmitted;
+    // The adapter awaits its pane and input checks before it writes, so a check made before the call can be stale by the
+    // write. For a rotation-admitted send the binding is read once more in the adapter's last synchronous step before the
+    // paste and before each Enter.
+    const beforeEnter = rotationAdmitted ? () => {
+      if (bindingChanged()) throw new DeliveryGuardError("recipient_binding_changed", "the recipient's binding changed");
+    } : undefined;
     const changedRecipient = (sent = false): SendResult => ({ ok: false, sessionName, sent, reason: "target_runtime_conflict",
       error: sent ? "Recipient binding changed after paste; Enter was not sent." : "Recipient binding changed; no text was sent." });
     const checkClaudeTarget = async (): Promise<SendResult | null> => {
@@ -3796,9 +3806,10 @@ export class SessionTransport {
         this.tmuxAdapter.deliveryGuard?.expectStagedInput(sessionName, staged);
         // Read again in the adapter's last synchronous step before the key (and before its read-only fallback's paste),
         // after its own awaited checks, as the submit-only path's beforeKey does: a cancel then writes nothing.
-        const last = (inner?: () => void) => cancelled ? () => {
+        const last = (inner?: () => void) => cancelled || beforeEnter ? () => {
           inner?.();
-          if (cancelled()) throw new DeliveryGuardError(CALLER_CANCELLED, "caller cancelled before the key");
+          beforeEnter?.();
+          if (cancelled?.()) throw new DeliveryGuardError(CALLER_CANCELLED, "caller cancelled before the key");
         } : inner;
         const entered = await this.runStage("session_transport.submit_again", () => checkOriginal
           ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], last(beforeOriginalInput), { beforeKeys: checkOriginal })
@@ -3894,14 +3905,14 @@ export class SessionTransport {
     // Non-Claude runtimes retain their existing proof requirement. Claude ordinary
     // delivery applies its distinct uncertainty policy at the input boundary below.
     const unverifiedShell = runtime && runtime !== "terminal" && runtime !== "claude-code"
-      ? await this.unverifiedShellForeground(sessionName, runtime, sessionMeta.pane, sessionMeta.resumeToken) : null;
+      ? await this.unverifiedShellForeground(sessionName, runtime, sessionMeta.pane, sessionMeta.resumeToken, sessionMeta.rotation) : null;
     if (unverifiedShell) {
       return observe({
         ok: false,
         sessionName,
         sent: false,
         reason: "target_runtime_unverified",
-        error: `Refused: '${sessionName}' reports ${unverifiedShell} as the foreground command, but OpenRig could not verify its expected ${runtime} agent in the bound pane. The agent may still be running behind a wrapper. No text was sent. Delivery depends on verifying the bound pane and its input-owning agent; a live process alone is insufficient. Check what is running in the pane with rig capture <session>; if the agent has exited to its shell, start it again before resending.`,
+        error: `Refused: '${sessionName}' reports ${unverifiedShell} as the foreground command, but OpenRig could not verify its expected ${runtime} agent in the bound pane. The agent may still be running behind a wrapper. No text was sent. Delivery depends on verifying the bound pane and its input-owning agent; a live process alone is insufficient. Check what is running in the pane with rig capture <session>; if the agent has exited to its shell, start it again before resending.${runtime === "codex" ? await this.codexRefusalDetail(sessionName, sessionMeta.pane, sessionMeta.resumeToken, sessionMeta.rotation) : ""}`,
       });
     }
 
@@ -4021,6 +4032,7 @@ export class SessionTransport {
           () => this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => {
             if (checkOriginal) beforeOriginalInput();
             beforeKey?.();
+            beforeEnter?.();
             enterIssued = true;
           }, checkOriginal ? { beforeKeys: checkOriginal } : undefined),
           (result) => result.ok ? "ok" : "failed",
@@ -4028,6 +4040,7 @@ export class SessionTransport {
       } catch (error) {
         // Unguarded, the adapter's pre-key check throws instead of returning a result; no key was sent.
         if (!enterIssued && error instanceof DeliveryGuardError && error.code === CALLER_CANCELLED && cancel?.aborted) return callerCancelled(sessionName);
+        if (!enterIssued && error instanceof DeliveryGuardError && error.code === "recipient_binding_changed") return changedRecipient();
         if (enterIssued && error && typeof error === "object") Object.assign(error, { inputAttempted: true });
         throw error;
       }
@@ -4397,7 +4410,7 @@ export class SessionTransport {
     // A held message's retry reads its admission again at the adapter's last step before the paste, as it did under the
     // lease: a drain, restore or mode change that began during the awaited steps since then keeps it held, nothing pasted.
     const retry = opts?.retryAdmission;
-    const beforePaste = cancel || retry ? () => {
+    const beforePaste = cancel || retry || beforeEnter ? () => {
       opts?.beforeWrite?.();
       if (retry) {
         let admitted = false;
@@ -4405,6 +4418,7 @@ export class SessionTransport {
         if (!admitted) throw new DeliveryGuardError(HELD_RETRY_NOT_ADMITTED, "The held message's retry is no longer admitted (delivery mode, drain or restore changed while it waited); nothing was pasted.");
       }
       if (cancel?.aborted) throw new DeliveryGuardError(CALLER_CANCELLED, "caller cancelled before the paste");
+      beforeEnter?.();
     } : opts?.beforeWrite;
     const preserveInput = opts?.preserveInput ? async () => {
       const readBox = async () => runtime === "claude-code" || runtime === "codex"
@@ -4467,6 +4481,7 @@ export class SessionTransport {
     if (!textResult.ok && textResult.code === CALLER_CANCELLED && cancel?.aborted) {
       return observe({ ...cancelledSend(), ...(waitMode ? waitEvidence : {}) });
     }
+    if (!textResult.ok && textResult.code === "recipient_binding_changed") return observe({ ...changedRecipient(), ...(waitMode ? waitEvidence : {}) });
     if (!textResult.ok) {
       // A draft refusal is the guard holding the write before any input; it is not an attempted write.
       const policyRefusal = typeof textResult.code === "string" && (textResult.code.startsWith("expected_identity_") || textResult.code.startsWith("draft_") || textResult.code.startsWith("override_input_") || textResult.code === "managed_compaction_pending"
@@ -4518,12 +4533,12 @@ export class SessionTransport {
           reading: readInputBox(read?.[1] ?? null, inputBoxRuntime, text), pid: read?.[0] ?? null, pane: read?.[1] ?? null };
       }
 
-      if (runtime === "claude-code" && bindingChanged()) return observe(changedRecipient(true));
+      if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
 
       if (promptOverride) {
         const pane = await this.runStage("session_transport.prompt_override_pre_submit_capture",
           () => this.tmuxAdapter.capturePaneContent(readTarget, 50)).catch(() => null);
-        if (runtime === "claude-code" && bindingChanged()) return observe(changedRecipient(true));
+        if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
         const staged = promptAnswerStaged(pane, text, runtime);
         // A screen that couldn't be read, or one with no input box the parser recognizes, is not evidence the answer
         // was consumed or joined: outside a recognized prompt, submit it and say so. Visible evidence, or a
@@ -4553,14 +4568,19 @@ export class SessionTransport {
       submitResult = await this.runStage(
         "session_transport.submit",
         () => {
-          if (checkOriginal) return this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => { beforeOriginalInput(); enterIssued = true; }, { beforeKeys: checkOriginal });
+          if (checkOriginal) return this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => { beforeOriginalInput(); beforeEnter?.(); enterIssued = true; }, { beforeKeys: checkOriginal });
           opts?.beforeWrite?.(); enterIssued = true;
-          return opts?.beforeWrite ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], opts.beforeWrite) : this.tmuxAdapter.sendKeys(sessionName, ["Enter"]);
+          return opts?.beforeWrite || beforeEnter
+            ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => {
+              opts?.beforeWrite?.();
+              try { beforeEnter?.(); } catch (error) { enterIssued = false; throw error; }
+            }) : this.tmuxAdapter.sendKeys(sessionName, ["Enter"]);
         },
         (result) => result.ok ? "ok" : "failed",
       );
       if (!submitResult.ok) {
         promptSubmit?.stop();
+        if (submitResult.code === "recipient_binding_changed") return observe(changedRecipient(true));
         const policyRefusal = typeof submitResult.code === "string" && (submitResult.code.startsWith("expected_identity_") || submitResult.code.startsWith("draft_") || submitResult.code === "managed_compaction_pending");
         return observe({
           ok: false,
@@ -4577,6 +4597,8 @@ export class SessionTransport {
       }
     } catch (error) {
       promptSubmit?.stop();
+      // An adapter without the delivery guard throws the refusal instead of returning it; no key was sent.
+      if (!enterIssued && error instanceof DeliveryGuardError && error.code === "recipient_binding_changed") return observe(changedRecipient(true));
       if (error && typeof error === "object") Object.assign(error, { inputWritten: true, enterAttempted: enterIssued });
       throw error;
     }
@@ -5016,7 +5038,8 @@ export class SessionTransport {
 
   /** Shell label without positive native proof; not proof of an idle shell or stopped agent.
    * Null when no shell label is observed, or the expected native process is verified. */
-  private async unverifiedShellForeground(sessionName: string, runtime: string, pane: string | null, resumeToken: string | null): Promise<string | null> {
+  private async unverifiedShellForeground(sessionName: string, runtime: string, pane: string | null, resumeToken: string | null,
+    rotation: ClaudeResumeRotation | null = null): Promise<string | null> {
     let paneCommand: string | null;
     const readTarget = pane ?? sessionName;
     try {
@@ -5030,10 +5053,25 @@ export class SessionTransport {
       // must name this session's token. Stale UI, a Node
       // launcher alone, missing observations or a native process elsewhere cannot clear it.
       const native = await verifyCodexPaneProcess({ target: readTarget, tmux: this.tmuxAdapter,
-        listProcesses: this.listProcesses, expectedToken: resumeToken });
+        listProcesses: this.listProcesses, expectedToken: resumeToken, rotation });
       if (native && await this.tmuxAdapter.getPanePid(pane).catch(() => null) === native.panePid) return null;
     }
     return paneCommand.replace(/^-/, "");
+  }
+
+  /** #3484: why a Codex pane's proof failed, when the reason is that its process was started to resume an earlier
+   *  conversation than the one recorded for the seat and OpenRig has no record that this same process moved to it.
+   *  Empty for every other cause, which keeps the refusal's existing wording. */
+  private async codexRefusalDetail(sessionName: string, pane: string | null, resumeToken: string | null, rotation: ClaudeResumeRotation | null): Promise<string> {
+    if (!pane || !resumeToken) return "";
+    try {
+      const panePid = await this.tmuxAdapter.getPanePid(pane);
+      if (!panePid) return "";
+      const rows = await (this.listProcesses ?? listNativeProcesses)();
+      const why = explainNativeRejection(rows, panePid, "codex", resumeToken, false, rotation);
+      if (why.kind !== "other_conversation" && why.kind !== "rotation_process_mismatch") return "";
+      return ` The Codex process in the pane was started to resume a different conversation than the one recorded for the seat, and OpenRig has no record that this same process moved to the recorded one (for example, after a \`/clear\` that process never reported). To send again, replace the process. If you have a usable snapshot for the conversation you want, stop the seat (\`rig seat stop ${sessionName} --reason <why>\`) and use \`rig launch <rig> <seat> --snapshot-id <id>\` to resume from that snapshot. To start a blank conversation instead, use \`rig seat launch ${sessionName} --fresh --stop --reason <why>\`.`;
+    } catch { return ""; }
   }
 
   /** transport.draft_delivery as this transport's reader gives it; undefined without a reader, which keeps today's sends. */

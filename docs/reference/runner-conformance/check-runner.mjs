@@ -187,7 +187,7 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
   mkdirSync(join(dir, "launch"));
   const id = randomBytes(4).toString("hex");
   const h = {
-    label, dir, cwd, token: randomBytes(16).toString("hex"), session: `check-${label}@runner-check`, nodeId: `node-${label}-${id}`,
+    label, dir, cwd, startedAt: Date.now(), token: randomBytes(16).toString("hex"), session: `check-${label}@runner-check`, nodeId: `node-${label}-${id}`,
     generation: `gen-${id}`, attempt: `attempt-${id}`, recordPath: join(dir, "launch", "record.json"), agentLog: join(dir, "agent.jsonl"),
     target: `check-${label}`,
   };
@@ -516,9 +516,21 @@ const cases = {
     const answers = (h) => { const asked = h.sent("session/request_permission")[0];
       return asked ? h.log().filter((e) => e.dir === "in" && e.msg.id === asked.msg.id && !e.msg.method) : []; };
     const outcome = (h) => answers(h)[0]?.msg.result?.outcome;
+    const check = (h, name, ok, detail) => {
+      if (ok) return r.check(name, ok, detail);
+      const asked = h.sent("session/request_permission")[0];
+      const events = [
+        ...(asked ? [{ at: asked.at, event: "request", requestId: asked.msg.id }] : []),
+        ...h.permissionCalls("POST").map((p) => ({ at: p.at, event: p.path.endsWith("/withdraw") ? "withdraw" : "submit", requestId: p.body?.requestId, reason: p.body?.reason })),
+        ...h.permissionCalls("GET").map((p) => ({ at: p.at, event: "read", askId: p.path.split("/").at(-1) })),
+        ...answers(h).map((a) => ({ at: a.at, event: "answer", requestId: a.msg.id, outcome: a.msg.result?.outcome?.outcome })),
+        ...h.hooks("Stop").map((p) => ({ at: p.at, event: "Stop", subtype: p.body?.subtype })),
+      ].sort((a, b) => a.at - b.at).map(({ at, ...event }) => ({ elapsedMs: at - h.startedAt, ...event }));
+      return r.check(name, ok, `${detail}; timeline=${JSON.stringify({ sessionId: h.session, nativeRef: h.record()?.nativeRef, requestId: asked?.msg.id, elapsedMs: Date.now() - h.startedAt, events })}`);
+    };
     const open = async (label, asks, turns = [{ permission: true }, {}]) => {
       const h = await launch(`4b-${label}`, { scenario: { turns }, asks });
-      if (!await ready(h)) { r.check(`${label}: the runner opens its conversation`, false, "no launch record"); return undefined; }
+      if (!await ready(h)) { check(h, `${label}: the runner opens its conversation`, false, "no launch record"); return undefined; }
       h.paste(message(h, "edit the notes"));
       await waitFor(() => h.sent("session/request_permission")[0]);
       return h;
@@ -529,34 +541,34 @@ const cases = {
       const h = await open(label, { answer: { afterMs: 400, state: "answered", optionId } });
       if (!h) continue;
       const submitted = await waitFor(() => submits(h)[0], scale(3000));
-      if (!r.check(`${label}: the request is submitted to /api/activity/permission-requests`, submitted, "no submit")) continue;
+      if (!check(h, `${label}: the request is submitted to /api/activity/permission-requests`, submitted, "no submit")) continue;
       const asked = h.sent("session/request_permission")[0];
       // The submit isn't one of the runner's ordered activity posts, so it can arrive before the accepted prompt does.
       const accepted = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0], scale(3000));
       const sent = submitted.body ?? {};
       if (label === "allow") {
-        r.check("the submit passes OpenRig's checks", h.asks.submitted[0]?.problems.length === 0, h.asks.submitted[0]?.problems.join("; "));
-        r.check("it uses the hook token", submitted.token === h.token, "no bearer token");
-        r.check("requestId is the agent's JSON-RPC id", idText(sent.requestId) === String(asked?.msg.id), `requestId=${JSON.stringify(sent.requestId)}`);
-        r.check("turnId is the accepted prompt's", accepted && idText(sent.turnId) === String(accepted.body.turnId), `turnId=${JSON.stringify(sent.turnId)}`);
-        r.check("nativeRef and generation name this conversation and occupant", sent.nativeRef === h.record()?.nativeRef && sent.generation === h.generation,
+        check(h, "the submit passes OpenRig's checks", h.asks.submitted[0]?.problems.length === 0, h.asks.submitted[0]?.problems.join("; "));
+        check(h, "it uses the hook token", submitted.token === h.token, "no bearer token");
+        check(h, "requestId is the agent's JSON-RPC id", idText(sent.requestId) === String(asked?.msg.id), `requestId=${JSON.stringify(sent.requestId)}`);
+        check(h, "turnId is the accepted prompt's", accepted && idText(sent.turnId) === String(accepted.body.turnId), `turnId=${JSON.stringify(sent.turnId)}`);
+        check(h, "nativeRef and generation name this conversation and occupant", sent.nativeRef === h.record()?.nativeRef && sent.generation === h.generation,
           `nativeRef=${sent.nativeRef} generation=${sent.generation}`);
-        r.check("the agent's options are passed on as offered", JSON.stringify((sent.options ?? []).map((o) => o.optionId)) === JSON.stringify(options),
+        check(h, "the agent's options are passed on as offered", JSON.stringify((sent.options ?? []).map((o) => o.optionId)) === JSON.stringify(options),
           JSON.stringify(sent.options));
       }
       const delivered = await waitFor(() => outcome(h), scale(4000));
-      r.check(`${label}: the agent gets the chosen option`, delivered?.outcome === "selected" && delivered.optionId === optionId, `got ${JSON.stringify(delivered)}`);
+      check(h, `${label}: the agent gets the chosen option`, delivered?.outcome === "selected" && delivered.optionId === optionId, `got ${JSON.stringify(delivered)}`);
       await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(3000));
       await sleep(scale(300));
-      r.check(`${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
+      check(h, `${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
       if (label === "allow") {
-        r.check("OpenRig records the prompt; the runner doesn't post permission_prompt itself", h.hooks("Notification", "permission_prompt").length === 0,
+        check(h, "OpenRig records the prompt; the runner doesn't post permission_prompt itself", h.hooks("Notification", "permission_prompt").length === 0,
           "the runner posted permission_prompt for a created ask");
         const reads = h.permissionCalls("GET");
         // Section 7 bounds the wait at 25 s and no lower; OpenRig's read takes 0 to 25 or none.
-        r.check("each read waits at most 25 s", reads.length > 0 && reads.every((p) => p.query.waitSeconds === undefined || Number(p.query.waitSeconds) <= 25),
+        check(h, "each read waits at most 25 s", reads.length > 0 && reads.every((p) => p.query.waitSeconds === undefined || Number(p.query.waitSeconds) <= 25),
           reads.map((p) => p.query.waitSeconds ?? "(none)").join(", "));
-        r.check("after the answer, the turn's end is reported as usual", h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after delivery");
+        check(h, "after the answer, the turn's end is reported as usual", h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after delivery");
       }
     }
 
@@ -590,20 +602,20 @@ const cases = {
       // and longer when the read got no answer, which a runner may retry a few times before it permits.
       const got = await waitFor(() => outcome(h), label === "unreachable read" ? scale(10000) : opts.waitMs);
       if (!optionId) {
-        r.check(`${label}: the agent gets cancelled`, got?.outcome === "cancelled", `got ${JSON.stringify(got)}`);
-        r.check(`${label}: nothing is held`, await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(3000))
+        check(h, `${label}: the agent gets cancelled`, got?.outcome === "cancelled", `got ${JSON.stringify(got)}`);
+        check(h, `${label}: nothing is held`, await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(3000))
           && !h.hooks("Notification", "permission_prompt").length, "no Stop/end_turn after the cancel, or the runner posted permission_prompt");
         return;
       }
-      r.check(`${label}: the agent gets its allow_once option`, got?.outcome === "selected" && got.optionId === optionId, `got ${JSON.stringify(got)}`);
+      check(h, `${label}: the agent gets its allow_once option`, got?.outcome === "selected" && got.optionId === optionId, `got ${JSON.stringify(got)}`);
       await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(3000));
       await sleep(scale(300));
-      r.check(`${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
-      r.check(`${label}: the turn's end is reported as usual`, h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after the permit");
-      if (label === "permitted at submit") r.check(`${label}: there's no ask to read`, h.permissionCalls("GET").length === 0,
+      check(h, `${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
+      check(h, `${label}: the turn's end is reported as usual`, h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after the permit");
+      if (label === "permitted at submit") check(h, `${label}: there's no ask to read`, h.permissionCalls("GET").length === 0,
         `${h.permissionCalls("GET").length} reads`);
       // A read that got no answer leaves OpenRig's ask open, so it must not stay in the person's Feed after the turn.
-      if (label === "unreachable read" || label.startsWith("unlisted read")) r.check(`${label}: the ask is still withdrawn at the turn's end`,
+      if (label === "unreachable read" || label.startsWith("unlisted read")) check(h, `${label}: the ask is still withdrawn at the turn's end`,
         await waitFor(() => withdraws(h).some((w) => w.body?.reason === "turn_ended"), scale(3000)), `withdraws: ${JSON.stringify(withdraws(h).map((w) => w.body))}`);
     }));
 
@@ -613,26 +625,26 @@ const cases = {
       const h = await open("pending", { late: { state: "answered", optionId: "allow-once" } });
       if (h) {
         await sleep(scale(1500));
-        r.check("pending: the runner keeps reading the ask", h.permissionCalls("GET").length >= 1, "no read of the ask");
-        r.check("pending: nothing is delivered while no one has answered", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
+        check(h, "pending: the runner keeps reading the ask", h.permissionCalls("GET").length >= 1, "no read of the ask");
+        check(h, "pending: nothing is delivered while no one has answered", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
         const turn = h.hooks("UserPromptSubmit", "accepted").at(-1);
-        r.check("pending: no idle Stop while it waits", stopsAfter(h, turn).length === 0, stopsAfter(h, turn).map((p) => p.body.subtype).join(", "));
+        check(h, "pending: no idle Stop while it waits", stopsAfter(h, turn).length === 0, stopsAfter(h, turn).map((p) => p.body.subtype).join(", "));
         h.paste(message(h, "allow it"));
         await sleep(scale(800));
-        r.check("pending: a pasted message isn't an answer", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
+        check(h, "pending: a pasted message isn't an answer", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
         const abortedAt = Date.now();
         h.paste("/abort");
         const withdrawn = await waitFor(() => withdraws(h)[0], scale(3000));
-        r.check("pending: /abort withdraws the ask with turn_cancelled", withdrawn?.body?.reason === "turn_cancelled", `withdraw: ${JSON.stringify(withdrawn?.body)}`);
-        r.check("pending: the agent's request is answered cancelled", (await waitFor(() => outcome(h), scale(3000)))?.outcome === "cancelled",
+        check(h, "pending: /abort withdraws the ask with turn_cancelled", withdrawn?.body?.reason === "turn_cancelled", `withdraw: ${JSON.stringify(withdrawn?.body)}`);
+        check(h, "pending: the agent's request is answered cancelled", (await waitFor(() => outcome(h), scale(3000)))?.outcome === "cancelled",
           `got ${JSON.stringify(outcome(h))}`);
         // Once the ask is withdrawn no person is still waiting, so the cancelled turn's own end is reported as usual (the
         // pasted message above runs as the next turn, so only that turn's Stop/cancelled counts). The contract doesn't
         // order the Stop and the withdraw, so the Stop is any after /abort, not only one after the withdraw arrived.
-        r.check("pending: after /abort, the turn's end is reported, holding nothing",
+        check(h, "pending: after /abort, the turn's end is reported, holding nothing",
           await waitFor(() => h.hooks("Stop", "cancelled").some((p) => p.at >= abortedAt), scale(3000)), "no Stop/cancelled after /abort");
         await sleep(scale(1200));
-        r.check("pending: an answer after the withdraw isn't delivered", answers(h).every((a) => a.msg.result?.outcome?.outcome !== "selected"),
+        check(h, "pending: an answer after the withdraw isn't delivered", answers(h).every((a) => a.msg.result?.outcome?.outcome !== "selected"),
           `answers: ${JSON.stringify(answers(h).map((a) => a.msg.result))}`);
       }
     }
@@ -641,7 +653,7 @@ const cases = {
       const h = await open(label.replace(/[^a-z]+/g, "-"), {}, [{ permission }, {}]);
       if (!h) continue;
       const withdrawn = await waitFor(() => withdraws(h)[0], scale(4000));
-      r.check(`${label}: the ask is withdrawn with ${reason}`, withdrawn?.body?.reason === reason, `withdraw: ${JSON.stringify(withdrawn?.body)}`);
+      check(h, `${label}: the ask is withdrawn with ${reason}`, withdrawn?.body?.reason === reason, `withdraw: ${JSON.stringify(withdrawn?.body)}`);
       // The turn's own end: a Stop with the agent's own stop reason, after the agent answered that turn's session/prompt,
       // on either side of the withdraw (the contract doesn't order them). A Stop posted before the turn ended doesn't count.
       if (reason === "turn_ended") {
@@ -651,7 +663,7 @@ const cases = {
           return prompt && h.replyTo(prompt);
         }, scale(4000));
         const stopReason = turnEnd?.msg.result?.stopReason;
-        r.check(`${label}: nothing is held once the ask is withdrawn`,
+        check(h, `${label}: nothing is held once the ask is withdrawn`,
           stopReason && await waitFor(() => h.hooks("Stop", stopReason).some((p) => p.at >= turnEnd.at), scale(3000)),
           `no Stop/${stopReason ?? "(no turn end)"} after the agent ended the turn`);
       }

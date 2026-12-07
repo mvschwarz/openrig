@@ -867,20 +867,14 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
     });
     for (const qitemId of [...unresolved].sort()) report.gaps.push({ code: "ledger-unresolved", qitemId });
   }
-  // A ledger replay's marker origins (#3269), by id: the origin its line was written with. Lines that name one id with
-  // different origins merge to null, as the markers did.
+  // Merge the replayed marker origin and kind by id. Different or missing values make the result unknown.
+  // A queue-row scrub keeps the row and writes no marker, so its line contributes neither value.
   const carried = new Map<string, string | null>();
-  for (const entry of listed) {
-    if (entry.batch === undefined) continue;
-    const origin = entry.originHostId ?? null;
-    carried.set(entry.qitemId, carried.has(entry.qitemId) && carried.get(entry.qitemId) !== origin ? null : origin);
-  }
-  // A ledger replay's marker kinds (#4345), by id, as the origins: a line from before kinds were written reads as unknown,
-  // and lines with different kinds for one id merge to unknown. A queue row's scrub keeps its id live and writes no
-  // marker, so its line says nothing about one.
   const carriedKind = new Map<string, EraseRecord | null>();
   for (const entry of listed) {
     if (entry.batch === undefined || (entry.action === "scrub" && entry.record !== STAGED_PULL_STATE)) continue;
+    const origin = entry.originHostId ?? null;
+    carried.set(entry.qitemId, carried.has(entry.qitemId) && carried.get(entry.qitemId) !== origin ? null : origin);
     const kind = entry.markerKind ?? null;
     carriedKind.set(entry.qitemId, carriedKind.has(entry.qitemId) && carriedKind.get(entry.qitemId) !== kind ? null : kind);
   }
@@ -1226,10 +1220,8 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
         if (scrub.length > 0 || remove.length > 0) redactCoreAppSubmissions(db, [...scrub, ...remove], opts.nowIso);
         if (scrub.length > 0) scrubRows(st, scrub, opts.nowIso);
         if (remove.length > 0) deleteRows(st, remove, opts.nowIso, reason, originOf, (qitemId) => carried.has(qitemId), rowKind);
-        // A staged item that shared a deleted row's id meets the row's origin in one marker. (A scrubbed row keeps its id
-        // live, so no marker is written under it: queue transfer leaves out marked ids.)
-        const removed = new Set(remove);
-        markErased(st, stagedWithRows.filter((qitemId) => removed.has(qitemId)).map((qitemId) => ({ qitemId, origin: stagedOrigin(qitemId) })),
+        // A delete merges both records into one marker. A scrub keeps the queue row and marks only the removed stage.
+        markErased(st, stagedWithRows.map((qitemId) => ({ qitemId, origin: stagedOrigin(qitemId) })),
           opts.nowIso, reason, "merge", STAGED_PULL_STATE);
         return planned;
       });

@@ -72,6 +72,12 @@ Source transitions and mission-control actions are imported as history, not dest
 
 Activation is two commits. A crash between them leaves an `activating` ledger row and the staged manifest; the same call again resumes it. A crash after both is an exact retry.
 
+An older v3 archive can contain both a scrubbed row and its stage marker. The archive omits the marker kind. An existing receipt or offline attestation can activate that archive. A later local retry of the original queue-create operation can save the text supplied by the retry as new work under a new ID. This can include text that was erased.
+
+Before retrying, use the read-only `rig queue show <qitemId> --full --json` against the destination daemon to look up the exact scrubbed ID. If the row is present, do not retry the create. If the lookup is inconclusive, resolve the destination state before retrying. Keep the original archive and its digest with any existing receipt.
+
+A fresh export avoids this case when the source still knows that the marker is `staged-pull`. Markers of unknown kind can still be exported with the row.
+
 ## Reconciliation
 
 `reconcile` takes the activation result, not the receipt, as `--receipt`, and accepts only the result of an online handshake. A confirmed item with no late changes closes as `superseded` with a cross-host successor. Changed items and notes or answers added after the fence are reported as `late_report` and left alone. The report includes the late transitions and, for confirmed transfers, the destination item in `ownerItem`: share the report with the current owner there, or append it as a history note to that item. Reconciliation does not automatically send work or notifications to either host.
