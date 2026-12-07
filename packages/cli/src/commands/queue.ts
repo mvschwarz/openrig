@@ -512,15 +512,18 @@ const PRE_WRITE_CREATE_REFUSALS = new Set([
 
 /** #1642: why a create provably wrote nothing, for the refusals that come before any write: the
  *  selected daemon refused the forward before contacting another host (its registry was unreadable,
- *  the host unknown or SSH-declared), refused a local create to a rig it doesn't have, or refused the
- *  new row's fields while validating it. Any other failure, including a timeout or a remote's error,
- *  may follow a commit, so it returns null. */
+ *  the host unknown or SSH-declared), the receiving daemon refused ID reuse, or the local daemon
+ *  refused the destination rig or the row's fields. Other failures may follow a commit. */
 function provenCreateRefusal(status: number, body: unknown): string | null {
   if (!body || typeof body !== "object") return null;
-  const { error, failureClass, hostId } = body as { error?: unknown; failureClass?: unknown; hostId?: unknown };
-  if (status === 502 && error === "remote_queue_write_failed"
-    && (failureClass === "unknown-host" || failureClass === "unsupported-transport" || failureClass === "registry")) {
-    return `the daemon refused to forward it to host '${String(hostId)}' (${failureClass}) before contacting that host.`;
+  const { error, failureClass, hostId, remoteStatus, detail } = body as Record<string, unknown>;
+  if (status === 502 && error === "remote_queue_write_failed") {
+    if (failureClass === "unknown-host" || failureClass === "unsupported-transport" || failureClass === "registry") {
+      return `the daemon refused to forward it to host '${String(hostId)}' (${failureClass}) before contacting that host.`;
+    }
+    if (failureClass === "remote-error" && remoteStatus === 409 && detail === "qitem_id_reuse") {
+      return `host '${String(hostId)}' refused to reuse the item ID.`;
+    }
   }
   if (status === 400 && error === "unknown_destination_rig") {
     return "the daemon refused it because the destination's rig doesn't exist on that daemon.";
@@ -1963,9 +1966,9 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         const unknownSender = typeof client.senderIdentity === "function" && (await client.senderIdentity().catch(() => ({ originUnknown: false }))).originUnknown;
         const recovery = `${reconcile} If retrying, repeat the same create with --id ${shellQuote(qitemId)} and unchanged source, destination, body and options. A missing row does not rule out a pending commit; retrying without this ID creates new work.` +
           (unknownSender ? " This create's sender is marked unknown, so the receiving daemon can't match a retry to it and may deliver it again: check before you retry." : "");
-        // stderr survives an interrupted wait without adding a second JSON
-        // document to stdout. This is a request identity, NOT a commit receipt.
-        console.error(`Queue create request ID: ${qitemId} (not proof of persistence). ${recovery}`);
+        // Keep the ID available if the caller interrupts the wait. Save the
+        // detailed recovery directions for an outcome that is still unknown.
+        console.error(`Queue create request ID: ${qitemId} (not proof of persistence). Check the result before retrying with this ID.`);
         // A blocked create sends no immediate wake: its blocker or timer owns the next one.
         const parkRequested = opts.blockedOn !== undefined || opts.wakeAfter !== undefined;
         const requestNudge = parkRequested ? false : opts.nudge;
@@ -2187,6 +2190,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         }
         const refusal = res.status >= 400 ? provenCreateRefusal(res.status, res.data) : null;
         if (refusal) console.error(`No row was created: ${refusal}`);
+        else if (res.status >= 500) console.error(`Queue create outcome is unknown. ${recovery}`);
         const hint = hostSubstitutionHint(res.status, res.data, opts.destination, opts.host, hostResolved, `, keeping --id ${shellQuote(qitemId)}`);
         if (hint) console.error(hint);
         await finish(res.data, res.status);
