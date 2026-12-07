@@ -1713,8 +1713,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       degradedTimeoutMs,
       // A kernel a reboot left down comes back the way `rig up kernel --existing` brings it back.
       // Synchronous, so the restore is registered before any request can ask for the same one.
-      restoreLostKernel: (rigId) =>
-        restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p)),
+      restoreLostKernel: (rigId, interrupted) =>
+        restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p), interrupted),
+      probeKernelSession: (name) => tmuxAdapter.probeSession(name),
       detachedAtStart,
     });
     try {
