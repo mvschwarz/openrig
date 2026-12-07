@@ -177,7 +177,9 @@ export function startSqliteWorker(db: Database.Database, spec: SqliteWorkerSpec)
       await boundedWait(worker.terminate(), stopTimeoutMs);
       resolveReady(false);
     } else if (startFailing) {
-      await startFailing;
+      // A failed start's cleanup keeps its own bound and still settles `ready`; stop() waits for it only as long as
+      // the caller's stop timeout allows.
+      await boundedWait(startFailing, stopTimeoutMs);
     } else {
       worker.postMessage("stop");
       // Work in flight on a throttled disk can outlast the wait; shutdown goes on without it.

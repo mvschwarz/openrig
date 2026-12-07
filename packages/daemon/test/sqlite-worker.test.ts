@@ -120,3 +120,38 @@ describe("startSqliteWorker: an onReady hook that throws", () => {
     expect(s.onLost).not.toHaveBeenCalled();
   });
 });
+
+describe("startSqliteWorker: stop() after a failed start", () => {
+  it("waits for the failed start's cleanup no longer than the stop timeout, and the cleanup still settles ready", async () => {
+    const { db, file } = fileDb();
+    const spawned: Worker[] = [];
+    // The stand-in fails its start at once; its termination is held back ~800 ms, as a thread inside a synchronous
+    // SQLite call on a stalled disk would be. That is inside the 1000 ms failed-start bound, far beyond a 50 ms stop timeout.
+    const failing = (_source: URL, options: ConstructorParameters<typeof Worker>[1]) => {
+      const worker = new Worker(
+        `const { parentPort } = require("node:worker_threads"); parentPort.postMessage({ type: "failed", message: "disk" }); setInterval(() => {}, 1000);`,
+        { ...options, eval: true },
+      );
+      const terminate = worker.terminate.bind(worker);
+      vi.spyOn(worker, "terminate").mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(terminate()), 800)));
+      spawned.push(worker);
+      return worker;
+    };
+    const s = spec(file, { spawn: failing, stopTimeoutMs: 50 });
+    const worker = startSqliteWorker(db, s)!;
+    await vi.waitFor(() => expect(s.onStartFailed).toHaveBeenCalledTimes(1));
+    const posted = vi.spyOn(spawned[0]!, "postMessage");
+    const t0 = Date.now();
+    await worker.stop();
+    // The failed-start branch: bounded by the 50 ms stop timeout, not the ~800 ms termination.
+    expect(Date.now() - t0).toBeLessThan(400);
+    // Not the ready branch (no stop handshake) and not the starting branch (no second terminate).
+    expect(posted).not.toHaveBeenCalled();
+    expect(vi.mocked(spawned[0]!.terminate)).toHaveBeenCalledTimes(1);
+    expect(s.onStopped).toHaveBeenCalledTimes(1);
+    expect(s.onReady).not.toHaveBeenCalled();
+    expect(s.onLost).not.toHaveBeenCalled();
+    // The original cleanup goes on after stop() returns and still settles ready false.
+    expect(await worker.ready).toBe(false);
+  });
+});
