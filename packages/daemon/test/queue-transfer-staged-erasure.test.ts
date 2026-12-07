@@ -7,6 +7,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { decidePush, LOCAL_CREATE_ORIGIN_DIGEST, recordItemOrigin, recordPushReceipt } from "../src/domain/queue-pull.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { QUEUE_TRANSFER_MAX_BYTES, sealQueueTransfer } from "../src/domain/queue-transfer-format.js";
@@ -14,7 +15,9 @@ import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
 import { QueueTransferSource } from "../src/domain/queue-transfer-relinquish.js";
 import { QueueTransferStaging } from "../src/domain/queue-transfer-staging.js";
 import { QueueTransferActivation } from "../src/domain/queue-transfer-activation.js";
-import { AUTHORIZATION_KIND, parseAuthorization } from "../src/domain/queue-transfer-records.js";
+import { mappingDigest } from "../src/domain/queue-transfer-mapping.js";
+import { transferSelection } from "../src/domain/queue-transfer-operation.js";
+import { AUTHORIZATION_KIND, RECEIPT_KIND, authorizationDigest, parseAuthorization, parseReceipt, rowsDigest } from "../src/domain/queue-transfer-records.js";
 import { replayTransfer } from "../src/domain/queue-transfer-recovery.js";
 import { queueRoutes } from "../src/routes/queue.js";
 
@@ -40,11 +43,14 @@ async function stagedErasure(markerKind?: "staged-pull") {
     .toEqual({ origin_host_id: "staged-sender", record_kind: markerKind ?? null });
 }
 
-function snapshot(archiveText = buildQueueTransfer(source, { kind: "host" }).archive) {
+function snapshot(
+  archiveText = buildQueueTransfer(source, { kind: "host" }).archive,
+  method: "online-handshake" | "operator-attestation" = "online-handshake",
+) {
   const archive = parseQueueTransfer(archiveText);
   const authorization = parseAuthorization({ kind: AUTHORIZATION_KIND, operationId: "transfer-live-and-marker", archiveDigest: archive.digest, origin: archive.origin,
     destination: { hostId: "target", authorizedAt: "3", seatMapping: archive.rows.length ? [{ from: "b@old", to: "daemon@kernel" }] : [] },
-    intervention: { kind: "online-handshake", actor: "operator", recordedAt: "3", limits: "local" } });
+    intervention: { kind: method, actor: "operator", recordedAt: "3", limits: "local" } });
   return { archiveText, archive, authorization, intervention: "dispatch relinquished", actor: { actorSession: "operator" } };
 }
 
@@ -156,6 +162,275 @@ it("transfers a scrubbed queue row and keeps the erased stage's marker on the st
   }
   expect(destination.prepare("SELECT qitem_id FROM queue_items").pluck().all()).toEqual(["qitem-live"]);
   expect(repo.getById("qitem-live")).toEqual(transferred);
+});
+
+type LegacyActivationMethod = "online-handshake" | "operator-attestation";
+
+async function activateLegacyScrubbedRow(method: LegacyActivationMethod) {
+  await stagedErasure();
+  const scrubbedAt = "2026-12-07T00:00:00Z";
+  const scrub = await eraseQueue(source, { apply: true, nowIso: scrubbedAt,
+    scope: { kind: "ids", entries: [{ qitemId: "qitem-live", action: "scrub", record: "queue-row" }] } });
+  expect(scrub.error).toBeUndefined();
+
+  // A legacy writer serialized the marker without its kind. A marker with no recorded kind
+  // produces the same shared-ID v3 shape, including the recorded stage sender.
+  const input = snapshot(buildQueueTransfer(source, { kind: "host" }).archive, method);
+  const { archive, authorization, actor } = input;
+  expect(JSON.parse(input.archiveText).format).toBe("openrig.queue-transfer/v3");
+  expect(archive.erasedIdRows).toEqual([expect.objectContaining({ qitemId: "qitem-live", originHostId: "staged-sender" })]);
+  expect(archive.erasedIdRows[0]).not.toHaveProperty("recordKind");
+  const staging = new QueueTransferStaging(destination).import(input.archiveText).stage;
+  expect(staging).not.toBeNull();
+
+  let receipt;
+  if (method === "online-handshake") {
+    const origin = new QueueTransferSource(new QueueRepository(source, new EventBus(source)));
+    const issued = origin.relinquish(input);
+    expect(issued.fenced).toEqual(["qitem-live"]);
+    // The upgraded source now knows the kind. The existing receipt still names the old archive.
+    source.prepare("UPDATE queue_erased_ids SET record_kind = 'staged-pull' WHERE qitem_id = ?").run("qitem-live");
+    const replay = origin.relinquish(input);
+    expect(replay).toMatchObject({ replayed: true, receipt: issued.receipt });
+    receipt = replay.receipt;
+  } else {
+    receipt = parseReceipt({ kind: RECEIPT_KIND, transferId: archive.transferId, archiveDigest: archive.digest,
+      origin: archive.origin, destination: { hostId: "target", mappingDigest: mappingDigest(authorization.destination.seatMapping) },
+      sourceState: "isolated", method, intervention: "power removed", limits: "offline", actor: "operator",
+      recordedAt: "3", rowsDigest: rowsDigest(transferSelection(archive)), authorizationDigest: authorizationDigest(authorization), note: "" });
+  }
+
+  const eventBus = new EventBus(destination);
+  const repo = new QueueRepository(destination, eventBus);
+  repo.attachOutbox(new OutboxHandler(destination));
+  const activated = new QueueTransferActivation(repo).activate({ importId: staging!.importId, authorization, receipt, actor });
+  expect(activated.rows).toMatchObject({ total: 1, created: 1, runnable: [], erased: ["qitem-live"] });
+  const surviving = repo.getById("qitem-live")!;
+  expect(surviving).toMatchObject({ body: "", contentErasedAt: scrubbedAt });
+  expect(destination.prepare("SELECT origin_host_id, record_kind FROM queue_erased_ids WHERE qitem_id = ?").get("qitem-live"))
+    .toEqual({ origin_host_id: "staged-sender", record_kind: null });
+
+  const app = new Hono<{ Variables: { db: Database.Database; queueRepo: QueueRepository; eventBus: EventBus } }>();
+  app.use("*", async (c, next) => {
+    c.set("db", destination);
+    c.set("queueRepo", repo);
+    c.set("eventBus", eventBus);
+    await next();
+  });
+  app.route("/api/queue", queueRoutes());
+  const retryInput = {
+    qitemId: surviving.qitemId, sourceSession: surviving.sourceSession,
+    destinationSession: surviving.destinationSession, body: "unrelated live work", nudge: false,
+  };
+  const local = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+  const post = (input: typeof retryInput, relay?: string) => app.request("/api/queue/create", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-OpenRig-Session": input.sourceSession,
+      ...(relay ? { "X-OpenRig-Relay": relay, "X-OpenRig-Provenance": "transport:v1" } : {}) },
+    body: JSON.stringify(input),
+  }, relay ? undefined : local);
+  const queueIds = () => destination.prepare("SELECT qitem_id FROM queue_items ORDER BY qitem_id").pluck().all();
+  const writes = () => ({
+    ids: queueIds(),
+    markers: destination.prepare("SELECT * FROM queue_erased_ids ORDER BY qitem_id").all(),
+    transitions: destination.prepare("SELECT count(*) FROM queue_transitions").pluck().get(),
+    origins: destination.prepare("SELECT * FROM queue_item_origins ORDER BY qitem_id").all(),
+    receipts: destination.prepare("SELECT * FROM queue_pull_receipts ORDER BY local_qitem_id").all(),
+  });
+  return { repo, surviving, scrubbedAt, retryInput, post, queueIds, writes };
+}
+
+it.each([
+  ["online-handshake", false],
+  ["online-handshake", true],
+  ["operator-attestation", false],
+  ["operator-attestation", true],
+] as const)(
+  "returns the scrubbed row after legacy v3 activation by %s (conflict first: %s)",
+  async (method, conflictFirst) => {
+    const { repo, surviving, scrubbedAt, retryInput, post, queueIds, writes } = await activateLegacyScrubbedRow(method);
+    recordItemOrigin(destination, retryInput.qitemId, "target", LOCAL_CREATE_ORIGIN_DIGEST);
+    const beforeRetry = writes();
+    const eventTypes = () => destination.prepare("SELECT type FROM events ORDER BY seq").pluck().all();
+    const eventsBeforeRetry = eventTypes();
+    const checkConflict = async () => {
+      for (const endpoints of [{ destinationSession: "other@kernel" }, { sourceSession: "other@old" }]) {
+        const conflict = await post({ ...retryInput, ...endpoints });
+        expect.soft(conflict.status).toBe(409);
+        expect.soft(await conflict.json()).toMatchObject({ error: "qitem_id_reuse" });
+      }
+    };
+
+    setSelfHostId("target");
+    try {
+      if (conflictFirst) await checkConflict();
+      const changes = destination.prepare("SELECT total_changes()").pluck();
+      const changesBeforeRetry = changes.get();
+      const retry = await post(retryInput);
+      expect.soft(retry.status).toBe(201);
+      expect.soft(changes.get()).toBe(changesBeforeRetry);
+      expect.soft(retry.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+      expect.soft(await retry.json()).toMatchObject({ qitemId: "qitem-live", body: "", contentErasedAt: scrubbedAt });
+      expect.soft(queueIds()).toEqual(["qitem-live"]);
+      expect.soft(repo.getById("qitem-live")).toEqual(surviving);
+
+      if (!conflictFirst) await checkConflict();
+      const stagedSender = await post({ ...retryInput, sourceSession: "a@old@staged-sender" }, "staged-sender");
+      expect.soft(stagedSender.status).toBe(409);
+      expect.soft(await stagedSender.json()).toMatchObject({ error: "qitem_erased" });
+      await expect.soft(repo.create(retryInput)).rejects.toMatchObject({ code: "qitem_erased" });
+      expect.soft(writes()).toEqual(beforeRetry);
+      expect.soft(eventTypes()).toEqual([
+        ...eventsBeforeRetry, "queue.create_refused", "queue.create_refused", "queue.create_refused",
+      ]);
+
+      // The marker's origin alone does not identify the surviving row. Record a known,
+      // different holder before trying to deliver distinct work from the third sender.
+      recordItemOrigin(destination, "qitem-live", "row-sender", null);
+      const distinctInput = { ...retryInput, sourceSession: "a@old@third-sender", body: "distinct work" };
+      const distinct = await post(distinctInput, "third-sender");
+      expect.soft(distinct.status).toBe(201);
+      expect.soft(distinct.headers.get("X-OpenRig-Queue-Created")).toBe("1");
+      const distinctRow = await distinct.json();
+      expect.soft(distinctRow).toMatchObject({ body: "distinct work" });
+      expect.soft(distinctRow.qitemId).not.toBe("qitem-live");
+      const duplicate = await post(distinctInput, "third-sender");
+      expect.soft(duplicate.status).toBe(201);
+      expect.soft(duplicate.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+      expect.soft(await duplicate.json()).toMatchObject({ qitemId: distinctRow.qitemId, body: "distinct work" });
+      expect.soft(repo.getById("qitem-live")).toEqual(surviving);
+      expect.soft(queueIds()).toHaveLength(2);
+    } finally {
+      setSelfHostId(null);
+    }
+  },
+);
+
+const legacyMethods = ["online-handshake", "operator-attestation"] as const;
+
+it.each(legacyMethods)("refuses matching endpoints without a recorded local origin after %s", async (method) => {
+  const { retryInput, post, writes } = await activateLegacyScrubbedRow(method);
+  const before = writes();
+  setSelfHostId("target");
+  try {
+    const retry = await post(retryInput);
+    expect.soft(retry.status).toBe(409);
+    expect.soft(await retry.json()).toMatchObject({ error: "qitem_erased" });
+    const relay = await post({ ...retryInput, sourceSession: "a@old@third-sender" }, "third-sender");
+    expect.soft(relay.status).toBe(409);
+    expect.soft(await relay.json()).toMatchObject({ error: "qitem_erased" });
+    expect.soft(writes()).toEqual(before);
+  } finally {
+    setSelfHostId(null);
+  }
+});
+
+it.each(legacyMethods.flatMap(method => [false, true].map(localOrigin => ({ method, localOrigin }))))(
+  "refuses readback when a pull receipt names the surviving row after $method (local origin: $localOrigin)",
+  async ({ method, localOrigin }) => {
+    const { repo, surviving, retryInput, post, writes } = await activateLegacyScrubbedRow(method);
+    if (localOrigin) recordItemOrigin(destination, retryInput.qitemId, "target", LOCAL_CREATE_ORIGIN_DIGEST);
+    // The receiver's retained receipt names this row by its local ID, even though scrubbing cleared its tags.
+    destination.prepare(`INSERT INTO queue_pull_receipts
+      (local_qitem_id, sender_entry, remote_qitem_id, digest, sender_host_id, accepted_at)
+      VALUES (?, 'pull-receiver', 'qitem-other-id', 'pull-digest', 'foreign-host', '1')`).run(retryInput.qitemId);
+    const before = writes();
+
+    setSelfHostId("target");
+    try {
+      const retry = await post(retryInput);
+      expect.soft(retry.status).toBe(409);
+      expect.soft(await retry.json()).toMatchObject({ error: "qitem_erased" });
+      expect.soft(repo.getById(surviving.qitemId)).toEqual(surviving);
+      expect.soft(writes()).toEqual(before);
+    } finally {
+      setSelfHostId(null);
+    }
+  },
+);
+
+it("keeps the ordinary fresh local decision on schema 206", () => {
+  const old = new Database(":memory:");
+  try {
+    migrate(old, ALL_MIGRATIONS.filter(migration => Number(migration.name.slice(0, 3)) <= 206));
+    expect(decidePush(old, "qitem-fresh", {
+      hostId: null, selfHostId: "target", localCaller: true, provenLocal: false, digest: "ordinary", keepsId: false,
+    })).toEqual({ kind: "as-is", possibleDuplicateOf: [] });
+  } finally {
+    old.close();
+  }
+});
+
+it.each(legacyMethods.flatMap(method => [null, LOCAL_CREATE_ORIGIN_DIGEST].map(digest => ({ method, digest }))))(
+  "refuses a relay that names the recorded local holder after $method (digest: $digest)",
+  async ({ method, digest }) => {
+    const { retryInput, post, writes } = await activateLegacyScrubbedRow(method);
+    recordItemOrigin(destination, retryInput.qitemId, "target", digest);
+    const before = writes();
+
+    setSelfHostId("target");
+    try {
+      const response = await post({ ...retryInput, sourceSession: "a@old@target" }, "target");
+      expect.soft(response.status).toBe(409);
+      expect.soft(await response.json()).toMatchObject({ error: "qitem_erased" });
+      expect.soft(writes()).toEqual(before);
+    } finally {
+      setSelfHostId(null);
+    }
+  },
+);
+
+it.each(legacyMethods)("refuses a third sender when the recorded holder and marker origin match after %s", async (method) => {
+  const { retryInput, post, writes } = await activateLegacyScrubbedRow(method);
+  recordItemOrigin(destination, retryInput.qitemId, "staged-sender", null);
+  const before = writes();
+
+  setSelfHostId("target");
+  try {
+    const response = await post({ ...retryInput, sourceSession: "a@old@third-sender" }, "third-sender");
+    expect.soft(response.status).toBe(409);
+    expect.soft(await response.json()).toMatchObject({ error: "qitem_erased" });
+    expect.soft(writes()).toEqual(before);
+  } finally {
+    setSelfHostId(null);
+  }
+});
+
+it.each(legacyMethods)("returns a recorded local create's scrubbed row after %s", async (method) => {
+  const { retryInput, post, surviving, writes } = await activateLegacyScrubbedRow(method);
+  recordItemOrigin(destination, retryInput.qitemId, "target", LOCAL_CREATE_ORIGIN_DIGEST);
+  const before = writes();
+
+  setSelfHostId("target");
+  try {
+    const retry = await post(retryInput);
+    expect.soft(retry.status).toBe(201);
+    expect.soft(retry.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+    expect.soft(await retry.json()).toMatchObject({
+      qitemId: surviving.qitemId, body: "", contentErasedAt: surviving.contentErasedAt,
+    });
+    expect.soft(writes()).toEqual(before);
+  } finally {
+    setSelfHostId(null);
+  }
+});
+
+it.each(legacyMethods)("refuses an ambiguous relay even when it has an earlier receipt after %s", async (method) => {
+  const { repo, retryInput, post, writes } = await activateLegacyScrubbedRow(method);
+  const relayInput = { ...retryInput, sourceSession: "a@old@third-sender" };
+  await repo.create({ ...relayInput, qitemId: "qitem-earlier-relay", body: "earlier work" });
+  recordPushReceipt(destination, "qitem-earlier-relay", retryInput.qitemId, "third-sender", "prior-push");
+  const before = writes();
+
+  setSelfHostId("target");
+  try {
+    const retry = await post(relayInput, "third-sender");
+    expect.soft(retry.status).toBe(409);
+    expect.soft(await retry.json()).toMatchObject({ error: "qitem_erased" });
+    expect.soft(writes()).toEqual(before);
+  } finally {
+    setSelfHostId(null);
+  }
 });
 
 it.each(["row", "marker"])("relinquishment detects a changed %s without conflating same-id records", async (changed) => {

@@ -3513,7 +3513,11 @@ export class QueueRepository {
     return result;
   }
 
-  async create(input: QueueCreateInput & QueueCreateParkInput, verifyBeforeCreate?: () => void, onCreateOutcome?: (created: boolean) => void): Promise<QueueItem & {
+  async create(
+    input: QueueCreateInput & QueueCreateParkInput,
+    verifyBeforeCreate?: () => void | "retry-scrubbed-local",
+    onCreateOutcome?: (created: boolean) => void,
+  ): Promise<QueueItem & {
     /** Response-only: the retry's changed body was not written. Never stored on the row. */
     createWarning?: { code: "qitem_body_not_saved"; message: string };
     /** Response-only: an absorbed create cannot prove that the stored park matches this retry. */
@@ -3529,12 +3533,13 @@ export class QueueRepository {
     }
 
     let wakeStaged = false;
+    let retryScrubbedLocal = false;
     const startsBlocked = input.blockedOn != null || input.wakeAfterSeconds != null;
     // A row OpenRig creates itself (a sweep finding, an escalation, a health or mode notice) keeps its source for the
     // record, but its wake comes from OpenRig: the seat named as source didn't send it.
     const wakeFrom = input.wakeTrigger === "openrig" && !isOpenRigSender(input.sourceSession) ? OPENRIG_SENDER : input.sourceSession;
     const txn = this.db.transaction(() => {
-      verifyBeforeCreate?.();
+      retryScrubbedLocal = verifyBeforeCreate?.() === "retry-scrubbed-local";
       const late = input.qitemId ? this.lateAnswerForDelivery(input.qitemId) : undefined;
       if (late && (input.identityProvenance !== "transport:v1" && input.identityProvenance !== "principal:v1"
         || input.sourceSession !== late.lead || input.destinationSession !== late.recipient || input.humanIntent !== "update"
@@ -3594,9 +3599,12 @@ export class QueueRepository {
       // caller id-reuse bug — a structured error, never a silent overwrite.
       // Local (non-forwarded) creates that pass an explicit --id keep the same
       // safety for free.
-      if (input.qitemId && isQitemPrimaryKeyConflict(err)) {
+      // The route verified the local retry inside the transaction. Keep the erasure refusal
+      // in the write path and use the same endpoint check for the readback.
+      const scrubbedReadback = retryScrubbedLocal && err instanceof QueueRepositoryError && err.code === "qitem_erased";
+      if (input.qitemId && (isQitemPrimaryKeyConflict(err) || scrubbedReadback)) {
         const existing = this.getById(input.qitemId);
-        if (existing) {
+        if (existing && (!scrubbedReadback || existing.contentErasedAt)) {
           if (
             existing.destinationSession === input.destinationSession &&
             existing.sourceSession === input.sourceSession

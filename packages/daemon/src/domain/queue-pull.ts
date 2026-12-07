@@ -425,6 +425,9 @@ function erasedMarker(db: Database.Database, qitemId: string): { origin: string 
     return row ? { origin: row.origin } : undefined;
   } catch (err) {
     if (err instanceof Error && /no such table: queue_erased_ids/.test(err.message)) return undefined;
+    if (err instanceof Error && /no such column: origin_host_id/.test(err.message)) {
+      return db.prepare("SELECT 1 FROM queue_erased_ids WHERE qitem_id = ?").get(qitemId) ? { origin: null } : undefined;
+    }
     throw err;
   }
 }
@@ -432,10 +435,15 @@ function erasedMarker(db: Database.Database, qitemId: string): { origin: string 
 /** Whether queue erasure deleted this sender's item under its own id here (#4345): the erased-id marker names it as the
  *  origin. A database without the table, or from before markers had origins, has none to name. */
 export function erasedFromSender(db: Database.Database, qitemId: string, senderHostId: string): boolean {
+  return erasedMarker(db, qitemId)?.origin === senderHostId;
+}
+
+function rowContentErased(db: Database.Database, qitemId: string): boolean | undefined {
   try {
-    return erasedMarker(db, qitemId)?.origin === senderHostId;
+    const row = db.prepare("SELECT content_erased_at AS erasedAt FROM queue_items WHERE qitem_id = ?").get(qitemId) as { erasedAt: string | null } | undefined;
+    return row ? row.erasedAt !== null : undefined;
   } catch (err) {
-    if (err instanceof Error && /no such column: origin_host_id/.test(err.message)) return false;
+    if (err instanceof Error && /no such column: content_erased_at/.test(err.message)) return false;
     throw err;
   }
 }
@@ -444,13 +452,7 @@ export function erasedFromSender(db: Database.Database, qitemId: string, senderH
 function erasedWork(db: Database.Database, qitemId: string): boolean {
   const kind = erasedIdKind(db, qitemId);
   if (kind !== undefined && kind !== "staged-pull") return true;
-  try {
-    const row = db.prepare("SELECT content_erased_at AS erasedAt FROM queue_items WHERE qitem_id = ?").get(qitemId) as { erasedAt: string | null } | undefined;
-    return row ? row.erasedAt !== null : kind === "staged-pull";
-  } catch (err) {
-    if (err instanceof Error && /no such column: content_erased_at/.test(err.message)) return false;
-    throw err;
-  }
+  return rowContentErased(db, qitemId) ?? kind === "staged-pull";
 }
 
 type AcceptInput = {
@@ -543,6 +545,7 @@ function priorUse(repo: QueueRepository, input: AcceptInput): PriorUse {
  * - `retry-at`: this sender's item was already pushed here under another local id: the ordinary retry rule answers it
  *   there, so a retry with a changed payload gets the same answer under either id.
  * - `answer`: this sender's item already arrived by pull, with the same content: that item is the answer; nothing is made.
+ * - `retry-scrubbed-local`: validate the original endpoints and return the existing scrubbed row without writing.
  * - `reassign`: create under a new local id, beside the other work.
  * - `refuse`: nothing is written.
  */
@@ -550,6 +553,7 @@ export type PushDecision =
   | { kind: "as-is"; possibleDuplicateOf: string[] }
   | { kind: "retry-at"; localQitemId: string }
   | { kind: "answer"; localQitemId: string }
+  | { kind: "retry-scrubbed-local" }
   | { kind: "reassign"; possibleDuplicateOf: string[]; erasedOther: boolean }
   | { kind: "refuse"; code: string; message: string; localQitemId?: string };
 
@@ -577,12 +581,30 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
   const S = sender.hostId;
   const pulled = pulledUnderId(db, qitemId, S);
   const rowHere = !!db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ?`).get(qitemId);
+  const origin = rowHere ? itemOrigin(db, qitemId) : null;
+  const holderHere = origin?.senderHostId ?? null;
+  const marker = erasedMarker(db, qitemId);
+  const kind = marker ? erasedIdKind(db, qitemId) : undefined;
+  if (marker && kind === null && rowHere && rowContentErased(db, qitemId) === true) {
+    // Resolve this collision before the ordinary sender and receipt paths. A marker of
+    // unknown kind and a scrubbed row under one id do not prove a new delivery is distinct.
+    // Scrubbing clears tags. Require a durable local origin and check receipts by the surviving row's id.
+    const provenLocalRetry = sender.provenLocal && S !== null && S === sender.selfHostId && !sender.keepsId
+      && origin?.senderHostId === S && origin.digest === LOCAL_CREATE_ORIGIN_DIGEST
+      && !rowCameFromAnotherHost(db, qitemId)
+      && !db.prepare("SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ?").get(qitemId);
+    if (provenLocalRetry) return { kind: "retry-scrubbed-local" };
+
+    const provenDistinct = !sender.keepsId && S !== null && holderHere !== null && marker.origin !== null
+      && S !== holderHere && S !== marker.origin && holderHere !== marker.origin;
+    if (!provenDistinct) return erasedDuplicateRefusal(qitemId, qitemId);
+    // Proven distinct work uses the ordinary receipt path. A retry of that delivery keeps its id.
+  }
   if (S === null && sender.localCaller) {
     // Today's rules for a local caller whose sender isn't proven: a row with another recorded sender keeps its id; one
     // without, or one a seat created here (this host's id with the local-create digest, and no cross-host tag), takes the
     // ordinary retry rule, as on main.
     if (pulled.erasedDuplicate !== null) return erasedDuplicateRefusal(qitemId, pulled.erasedDuplicate);
-    const origin = rowHere ? itemOrigin(db, qitemId) : null;
     const createdHere = origin !== null && sender.selfHostId !== null && origin.senderHostId === sender.selfHostId
       && origin.digest === LOCAL_CREATE_ORIGIN_DIGEST && !rowCameFromAnotherHost(db, qitemId);
     if (origin !== null && !createdHere) {
@@ -592,7 +614,6 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
   }
   // This sender's own row under its id answers first: a proven local create's retry finds its own row even when a relay
   // naming this host moved another item with this id to a receipt.
-  const holderHere = rowHere ? itemOrigin(db, qitemId)?.senderHostId ?? null : null;
   if (S !== null && rowHere && holderHere === S && (holderHere !== sender.selfHostId || sender.provenLocal)) return { kind: "as-is", possibleDuplicateOf: [] };
   // This sender's item already here under another local id: by pull, or a push moved to a new id.
   const receipt = receiptIfTable(db, S, qitemId);
@@ -615,8 +636,6 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
   const targetsLocalRow = rowHere && holderHere === null && sender.provenLocal && !rowCameFromAnotherHost(db, qitemId);
   // An erased id: its own sender's (or one that can't be told apart) isn't made again; another known sender's work is
   // its own, and moves to a new id.
-  const marker = erasedMarker(db, qitemId);
-  const kind = marker ? erasedIdKind(db, qitemId) : undefined;
   if (marker && !(targetsLocalRow && kind === "staged-pull")) {
     const differentSender = S !== null && marker.origin !== null && marker.origin !== S && !sender.keepsId;
     if (!differentSender) {
@@ -630,7 +649,7 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
             ? `qitem ${qitemId} was erased on this host (erased work from ${marker.origin}); this create's sender is unknown, so it can't be shown to be other work, and it was not saved`
             : `qitem ${qitemId} was erased on this host (erased work from ${marker.origin}); this create must keep its id, so it was not saved` };
     }
-    // The stage's marker does not say whether this sender's work matches the surviving row. Check that row below.
+    // A known stage marker does not say whether this sender's work matches the surviving row.
     if (!rowHere || kind !== "staged-pull") return { kind: "reassign", possibleDuplicateOf: pulled.possibleDuplicateOf, erasedOther: true };
   }
   if (!rowHere || targetsLocalRow) return { kind: "as-is", possibleDuplicateOf: pulled.possibleDuplicateOf };

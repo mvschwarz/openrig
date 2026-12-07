@@ -72,9 +72,13 @@ Source transitions and mission-control actions are imported as history, not dest
 
 Activation is two commits. A crash between them leaves an `activating` ledger row and the staged manifest; the same call again resumes it. A crash after both is an exact retry.
 
-An older v3 archive can contain both a scrubbed row and its stage marker. The archive omits the marker kind. An existing receipt or offline attestation can activate that archive. A later local retry of the original queue-create operation can save the text supplied by the retry as new work under a new ID. This can include text that was erased.
+An older v3 archive can contain both a scrubbed row and its stage marker. The archive omits the marker kind. An existing receipt or offline attestation can activate that archive.
 
-Before retrying, use the read-only `rig queue show <qitemId> --full --json` against the destination daemon to look up the exact scrubbed ID. If the row is present, do not retry the create. If the lookup is inconclusive, resolve the destination state before retrying. Keep the original archive and its digest with any existing receipt.
+The destination refuses a create for the same ID when it finds a scrubbed row and a marker of unknown kind, unless it can verify a local retry or distinct work. A proven local retry can return the scrubbed row without a write. The same queue ID, source session and destination session must match. The destination must have a record that this host created the row locally. Evidence of delivery from another host, including a pull receipt for the row's local ID, prevents readback. The v3 archive carries neither queue row origin records nor pull receipts. When the destination lacks proof of local creation, the retry is refused with `qitem_erased`.
+
+A sender can submit distinct work when the sender, the row's recorded sender and the marker's origin are all known and each names a different host. That work can get a new ID. A later retry of proven distinct work follows its receipt. A receipt alone does not prove that the work is distinct.
+
+On an older destination, a local create retry could save the supplied text as new work under a new ID. That text could include erased content. If the destination does not support this readback or you cannot verify that it applies, use the read-only `rig queue show <qitemId> --full --json` on the destination to check the exact scrubbed ID. If the row is present, do not retry the create. If the lookup is inconclusive, resolve the destination state before retrying. Keep the original archive and its digest with any existing receipt.
 
 A fresh export avoids this case when the source still knows that the marker is `staged-pull`. Markers of unknown kind can still be exported with the row.
 
