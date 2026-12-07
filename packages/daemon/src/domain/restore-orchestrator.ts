@@ -132,6 +132,7 @@ import { seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode, type Seat
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { readRestorePoolState } from "./seat-pool-slots.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
+import { runtimeOfRow, seatNativeRecord } from "./native-session-history.js";
 export { resolveActiveSnapshotSession } from "./active-occupant.js";
 export type { ActiveSnapshotSessionResolution } from "./active-occupant.js";
 
@@ -1125,13 +1126,19 @@ export class RestoreOrchestrator {
       const currentEffort = liveChoice ? readSeatEffort(this.db, liveChoice.id) : null;
       const planEntry = { node: liveChoice ? { ...node, cwd: liveChoice.cwd, model: liveChoice.model,
         effort: currentEffort?.effective ?? null, effortChoice: currentEffort?.choice ?? null } : node };
-      // #4527: a seat stopped before its first start, none of whose sessions here ever reached a ready startup (migration
-      // 207's record), has no conversation anyone used, so the id it recorded (a Claude seat's is assigned at launch) can't
-      // be resumed. Start it fresh, as the advice for such a seat says. Neither fact alone is enough: a seat that started
-      // once keeps its resume, and so does one with no stop on record (a rig brought from another machine), and a history
-      // someone selected.
-      const neverStartedFresh = !opts.selectedHistory && !seatEverStarted(this.db, node.id) && stopBeforeStart(this.db, node.id) !== null;
-      if (neverStartedFresh) subsetWarnings.push(`${node.logicalId} was stopped before it ever started, so it has no conversation to resume: it was started fresh.`);
+      // #4527: a seat stopped before its first start can hold an id with no conversation behind it (a Claude seat's is
+      // assigned at launch), and resuming that id fails. Such a seat starts fresh, as the advice for it says, but only when
+      // the records show there's nothing to resume (neverStartedWithoutConversation). A history someone selected keeps
+      // its resume. If the records can't be read, the launch goes on as recorded and says so.
+      let neverStartedFresh = false;
+      if (!opts.selectedHistory) {
+        try {
+          neverStartedFresh = this.neverStartedWithoutConversation(node.id, snapshot.data.sessions);
+        } catch (err) {
+          subsetWarnings.push(`${node.logicalId}: couldn't read whether it ever started (${err instanceof Error ? err.message : String(err)}), so it's launched as recorded.`);
+        }
+      }
+      if (neverStartedFresh) subsetWarnings.push(`${node.logicalId} was stopped before it ever started and has no conversation to resume, so it's being started fresh.`);
       const result = await this.restoreNodeWithCompensation(
         planEntry, rigId, snapshot.id, snapshot.data, { adapters: opts?.adapters, fsOps: opts?.fsOps, selectedHistory: opts.selectedHistory, resumePeriodicCarry, followCurrentSession, requireCurrentOccupant: opts.requireCurrentOccupant,
           ...(neverStartedFresh ? { freshLogicalIds: [node.logicalId] } : {}),
@@ -2400,6 +2407,26 @@ export class RestoreOrchestrator {
     this.sessionRegistry.clearBinding(nodeId);
     if (leased) guard!.rebindLifecycle(nodeId);
     return { ok: true };
+  }
+
+  /** #4527: whether a seat has nothing to resume because it never started. All of these must hold: none of its sessions
+   *  ever reached a ready startup (migration 207), a stop before its first start is in force (migration 206), and it has
+   *  recorded at least one native id, every one of which (on its own session rows and the snapshot's) is a Claude or Codex
+   *  id whose record the seat's runtime home says is absent. A startup can create a conversation before ready (a native
+   *  hook records its id), so a record that's there, or one that can't be read, keeps the resume. Throws when the
+   *  records can't be read. */
+  private neverStartedWithoutConversation(nodeId: string, snapshotSessions: Session[]): boolean {
+    if (seatEverStarted(this.db, nodeId) || stopBeforeStart(this.db, nodeId) === null) return false;
+    const rows = this.db.prepare("SELECT resume_type, resume_token, agent_app FROM sessions WHERE node_id = ?")
+      .all(nodeId) as Array<{ resume_type: string | null; resume_token: string | null; agent_app: string | null }>;
+    const ids = [
+      ...rows.map(row => ({ type: row.resume_type, token: row.resume_token?.trim(), app: row.agent_app })),
+      ...snapshotSessions.filter(row => row.nodeId === nodeId).map(row => ({ type: row.resumeType, token: row.resumeToken?.trim(), app: null })),
+    ].filter(id => !!id.token);
+    return ids.length > 0 && ids.every(id => {
+      const runtime = runtimeOfRow(id.type, id.app);
+      return (runtime === "claude-code" || runtime === "codex") && seatNativeRecord(this.db, nodeId, runtime, id.token!) === "absent";
+    });
   }
 
   /** The one-seat command a restore reason names for a seat left awaiting a decision. */
