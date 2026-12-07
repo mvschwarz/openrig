@@ -3,17 +3,15 @@ import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { once } from "node:events";
 import { get } from "node:http";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { attentionRoutes } from "../src/routes/attention.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import type { AttentionRead } from "../src/attention-surface.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 async function fixture(healthRecords: unknown[] = []) {
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const queue = new QueueRepository(db, new EventBus(db));
   const app = new Hono();
   app.use("*", async (c, next) => { c.set("queueRepo" as never, queue as never); c.set("healthProjection" as never, { records: () => healthRecords, coverage: () => [] } as never); await next(); });

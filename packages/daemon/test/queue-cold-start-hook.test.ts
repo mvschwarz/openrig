@@ -5,11 +5,10 @@
 // SeatColdStarter; the starter's own gates are covered in seat-cold-start.test.ts.
 import { describe, it, expect, vi } from "vitest";
 import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SEED = `INSERT INTO rigs(id,name) VALUES ('r0','home');
   INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('n0','r0','dev.peer','pi');
@@ -17,8 +16,7 @@ const SEED = `INSERT INTO rigs(id,name) VALUES ('r0','home');
   INSERT INTO sessions(id,node_id,session_name,status) VALUES ('s0','n0','dev-peer@home','running');`;
 
 function repo(notifier: (destination: string) => void): { repo: QueueRepository; notified: string[]; db: Database.Database } {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   // Topology presence matters: hasTerminalTransport fail-opens on an empty DB, so
   // seed one unrelated live seat to make the unknown destinations honestly unroutable.
   db.exec(SEED);

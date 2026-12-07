@@ -3,14 +3,13 @@
 // the ladder's suppression window; a folded row stays real work; and "busy" holds a claim only up to a ceiling.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { derivePickup, WORKING_ACTIVITY_CEILING_MINUTES, type PickupFacts } from "../src/domain/queue-pickup.js";
 import { WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS } from "../src/domain/workflow-deadline.js";
 import type { SeatEvidence } from "../src/domain/seat-evidence.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const sweepMod = () => import("../src/domain/queue-stuck-sweep.js");
 
@@ -20,8 +19,7 @@ describe("#331 stall findings reach a capable owner first", () => {
   let activity: { activity: string; needsInput: { count: number; reason: string | null } };
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     // The durable wake-intent store the daemon attaches at startup: a handoff's wake is recorded there.
     repo.attachOutbox(new OutboxHandler(db));

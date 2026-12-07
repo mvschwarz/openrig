@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
+import type { HumanFragment, LoadResult } from "../src/domain/gateway/human-registry.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { makeQueueRecordingCheck, makeTopologyDestinationCheck } from "../src/domain/queue-destination-check.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
@@ -16,18 +15,9 @@ import { isTmuxBoundSession, wireTerminalReachability } from "../src/domain/term
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { recoveryTag } from "../src/domain/queue-recovery.js";
 import * as stuckSweep from "../src/domain/queue-stuck-sweep.js";
-import {
-  BACKLOG_FOLDED_TAG,
-  createStuckSweepStatus,
-  runStuckSweep,
-  STUCK_SWEEP_FINDING_TAG,
-  STUCK_SWEEP_YIELD_EVERY_ROWS,
-  unclaimedBacklogTag,
-  UNROUTABLE_NOTICE_PREFIX,
-  UNROUTABLE_NOTICE_SEPARATOR,
-  unroutableNoticeTag,
-} from "../src/domain/queue-stuck-sweep.js";
+import { BACKLOG_FOLDED_TAG, createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG, STUCK_SWEEP_YIELD_EVERY_ROWS, unclaimedBacklogTag, UNROUTABLE_NOTICE_PREFIX, UNROUTABLE_NOTICE_SEPARATOR, unroutableNoticeTag } from "../src/domain/queue-stuck-sweep.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("stuck sweep: create-once unreachable notices (#514)", () => {
   let db: Database.Database;
@@ -36,11 +26,13 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
   let seq: number;
   let nudgesSent: Array<{ destination: string; text: string }>;
   let hostedMembers: RosterMember[];
+  /** What the human registry load returns; readable with nobody in it unless a case says otherwise. */
+  let humanRegistry: LoadResult;
 
   function makeRepo(): QueueRepository {
     const repo = new QueueRepository(db, bus, {
       validateRig: () => true,
-      loadHumanRegistry: () => ({ ok: true, entities: [] }),
+      loadHumanRegistry: () => humanRegistry,
       isHostedMember: (session) => hostedMembers.some((m) => m.seat === session),
       hostedWake: () => null,
       hostedMembers: () => hostedMembers,
@@ -136,12 +128,12 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
   const isOpen = (row: QueueItem): boolean => row.state === "pending" || row.state === "in-progress" || row.state === "blocked";
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     seq = 0;
     nudgesSent = [];
     hostedMembers = [];
+    humanRegistry = { ok: true, entities: [] };
     queue = makeRepo();
   });
 
@@ -282,6 +274,28 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
     expect(parkedLateReads).toBeGreaterThanOrEqual(2);
     expect(triggered).toBe(true);
     expect(allFindings().some((n) => (n.tags ?? []).includes(unroutableNoticeTag("lead@ops", "parked2@ops")))).toBe(false);
+  });
+
+  it.each([
+    ["nobody is registered yet", { ok: false, error: "no human configured yet", noHumans: true }, 1],
+    ["the human registry can't be read", { ok: false, error: "fixture human registry is unreadable" }, 0],
+  ] as const)("when %s, an unclaimed row for a gone agent seat gets the notice only if the answer is known", async (_case, registry, notices) => {
+    seedSeat("ops", "coord.lead", "lead@ops");
+    seedSeat("ops", "work.gone", "gone@ops", { running: "exited", bound: false });
+    const now = new Date();
+    await createNoNudge("lead@ops", "gone@ops", "Work for a seat that is gone", 90, now);
+
+    // Nobody registered is an answer: no canonical address is a person's. An unreadable registry is not.
+    humanRegistry = registry;
+    expect(queue.isHumanDestination("human@kernel")).toBe(true);
+    if ("noHumans" in registry) expect(queue.isHumanDestination("gone@ops")).toBe(false);
+    else expect(() => queue.isHumanDestination("gone@ops")).toThrow(/human registry unavailable/);
+
+    await sweep({ now });
+    const tags = findingsTo("lead@ops").flatMap((n) => n.tags ?? []);
+    expect(tags.filter((t) => t === unroutableNoticeTag("lead@ops", "gone@ops"))).toHaveLength(notices);
+    // Known to be an agent seat, the gone seat isn't sent its own finding. (Unknown, it is handled as before this change.)
+    if ("noHumans" in registry) expect(findingsTo("gone@ops")).toHaveLength(0);
   });
 
   it("R3 / C2: targets source, operatorAgent, or operatorSeat, and records unreported when none is reachable", async () => {

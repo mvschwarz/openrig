@@ -5,19 +5,17 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import type { HttpHostEntry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { getSelfHostId, setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { createTestApp } from "./helpers/test-app.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 async function fixture(hosts: HttpHostEntry[] = [], subscriptions: string[] = []) {
   const dir = mkdtempSync(join(tmpdir(), "attention-http-"));
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const queue = new QueueRepository(db, new EventBus(db));
   const settings = new SettingsStore(join(dir, "config.json"));
   for (const id of subscriptions) settings.set("feed.subscriptions." + id + ".enabled", "true");

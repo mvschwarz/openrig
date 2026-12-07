@@ -499,7 +499,7 @@ export class PsmuxAdapter extends TmuxAdapter {
    *  can switch. A guarded stop also holds the server it was read from (pid and start time), as the POSIX
    *  path does: a replacement server reuses `$N` ids, so the id alone can name another terminal. */
   protected override async killSessionUnchecked(name: string, beforeEffect?: () => void | Promise<void>, phase?: (value: StopPhase) => void,
-    server?: { pid: string; start: string }): Promise<TmuxResult> {
+    server?: { pid: string; start: string }, onlyPane?: string): Promise<TmuxResult> {
     let sessionName: string;
     let id: string;
     try {
@@ -513,7 +513,11 @@ export class PsmuxAdapter extends TmuxAdapter {
     try {
       const sameSession = `#{==:#{session_id},${id}}`;
       const sameServer = server ? `#{&&:${sameSession},#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}}` : sameSession;
-      const conditional = ["tmux", "if-shell", "-F", sameServer, "kill-session", "display-message -p kept"];
+      // As on POSIX, `onlyPane` also holds the session to that sole pane in its only window.
+      const condition = onlyPane
+        ? `#{&&:${sameServer},#{&&:#{==:#{pane_id},${onlyPane}},#{&&:#{==:#{session_windows},1},#{==:#{window_panes},1}}}}`
+        : sameServer;
+      const conditional = ["tmux", "if-shell", "-F", condition, "kill-session", "display-message -p kept"];
       const out = sessionName.includes(":")
         ? await this.nativeRaw(["tmux", "-t", "=" + await this.nativeBoundName(sessionName), ...conditional.slice(1)])
         : await this.run(conditional, undefined, sessionName);

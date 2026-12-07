@@ -1,9 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { routingCandidates } from "../src/domain/classification-sources.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("routing candidates (slice 22): durable seats and their open work", () => {
   let db: Database.Database;
@@ -16,8 +14,7 @@ describe("routing candidates (slice 22): durable seats and their open work", () 
       VALUES (?, ?, ?, 'poster@rig', ?, ?, ?, ?)`).run(id, updated, updated, destination, state, `body of ${id}`, summary);
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     db.prepare(`INSERT INTO rigs (id, name) VALUES ('rig-a', 'a'), ('rig-b', 'b')`).run();
     // No session rows at all: none of these seats is running.
     seat("rig-a", "dev.lead", "dev-lead@a", "Owns the build pod's work");

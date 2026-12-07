@@ -26,7 +26,6 @@ import { ServiceOrchestrator } from "../src/domain/service-orchestrator.js";
 import { ComposeServicesAdapter } from "../src/adapters/compose-services-adapter.js";
 import { ContinuityPolicyMaterializer } from "../src/domain/continuity-policy-materializer.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
-import Database from "better-sqlite3";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { parseWatchdogSpec } from "../src/domain/watchdog-policy-engine.js";
@@ -41,6 +40,7 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { RigSpec } from "../src/domain/types.js";
 import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { seatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function mockTmux(): TmuxAdapter {
   return {
@@ -2764,8 +2764,7 @@ profiles:
       skills: []
 `.trim();
       // The watchdog store on its own fully migrated database, as the daemon has it: the instantiator's fixture lacks 074's columns.
-      const jobsDb = new Database(":memory:");
-      migrate(jobsDb, ALL_MIGRATIONS);
+      const jobsDb = cloneAllMigrationsTestDb();
       const jobs = new WatchdogJobsRepository(jobsDb);
       const materializer = new ContinuityPolicyMaterializer(jobs, () => null);
       const arm = vi.spyOn(materializer, "arm");

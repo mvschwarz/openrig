@@ -3,9 +3,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
@@ -17,6 +14,7 @@ import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import type { SessionTransport } from "../src/domain/session-transport.js";
 import type { NodeBinding, ReadinessResult } from "../src/domain/runtime-adapter.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -36,8 +34,7 @@ describe("context observations retain their compaction target", () => {
   let send: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     home = mkdtempSync(join(tmpdir(), "context-compaction-race-"));
     repo = new RigRepository(db);
     registry = new SessionRegistry(db);

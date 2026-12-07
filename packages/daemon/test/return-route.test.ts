@@ -4,8 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
@@ -23,6 +21,7 @@ import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import type { LoadResult } from "../src/domain/gateway/human-registry.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The first-user return route, model-free: the producer (queue create --return-route), the carry (handoffs), the resolver
 // (only the work's own rows), the consumer (the operator rung's engine) and the ladder's routed blocked-row prompt trigger.
@@ -44,8 +43,7 @@ describe("first-user return route", () => {
   const selfBefore = getSelfHostId();
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     people = nobody;
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => people });
     app = new Hono();

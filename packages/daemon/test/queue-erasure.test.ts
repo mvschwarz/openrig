@@ -1,9 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { InboxHandler } from "../src/domain/inbox-handler.js";
@@ -20,6 +17,7 @@ import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const NOW = "2026-11-09T12:00:00.000Z";
 const ago = (days: number) => new Date(Date.parse(NOW) - days * 86_400_000).toISOString();
@@ -37,8 +35,7 @@ function open(handle: Database.Database) {
   log = new QueueTransitionLog(db);
 }
 beforeEach(() => {
-  const handle = createDb();
-  migrate(handle, ALL_MIGRATIONS);
+  const handle = createAllMigrationsTestDb();
   open(handle);
 });
 afterEach(() => db.close());

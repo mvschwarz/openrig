@@ -9,14 +9,13 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { hostedWakeFor, isHostedMemberAt, parseRoster, type RosterWake } from "../src/domain/rosters.js";
 import { ringHostedWake, standardWebhookKey, standardWebhookSignature } from "../src/domain/hosted-wake.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 type Received = { path: string; headers: IncomingMessage["headers"]; raw: Buffer; body: Record<string, unknown>; status: number };
 
@@ -201,8 +200,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
   });
 
   it("through the queue: work for the member rings its trigger from the roster's secrets file, never its terminal, and a claim stays a separate fact", async () => {
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     // Real topology, so an address with no binding classifies as it does on a running daemon.
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-lab', 'lab')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-lead', 'rig-lab', 'lead', 'claude-code', '/tmp')").run();
@@ -245,8 +243,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
   });
 
   it.each(["recent", "overdue", "never", "unreadable", "no-cadence"] as const)("the sender sees a hosted member's %s check-in evidence without a wake", async scenario => {
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     db.prepare("INSERT INTO rigs (id, name) VALUES ('checkin-rig', 'lab')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('checkin-lead', 'checkin-rig', 'lead', 'claude-code', '/tmp')").run();
     const send = vi.fn(async () => ({ ok: true as const, verified: true }));
@@ -306,8 +303,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
 
     // A trigger that can't be reached, through the queue and the stuck sweep to the person.
     const unreachable = withCredentials.replace(/:\d+\//, ":9/");
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     const repo = hostedRepo(db, `GROK_WAKE_URL=${unreachable}\nGROK_WAKE_AUTH=Bearer secret-auth-value\n`);
     const row = await repo.create({ sourceSession: "lead@lab", destinationSession: "grok@lab", body: "work", summary: "Work" });
     const recorded = repo.getById(row.qitemId)!.lastNudgeWireResult ?? "";
@@ -326,8 +322,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
     for (const first of [202, 500]) {
       received.length = 0;
       reply = { status: first };
-      const db = new Database(":memory:");
-      migrate(db, ALL_MIGRATIONS);
+      const db = cloneAllMigrationsTestDb();
       const repo = hostedRepo(db, `GROK_WAKE_URL=${url}\nGROK_WAKE_AUTH=Bearer test-only-value\n`);
       repo.attachOutbox(new OutboxHandler(db));
       const row = await repo.create({ sourceSession: "lead@lab", destinationSession: "grok@lab", body: "work", summary: "Work" });
@@ -363,8 +358,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
   it("startup recovery doesn't ring a ring that timed out again; a refused one it rings again", async () => {
     for (const first of ["timeout", "refused"] as const) {
       const { rings, fetchImpl, accept } = ringDouble(first);
-      const db = new Database(":memory:");
-      migrate(db, ALL_MIGRATIONS);
+      const db = cloneAllMigrationsTestDb();
       const repo = hostedRepo(db, envLines(), wake.webhook, { fetchImpl });
       repo.attachOutbox(new OutboxHandler(db));
       const row = await repo.create({ sourceSession: "lead@lab", destinationSession: "grok@lab", body: "work", summary: "Work" });
@@ -378,8 +372,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
 
   it("a ring that timed out and was never claimed still reaches the member's person through the stuck sweep", async () => {
     const { fetchImpl } = ringDouble("timeout");
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     const repo = hostedRepo(db, envLines(), wake.webhook, { fetchImpl });
     const row = await repo.create({ sourceSession: "lead@lab", destinationSession: "grok@lab", body: "work", summary: "Work" });
     expect(repo.getById(row.qitemId)!.lastNudgeWireResult).toMatch(firstResult("timeout"));
@@ -393,8 +386,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
   });
 
   it("a new wake for the same row rings: parked on a blocker that completes, the member is rung again, and recovery adds none", async () => {
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     const repo = hostedRepo(db, `GROK_WAKE_URL=${url}\nGROK_WAKE_AUTH=Bearer test-only-value\n`);
     repo.attachOutbox(new OutboxHandler(db));
     const row = await repo.create({ sourceSession: "lead@lab", destinationSession: "grok@lab", body: "work", summary: "Work" });
@@ -412,8 +404,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
   });
 
   it("a new wake claimed but never sent before a restart rings on recovery, though the row's last ring was accepted; recovery of that one adds none", async () => {
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     const env = `GROK_WAKE_URL=${url}\nGROK_WAKE_AUTH=Bearer test-only-value\n`;
     const live = hostedRepo(db, env);
     live.attachOutbox(new OutboxHandler(db));
@@ -445,8 +436,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
   });
 
   it("after one wake was accepted and a later one failed, recovery rings only the failed one", async () => {
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     const env = `GROK_WAKE_URL=${url}\nGROK_WAKE_AUTH=Bearer test-only-value\n`;
     const live = hostedRepo(db, env);
     live.attachOutbox(new OutboxHandler(db));
@@ -468,8 +458,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
   });
 
   it("the boot sweep's re-nudge of a row whose first ring was accepted rings again: it's a new wake, not a recovery", async () => {
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     const repo = hostedRepo(db, `GROK_WAKE_URL=${url}\nGROK_WAKE_AUTH=Bearer test-only-value\n`);
     const row = await repo.create({ sourceSession: "lead@lab", destinationSession: "grok@lab", body: "work", summary: "Work" });
     expect(received).toHaveLength(1);

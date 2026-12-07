@@ -382,20 +382,23 @@ unavailable. Other grants are unaffected. No service or service-shaped principal
 ## Assistants connected through a grant service
 
 With `rig mcp serve --http --grant-service <url>`, an outside service answers each connection's key with its grant
-(`openrig.grant/v1`): the seat it acts as, its rigs, and the object/action pairs it may use. Each pair offers one tool,
-and nothing else is offered:
+(`openrig.grant/v1`): the seat it acts as, any further seats a conversation may choose (`seats`), its rigs, and the
+object/action pairs it may use. Each pair offers one tool,
+and nothing else is offered, except `rig_join` when the grant names further `seats`:
 
 | Pair | Tool |
 |---|---|
 | `queue`/`create`, `queue`/`show`, `queue`/`list` | `rig_queue_create`, `rig_queue_show`, `rig_queue_list` |
 | `queue`/`claim`, `queue`/`update` | `rig_queue_claim`, `rig_queue_update` |
+| `queue`/`wait` | `rig_queue_wait`: waits for new requests addressed to the connection's seat, or the seat a call chose with `as`, and returns them without claiming them. The conversation calls it, when its person has turned that on, and claims what it takes; nothing wakes a conversation that isn't running |
 | `team`/`list` | `rig_team` |
 | `artifact`/`read` | `rig_artifact_read` |
 | `question`/`read`, `question`/`answer` | `rig_question_list`, `rig_question_answer`, only when the grant names its person (below) |
 
 - **One seat per connected assistant:** the service gives each connection its own seat and keeps it across that
-  connection's reconnects. The seat must be one of the rig's nodes; a node created without a launch is enough. The caller
-  is exactly that seat.
+  connection's reconnects. The seat must be one of the rig's nodes; a node created without a launch is enough. Without `as`,
+  the caller is exactly that seat. A grant that names further `seats` lets each conversation choose one with `rig_join`
+  and pass its handle as `as`; [Requests through OpenRig's MCP tools](mcp-requests.md) gives the limits.
 - **What it reaches:**
   - It hands work to its rigs' other seats, never to a person or another host's seat.
   - It reads the items it sent and the items addressed to it from those seats or from an external address

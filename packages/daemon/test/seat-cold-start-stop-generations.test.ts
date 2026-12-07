@@ -2,8 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -19,6 +17,7 @@ import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import type { RigSpec } from "../src/domain/types.js";
 import { seatRoutes } from "../src/routes/seat.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("cold-start stop attribution through real lifecycle writers", () => {
   let db: Database.Database;
@@ -36,8 +35,7 @@ describe("cold-start stop attribution through real lifecycle writers", () => {
   let live: Set<string>;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     registry = new SessionRegistry(db);
     eventBus = new EventBus(db);
     rigRepo = new RigRepository(db);
