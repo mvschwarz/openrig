@@ -846,6 +846,28 @@ describe("bounded rig_queue_show over HTTP", () => {
     expect(refusal.content).toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("65") })]));
   });
 
+  it.each([503, 404, 200])("uses the queue route's ceiling when the settings read returns %s without a value", async status => {
+    new SettingsStore(path.join(home, "config.json")).set("daemon.queue_wait_max_seconds", "65");
+    const id = `qitem-ceiling-settings-${status}`;
+    await create(id);
+    interceptDaemon = async request => {
+      if (new URL(request.url).pathname === "/api/config/daemon.queue_wait_max_seconds") {
+        return Response.json({}, { status });
+      }
+    };
+
+    const subscriptions = bus.subscriberCount;
+    const waiting = show(id, 55);
+    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await answer(id);
+    expect((await waiting).structuredContent).toMatchObject({ item: { state: "done", resolution: "The lead answer" } });
+    for (const invalid of [66, Number.MAX_SAFE_INTEGER]) {
+      expect(await show(id, invalid)).toMatchObject({ isError: true, structuredContent: {
+        status: 400, code: "invalid_wait_seconds", message: "waitSeconds must be an integer from 0 to 65",
+      } });
+    }
+  });
+
   it("returns a lead answer after 50 seconds on the original call and keeps the timeout follow-up", async () => {
     new SettingsStore(path.join(home, "config.json")).set("daemon.queue_wait_max_seconds", "65");
     const answeredId = "qitem-extended-answered";
