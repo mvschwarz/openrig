@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { CHECK, LATE_TIMERS, check, failing, hasTmux } from "./helpers/runner-conformance.js";
+import { CHECK, LATE_TIMERS, check, failing, hasTmux, scaledClock } from "./helpers/runner-conformance.js";
 
 // The contract as a whole, wrapper support, advisory results, declared skips and tolerance of slow machines. Each break
 // in cases 1-9 is in runner-conformance-breaks, case 3b is in runner-conformance-beat, and case 4b's breaks and passing
 // variants are in runner-conformance-ask-*.
+// The full passing run and the late-timers run stay at real speed, the default-path controls. The other cases run on a
+// clock 4 times faster that the check, the double and its fake agent all read (scaled-clock.cjs), so each window and bound
+// keeps its value in scaled time.
 describe.skipIf(!hasTmux)("the runner conformance check", () => {
   it("passes every case for a runner that keeps the contract", async () => {
     const { code, report } = await check(["--resume", "--first-input"]);
@@ -18,14 +21,16 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   }, 120_000);
 
   it("checks native-child wrapping and environment scrubbing when the runner declares wrapper support", async () => {
-    const { code, report } = await check(["--cases", "10", "--launch-wrapper"]);
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "10", "--launch-wrapper", ...clock.args], "", [], 90_000, clock.env);
     expect(failing(report)).toEqual([]);
     expect(report.results.map(r => [r.id, r.status])).toEqual([["10", "pass"]]);
     expect(code).toBe(0);
   }, 60_000);
 
   it.each(["ignore-wrapper", "leak-wrapper"])("rejects a runner that breaks wrapper conformance: %s", async mutation => {
-    const { code, report } = await check(["--cases", "10", "--launch-wrapper"], ` --break ${mutation}`);
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "10", "--launch-wrapper", ...clock.args], ` --break ${mutation}`, [], 90_000, clock.env);
     expect(report.results).toMatchObject([{ id: "10", status: "fail" }]);
     expect(code).toBe(1);
   }, 60_000);
@@ -33,7 +38,8 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // Section 9 marks the shutdown duty as proposed, and a runner may list what keeps running in its limits. So the check
   // reports it on its own, outside pass and fail and the exit status.
   it("reports an agent left running after the pane closes as an advisory result that doesn't fail the run", async () => {
-    const { code, report } = await check(["--cases", "7b,7c"], " --break leave-agent");
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "7b,7c", ...clock.args], " --break leave-agent", [], 90_000, clock.env);
     const shutdown = report.results.find((r) => r.id === "7c")!;
     expect(shutdown).toMatchObject({ status: "advisory", met: false });
     expect(shutdown.checks.filter((c) => !c.ok).map((c) => c.name)).toContainEqual(expect.stringContaining("closing the pane ends the agent process"));
@@ -45,7 +51,8 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // Section 7 lets a runner drop a person's words (OpenRig's `said`) and still keep the contract, so passing them on is
   // reported on its own, like the shutdown duty.
   it("reports a runner that drops the person's words as an advisory result that doesn't fail the run", async () => {
-    const { code, report } = await check(["--cases", "4b,4c"], " --break drop-words");
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4b,4c", ...clock.args], " --break drop-words", [], 90_000, clock.env);
     const words = report.results.find((r) => r.id === "4c")!;
     expect(words).toMatchObject({ status: "advisory", met: false });
     expect(words.checks.filter((c) => !c.ok).map((c) => c.name)).toContainEqual(expect.stringContaining("the person's words are queued to the agent as a prompt"));
@@ -55,7 +62,8 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   }, 90_000);
 
   it("skips resume and first input when the runner's preset declares neither, and says why", async () => {
-    const { code, report } = await check(["--cases", "6,9"]);
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "6,9", ...clock.args], "", [], 90_000, clock.env);
     expect(report.results.map((r) => [r.id, r.status])).toEqual([["6", "skip"], ["9", "skip"]]);
     expect(report.results.every((r) => r.reason)).toBe(true);
     expect(code).toBe(0);
@@ -73,7 +81,8 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // A busy machine also delays the runner. Case 2 must still pass a runner that handles Ctrl-C late: the agent's turn
   // stays open until the cancel arrives, so only the runner's own delivery is timed.
   it("passes case 2 for a runner that keeps the contract when it handles Ctrl-C late", async () => {
-    const { code, report } = await check(["--cases", "2"], " --interrupt-delay 4000");
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "2", ...clock.args], " --interrupt-delay 4000", [], 90_000, clock.env);
     expect(failing(report)).toEqual([]);
     expect(report.results.map((r) => [r.id, r.status])).toEqual([["2", "pass"]]);
     expect(code).toBe(0);
@@ -83,7 +92,8 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // so a runner that keeps the contract still passes. With fixed fake timings, a factor of 3 outgrows case 1's handshake
   // delay; case 2's holds would first be outgrown at about a factor of 12.
   it("still passes a runner that keeps the contract when --wait-ms triples every bound", async () => {
-    const { code, report } = await check(["--cases", "1,2", "--wait-ms", "24000"]);
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "1,2", "--wait-ms", "24000", ...clock.args], "", [], 90_000, clock.env);
     expect(failing(report)).toEqual([]);
     expect(report.results.map((r) => [r.id, r.status])).toEqual([["1", "pass"], ["2", "pass"]]);
     expect(code).toBe(0);

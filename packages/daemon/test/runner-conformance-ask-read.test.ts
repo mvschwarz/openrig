@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { check, expectCaught, failing, hasTmux } from "./helpers/runner-conformance.js";
+import { check, expectCaught, failing, hasTmux, scaledClock } from "./helpers/runner-conformance.js";
 
 // Case 4b, the ask a person answers: what the runner does with each answer its read of the ask returns, and the ways of
 // reading that keep the contract.
@@ -18,7 +18,8 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // Section 7 bounds a read's wait at 25 s and no lower: OpenRig's read takes 0 to 25 or none. A runner that polls without
   // waiting, and sleeps between reads itself, keeps the contract.
   it.each(["0", "none"])("passes 4b for a runner that reads with waitSeconds %s and waits between reads itself", async (wait) => {
-    const { code, report } = await check(["--cases", "4b"], ` --read-wait ${wait}`);
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4b", ...clock.args], ` --read-wait ${wait}`, [], 90_000, clock.env);
     expect(failing(report)).toEqual([]);
     expect(report.results.map((r) => [r.id, r.status])).toEqual([["4b", "pass"]]);
     expect(code).toBe(0);
@@ -27,7 +28,8 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // Section 7 sets no time limit for a permit after a read OpenRig answered with a status it doesn't list. A runner that
   // retries such a read a few times first keeps the contract, so the check waits its ordinary per-step bound for it.
   it("passes 4b for a runner that retries a failed read three times, 1.5 s apart, before it permits", async () => {
-    const { code, report } = await check(["--cases", "4b"], " --read-retries 3");
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4b", ...clock.args], " --read-retries 3", [], 90_000, clock.env);
     expect(failing(report)).toEqual([]);
     expect(report.results.map((r) => [r.id, r.status])).toEqual([["4b", "pass"]]);
     expect(code).toBe(0);

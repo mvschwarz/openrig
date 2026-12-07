@@ -33,9 +33,20 @@ export async function check(args: string[], runnerFlags = "", nodeArgs: string[]
 export const failing = (report: Report) => report.results.filter((r) => r.status === "fail")
   .map((r) => `${r.id}: ${r.checks.filter((c) => !c.ok).map((c) => `${c.name} (${c.detail})`).join("; ")}`);
 
+// The check, the double and its fake agent all read one clock that runs `factor` times faster (scaled-clock.cjs), so each
+// window, beat and bound keeps its value in scaled time while the case takes 1/factor of the wall time. Only real I/O
+// latency counts for more in scaled terms, which is why the factor stays small.
+export function scaledClock(factor = 4): { args: string[]; env: NodeJS.ProcessEnv } {
+  return {
+    args: ["--pass-env", "NODE_OPTIONS", "--pass-env", "OPENRIG_TEST_CLOCK_SCALE", "--pass-env", "OPENRIG_TEST_CLOCK_EPOCH"],
+    env: { ...process.env, NODE_OPTIONS: `--require=${SCALED_CLOCK}`, OPENRIG_TEST_CLOCK_SCALE: String(factor), OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()) },
+  };
+}
+
 // Each break, the case that must catch it, and the check in that case that names it.
 export async function expectCaught(broken: string, id: string, name: string): Promise<void> {
-  const { code, report } = await check(["--cases", id, "--resume", "--first-input"], ` --break ${broken}`);
+  const clock = scaledClock();
+  const { code, report } = await check(["--cases", id, "--resume", "--first-input", ...clock.args], ` --break ${broken}`, [], 90_000, clock.env);
   const result = report.results.find((r) => r.id === id)!;
   expect(result.status).toBe("fail");
   // A case with several runs (1b's four failed handshakes, 6's three resumes) names each check after its run.
