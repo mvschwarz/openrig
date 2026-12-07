@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { buildQueueTransfer, QUEUE_TRANSFER_COLUMNS, readQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 let db: Database.Database;
 beforeEach(() => {
@@ -134,7 +135,7 @@ it("leaves claims, unrelated work and late reports untouched across disjoint exp
   db.pragma("query_only = ON");
   const earlier = buildQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] });
   buildQueueTransfer(db, { kind: "qitems", names: ["qitem-b"] });
-  expect(db.serialize()).toEqual(before);
+  expectSameBytes(db.serialize(), before);
   db.pragma("query_only = OFF");
   db.exec(`UPDATE queue_items SET state = 'done', resolution = 'late report' WHERE qitem_id = 'qitem-a';
     UPDATE queue_items SET state = 'in-progress' WHERE qitem_id = 'qitem-b';`);
