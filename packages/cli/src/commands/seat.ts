@@ -798,6 +798,40 @@ Examples:
     .action(async (seat: string, opts: { json?: boolean }) => {
       await guardRequest("GET", `/api/hook-bridge/seat/${encodeURIComponent(seat)}`, undefined, opts.json);
     });
+  cmd.command("set-wake-window").argument("<seat>")
+    .requiredOption("--seconds <n>", "how long the first routine queue wake waits for others to share it, 1 to 20; 0 turns it off")
+    .option("--reason <text>", "optional; the time and the requesting seat (or unattributed) are always recorded").option("--json").description("Set or turn off a seat's queue wake window (off by default)")
+    .addHelpText("after", `
+Off (the default), each queue row's wake goes as the row arrives. On, the seat's activity decides whether a window
+opens: when a routine queue row that an agent creates or hands off (rig queue create, rig queue handoff) arrives for
+this seat while it is observed idle at its prompt and no window is open, its wake waits this many seconds. Once open,
+the routine rows that arrive for the seat join it until its fixed end or its cap of 20 rows, whatever the seat's
+activity by then, and share the one wake; the wait is never extended. After the cap, the next row opens another window
+only if the seat is idle. The rows themselves are recorded at once, as always. Turned off, the open window takes no more rows and still closes on time.
+
+Urgent and critical rows skip the wait and are woken at once; the open window keeps its other rows. Direct sends,
+explicit notifications, a registered person's rows and answers, OpenRig's own rows and notices, watchdog timers and
+permission prompts never wait. The wake goes through
+the usual queue delivery, typed or through the hook bridge, with the typing and draft guards unchanged; a row claimed,
+closed or moved while it waited is left out of the wake, and a row for a new occupant of the seat (relaunched or handed
+over while the window was open) never shares a wake with the previous occupant's rows. If the daemon stops with a window
+open, its rows are woken at the next start, like any wake not yet delivered. The reason is optional; who made the change
+and when are always recorded, and from a terminal with no seat identity the change is recorded as unattributed.
+
+Examples:
+  rig seat set-wake-window dev-impl@my-rig --seconds 3 --reason "bursts of handoffs"
+  rig seat set-wake-window dev-impl@my-rig --seconds 0
+  rig seat wake-window dev-impl@my-rig
+`)
+    .action(async (seat: string, opts: { seconds: string; reason?: string; json?: boolean }) => {
+      if (!/^\d+$/.test(opts.seconds) || Number(opts.seconds) > 20) { console.error("Choose --seconds from 0 (off) to 20."); process.exitCode = 1; return; }
+      await guardRequest("POST", `/api/seat/wake-window/${encodeURIComponent(seat)}`, { seconds: Number(opts.seconds), ...(opts.reason === undefined ? {} : { reason: opts.reason }) }, opts.json);
+    });
+  cmd.command("wake-window").argument("<seat>").option("--json")
+    .description("Show a seat's queue wake window: its seconds (0 is off), who set it, when, and the reason if one was given")
+    .action(async (seat: string, opts: { json?: boolean }) => {
+      await guardRequest("GET", `/api/seat/wake-window/${encodeURIComponent(seat)}`, undefined, opts.json);
+    });
   cmd.command("held-messages").argument("<seat>").option("--limit <n>", "Page size", "100").option("--offset <n>", "Page offset", "0").option("--id <id>", "Read one retained or retired record by ID").option("--json")
     .description("Read retained messages outside the protected terminal; reading never delivers them")
     .action(async (seat: string, opts: {limit: string; offset: string; id?: string; json?: boolean}) => {

@@ -1249,6 +1249,8 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat set-input-route <seat>` | — | `--route <route>` **required**<br>`--reason <text>` **required**<br>`--json` |
 | `rig seat set-hook-bridge <seat>` | — | `--enabled <boolean>` **required**<br>`--reason <text>` **required**<br>`--json` |
 | `rig seat hook-bridge <seat>` | — | `--json` |
+| `rig seat set-wake-window <seat>` | — | `--seconds <n>` **required**<br>`--reason <text>`<br>`--json` |
+| `rig seat wake-window <seat>` | — | `--json` |
 | `rig seat handover <seat>` | — | `--source <source>`<br>`--reason <reason>`<br>`--operator <address>`<br>`--expect-occupant <generation>`<br>`--dry-run`<br>`--recover`<br>`--json` |
 | `rig seat switch-client <seat>` | — | `--to-window <n>`<br>`--client <id>`<br>`--json` |
 | `rig seat clear-attention <session>` | — | `--reason <text>`<br>`--json` |
