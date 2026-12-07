@@ -235,6 +235,14 @@ export function readRun(lookupId: string): ExecRun | undefined {
   return withIdentity(run);
 }
 
+/** A run as `rig exec history` and `status` print it: the connector id is lookup's own and is never written, so it isn't
+ *  printed either, and a printed run keeps its recorded shape. */
+function printedRun(run: ExecRun): ExecRun {
+  const printed = { ...run };
+  delete printed.connectorId;
+  return printed;
+}
+
 function writeRun(run: ExecRun): void {
   const { connectorId, ...rest } = run;
   // Keep the connector id on the record so the next lookup's liveness check still matches the marker it registered.
@@ -646,7 +654,7 @@ Guide: rig context get reference/acp-agents.md`)
         .map((file) => readRun(file.slice(0, -5)))
         .filter((run): run is ExecRun => run !== undefined && sessionRigOf(run.self) === rig)
         .sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
-      console.log(opts.json ? JSON.stringify(runs, null, 2) : runs.map(describeRun).join("\n\n") || "No rig exec runs in this rig.");
+      console.log(opts.json ? JSON.stringify(runs.map(printedRun), null, 2) : runs.map(describeRun).join("\n\n") || "No rig exec runs in this rig.");
     });
 
   cmd
@@ -658,7 +666,7 @@ Guide: rig context get reference/acp-agents.md`)
       const run = runId ? readRun(runId) : undefined;
       if (!run) { console.error(`No rig exec run for ${target} on this machine`); process.exitCode = 1; return; }
       const current = await reconcileRun(run, queueFor);
-      console.log(opts.json ? JSON.stringify(current, null, 2) : describeRun(current));
+      console.log(opts.json ? JSON.stringify(printedRun(current), null, 2) : describeRun(current));
     });
 
   cmd

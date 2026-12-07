@@ -436,6 +436,16 @@ describe("rig exec", () => {
     expect(readFileSync(run.transcript, "utf8")).not.toContain("session/new");
   }, 40_000);
 
+  it("prints a run as it's recorded, without the connector id its lookup keeps for itself", async () => {
+    const h = setup();
+    const runId = "exec-20261106000000-12345678";
+    const recorded = JSON.parse(record(h, runId, { state: "finished", outcome: "completed", summary: "the agent ended its turn (end_turn)", endedAt: "2026-11-06T00:00:09Z" }));
+    expect(JSON.parse((await rig(h, ["history", "--json"])).out)).toEqual([recorded]);
+    const status = JSON.parse((await rig(h, ["status", runId, "--json"])).out);
+    expect(status).not.toHaveProperty("connectorId");
+    expect(status).toMatchObject(recorded);
+  }, 40_000);
+
   it("lists only this rig's exec runs and resumes a recorded session on the same row", async () => {
     const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_EXISTING_SESSION: "fake-session-1" });
     expect(JSON.parse((await rig(h, ["history", "--json"])).out)).toEqual([]);
