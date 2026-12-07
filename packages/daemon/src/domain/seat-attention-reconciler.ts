@@ -354,7 +354,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
     const native = expectedResumeToken !== null
       ? await verifyObservedNative(() => observeClaudePaneProcess({ ...observation, expectedToken: expectedResumeToken,
         rotation: input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken) }))
-      : claudeWrapper && !input.requireExactResumeLineage ? await verifyObservedNative(() => observeClaudePaneRuntime(observation)) : null;
+      : !input.requireExactResumeLineage ? await verifyObservedNative(() => observeClaudePaneRuntime(observation)) : null;
     if (processReadFailure) return unavailable(processReadFailure);
     const current = await recheckPane();
     if (!current.ok) return unavailable(current.error);

@@ -1307,7 +1307,7 @@ edges: []
         expect(body.error.fact).toMatch(/require[s]? attention/i);
         expect(body.error.consequence).toMatch(/rig-stub-1/);
         expect(body.error.consequence).toMatch(/rig ps/);
-        expect(body.error.action).toMatch(/tmux attach -t =dev-impl@conveyor-attention-route-test/);
+        expect(body.error.action).toContain(`tmux attach -t ${exactTarget("dev-impl@conveyor-attention-route-test")}`);
         expect(body.error.action).not.toMatch(/rig setup --cwd/);
         // attentionNodes array carried through to operator
         expect(body.attentionNodes).toBeInstanceOf(Array);

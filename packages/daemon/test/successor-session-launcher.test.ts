@@ -242,7 +242,7 @@ describe("SuccessorSessionLauncher", () => {
     const defaults = { applyToFreshSession } as unknown as TmuxOptionDefaultsApplier;
     const staged = { prepare: async () => ["materials note"] } as Parameters<SuccessorSessionLauncher["stageSuccessor"]>[0]["staged"];
     const result = await launcher(defaults, true).stageSuccessor({ node: { id: "node-1", runtime: "codex" }, stagingSession: "owned-stage", canonicalSession: "dev-impl@rig", occupantGeneration: "gen", onPaneCreated: vi.fn(), staged });
-    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, notes: ["psmux clipboard option unavailable for owned-stage", "materials note"] });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, notes: ["materials note", "psmux clipboard option unavailable for owned-stage"] });
     expect(applyToFreshSession).toHaveBeenCalledExactlyOnceWith("owned-stage");
   });
 

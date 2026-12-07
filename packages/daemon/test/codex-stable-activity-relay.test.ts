@@ -108,7 +108,7 @@ describe("Codex activity relay across Node installation moves", () => {
     const stagingError = Object.assign(new Error("fixture staging denied"), { code: "EACCES" });
     const createStaging = fs.mkdtempSync;
     vi.spyOn(fs, "mkdtempSync").mockImplementation((prefix, options) => {
-      if (String(prefix).startsWith(`${target}.tmp-`)) throw stagingError;
+      if (String(prefix) === path.join(path.dirname(target), ".openrig-asset-")) throw stagingError;
       return createStaging(prefix, options);
     });
     expect(() => stageCodexActivityRelay({ stateDir: f.stateDir, sourceDir: f.second })).toThrow(stagingError);

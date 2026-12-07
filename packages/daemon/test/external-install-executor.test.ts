@@ -25,7 +25,7 @@ function seedBootstrapRun(db: Database.Database, id: string): void {
 
 describe("ExternalInstallExecutor", () => {
   it("the default native executor preserves literal argv and journals real nonzero exits", async () => {
-    const localDb = createDb(); migrate(localDb, ALL_MIGRATIONS);
+    const localDb = createAllMigrationsTestDb();
     try {
       seedBootstrapRun(localDb, "owned-node");
       const exec = vi.fn(async () => { throw Error("Shell execution forbidden"); });
@@ -44,7 +44,7 @@ describe("ExternalInstallExecutor", () => {
     } finally { localDb.close(); }
   });
   it("runs approved Windows plans as literal argv, journals failure and continues without executing hints", async () => {
-    const localDb = createDb(); migrate(localDb, ALL_MIGRATIONS);
+    const localDb = createAllMigrationsTestDb();
     try {
       seedBootstrapRun(localDb, "native-plan");
       const probes = ["git", "pwsh", "JQ.EXE", "rg", "GH.EXE", "unmapped;tool"].map(name => ({ name, kind: "cli_tool" as const,
