@@ -93,8 +93,9 @@ export interface KeepAliveSupervisorDeps {
     launchSingleNode(rigId: string, logicalId: string, opts?: {
       adapters?: Record<string, RuntimeAdapter>; fsOps?: { exists(path: string): boolean };
       keepAlive?: boolean | { shouldContinue?: () => boolean };
-      /** #888: relaunch in the seat's own pane, whose agent exited into its shell. */
+      /** #888: relaunch in the seat's own pane, whose agent exited into its shell: the pane this check proved empty. */
       keepPane?: boolean;
+      emptyShellPane?: string;
     }): Promise<NarrowLaunchResult>;
     restoreInProgress?(rigId: string): boolean;
     retireFailedCodexStartup?(rigId: string, nodeId: string, sessionId: string, shouldContinue: () => boolean): Promise<boolean>;
@@ -300,7 +301,8 @@ export class KeepAliveSupervisor {
     // #888: a running session whose agent has exited into its shell, with its terminal still there, is a fall too. It's
     // relaunched in its own pane below (the pane and its scrollback stay), never in a new terminal beside it. Its startup
     // had completed, so it's never #4495's failed Codex startup, which the running branch handles.
-    const exitedToShell = !!reconciled?.agentExited?.some((entry) => entry.sessionId === current.id);
+    const exitedPane = reconciled?.agentExited?.find((entry) => entry.sessionId === current.id)?.pane;
+    const exitedToShell = exitedPane !== undefined;
     if (current.status === "running" && !exitedToShell) {
       if (this.failedCodexStartup(seat, current)
         && await this.restoreOrchestrator.retireFailedCodexStartup?.(seat.rigId, seat.nodeId, current.id, () => !this.stopping)) {
@@ -373,7 +375,7 @@ export class KeepAliveSupervisor {
     try {
       result = await this.restoreOrchestrator.launchSingleNode(seat.rigId, seat.logicalId, {
         ...(this.adapters ? { adapters: this.adapters } : {}), ...(this.fsOps ? { fsOps: this.fsOps } : {}),
-        keepAlive: { shouldContinue: () => !this.stopping }, ...(exitedToShell ? { keepPane: true } : {}),
+        keepAlive: { shouldContinue: () => !this.stopping }, ...(exitedPane !== undefined ? { keepPane: true, emptyShellPane: exitedPane } : {}),
       });
     } catch (err) {
       thrown = err instanceof Error ? err.message : String(err);
@@ -421,6 +423,9 @@ export class KeepAliveSupervisor {
     }
     const launched = result!.launched?.find((entry) => entry.nodeId === seat.nodeId);
     if (!launched) return this.recordFailure(seat, budget, fallenId, "failed", "the launch reported no outcome for this seat");
+    // #888: a relaunch into the seat's own pane that found it no longer empty (a person may have started something there)
+    // changed nothing, so the attempt is given back and the next check looks again.
+    if (launched.status === "failed" && launched.notStarted) return this.revertAttempt(seat, before, budget);
     const error = launched.error ?? `the launch ended '${launched.status}'`;
     const current = this.latestSession(seat.nodeId);
     if (current && current.id !== fallenId && this.failedCodexStartup(seat, current)) {

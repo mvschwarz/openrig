@@ -677,6 +677,19 @@ describe("Reconciler: an agent exited into its shell (#888)", () => {
     expect((await reconcile({ rows: () => [shell] })).agentExited).toEqual([]);
   });
 
+  it("reports a managed handover's successor too: it's launched by OpenRig, not claimed", async () => {
+    // As the handover service records a managed successor (seat-handover-service.ts): registered as a handover, then
+    // marked launched. Only claim, adopt and bind, and a discovered successor, stay 'claimed'.
+    sessionRegistry.updateStatus(sessionId, "superseded");
+    const successor = sessionRegistry.registerClaimedSession(nodeId, "r01-dev1-impl", "handover");
+    db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);
+    sessionRegistry.updateStatus(successor.id, "running");
+    sessionRegistry.updateStartupStatus(successor.id, "ready");
+    expect(db.prepare("SELECT origin FROM sessions WHERE id = ?").get(successor.id)).toEqual({ origin: "launched" });
+    const result = await reconcile({ rows: () => [shell] });
+    expect(result.agentExited).toEqual([{ sessionId: successor.id, sessionName: "r01-dev1-impl", pane: "%1" }]);
+  });
+
   it("reports nothing at boot, where positive proof isn't asked for", async () => {
     const result = await reconcile({ rows: () => [shell] }, null);
     expect(result.agentExited).toBeUndefined();

@@ -1221,8 +1221,17 @@ describe("KeepAliveSupervisor (#2940)", () => {
     it("is relaunched in its own pane, as a fall within the attempt budget", async () => {
       const launch = relaunches();
       await supervisor(launch, paneShows(() => [shell])).runTickNow();
-      expect(launch).toHaveBeenCalledWith(rigId, "dev.driver", { keepAlive: anyShouldContinue, keepPane: true });
+      expect(launch).toHaveBeenCalledWith(rigId, "dev.driver", { keepAlive: anyShouldContinue, keepPane: true, emptyShellPane: "%1" });
       expect(budget()).toMatchObject({ attempts: 1, fallen_session_id: fallenId, exhausted_at: null });
+    });
+
+    it("gives the attempt back when the takeover found the pane no longer empty and changed nothing", async () => {
+      const launch = launchReturns({ ok: true, alreadyRunning: [], launched: [{ nodeId, logicalId: "dev.driver", status: "failed",
+        notStarted: true, error: "dev.driver's pane no longer holds only the shell its agent exited into, so nothing was stopped or started there." } as never] });
+      await supervisor(launch, paneShows(() => [shell])).runTickNow();
+      expect(launch).toHaveBeenCalledOnce();
+      expect(budget()).toBeUndefined();
+      expect(latestStatus()).toBe("running");
     });
 
     it.each([
