@@ -1,5 +1,6 @@
 import { Command } from "commander";
-import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, type DaemonResponse } from "../client.js";
+import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, openRigUrlHeaders, openRigUrlRedirectProblem, type DaemonResponse } from "../client.js";
+import { redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { daemonFetch } from "../daemon-transport.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
@@ -220,12 +221,16 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
       const url = `${client.baseUrl}/api/rigs/${encodeURIComponent(rigId)}/chat/watch`;
       try {
         await client.assertLocalOwner();
+        // OPENRIG_URL's entrance (a sign-in door) wants its headers here too; a redirect isn't followed, so they go nowhere else.
+        const door = openRigUrlHeaders(client.baseUrl);
+        const redirect = redirectWithHeaders(door, undefined);
         const res = await daemonFetch(client.baseUrl)(url, {
-          headers: { Accept: "text/event-stream" },
+          headers: { ...door, Accept: "text/event-stream" }, ...(redirect ? { redirect } : {}),
         });
 
         if (!res.ok || !res.body) {
-          console.error(`Watch failed (HTTP ${res.status})`);
+          const redirected = openRigUrlRedirectProblem(door, res.status);
+          console.error(redirected ? `Watch failed: ${redirected}` : `Watch failed (HTTP ${res.status})`);
           process.exitCode = 1;
           return;
         }

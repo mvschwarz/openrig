@@ -49,6 +49,16 @@ describe("readHostHeaders: the headers file's grammar", () => {
     expect(result.detail).not.toContain(CANARY);
   });
 
+  it("a reverse host's file may set only what its channel carries, named by file, line and header, never the value; an http host keeps every header", () => {
+    const reverse = { id: "mini", headers_file: FILE, headers_carried: ["Openrig-Door-Pass"] };
+    expect(readHostHeaders(reverse, files("openrig-door-pass: p1\n"))).toEqual({ ok: true, headers: { "openrig-door-pass": "p1" } });
+    const refused = readHostHeaders(reverse, files(`Openrig-Door-Pass: p1\nX-Access-Token: ${CANARY}\n`));
+    expect(refused).toEqual({ ok: false,
+      detail: `headers file ${FILE} line 2 sets X-Access-Token, which doesn't reach host mini: its channel carries only Openrig-Door-Pass from this file` });
+    expect(JSON.stringify(refused)).not.toContain(CANARY);
+    expect(readHostHeaders({ id: "gw", headers_file: FILE }, files(`X-Access-Token: ${CANARY}\n`)).ok).toBe(true);
+  });
+
   it("a file it can't read fails, naming the path", () => {
     expect(readHostHeaders({ id: "gw", headers_file: "/missing" }, files(""))).toEqual({ ok: false, detail: "headers file /missing not readable for host gw" });
   });

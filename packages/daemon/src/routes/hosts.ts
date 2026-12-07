@@ -55,7 +55,7 @@ import { getOpenRigHome } from "../openrig-compat.js";
 import { addHostEntry, updateHostEntry, removeHostEntry } from "../domain/hosts/hosts-registry-writer.js";
 import { allRegistryEntries, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
 import { pairedMarkerOf, pairedTokenFileOf, recordPairedToken, removePairedToken } from "../domain/hosts/paired-token.js";
-import { reverseHostUrl, type ReverseChannelHub, type ReverseHostStatus } from "../domain/hosts/reverse-channel.js";
+import { REVERSE_HEADERS_CARRIED, reverseHostUrl, type ReverseChannelHub, type ReverseHostStatus } from "../domain/hosts/reverse-channel.js";
 import { resolveBearer } from "../domain/hosts/remote-daemon-http.js";
 import type { HomeDialer } from "../domain/hosts/home-dialer.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
@@ -805,8 +805,8 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     const path = `${url.pathname.slice(at + marker.length)}${url.search}`;
     // A sign-in door in front of that machine's daemon: its pass from the entry's headers_file, read for this request, as the home's
     // read-through sends it (registryVia). readHostHeaders refuses request-owned names (authorization, x-openrig-*), so it never
-    // replaces the pairing token.
-    const extra = readHostHeaders({ id: entry.id, ...(entry.headers_file ? { headers_file: entry.headers_file } : {}) });
+    // replaces the pairing token, and any name but the pass, which the channel would drop on the way.
+    const extra = readHostHeaders({ id: entry.id, ...(entry.headers_file ? { headers_file: entry.headers_file, headers_carried: REVERSE_HEADERS_CARRIED } : {}) });
     if (!extra.ok) return c.json({ error: "headers", message: extra.detail }, 500);
     const headers: Record<string, string> = { ...extra.headers, ...(bearer.token ? { authorization: `Bearer ${bearer.token}` } : {}) };
     for (const name of ["content-type", "x-openrig-session"]) { const v = c.req.header(name); if (v) headers[name] = v; }

@@ -15,7 +15,7 @@ export type HostHeadersResult = { ok: true; headers: Record<string, string> } | 
 /** The extra headers a host entry names, or none. A named file that can't be read, holds no header, or has a line that
  *  isn't `Name: value` fails, as a configured bearer pointer that doesn't resolve fails: the request isn't sent without
  *  the headers its owner configured. Blank lines are skipped. */
-export function readHostHeaders(host: { id: string; headers_file?: string },
+export function readHostHeaders(host: { id: string; headers_file?: string; headers_carried?: readonly string[] },
   readFile: (path: string) => string = (path) => readFileSync(path, "utf-8")): HostHeadersResult {
   const file = host.headers_file;
   if (!file) return { ok: true, headers: {} };
@@ -36,6 +36,11 @@ export function readHostHeaders(host: { id: string; headers_file?: string },
     const lower = name.toLowerCase();
     if (REQUEST_OWNED.has(lower) || lower.startsWith("x-openrig-")) {
       return { ok: false, detail: `headers file ${file} line ${i + 1} can't set ${name}: the request sets it (host ${host.id})` };
+    }
+    // A host whose transport carries only some names (a reverse host's channel carries only the door's pass from this file): any
+    // other name would be dropped on the way and never arrive, so it's named here rather than sent nowhere.
+    if (host.headers_carried && !host.headers_carried.some((carried) => carried.toLowerCase() === lower)) {
+      return { ok: false, detail: `headers file ${file} line ${i + 1} sets ${name}, which doesn't reach host ${host.id}: its channel carries only ${host.headers_carried.join(", ")} from this file` };
     }
     if (seen.has(lower)) return { ok: false, detail: `headers file ${file} names ${name} twice (host ${host.id})` };
     seen.add(lower);

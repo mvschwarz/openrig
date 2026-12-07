@@ -1099,6 +1099,9 @@ export function allowedListProblem(key: "daemon.allowed_hosts" | "daemon.allowed
       let u: URL;
       try { u = new URL(e); } catch { return `Invalid value for ${key}: "${item.trim()}" isn't an origin`; }
       if (u.username || u.password || u.search || u.hash || (u.pathname !== "/" && u.pathname !== "")) return `Invalid value for ${key}: "${item.trim()}" must be an origin alone (no path, query or user)`;
+      // The browser boundary reads the entry as written (scheme://host[:port], an optional trailing slash), not as URL parsing repairs it:
+      // "https:///me.ts.net" would save here and then be dropped there, so refuse it here.
+      if (!/^https?:\/\/[^/?#]+\/?$/.test(e)) return `Invalid value for ${key}: "${item.trim()}" isn't an origin as written (scheme://host[:port], e.g. https://me.ts.net)`;
       if (!bare(u.hostname)) return `Invalid value for ${key}: "${item.trim()}" has no usable host name`;
     } else if (!e.includes("://") && !bare(e)) {
       return `Invalid value for ${key}: "${item.trim()}" isn't a host name or an origin`;

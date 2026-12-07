@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { SettingsStore, allowedListProblem } from "../src/domain/user-settings/settings-store.js";
 import { allowedListProblem as cliProblem } from "../../cli/src/config-store.js";
 import { bootAllowList } from "../src/server.js";
+import { parseOrigin } from "../src/middleware/browser-boundary.js";
 
 const ENVS = ["OPENRIG_ALLOWED_HOSTS", "OPENRIG_ALLOWED_ORIGINS"] as const;
 describe("daemon.allowed_hosts / daemon.allowed_origins", () => {
@@ -23,6 +24,7 @@ describe("daemon.allowed_hosts / daemon.allowed_origins", () => {
     expect(store.resolveOne("daemon.allowed_hosts")).toMatchObject({ value: "me.example.ts.net, 100.64.0.5", source: "file" });
     expect(() => store.set("daemon.allowed_hosts", "me.example.ts.net:8443")).toThrow(/"me\.example\.ts\.net:8443" isn't a host name/);
     expect(() => store.set("daemon.allowed_origins", "https://me.example.ts.net/app")).toThrow(/must be an origin alone/);
+    expect(() => store.set("daemon.allowed_origins", "https:///me.example.ts.net")).toThrow(/isn't an origin as written/);
     expect(() => store.set("daemon.allowed_hosts", "a b")).toThrow(/space or a control character/);
     store.set("daemon.allowed_hosts", "");
     expect(store.resolveOne("daemon.allowed_hosts").value).toBe("");
@@ -33,8 +35,18 @@ describe("daemon.allowed_hosts / daemon.allowed_origins", () => {
       ["daemon.allowed_hosts", "me.ts.net"], ["daemon.allowed_hosts", "me.ts.net:8443"], ["daemon.allowed_hosts", "::1"], ["daemon.allowed_hosts", "https://x.y"],
       ["daemon.allowed_origins", "https://me.ts.net"], ["daemon.allowed_origins", "https://me.ts.net:8443/"], ["daemon.allowed_origins", "https://me.ts.net/x"],
       ["daemon.allowed_origins", "app://local"], ["daemon.allowed_origins", "bare.example"], ["daemon.allowed_origins", "https://u:p@x.y"], ["daemon.allowed_origins", ""],
+      ["daemon.allowed_origins", "https:///me.ts.net"], ["daemon.allowed_origins", "http:////me.ts.net/"],
     ];
     for (const [k, v] of cases) expect(cliProblem(k, v)).toBe(allowedListProblem(k, v));
+  });
+
+  it("an http(s) origin the setting accepts is one the boundary keeps (it reads the entry as written, not as URL parsing repairs it)", () => {
+    const kept = (v: string) => parseOrigin(v.replace(/\/$/, "")).kind === "ok";
+    for (const v of ["https://me.ts.net", "https://me.ts.net/", "https://me.ts.net:8443", "http://100.64.0.5:7433", "https:///me.ts.net",
+      "https:////me.ts.net", "http:/me.ts.net", "https://me.ts.net/x"]) {
+      if (allowedListProblem("daemon.allowed_origins", v) === null) expect(kept(v), v).toBe(true);
+    }
+    expect(allowedListProblem("daemon.allowed_origins", "https://me.ts.net/")).toBeNull();
   });
 
   it("read once at start: the environment variable whenever set (even empty), else the saved setting", () => {

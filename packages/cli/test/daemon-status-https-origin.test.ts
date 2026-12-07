@@ -61,6 +61,22 @@ describe("an https OPENRIG_URL through status", () => {
     expect(probed).toBe(0);
   });
 
+  it("the entrance's own redirect (an expired pass) leaves the daemon unverified, saying renew the pass; the daemon's own failure stays unhealthy", async () => {
+    fs.writeFileSync(file, "Openrig-Door-Pass: p\n", { mode: 0o600 });
+    vi.stubEnv("OPENRIG_URL", "https://me.example.ts.net:8443");
+    vi.stubEnv("OPENRIG_HEADERS_FILE", file);
+    const redirected = await getDaemonStatus(statusDeps(async () => ({ ok: false, status: 302 })));
+    expect(redirected).toMatchObject({ state: "unverified", origin: "https://me.example.ts.net:8443", entranceRedirect: 302 });
+    expect(redirected).not.toHaveProperty("healthy");
+    expect(await getDaemonStatus(statusDeps(async () => ({ ok: false, status: 503 })))).toMatchObject({ state: "running", healthy: false });
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => { lines.push(line); });
+    try { await daemonCommand(statusDeps(async () => ({ ok: false, status: 302 }))).parseAsync(["status"], { from: "user" }); }
+    finally { vi.restoreAllMocks(); }
+    expect(lines[0]).toMatch(/UNVERIFIED — OPENRIG_URL's entrance answered \/healthz with a redirect \(HTTP 302\), not followed/);
+    expect(lines[1]).toMatch(/^  Fix: the pass in OPENRIG_HEADERS_FILE has likely expired/);
+  });
+
   it("plain http keeps today's host-and-port rebuild, with no origin and no headers", async () => {
     vi.stubEnv("OPENRIG_URL", "http://127.0.0.1:7433");
     const probes: Array<{ init?: unknown }> = [];

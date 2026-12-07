@@ -1555,9 +1555,11 @@ describe("transport.retry_enabled normalization (#4169 review)", () => {
 describe("daemon.allowed_hosts / daemon.allowed_origins (the browser boundary's saved allowlists)", () => {
   it("default empty; saved; a value the boundary would drop is refused; the env reads through as the source", () => {
     const dir = mkdtempSync(join(tmpdir(), "cli-allowed-"));
-    const prev = process.env.OPENRIG_ALLOWED_HOSTS;
+    // Both variables, so a value in the shell running the tests can't stand in for the saved one.
+    const prev = { hosts: process.env.OPENRIG_ALLOWED_HOSTS, origins: process.env.OPENRIG_ALLOWED_ORIGINS };
     try {
       delete process.env.OPENRIG_ALLOWED_HOSTS;
+      delete process.env.OPENRIG_ALLOWED_ORIGINS;
       const store = new ConfigStore(join(dir, "config.json"));
       expect(store.resolveWithSource("daemon.allowed_hosts")).toMatchObject({ value: "", source: "default" });
       store.set("daemon.allowed_hosts", "me.ts.net");
@@ -1565,10 +1567,15 @@ describe("daemon.allowed_hosts / daemon.allowed_origins (the browser boundary's 
       expect(() => store.set("daemon.allowed_hosts", "me.ts.net:8443")).toThrow(/isn't a host name/);
       store.set("daemon.allowed_origins", "https://me.ts.net");
       expect(store.resolve().daemon.allowedOrigins).toBe("https://me.ts.net");
+      // URL parsing would repair the extra slash; the boundary reads the entry as written and would drop it.
+      expect(() => store.set("daemon.allowed_origins", "https:///me.ts.net")).toThrow(/isn't an origin as written/);
+      store.set("daemon.allowed_origins", "https://me.ts.net/");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https://me.ts.net/");
       process.env.OPENRIG_ALLOWED_HOSTS = "env.ts.net";
       expect(store.resolveWithSource("daemon.allowed_hosts")).toMatchObject({ value: "env.ts.net", source: "env" });
     } finally {
-      if (prev === undefined) delete process.env.OPENRIG_ALLOWED_HOSTS; else process.env.OPENRIG_ALLOWED_HOSTS = prev;
+      if (prev.hosts === undefined) delete process.env.OPENRIG_ALLOWED_HOSTS; else process.env.OPENRIG_ALLOWED_HOSTS = prev.hosts;
+      if (prev.origins === undefined) delete process.env.OPENRIG_ALLOWED_ORIGINS; else process.env.OPENRIG_ALLOWED_ORIGINS = prev.origins;
       rmSync(dir, { recursive: true, force: true });
     }
   });

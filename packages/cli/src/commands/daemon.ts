@@ -142,7 +142,8 @@ export function realDeps(): LifecycleDeps {
         consumeResponse: async (response) => { body = await response.text(); },
       });
       // Read the finite health body inside the deadline, then expose its cached JSON to lifecycle evidence readers.
-      return { ok: res.ok, json: async () => JSON.parse(body) as unknown };
+      // The status too: an entrance's redirect (not followed) is told apart from the daemon's own failure.
+      return { ok: res.ok, status: res.status, json: async () => JSON.parse(body) as unknown };
     },
     isPortOccupied: (host, port) => new Promise((resolve) => {
       const server = createServer();
@@ -361,6 +362,11 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             // Skipped on purpose, so neither a timeout nor an auth problem: say why, and the way back.
             console.error(skippedKernelMessage(result.detail));
             process.exitCode = 1;
+          } else if (result.entrance) {
+            // OPENRIG_URL's entrance stopped the wait early, so this says nothing about the kernel: name the entrance, not a timeout.
+            console.error(`Error: couldn't read the kernel's state through OPENRIG_URL's entrance: ${result.entrance}.\n`
+              + "Fix: renew the pass in OPENRIG_HEADERS_FILE (or make the file readable), then run rig daemon status.");
+            process.exitCode = 1;
           } else {
             // Honest 3-part error per banked discipline.
             console.error(
@@ -456,6 +462,10 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             console.log(unseen.fact);
             console.log(`  ${unseen.consequence}`);
             console.log(`  ${unseen.action}`);
+          } else if (status.entranceRedirect) {
+            // The entrance's own redirect (a sign-in for an expired pass, typically) says nothing about the daemon behind it.
+            console.log(`Daemon state UNVERIFIED — OPENRIG_URL's entrance answered /healthz with a redirect (HTTP ${status.entranceRedirect}), not followed, so the daemon behind it wasn't checked (this is NOT evidence the daemon is down).`);
+            console.log("  Fix: the pass in OPENRIG_HEADERS_FILE has likely expired. Renew it, then run rig daemon status again.");
           } else if (status.headersFileProblem) {
             // OPENRIG_URL's entrance wasn't probed: its headers file couldn't be read, and a probe without them would mislead.
             console.log("Daemon state UNVERIFIED — OPENRIG_HEADERS_FILE couldn't be read, so OPENRIG_URL wasn't checked (this is NOT evidence the daemon is down).");
