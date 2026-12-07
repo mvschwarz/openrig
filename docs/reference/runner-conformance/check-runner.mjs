@@ -27,7 +27,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const usage = "usage: node check-runner.mjs --runner '<command with {agent}>' [--name <preset>] [--resume] [--first-input] [--launch-wrapper] [--cases 1,2] [--wait-ms 8000] [--pass-env NAME] [--json] [--keep]";
+const usage = "usage: node check-runner.mjs --runner '<command with {agent}>' [--name <preset>] [--resume] [--first-input] [--launch-wrapper] [--cases 1,2] [--wait-ms 8000] [--launch-wait-ms 8000] [--pass-env NAME] [--json] [--keep]";
 
 function parseArgs(argv) {
   const opts = { name: "runner", cases: undefined, passEnv: [], resume: false, firstInput: false, launchWrapper: false, json: false, keep: false, waitMs: 8000, launchWaitMs: undefined };
@@ -52,7 +52,7 @@ function parseArgs(argv) {
   if (!/^[A-Za-z0-9._-]+$/.test(opts.name)) throw new Error("--name must be a preset name (letters, digits, '.', '_' or '-')");
   if (!(opts.waitMs > 0)) throw new Error("--wait-ms must be a positive number");
   if (opts.launchWaitMs === undefined) opts.launchWaitMs = opts.waitMs;
-  if (!(opts.launchWaitMs > 0)) throw new Error("--launch-wait-ms must be a positive number");
+  if (!(opts.launchWaitMs > 0 && Number.isFinite(opts.launchWaitMs))) throw new Error("--launch-wait-ms must be a finite positive number");
   return opts;
 }
 
@@ -789,6 +789,8 @@ const cases = {
     const text = "Read the plan first.\n\n  Then say ready.\n";
     writeFileSync(file, text, { mode: 0o600 });
     const h = await launch("9", { env: { OPENRIG_FIRST_INPUT: file } });
+    // The first prompt follows the conversation opening, so the start-up bound (--launch-wait-ms) is spent before the prompt's.
+    await ready(h);
     const first = await waitFor(() => h.prompts()[0]);
     r.check("the first prompt is the file's bytes, newlines and spaces included", first === text, `got ${JSON.stringify(first)}`);
     if (!opts.keep) rmSync(dir, { recursive: true, force: true });
