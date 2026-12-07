@@ -186,7 +186,7 @@ export class RexAdapter implements TerminalProvider {
     for (const [index, pagePanes] of view.pages.entries()) {
       try {
         const window = await this.transport.request("session.new_window", {
-          session_id: sessionId, window_label: rexLabel(namedTabLabel(pagePanes)), ...(index > 0 ? { focus: false } : {}), layout: grids[index]!.root,
+          session_id: sessionId, window_label: rexLabel(view.id.startsWith("rig:") ? namedTabLabel(pagePanes) : labels.pages[index]!), ...(index > 0 ? { focus: false } : {}), layout: grids[index]!.root,
         });
         const ids = window["block_ids"];
         painted++;

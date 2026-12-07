@@ -191,6 +191,12 @@ describe("rex adapter: openView", () => {
     expect(methods(requests)).toEqual(["session.list", "session.create"]);
   });
 
+  it("keeps the view key as the tab label of a saved view", async () => {
+    const { transport, requests } = fakeRex();
+    await new RexAdapter({ transport, newLaunchToken: () => "tok", sleep: noWait }).openView(viewOf([pane("a@r")], { id: "watchtower" }));
+    expect(requests.find((r) => r.method === "session.new_window")!.params["window_label"]).toBe("openrig:watchtower#tok");
+  });
+
   it("opens 17 seats as a 4×4 first window and a second window that keeps focus where it was", async () => {
     const seats = Array.from({ length: 17 }, (_, i) => pane(`s${i}@r`));
     const { transport, requests } = fakeRex();
