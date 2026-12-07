@@ -328,7 +328,10 @@ export function readCompactionCondition(db: Database, nodeId: string, runtime: s
   if (read.status === "unknown") return { status: "unknown", reason: read.reason, launchKey };
   try {
     const current = read.occupants.find((o) => o.current);
-    if (!launchKey || !current) return { status: "unknown", reason: "no_live_occupant", launchKey };
+    if (!current) return { status: "unknown", reason: "no_live_occupant", launchKey };
+    // A live seat OpenRig has no launch of on record (adopted or attached, never launched or handed over) has no launch to
+    // count from, so its own reports are not a count: its own reason, so the notice can say what is missing.
+    if (!launchKey) return { status: "unknown", reason: "no_recorded_launch", launchKey };
     let latest: CompactionObservation | null = null;
     for (const o of current.observations) {
       if (o.provenance === "own" && (!latest || Date.parse(o.observedAt) >= Date.parse(latest.observedAt))) latest = o;

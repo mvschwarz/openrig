@@ -32,6 +32,7 @@ const UNREADABLE_DETAIL: Record<string, string> = {
   pi_usage_facts_not_reported: "this Pi seat reports no usage facts, so its compactions are unknown",
   record_unavailable: "the compaction record can't be read",
   no_live_occupant: "the seat has no live occupant on record",
+  no_recorded_launch: "OpenRig has no launch of this seat on record",
   compaction_record_unavailable: "no compaction reading was available for this seat",
 };
 
@@ -164,10 +165,16 @@ export function makeContextUsageThresholdPolicy(
           }
           const level = unit === "percent" ? `${threshold}%` : unit === "compactions" ? `${threshold}-compaction`
             : unit === "floor" ? `${threshold}-token floor` : `${threshold}-token`;
+          // A seat with no recorded OpenRig launch is not waiting on a reading: nothing it reports can become a count, so the
+          // notice says what is missing and does not promise a next reading.
+          const noLaunch = compactionUnit && reason === "no_recorded_launch";
           return {
             action: "send",
             target: job.target,
-            message: `Context watch ${job.jobId} can't read ${job.target.session}'s ${compactionUnit ? "compactions" : "context use"} (${detail}), so it can't tell ` +
+            message: noLaunch
+              ? `Context watch ${job.jobId} will not act on ${job.target.session}: count and floor watches need a recorded OpenRig launch of the seat, ` +
+                `and it has none (it was adopted or attached, not launched by OpenRig), so the ${level} threshold can't be checked. A token or percent watch reads its context use instead. This won't repeat for this seat.`
+              : `Context watch ${job.jobId} can't read ${job.target.session}'s ${compactionUnit ? "compactions" : "context use"} (${detail}), so it can't tell ` +
               `whether the ${level} threshold is reached. It acts on the next ${compactionUnit ? "reading" : "fresh sample"}, and won't repeat this for this occupant.`,
             notes: { ...notes, unreadable: reason },
             conditionReceipt: prefix + [...told, reason].sort().join(","),

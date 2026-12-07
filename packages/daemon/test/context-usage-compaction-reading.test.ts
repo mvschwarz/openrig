@@ -109,6 +109,25 @@ describe("a count watchdog reading real compaction events", () => {
     expect(sent).toHaveLength(1);
   });
 
+  it("a seat adopted with no OpenRig launch is told once that count watches can't act on it, and its reports never fire", async () => {
+    tenures([["g1", "adopt"]]);
+    const j = job(1);
+    report(1, "own", "g1");
+    expect((await tick(j.jobId)).outcome).toMatchObject({ action: "send", notice: true, notes: { unreadable: "no_recorded_launch" } });
+    report(2, "own", "g1");
+    await tick(j.jobId);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.message).toContain("recorded OpenRig launch");
+    expect(sent[0]!.message).not.toMatch(/acts on the next/);
+  });
+
+  it("a seat OpenRig launched and then adopted keeps its launch, so the count fires as before", async () => {
+    tenures([["g1", "initial"], ["g2", "adopt"]]);
+    const j = job(1);
+    report(1, "own", "g2");
+    expect((await tick(j.jobId)).outcome).toMatchObject({ action: "send", notes: { observedCompactions: 1 } });
+  });
+
   it("a seat of another runtime is told once that its compactions are unknown, and never fires", async () => {
     db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(nodeId);
     const j = job(1);

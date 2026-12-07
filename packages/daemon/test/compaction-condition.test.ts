@@ -137,6 +137,13 @@ describe("the count and floor reading for a watchdog condition (#4219)", () => {
   it("a live occupant with only adoption tenures has no launch key, so its own report still reads unknown, never a count", () => {
     tenures([["g1", "adopt"]]);
     report(1, "own", "g1");
-    expect(cond()).toEqual({ status: "unknown", reason: "no_live_occupant", launchKey: null });
+    // Its own reason, not "no live occupant": the seat is live, OpenRig has simply no launch of it on record.
+    expect(cond()).toEqual({ status: "unknown", reason: "no_recorded_launch", launchKey: null });
+  });
+
+  it("an OpenRig launch followed by an adoption keeps the launch's key and reads known", () => {
+    tenures([["g1", "initial"], ["g2", "adopt"]]);
+    report(1, "own", "g2");
+    expect(cond()).toMatchObject({ status: "known", launchKey: "g1", count: 1 });
   });
 });

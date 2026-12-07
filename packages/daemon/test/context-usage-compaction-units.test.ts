@@ -248,6 +248,22 @@ describe("count and floor units of context-usage-threshold", () => {
       expect(deliveries).toHaveLength(1);
     });
 
+    it("a seat with no OpenRig launch on record is told so once, the notice makes no promise, and the watch never fires", async () => {
+      reading = { status: "unknown", reason: "no_recorded_launch", launchKey: null };
+      const job = register({ thresholdCompactions: 1 });
+      const first = await run(job.jobId);
+      expect(first.outcome).toMatchObject({ action: "send", notice: true, notes: { unreadable: "no_recorded_launch" } });
+      expect(deliveries).toHaveLength(1);
+      const text = deliveries[0]!.message;
+      expect(text).toContain("recorded OpenRig launch");
+      expect(text).toContain("will not act on");
+      expect(text).not.toContain("no live occupant");
+      expect(text).not.toMatch(/acts on the next/);
+      expect(repo.getByIdOrThrow(job.jobId).lastFiredGeneration).toBeNull();
+      expect(await run(job.jobId)).toMatchObject({ history: null, meaningful: false });
+      expect(deliveries).toHaveLength(1);
+    });
+
     it("no reading at all is unknown too, and a later known one still acts", async () => {
       reading = null;
       const job = register({ thresholdFloorTokens: 1000 });
