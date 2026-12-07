@@ -5,11 +5,13 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
+import { tmpdir } from "node:os";
 import { WAITING_LEG, ownChild, tempDir } from "./owned-test-fixtures.mjs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { writeNativeGateNpm } from "./gate-test-fixtures.mjs";
