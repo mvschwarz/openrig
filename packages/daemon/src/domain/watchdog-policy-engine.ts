@@ -406,10 +406,21 @@ export class WatchdogPolicyEngine {
   /** Whether a scheduler pass can leave this job out: its stored spec is unchanged since it was found unusable, so an
    *  evaluation would fail the same way again. The pass still counts as one that found the problem, so list and status
    *  read as before. A missing `target.session` isn't settled by the spec alone (the job's own target can supply it), so
-   *  that job is evaluated again on each pass, as is any job whose last failure wasn't a spec problem. */
-  passesOverInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">): boolean {
+   *  that job is evaluated again on each pass, as is any job whose last failure wasn't a spec problem.
+   *
+   *  One thing an evaluation could still do needs no spec: a spec its policy refused had parsed, so the evaluation
+   *  reached the owning domain's check and was retired once that domain proved it no longer actionable (a park timer
+   *  whose every row was transferred). A passed-over job gets that check and is retired the same way. A spec that
+   *  doesn't parse never reached the check, so it isn't asked for. */
+  passesOverInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml" | "policy">): boolean {
     const known = this.knownInvalidSpec(job);
     if (!known || known.field === "target.session") return false;
+    const reason = known.code === "policy_spec_invalid" ? this.resolvePreDeliveryTerminalReason?.({ jobId: job.jobId }) : null;
+    if (reason) {
+      this.invalidSpecs.delete(job.jobId);
+      this.retire(job, reason, this.now().toISOString());
+      return true;
+    }
     known.count += 1;
     return true;
   }
@@ -804,22 +815,27 @@ export class WatchdogPolicyEngine {
     const preDeliveryTerminalReason = this.resolvePreDeliveryTerminalReason?.({ jobId: job.jobId })
       ?? this.fireWithoutDelivery?.({ jobId: job.jobId });
     if (!preDeliveryTerminalReason) return null;
-    this.jobsRepo.markTerminal(job.jobId, preDeliveryTerminalReason);
+    return this.retire(job, preDeliveryTerminalReason, evaluatedAt);
+  }
+
+  /** Mark the job terminal for a reason its owning domain gave, with its history row and event. */
+  private retire(job: Pick<WatchdogJob, "jobId" | "policy">, reason: string, evaluatedAt: string): EvaluationResult {
+    this.jobsRepo.markTerminal(job.jobId, reason);
     const history = this.historyLog.record({
       jobId: job.jobId,
       evaluatedAt,
       outcome: "terminal",
-      skipReason: preDeliveryTerminalReason,
+      skipReason: reason,
     });
     this.eventBus.emit({
       type: "watchdog.evaluation_terminal",
       jobId: job.jobId,
       policy: job.policy,
-      terminalReason: preDeliveryTerminalReason,
+      terminalReason: reason,
     });
     return {
       job: this.jobsRepo.getByIdOrThrow(job.jobId),
-      outcome: { action: "terminal", reason: preDeliveryTerminalReason },
+      outcome: { action: "terminal", reason },
       history,
       delivery: null,
       meaningful: true,
