@@ -318,3 +318,80 @@ describe("a resumed conversation that changed its id, with the hook's evidence (
       expect(calls).toEqual(["text", "enter"]);
     });
 });
+
+// Two /clears in a row from the launched process: B (older) then C (newer). Each report reads the process table before its
+// write, and that read can finish in either order. Whichever finishes first, the seat ends on C, with C's own rotation from
+// the launch's token; a B that finishes after C writes nothing.
+describe("two /clear reports whose process reads finish out of order", () => {
+  it.each(["newer-first", "older-first"] as const)("%s: the seat keeps the newer conversation and its proof", async order => {
+    const db = createDb();
+    try {
+      migrate(db, ALL_MIGRATIONS);
+      const rigRepo = new RigRepository(db), registry = new SessionRegistry(db), eventBus = new EventBus(db);
+      const node = rigRepo.addNode(rigRepo.createRig("order").id, "test.c", { runtime: "claude-code" });
+      const session = registry.registerSession(node.id, name);
+      registry.updateStatus(session.id, "running");
+      registry.updateBinding(node.id, { tmuxSession: name, tmuxPane: "%1" });
+      // A fresh launch on `original`, whose process (102) the launch recorded.
+      registry.recordResumeLaunch(session.id, null);
+      registry.recordResumeLaunchProcess(session.id, original, { pid: 102, startedAt: "Sat Oct  3 01:00:00 2026" });
+      const startedAt = "Sat Oct  3 01:00:00 2026";
+      const rows: NativeProcessRow[] = [
+        { pid: 100, ppid: 1, pgid: 100, tpgid: 101, executableName: "bash", command: "-bash", startedAt },
+        { pid: 101, ppid: 100, pgid: 101, tpgid: 101, executableName: "sh", command: "/bin/sh /fixture/launch", startedAt },
+        { pid: 102, ppid: 101, pgid: 101, tpgid: 101, executableName: "claude", command: `/opt/claude --session-id ${original}`, startedAt },
+        { pid: 110, ppid: 102, pgid: 110, tpgid: 101, executableName: "sh", command: "/bin/sh -c node relay.cjs", startedAt },
+        { pid: 111, ppid: 110, pgid: 110, tpgid: 101, executableName: "node", command: "node relay.cjs", startedAt },
+      ];
+      // While held, each process read waits until the test releases it, in the order the reads began.
+      let hold = false;
+      const held: Array<() => void> = [];
+      const listProcesses = () => hold ? new Promise<NativeProcessRow[]>(resolve => { held.push(() => resolve(rows)); }) : rows;
+      const store = new AgentActivityStore({ db, eventBus });
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        c.set("tmuxAdapter" as never, { getPanePid: async () => 100 } as never);
+        c.set("listProcesses" as never, listProcesses as never);
+        c.set("agentActivityStore" as never, store as never);
+        c.set("activityHookToken" as never, "fixture" as never);
+        c.set("sessionRegistry" as never, registry as never);
+        c.set("eventBus" as never, eventBus as never);
+        await next();
+      });
+      app.route("/api/activity", activityRoutes);
+      const generation = registry.currentOccupantTenure(node.id)!.generationUuid;
+      const report = (token: string, source: string) => app.request("/api/activity/hooks", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-openrig-activity-token": "fixture" },
+        body: JSON.stringify({ eventFamily: "session_identity", sessionName: name, runtime: "claude-code", sessionId: token, hookPid: 111, source, generation }),
+      }).then(async response => ({ status: response.status, body: await response.json() as Record<string, unknown> }));
+      const stored = () => db.prepare(`SELECT ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE id = ?`).get(session.id) as Record<string, string | null>;
+
+      // The launched process's own first hook, read at once.
+      expect((await report(original, "startup")).body).toMatchObject({ tokenPersisted: true });
+      hold = true;
+      const b = report(rotated, "clear");
+      await vi.waitFor(() => expect(held).toHaveLength(1));
+      const c = report(third, "clear");
+      await vi.waitFor(() => expect(held).toHaveLength(2));
+      if (order === "newer-first") {
+        held[1]!();
+        expect(await c).toMatchObject({ status: 200, body: { tokenPersisted: true } });
+        held[0]!();
+        // B finished after C was written: it writes nothing, and doesn't count as persisted.
+        expect(await b).toMatchObject({ status: 200, body: { tokenPersisted: false, code: "identity_superseded" } });
+      } else {
+        held[0]!();
+        expect(await b).toMatchObject({ status: 200, body: { tokenPersisted: true } });
+        held[1]!();
+        expect(await c).toMatchObject({ status: 200, body: { tokenPersisted: true } });
+      }
+      const row = stored();
+      expect(row.resume_token).toBe(third);
+      expect(claudeResumeRotation(row)).toEqual({ token: original, process: { pid: 102, startedAt } });
+      expect(JSON.parse(row.resume_rotated_process!)).toEqual({ pid: 102, startedAt, by: "clear" });
+    } finally {
+      db.close();
+    }
+  });
+});
