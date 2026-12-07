@@ -145,20 +145,21 @@ export class WatchdogScheduler {
     for (const job of active) {
       if (this.shuttingDown) return;
       if (!isDue(job, nowMs)) continue;
-      // A job whose unchanged stored spec is already known to be unusable would fail the same way again: the pass leaves it
-      // out (still counted, and still shown in list and status) until its spec changes, or retires it once its owning
-      // domain proves it no longer actionable (passesOverInvalidSpec).
-      if (this.policyEngine.passesOverInvalidSpec(job)) continue;
-      // Let the event loop take a turn between jobs (the #2649 pattern): an evaluate that does its work without real I/O
-      // resolves at once, and awaiting it only runs microtasks, so without this one pass over every due job held the
-      // loop, and no request was answered until it ended. A job stopped meanwhile isn't evaluated; order is unchanged.
-      if (evaluated) {
-        await yieldToLoop();
-        if (this.shuttingDown) return;
-        if (this.jobsRepo.getById(job.jobId)?.state !== "active") continue;
-      }
-      evaluated = true;
+      // Everything done for one job is inside its own error boundary, so a failure is that job's and the pass goes on.
       try {
+        // A job whose unchanged stored spec is already known to be unusable would fail the same way again: the pass leaves
+        // it out (still counted, and still shown in list and status) until its spec changes, or retires it once its owning
+        // domain proves it no longer actionable (passesOverInvalidSpec, which reads that domain).
+        if (this.policyEngine.passesOverInvalidSpec(job)) continue;
+        // Let the event loop take a turn between jobs (the #2649 pattern): an evaluate that does its work without real I/O
+        // resolves at once, and awaiting it only runs microtasks, so without this one pass over every due job held the
+        // loop, and no request was answered until it ended. A job stopped meanwhile isn't evaluated; order is unchanged.
+        if (evaluated) {
+          await yieldToLoop();
+          if (this.shuttingDown) return;
+          if (this.jobsRepo.getById(job.jobId)?.state !== "active") continue;
+        }
+        evaluated = true;
         await this.policyEngine.evaluate(job, passStartedAt.toISOString(), pass);
       } catch (err) {
         // A stored spec the daemon can't read or use would fail the same way on every pass. It's reported once for that

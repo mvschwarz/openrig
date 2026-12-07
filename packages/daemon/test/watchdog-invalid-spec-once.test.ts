@@ -3,7 +3,7 @@
 // `rig watchdog list` and `status` with its code and field, and the other jobs keep running. Evaluating it again cost a
 // full evaluation on every pass while the spec stayed the same (2,357 such jobs kept a daemon's main thread busy); now a
 // pass leaves it out until its spec changes. Any other error is still retried on each pass.
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -76,7 +76,7 @@ describe("a watchdog job whose stored spec can't be used", () => {
     const listed = async () => (await (await app.request("/api/watchdog/list")).json()) as Array<Record<string, unknown>>;
     const status = async (jobId: string) =>
       (await (await app.request(`/api/watchdog/${jobId}/status`)).json()) as Record<string, unknown>;
-    return { passes, listed, status };
+    return { passes, listed, status, engine };
   }
   const reaching = (target: string) => deliveries.filter((d) => d.targetSession === target).length;
 
@@ -236,6 +236,39 @@ describe("a watchdog job whose stored spec can't be used", () => {
     expect(parsed.filter((s) => s === emptyMessage)).toHaveLength(1);
     expect(reaching("owner@rig")).toBe(0);
     expect(errors).toHaveLength(1);
+  });
+
+  it("a failure reading whether a passed-over job is still needed is reported for that job, and the pass goes on", async () => {
+    const queue = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    const bad = register("bad@rig");
+    store(bad.jobId, "target: { session: bad@rig }\nmessage: \"\"\n");
+    const good = register("good@rig");
+    // The passed-over job comes first in the pass, so the job after it shows whether the pass went on.
+    db.prepare("UPDATE watchdog_jobs SET registered_at = ? WHERE job_id = ?").run("2026-01-01T00:00:00.000Z", bad.jobId);
+    db.prepare("UPDATE watchdog_jobs SET registered_at = ? WHERE job_id = ?").run("2026-01-02T00:00:00.000Z", good.jobId);
+    const fault = new Error("queue read failed");
+    let failing = false;
+    const read = queue.resolveWatchdogPreDeliveryTerminalReason.bind(queue);
+    vi.spyOn(queue, "resolveWatchdogPreDeliveryTerminalReason").mockImplementation((jobId) => {
+      if (failing && jobId === bad.jobId) throw fault;
+      return read(jobId);
+    });
+    const { passes, engine } = setup(queue);
+    const heldFlushes = vi.spyOn(engine, "deliverHeldReminders");
+
+    await passes(1);
+    expect(reaching("good@rig")).toBe(1);
+    expect(errors).toHaveLength(1);
+
+    failing = true;
+    await passes(1);
+
+    // The pass didn't reject: the failure was reported for the bad job, the next job delivered, and held reminders went.
+    expect(errors).toHaveLength(2);
+    expect(errors[1]).toBe(fault);
+    expect(reaching("good@rig")).toBe(2);
+    expect(heldFlushes).toHaveBeenCalledTimes(2);
+    expect(jobsRepo.getById(bad.jobId)?.state).toBe("active");
   });
 
   it("any other evaluation error is still logged and retried on each pass, as before", async () => {

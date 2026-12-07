@@ -417,8 +417,9 @@ export class WatchdogPolicyEngine {
     if (!known || known.field === "target.session") return false;
     const reason = known.code === "policy_spec_invalid" ? this.resolvePreDeliveryTerminalReason?.({ jobId: job.jobId }) : null;
     if (reason) {
-      this.invalidSpecs.delete(job.jobId);
+      // Cleared once retired: if the retirement throws, the job keeps its record and the next pass checks it again.
       this.retire(job, reason, this.now().toISOString());
+      this.invalidSpecs.delete(job.jobId);
       return true;
     }
     known.count += 1;
