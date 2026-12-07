@@ -227,6 +227,22 @@ describe("annotateInputBox: Claude Code", () => {
       const { screen, row } = withRows(["  ❯"]);
       expect(annotateInputBox(screen, cursorAt(4, row), "claude-code")).toMatchObject({ status: "no-input-box", input: null });
     });
+
+    // A rule drawn below the box, as a custom statusLine can draw one, plain or titled: the box is still the one its own
+    // closing rule frames. A draft there reads typed, so a send with draft_delivery refuse is still refused.
+    it("a rule drawn below the box leaves the box found: a draft is typed, an empty box empty", () => {
+      for (const below of ["─".repeat(80), "─── main ───"]) {
+        const draft = withRows(["❯ unfinished note"]);
+        const box = annotateInputBox(`${draft.screen}\n${below}`, cursorAt(17, draft.row), "claude-code");
+        expect([below, box.status, box.confidence]).toEqual([below, "typed", "high"]);
+        expect(box.input).toMatchObject({ startRow: draft.row, endRow: draft.row, text: "unfinished note" });
+        const empty = withRows(["❯ "]);
+        expect([below, annotateInputBox(`${empty.screen}\n${below}`, cursorAt(2, empty.row), "claude-code").status]).toEqual([below, "empty"]);
+      }
+      const nested = withRows(["❯ note", NESTED_RULE, "  ❯"]);
+      expect(annotateInputBox(`${nested.screen}\n${"─".repeat(80)}`, cursorAt(4, nested.row + 2), "claude-code"))
+        .toMatchObject({ status: "typed", input: { startRow: nested.row, endRow: nested.row + 2 } });
+    });
   });
 });
 

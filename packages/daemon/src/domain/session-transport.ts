@@ -6079,21 +6079,23 @@ function inputBoxRows(lines: string[], runtime: "claude-code" | "codex"): { firs
     return { first: box.inputAt, last: box.inputAt + Math.max(box.rows.length, 1) - 1, empty: box.text === "" };
   }
   const promptClass = composerPromptClassForRuntime("claude-code");
-  // The composer's outer frame (#4630), as the fleet's check reads it: at the indent of its closing rule, here the last
-  // rule on the screen (capture reads a box with no footer under it too: a menu, or output below the frame). Its input row
-  // is the one under the opening rule at that indent; a rule or prompt row nested in a draft is the draft's text.
-  let close = lines.length - 1;
-  while (close >= 0 && !CLAUDE_FRAME_RULE.test(lines[close]!.trim())) close--;
-  if (close < 2) return null;
-  const { indent, isFrameRule } = claudeFrameOf(lines[close]!);
-  let open = close - 1;
-  while (open >= 0 && !isFrameRule(lines[open]!)) open--;
-  const first = open + 1;
-  if (open < 0 || first >= close || !lines[first]!.startsWith(indent)) return null;
-  const input = lines[first]!.slice(indent.length);
-  if (/^\s/.test(input) || findComposerInputLineIndex([input], promptClass) !== 0
-    || composerNumberedChoicePattern(promptClass).test(input)) return null;
-  return { first, last: close - 1 };
+  // The composer's outer frame (#4630), as the fleet's check reads it: at the indent of its closing rule. Rules are tried
+  // from the bottom up, and the first that frames a box is its closing rule: no footer is needed under it (a menu or output
+  // can sit below a box), and a rule drawn below the box (a statusLine's, say) frames none. The input row is the one under
+  // the opening rule at that indent; a rule or prompt row nested in a draft is the draft's text.
+  for (let close = lines.length - 1; close >= 2; close--) {
+    if (!CLAUDE_FRAME_RULE.test(lines[close]!.trim())) continue;
+    const { indent, isFrameRule } = claudeFrameOf(lines[close]!);
+    let open = close - 1;
+    while (open >= 0 && !isFrameRule(lines[open]!)) open--;
+    const first = open + 1;
+    if (open < 0 || first >= close || !lines[first]!.startsWith(indent)) continue;
+    const input = lines[first]!.slice(indent.length);
+    if (/^\s/.test(input) || findComposerInputLineIndex([input], promptClass) !== 0
+      || composerNumberedChoicePattern(promptClass).test(input)) continue;
+    return { first, last: close - 1 };
+  }
+  return null;
 }
 
 export function annotateInputBox(
