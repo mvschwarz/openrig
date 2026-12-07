@@ -704,6 +704,21 @@ describe("rig seat stop", () => {
     expect(exitCode).toBe(1);
     expect(JSON.parse(logs.join(""))).toEqual(refusal);
   });
+
+  it("--json with the daemon stopped prints the guard's JSON on stdout and sends nothing", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true } }, calls);
+    deps.lifecycleDeps.exists = vi.fn(() => false);
+    deps.lifecycleDeps.readFile = vi.fn(() => null);
+    deps.lifecycleDeps.fetch = vi.fn(async () => { throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }); });
+    const { logs, errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "stop", "dev-impl@seat-rig", "--reason", "x", "--json"]);
+    });
+    expect(JSON.parse(logs.join(""))).toMatchObject({ ok: false, error: { code: "daemon_not_running" } });
+    expect(errors).toEqual([]);
+    expect(exitCode).toBe(1);
+    expect(calls).toEqual([]);
+  });
 });
 
 describe("rig seat clean", () => {
