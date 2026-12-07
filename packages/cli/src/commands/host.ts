@@ -1125,13 +1125,17 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean; headersFile?: string }) => {
       type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
-        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number };
+        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number; reason?: string };
       const client = new DaemonClient();
       const say = (st: State): string => {
         switch (st.state) {
           case "connected": return `Linked to ${st.homeUrl} as '${st.hostId}': connected since ${st.since}.${st.bufferedBytes ? ` ${st.bufferedBytes} bytes are waiting to be sent.` : ""}`;
           case "connecting": return `Linked to ${st.homeUrl} as '${st.hostId}': connecting.`;
-          case "waiting": return `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
+          case "waiting": return st.reason === "door"
+            ? `Linked to ${st.homeUrl} as '${st.hostId}': the home's sign-in door refused this machine's pass (next try ${st.nextDialAt}). If the pass expired, put a new one in the headers file; it's read again at the next dial.`
+            : st.reason === "redirect"
+              ? `Linked to ${st.homeUrl} as '${st.hostId}': the home's address answered with a redirect, as a sign-in door does without a pass it takes (next try ${st.nextDialAt}). Check the headers file and the address.`
+              : `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
           case "refused": return `The home machine (${st.homeUrl}) refused this machine's last dial (HTTP 401). If this machine was forgotten there or its operator token changed, link it again with a new attempt made on the home machine.`;
           case "no-token": return `Linked to ${st.homeUrl}, but not dialing: this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so it has no grant to present.`;
           case "linking": return st.code ? `Waiting for approval on this machine: if the home machine shows code ${st.code}, approve it with rig host approve ${st.code}.` : `Connecting to ${st.homeUrl}…`;

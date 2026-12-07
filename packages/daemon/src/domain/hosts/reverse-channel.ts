@@ -415,8 +415,9 @@ export function peerPath(method: string, path: string, upgrade: boolean): { ok: 
 
 export type DialerEvent =
   | { kind: "open" }
-  /** The channel ended (or never opened). `refused`: the home answered 401, so it no longer holds this machine's token. */
-  | { kind: "closed"; failures: number; delayMs: number; refused: boolean }
+  /** The channel ended (or never opened). `refused`: the home answered 401, so it no longer holds this machine's token. `reason`, when it
+   *  wasn't the home: its sign-in door refused the pass ("door": the door's own 401) or sent the dial elsewhere ("redirect"). */
+  | { kind: "closed"; failures: number; delayMs: number; refused: boolean; reason?: "door" | "redirect" }
   | { kind: "discarded-answer"; id: string }
   | { kind: "invalid-path"; method: string; path: string };
 
@@ -474,9 +475,9 @@ export async function runReverseChannelDialer(opts: ReverseDialerOptions): Promi
     if (delivered) failures = 0;
     if (opts.signal.aborted) break;
     // A dial that never got the home's hello: was it refused (401), or just not reached? One plain GET says, without a channel.
-    const refused = !delivered && await homeRefuses(opts);
+    const answer = delivered ? "none" : await homeAnswer(opts), refused = answer === "refused";
     const delayMs = dialRedialDelayMs(++failures, refused, opts.random);
-    opts.onEvent?.({ kind: "closed", failures, delayMs, refused });
+    opts.onEvent?.({ kind: "closed", failures, delayMs, refused, ...(answer === "door" || answer === "redirect" ? { reason: answer } : {}) });
     await waitUnlessAborted(delayMs, opts.signal);
   }
 }
@@ -488,8 +489,10 @@ function doorHeaders(opts: ReverseDialerOptions): Record<string, string> {
   return Object.fromEntries(Object.entries(h).filter(([k]) => k.toLowerCase() !== "authorization"));
 }
 
-/** True only when the home answers this machine's channel route with 401 (its token isn't the one the home holds). */
-async function homeRefuses(opts: ReverseDialerOptions): Promise<boolean> {
+/** What the home's channel route answers a plain GET: "refused" only for the home's own 401 (its token isn't the one the home holds);
+ *  "door" for the sign-in door's own 401 (x-openrig-front-door: no pass, or one it no longer takes); "redirect" for a 3xx (a door sending
+ *  the dial to a sign-in page elsewhere); "none" otherwise, or when it can't be reached. Only "refused" changes the redial pace. */
+async function homeAnswer(opts: ReverseDialerOptions): Promise<"refused" | "door" | "redirect" | "none"> {
   try {
     const r = await (opts.fetchImpl ?? fetch)(`${opts.homeUrl.replace(/\/$/, "")}/api/reverse-channel/${encodeURIComponent(opts.hostId)}`, {
       headers: { ...doorHeaders(opts), authorization: `Bearer ${opts.token}` }, signal: AbortSignal.any([opts.signal, AbortSignal.timeout(5_000)]),
@@ -498,8 +501,9 @@ async function homeRefuses(opts: ReverseDialerOptions): Promise<boolean> {
       redirect: "manual" });
     // A sign-in door's own refusal (its x-openrig-front-door answer: no pass, or one it no longer takes) isn't the home refusing this
     // machine's grant: the dial waits and tries again with the file read anew, rather than saying the home forgot this machine.
-    return r.status === 401 && !r.headers.get("x-openrig-front-door");
-  } catch { return false; }
+    if (r.status === 401) return r.headers.get("x-openrig-front-door") ? "door" : "refused";
+    return r.status >= 300 && r.status < 400 ? "redirect" : "none";
+  } catch { return "none"; }
 }
 
 /** One channel's life. Resolves when it ends, with whether the home ever said hello on it. */

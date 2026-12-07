@@ -19,7 +19,8 @@ export type DialHomeState =
   | { state: "linking"; homeUrl: string; code: string | null; since: string; attempt: string }
   | { state: "connecting"; homeUrl: string; hostId: string; since: string }
   | { state: "connected"; homeUrl: string; hostId: string; since: string }
-  | { state: "waiting"; homeUrl: string; hostId: string; nextDialAt: string; failures: number }
+  // reason: why the last dial didn't hold, when it was the home's sign-in door (refused the pass, or redirected), not an unreachable home.
+  | { state: "waiting"; homeUrl: string; hostId: string; nextDialAt: string; failures: number; reason?: "door" | "redirect" }
   | { state: "refused"; homeUrl: string; hostId: string; at: string; nextDialAt: string }
   | { state: "no-token"; homeUrl: string; hostId: string };
 
@@ -79,7 +80,7 @@ export class HomeDialer {
       else if (e.kind === "closed") {
         const next = this.iso(this.now() + e.delayMs);
         this.current = e.refused ? { state: "refused", homeUrl: c.homeUrl, hostId: c.hostId, at: this.iso(), nextDialAt: next }
-          : { state: "waiting", homeUrl: c.homeUrl, hostId: c.hostId, nextDialAt: next, failures: e.failures };
+          : { state: "waiting", homeUrl: c.homeUrl, hostId: c.hostId, nextDialAt: next, failures: e.failures, ...(e.reason ? { reason: e.reason } : {}) };
       }
     };
     void (this.deps.dial ?? runReverseChannelDialer)({ homeUrl: c.homeUrl, hostId: c.hostId, token: this.deps.token, localUrl, signal: ac.signal, idleTimeoutMs: IDLE_MS, onEvent,

@@ -67,8 +67,8 @@ describe("dial-home through a home's sign-in door", () => {
     expect(home.gets[0]?.authorization).toBe(`Bearer ${TOKEN}`);
     expect(home.gets[1]?.["openrig-door-pass"]).toBe("pass-2");
     expect(home.gets[1]?.authorization).toBe(`Bearer ${TOKEN}`);
-    expect(events[0]).toMatchObject({ kind: "closed", refused: false });
-    expect(events[1]).toMatchObject({ kind: "closed", refused: false });
+    expect(events[0]).toMatchObject({ kind: "closed", refused: false, reason: "door" });
+    expect(events[1]).toMatchObject({ kind: "closed", refused: false, reason: "door" });
     expect(reads).toBeGreaterThanOrEqual(4);
   }, 20_000);
 
@@ -82,7 +82,7 @@ describe("dial-home through a home's sign-in door", () => {
     ac.abort(); await run;
     expect(home.gets[0]?.["openrig-door-pass"]).toBe("pass-1");
     expect(elsewhere.gets).toEqual([]);
-    expect(events[0]).toMatchObject({ kind: "closed", refused: false });
+    expect(events[0]).toMatchObject({ kind: "closed", refused: false, reason: "redirect" });
   });
 
   it("a 401 from the home itself (no door header) is still this machine's grant refused", async () => {
@@ -92,6 +92,7 @@ describe("dial-home through a home's sign-in door", () => {
     await until(() => events.length >= 1);
     ac.abort(); await run;
     expect(events[0]).toMatchObject({ kind: "closed", refused: true });
+    expect(events[0]).not.toHaveProperty("reason");   // the home's own refusal is "refused", never a door reason
   });
 });
 
@@ -120,6 +121,27 @@ describe("HomeDialer: the dial-home headers file", () => {
     expect(dialHeaders?.()).toEqual({ "Openrig-Door-Pass": "pass-1" });
     writeFileSync(file, "Openrig-Door-Pass: pass-2\n", { mode: 0o600 });
     expect(dialHeaders?.()).toEqual({ "Openrig-Door-Pass": "pass-2" });
+    d.stop();
+  });
+
+  // dev60-review's F1 on the door PR: a door refusal (an expired pass, its most common failure) or a redirect read as plain "waiting",
+  // the same as an unreachable home. The status now says why, so --status can tell a person to renew the pass.
+  it("the dialer's status names the door: waiting with reason door or redirect; an unreachable home stays plain waiting", async () => {
+    const dir = home();
+    let emit: ((e: DialerEvent) => void) | undefined;
+    const d = new HomeDialer({ home: () => dir, token: TOKEN, localUrl: () => "http://127.0.0.1:1",
+      attemptDial: async () => ({ outcome: "approved", hostId: "office" }),
+      dial: async (o) => { emit = o.onEvent; await new Promise((r) => o.signal.addEventListener("abort", r, { once: true })); } });
+    await d.link("https://home.example", ATTEMPT);
+    await until(() => !!emit);
+    emit!({ kind: "closed", failures: 1, delayMs: 1000, refused: false, reason: "door" });
+    expect(d.status()).toMatchObject({ state: "waiting", reason: "door" });
+    emit!({ kind: "closed", failures: 2, delayMs: 2000, refused: false, reason: "redirect" });
+    expect(d.status()).toMatchObject({ state: "waiting", reason: "redirect" });
+    emit!({ kind: "closed", failures: 3, delayMs: 4000, refused: false });
+    expect(d.status()).toMatchObject({ state: "waiting" }); expect(d.status()).not.toHaveProperty("reason");
+    emit!({ kind: "closed", failures: 4, delayMs: 30000, refused: true });
+    expect(d.status()).toMatchObject({ state: "refused" });
     d.stop();
   });
 
