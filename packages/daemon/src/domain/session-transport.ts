@@ -2002,9 +2002,9 @@ const SEAT_IDLE_SHAPES: {
     },
   },
   codex: {
-    // Empty-box hints: 0.160 product-path-idle.J/idle, and the captured 0.167 completed frame.
+    // Empty-box hints: 0.160 product-path-idle.J/idle, and the captured 0.167+ completed frames (with or without warnings).
     hints: [/^\? for shortcuts$/, /^\? for shortcuts\s+⚠ \d+ warnings? · f2 to view$/,
-      /^← for agents · \? for shortcuts\s+⚠ \d+ warnings? · f2 to view$/],
+      /^← for agents · \? for shortcuts(?:\s+⚠ \d+ warnings? · f2 to view)?$/],
     // The last non-blank row above the empty box: the completion row Codex adds when a turn completes
     // (after-enter-15s.J; its grammar is CODEX_COMPLETION_ROW above), or the greeting under the session header
     // before any turn (idle, product-path-idle.J, cleared-without-enter.J). A running or streaming turn draws rows
