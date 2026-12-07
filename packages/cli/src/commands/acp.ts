@@ -1,8 +1,8 @@
 import { windowsPowerShell } from "@openrig/daemon/windows-launch";
 import { Command } from "commander";
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DaemonClient, type DaemonResponse } from "../client.js";
 import { daemonMayAnswer, daemonStatusGuard, getDaemonStatus, getDaemonUrl, statusGuardMessage } from "../daemon-lifecycle.js";
@@ -13,6 +13,7 @@ import { findRunProcesses } from "../acp/run-processes.js";
 import { watchCancelRequest } from "../acp/cancel-request.js";
 import { resolveAcpAgentCommand } from "../acp/agent-command.js";
 import { serveAcpAgent, SESSION_TAG, TeamRefused, type TeamAsk, type TeamConnection, type TeamQueue } from "../acp/agent-server.js";
+import { canonicalRunId } from "./run-id.js";
 import { StreamJsonRpcPeer } from "../acp/json-rpc-stdio.js";
 import { CLI_VERSION } from "../version.js";
 import { ConfigStore } from "../config-store.js";
@@ -172,7 +173,9 @@ async function defaultPersonAddress(): Promise<{ address: string } | { reason: s
   }
 }
 
-function readRun(runId: string): RunFile | undefined {
+function readRun(lookupId: string): RunFile | undefined {
+  const runId = canonicalRunId(lookupId, runsDir());
+  if (runId === null) return undefined;
   try { return JSON.parse(readFileSync(join(runsDir(), `${runId}.json`), "utf8")) as RunFile; } catch { return undefined; }
 }
 
@@ -239,9 +242,16 @@ Guide: rig context get reference/acp-agents.md`)
       const client = await connect();
       if (!client) return;
       const runId = newId("acp", 4);
-      mkdirSync(runsDir(), { recursive: true });
+      mkdirSync(runsDir(), { recursive: true, mode: 0o700 });
       const runFile: RunFile = { runId, qitemId, pid: process.pid, processStart: processStart(process.pid), agent, startedAt: new Date().toISOString() };
-      const writeRun = (run: RunFile) => writeFileSync(join(runsDir(), `${runId}.json`), `${JSON.stringify(run)}\n`);
+      // Stage under a random, exclusively-created name and rename into place, so a half-written record is never read and
+      // a pre-planted symlink at a predictable name can't redirect the write.
+      const writeRun = (run: RunFile) => {
+        const target = join(runsDir(), `${runId}.json`);
+        const temporary = join(runsDir(), `.${runId}.${randomUUID()}.tmp`);
+        writeFileSync(temporary, `${JSON.stringify(run)}\n`, { flag: "wx", mode: 0o600 });
+        renameSync(temporary, target);
+      };
       writeRun(runFile);
       let cancel!: () => void;
       let detach!: () => void;
@@ -364,14 +374,14 @@ shared one) is left alone; stop it with its own command, if it's yours to stop. 
           ran = `${stopCommand.join(" ")} exited ${result.error ? `with ${result.error.message}` : result.status ?? result.signal}`;
         } catch (error) { ran = `${stopCommand.join(" ")} could not run: ${(error as Error).message}`; }
       }
-      const left = await findRunProcesses(runId).catch(() => undefined);
+      const left = await findRunProcesses(run.runId).catch(() => undefined);
       const report = left === undefined ? "unknown: the process table couldn't be read"
-        : left.length === 0 ? `settled: no process from ${runId} remains`
-          : `incomplete: ${left.length} process(es) from ${runId} still run (${left.map((p) => p.pid).join(", ")}); they were not stopped`;
+        : left.length === 0 ? `settled: no process from ${run.runId} remains`
+          : `incomplete: ${left.length} process(es) from ${run.runId} still run (${left.map((p) => p.pid).join(", ")}); they were not stopped`;
       console.log(`${ran}; ${report}`);
       if (left?.length !== 0) process.exitCode = 2;
       const client = self() ? await connect() : undefined;
-      await client?.post(`/api/queue/${encodeURIComponent(run.qitemId)}/update`, { transitionNote: `ACP run ${runId} stop: ${ran}; ${report}` }).catch(() => {});
+      await client?.post(`/api/queue/${encodeURIComponent(run.qitemId)}/update`, { transitionNote: `ACP run ${run.runId} stop: ${ran}; ${report}` }).catch(() => {});
     });
 
   return cmd;
