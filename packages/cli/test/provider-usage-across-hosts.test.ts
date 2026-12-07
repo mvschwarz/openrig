@@ -197,6 +197,23 @@ describe("rig provider status --all-hosts", () => {
     expect(a.codexReads).toBe(1);
   }, 10_000);
 
+  it("--refresh: the hub bounds a refresh leg by the provider's refresh deadline, not by the ordinary read timeout", async () => {
+    // The read timeout (the 5 s class) and the refresh deadline (50 s for Codex) are injected apart: the host answers after
+    // 600 ms, past the 200 ms deadline in the first run and inside the 5 s deadline in the second. A hub that bounded the
+    // leg by the read timeout (5 s unless injected) would answer the first run too, and the timeout line would never print.
+    const a = await host("a", { codex: { delayMs: 600, secondaryUsed: 85 } });
+    const tight = await host("tight", { registry: [a.entry()],
+      routes: { usageAcrossHosts: { now: () => NOW, refreshDeadlineMs: { codex: 200 } } } });
+    const late = await run(["status", "--all-hosts", "--refresh", "--provider", "codex"], tight);
+    expect(late.exitCode).toBe(1);
+    expect(late.err).toContain("refresh codex on a failed: timeout (no answer within 200 ms;");
+    const roomy = await host("roomy", { registry: [a.entry()],
+      routes: { usageAcrossHosts: { now: () => NOW, refreshDeadlineMs: { codex: 5_000 } } } });
+    const answered = await run(["status", "--all-hosts", "--refresh", "--provider", "codex"], roomy);
+    expect([answered.exitCode, answered.err]).toEqual([undefined, ""]);
+    expect(answered.out).toContain("    refresh from here (codex) answered at ");
+  }, 20_000);
+
   it("--refresh: a host where Claude doesn't apply is a note under a bare --refresh, a failure when named", async () => {
     const a = await host("a", { claude: { fail: { reason: "binary_not_found", detail: "no claude on PATH" } } });
     const hub = await host("hub", { registry: [a.entry()] });
