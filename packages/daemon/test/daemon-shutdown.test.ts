@@ -239,7 +239,7 @@ it("enforces the whole-shutdown deadline with no other referenced handles", asyn
 // shutdown never reads as a seat falling.
 it("stops the keep-alive supervisor as the first phase, after it was started once the daemon listens", () => {
   const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
-  expect(source).toMatch(/phases: \[\s*(?:\/\/[^\n]*\n\s*)*\["keep-alive", \(\) => (?:\{[^\n]*?return )?deps\.keepAliveSupervisor\?\.stop\(\);? ?\}?\],/);
+  expect(source).toMatch(/phases: \[\s*(?:\/\/[^\n]*\n\s*)*\["keep-alive", \(\) => (?:deps\.keepAliveSupervisor\?\.stop\(\)|\{ deps\.queueRepo\?\.beginStoppingWakeWindows\(\); return deps\.keepAliveSupervisor\?\.stop\(\); \})\],/);
   expect(source).toMatch(/const srv = serve\([\s\S]*?if \(!monitorsStarted\) \{[\s\S]*?deps\.keepAliveSupervisor\?\.start\(\);[\s\S]*?\n {4}\}\);/);
 });
 
