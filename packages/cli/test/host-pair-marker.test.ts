@@ -114,6 +114,24 @@ describe("rig host dial-home: the status's HTTP answer, and only this attempt's 
       expect(r.exitCode).toBe(1); expect(r.err).toContain("no such route here"); expect(r.out).not.toContain("isn't linked");
     } finally { await done(); }
   });
+  // The follow-ups review (R0-C-F1): an APPROVED attempt A, with B linking by the time the wait reads it, printed "Approved." plus B's
+  // linking prompt (B's code, "approve it with rig host approve"). A finishes with A's outcome only, in text and in JSON.
+  it("an approved attempt, read while another is linking: 'Approved.' and never the other attempt's code or prompt", async () => {
+    const mine = "C".repeat(22), other = "D".repeat(22);
+    const done = await home((app) => {
+      app.post("/api/hosts/dial-home", (c) => c.json({ state: "linking" }, 202));
+      app.get("/api/hosts/dial-home", (c) => c.json({ state: "linking", homeUrl: "https://home.example", code: "999999", attempt: other, lastLink: { outcome: "approved", at: "2026-12-07T12:50:00Z", attempt: mine } }));
+    });
+    try {
+      const r = await rig(["dial-home", "https://home.example", "--attempt", mine]);
+      expect(r.exitCode).toBeUndefined();
+      expect(r.out).toContain("Approved."); expect(r.out).not.toContain("999999"); expect(r.out).not.toContain("rig host approve");
+      const j = await rig(["dial-home", "https://home.example", "--attempt", mine, "--json"]);
+      expect(JSON.parse(j.out)).toEqual({ attempt: mine, outcome: "approved", lastLink: { outcome: "approved", at: "2026-12-07T12:50:00Z", attempt: mine } });
+      expect(j.out).not.toContain("999999");
+    } finally { await done(); }
+  });
+
   it("the waiter never shows another attempt's code; this attempt's outcome comes from lastLink", async () => {
     const mine = "A".repeat(22), other = "B".repeat(22);
     const done = await home((app) => {

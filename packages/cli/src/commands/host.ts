@@ -1169,8 +1169,10 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
             if (st.code && st.code !== shownCode && !opts.json) { shownCode = st.code; console.log(say(st)); }
           } else {
             const outcome = st.lastLink?.attempt === opts.attempt.trim() ? st.lastLink.outcome : "unknown";
-            if (opts.json) console.log(JSON.stringify(st));
-            else if (outcome === "approved") console.log(`Approved. ${say(st)}`);
+            // This attempt's outcome only: while another attempt is linking, the daemon's state is THAT attempt's (its code, its prompt), never
+            // rendered as this one's (review of the follow-ups: an approved A printed B's code and invited approving it). JSON too.
+            if (opts.json) console.log(JSON.stringify(st.state === "linking" ? { attempt: opts.attempt.trim(), outcome, lastLink: st.lastLink ?? null } : st));
+            else if (outcome === "approved") console.log(st.state === "linking" ? "Approved. Another link attempt has started on this machine since; check rig host dial-home --status." : `Approved. ${say(st)}`);
             else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."
               : outcome === "expired" ? "The attempt expired before it was approved. Make a new one on the home machine."
               : outcome === "unknown" ? "This link's outcome isn't known. Check rig host dial-home --status before trying again."
