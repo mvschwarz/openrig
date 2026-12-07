@@ -1744,8 +1744,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (decision && !decision.verified) appliedLaunch.reason = codexPolicyWarning(decision.reason);
     // The seat's envelope is not full access, so a policy's full_bypass extras don't follow it.
     // The person's conversation plugin stays out of this seat's process (fresh, fork and resume alike).
-    // An in-place restart keeps what the running Codex loaded and doesn't read its profile file again (as for its add-dirs).
-    const conversationPlugin = await this.conversationPluginOff(home, { cwd: binding.cwd, ...(running ? {} : { profile }) });
+    // An in-place restart reads the same files: it keeps the running `-p` (a profile change is drift it refuses).
+    const conversationPlugin = await this.conversationPluginOff(home, { cwd: binding.cwd, profile });
     warnings.push(...conversationPlugin.notes);
     const postureArg = posture + operationalLaunchArg(this.runtime, memberChoice ? { ...binding, kernelAuthority: false, launchPosture: undefined } : binding)
       + conversationPlugin.arg;

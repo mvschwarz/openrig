@@ -63,6 +63,8 @@ interface WorldOptions {
   runningArgs?: string;
   runningArgv?: string[];
   savedModel?: string | null;
+  /** The seat's saved Codex profile (its spec's codex_config_profile). */
+  savedProfile?: string;
   /** nodes.effort (authored) and nodes.effort_choice (rig seat set-effort). */
   savedEffort?: { authored?: string; choice?: string };
   /** Shell-backed only: the command line of a process between the pane shell and Codex (OpenRig's
@@ -153,6 +155,7 @@ function world(options: WorldOptions = {}) {
     cwd: "/work",
     ...(options.savedModel !== null ? { model: options.savedModel ?? "gpt-5.5" } : {}),
     ...(options.launchWrapper ? { launchWrapper: options.launchWrapper } : {}),
+    ...(options.savedProfile ? { codexConfigProfile: options.savedProfile } : {}),
   });
   if (options.savedEffort?.authored) rigRepo.setNodeEffort(node.id, options.savedEffort.authored);
   if (options.savedEffort?.choice) rigRepo.setNodeEffortChoice(node.id, options.savedEffort.choice);
@@ -2557,6 +2560,16 @@ describe("the conversation plugin override on an in-place restart", () => {
       .service.restartInPlace({ seatRef: SEAT, plan: true }))
       .toMatchObject({ ok: false, code: "settings_drift", detail: { differs: ["config plugins.openrig@openrig-app.enabled"] } });
   });
+
+  it.each([["started before this change", ""], ["launched with the flag", ` -c ${OFF}`]])(
+    "a plugin named only in the seat's profile file: a seat %s restarts in place with the flag", async (_label, flag) => {
+      const dir = home('[plugins."openrig-core@openrig"]\nenabled = true\n');
+      fs.writeFileSync(path.join(dir, "work.config.toml"), NAMED);
+      const w = world({ codexConfigHome: dir, savedProfile: "work", runningArgs: `-m gpt-5.5 -p work -c check_for_update_on_startup=false${flag} resume ${TOKEN}` });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+      expect(w.launches[0]!.command).toContain(`-c '${OFF}'`);
+    });
 
   it("the restart reports what the relaunch can't establish, such as an older Codex", async () => {
     const plan = await world({ codexConfigHome: home(NAMED), codexVersion: "0.150.1", runningArgs: `${BASE} resume ${TOKEN}` })
