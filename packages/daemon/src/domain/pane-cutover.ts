@@ -86,22 +86,24 @@ export async function terminatePaneInPlace(
   // while the pane still holds nothing but that shell.
   const onlyIdleShell = standby ? undefined : occupant?.onlyIdleShell;
   if (onlyIdleShell) {
-    let notOnlyShell = false, sent = false;
+    // `attempted`: a signal's check held, so the adapter went on to send it. Its result can still be a failure that may have
+    // reached the shell, so only a hold before any attempt is "nothing was sent" (as signalChecked's onAttempt, runtime-exit.ts).
+    let notOnlyShell = false, attempted = false;
     const shellSignal = paneSignal(tmux, inputTarget, pin, async (pane) => {
-      if (await onlyIdleShell(pane)) return false;
+      if (await onlyIdleShell(pane)) { attempted = true; return false; }
       notOnlyShell = true;
       return true;
     });
     const retired = await retirePane(tmux, paneId, timing, failures, () => !!pin?.changed || notOnlyShell, async (signal) => {
+      const held = notOnlyShell;
       const result = await shellSignal(signal);
-      if (result.ok) sent = true;
       // The adapter words any held-back signal as a changed terminal; this one was held back for what the pane holds.
-      return result.ok || !notOnlyShell ? result : { ...result, message: "the pane no longer held only its idle shell" };
+      return result.ok || held || !notOnlyShell ? result : { ...result, message: "the pane couldn't be confirmed to hold only its idle shell" };
     });
     if (notOnlyShell) {
-      return sent
-        ? { ok: false, message: `${label} in pane "${paneId}": its shell was sent HUP and didn't exit, and then the pane no longer held only that shell, so KILL wasn't sent.` }
-        : { ok: false, code: "pane_not_empty", message: `${label} in pane "${paneId}" was left alone: the pane no longer holds only its idle shell, so nothing was sent to it.` };
+      return attempted
+        ? { ok: false, message: `${label} in pane "${paneId}": its shell may have been sent HUP and didn't exit, and then the pane couldn't be confirmed to hold only that shell, so KILL wasn't sent.` }
+        : { ok: false, code: "pane_not_empty", message: `${label} in pane "${paneId}" was left alone: it couldn't be confirmed to hold only its idle shell (something runs there, or it couldn't be read), so nothing was sent to it.` };
     }
     if (pin?.changed) return changed();
     if (!retired) return { ok: false, message: `${label} in pane "${paneId}" held only its idle shell, but the shell did not exit after HUP + KILL.${detail()}` };

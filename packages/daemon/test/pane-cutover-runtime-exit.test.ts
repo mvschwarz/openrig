@@ -204,7 +204,24 @@ describe("terminatePaneInPlace for a pane that holds only its idle shell (#888)"
     const { pane, tmux, onlyIdleShell } = idleShellPane(rows);
     const result = await terminatePaneInPlace(tmux, "%1", timing, "Retiree", "%1", { runtime: "claude-code", listProcesses: pane.list, onlyIdleShell });
     expect(result).toEqual({ ok: false, code: "pane_not_empty",
-      message: "Retiree in pane \"%1\" was left alone: the pane no longer holds only its idle shell, so nothing was sent to it." });
+      message: "Retiree in pane \"%1\" was left alone: it couldn't be confirmed to hold only its idle shell (something runs there, or it couldn't be read), so nothing was sent to it." });
     expect(pane.effects).toEqual(["remain-on-exit", "refused root HUP"]);
+  });
+
+  // A HUP whose check held was attempted: its failure can't show that it never reached the shell. So when the KILL after it is
+  // held back, the result is an ordinary failure saying a HUP may have been sent, never "nothing was sent" (pane_not_empty).
+  it("a HUP attempted with an unconfirmed outcome, then a KILL held back, isn't reported as nothing sent", async () => {
+    const { pane, tmux, onlyIdleShell } = idleShellPane();
+    (tmux.signalPaneProcess as ReturnType<typeof vi.fn>).mockImplementation(async (_t: string, signal: string, check?: (pane: string) => Promise<boolean>) => {
+      if (check && await check("%1")) { pane.effects.push(`refused root ${signal}`); return { ok: false, code: "guard_target_changed", message: "held back" }; }
+      // The kill was attempted and failed without confirming it, and a program starts in the shell, which is still there.
+      pane.effects.push(`root ${signal} (unconfirmed)`);
+      pane.rows = [init, bash(210), vim];
+      return { ok: false, code: "unknown", message: "kill: no answer" };
+    });
+    const result = await terminatePaneInPlace(tmux, "%1", timing, "Retiree", "%1", { runtime: "claude-code", listProcesses: pane.list, onlyIdleShell });
+    expect(result).toEqual({ ok: false,
+      message: "Retiree in pane \"%1\": its shell may have been sent HUP and didn't exit, and then the pane couldn't be confirmed to hold only that shell, so KILL wasn't sent." });
+    expect(pane.effects).toEqual(["remain-on-exit", "root HUP (unconfirmed)", "refused root KILL"]);
   });
 });

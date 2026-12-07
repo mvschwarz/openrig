@@ -471,7 +471,7 @@ export class NodeLauncher {
       const onlyIdleShell = emptyShellRecheck ? (target: string) => verifyPaneEmptyShell({ target, tmux: this.tmuxAdapter,
         ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) }) : undefined;
       if (onlyIdleShell && !await onlyIdleShell(pane)) {
-        return { ok: false, code: "pane_not_empty", message: `Pane ${pane} no longer holds only its idle shell, so nothing was stopped.` };
+        return { ok: false, code: "pane_not_empty", message: `Pane ${pane} couldn't be confirmed to hold only its idle shell (something runs there, or it couldn't be read), so nothing was stopped.` };
       }
       const ended = await terminatePaneInPlace(this.tmuxAdapter, pane, this.paneExit, "The seat's process", inputTarget,
         { runtime, ...(terminal !== undefined ? { terminal } : {}), ...(onlyIdleShell ? { onlyIdleShell } : {}) });

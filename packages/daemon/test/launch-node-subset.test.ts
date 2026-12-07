@@ -1009,7 +1009,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
         let held = false;
         const { result, live, adapter } = await relaunch(() => (held ? [{ ...shell, tpgid: 4243 }, agent] : [shell]), "%7", () => { held = true; });
         expect(result.launched).toEqual([expect.objectContaining({ status: "failed", nothingStopped: true,
-          error: expect.stringContaining("no longer holds only its idle shell, so nothing was sent to it") })]);
+          error: expect.stringContaining("couldn't be confirmed to hold only its idle shell (something runs there, or it couldn't be read), so nothing was sent to it") })]);
         expect(sent).toEqual([]);
         expect((tmux as any).respawnPane).not.toHaveBeenCalled();
         expect(adapter.launchHarness).not.toHaveBeenCalled();
@@ -1038,7 +1038,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
         let reads = 0;
         const { result, live, adapter } = await relaunch(() => (++reads <= 2 ? [shell] : [{ ...shell, tpgid: 4243 }, agent]));
         expect(result.launched).toEqual([expect.objectContaining({ status: "failed", nothingStopped: true,
-          error: expect.stringContaining("no longer holds only its idle shell, so nothing was stopped") })]);
+          error: expect.stringContaining("couldn't be confirmed to hold only its idle shell (something runs there, or it couldn't be read), so nothing was stopped") })]);
         expect((tmux as any).signalPaneProcess).not.toHaveBeenCalled();
         expect((tmux as any).setRemainOnExit).not.toHaveBeenCalled();
         expect((tmux as any).respawnPane).not.toHaveBeenCalled();
