@@ -69,10 +69,11 @@ function mockAdapter(runtime = "claude-code"): RuntimeAdapter {
 }
 
 function mockFs(files: Record<string, string>): AgentResolverFsOps {
-  files = Object.fromEntries(Object.entries(files).map(([p, value]) => [nodePath.resolve(p), value]));
+  // Keys are matched by their resolved path, read at each call: tests change `files` after setup.
+  const find = (p: string) => Object.keys(files).find(key => nodePath.resolve(key) === nodePath.resolve(p));
   return {
-    readFile: (p: string) => { const key = nodePath.resolve(p); if (key in files) return files[key]!; throw new Error(`Not found: ${p}`); },
-    exists: (p: string) => nodePath.resolve(p) in files,
+    readFile: (p: string) => { const key = find(p); if (key !== undefined) return files[key]!; throw new Error(`Not found: ${p}`); },
+    exists: (p: string) => find(p) !== undefined,
   };
 }
 

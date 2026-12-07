@@ -114,14 +114,15 @@ export class OpenShellPodmanObserver {
       throw new EnvironmentError("environment_cleanup_unconfirmed", "The selected engine socket now belongs to another host or user than the predecessor's, so the predecessor's cleanup can't be read there; select the predecessor's own provider host and user");
     const endpointChanged = now.socketDevice !== retained.socketDevice || now.socketInode !== retained.socketInode
       || JSON.stringify(now.windowsPipe) !== JSON.stringify(retained.windowsPipe);
-    return { remaining: await this.inventory(retained), endpoint: now, endpointChanged };
+    // Recreation reads the current engine, so the endpoint held to the end of the read is the one observed now.
+    return { remaining: await this.inventory(retained, now), endpoint: now, endpointChanged };
   }
   private retained(binding: EnvironmentBinding, selected?: PodmanCleanupSelection): PodmanCleanupSelection {
     if (!selected || selected.version !== 1 || selected.resourceId !== binding.resource!.id || selected.workspace !== binding.placement.workspace)
       throw new EnvironmentError("environment_cleanup_unconfirmed", "No pre-delete exact local engine inventory is retained");
     return selected;
   }
-  private async inventory(selected: PodmanCleanupSelection): Promise<DependentObservation> {
+  private async inventory(selected: PodmanCleanupSelection, endpoint: EngineEndpoint = selected): Promise<DependentObservation> {
     if (await this.engineFingerprint(selected.socket) !== selected.engineFingerprint)
       throw new EnvironmentError("environment_cleanup_unconfirmed", "The rootless engine identity changed; absence is not established");
     const rows = await this.rows(selected.socket);
@@ -135,7 +136,7 @@ export class OpenShellPodmanObserver {
       || warnings != null && (!Array.isArray(warnings) || warnings.length !== 0))
       throw new EnvironmentError("environment_cleanup_unconfirmed", `Complete local volume inventory is unavailable (HTTP ${observed.status})`);
     const volumes = selected.volumes.some(name => inventory.some(volume => volume.Name === name));
-    this.unchanged(selected);
+    this.unchanged(endpoint);
     return { workload, supervisor, volumes };
   }
 }
