@@ -76,6 +76,30 @@ describe("rig host dial-home --status", () => {
   });
 });
 
+// The door PR's F1: --status says when the home's sign-in door refused the pass or redirected, instead of a plain "waiting".
+describe("rig host dial-home --status: why it's waiting", () => {
+  it.each([
+    ["door", "the home's sign-in door refused this machine's pass"],
+    ["redirect", "the home's address answered with a redirect"],
+    [undefined, "waiting for the home machine"],
+  ])("reason %s", async (reason, words) => {
+    const app = new Hono();
+    app.get("/api/hosts/dial-home", (c) => c.json({ state: "waiting", homeUrl: "https://home.example", hostId: "mini", nextDialAt: "2026-12-07T13:00:00Z", failures: 2, ...(reason ? { reason } : {}) }));
+    const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
+    if (!server.listening) await new Promise<void>((r) => server.once("listening", r));
+    const saved = process.env.OPENRIG_URL;
+    try {
+      process.env.OPENRIG_URL = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      const r = await rig(["dial-home", "--status"]);
+      expect(r.out).toContain(words); expect(r.out).toContain("next try 2026-12-07T13:00:00Z");
+      if (reason) expect(r.out).not.toContain("waiting for the home machine");
+    } finally {
+      if (saved === undefined) delete process.env.OPENRIG_URL; else process.env.OPENRIG_URL = saved;
+      server.closeAllConnections(); await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+});
+
 // The pairing CLI's undo takes only its own bytes, and its marker names the bytes it WROTE (#4499 follow-ups).
 describe("rig host pair's own-bytes rules", () => {
   let dir: string;

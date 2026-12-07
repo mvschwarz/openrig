@@ -21,7 +21,7 @@
 
 import { Command } from "commander";
 import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigUrl } from "../openrig-compat.js";
@@ -1116,6 +1116,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--attempt <id>", "The link attempt's ID, made on the home machine (single use, 10 minutes)")
     .option("--status", "Show this machine's link to its home machine")
     .option("--remove", "Stop dialing and forget the home machine (the home machine forgets this machine separately)")
+    .option("--headers-file <path>", "A home behind a sign-in door: a private file of 'Name: value' lines (the door's pass) sent on every dial; this daemon reads it each time, so a renewed pass is used")
     .addHelpText("after", `
 The home machine is the other OpenRig machine this one links to. Its daemon must have reverse-channel support enabled (OPENRIG_REVERSE_CHANNEL=1).
 
@@ -1123,18 +1124,24 @@ On the home daemon, create an attempt with POST /api/hosts/reverse-attempts and 
 
 The response gives the attempt ID. When OPENRIG_REVERSE_DIAL_URL is configured on the home daemon, it also gives dialUrl and the complete command. Otherwise, use the home's reachable HTTP(S) address.
 
+If the home machine requires sign-in (a sign-in door in front of its daemon), add --headers-file <path> with the door's pass, the same file format as a host's headers_file. This daemon reads it for every dial.
+
 Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.`)
     .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN)")
     .option("--json", "JSON output")
-    .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean }) => {
+    .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean; headersFile?: string }) => {
       type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
-        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number; attempt?: string };
+        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number; reason?: string; attempt?: string };
       const client = new DaemonClient();
       const say = (st: State): string => {
         switch (st.state) {
           case "connected": return `Linked to ${st.homeUrl} as '${st.hostId}': connected since ${st.since}.${typeof st.bufferedBytes !== "number" ? "" : st.bufferedBytes > 0 ? ` ${st.bufferedBytes} bytes are waiting to be sent.` : " Nothing is waiting to be sent."}`;
           case "connecting": return `Linked to ${st.homeUrl} as '${st.hostId}': connecting.`;
-          case "waiting": return `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
+          case "waiting": return st.reason === "door"
+            ? `Linked to ${st.homeUrl} as '${st.hostId}': the home's sign-in door refused this machine's pass (next try ${st.nextDialAt}). If the pass expired, put a new one in the headers file; it's read again at the next dial.`
+            : st.reason === "redirect"
+              ? `Linked to ${st.homeUrl} as '${st.hostId}': the home's address answered with a redirect, as a sign-in door does without a pass it takes (next try ${st.nextDialAt}). Check the headers file and the address.`
+              : `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
           case "refused": return `The home machine (${st.homeUrl}) refused this machine's last dial (HTTP 401). If this machine was forgotten there or its operator token changed, link it again with a new attempt made on the home machine.`;
           case "no-token": return `Linked to ${st.homeUrl}, but not dialing: this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so it has no grant to present.`;
           case "linking": return st.code ? `Waiting for approval on this machine: if the home machine shows code ${st.code}, approve it with rig host approve ${st.code}.` : `Connecting to ${st.homeUrl}…`;
@@ -1156,8 +1163,11 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
           return;
         }
         if (!opts.attempt) { console.error("Give the link attempt's ID from the home machine: rig host dial-home <address> --attempt <id>"); process.exitCode = 1; return; }
+        const headersFile = opts.headersFile !== undefined ? opts.headersFile.trim() : undefined;
+        if (headersFile !== undefined && (!headersFile || !isAbsolute(headersFile))) { console.error(`--headers-file needs an absolute path (got '${opts.headersFile}')`); process.exitCode = 1; return; }
+        if (headersFile && headersFileOpenToOthers(headersFile)) console.error(`warning: ${headersFile} can be read by other users of this machine (chmod 600 ${headersFile})`);
         // The attempt identifies this link; client and daemon clocks need not agree.
-        const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim() }, { headers: operatorAuthHeaders(opts.bearer) });
+        const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim(), ...(headersFile ? { headersFile } : {}) }, { headers: operatorAuthHeaders(opts.bearer) });
         if (started.status === 401) { console.error("Operator authentication failed (HTTP 401). Use this daemon's operator bearer token via OPENRIG_AUTH_BEARER_TOKEN or --bearer <token>."); process.exitCode = 1; return; }
         if (started.status !== 202) { console.error(started.data?.message ?? started.data?.error ?? `HTTP ${started.status}`); process.exitCode = 1; return; }
         // Follow it to its end: the person approves the code on this machine; the attempt expires after 10 minutes.

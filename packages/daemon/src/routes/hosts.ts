@@ -769,10 +769,12 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
   router.post("/dial-home", async (c) => {
     const d = opts?.homeDialer;
     if (!d) return c.json({ error: "dial_home_unavailable" }, 503);
-    const b = (await c.req.json().catch(() => ({}))) as { homeUrl?: unknown; attempt?: unknown };
+    const b = (await c.req.json().catch(() => ({}))) as { homeUrl?: unknown; attempt?: unknown; headersFile?: unknown };
     const homeUrl = typeof b.homeUrl === "string" ? b.homeUrl.trim() : "", attempt = typeof b.attempt === "string" ? b.attempt.trim() : "";
+    // A home behind a sign-in door: the private file holding the door's pass (a path only; the daemon reads it for each dial).
+    if (b.headersFile !== undefined && typeof b.headersFile !== "string") return c.json({ error: "bad_link", message: "headersFile must be a path" }, 400);
     let linking: Promise<unknown>;
-    try { linking = d.link(homeUrl, attempt); } catch (e) { return c.json({ error: "bad_link", message: (e as Error).message }, 400); }
+    try { linking = d.link(homeUrl, attempt, typeof b.headersFile === "string" ? { headersFile: b.headersFile.trim() } : {}); } catch (e) { return c.json({ error: "bad_link", message: (e as Error).message }, 400); }
     linking.catch(() => { /* its outcome is in the status */ });
     await new Promise((r) => setTimeout(r, 50));
     return c.json(d.status(), 202);
