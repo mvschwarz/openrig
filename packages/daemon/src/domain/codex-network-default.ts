@@ -102,7 +102,9 @@ export async function codexNetworkDefaultArg(
   try {
     result = guidance ? await read(cwd, codexHome, guidance) : codexHome ? await read(cwd, codexHome) : await read(cwd);
   } catch (error) {
-    result = { ...no(`the reader failed: ${firstLine(error)}`), elapsedMs: 0 };
+    const reason = `the reader failed: ${firstLine(error)}`;
+    result = { ...no(reason), elapsedMs: 0 };
+    if (guidance) guidance.configuration = { reason };
   }
   console.log(`[openrig] codex network default for ${session}: ${result.apply ? "applied" : `not applied (${result.reason})`}, ${result.elapsedMs} ms`);
   return result.apply ? ` -c ${shellQuote(CODEX_NETWORK_DEFAULT_OVERRIDE)}` : "";
@@ -138,8 +140,25 @@ export function codexNetworkDefaultReader(options: CodexNetworkReaderOptions = {
 export type CodexConfigurationRead = { ok: true; configRead: unknown; requirementsRead: unknown } | { ok: false; reason: string };
 const unread = (reason: string): CodexConfigurationRead => ({ ok: false, reason });
 
+/** A launch that wrote project guidance can reuse any existing response or read it once here. */
+export async function readCodexGuidanceIfNeeded(
+  guidance: CodexGuidanceObservation | undefined,
+  options: CodexNetworkReaderOptions & { cwd: string },
+): Promise<void> {
+  if (!guidance?.written || guidance.configuration) return;
+  try {
+    const read = await readCodexConfiguration({ ...options, configurationOnly: true,
+      args: ["-c", "features.plugins=false", "-c", "features.apps=false"] });
+    guidance.configuration = read.ok ? codexGuidanceSettings(read.configRead) : { reason: read.reason };
+  } catch (error) {
+    guidance.configuration = { reason: `the reader failed: ${firstLine(error)}` };
+  }
+}
+
 /** One native config read with the caller's launch overrides. No thread, turn or persistent server. */
-export async function readCodexConfiguration(options: CodexNetworkReaderOptions & { cwd: string; args: readonly string[] }): Promise<CodexConfigurationRead> {
+export async function readCodexConfiguration(options: CodexNetworkReaderOptions & {
+  cwd: string; args: readonly string[]; configurationOnly?: boolean;
+}): Promise<CodexConfigurationRead> {
   const deadlineMs = options.deadlineMs ?? CODEX_NETWORK_READER_DEADLINE_MS;
   const graceMs = options.graceMs ?? 500;
   const maxOutputBytes = options.maxOutputBytes ?? 4 * 1024 * 1024;
@@ -159,12 +178,12 @@ export async function readCodexConfiguration(options: CodexNetworkReaderOptions 
   } catch (error) {
     return unread(`codex app-server could not start: ${firstLine(error)}`);
   }
-  const decision = await converse(child, cwd, deadlineMs, maxOutputBytes);
+  const decision = await converse(child, cwd, deadlineMs, maxOutputBytes, options.configurationOnly ?? false);
   await stopGroup(child, graceMs);
   return decision;
 }
 
-function converse(child: ReturnType<typeof spawn>, cwd: string, deadlineMs: number, maxOutputBytes: number): Promise<CodexConfigurationRead> {
+function converse(child: ReturnType<typeof spawn>, cwd: string, deadlineMs: number, maxOutputBytes: number, configurationOnly: boolean): Promise<CodexConfigurationRead> {
   return new Promise((resolve) => {
     const answers = new Map<number, Record<string, unknown>>();
     let buffered = "";
@@ -200,12 +219,12 @@ function converse(child: ReturnType<typeof spawn>, cwd: string, deadlineMs: numb
         if (message.error !== undefined) return finish(unread(`codex app-server returned an error for request ${message.id}`));
         if (message.id === 1) {
           send({ method: "initialized", params: {} });
-          send({ id: 2, method: "config/read", params: { includeLayers: true, cwd } });
-          send({ id: 3, method: "configRequirements/read", params: {} });
+          send({ id: 2, method: "config/read", params: { includeLayers: !configurationOnly, cwd } });
+          if (!configurationOnly) send({ id: 3, method: "configRequirements/read", params: {} });
           continue;
         }
         answers.set(message.id, message);
-        if (answers.has(2) && answers.has(3)) {
+        if (answers.has(2) && (configurationOnly || answers.has(3))) {
           return finish({ ok: true, configRead: answers.get(2)?.result, requirementsRead: answers.get(3)?.result });
         }
       }

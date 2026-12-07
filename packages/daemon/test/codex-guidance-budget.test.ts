@@ -89,5 +89,11 @@ describe("a Codex launch's project guidance budget", () => {
     expect(warning).toContain(target);
     expect(warning).toContain("default 32 KiB");
     expect(warning).toContain("launch wrapper");
+    expect(warning).toContain("the written file plus 32745 bytes of earlier project instructions under default discovery");
+  });
+
+  it("names the file alone when its measured size exceeds the default", () => {
+    recordCodexGuidanceWrite(observation, target, 32 * 1024 + 1);
+    expect(codexGuidanceWarning(observation)).toContain("the written file alone exceeds Codex's default 32 KiB limit");
   });
 });

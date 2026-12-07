@@ -230,7 +230,11 @@ export async function verifyCodexFilesystemPolicy(request: {
     if (request.guidance) request.guidance.configuration = read.ok ? codexGuidanceSettings(read.configRead) : { reason: read.reason };
     if (!read.ok) return unknown(read.reason);
     return decideCodexFilesystemPolicy({ permissions: request.permissions, configRead: read.configRead, requirementsRead: read.requirementsRead });
-  } catch { return unknown("Native Codex configuration reader failed"); }
+  } catch {
+    const reason = "Native Codex configuration reader failed";
+    if (request.guidance) request.guidance.configuration = { reason };
+    return unknown(reason);
+  }
 }
 
 export type CodexFilesystemVerifier = typeof verifyCodexFilesystemPolicy;

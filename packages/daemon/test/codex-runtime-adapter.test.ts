@@ -3245,7 +3245,7 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     } finally { read.mockRestore(); }
   });
 
-  it.each(["floor", "full_bypass", "profile"] as const)("uses only existing launch configuration reads (%s)", async mode => {
+  it.each(["floor", "profile"] as const)("reuses the existing read or reports its limits (%s)", async mode => {
     const written = { path: "/project/AGENTS.md", bytes: 40_000 };
     const codexGuidance: CodexGuidanceObservation = { written };
     const effective = codexGuidanceSettings({ config: { project_doc_max_bytes: 65_536 } });
@@ -3255,12 +3255,54 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     });
     const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs(), sleep: async () => {}, readNetworkDefault,
       verifyProfilePreflight: async profile => ({ ok: true, profile }) });
-    const binding = { ...makeBinding(), codexGuidance, launchPosture: mode === "full_bypass" ? "full_bypass" as const : "floor" as const,
+    const binding = { ...makeBinding(), codexGuidance, launchPosture: "floor" as const,
       ...(mode === "profile" ? { codexConfigProfile: "work" } : {}) };
     expect((await adapter.launchHarness(binding, { name: "dev-review@test-rig" })).ok).toBe(true);
     expect(readNetworkDefault).toHaveBeenCalledTimes(mode === "floor" ? 1 : 0);
-    expect(codexGuidance.configuration).toEqual(mode === "floor" ? effective
-      : mode === "profile" ? { reason: "the launch selects Codex profile work" } : undefined);
+    expect(codexGuidance.configuration).toEqual(mode === "floor" ? effective : { reason: "the launch selects Codex profile work" });
+  });
+
+  it.each([
+    { path: "launch", fails: false }, { path: "launch", fails: true },
+    { path: "restore", fails: false }, { path: "restore", fails: true },
+  ])("requests configuration once before $path when no reader was used (error: $fails)", async ({ path, fails }) => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "or-guidance-read-"));
+    const received = nodePath.join(root, "requests.log");
+    try {
+      fs.writeFileSync(nodePath.join(root, "codex"), `#!/usr/bin/env node
+const { createInterface } = require('node:readline');
+const { appendFileSync } = require('node:fs');
+createInterface({ input: process.stdin }).on('line', line => {
+  const request = JSON.parse(line);
+  appendFileSync(${JSON.stringify(received)}, request.method + '\\n');
+  if (request.method === 'initialize') return console.log(JSON.stringify({ id: request.id, result: {} }));
+  if (request.method !== 'config/read') return;
+  console.log(JSON.stringify(${fails ? "{ id: request.id, error: { code: -32603 } }"
+    : "{ id: request.id, result: { config: { project_doc_max_bytes: 65536 } } }"}));
+});
+`, { mode: 0o700 });
+      const codexGuidance: CodexGuidanceObservation = { written: { path: nodePath.join(root, "AGENTS.md"), bytes: 40_000 } };
+      const sendText = vi.fn(async () => {
+        expect(fs.readFileSync(received, "utf8")).toBe("initialize\ninitialized\nconfig/read\n");
+        return { ok: true as const };
+      });
+      const tmux = mockTmux({ sendText });
+      const options = { sleep: async () => {}, launchPath: `${root}:${process.env.PATH}`, codexHome: root };
+      const name = "dev-review@test-rig";
+      const launchPosture = "full_bypass";
+      if (path === "launch") {
+        const adapter = new CodexRuntimeAdapter({ ...options, tmux, fsOps: mockFs() });
+        const binding = { ...makeBinding(root), codexGuidance, launchPosture } as const;
+        expect((await adapter.launchHarness(binding, { name })).ok).toBe(true);
+      } else {
+        const adapter = new CodexResumeAdapter(tmux, { ...options, maxWaitMs: 0 });
+        await adapter.resume(name, "codex_id", "thread-A", root, undefined, launchPosture, undefined, undefined,
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, codexGuidance);
+      }
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(codexGuidance.configuration).toEqual(fails ? { reason: "codex app-server returned an error for request 2" }
+        : codexGuidanceSettings({ config: { project_doc_max_bytes: 65_536 } }));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
   it("checks an existing block refreshed during launch-instruction delivery, and skips a queued-only block", async () => {

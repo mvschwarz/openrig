@@ -66,25 +66,25 @@ export function recordCodexGuidanceWrite(observation: CodexGuidanceObservation |
   if (observation && bytes !== undefined) observation.written = { path: resolve(path), bytes };
 }
 
-/** One warning for the final file written in a launch, using only configuration the launch already read. */
+/** One warning for the final file written in a launch, using the launch's configuration observation. */
 export function codexGuidanceWarning({ written, configuration }: CodexGuidanceObservation): string | undefined {
   if (!written) return;
   const { path, bytes } = written;
   const size = `${path} is ${bytes} bytes.`;
   const cwd = dirname(path);
-  let approximateBytes = bytes;
-  const unverified = (reason: string) => approximateBytes > DEFAULT_PROJECT_DOC_BYTES
-    ? `${size} OpenRig could not verify the effective Codex project guidance budget (${reason}). The observed ${approximateBytes}-byte project guidance exceeds Codex's default 32 KiB limit.`
-    : undefined;
-
-  if (!configuration || "reason" in configuration) {
+  const unverified = (reason: string) => {
+    const prefix = `${size} OpenRig could not check the effective Codex project guidance budget (${reason})`;
+    if (bytes > DEFAULT_PROJECT_DOC_BYTES) return `${prefix}, but the written file alone exceeds Codex's default 32 KiB limit.`;
     try {
       const defaultFiles = selectedInstructions(cwd, { limit: DEFAULT_PROJECT_DOC_BYTES, fallbacks: [], rootMarkers: [".git"] });
-      const earlier = defaultFiles.filter(file => dirname(file.path) !== cwd);
-      approximateBytes += earlier.reduce((sum, file) => sum + file.bytes, 0);
+      const earlierBytes = defaultFiles.filter(file => dirname(file.path) !== cwd).reduce((sum, file) => sum + file.bytes, 0);
+      if (bytes + earlierBytes > DEFAULT_PROJECT_DOC_BYTES) {
+        return `${prefix}, but the written file plus ${earlierBytes} bytes of earlier project instructions under default discovery exceeds Codex's default 32 KiB limit.`;
+      }
     } catch { /* Only the bytes OpenRig wrote are established. */ }
-    return unverified(configuration?.reason ?? "this launch did not read the effective Codex configuration");
-  }
+    return undefined;
+  };
+  if (!configuration || "reason" in configuration) return unverified(configuration?.reason ?? "this launch did not read the effective Codex configuration");
 
   const { settings } = configuration;
   if (settings.limit === 0) return `${size} Codex loads no project instructions because project_doc_max_bytes is 0.`;
