@@ -2404,6 +2404,76 @@ describe("cross-host source close records the sender's provenance", () => {
           expect(remoteRowCount(remote)).toBe(1);
         });
 
+        // Two accepted ids that differ only in an unpaired surrogate are two receivers, though both encode as U+FFFD in UTF-8.
+        describe("learned ids that UTF-8 can't tell apart", () => {
+          const learn = (hostId: string) => { learnedBindings = { version: 1, bindings: { "vps-b": { hostId, observedUrl: "http://vps-b:7433" } } }; };
+          it("an eligible binding changed from one unpaired surrogate to another is another receiver: the retry is forwarded", async () => {
+            learn("\uD800");
+            const { remote, origin, forwards } = await partialOnce({ oldTarget: true, registry: renamable() });
+            expect(records(origin)).toEqual([expect.objectContaining({ receiver: expect.stringMatching(/^selfhash:[0-9a-f]{64}$/) })]);
+            const sent = forwards();
+            learn("\uD801");
+            await handoff(origin, { ...MINE, body: "carried again" });
+            expect(forwards()).toBe(sent + 1);
+            expect(remoteRowCount(remote)).toBe(2);
+          });
+
+          it("the same unpaired surrogate again is the same receiver: the retry is the recorded partial, nothing is forwarded", async () => {
+            learn("\uD800");
+            const { remote, origin, forwards, first } = await partialOnce({ oldTarget: true, registry: renamable() });
+            const sent = forwards();
+            const res = await handoff(origin, { ...MINE, body: "carried again" });
+            expect(res.status).toBe(409);
+            expect(await res.json()).toMatchObject({ error: "cross_host_handoff_partial", successor: first.successor });
+            expect(forwards()).toBe(sent);
+            expect(remoteRowCount(remote)).toBe(1);
+          });
+
+          it("an unpaired surrogate and the replacement character it encodes as are two receivers", async () => {
+            learn("\uD800");
+            const { origin, forwards } = await partialOnce({ oldTarget: true, registry: renamable() });
+            const sent = forwards();
+            learn("\uFFFD");
+            await handoff(origin, { ...MINE, body: "carried again" });
+            expect(forwards()).toBe(sent + 1);
+          });
+
+          it("an id with an unpaired surrogate is not the receiver of a well-formed id whose UTF-8 bytes equal its UTF-16 bytes", async () => {
+            // "\uD800\u0080" as UTF-16 code units is the bytes 00 D8 80 00, which is also the UTF-8 form of "\u0000\u0600\u0000".
+            learn("\uD800\u0080");
+            const { origin, forwards } = await partialOnce({ oldTarget: true, registry: renamable() });
+            const sent = forwards();
+            learn("\u0000\u0600\u0000");
+            await handoff(origin, { ...MINE, body: "carried again" });
+            expect(forwards()).toBe(sent + 1);
+          });
+
+          it("a record an earlier version kept for an unpaired surrogate, whose digest was of U+FFFD, does not credit a well-formed id with U+FFFD", async () => {
+            learn("\uFFFD");
+            const { remote, origin, forwards } = await partialOnce({ oldTarget: true, registry: renamable() });
+            const old = recordTransitions(origin)[0]!;
+            const [kept] = records(origin);
+            // The earlier writer's digest for either "\uD800" or "\uFFFD" is not what this one writes now.
+            const earlier = `selfhash:${createHash("sha256").update(Buffer.from("\uD800", "utf8")).digest("hex")}`;
+            expect(kept!.receiver).not.toBe(earlier);
+            origin.db.prepare("UPDATE queue_transitions SET transition_note = ? WHERE transition_id = ?").run(noteFor({ successor: kept!.successor, receiver: earlier }), old.transitionId);
+            const sent = forwards();
+            await handoff(origin, { ...MINE, body: "carried again" });
+            expect(forwards()).toBe(sent + 1);
+            expect(remoteRowCount(remote)).toBe(2);
+          });
+
+          it("an id with a valid surrogate pair keeps the digest of its UTF-8 bytes, so a record already kept still matches", async () => {
+            const astral = "host \u{1F600}";
+            learn(astral);
+            const { origin, forwards } = await partialOnce({ oldTarget: true, registry: renamable() });
+            expect(records(origin)).toEqual([expect.objectContaining({ receiver: `selfhash:${createHash("sha256").update(Buffer.from(astral, "utf8")).digest("hex")}` })]);
+            const sent = forwards();
+            await handoff(origin, { ...MINE, body: "carried again" });
+            expect(forwards()).toBe(sent);
+          });
+        });
+
         it("a plain declared id that spells another id's digest is another receiver: the retry is forwarded", async () => {
           const longId = "x".repeat(201);
           const registry = renamable(longId);

@@ -736,8 +736,14 @@ export function queueRoutes(): Hono {
     // A receiver's own id the record's form can't hold (a declared id over 200 characters, which the registry allows, or a learned id over 200
     // characters or with another character) is kept as `selfhash:` and one digest of the whole id: a kind of its own, so it never equals a
     // `self:` id, whatever that id's text. Two records still compare equal exactly when their ids are, and the registry gets no new limit (#4419).
+    // The digest is of the id's UTF-8 bytes, as before, for any id whose UTF-8 form says exactly which id it is. A string with an unpaired
+    // surrogate has none (each one encodes as U+FFFD), so such an id, and an id with a U+FFFD in it, which an earlier digest of an unpaired
+    // surrogate can equal, is hashed as its UTF-16 code units behind a 0xFF byte, which no UTF-8 text begins with. A record an earlier version
+    // kept for one of those ids no longer matches, so its handoff is forwarded once more instead of crediting an id it may not have reached.
+    const idBytes = (id: string): string | Buffer => (Buffer.from(id, "utf8").toString("utf8") === id && !id.includes("\uFFFD") ? id
+      : Buffer.concat([Buffer.from([0xff]), Buffer.from(id, "utf16le")]));
     const selfIdentity = (id: string | undefined): string => (id === undefined || id === "" ? ""
-      : identity("self", id) || `selfhash:${createHash("sha256").update(id).digest("hex")}`);
+      : identity("self", id) || `selfhash:${createHash("sha256").update(idBytes(id)).digest("hex")}`);
     return (token) => {
       // This daemon's own id names this daemon, before any registry entry: a handoff to it is delivered in-process, and an entry that
       // happens to carry the same name or declare another id is not who answers.
