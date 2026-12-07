@@ -47,7 +47,8 @@ process.stdin.on("end", () => {
       // settings files and guesses no runtime default.
       configured_budget_tokens: configuredBudgetTokens(contextWindow.context_window_size),
       session_id: raw.session_id ?? null,
-      session_name: raw.session_name ?? null,
+      // Managed samples belong to the seat; Claude's session_name is a conversation title.
+      session_name: process.env.OPENRIG_SESSION_NAME || (raw.session_name ?? null),
       occupant_generation: process.env.OPENRIG_OCCUPANT_GENERATION || process.env.RIGGED_OCCUPANT_GENERATION || null,
       transcript_path: raw.transcript_path ?? null,
       // Claude's own client-side cost estimate for this session (cumulative; not an invoice).
@@ -75,7 +76,7 @@ process.stdin.on("end", () => {
       }
       const rateLimits = normalizeRateLimits(raw.rate_limits);
       const providerUsage = {
-        seatSession: raw.session_name || raw.session_id,
+        seatSession: process.env.OPENRIG_SESSION_NAME || raw.session_name || raw.session_id,
         asOf: new Date().toISOString(),
         ...(rateLimits ? { accountKind: "subscription", rateLimits } : {}),
       };
@@ -116,7 +117,7 @@ function resolveOutputPath(target, raw) {
     return target;
   }
 
-  const sessionKey = raw.session_name || raw.session_id;
+  const sessionKey = process.env.OPENRIG_SESSION_NAME || raw.session_name || raw.session_id;
   if (!sessionKey) {
     return null;
   }

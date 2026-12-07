@@ -10,12 +10,10 @@ import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { RUNNER_PERMIT_TAG } from "../src/domain/runner-permissions.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function setup() {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   const streamStore = new StreamStore(db, bus);
   const queueRepo = new QueueRepository(db, bus);

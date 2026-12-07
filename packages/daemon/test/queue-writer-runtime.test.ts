@@ -1,10 +1,7 @@
 import { serve } from "@hono/node-server";
-import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { expect, it, vi } from "vitest";
 import { DaemonClient } from "../../cli/src/client.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -14,10 +11,10 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { IDENTITY_PROVENANCE_HEADER, RELAY_HEADER } from "../src/routes/require-sender-identity.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 it("records the managed CLI writer through a runtime switch, retirement and queue archiving", async () => {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const rigs = new RigRepository(db);
   const sessions = new SessionRegistry(db);
   const events = new EventBus(db);

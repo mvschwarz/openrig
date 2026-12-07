@@ -251,13 +251,17 @@ export class WorkflowValidator {
     // edges separately before applying the routing-loop exception.
     if (spec.steps.length > 0 && spec.steps.every((s) => s.id)) {
       const stepById = new Map(spec.steps.map((s) => [s.id, s]));
+      const dependents = new Map<string, string[]>();
+      for (const step of spec.steps) {
+        for (const id of new Set(step.depends_on)) {
+          const list = dependents.get(id);
+          if (list) list.push(step.id);
+          else dependents.set(id, [step.id]);
+        }
+      }
       const successorsOf = (step: WorkflowStepSpec): string[] => {
-        const out: string[] = [];
-        if (dependencyGraph) {
-          for (const candidate of spec.steps) {
-            if ((candidate.depends_on ?? []).includes(step.id)) out.push(candidate.id);
-          }
-        } else {
+        const out = [...(dependents.get(step.id) ?? [])];
+        if (!dependencyGraph) {
           const structural = resolveNextStep(spec, step);
           if (structural) out.push(structural.id);
         }

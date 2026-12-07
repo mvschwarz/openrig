@@ -16,7 +16,6 @@ import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -28,14 +27,10 @@ import type { NodeBinding, ResolvedStartupFile, RuntimeAdapter } from "../src/do
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
-import {
-  cleanSeatSkills, claudeSeatSkillsNote, ensureSeatSkillPlugin, insideSeatStorage, recordSeatSkillWrite, rehydrateSeatSkills, seatSkillLocation,
-  seatSkillPaths, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillPaths,
-} from "../src/domain/seat-skill-storage.js";
-import {
-  applySeatSkills, inspectSeatSkills, recoverSeatSkillAttempts, type SeatRef, type SeatSkillSender,
-} from "../src/domain/seat-skill-apply.js";
+import { cleanSeatSkills, claudeSeatSkillsNote, ensureSeatSkillPlugin, insideSeatStorage, recordSeatSkillWrite, rehydrateSeatSkills, seatSkillLocation, seatSkillPaths, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { applySeatSkills, inspectSeatSkills, recoverSeatSkillAttempts, type SeatRef, type SeatSkillSender } from "../src/domain/seat-skill-apply.js";
 import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-catalog.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const roots: string[] = [];
 // Exercise native directory reparse-point boundaries without requiring the
@@ -447,6 +442,107 @@ describe("F6: a Codex seat's first catalog lists every skill written before laun
     } finally { db.close(); }
   });
 
+  it("names a startup skill its catalog couldn't index in the launch's warnings, with the parser's reason, and still launches", async () => {
+    const db = createFullTestDb();
+    try {
+      const rigRepo = new RigRepository(db);
+      const sessionRegistry = new SessionRegistry(db);
+      const rig = rigRepo.createRig("own-catalog-rejected");
+      const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex" });
+      const session = sessionRegistry.registerSession(node.id, "dev-impl@own-catalog-rejected");
+      const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "codex" });
+      writeSeatSkillCatalog(paths);
+      const src = join(scratch("seat-own-startup-rejected-"), "tour-guide", "SKILL.md");
+      mkdirSync(dirname(src), { recursive: true });
+      writeFileSync(src, "---\nname: tour-guide\ndescription: folders with tour: true\n---\n\nbody\n");
+      const real = new CodexRuntimeAdapter({ tmux: {} as never, fsOps: realFs as never });
+      const sentCatalogs: string[] = [];
+      const adapter = {
+        runtime: "codex", listInstalled: async () => [], checkReady: async () => ({ ready: true }), launchHarness: async () => ({ ok: true }),
+        project: async () => ({ projected: [], skipped: [], failed: [] }),
+        deliverStartup: async (files: ResolvedStartupFile[], b: NodeBinding) => {
+          for (const f of files.filter((f) => f.deliveryHint === "send_text")) sentCatalogs.push(readFileSync(f.absolutePath, "utf8"));
+          return real.deliverStartup(files.filter((f) => f.deliveryHint !== "send_text"), b);
+        },
+      } as unknown as RuntimeAdapter;
+      const result = await new StartupOrchestrator({ db, sessionRegistry, eventBus: new EventBus(db), tmuxAdapter: {} as TmuxAdapter, sleep: async () => {} }).startNode({
+        rigId: rig.id, nodeId: node.id, sessionId: session.id, binding: binding(scratch("seat-own-project-rejected-")), adapter,
+        plan: { runtime: "codex", cwd: ".", entries: [], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] } as never,
+        resolvedStartupFiles: [
+          { path: "skills/tour-guide/SKILL.md", absolutePath: src, ownerRoot: dirname(dirname(src)), deliveryHint: "skill_install", required: false, appliesOn: ["fresh_start"] },
+          { path: "openrig-seat-skills.md", absolutePath: paths.catalogPath, ownerRoot: paths.root, deliveryHint: "send_text", required: false, appliesOn: ["fresh_start"] },
+        ],
+        startupActions: [], isRestore: false, skipHarnessLaunch: true,
+      });
+      expect(result.ok).toBe(true);
+      const installed = join(paths.skillsRoot, "tour-guide", "SKILL.md");
+      expect(readFileSync(installed, "utf8")).toContain("folders with tour: true");
+      expect(sentCatalogs[0]).not.toContain("tour-guide");
+      expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining(`seat_skill_not_indexed: ${installed}: frontmatter YAML parse error: `)]));
+    } finally { db.close(); }
+  });
+
+  it("says whether startup's own catalog write ran (#4475 r2): yes on a start, no when projection fails first", async () => {
+    const db = createFullTestDb();
+    try {
+      const rigRepo = new RigRepository(db);
+      const sessionRegistry = new SessionRegistry(db);
+      const rig = rigRepo.createRig("own-catalog-scanned");
+      const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex" });
+      const session = sessionRegistry.registerSession(node.id, "dev-impl@own-catalog-scanned");
+      const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "codex" });
+      writeSeatSkillCatalog(paths);
+      const start = (failProjection: boolean) => new StartupOrchestrator({ db, sessionRegistry, eventBus: new EventBus(db), tmuxAdapter: {} as TmuxAdapter, sleep: async () => {} }).startNode({
+        rigId: rig.id, nodeId: node.id, sessionId: session.id, binding: binding(scratch("seat-own-project-scanned-")),
+        adapter: {
+          runtime: "codex", listInstalled: async () => [], checkReady: async () => ({ ready: true }), launchHarness: async () => ({ ok: true }),
+          project: async () => ({ projected: [], skipped: [], failed: failProjection ? [{ effectiveId: "x", error: "disk full" }] : [] }),
+          deliverStartup: async () => ({ delivered: 0, failed: [] }),
+        } as unknown as RuntimeAdapter,
+        plan: { runtime: "codex", cwd: ".", entries: [], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] } as never,
+        resolvedStartupFiles: [], startupActions: [], isRestore: false, skipHarnessLaunch: true,
+      });
+      const ran = await start(false);
+      expect(ran.ok).toBe(true);
+      expect(ran.seatCatalogScanned).toBe(true);
+      const failed = await start(true);
+      expect(failed.ok).toBe(false);
+      expect(failed.seatCatalogScanned).toBeUndefined();
+    } finally { db.close(); }
+  });
+
+  it.skipIf(process.getuid?.() === 0)("says startup's own catalog scan didn't run when its catalog write throws, so the early notes stand (#4475)", async () => {
+    const db = createFullTestDb();
+    let readOnly: string | undefined;
+    try {
+      const rigRepo = new RigRepository(db);
+      const sessionRegistry = new SessionRegistry(db);
+      const rig = rigRepo.createRig("own-catalog-throws");
+      const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex" });
+      const session = sessionRegistry.registerSession(node.id, "dev-impl@own-catalog-throws");
+      const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "codex" });
+      writeSeatSkillCatalog(paths);
+      // The catalog's folder can't take the new file: the write throws after the scan, as a full disk would.
+      readOnly = dirname(paths.catalogPath);
+      chmodSync(readOnly, 0o555);
+      const result = await new StartupOrchestrator({ db, sessionRegistry, eventBus: new EventBus(db), tmuxAdapter: {} as TmuxAdapter, sleep: async () => {} }).startNode({
+        rigId: rig.id, nodeId: node.id, sessionId: session.id, binding: binding(scratch("seat-own-project-throws-")),
+        adapter: {
+          runtime: "codex", listInstalled: async () => [], checkReady: async () => ({ ready: true }), launchHarness: async () => ({ ok: true }),
+          project: async () => ({ projected: [], skipped: [], failed: [] }),
+          deliverStartup: async () => ({ delivered: 0, failed: [] }),
+        } as unknown as RuntimeAdapter,
+        plan: { runtime: "codex", cwd: ".", entries: [], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] } as never,
+        resolvedStartupFiles: [], startupActions: [], isRestore: false, skipHarnessLaunch: true,
+      });
+      expect(result.warnings?.some((warning) => warning.startsWith("seat skill catalog not written: ")), JSON.stringify(result.warnings)).toBe(true);
+      expect(result.seatCatalogScanned).toBeUndefined();
+    } finally {
+      if (readOnly) chmodSync(readOnly, 0o755);
+      db.close();
+    }
+  });
+
   it("names Claude's version limit for a seat whose skills come only from its profile or a startup file", () => {
     const none = { loadoutReceipts: 0, planEntries: [], startupFiles: [] };
     expect(claudeSeatSkillsNote(none)).toBeUndefined();
@@ -460,7 +556,7 @@ describe("F6: a Codex seat's first catalog lists every skill written before laun
 describe("F7: `--apply` reserves its attempt before it sends, and an interrupted or overlapping attempt is never sent again blindly", () => {
   let db: Database.Database;
   // The daemon's own schema, outbox included.
-  beforeEach(() => { db = createDb(); migrate(db, ALL_MIGRATIONS); });
+  beforeEach(() => { db = createAllMigrationsTestDb(); });
   afterEach(() => { db.close(); });
 
   function codexSeat() {
@@ -585,7 +681,7 @@ describe("F8: OpenRig's generated plugin manifest and catalog are changed or rem
 
 describe("F9: an unreadable stored selection is reported as such, and nothing is sent from it", () => {
   let db: Database.Database;
-  beforeEach(() => { db = createDb(); migrate(db, ALL_MIGRATIONS); });
+  beforeEach(() => { db = createAllMigrationsTestDb(); });
   afterEach(() => { db.close(); });
 
   const seat = (): { seat: SeatRef; paths: SeatSkillPaths } => {
@@ -700,7 +796,7 @@ describe("F1, round 3: no cleanup, repair or projection through a linked anchor,
 
 describe("F1, round 4: the skill-loadout reconciler changes nothing in a seat's storage that is linked outside the anchor", () => {
   let db: Database.Database;
-  beforeEach(() => { db = createDb(); migrate(db, ALL_MIGRATIONS); });
+  beforeEach(() => { db = createAllMigrationsTestDb(); });
   afterEach(() => { db.close(); });
 
   function tree(dir: string): string[] {

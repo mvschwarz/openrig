@@ -3,8 +3,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
@@ -13,13 +11,13 @@ import { WorkflowSpecCache } from "../src/domain/workflow-spec-cache.js";
 import { WorkflowInstanceStore } from "../src/domain/workflow-instance-store.js";
 import { SliceIndexer } from "../src/domain/slices/slice-indexer.js";
 import { SliceDetailProjector } from "../src/domain/slices/slice-detail-projector.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDaemon } from "../src/startup.js";
 import type { CmuxTransportFactory } from "../src/adapters/cmux-transport.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
 import { makeTopologyDestinationCheck, makeQueueRecordingCheck } from "../src/domain/queue-destination-check.js";
 import { loadHumanRegistry } from "../src/domain/gateway/human-registry.js";
 import { expandRigRelativeTarget, isRigRelativeTarget } from "../src/domain/workflow-rig-placeholder.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // A reusable workflow spec can write `member@{rig}` in preferred_targets;
 // `{rig}` resolves to the instance's bound rig (--rig), so one spec
@@ -94,8 +92,7 @@ describe("workflow preferred_targets: member@{rig}", () => {
   }
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     seedRig("r-a", "rig-a", "watcher", "claude-code");
     seedRig("r-b", "rig-b", "watcher", "terminal");
     db.prepare(`INSERT INTO rigs (id, name) VALUES ('r-orch', 'orch')`).run();
@@ -687,7 +684,7 @@ describe("workflow template checks preserve topology-backed recording", () => {
   let tmp: string;
   let serial: number;
   beforeEach(() => {
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     db.prepare("INSERT INTO rigs (id, name) VALUES (?, ?)").run("r3-rig", "rig-a");
     db.prepare("INSERT INTO rigs (id, name) VALUES (?, ?)").run("r3-orch", "orch");
     const bus = new EventBus(db);

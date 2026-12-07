@@ -13,17 +13,14 @@ import { ActivityGrantStore } from "../src/domain/activity-grants.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { HookBridge, UNATTRIBUTED_ACTOR } from "../src/domain/hook-bridge.js";
 import { hookBridgeRoutes } from "../src/routes/hook-bridge.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SEAT = "dev-impl@team", OTHER = "dev-other@team", INSTALL_TOKEN = "install-token";
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 
 function fixture() {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   cleanups.push(() => db.close());
   const rigs = new RigRepository(db);
   const rig = rigs.createRig("team");

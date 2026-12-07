@@ -57,7 +57,7 @@ const LOCAL_CLOSED = new Set(["done", "canceled", "denied", "failed", "handed-of
 /** The closure reasons a local done close takes from the hub's. Any other reads as no-follow-on, with the hub's reason in
  *  the note: escalation and handed_off_to need a closure target here, which a hub item can't give. */
 const CLOSURE_REASONS = new Set(["no-follow-on", "canceled", "denied"]);
-const HANDED_ON_UNREADABLE = "The hub item was handed on to an item this connection can't read, so its answer isn't visible here. The outcome is unknown, and this item stays open.";
+const HANDED_ON_UNREADABLE = "The hub item was handed off to an item this connection can't read, so its answer isn't visible here. The outcome is unknown, and this item stays open.";
 const BINDING_ENDED = "The network binding this request was sent through has ended, so its answer can't be read here. The outcome is unknown; this item stays open, and a new binding for the same seat, hub and participant picks it up again.";
 
 /** The hub item for a request, by what it is. A retry, a restart or a new binding for the same seat, hub and

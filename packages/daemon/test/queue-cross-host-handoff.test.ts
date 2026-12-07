@@ -43,6 +43,7 @@ import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js";
 import { formatReplyToChoice, REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const REGISTRY: HostRegistry = {
   hosts: [
@@ -558,8 +559,7 @@ describe("self-addressed handoff retried after a pre-upgrade self-forward", () =
   afterEach(() => setSelfHostId(null));
 
   function fullHarness() {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const bus = new EventBus(db);
     const sends: string[] = [];
     const repo = new QueueRepository(db, bus, {

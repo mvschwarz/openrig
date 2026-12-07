@@ -87,6 +87,18 @@ describe("rig host edit / rig host remove (issue #2128 command path)", () => {
     expect(entry.notes).toBe("old");
   });
 
+  it("add and edit set a headers file on an http host, and an empty string clears it", async () => {
+    seed();
+    const added = await capture(() => run(["add", "--id", "gw", "--transport", "http", "--url", "https://gw.example", "--headers-file", "/secrets/gw.headers"]));
+    expect(added.exitCode).toBeUndefined();
+    const read = (id: string) => { const loaded = loadHostRegistry(); if (!loaded.ok) throw new Error(loaded.error); return loaded.registry.hosts.find(h => h.id === id) as Record<string, unknown>; };
+    expect(read("gw")).toMatchObject({ transport: "http", url: "https://gw.example", headers_file: "/secrets/gw.headers" });
+    expect((await capture(() => run(["edit", "h1", "--headers-file", "/secrets/h1.headers"]))).exitCode).toBeUndefined();
+    expect(read("h1")).toMatchObject({ headers_file: "/secrets/h1.headers", bearer_env: "H1_TOKEN" });
+    expect((await capture(() => run(["edit", "h1", "--headers-file", ""]))).exitCode).toBeUndefined();
+    expect(read("h1")).not.toHaveProperty("headers_file");
+  });
+
   it("edit on an unknown id is exit 1 naming the known ids", async () => {
     seed();
     const { err, exitCode } = await capture(() => run(["edit", "nope", "--target", "x"]));

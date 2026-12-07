@@ -16,10 +16,8 @@ import type { ProviderUsageAllowance, UsageWindowRow } from "../src/domain/provi
 import { ClaudeUsageWindows, latestClaudeWindowSamples, type ClaudeWindowSample } from "../src/domain/provider/claude-usage-windows.js";
 import type { ClaudeAuthAnswer } from "../src/domain/provider/claude-auth-status-reader.js";
 import type { UsageReadOutcome } from "../src/domain/provider/usage-windows.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { ACCOUNT_ANSWER, makeFakeCodex, rateLimitsAnswer } from "./helpers/fake-codex-usage.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const ASOF = "2026-10-13T15:00:00.000Z";
 
@@ -374,8 +372,7 @@ describe("seatAccounts on the production path (samples, registry reads, config d
   const RESET = minutes(180);
 
   function prod(opts: { seats: Array<{ id: string; session: string; runtime: string }>; registry?: { body: string; mode: number }; profiles?: { names: string[]; folderMode: number }; env?: Record<string, string> }) {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     seedSeats(db, opts.seats);
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "seat-accounts-prod-home-"));
     const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "seat-accounts-prod-codex-"));

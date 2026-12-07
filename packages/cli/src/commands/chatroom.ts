@@ -364,12 +364,12 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
       const timeoutMs = timeoutSeconds * 1000;
       const pollIntervalMs = 3000;
 
-      // Bootstrap cursor: use --after if provided, otherwise generate a ULID at start time
-      // as a practical time-based baseline. Messages with IDs after this point are considered new.
+      // Without --after, include every ULID in the starting millisecond: an independently
+      // generated random suffix could sort after a message that arrives in that same millisecond.
       let cursor = opts.after ?? "";
       if (!cursor) {
-        const { monotonicFactory } = await import("ulid");
-        cursor = monotonicFactory()();
+        const { encodeTime } = await import("ulid");
+        cursor = encodeTime(Date.now() - 1, 10) + "ZZZZZZZZZZZZZZZZ";
       }
 
       // Build filter params

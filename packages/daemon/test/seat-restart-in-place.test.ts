@@ -923,6 +923,7 @@ describe("rig seat restart --keep-conversation: outcomes", () => {
     expect(w.launches[0]).toEqual({ resumeToken: TOKEN, command: `env CODEX_HOME='${HOME}' codex -m 'gpt-5.5' -s workspace-write resume '${TOKEN}'` });
     expect(w.events().map((event) => [event.type, event.outcome])).toEqual([
       ["seat.restart_in_place_started", undefined], ["seat.restart_in_place_finished", "restarted_account_unverified"]]);
+    expect(w.events().at(-1)).toMatchObject({ sessionId: w.session.id });
   });
 
   it.each([
@@ -1834,7 +1835,8 @@ describe("post-relaunch identity observation window", () => {
     const rows = replacement(shape);
     const w = world({ shape, replacementRows: read => read <= 4 ? rows.slice(0, -1) : rows,
       afterReplacementYield: async () => {
-        expect(verdicts(w).at(-1)?.verdict).toBe("mismatch");
+        // Only the launcher runs before the native child appears: missing proof, so unconfirmed.
+        expect(verdicts(w).at(-1)?.verdict).toBe("unconfirmed");
         expect(w.events().map(event => event.type)).toEqual(["seat.restart_in_place_started"]);
         expect(w.sessionRegistry.getBindingForNode(w.node.id)?.tmuxPane).toBe("%1");
         if (shape === "direct_native") expect(await w.tmux.getPaneLocalOption("%1", "remain-on-exit")).toBe("on");
@@ -1846,7 +1848,7 @@ describe("post-relaunch identity observation window", () => {
     // Two null attempts each use one strict OS read and one secondary snapshot.
     // The successful attempt uses two fresh strict reads and ONE cached secondary snapshot.
     expect(w.replacementReads).toBe(7);
-    expect(verdicts(w).map(row => row.verdict)).toEqual(["mismatch", "mismatch", "verified"]);
+    expect(verdicts(w).map(row => row.verdict)).toEqual(["unconfirmed", "unconfirmed", "verified"]);
     expect(w.events().map(event => [event.type, event.outcome])).toEqual([
       ["seat.restart_in_place_started", undefined], ["seat.restart_in_place_finished", "restarted_account_unverified"]]);
     expect(w.builds).toHaveLength(1);
@@ -1875,7 +1877,7 @@ describe("post-relaunch identity observation window", () => {
     expect(w.replacementYields).toEqual(Array(30).fill(100));
     // The final failed attempt reads the process table once more to name the failing check; earlier attempts do not.
     expect(w.replacementReads).toBe(63);
-    expect(verdicts(w).map(row => row.verdict)).toEqual(Array(31).fill("mismatch"));
+    expect(verdicts(w).map(row => row.verdict)).toEqual(Array(31).fill("unconfirmed"));
     expect(w.events()).toHaveLength(2);
     expect(w.builds).toHaveLength(1);
     if (shape === "shell_backed") expect(w.launches).toHaveLength(1);
