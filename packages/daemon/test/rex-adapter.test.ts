@@ -137,6 +137,13 @@ describe("rex adapter: openView", () => {
     expect(waits).toEqual([REX_TILE_SETTLE_MS]);
   });
 
+  it("keeps the view key as the tab label of a saved view whose id starts with rig:", async () => {
+    const { transport, requests } = fakeRex();
+    const view = viewOf([pane("a@r")], { id: "rig:acme-build", viewDescriptor: { kind: "fixed", name: "rig:acme-build" } });
+    await new RexAdapter({ transport, newLaunchToken: () => "tok", sleep: noWait }).openView(view);
+    expect(requests.find((r) => r.method === "session.new_window")!.params["window_label"]).toBe("openrig:rig:acme-build#tok");
+  });
+
   it("numbers the session when a view by that name is already open, and says so", async () => {
     const { transport, requests } = fakeRex({ sessions: ["acme", "acme (2)", "other"] });
     const res = await new RexAdapter({ transport, sleep: noWait }).openView(viewOf([pane("a@r")]));
