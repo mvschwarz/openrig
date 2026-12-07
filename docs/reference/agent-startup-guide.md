@@ -789,7 +789,9 @@ when the block ends past Codex's default 32 KiB of project `AGENTS.md` text, cou
 **If your shell sets `CODEX_HOME`.** When neither the seat nor the daemon declares a `CODEX_HOME`, a seat's pane keeps
 its own, and OpenRig reads `~/.codex`. A `CODEX_HOME` that only your shell startup sets (in `~/.zshrc`, for example),
 with the daemon started without it, isn't seen. A `developer_instructions` set in that home is then replaced by the
-launch value for the session. To have it checked, declare that same absolute path as `CODEX_HOME` in the member's or
+launch value for the session. Its `project_doc_max_bytes`, `project_root_markers` and `project_doc_fallback_filenames`
+aren't seen either, so a fresh launch can leave out a block that the seat's `AGENTS.md` holds but Codex, under those
+settings, doesn't read. To have it checked, declare that same absolute path as `CODEX_HOME` in the member's or
 rig's `env:` (see [Launch environment](rig-spec.md#launch-environment), "A seat's own account"). OpenRig then reads
 that home at the seat's next fresh launch, and a `developer_instructions` set there keeps the repository `AGENTS.md`.
 The seat keeps the same home and login.
