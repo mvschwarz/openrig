@@ -4,12 +4,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { CodexConfigChanges } from "../src/domain/codex-config-changes.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SEAT = "lead@team";
 const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
@@ -27,8 +26,7 @@ describe("the person's conversation hears what OpenRig changed in a Codex config
   let app: Hono;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     const bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-team', 'team')").run();

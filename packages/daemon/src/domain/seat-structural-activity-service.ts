@@ -26,6 +26,11 @@ export interface StructuralObservation {
   /** A Codex working observation is usable only for the occupant present when capture began. */
   codexWorkingFrame?: { captureStartedAt: string; proofAt: string; previousCaptureStartedAt?: string };
   codexWorkingClock?: { seconds: number; captureStartedAt: string };
+  /** A Codex capture whose pane text was byte-identical to the immediately preceding capture of the same pane/process
+   *  while the screen shows positive idle evidence (codexIdleEvidence) from a recorded client version. Used to tell idle
+   *  no-op PTY redraws (such as periodic rate-limit refreshes that bump tmux window_activity without changing visible
+   *  screen content) from real output. An unrecognized or merely quiet screen never carries it. */
+  codexUnchangedFrame?: { captureStartedAt: string; observedAt: string };
   /** Set when a later sweep found the pane unchanged since observedAt without capturing it. Freshness counts from it;
    *  observedAt stays the capture. */
   checkedAt?: string;
@@ -38,6 +43,24 @@ export const DEFAULT_STRUCTURAL_POLL_INTERVAL_MS = 1000;
 // tolerates a few missed ticks; a persistently failing/stuck poller ages the row out and the ACTIVITY
 // projection falls back to the honest hook/unknown state.
 export const DEFAULT_STRUCTURAL_STALE_MS = 5000;
+
+/** Positive idle evidence an unchanged Codex frame may stand on: the strict idle reader's completed or greeting frame,
+ *  or a Codex `⚠` notice cell directly above the composer (Codex prints these between turns, e.g. a usage warning).
+ *  A composer under agent output with no completion row is not enough: a running turn whose status row is hidden
+ *  draws the same frame, so that screen keeps falling back to window motion. */
+export function codexIdleEvidence(content: string, sessionName?: string): boolean {
+  const reading = readSeatBeforePaste(content, "codex", sessionName);
+  if (reading === "idle") return true;
+  if (reading === "not-idle") return false;
+  const lines = content.split("\n").map((row) => row.trimEnd());
+  let composer = -1;
+  for (let i = lines.length - 1; i >= 0; i--) if (/^›(?:\s|$)/.test(lines[i]!)) { composer = i; break; }
+  let row = composer - 1;
+  while (row >= 0 && lines[row]!.trim() === "") row--;
+  // A notice cell wraps onto two-space-indented continuation rows; its first row leads with the marker.
+  while (row >= 0 && /^ {2}\S/.test(lines[row]!)) row--;
+  return composer > 0 && row >= 0 && /^⚠ \S/.test(lines[row]!);
+}
 
 /**
  * 5b82324b — the STRUCTURAL activity cache. Sibling of SeatActivityService (which reads ONLY the tmux
@@ -60,6 +83,8 @@ export const DEFAULT_STRUCTURAL_STALE_MS = 5000;
  */
 export class SeatStructuralActivityService {
   private readonly latestBySession = new Map<string, StructuralObservation>();
+  // Latest captured pane text per session (with pane/process identity), for detecting no-op Codex redraws.
+  private readonly lastCapturedText = new Map<string, { text: string; pane?: { id: string; pid: number } }>();
   // window_activity (epoch seconds) when each cached verdict's capture was taken, with that sweep's start second.
   private readonly capturedActivity = new Map<string, { activity: number; size?: string; startSec: number; fullAt: number }>();
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -107,6 +132,7 @@ export class SeatStructuralActivityService {
     if (!obs) return null;
     if (this.now().getTime() - Date.parse(obs.checkedAt ?? obs.observedAt) >= this.staleAfterMs) {
       this.latestBySession.delete(sessionName);
+      this.lastCapturedText.delete(sessionName); // a stale seat's text can't prove the next frame unchanged
       return null;
     }
     return obs;
@@ -132,11 +158,13 @@ export class SeatStructuralActivityService {
         content = await this.tmuxAdapter.capturePaneContent(sessionName, this.captureLines);
       } catch {
         this.latestBySession.delete(sessionName);
+        this.lastCapturedText.delete(sessionName);
         return null;
       }
     }
     if (content === null) {
       this.latestBySession.delete(sessionName);
+      this.lastCapturedText.delete(sessionName);
       return null;
     }
     // A community seat's screen is read as its runtime's, as `rig send` reads it, so an answered dialog in its scrollback
@@ -164,6 +192,21 @@ export class SeatStructuralActivityService {
       ? { captureStartedAt: captureStartedAt.toISOString(), proofAt: at.toISOString(),
         ...(advanced ? { previousCaptureStartedAt: previous!.codexWorkingClock!.captureStartedAt } : {}) }
       : priorProof;
+    let codexUnchangedFrame: StructuralObservation["codexUnchangedFrame"];
+    if (runtime === "codex" && captureStartedAt) {
+      const priorText = this.lastCapturedText.get(sessionName);
+      const samePaneText = priorText !== undefined
+        && !(priorText.pane && pane && (priorText.pane.id !== pane.id || priorText.pane.pid !== pane.pid));
+      // Only positive idle evidence from a recorded client version: an unknown or unrecognized frame, or one whose
+      // idle evidence went away, falls back to window motion as before.
+      if (samePaneText && priorText.text === content && c.state === "agent_idle" && !unrecognizedVersion && !workingFrame
+          && codexIdleEvidence(content, sessionName)) {
+        codexUnchangedFrame = { captureStartedAt: captureStartedAt.toISOString(), observedAt: at.toISOString() };
+      }
+      this.lastCapturedText.set(sessionName, { text: content, ...(pane ? { pane } : {}) });
+    } else {
+      this.lastCapturedText.delete(sessionName);
+    }
     const obs: StructuralObservation = {
       state: unrecognizedVersion ? "unknown" : c.state,
       reason: unrecognizedVersion ? "unrecognized_client_version" : c.reason,
@@ -173,6 +216,7 @@ export class SeatStructuralActivityService {
       ...(pane ? { pane } : {}),
       ...(captureStartedAt && seconds !== null ? { codexWorkingClock: { seconds, captureStartedAt: captureStartedAt.toISOString() } } : {}),
       ...(workingFrame ? { codexWorkingFrame: workingFrame } : {}),
+      ...(codexUnchangedFrame ? { codexUnchangedFrame } : {}),
       ...(captureStartedAt && c.state === "agent_idle" && (runtime === "claude-code" || runtime === "codex")
         && readSeatBeforePaste(content, runtime, sessionName) === "idle"
         ? { idleFrame: { sessionName, runtime, captureStartedAt: captureStartedAt.toISOString() } } : {}),
@@ -216,6 +260,8 @@ export class SeatStructuralActivityService {
       for (const s of Array.from(this.latestBySession.keys())) {
         if (!live.has(s)) this.latestBySession.delete(s); // release memory + never serve a stale read
       }
+      // Swept by its own keys: a seat already evicted as stale is gone from latestBySession but may still hold text.
+      for (const s of Array.from(this.lastCapturedText.keys())) if (!live.has(s)) this.lastCapturedText.delete(s);
       for (const s of Array.from(this.capturedActivity.keys())) if (!live.has(s)) this.capturedActivity.delete(s);
       const sweepAt = this.now();
       const startSec = Math.floor(sweepAt.getTime() / 1000);

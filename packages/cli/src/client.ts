@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { addAbortListener } from "node:events";
 import { assessLocalDaemonOwner, ForeignLocalDaemonError, type LocalDaemonOwner } from "./local-daemon-owner.js";
 export { ForeignLocalDaemonError } from "./local-daemon-owner.js";
@@ -55,6 +56,22 @@ export function senderIdentityHeaders(
     [SENDER_IDENTITY_HEADER]: value,
     ...(generation && /^[0-9A-Za-z-]{1,64}$/.test(generation) ? { [OCCUPANT_GENERATION_HEADER]: generation } : {}),
   };
+}
+
+/** The seat one MCP tool call acts as, when a connection whose credential names several seats chose one other than its
+ *  own (rig_join's handle), and the connection's own seat it stands in for. For that call only, a client that acts for the
+ *  connection (no seat of its own, or built for the connection's own seat) stamps the chosen seat instead. A client built
+ *  for another session, such as the person a grant names, keeps that session: a person's answer stays the person's. */
+const actingSeat = new AsyncLocalStorage<{ seat: string; insteadOf: string | undefined }>();
+
+/** Run `fn` with the daemon requests it makes for the connection's own seat (`insteadOf`) stamped as `seat`'s. */
+export function actingAsSeat<T>(seat: string, insteadOf: string | undefined, fn: () => T): T {
+  return actingSeat.run({ seat, insteadOf }, fn);
+}
+
+/** The seat the current call acts as, when one was chosen for it. */
+export function currentActingSeat(): string | undefined {
+  return actingSeat.getStore()?.seat;
 }
 
 /** Construct registered remote clients with the origin derived from this instance's durable store, and the seat that made
@@ -132,6 +149,25 @@ export function requestMayHaveArrived(err: unknown): boolean {
 }
 
 /**
+ * A remote answer of 202 unconfirmed (ok false, outcome "unconfirmed"): the daemon's convention for a request that may have arrived with
+ * no usable answer (remote talk; the relay for a machine that dials in, when its channel dropped in flight). A remote client throws it
+ * for every caller, so no reader takes it as success or as an empty result; it may have arrived (requestMayHaveArrived is true).
+ */
+export class RemoteOutcomeUnconfirmedError extends Error {
+  readonly outcome = "unconfirmed" as const;
+  readonly data: unknown;
+  constructor(data: { error?: unknown } | null) {
+    super(typeof data?.error === "string" && data.error ? data.error : "the remote outcome is unconfirmed");
+    this.name = "RemoteOutcomeUnconfirmedError";
+    this.data = data;
+  }
+}
+
+/** Whether an answer is a 202 unconfirmed (status and parsed body): the one test every remote reader uses. */
+export const unconfirmedAnswer = (status: number, data: unknown): data is { ok: false; outcome: "unconfirmed"; error?: unknown } =>
+  status === 202 && !!data && typeof data === "object" && (data as { ok?: unknown }).ok === false && (data as { outcome?: unknown }).outcome === "unconfirmed";
+
+/**
  * Bad-response: the daemon replied, but the body could not be read or parsed as JSON
  * (truncated / unparseable / non-JSON — a real symptom under daemon saturation).
  * DISTINCT from a stopped or unreachable daemon: the request WAS delivered and
@@ -171,6 +207,8 @@ interface DaemonRequestOptions {
   signal?: AbortSignal;
   /** Per-call header overrides (e.g., `Authorization: Bearer ...`). */
   headers?: Record<string, string>;
+  /** Absent: fetch's default (follow). "manual": a 3xx comes back as its status, not followed. */
+  redirect?: "follow" | "manual" | "error";
 }
 
 interface DaemonClientOptions {
@@ -188,6 +226,15 @@ interface DaemonClientOptions {
   /** With sessionName: a scoped (non-owner) caller's shared roots, sent as X-OpenRig-File-Roots on every request so an
    *  evidence file it names is attached only within them. JSON null explicitly identifies an owner grant; absent for local calls without a grant. */
   fileRoots?: readonly string[] | null;
+}
+
+/** This home's own daemon: its recorded endpoint, else the configured one. Never OPENRIG_URL, which names a daemon to talk to and can be
+ *  another home's. For a command that changes state this home's files also hold (the host registry), so both change in one place. */
+export function homeDaemonUrl(): string {
+  const local = localDaemonUrl();
+  if (local) return local;
+  const config = new ConfigStore().resolve();
+  return `http://${formatDaemonHostForUrl(config.daemon.host)}:${config.daemon.port}`;
 }
 
 /** Routing state published by daemon start, not a health check or sibling-home discovery. */
@@ -228,7 +275,8 @@ export class DaemonClient {
   /** Set by remoteDaemonClient; absent origin is labelled explicitly on remote requests. */
   originSelfHostId?: string;
   remoteTarget = false;
-  private identity?: Promise<Record<string, string>>;
+  /** Identity headers per seat this client stamps: its own (key "") and any a call chose (actingAsSeat). */
+  private readonly identities = new Map<string, Promise<Record<string, string>>>();
   private originUnknown = false;
   private sessionName?: string;
   private readonly principal?: DaemonClientOptions["principal"];
@@ -257,16 +305,33 @@ export class DaemonClient {
     finally { clearTimeout(timer); controller.abort(); }
   }
 
+  /** The seat this request is stamped with: the one the current call chose, when this client acts for the connection's own
+   *  seat (or has no seat of its own and stamps the process's); else the one this client was built for. */
+  private session(): string | undefined {
+    const acting = actingSeat.getStore();
+    return acting && (this.sessionName === undefined || this.sessionName === acting.insteadOf) ? acting.seat : this.sessionName;
+  }
+
+  private identityFor(): Promise<Record<string, string>> {
+    const key = this.session() === this.sessionName ? "" : this.session() ?? "";
+    let identity = this.identities.get(key);
+    if (!identity) {
+      identity = this.identityHeaders();
+      this.identities.set(key, identity);
+    }
+    return identity;
+  }
+
   private async identityHeaders(): Promise<Record<string, string>> {
     const { headers: sender, local } = await this.senderHeaders();
     // A scoped caller's roots go wherever its requests go: they can only narrow what a daemon attaches for it. Root names
     // are written as JSON with everything past ASCII escaped, as the principal is.
-    const headers = this.fileRoots === undefined || this.sessionName === undefined ? sender
+    const headers = this.fileRoots === undefined || this.session() === undefined ? sender
       : { ...sender, "X-OpenRig-File-Roots": JSON.stringify(this.fileRoots).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) };
     // Only beside a seat this client was built for, and only to this host's own daemon: the endpoint itself must answer
     // as this host's instance, whichever way it was chosen (OPENRIG_URL, or an explicit URL such as rig mcp serve --port,
     // which can be a forwarded port). The daemon records it only on a direct, attributed request.
-    if (!this.principal || this.sessionName === undefined || !local || !(await this.endpointIsThisHost())) return headers;
+    if (!this.principal || this.session() === undefined || !local || !(await this.endpointIsThisHost())) return headers;
     // A header value can't carry characters beyond Latin-1 (fetch throws), and a grant name may hold any: everything past
     // ASCII travels as JSON's own \u escapes, which the daemon's JSON.parse reads back.
     const principal = JSON.stringify(this.principal).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -300,7 +365,7 @@ export class DaemonClient {
   /** The sender headers, and whether the endpoint is this host's own daemon: no direct endpoint is configured, or the
    *  endpoint answered with this host's own instance id. */
   private async senderHeaders(): Promise<{ headers: Record<string, string>; local: boolean }> {
-    const localHeaders = senderIdentityHeaders(undefined, this.sessionName);
+    const localHeaders = senderIdentityHeaders(undefined, this.session());
     const session = localHeaders[SENDER_IDENTITY_HEADER];
     if (!session || session.split("@").length >= 3) return { headers: localHeaders, local: false };
     const directTarget = readOpenRigUrl();
@@ -314,14 +379,13 @@ export class DaemonClient {
     // Loopback may be a forwarded endpoint. Only matching instance identity proves locality; unproved, the sender carries
     // the known origin, never the endpoint's identity.
     if (!this.remoteTarget && (await this.endpointSelfHostId()) === origin) return { headers: localHeaders, local: true };
-    return { headers: senderIdentityHeaders(origin, this.sessionName), local: false };
+    return { headers: senderIdentityHeaders(origin, this.session()), local: false };
   }
 
   /** The sender this client stamps on its requests (the X-OpenRig-Session value, absent without a seat), and whether it marked
    *  the origin unknown. */
   async senderIdentity(): Promise<{ session: string | undefined; originUnknown: boolean }> {
-    this.identity ??= this.identityHeaders();
-    const headers = await this.identity;
+    const headers = await this.identityFor();
     return { session: headers[SENDER_IDENTITY_HEADER], originUnknown: headers["X-OpenRig-Origin-Unknown"] === "true" };
   }
 
@@ -329,7 +393,7 @@ export class DaemonClient {
    *  registered remote host's client from its URL, then binds the caller). Before the first request, so no identity is cached. */
   bindSender(sessionName: string): void {
     this.sessionName = sessionName;
-    this.identity = undefined;
+    this.identities.clear();
   }
 
   constructor(baseUrl?: string, options?: DaemonClientOptions) {
@@ -449,9 +513,9 @@ export class DaemonClient {
       if (attempts > 1) process.stderr.write(`[openrig] Gave up after ${attemptsMade} attempt${attemptsMade === 1 ? "" : "s"} over ${Math.round((performance.now() - start) / 100) / 10}s; the last error follows.\n`);
     };
     try {
-      const identity = await untilAborted(signal, () => this.identity ??= this.identityHeaders());
+      const identity = await untilAborted(signal, () => this.identityFor());
       const headers = { ...(init.headers as Record<string, string> ?? {}), ...options?.headers, ...identity };
-      const request = { ...init, headers, signal };
+      const request = { ...init, headers, signal, ...(options?.redirect ? { redirect: options.redirect } : {}) };
       const fetchImpl = budgetMs >= FETCH_HEADERS_TIMEOUT_MS ? this.longFetchImpl : this.fetchImpl;
 
       for (let attempt = 1; ; attempt++) {
@@ -565,11 +629,14 @@ export class DaemonClient {
     // raw SyntaxError bubbling to a cryptic (json) or silent (human) CLI exit.
     // A well-formed non-2xx body still parses and returns {status,data}; 204 has none.
     if (res.status === 204) return { status: res.status, data: undefined as T, headers: res.headers };
+    let data: T;
     try {
-      return { status: res.status, data: JSON.parse(text) as T, headers: res.headers };
+      data = JSON.parse(text) as T;
     } catch {
       throw new DaemonResponseError(res.status, text);
     }
+    if (this.remoteTarget && unconfirmedAnswer(res.status, data)) throw new RemoteOutcomeUnconfirmedError(data);
+    return { status: res.status, data, headers: res.headers };
   }
 
   private async requestText(path: string, init: RequestInit, options?: DaemonRequestOptions): Promise<DaemonResponse<string>> {
@@ -579,6 +646,10 @@ export class DaemonClient {
       headers = response.headers;
       data = await response.text();
     });
+    if (this.remoteTarget && res.status === 202) {
+      let parsed: unknown = null; try { parsed = JSON.parse(data); } catch { /* a text answer */ }
+      if (unconfirmedAnswer(res.status, parsed)) throw new RemoteOutcomeUnconfirmedError(parsed);
+    }
     return { status: res.status, data, headers };
   }
 }

@@ -1009,6 +1009,8 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       if (quiet && (quiet.state === "held" || quiet.state === "released")) continue;
       // An ask handed to a person without an alert waits on them on Steering by design; escalating it would alert them.
       if (deps.queueRepo.humanAskWithoutAlert(row.qitemId)) continue;
+      // So does an ask to a person with no connector binding, asked on Steering and in the Feed only (as the sweep rules).
+      if (!quiet && deps.queueRepo.humanAskFeedOnly(row.qitemId)) continue;
       activeLadders += 1;
 
       // Due-ness: the latest ladder marker (or the original nudge attempt) is older than

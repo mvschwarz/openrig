@@ -1,4 +1,4 @@
-import { expectedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
+import { expectedActivity, expectedConversation, EXPECTED_ACTIVITY_SUPERSEDED, type ExpectedActivity, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { Hono, type Context } from "hono";
 import { CAPTURE_INPUT_BOX_DEADLINE_MS, CAPTURE_READABLE_BUDGET_MS, type SessionTransport, type TargetSpec } from "../domain/session-transport.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
@@ -88,6 +88,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       session?: string;
       deliveryId?: string;
       expectedIdentity?: unknown;
+      expectedActivity?: unknown;
       text: string;
       verify?: boolean;
       force?: boolean;
@@ -117,6 +118,13 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     if (c.req.path.endsWith("/send-expected") || body.expectedIdentity !== undefined) {
       try { expectedIdentity = expectedConversation(body.expectedIdentity); }
       catch (error) { return c.json({ ok: false, sent: false, reason: "invalid_expected_identity", error: (error as Error).message }, 400); }
+    }
+    let activity: ExpectedActivity | undefined;
+    if (body.expectedActivity !== undefined) {
+      if (!expectedIdentity) return c.json({ ok: false, sent: false, reason: "invalid_expected_activity",
+        error: "An activity condition requires an expected conversation identity." }, 400);
+      try { activity = expectedActivity(body.expectedActivity); }
+      catch (error) { return c.json({ ok: false, sent: false, reason: "invalid_expected_activity", error: (error as Error).message }, 400); }
     }
 
     // submitOnly (mechanics-gate fix d9b3989a) sends NO text — the Enter-only retry for staged
@@ -264,6 +272,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     const result = await transport.send(body.session, text, {
       deliveryId: body.deliveryId,
       expectedIdentity,
+      ...(activity ? { expectedActivity: activity } : {}),
       verify: body.verify,
       force: body.force,
       waitForIdleMs: body.waitForIdleMs,
@@ -294,6 +303,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       const statusMap: Record<string, number> = {
         expected_identity_mismatch: 409,
         expected_identity_unavailable: 409,
+        [EXPECTED_ACTIVITY_SUPERSEDED]: 409,
         invalid_expected_identity: 400,
         typing_guard_enabled: 409,
         caller_cancelled: 409,

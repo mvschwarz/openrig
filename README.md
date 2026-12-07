@@ -20,20 +20,20 @@ Not setting this up today? Get the next walkthrough and occasional OpenRig updat
 
 ## Install and first run
 
-**Let your coding agent set it up.** First check that `node --version` shows 22 or 24: the command below needs
-Node.js and the `npx` that comes with it. Then, in your project folder, add OpenRig's `rigs` skill to the agent you
-use:
+**Let your coding agent set it up.** First check `node --version`. The command below needs Node.js 22 (22.14.0 or
+newer) or 24 and the `npx` that comes with it. Then, in your project folder, add OpenRig's `rigs` skill to the agent
+you use:
 
 ```sh
 # Claude Code
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.28/skills/rigs --skill rigs --agent claude-code
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs --skill rigs --agent claude-code
 # Codex
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.28/skills/rigs --skill rigs --agent codex
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.28/skills/rigs --skill rigs --agent pi
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.28` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.30` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
@@ -48,13 +48,14 @@ skill yet, and `/reload-skills` is the person's to type. Read the `SKILL.md` the
 folder, such as `~/project/.claude/skills/rigs`) with your file-read tool now, and follow it from there. It carries the
 install, the OpenRig view and the handoff to the operator, so adding it isn't the last setup step: it's the first.
 
-You need Node.js 22 or 24 (22 on Apple silicon), tmux, macOS or Linux (WSL2 on Windows), and Claude Code or Codex
-signed in. One provider is enough to start.
+You need Node.js 22 (22.14.0 or newer) or 24, tmux, macOS or Linux (WSL2 on Windows), and Claude Code or Codex
+signed in. Use Node.js 22 on Apple silicon. One provider is enough to start.
 
 Already have OpenRig? Use the tag that matches `rig --version`, or upgrade first.
 
 If `rig seat set-runtime --help` lists `omp-tui`, you can tell the agent “Use Oh My Pi’s terminal UI for the reviewer.”
 That selects `runtime: omp-tui` for the reviewer. Other OMP seats use the RPC runner (`runtime: omp`) by default.
+`omp-tui` arrived in 0.7.28 and hasn't been tested with OMP itself yet, so try it on a test rig first.
 
 Prefer to type the commands yourself? [Install it yourself ↓](#install-it-yourself)
 
@@ -84,11 +85,11 @@ Setting up Node.js on Linux, on a Mac where you aren't an administrator, or on W
 
 ### Install it yourself
 
-This runs OpenRig's install script from the `v0.7.28` release. It checks Node.js and npm, installs the latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check, then runs `rig setup --dry-run` and `rig setup`. The first line prints that plan and changes nothing:
+This runs OpenRig's install script from the `v0.7.30` release. It checks Node.js and npm, installs the latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check, then runs `rig setup --dry-run` and `rig setup`. The first line prints that plan and changes nothing:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.28/scripts/install.sh | sh -s -- --dry-run
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.28/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh
 ```
 
 If the last step isn't ready, the installer reports `INSTALLED, SETUP NOT COMPLETE` and points to the details from `rig setup` above. Follow that output and any reported Fix, then rerun `rig setup`; the CLI does not need reinstalling. If the only remaining failures are provider sign-ins, sign in to each selected provider as below and continue.
@@ -100,7 +101,7 @@ npm install -g @openrig/cli
 rig setup --dry-run
 ```
 
-To install with Bun instead, run `bun add -g @openrig/cli`. OpenRig still runs on Node.js, so install Node.js 22 as well. Bun may block this package's postinstall script, in which case the Node.js and SQLite check described under [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine) does not run at install time.
+To install with Bun instead, run `bun add -g @openrig/cli`. OpenRig still runs on Node.js, so install a [supported Node.js version](#requirements) as well. Bun may block this package's postinstall script, in which case the Node.js and SQLite check described under [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine) does not run at install time.
 
 npm 11 and later can skip that postinstall script and print `npm warn install-scripts` naming `@openrig/cli`. That's expected: the CLI still works, and only the Node.js and SQLite check was skipped. To run it yourself, use `node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs"`; `rig doctor` checks the Node.js version only.
 
@@ -252,8 +253,14 @@ user's home; changing `OPENRIG_HOME` alone does not isolate provider configurati
 - **Codex:** writes the daemon's `CODEX_HOME/config.toml` (normally
   `~/.codex/config.toml`). With hooks enabled, daemon startup ensures the OpenRig
   activity relay commands and their trust hashes when a Codex seat is already
-  recorded; otherwise the first Codex launch does so. With hooks disabled, startup
-  can remove a stale OpenRig-managed hook block even without a Codex seat. Seat startup adds
+  recorded; otherwise the first Codex launch does so. The commands go in `hooks.json`
+  beside it instead when that file exists, unless your own hooks are only in
+  `config.toml`, and move between the two, keeping your disables and trust, when
+  that changes. Their trust hashes stay in `config.toml` either way, so back up both files. With hooks disabled, startup
+  can remove a stale OpenRig-managed hook block even without a Codex seat. If you
+  turned off one of OpenRig's activity hooks there (`enabled = false`), removing
+  them saves that choice in `.openrig-activity-hook-disables.json` in the same
+  folder, so the hook comes back turned off. Seat startup adds
   `trust_level = "trusted"` for the workspace; selected config resources can
   add MCP settings. Managed launches pass `-c check_for_update_on_startup=false`,
   which writes no config; a recognized update notice that still appears can be
@@ -343,7 +350,7 @@ OpenRig is a multi-agent harness — it manages the system that coding agents fo
 - **Connect** Slack through an app you create in your own workspace; the experimental `rig slack manifest` prints that app's manifest ([setup guide](docs/reference/slack-app-setup.md))
 - **Evolve** running topologies with `rig grow`, `rig shrink`, `rig launch`, `rig remove`
 
-Every terminal seat runs in a tmux session you can attach to, inspect, and work with directly. [Hosted members](docs/reference/hosted-members.md) join through OpenRig's MCP server and have no pane.
+Every terminal seat runs in a tmux session you can attach to, inspect, and work with directly. [Hosted members](docs/reference/hosted-members.md) join through OpenRig's MCP server and have no pane; [requests through its MCP tools](docs/reference/mcp-requests.md) says how to send and follow work that way.
 
 ## Teams
 
@@ -412,7 +419,7 @@ The first words you meet, in plain language: [What these words mean](docs/refere
 - **Seat**: A stable role and address in a rig, such as `dev-build@starter`. The conversation occupying it can change while its identity and authored context remain.
 - **Pod**: A group of related seats with shared guidance and context. Each agent still has its own context window.
 - **Discovery**: `rig discover` fingerprints existing tmux sessions. `rig adopt` brings them under management.
-- **Snapshot/Restore**: `rig down --snapshot` captures full state. `rig up <name>` restores from latest snapshot. Restore reports per-node outcomes: resumed, fresh-primed, awaiting-decision (the original conversation can't resume; choose `--fresh`), attention_required, or failed.
+- **Snapshot/Restore**: `rig down --snapshot` captures full state. `rig up <name>` restores from the snapshot restore ranks first: the newest usable automatic one other than `auto-rehydrate`, even when a manual one is newer, or the newest other usable one when there's none of those (`rig launch <rig> <seat> --snapshot-id <id>` restores a seat from a particular snapshot). Restore reports per-node outcomes: resumed, fresh-primed, awaiting-decision (the original conversation can't resume; choose `--fresh`), attention_required, or failed.
 - **RigBundle**: Portable archive with vendored AgentSpecs and SHA-256 integrity. Share topologies across machines. `rig up`, `rig bundle create`, `inspect` and `install` also take a GitHub folder link, `rig bundle check` checks a folder before you share it, and `rig bundle inspect` shows what a bundle will do before you install it. See [publishing a rig bundle](docs/reference/publishing-a-rig-bundle.md).
 - **Culture**: A rig's `CULTURE.md` (its `culture_file`) sets coordination norms for the group, on top of OpenRig's default culture, which every seat receives.
 
@@ -498,8 +505,8 @@ seat, plugin, and release lifecycle actions remain agent-owned.
 
 ## Requirements
 
-- Node.js 22 or 24 (the supported versions in this release). Node 20 is no
-  longer supported. Node 26 and other versions are untested. On a Mac with Apple
+- Node.js 22 (22.14.0 or newer) or 24. Node 20 is no longer supported. Node 26
+  and other versions are untested. On a Mac with Apple
   silicon, use Node.js 22: see the [compatibility history](docs/releases/v0.5.15.md#known-compatibility-limitation).
 - tmux
 - macOS or Linux. On Windows, use WSL2, the Windows route OpenRig supports; native

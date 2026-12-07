@@ -35,6 +35,7 @@ import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
+import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, QUEUE_WAIT_MAX_SECONDS_KEY } from "../queue-wait-settings.js";
 import {
   deriveCurrentWork,
   deriveCurrentWorkChoice,
@@ -62,8 +63,10 @@ import { HUMAN_ALERT_TAG } from "../domain/gateway/human-registry.js";
 import type { HumanQuestion } from "../domain/human-questions.js";
 import { sharedChannelFor } from "../domain/gateway/participants.js";
 import { queryLimit, SQL_LIMIT_BOUND } from "./query-limit.js";
+import { listCommitTransitions } from "../domain/queue-commit-transitions.js";
 import { feedPerspective } from "../domain/feed-perspective.js";
 import { waitForQueueItem } from "../domain/queue-read-wait.js";
+import { destinationReachability, waitForInboxWork } from "../domain/queue-inbox-wait.js";
 import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
 import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
 
@@ -320,6 +323,15 @@ export function queueRoutes(): Hono {
     try { return getRepo(c).destinationAdvisory(sessionRef); }
     catch { return null; }
   }
+  /** A new pending row's receipt says when a listener is waiting for it, or when nothing can hear it now. Read after the
+   *  write commits: a failed read leaves the receipt as it was. A wake that may land says so in its own receipt. */
+  function reachabilityAdvisory(c: { get: (key: string) => unknown }, row: { state: string; destinationSession: string }) {
+    if (row.state !== "pending") return null;
+    try {
+      const fact = destinationReachability(getRepo(c), row.destinationSession);
+      return fact.listening === true || fact.wakeReceiver === "none" ? fact : null;
+    } catch { return null; }
+  }
   function createScopeAdvisory(c: { get: (key: string) => unknown }, tags: string[] | null, context?: CreateScopeAdvisoryContext) {
     try {
       const check = evaluateCreateScope(tags, () => {
@@ -372,6 +384,26 @@ export function queueRoutes(): Hono {
       message: `No wake is set for this park: nothing wakes ${item.destinationSession} on a timer while ${item.qitemId} waits on ${item.blockedOn}. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). When ${item.blockedOn} clears, rig queue resolve ${item.qitemId} --decision <evidence> unparks it.`,
     };
   }
+  /** #4541: a park whose blocker is blank (as sent, or restored from the park before a claim). It names nothing that can
+   *  finish or be resolved, so only a timed wake brings the row back: the reply says what the row's own waiting view
+   *  reports about one, and says so when it can't tell. Context, not a refusal: the park and its timer stand. */
+  function blankBlockerAdvisory(item: QueueItem) {
+    if (item.state !== "blocked" || typeof item.blockedOn !== "string" || item.blockedOn.trim().length > 0) return null;
+    const backstop = item.waiting?.nextBackstop;
+    const wake = !backstop
+      ? "Whether a timed wake will bring it back could not be established."
+      : backstop.mechanism === NO_TIMED_BACKSTOP
+        ? `No timed wake is set, so nothing brings ${item.qitemId} back to ${item.destinationSession} on its own.`
+        : backstop.mechanism.startsWith("watchdog:")
+          ? `Its timed wake (${backstop.mechanism}) is due ${backstop.dueAt ?? "at a time that could not be established"} and wakes ${backstop.owner}.`
+          : `Whether a timed wake will bring it back could not be established (next backstop: ${backstop.mechanism}).`;
+    return {
+      code: "blank_blocker",
+      qitemId: item.qitemId,
+      blockedOn: item.blockedOn,
+      message: `${item.qitemId} is parked on a blank blocker, which names nothing that can clear it. ${wake} To name what it waits on, park it again with --on <blocker>.`,
+    };
+  }
   /** A note added to another agent seat's open row is recorded in its history, and it doesn't wake that seat. When the
    *  owner needs it now, a message or a row of its own reaches them, so the reply says so to whoever wrote the note. It
    *  speaks only about the row's owner: a wait another seat has parked on this row still wakes that seat. Context, not a
@@ -400,8 +432,9 @@ export function queueRoutes(): Hono {
       message: "The rigs skill you're following for this person (in your skills list, or the file you read it from) makes its optional openrig plugin offer here (its step 2). If this app "
         + "doesn't already have the plugin and you haven't offered it in this conversation, ask them once no other question to them "
         + "is still open (relay any that is, and wait for the reply, first), in a message of its own, before relaying anything new; "
-        + "in Codex, ask in your reply and end your turn. After a yes, until it's installed or they say not now, end each message to "
-        + "them with its install command.",
+        + "in Codex, where asking ends your turn, relay anything new first in the same reply and ask last, as its own question "
+        + "(a bare yes to that reply isn't a yes to the plugin: ask once more, alone). After a yes, until it's installed or they say "
+        + "not now, end each message to them with its install command.",
     };
   }
   /** What OpenRig changed in a Codex config that no person's conversation has heard yet (CodexConfigChanges): the
@@ -1004,8 +1037,10 @@ export function queueRoutes(): Hono {
   }
   function createSuccessorInProcess(c: { get: (key: string) => unknown; json: (body: unknown, status?: number) => Response }) {
     return async (forwardBody: Record<string, unknown>): Promise<{ ok: true; payload: unknown } | { ok: false; response: Response }> => {
-      // wakeTrigger and gatewayInbound are internal (a row OpenRig creates itself); a forwarded body never carries them.
-      const { wakeTrigger: _internal, gatewayInbound: _gateway, ...input } = forwardBody as unknown as QueueCreateInput;
+      // wakeTrigger, gatewayInbound and wakeWindow are internal (set in this process); a forwarded body never carries them.
+      // This path only finishes a self-forward already begun on this host, so its successor wakes at once, as before
+      // (#4490). A handoff forwarded to another host reaches that host's create route, which marks it there.
+      const { wakeTrigger: _internal, gatewayInbound: _gateway, wakeWindow: _window, ...input } = forwardBody as unknown as QueueCreateInput;
       const refusal = createInputRefusal(c, input.sourceSession, input);
       if (refusal) return { ok: false, response: refusal };
       try {
@@ -1410,6 +1445,7 @@ export function queueRoutes(): Hono {
           evidenceRef: body.evidenceRef,
           evidenceRefRoots: evidenceRefRootsFrom(c),
           nudge: (body as { nudge?: boolean }).nudge,
+          wakeWindow: true, // #4490: an agent's own row may share its destination's wake window
           ...recorded, // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
           ...(typeof lateAnswerRecipient === "string" ? { lateAnswerRecipient } : {}),
           ...(route ? { returnRoute: route.address, returnRouteBasis: route.basis } : {}),
@@ -1481,7 +1517,8 @@ export function queueRoutes(): Hono {
       }
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
       const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
-      const advisories = [destinationAdvisory(c, responseItem.destinationSession), sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
+      const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
+        sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
         routeNotKept && !responseItem.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
@@ -1789,10 +1826,11 @@ export function queueRoutes(): Hono {
         if (state === STAGED_PULL_STATE) return STAGED_PULL_STATE;
         return state !== undefined || (entry as { batch?: unknown }).batch !== undefined ? QUEUE_ROW_RECORD : undefined;
       };
-      type Listed = { qitemId: unknown; action: unknown; batch?: unknown; record?: EraseRecord | null; originHostId?: unknown };
+      type Listed = { qitemId: unknown; action: unknown; batch?: unknown; record?: EraseRecord | null; originHostId?: unknown; markerKind?: unknown };
       const entries = listed.map((entry): Listed | null => typeof entry === "string" ? { qitemId: entry, action: fallback as EraseAction }
         : entry && typeof entry === "object" ? { qitemId: (entry as { qitemId?: unknown }).qitemId, action: (entry as { action?: unknown }).action ?? fallback,
-          batch: (entry as { batch?: unknown }).batch, record: recordOf(entry), originHostId: (entry as { originHostId?: unknown }).originHostId }
+          batch: (entry as { batch?: unknown }).batch, record: recordOf(entry), originHostId: (entry as { originHostId?: unknown }).originHostId,
+          markerKind: (entry as { markerKind?: unknown }).markerKind }
         : null);
       if (listed.length === 0 || entries.some((entry) => !entry || typeof entry.qitemId !== "string" || entry.qitemId.length === 0
         || entry.qitemId.trim() !== entry.qitemId || (entry.batch !== undefined && typeof entry.batch !== "string"))) {
@@ -1803,11 +1841,16 @@ export function queueRoutes(): Hono {
       if (entries.some((entry) => entry!.originHostId !== undefined && entry!.originHostId !== null && (typeof entry!.originHostId !== "string" || entry!.originHostId.length === 0))) {
         return refuse("erase_entry_invalid", "originHostId must be a host id or null.");
       }
+      const isMarkerKind = (value: unknown): value is EraseRecord => value === QUEUE_ROW_RECORD || value === STAGED_PULL_STATE;
       scope = { kind: "ids", entries: entries.map((entry) => ({ qitemId: entry!.qitemId as string, action: entry!.action as EraseAction,
         ...(typeof entry!.batch === "string" ? { batch: entry!.batch } : {}),
         ...(entry!.record ? { record: entry!.record } : {}),
         // Only a ledger line (it has a batch) carries a marker origin (#3269); a line from before origins reads as null.
-        ...(typeof entry!.batch === "string" ? { originHostId: typeof entry!.originHostId === "string" ? entry!.originHostId : null } : {}) })),
+        ...(typeof entry!.batch === "string" ? { originHostId: typeof entry!.originHostId === "string" ? entry!.originHostId : null } : {}),
+        // A ledger line's marker kind (#4345). A missing or unrecognized kind replays as unknown.
+        ...(typeof entry!.batch === "string" ? {
+          markerKind: isMarkerKind(entry!.markerKind) ? entry!.markerKind : null,
+        } : {}) })),
         ...(commits.length > 0 ? { commits } : {}) };
     } else {
       const days = (key: string): number => {
@@ -1989,6 +2032,7 @@ export function queueRoutes(): Hono {
       });
       const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
       const advisories = [target.advisory ?? null, body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null,
+        body.state === "blocked" ? blankBlockerAdvisory(item) : null,
         noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item),
         codexConfigAdvisory(c, () => getRepo(c).isIssuedConversation(actorSession) || getRepo(c).isSelfRoutedConversation(actorSession)),
         conversationAnswerAdvisory(getRepo(c), item, actorSession, body.resolution)]
@@ -2164,6 +2208,7 @@ export function queueRoutes(): Hono {
         humanAlert: body.humanAlert,
         ...resolveRecordedIdentity(c, identity),
         writerRuntime,
+        wakeWindow: true, // #4490: an agent's own handoff may share its destination's wake window
       });
       const destination = destinationAdvisory(c, result.created.destinationSession);
       const scopeCheckRequested = c.req.header(CLI_HANDOFF_SCOPE_ADVISORY_HEADER) === "1";
@@ -2268,6 +2313,7 @@ export function queueRoutes(): Hono {
         humanAlert: body.humanAlert,
         identityProvenance,
         writerRuntime,
+        wakeWindow: true, // #4490: an agent's own handoff may share its destination's wake window
       });
       const destination = destinationAdvisory(c, result.created.destinationSession);
       const scopeCheckRequested = c.req.header(CLI_HANDOFF_SCOPE_ADVISORY_HEADER) === "1";
@@ -2361,6 +2407,34 @@ export function queueRoutes(): Hono {
 
   // GET /whoami — caller's queue position from the daemon's perspective.
   // MUST precede /:qitemId so the literal path wins.
+  // New work addressed to a seat (rig queue wait, the MCP wait tool): its pending rows that changed after `since`, all of
+  // them with no `since`, waiting up to waitSeconds for some to arrive. The answer's cursor is the next call's `since`. An
+  // open wait is listening, never a pickup: the caller claims what it takes.
+  app.get("/wait", async (c) => {
+    const seat = c.req.query("seat")?.trim();
+    if (!seat) return c.json({ error: "seat_required", message: "seat is required: the session whose new work to wait for" }, 400);
+    const seconds = Number(c.req.query("waitSeconds") ?? "0");
+    if (!Number.isInteger(seconds) || seconds < 0 || seconds > 50) {
+      return c.json({ error: "invalid_wait_seconds", message: "waitSeconds must be an integer from 0 to 50" }, 400);
+    }
+    const sinceRaw = c.req.query("since");
+    const since = sinceRaw === undefined || sinceRaw === "" ? null : Number(sinceRaw);
+    if (since !== null && (!Number.isSafeInteger(since) || since < 0)) {
+      return c.json({ error: "invalid_since", message: "since must be a cursor from an earlier wait: a whole number, 0 or more" }, 400);
+    }
+    if (seconds > 0) exemptSlowOpRequest(c);
+    // A seat waiting on its own queue is reading it, so it checks in as a list of its inbox does, when the wait starts and
+    // when it answers: the listening the create receipt and the stuck sweep report. Another actor's wait isn't the seat's.
+    const repo = getRepo(c);
+    const sender = transportSenderSession(c);
+    const ownWait = !!sender && repo.isSameSession(sender, seat);
+    if (ownWait) repo.recordInboxCheckIn(sender);
+    const result = await waitForInboxWork(repo, getEventBus(c), seat, since, seconds, c.req.raw.signal);
+    // Its answer is the seat's latest read, written past the once-a-minute limit so listening counts from it.
+    if (ownWait) repo.recordInboxCheckIn(sender, new Date(), { everyRead: true });
+    return c.json(result);
+  });
+
   app.get("/whoami", (c) => {
     const session = c.req.query("session");
     if (!session) return c.json({ error: "session is required" }, 400);
@@ -2606,6 +2680,17 @@ export function queueRoutes(): Hono {
     const rows = window.filter((row) => inView(row.destinationSession));
     return c.json({ items: rows.slice(0, raw), limit: raw, truncated: rows.length > raw || (perspective !== undefined && window.length > 100),
       ...(perspective ? { perspective } : {}) });
+  });
+
+  app.get("/commit-transitions", (c) => {
+    const { rig, targetRepo, tag, commit, limit: rawLimit } = c.req.query();
+    const limit = rawLimit === undefined ? LIST_DEFAULT_LIMIT : Number(rawLimit);
+    if (!rig || !targetRepo || !tag || !commit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) ||
+        !Number.isInteger(limit) || limit < 1 || limit > 10_000) {
+      return c.json({ error: "invalid_commit_transition_scope",
+        message: "Supply rig, targetRepo, tag, a full commit hash, and an optional limit from 1 to 10000." }, 400);
+    }
+    return c.json(listCommitTransitions(getRepo(c).db, { rig, targetRepo, tag, commit }, limit));
   });
 
   app.get("/list", (c) => {
@@ -2884,8 +2969,14 @@ export function queueRoutes(): Hono {
     const qitemId = c.req.param("qitemId");
     const repo = getRepo(c);
     const seconds = Number(c.req.query("waitSeconds") ?? "0");
-    if (!Number.isInteger(seconds) || seconds < 0 || seconds > 50) {
-      return c.json({ error: "invalid_wait_seconds", message: "waitSeconds must be an integer from 0 to 50" }, 400);
+    const wholeSeconds = Number.isInteger(seconds) && seconds >= 0;
+    if (!wholeSeconds || seconds > DEFAULT_QUEUE_WAIT_MAX_SECONDS) {
+      const store = c.get("settingsStore" as never) as SettingsStore | undefined;
+      const configured = store?.resolveOne(QUEUE_WAIT_MAX_SECONDS_KEY).value;
+      const ceiling = isQueueWaitCeiling(configured) ? configured : DEFAULT_QUEUE_WAIT_MAX_SECONDS;
+      if (!wholeSeconds || seconds > ceiling) {
+        return c.json({ error: "invalid_wait_seconds", message: `waitSeconds must be an integer from 0 to ${ceiling}` }, 400);
+      }
     }
     const { item, parked, waited } = await waitForQueueItem(repo, getEventBus(c), qitemId, seconds, c.req.raw.signal);
     // #3269: a caller that names its sender learns when its own item with this id is another row here. Read after the
@@ -2916,6 +3007,11 @@ export function queueRoutes(): Hono {
       // #1933: a held row's current park wake (null when it has none), as the parked diagnosis reads it; what
       // `rig queue clear-timer` expects to clear.
       ...(item.state === "blocked" ? { parkWake: repo.getParkWakeStatus(qitemId) } : {}),
+      // Unclaimed work: whether its seat is listening, and whether anything can hear it now. A failed read omits it.
+      ...(item.state === "pending" ? (() => {
+        try { const { code: _code, ...reachability } = destinationReachability(repo, item.destinationSession); return { reachability }; }
+        catch { return {}; }
+      })() : {}),
       // #2446: what a settling Mission Control act can be guarded with (expectedRevision).
       decisionRevision: repo.decisionRevision(item),
       // The answer rows returned to this row, read by their link rather than their text; empty when none came back here.

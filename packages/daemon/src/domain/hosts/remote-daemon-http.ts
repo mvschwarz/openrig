@@ -21,6 +21,7 @@
 
 import { readFileSync } from "node:fs";
 import type { HttpHostEntry } from "./hosts-registry-reader.js";
+import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "./host-headers.js";
 
 export interface RemoteJsonDeps {
   /** Injected for tests; defaults to global fetch. */
@@ -145,6 +146,10 @@ export function resolveBearer(host: HttpHostEntry, deps: RemoteJsonDeps): { ok: 
 export async function remoteJsonRequest(host: HttpHostEntry, path: string, opts: RemoteJsonOptions): Promise<RemoteJsonResult> {
   const bearer = opts.resolvedBearer ?? resolveBearer(host, opts);
   if (!bearer.ok) return { ok: false, kind: "bearer", detail: bearer.detail };
+  // The host's own extra headers (headers_file): with them, a redirect isn't followed, so they never reach another address.
+  const extra = readHostHeaders(host, opts.readFile);
+  if (!extra.ok) return { ok: false, kind: "bearer", detail: extra.detail };
+  const redirect = redirectWithHeaders(extra.headers, opts.redirect);
 
   const fetchImpl = opts.fetchImpl ?? fetch;
   const url = `${host.url.replace(/\/$/, "")}${path}`;
@@ -158,10 +163,11 @@ export async function remoteJsonRequest(host: HttpHostEntry, path: string, opts:
       headers: {
         ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...(bearer.token ? { Authorization: `Bearer ${bearer.token}` } : {}),
+        ...extra.headers,
         ...(opts.headers ?? {}),
       },
       ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-      ...(opts.redirect !== undefined ? { redirect: opts.redirect } : {}),
+      ...(redirect !== undefined ? { redirect } : {}),
       signal: controller.signal,
     });
   } catch (err) {
@@ -172,10 +178,10 @@ export async function remoteJsonRequest(host: HttpHostEntry, path: string, opts:
   }
 
   // A redirect the caller won't follow is classified on its status alone; its body is never read.
-  if (opts.redirect === "manual" && res.status >= 300 && res.status < 400) {
+  if (redirect === "manual" && res.status >= 300 && res.status < 400) {
     clearTimeout(timer);
     await res.body?.cancel().catch(() => {});
-    return { ok: false, kind: "http", status: res.status, detail: "" };
+    return { ok: false, kind: "http", status: res.status, detail: opts.redirect === "manual" ? "" : redirectNotFollowed(res.status) };
   }
 
   // Body parse under the SAME still-armed deadline, raced explicitly.
@@ -247,6 +253,10 @@ async function readBounded(res: Response, maxBytes: number): Promise<string | nu
 export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: RemoteRawOptions): Promise<RemoteRawResult> {
   const bearer = resolveBearer(host, opts);
   if (!bearer.ok) return { ok: false, kind: "bearer", detail: bearer.detail };
+  // With the host's extra headers, a redirect isn't followed: the origin's 3xx is passed through as it answered.
+  const extra = readHostHeaders(host, opts.readFile);
+  if (!extra.ok) return { ok: false, kind: "bearer", detail: extra.detail };
+  const redirect = redirectWithHeaders(extra.headers, undefined);
 
   const fetchImpl = opts.fetchImpl ?? fetch;
   const url = `${host.url.replace(/\/$/, "")}${path}`;
@@ -257,7 +267,8 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
   try {
     res = await fetchImpl(url, {
       method: "GET",
-      headers: bearer.token ? { Authorization: `Bearer ${bearer.token}` } : {},
+      headers: { ...(bearer.token ? { Authorization: `Bearer ${bearer.token}` } : {}), ...extra.headers },
+      ...(redirect !== undefined ? { redirect } : {}),
       signal: controller.signal,
     });
   } catch (err) {

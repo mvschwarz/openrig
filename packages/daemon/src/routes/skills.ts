@@ -217,10 +217,10 @@ export function skillsRoutes(): Hono {
     const pluginsDir = c.get("pluginsDir" as never) as string | undefined ?? getDefaultOpenRigPath("plugins");
     const mirrorRepoRoot = c.get("mirrorRepoRoot" as never) as string | undefined;
 
-    // OPR.0.7.0.13: each Claude seat's own skills, audited per seat (seat output, never a source).
+    // OPR.0.7.0.13: each Claude and Codex seat's own skills, audited per seat (seat output, never a source).
     const { listSeatSkillRoots } = await import("../domain/seat-skill-storage.js");
     const claudeResult = await discoverSkillsWithProvenance({ runtime: "claude-code", homedir, cwd, seatSkillRoots: listSeatSkillRoots() });
-    const codexResult = await discoverSkillsWithProvenance({ runtime: "codex", homedir, cwd });
+    const codexResult = await discoverSkillsWithProvenance({ runtime: "codex", homedir, cwd, seatSkillRoots: listSeatSkillRoots(undefined, "codex") });
 
     const seenPaths = new Set<string>();
     const allSkills: typeof claudeResult.skills = [];

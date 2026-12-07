@@ -10,15 +10,14 @@ import Database from "better-sqlite3";
 import * as queueOwner from "../src/domain/queue-owner.js";
 import * as humanSelection from "../src/domain/workflow-human-destination.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
-import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG, findingDedupTag, parentBacklogTag }
-  from "../src/domain/queue-stuck-sweep.js";
+import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG, findingDedupTag, parentBacklogTag } from "../src/domain/queue-stuck-sweep.js";
 import { findQueueRecovery, recoveryId, recoveryTag } from "../src/domain/queue-recovery.js";
 import { queueRecoveryOwnsWake } from "../src/domain/queue-wake-ladder.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", () => {
   let db: Database.Database;
@@ -26,8 +25,7 @@ describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", ()
   let queue: QueueRepository;
   let seq: number;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     seq = 0;

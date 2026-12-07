@@ -12,8 +12,8 @@ sends that participant runs on your seat, under your accounts, and the result go
 
 ## Enroll in an account, then connect by name
 
-When your hub is an account's network, enroll this daemon once with the one-time code its page shows, then connect
-seats by name:
+When your hub is an account's network, enroll this daemon with the one-time code its page shows (one enrollment per
+network, each with its own code), then connect seats by name:
 
 ```bash
 rig network enroll <code> --site <site URL>          # or --code-file <path>, or --code-stdin
@@ -25,7 +25,10 @@ rig network connect <seat> --as <name>
   argument. Use exactly one of the three. The code is read by the `rig` command and sent to the daemon in the request,
   never on another command line. A file or input that can't be read, or is empty, stops the enroll; nothing else is
   tried. Standard input is read only with `--code-stdin`.
-- `enroll` trades the code, with this daemon's host id, for an installation key. The key is stored like a participant's
+- `enroll` trades the code, with this daemon's host id and, when it has one, this machine's name, for an installation
+  key. The name is `host.name` if set, else the hostname unless it's `localhost`, else the name of the one unarchived
+  rig other than `kernel` (stopped or running), and with none of those no name is sent. Set `host.name` first if
+  you'd rather not share the hostname; if the settings can't be read when you enroll, `host.name` is skipped and the rest of that order applies. The key is stored like a participant's
   token, under `<OpenRig home>/network-secrets/<installation>/key.json`, and is never returned or shown. A refused
   code says why; get a new one from the account page. If the account doesn't answer,
   whether it took the code is unknown: try again with the same code, and get a new one if that's refused.
@@ -68,6 +71,34 @@ Each enrollment has its own installation and key, and the others keep working wh
   connected through, and a seat that hasn't connected through any of them is shown the list to choose from. `connect`
   names the network it went through.
 - A seat is on one network at a time. `connect` never disconnects or moves a seat: disconnect it first.
+
+### Sharing this machine's fleet inventory
+
+An enrolled daemon can show its fleet inventory on the network's account page: this machine and the machines it has
+registered, with their rigs and seats and when each was last read. It's for display only: it connects nothing, lists no
+participant and uses no allowance. Joining and connecting work the same whether it's shared or not.
+
+It isn't shared until you choose to share it, with one exception: on a network you own, while your account has this
+machine registered as your own computer, it's shown without asking. Holding a network's code doesn't make the network
+yours, since someone you gave the code to enrolls the same way, and their machine's inventory stays theirs. When whether
+a network is yours isn't known (an older account that doesn't say, or no answer), nothing is shared.
+
+```bash
+rig network enroll <code> --site <site URL> --share-inventory   # share it from the start
+rig network sharing <network> on      # share it with this network
+rig network sharing <network> off     # don't, even on a network you own
+rig network sharing <network> auto    # the default: share it only on a network you own
+rig network sharing <network>         # show the current choice
+```
+
+- The choice is per network. It stays with the enrollment until you change it or unenroll; a replaced enrollment keeps
+  it only when the new code is for the same network.
+- Turning sharing off asks the account to delete what it holds for this machine. So does a network the account no
+  longer counts as yours, with the default choice (`auto`); with `on`, ownership isn't checked and it stays shared. That
+  request carries no inventory. `rig network status` says "the account holds none of it" once the account confirms.
+- The account checks too: it keeps a copy sent as your own network's only while it counts that network as yours.
+- `rig network status` shows, under each enrollment, your current choice, then what the account last did with the
+  inventory: accepted, and sent as your choice or as your own network, or why it isn't shared.
 
 ### Enroll again after a lost key or a removed installation
 

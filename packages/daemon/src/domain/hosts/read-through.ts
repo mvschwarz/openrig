@@ -24,6 +24,7 @@ import type { Context, Next } from "hono";
 import { getSelfHostId, resolvesToLocalHost } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost } from "./hosts-registry-reader.js";
 import { remoteRawRequest } from "./remote-daemon-http.js";
+import { authBearerTokenMiddleware } from "../../middleware/auth-bearer-token.js";
 
 // The 5s single-host READ deadline class (matches the shipped aggregate
 // read class in attention-aggregator.ts; deadline is a REQUIRED arg on the
@@ -36,8 +37,7 @@ export const READ_THROUGH_TIMEOUT_MS = 5_000;
 // `/*` matches one-or-more tail segments. v1 = the MVP read screens
 // (topology / project / library / dashboard-ps) exactly.
 //
-// Queue reads: a paired seat's queue (the list, with its filters and page
-// marker) and one row (the detail a row view and a decision action read).
+// Queue reads: a paired seat's list, one row, and scoped commit transitions.
 // The other single-segment queue GETs share the row's one-segment shape, so
 // READ_THROUGH_EXCLUDED names them and they stay refused (live streams,
 // identity and the operator views). GET /api/queue/attention-aggregate
@@ -82,11 +82,20 @@ export const READ_THROUGH_ALLOWLIST = [
   // A paired machine's queue: the selected seat's list and one of its rows. An action on a listed row keeps
   // its host through the mission-control forward.
   "/api/queue/list",
+  "/api/queue/commit-transitions",
   "/api/queue/:qitemId",
   // Talk: a paired seat's answer is its terminal transcript, read on its own machine (the read `rig transcript --host`
   // already makes). Only the tail: the grep sibling stays local.
   "/api/transcripts/:session/tail",
+  // A paired seat's earlier conversations: its native sessions, and one earlier
+  // session's raw record. The record is terminal-class, so the forwarding entry keeps its terminal guard (below).
+  "/api/rigs/:rigId/nodes/:logicalId/native-sessions",
+  "/api/sessions/:sessionName/generation-record-session",
 ] as const;
+
+/** Allowlisted reads that serve raw native records: terminal-class at their route, so forwarding them needs the same
+ *  terminal credential here, before anything is dialed (this edge runs before the route table and its guard). */
+const TERMINAL_CLASS_READS = [/^\/api\/sessions\/[^/]+\/generation-record-session$/];
 
 /** Exact paths an allowlist pattern's `:seg` would otherwise match: the queue router's other single-segment GETs. A
  *  test reads the router's source so a new one can't forward by accident. */
@@ -100,6 +109,8 @@ export const READ_THROUGH_EXCLUDED = [
   "/api/queue/recent-transitions",
   "/api/queue/watch",
   "/api/queue/sse",
+  // A seat's own inbox wait: a long poll on its own machine, and its check-in counts only for the seat reading itself.
+  "/api/queue/wait",
 ] as const;
 
 /** Origin response headers a forwarded read keeps: the queue list's page marker (the limit applied, and whether more
@@ -157,6 +168,14 @@ export function hostReadThrough() {
         { error: "read_through_path_not_allowed", boundary: "MH-3", hostId, path, message: MH3_BOUNDARY_MESSAGE },
         403,
       );
+    }
+
+    if (TERMINAL_CLASS_READS.some((shape) => shape.test(path))) {
+      let admitted = false;
+      const refused = await authBearerTokenMiddleware({
+        expectedToken: (c.get("terminalBearerToken" as never) as string | null | undefined) ?? null, diagnosticContext: "terminal",
+      })(c, async () => { admitted = true; });
+      if (!admitted) return refused ?? c.json({ error: "unauthorized" }, 401);
     }
 
     // Arch P2 leg 1: registry-validated BEFORE any dial — an unknown id is a

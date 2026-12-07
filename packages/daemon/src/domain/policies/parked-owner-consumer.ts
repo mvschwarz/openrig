@@ -83,6 +83,9 @@ export interface ParkedOwnerConsumerDeps {
     /** The same answer as recoveryOwnsWake for all of a seat's rows at once, the ids it owns: one read pass for the
      *  whole set instead of one per row. Preferred when present. */
     recoveryOwnedAmong?: (qitemIds: string[]) => ReadonlySet<string>;
+    /** #4502: the seat's rows inside the dispatch window of an active seat pool whose model the seat is: the pool acts on
+     *  them, so they are left out of the reminder. Without it, or when it throws, every row counts. */
+    inPoolDispatchWindow?: (sessionName: string, qitemIds: string[]) => ReadonlySet<string>;
   };
   /** Optional attempt provenance; the transport still binds the actual recipient. */
   occupantGeneration?: (sessionName: string) => string | null;
@@ -500,9 +503,17 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             const stillOpen = ids.filter((id) => fresh.has(id));
             const owned = deps.rows.recoveryOwnedAmong?.(stillOpen)
               ?? new Set(stillOpen.filter((id) => deps.rows.recoveryOwnsWake?.(id)));
-            const namedIds = stillOpen.filter((id) => !owned.has(id));
+            // #4502: a row the seat's pool is about to move stays the pool's while it is inside the pool's dispatch window.
+            let pooled: ReadonlySet<string> = new Set();
+            try {
+              if (deps.rows.inPoolDispatchWindow && stillOpen.length > 0) pooled = deps.rows.inPoolDispatchWindow(seat.sessionName, stillOpen);
+            } catch { /* a window that can't be read leaves every row in the reminder */ }
+            const namedIds = stillOpen.filter((id) => !owned.has(id) && !pooled.has(id));
             if (namedIds.length === 0) {
-              skipped.push({ seat: seat.sessionName, why: ids.some(id => fresh.has(id)) ? "recovery-already-owns-wake" : "obligation-closed-between-derive-and-wake" });
+              const why = stillOpen.some((id) => !owned.has(id) && pooled.has(id))
+                ? "pool-dispatch-window"
+                : ids.some(id => fresh.has(id)) ? "recovery-already-owns-wake" : "obligation-closed-between-derive-and-wake";
+              skipped.push({ seat: seat.sessionName, why });
               return undefined;
             }
 

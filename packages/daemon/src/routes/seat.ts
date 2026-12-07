@@ -15,6 +15,8 @@ import type { QueueRepository } from "../domain/queue-repository.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
 import { SeatSwitchClientService } from "../domain/seat-switch-client-service.js";
 import { SeatLifecycleService } from "../domain/seat-lifecycle-service.js";
+import { fleetRuns, planFleet, reconstructFleetRun, type FleetDeps, type FleetPlanRequest, type FleetRefusal } from "../domain/claude-fleet-restart.js";
+import { LOCAL_HOST_ID, getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { makePredecessorRecapResolver } from "../domain/predecessor-recap-resolver.js";
 import type { ContextUsageStore } from "../domain/context-usage-store.js";
 import { existsSync } from "node:fs";
@@ -26,6 +28,7 @@ import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
+import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
 import { PERMISSIONS_DENY } from "../domain/runner-permissions.js";
 
 export const seatRoutes = new Hono();
@@ -141,6 +144,40 @@ seatRoutes.post("/set-typing-guard/:seatRef", async c => {
     return c.json({ ...preference, tradeoff: "Hold retains all automatic input. Each draft-aware request attempts input or immediately holds with the exact refusal reason; retrying is a new attempt. Off permits new sends. Changing mode flushes no held message; a message held only for a draft is typed once draft-aware delivery sees a clear input." }, preference.pending ? 202 : 200);
   } catch (error) {
     return c.json({ error: (error as Error).message, code: (error as { code?: string }).code }, error instanceof DeliveryGuardError && error.code === "invalid_typing_guard" ? 400 : 409);
+  }
+});
+
+// #4490: a seat's optional wake window. The actor comes from the transport header, never the body; a terminal with no
+// seat identity is recorded as unattributed, as the typing guard records it.
+seatRoutes.get("/wake-window/:seatRef", c => {
+  const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter).deliveryGuard;
+  if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
+  try {
+    const target = guard.target(c.req.param("seatRef"));
+    return c.json({ ok: true, session: target.session, ...readWakeWindow(guard.db, target.nodeId) });
+  } catch (error) {
+    return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
+  }
+});
+
+seatRoutes.post("/wake-window/:seatRef", async c => {
+  const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter).deliveryGuard;
+  if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
+  const parsed = await c.req.json<unknown>().catch(() => null);
+  const body = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  if (typeof body.seconds !== "number" || (body.reason !== undefined && body.reason !== null && typeof body.reason !== "string")) {
+    return c.json({ ok: false, code: "invalid_wake_window", error: "Supply seconds (0 to turn it off) and, optionally, a reason as text." }, 400);
+  }
+  const actor = transportSenderSession(c) ?? UNATTRIBUTED_GUARD_ACTOR;
+  let target: ReturnType<typeof guard.target>;
+  try { target = guard.target(c.req.param("seatRef")); } catch (error) {
+    return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
+  }
+  try {
+    return c.json({ ok: true, session: target.session, ...setWakeWindow(guard.db, target.nodeId, body.seconds, actor, typeof body.reason === "string" ? body.reason : null) });
+  } catch (error) {
+    if (error instanceof WakeWindowError) return c.json({ ok: false, code: error.code, error: error.message }, 400);
+    throw error;
   }
 });
 
@@ -420,8 +457,14 @@ seatRoutes.post("/set-runtime/:seatRef/recover", async (c) => {
 });
 
 
-seatRoutes.post("/handover/:seatRef", async (c) => {
+// A separate checked route is intentional: an older daemon returns 404 instead of ignoring a new body field.
+const handoverHandler = (checked: boolean) => async (c: Context) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  if (checked && (!body || typeof body !== "object" || Array.isArray(body) || typeof body["expectOccupant"] !== "string")) return c.json({ ok: false,
+    code: "invalid_expect_occupant", noEffect: true, message: "A checked handover requires expectOccupant as a full generation UUID." }, 400);
+  // Refuse misplaced expectations too: a caller must never mistake this route for a checked operation.
+  if (!checked && "expectOccupant" in body) return c.json({ ok: false, code: "occupant_check_unavailable", noEffect: true,
+    message: "Use the checked handover route to enforce expectOccupant." }, 409);
   const service = new SeatHandoverService(handoverDeps(c));
   const result = await service.handover({
     seatRef: c.req.param("seatRef")!,
@@ -429,12 +472,15 @@ seatRoutes.post("/handover/:seatRef", async (c) => {
     source: typeof body["source"] === "string" ? body["source"] : null,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
     dryRun: body["dryRun"] === true,
+    ...(checked && typeof body["expectOccupant"] === "string" ? { expectOccupant: body["expectOccupant"] } : {}),
   });
 
   if (result.ok) {
     return c.json("plan" in result ? result.plan : result.result);
   }
 
+  if (result.code === "invalid_expect_occupant") return c.json(result, 400);
+  if (result.code === "occupant_changed" || result.code === "occupant_check_unavailable") return c.json(result, 409);
   if (result.code === "missing_reason" || result.code === "invalid_source") {
     return c.json(result, 400);
   }
@@ -465,18 +511,30 @@ seatRoutes.post("/handover/:seatRef", async (c) => {
     return c.json(result, 500);
   }
   return c.json(result, 404);
-});
+};
+seatRoutes.post("/handover/:seatRef", handoverHandler(false));
+seatRoutes.post("/handover/:seatRef/checked", handoverHandler(true));
 
 // #2985 / #2861: adopt the running successor of a handover that failed after launching it, keeping its conversation.
-seatRoutes.post("/handover/:seatRef/recover", async (c) => {
+const handoverRecoverHandler = (checked: boolean) => async (c: Context) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const service = new SeatHandoverService(handoverDeps(c));
+  if (checked && (!body || typeof body !== "object" || Array.isArray(body))) return c.json({ ok: false,
+    code: "invalid_expect_occupant", noEffect: true, message: "A checked recovery requires an object with expectOccupant." }, 400);
+  if (checked && ("source" in body || body["dryRun"] === true)) return c.json({ ok: false,
+    code: "invalid_options", noEffect: true, message: "Checked recovery takes no source and has no dry run." }, 400);
+  if (checked && typeof body["expectOccupant"] !== "string") return c.json({ ok: false,
+    code: "invalid_expect_occupant", noEffect: true, message: "A checked recovery requires expectOccupant as a full generation UUID." }, 400);
+  if (!checked && "expectOccupant" in body) return c.json({ ok: false, code: "occupant_check_unavailable", noEffect: true,
+    message: "Use the checked recovery route to enforce expectOccupant." }, 409);
   const result = await service.recover({
+    ...(checked && typeof body["expectOccupant"] === "string" ? { expectOccupant: body["expectOccupant"] } : {}),
     seatRef: c.req.param("seatRef")!,
     reason: typeof body["reason"] === "string" ? body["reason"] : null,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
   });
   if (result.ok) return c.json("plan" in result ? result.plan : result.result);
+  if (result.code === "invalid_expect_occupant") return c.json(result, 400);
   if (result.code === "missing_reason" || result.code === "seat_ref_required") return c.json(result, 400);
   if (result.code === "no_handover_to_recover" || result.code === "discovered_not_found") return c.json(result, 404);
   if (result.code === "recover_runtime_unsupported") return c.json(result, 501);
@@ -484,7 +542,9 @@ seatRoutes.post("/handover/:seatRef/recover", async (c) => {
   if (result.code === "handover_commit_failed") return c.json(result, 500);
   if (result.code === "seat_not_found") return c.json(result, 404);
   return c.json(result, 409);
-});
+};
+seatRoutes.post("/handover/:seatRef/recover", handoverRecoverHandler(false));
+seatRoutes.post("/handover/:seatRef/checked/recover", handoverRecoverHandler(true));
 
 // S5 (OPR.0.5.4.7) — the seat-lifecycle verb surface: set-model / stop / clean.
 // One service, one resolution path, one status mapping shared by all three verbs.
@@ -748,6 +808,7 @@ seatRoutes.post("/launch/:seatRef", async (c) => {
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     stop: body["stop"] === true,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
+    recap: body["recap"] === true,
   });
   if (result.ok) return c.json(result);
   return c.json(result, seatLifecycleStatus(result.code));
@@ -781,6 +842,101 @@ seatRoutes.post("/restart-verify/:seatRef", async (c) => {
     expectAccount: typeof body["expectAccount"] === "string" ? body["expectAccount"] : null,
   });
   return result.ok ? c.json(result) : c.json(result, seatLifecycleStatus(result.code));
+});
+
+// #3766 fleet form: plan this daemon's Claude seats in bulk, apply one digest, follow the run, cancel it. Each seat is
+// restarted exactly as /restart restarts it (pinned to its node, its plan's fingerprint, under its lifecycle lease).
+export function fleetDeps(c: { get(key: never): unknown }): FleetDeps {
+  const lifecycle = seatLifecycleService(c);
+  const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
+  return {
+    db: (c.get("rigRepo" as never) as RigRepository).db,
+    hostId: getSelfHostId() ?? LOCAL_HOST_ID,
+    restartInPlace: (input) => lifecycle.restartInPlace(input),
+    verifyRestartInPlace: (input) => lifecycle.verifyRestartInPlace(input),
+    ...(transport ? { readiness: async (sessionName: string, opts: { paneOnly: boolean; signal?: AbortSignal }) => {
+      // The send-readiness reading `rig send --wait-for-idle` uses, without allowDraft: one observation, no lease.
+      const readPane = () => transport.waitUntilIdle(sessionName, 5_000, opts.signal,
+        { singleObservation: true, ...(opts.paneOnly ? { readinessFromPaneOnly: true as const } : {}) });
+      const read = await readPane();
+      if (!read.ok) return { state: read.activity.state, detail: read.error };
+      // Under the lease, idle also needs the input box itself to read empty: the pane can read idle from its mode footer
+      // with a draft in the box above it. Then the pane once more: a prompt submitted between the two readings leaves an
+      // empty box while its turn runs, and that turn shows in the pane's frame or in its fresh runtime hook.
+      if (opts.paneOnly) {
+        const box = await transport.claudeComposerEmpty(sessionName);
+        if (!box.empty) return { state: "draft", detail: box.detail };
+        const again = await readPane();
+        if (!again.ok) return { state: again.activity.state, detail: again.error };
+      }
+      return { state: "idle", detail: "idle" };
+    } } : {}),
+  };
+}
+
+function fleetRequest(body: Record<string, unknown>): FleetPlanRequest | FleetRefusal {
+  const rigs = Array.isArray(body["rigs"]) ? body["rigs"].filter((r): r is string => typeof r === "string") : [];
+  // Absent or null means no wait; any other value that isn't a number is refused, never read as no wait (the domain checks
+  // a number is a whole one above 0).
+  const wait = body["waitForIdle"];
+  if (wait !== undefined && wait !== null && typeof wait !== "number") {
+    return { ok: false, code: "invalid_wait", message: "--wait-for-idle takes a whole number of seconds above 0." };
+  }
+  return {
+    rigs,
+    allRigs: body["allRigs"] === true,
+    runtime: typeof body["runtime"] === "string" ? body["runtime"] : null,
+    caller: typeof body["caller"] === "string" ? body["caller"] : null,
+    waitForIdle: typeof wait === "number" ? wait : null,
+  };
+}
+
+function fleetStatus(code: FleetRefusal["code"]): 400 | 404 | 409 {
+  return code === "unknown_rig" || code === "unknown_run" ? 404 : code === "rig_ambiguous" || code === "nothing_to_cancel" ? 409 : 400;
+}
+
+seatRoutes.post("/restart-fleet-plan", async (c) => {
+  const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  const request = fleetRequest(body);
+  if ("ok" in request) return c.json(request, fleetStatus(request.code));
+  const result = await planFleet(fleetDeps(c), request);
+  return result.ok ? c.json(result) : c.json(result, fleetStatus(result.code));
+});
+
+// The apply returns at once with the run's handle (answer 2); the run goes on in the daemon whatever happens to the
+// request. A second accepted run waits its turn; a request for a run already accepted follows it.
+seatRoutes.post("/restart-fleet", async (c) => {
+  const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  const request = fleetRequest(body);
+  if ("ok" in request) return c.json(request, fleetStatus(request.code));
+  const result = fleetRuns.accept(fleetDeps(c), {
+    ...request,
+    digest: typeof body["digest"] === "string" ? body["digest"] : "",
+    reason: typeof body["reason"] === "string" ? body["reason"] : "",
+    operator: typeof body["operator"] === "string" ? body["operator"] : null,
+  });
+  return result.ok ? c.json(result, result.following ? 200 : 202) : c.json(result, fleetStatus(result.code));
+});
+
+// Read-only: the run, its current step and each seat's result so far; after a daemon restart, what the seats' own
+// restart journals still show, and what can't be known.
+seatRoutes.get("/restart-fleet/:handle", (c) => {
+  const handle = c.req.param("handle")!;
+  const run = fleetRuns.view(handle) ?? reconstructFleetRun((c.get("rigRepo" as never) as RigRepository).db, handle);
+  return run ? c.json({ ok: true, run })
+    : c.json({ ok: false, code: "unknown_run", message: `This daemon holds no run ${handle}, and no seat's restart journal names it. If the daemon restarted since, or the run is older than the last ones it keeps, the results of seats that weren't restarted aren't known.` }, 404);
+});
+
+seatRoutes.post("/restart-fleet-cancel", async (c) => {
+  // No handle cancels the active run, so only a readable object that leaves it out means that. A body that isn't one,
+  // or a handle that isn't a non-empty string, is refused rather than read as no handle.
+  const body: unknown = await c.req.json().catch(() => undefined);
+  const handle = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>)["handle"] : null;
+  if (handle === null || (handle !== undefined && (typeof handle !== "string" || !handle.trim()))) {
+    return c.json({ ok: false, code: "invalid_handle", message: "Name the run to cancel by its handle (fleet-…), or send no handle to cancel the active run." }, 400);
+  }
+  const result = fleetRuns.cancel(handle ?? null);
+  return result.ok ? c.json(result) : c.json(result, fleetStatus(result.code));
 });
 
 seatRoutes.post("/continue/:seatRef", async (c) => {

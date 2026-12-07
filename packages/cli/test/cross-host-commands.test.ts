@@ -75,6 +75,19 @@ function deps(overrides: { run?: (h: never, argv: readonly string[], opts?: RunC
 // ---------------------------------------------------------------------------
 
 describe("send --host (cross-host short-circuit)", () => {
+  it("a message that starts with -- reaches the remote as the message: options first, then --", async () => {
+    const captureCalls: { argv?: readonly string[] } = {};
+    const cmd = sendCommand(deps({
+      run: async (_h, argv) => {
+        captureCalls.argv = argv;
+        return { ok: true, failedStep: "none", stdout: "Sent to dev-impl@my-rig\n", stderr: "", remoteExitCode: 0 };
+      },
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "--json", "dev-impl@my-rig", "--", "--help me, this text starts with dashes"], { from: "user" });
+    expect(captureCalls.argv).toEqual(["rig", "send", "--from", "origin@rig-a", "--json", "--", "dev-impl@my-rig", "--help me, this text starts with dashes"]);
+    expect(captureCalls.argv!.indexOf("--")).toBe(captureCalls.argv!.length - 3);
+  });
+
   it("happy path: forwards reconstructed argv to the executor and surfaces remote stdout verbatim", async () => {
     const captureCalls: { argv?: readonly string[] } = {};
     const cmd = sendCommand(deps({
@@ -87,7 +100,7 @@ describe("send --host (cross-host short-circuit)", () => {
     // P18: with a resolved origin seat (stubbed above) the reconstruction deterministically appends
     // `--from <derived origin>` from the seat env (never a caller override) — the P23-D1 skew-compat shim
     // for pre-I4 remotes, not a boundary guard. An env-less origin would omit `--from`.
-    expect(captureCalls.argv).toEqual(["rig", "send", "dev-impl@my-rig", "hello world", "--verify", "--from", "origin@rig-a"]);
+    expect(captureCalls.argv).toEqual(["rig", "send", "--verify", "--from", "origin@rig-a", "--", "dev-impl@my-rig", "hello world"]);
     expect(captured.stdoutLines[0]).toBe("[via host=vm-a (vm-a.local)]");
     const stdoutText = captured.stdoutWrites.join("");
     expect(stdoutText).toContain("Verified: yes");

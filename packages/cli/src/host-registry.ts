@@ -1,9 +1,12 @@
-import { existsSync, lstatSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+import { readHostHeaders } from "@openrig/daemon/host-headers";
+import { existsSync, lstatSync, readFileSync, writeFileSync, renameSync, mkdirSync, rmSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
-import { getDefaultOpenRigPath } from "./openrig-compat.js";
+import { basename, dirname, join, resolve } from "node:path";
+import { getDefaultOpenRigPath, getOpenRigHome } from "./openrig-compat.js";
 import { VIRTUAL_DOMAIN_TOKENS } from "./session-name.js";
 import type { FailedStep } from "./cross-host-types.js";
+import { DaemonClient, RemoteOutcomeUnconfirmedError, operatorAuthHeaders } from "./client.js";
 
 export type { FailedStep };
 
@@ -52,6 +55,17 @@ export function bearerAuthHeaders(token: string | undefined): Record<string, str
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+/** Everything a request to this host carries besides its own content: its bearer (if any) and the extra headers its
+ *  headers_file names (if any), read now. `extra` says the second applies, so the caller doesn't follow a redirect: it
+ *  would carry those headers to another address. A configured pointer that doesn't resolve fails, naming only its path. */
+export function hostRequestHeaders(host: HttpHostEntry): { ok: true; headers: Record<string, string>; extra: boolean } | RemoteBearerFailure {
+  const bearer = resolveRemoteBearer(host);
+  if (!bearer.ok) return bearer;
+  const extra = readHostHeaders(host);
+  if (!extra.ok) return { ok: false, failedStep: "permission-gate", error: extra.detail };
+  return { ok: true, headers: { ...bearerAuthHeaders(bearer.token), ...extra.headers }, extra: Object.keys(extra.headers).length > 0 };
+}
+
 export function classifyHttpFailedStep(status: number, body?: { error?: string }): FailedStep {
   if (status >= 200 && status < 300) return "none";
   if (status === 401 || status === 403) return "permission-gate";
@@ -59,7 +73,9 @@ export function classifyHttpFailedStep(status: number, body?: { error?: string }
   return "remote-daemon-unreachable";
 }
 
-export function classifyHttpError(_err: unknown): FailedStep {
+export function classifyHttpError(err: unknown): FailedStep {
+  // 202 unconfirmed from a remote (client.ts): it may have arrived, so the outcome is unknown, never "unreachable".
+  if (err instanceof RemoteOutcomeUnconfirmedError) return "remote-outcome-unknown";
   return "remote-daemon-unreachable";
 }
 
@@ -94,6 +110,9 @@ export interface HttpHostEntry {
   url: string;
   bearer_env?: string;
   bearer_file?: string;
+  /** A private file of extra request headers for this host only (`Name: value` lines, such as an access gateway's
+   *  service token), read at call time and sent on every request to `url`, never to another origin. */
+  headers_file?: string;
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
   notes?: string;
@@ -110,11 +129,25 @@ export interface PullReceiverEntry {
   notes?: string;
 }
 
-/** Any entry hosts.yaml holds: a transport entry or an address-less pull receiver. */
-export type RegistryEntry = HostEntry | PullReceiverEntry;
+/** A machine with no route in that dials its home daemon and holds a channel there (the daemon's reverse-channel.ts). Never called,
+ *  so it has no address; its bearer is the pairing token, which the home sends with each request over that channel. The daemon's
+ *  reader twin holds the same shape (hosts-registry-reader.ts ReverseHostEntry). */
+export interface ReverseHostEntry {
+  id: string;
+  hostId?: string;
+  transport: "reverse";
+  bearer_env?: string;
+  bearer_file?: string;
+  notes?: string;
+}
+
+/** Any entry hosts.yaml holds: a transport entry, an address-less pull receiver, or a machine that dials in. */
+export type RegistryEntry = HostEntry | PullReceiverEntry | ReverseHostEntry;
 
 export interface HostRegistry {
   hosts: HostEntry[];
+  /** `transport: reverse` entries, in file order. Kept out of `hosts`; resolveHost reaches one through the local daemon. */
+  reverseHosts?: ReverseHostEntry[];
   /** #3269: address-less `queue_delivery: pull` entries, in file order. Kept out of `hosts` so no
    *  transport consumer ever sees an entry it cannot call. The validator always sets it; optional so
    *  a registry literal of transport entries alone still type-checks. */
@@ -225,6 +258,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
   const seenIds = new Set<string>();
   const validated: HostEntry[] = [];
   const pullReceivers: PullReceiverEntry[] = [];
+  const reverseHosts: ReverseHostEntry[] = [];
   for (let i = 0; i < hosts.length; i++) {
     const raw = hosts[i];
     const prefix = `host registry at ${sourcePath}: hosts[${i}]`;
@@ -263,7 +297,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
     }
     const transport = entry["transport"];
     const isPullReceiver = transport === undefined && queueDelivery === "pull";
-    if (!isPullReceiver && (typeof transport !== "string" || !KNOWN_TRANSPORTS.has(transport))) {
+    const isReverse = transport === "reverse";
+    if (!isPullReceiver && !isReverse && (typeof transport !== "string" || !KNOWN_TRANSPORTS.has(transport))) {
       return {
         ok: false,
         error: `${prefix}.transport: must be one of ${[...KNOWN_TRANSPORTS].sort().join(", ")} (got ${JSON.stringify(transport)})${transport === undefined ? "; a host that receives queue rows by pull has no transport and sets queue_delivery: pull instead" : ""}`,
@@ -294,6 +329,31 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
     }
 
+    if (isReverse) {
+      // A machine that dials in is never called, so it takes no address; its one bearer is the pairing token (the daemon's twin).
+      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"] as const) {
+        if (entry[key] !== undefined) {
+          return { ok: false, error: `${prefix}.${key}: a reverse host dials its home daemon and is never called, so it takes no ${key}` };
+        }
+      }
+      const bearerEnv = entry["bearer_env"];
+      const bearerFile = entry["bearer_file"];
+      if ((bearerEnv === undefined) === (bearerFile === undefined)) {
+        return { ok: false, error: `${prefix}: a reverse host needs exactly one of bearer_env or bearer_file (its pairing token)` };
+      }
+      const value = bearerEnv ?? bearerFile;
+      if (typeof value !== "string" || value.trim() === "") {
+        return { ok: false, error: `${prefix}.${bearerEnv !== undefined ? "bearer_env" : "bearer_file"}: must be a non-empty string` };
+      }
+      reverseHosts.push({
+        id,
+        ...(hostId !== undefined ? { hostId: hostId as string } : {}),
+        transport: "reverse",
+        ...(bearerEnv !== undefined ? { bearer_env: bearerEnv as string } : { bearer_file: bearerFile as string }),
+        ...(notes !== undefined ? { notes: notes as string } : {}),
+      });
+      continue;
+    }
     if (isPullReceiver) {
       for (const key of PULL_RECEIVER_ADDRESS_FIELDS) {
         if (entry[key] !== undefined) {
@@ -383,6 +443,10 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (hasFile && (typeof bearerFile !== "string" || bearerFile.trim() === "")) {
         return { ok: false, error: `${prefix}.bearer_file: must be a non-empty file path` };
       }
+      const headersFile = entry["headers_file"];
+      if (headersFile !== undefined && (typeof headersFile !== "string" || headersFile.trim() === "")) {
+        return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
+      }
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -390,12 +454,13 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         url: url as string,
         ...(hasEnv ? { bearer_env: bearerEnv as string } : {}),
         ...(hasFile ? { bearer_file: bearerFile as string } : {}),
+        ...(headersFile !== undefined ? { headers_file: headersFile as string } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     }
   }
-  return { ok: true, registry: { hosts: validated, pullReceivers } };
+  return { ok: true, registry: { hosts: validated, pullReceivers, ...(reverseHosts.length > 0 ? { reverseHosts } : {}) } };
 }
 
 /**
@@ -415,11 +480,22 @@ export function resolveHost(
   // across the WHOLE registry before any join key — that tiebreak is defined rather than accidental,
   // even though a collision with a random self-id is near-impossible. A registry-declared `hostId`
   // outranks a sidecar-learned binding for the same reason: the operator wrote it down.
-  const match = registry.hosts.find((h) => h.id === id)
-    ?? registry.hosts.find((h) => h.hostId === id)
-    ?? (learnedBindings ? registry.hosts.find((h) => learnedBindings[h.id]?.hostId === id) : undefined);
-  if (match) return { ok: true, host: match };
-  const knownIds = registry.hosts.map((h) => h.id).slice(0, 10);
+  // Reverse entries take part at every step, so an id is never shadowed by another entry's join key.
+  // A machine that dials in has no address of its own: every --host verb reaches it through this machine's own daemon, which sends
+  // the request over that machine's channel with the pairing token (the daemon's /api/hosts/<id>/via/<path>). The request to this
+  // daemon carries this daemon's own operator bearer, as every local write does.
+  const reverseHosts = registry.reverseHosts ?? [];
+  const pick = (test: (h: { id: string; hostId?: string }) => boolean): HostResolution | undefined => {
+    const direct = registry.hosts.find(test);
+    if (direct) return { ok: true, host: direct };
+    const reverse = reverseHosts.find(test);
+    return reverse ? { ok: true, host: reverseViaLocalDaemon(reverse) } : undefined;
+  };
+  const found = pick((h) => h.id === id)
+    ?? pick((h) => h.hostId === id)
+    ?? (learnedBindings ? pick((h) => learnedBindings[h.id]?.hostId === id) : undefined);
+  if (found) return found;
+  const knownIds = [...registry.hosts, ...(registry.reverseHosts ?? [])].map((h) => h.id).slice(0, 10);
   const idsHint = knownIds.length > 0
     ? ` Known host ids: ${knownIds.join(", ")}${registry.hosts.length > knownIds.length ? ` (+${registry.hosts.length - knownIds.length} more)` : ""}.`
     : " (registry is empty)";
@@ -429,6 +505,29 @@ export function resolveHost(
   };
 }
 
+/** The http entry a reverse host resolves to: this machine's own daemon's relay for it. */
+export function reverseViaLocalDaemon(reverse: ReverseHostEntry, localBaseUrl: string = new DaemonClient().baseUrl): HttpHostEntry {
+  // Use the same own-daemon credential as a local operator call, keeping only its pointer in the projected entry.
+  const localAuth = operatorAuthHeaders();
+  const bearer = !localAuth.Authorization ? {}
+    : process.env.OPENRIG_AUTH_BEARER_TOKEN?.trim() ? { bearer_env: "OPENRIG_AUTH_BEARER_TOKEN" }
+    : process.env.OPENRIG_TERMINAL_BEARER_TOKEN?.trim() ? { bearer_env: "OPENRIG_TERMINAL_BEARER_TOKEN" }
+    : { bearer_file: join(getOpenRigHome(), "terminal-token") };
+  return {
+    id: reverse.id,
+    ...(reverse.hostId !== undefined ? { hostId: reverse.hostId } : {}),
+    transport: "http",
+    url: `${localBaseUrl.replace(/\/+$/, "")}/api/hosts/${encodeURIComponent(reverse.id)}/via`,
+    ...bearer,
+    ...(reverse.notes !== undefined ? { notes: reverse.notes } : {}),
+  };
+}
+
+/** True for a machine that dials its home daemon (`transport: reverse`). */
+export function isReverseEntry(entry: RegistryEntry): entry is ReverseHostEntry {
+  return "transport" in entry && entry.transport === "reverse";
+}
+
 /** #3269: true for an address-less pull receiver, false for an ssh or http entry. */
 export function isPullReceiverEntry(entry: RegistryEntry): entry is PullReceiverEntry {
   return !("transport" in entry);
@@ -436,7 +535,8 @@ export function isPullReceiverEntry(entry: RegistryEntry): entry is PullReceiver
 
 /** #3269: every entry in the order a rewrite writes it back: transport entries, then pull receivers. */
 export function allRegistryEntries(registry: HostRegistry): RegistryEntry[] {
-  return [...registry.hosts, ...(registry.pullReceivers ?? [])];
+  // Reverse entries too, so a rewrite (`rig host add/edit/remove`) keeps them and an id they hold is taken.
+  return [...registry.hosts, ...(registry.pullReceivers ?? []), ...(registry.reverseHosts ?? [])];
 }
 
 /** #3269: the registry entry a queue destination host token names when that host receives queue rows by pull.
@@ -450,7 +550,7 @@ export function resolvePullReceiver(
   // so a token that names an ordinary entry stays that entry's and is never staged for a pull.
   const all = allRegistryEntries(registry);
   const match = all.find((e) => e.id === token) ?? all.find((e) => e.hostId === token);
-  if (!match || match.queue_delivery !== "pull") return null;
+  if (!match || isReverseEntry(match) || match.queue_delivery !== "pull") return null;
   return { id: match.id, ...(match.hostId !== undefined ? { hostId: match.hostId } : {}), entry: match };
 }
 
@@ -524,7 +624,7 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 // (target, url) keep the validator's non-empty rule; remove deletes ONLY the
 // registry entry (no credential files, no learned identity, no selection).
 // #3269: queue_delivery, queue_pull and queue_pull_as clear the same way; a
-// pull receiver edits its notes only; every rewrite keeps the pull receivers
+// pull receiver edits its hostId and notes; every rewrite keeps the pull receivers
 // (written after the transport entries).
 //
 // The daemon twin (packages/daemon/src/domain/hosts/hosts-registry-writer.ts)
@@ -533,14 +633,16 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 // ---------------------------------------------------------------------------
 
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
-const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull", readonly string[]> = {
+const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly string[]> = {
   ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
-  http: ["url", "notes", "queue_delivery"],
-  pull: ["notes"],
+  http: ["url", "notes", "queue_delivery", "headers_file"],
+  pull: ["hostId", "notes"],
+  // A machine that dials in: its notes only; its credential changes by pairing again.
+  reverse: ["notes"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }
@@ -625,7 +727,46 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
   return { ok: true, path, entry, previous };
 }
 
+/** Record that `rig host pair` wrote this token file as it is now: its marker (<file>.paired) names the sha256 of its bytes, the
+ *  daemon's rule (paired-token.ts), so removing the host deletes the file and pairing it again starts clean. Throws when it can't be
+ *  written. */
+export function recordPairingTokenFile(tokenFile: string, bytes: Buffer = readFileSync(tokenFile)): void {
+  // The bytes pairing WROTE when it has them (the daemon's rule, paired-token.ts): a file replaced between its write and this marker is
+  // never recorded as pairing's.
+  const marker = `${tokenFile}.paired`, tmp = `${marker}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, `${createHash("sha256").update(bytes).digest("hex")}\n`, { mode: 0o600, flag: "wx" });
+  try { renameSync(tmp, marker); } catch (err) { rmSync(tmp, { force: true }); throw err; }
+}
+
+/** Undo pairing's own write: the token file only while it still holds exactly `bytes` (or, after a failed write, a part of them), and
+ *  its marker only while it names them. Another writer's file in between stays. -> whether the token file was removed. */
+export function undoPairingTokenFile(tokenFile: string, bytes: Buffer): boolean {
+  let removed = false;
+  try { const now = readFileSync(tokenFile); if (now.length <= bytes.length && bytes.subarray(0, now.length).equals(now)) { rmSync(tokenFile, { force: true }); removed = true; } } catch { /* gone or unreadable: left */ }
+  try { if (readFileSync(`${tokenFile}.paired`, "utf8").trim() === createHash("sha256").update(bytes).digest("hex")) rmSync(`${tokenFile}.paired`, { force: true }); } catch { /* none */ }
+  return removed;
+}
+
 /** Remove ONE entry — only the registry entry; nothing else is touched. */
+/** The token file pairing wrote for a removed entry (secrets/host-<id>.token under this OpenRig home, or host-<id>+<8 hex>.token, which
+ *  pairing writes beside a file it didn't write; only when it is that entry's own bearer_file), deleted so pairing the same machine
+ *  again starts clean. The daemon's remove follows the same rule. Any other credential file stays. Returns null when the entry names
+ *  no such file. */
+export function removePairingTokenFile(entry: { id: string; bearer_file?: string }, home: string = getOpenRigHome()): { path: string; removed: boolean } | null {
+  if (typeof entry.bearer_file !== "string") return null;
+  // The daemon's rule (paired-token.ts): pairing's marker names the sha256 of the bytes it wrote, and only a file that still holds
+  // them is pairing's. A file written by hand at that path, or put there in place of pairing's, stays.
+  const secrets = join(home, "secrets"), name = basename(entry.bearer_file), beside = `host-${entry.id}+`;
+  if (resolve(dirname(entry.bearer_file)) !== resolve(secrets)) return null;
+  if (name !== `host-${entry.id}.token` && !(name.startsWith(beside) && /^[0-9a-f]{8}\.token$/.test(name.slice(beside.length)))) return null;
+  const own = join(secrets, name);
+  try {
+    const recorded = readFileSync(`${own}.paired`, "utf8").trim();
+    if (!/^[0-9a-f]{64}$/.test(recorded) || createHash("sha256").update(readFileSync(own)).digest("hex") !== recorded) return null;
+  } catch { return null; }
+  try { rmSync(own, { force: true }); rmSync(`${own}.paired`, { force: true }); return { path: own, removed: true }; } catch { return { path: own, removed: false }; }
+}
+
 export function removeHostEntry(id: string, path: string = defaultHostRegistryPath()): RemoveHostResult {
   const loaded = loadExistingForWrite(path);
   if (!loaded.ok) return loaded;

@@ -8,6 +8,7 @@ import type { UsageRefreshResult } from "./usage-windows.js";
 import type { CodexRestartInPlaceResult } from "../seat-lifecycle-service.js";
 import type { PeerReport } from "../seat-restart-in-place.js";
 import type { ClaudeSeatTokenRef } from "../claude-seat-token.js";
+import type { ClaudeTokenStepSessionRead } from "../seat-launch-environment.js";
 import type { CredentialPrecedence } from "../claude-credential-precedence.js";
 import type { LaunchEffortSelection } from "../seat-effort.js";
 import type { AssignmentPlan } from "./assignment-plan.js";
@@ -107,15 +108,27 @@ export interface ClaudeSeatRelaunch {
   /** A snapshot taken now, and whether restoring this seat from it resumes its conversation. */
   snapshot(rigId: string, nodeId: string): { snapshotId: string; resumes: true; conversation: string | null } | { snapshotId: string; resumes: false; why: string };
   /** For a stopped seat: the snapshot a plain `rig launch <rig> <seat>` selects, read without taking a new one, and whether
-   *  that launch resumes its conversation, as restore decides it (including its automatic periodic carry). `automatic`:
-   *  it resumes only through that carry, so naming the snapshot (`--snapshot-id`) would turn the carry off. */
-  nextLaunch(rigId: string, nodeId: string): { snapshotId: string; resumes: true; automatic: boolean; conversation: string | null } | { snapshotId: string | null; resumes: false; why: string };
+   *  that launch resumes its conversation, as restore decides it. `via` says how it resumes:
+   *  - `snapshot`: the snapshot's own conversation, so naming it (`--snapshot-id`) resumes the same one;
+   *  - `periodic-carry`: restore's automatic periodic carry, which naming the snapshot turns off;
+   *  - `current-conversation`: the seat's current conversation, which the snapshot predates. The plain launch follows it,
+   *    and naming the snapshot would resume the snapshot's older one instead.
+   *  A seat that belongs to no pod is restored only by `--snapshot-id` (its plain launch is a node launch, with no restore),
+   *  so its forecast is always what naming the selected snapshot resumes: `snapshot`, or not resumable. `saveOnly`: such a
+   *  seat whose conversation only the periodic carry would resume, which no launch of it uses; the reference is still saved
+   *  for its next Claude start, as before, and no launch is promised. */
+  nextLaunch(rigId: string, nodeId: string): { snapshotId: string; resumes: true; via: "snapshot" | "periodic-carry" | "current-conversation"; conversation: string | null } | { snapshotId: string | null; resumes: false; why: string; saveOnly?: true };
   /** Runs `fn` holding the seat's lifecycle lease (the one its stop, launch and restore take), so no other one runs on the
    *  seat in between. A wait for it ends with the seat as it is then. */
   exclusive<T>(nodeId: string, fn: () => Promise<T>): Promise<T>;
   /** The running Claude's `--effort` (null: launched without one) beside the effort its relaunch would launch with, and
    *  whether that one is the seat's own explicit choice (`rig seat set-effort`). null when the running process can't be read. */
   effortChange?(nodeId: string, pane: string): Promise<{ running: string | null; relaunch: string | null; relaunchIsSeatChoice: boolean } | null>;
+  /** What one read of this running seat's tmux session found, before anything is touched, when it would leave a relaunch's
+   *  token step out: no OpenRig identity, or another seat's. An observation at that read; the relaunch's launch checks again.
+   *  Null when the session names the seat, and without a read when the relaunch takes the managed launch (its binding carries
+   *  a Claude permission mode), which stages the step from the seat's binding; `unchecked` when it can't be read now. */
+  tokenStepProblem?(seat: string, nodeId: string): Promise<ClaudeTokenStepSessionRead>;
   /** Relaunch only this seat from that snapshot in its own pane: its process ends in place, the pane and its scrollback stay,
    *  and restore resumes the conversation there. `effect: "none"` when it was refused before anything stopped. `effort`:
    *  launch with it in place of the seat's saved effort (the running process's own, kept by a switch), unless the seat
@@ -141,7 +154,9 @@ export interface SeatSwitchReport {
   credentialKind?: "api-key";
   /** Claude: the conversation the relaunch resumes. */
   conversation?: string | null;
-  /** Whether the seat's login source is now `account`. */
+  /** Codex: whether the home's active login is now `account`. Claude: whether the seat's saved token reference is now
+   *  `account`, the selection its launches use from now on. It isn't evidence the running Claude uses it: a relaunch's token
+   *  step can fall back, and `tokenApplied` says what that relaunch's step did. */
   loginChanged: boolean;
   /** Codex: the outgoing login, saved in the same home first under a name of its own; null when the home had no active login. */
   savedBefore?: string | null;

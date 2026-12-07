@@ -3,14 +3,13 @@
 // sampled. Whatever couldn't be read says unknown, never a cause.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
 import { seatEvidenceReader, type SeatEvidence } from "../src/domain/seat-evidence.js";
 import type { ContextUsage } from "../src/domain/types.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SEAT = "worker@r";
 
@@ -25,8 +24,7 @@ describe("#331: a stall finding names the evidence already held about its seat",
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   });
   afterEach(() => db.close());

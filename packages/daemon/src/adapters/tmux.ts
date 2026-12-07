@@ -2393,7 +2393,9 @@ export class TmuxAdapter {
    * buffer leaks. Unique temp + buffer names per call keep parallel `rig up`
    * seats from colliding.
    */
-  async sendText(target: string, text: string, beforeInput?: () => void, options?: { bracketed?: boolean; beforePaste?: (pane: string) => Promise<void> }): Promise<TmuxResult> {
+  async sendText(target: string, text: string, beforeInput?: () => void, options?: {
+    bracketed?: boolean; beforePaste?: (pane: string) => Promise<void>; noAutomaticResubmit?: boolean;
+  }): Promise<TmuxResult> {
     return this.guardedInput(target, (pane, beforeWrite) => {
       const guard = this.deliveryGuard;
       const identity = this.freshManaged.get(target)?.nodeId ?? target;
@@ -2411,7 +2413,7 @@ export class TmuxAdapter {
           const enter = async () => { beforeWrite(); beforeInput?.(); return (await this.sendKeysUnchecked(pane, ["Enter"])).ok; };
           if (checkDraft) await guard!.beforeInput(identity, false, text, { checks, enter });
         },
-        afterPaste: async () => { if (checkDraft) await guard!.notePasted(identity, text); },
+        afterPaste: async () => { if (checkDraft) await guard!.notePasted(identity, text, options?.noAutomaticResubmit); },
       } : undefined;
       return this.sendTextUnchecked(pane, text, () => { beforeWrite(); beforeInput?.(); }, options?.bracketed, policy);
     }, false, "text");
@@ -2692,11 +2694,15 @@ export class TmuxAdapter {
    *  A seat's session is stopped only when it carries that seat's OpenRig marker, and each effect runs only while that
    *  id still names a session on the server it was read from: a replaced server reuses ids for other terminals.
    *  A checked caller's validation may be asynchronous (a fresh process observation); it's awaited right before each
-   *  effect, after this method's own reads, and the guard's synchronous check runs after it. */
-  async killSession(name: string, beforeEffect?: () => void | Promise<void>): Promise<TmuxResult> {
+   *  effect, after this method's own reads, and the guard's synchronous check runs after it. `onlyPane` also checks
+   *  the expected pane and the session's window and pane counts in the tmux command that performs each effect. */
+  async killSession(name: string, beforeEffect?: () => void | Promise<void>, options?: { onlyPane: string }): Promise<TmuxResult> {
     let stopPhase: StopPhase = "none";
     if (this.deliveryGuard) {
       const result = await this.guardedInput(name, async (pane, beforeWrite, nodeId) => {
+        if (options && (options.onlyPane !== pane || !/^%\d+$/.test(pane))) {
+          return { ok: false, code: "guard_target_changed", message: "The expected pane no longer matches the stop target; no session killed." };
+        }
         // The session id and its server (pid and start time) in one read, so the effects below can be held to both.
         const terminal = await this.readPaneTerminal(pane);
         if (!terminal) {
@@ -2708,7 +2714,7 @@ export class TmuxAdapter {
           if (unproven) return unproven;
         }
         const kill = async () => {
-          const result = await this.killSessionUnchecked(sessionId, beforeEffect && (async () => { await beforeEffect(); beforeWrite(); }), phase => { stopPhase = phase; }, { pid, start });
+          const result = await this.killSessionUnchecked(sessionId, beforeEffect && (async () => { await beforeEffect(); beforeWrite(); }), phase => { stopPhase = phase; }, { pid, start }, options?.onlyPane);
           if (result.ok) { this.freshProbes.delete(name); this.freshProbes.delete(pane); this.freshManaged.delete(name); }
           return result;
         };
@@ -2718,7 +2724,7 @@ export class TmuxAdapter {
       // #2940: a failure always says how far the stop got, so "no effect" can be proven without a checked stop.
       return beforeEffect || !result.ok ? { ...result, stopPhase } : result;
     }
-    if (beforeEffect) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard.", stopPhase };
+    if (beforeEffect || options) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard.", stopPhase };
     const result = await this.killSessionUnchecked(name, undefined, phase => { stopPhase = phase; });
     return result.ok ? result : { ...result, stopPhase };
   }
@@ -2783,23 +2789,29 @@ export class TmuxAdapter {
 
   /** Keep effect checks outside command catches so a selection refusal retains its code and phase. */
   private async killSessionUnchecked(name: string, beforeEffect?: () => void | Promise<void>, phase?: (value: StopPhase) => void,
-    server?: { pid: string; start: string }): Promise<TmuxResult> {
+    server?: { pid: string; start: string }, onlyPane?: string): Promise<TmuxResult> {
     // The guarded path passes the immutable `$N` id, which stays as it is; a bare name is made exact.
     const session = exactTarget(name, "session");
     // With its server, an effect runs only while this id is that session on that server: tmux checks and acts in one
     // command, so a server replaced since the read (whose ids name other terminals) is left alone.
     const changed = "openrig-stop-target-changed";
-    const effect = (verb: string, flag: string): string[] => server
-      ? ["tmux", "if-shell", "-F", "-t", session,
-        `#{&&:#{==:#{session_id},${session}},#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}}`,
-        `${verb} ${flag} '${session}'`, `display-message -p ${changed}`]
-      : ["tmux", verb, flag, session];
+    const changedTarget = onlyPane ? `${session} no longer matches the verified session with sole pane ${onlyPane}`
+      : `${session} is no longer that session on the tmux server it was read from (the server may have been replaced)`;
+    const effect = (verb: string, flag: string): string[] => {
+      if (!server) return ["tmux", verb, flag, session];
+      const identity = `#{&&:#{==:#{session_id},${session}},#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}}`;
+      const condition = onlyPane
+        ? `#{&&:${identity},#{&&:#{==:#{pane_id},${onlyPane}},#{&&:#{==:#{session_windows},1},#{==:#{window_panes},1}}}}`
+        : identity;
+      return ["tmux", "if-shell", "-F", "-t", session, condition,
+        `${verb} ${flag} '${session}'`, `display-message -p ${changed}`];
+    };
     // Detach first so `detach-on-destroy off` cannot switch views onto another session.
     await beforeEffect?.();
     phase?.("detach_attempted");
     try {
       const out = await this.run(effect("detach-client", "-s"), server ? undefined : `tmux detach-client -s ${shellQuote(session)}`);
-      if (out.includes(changed)) return { ok: false, code: "guard_target_changed", message: `${session} is no longer that session on the tmux server it was read from (the server may have been replaced); nothing was detached or killed.` };
+      if (out.includes(changed)) return { ok: false, code: "guard_target_changed", message: `${changedTarget}; nothing was detached or killed.` };
     } catch (err) {
       // tmux 3.7 says "no current client" when nothing is attached (and for a missing session, which the kill classifies).
       const message = err instanceof Error ? err.message : String(err);
@@ -2810,7 +2822,7 @@ export class TmuxAdapter {
     phase?.("kill_attempted");
     try {
       const out = await this.run(effect("kill-session", "-t"), server ? undefined : `tmux kill-session -t ${shellQuote(session)}`);
-      if (out.includes(changed)) return { ok: false, code: "guard_target_changed", message: `${session} is no longer that session on the tmux server it was read from (the server may have been replaced); it was detached, but nothing was killed.` };
+      if (out.includes(changed)) return { ok: false, code: "guard_target_changed", message: `${changedTarget}; it was detached, but nothing was killed.` };
       const pane = this.freshProbes.get(name);
       this.freshProbes.delete(name);
       if (pane) this.freshProbes.delete(pane);
@@ -3073,12 +3085,14 @@ export class TmuxAdapter {
    *  pid then `kill`s it; an unresolvable pid is a structured, non-throwing failure. `paneChanged` (#3901), when given,
    *  is awaited after the pid read and before the `kill`: true refuses the signal (guard_target_changed), for a pane the
    *  caller positively saw in another session or on another server than it first read it in. A caller that can't tell
-   *  answers false, and the signal goes with this method's own checks.
+   *  answers false, and the signal goes with this method's own checks. `onAttempt` (#888), when given, is called past every
+   *  check, the delivery guard's last one included, just before the signal is sent: from there a failure may still have reached
+   *  the process, as signalPaneRuntime's `onAttempt`.
    *  Stays on the shell-string path deliberately: this is a Unix `kill`,
    *  not a multiplexer command (Windows needs taskkill — named follow-up). */
   async signalPaneProcess(paneId: string, signal: "TERM" | "HUP" | "KILL",
-    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness): Promise<TmuxResult> {
-    return this.guardedInput(paneId, (pane, beforeWrite) => this.signalPaneProcessUnchecked(pane, signal, beforeWrite, check));
+    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness, onAttempt?: () => void): Promise<TmuxResult> {
+    return this.guardedInput(paneId, (pane, beforeWrite) => this.signalPaneProcessUnchecked(pane, signal, beforeWrite, check, onAttempt));
   }
 
   /** #3901: signal one process in a seat's pane (its agent, which in a shell-backed pane runs under the shell), through
@@ -3099,7 +3113,7 @@ export class TmuxAdapter {
   }
 
   private async signalPaneProcessUnchecked(paneId: string, signal: "TERM" | "HUP" | "KILL", beforeWrite: () => void,
-    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness): Promise<TmuxResult> {
+    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness, onAttempt?: () => void): Promise<TmuxResult> {
     const pid = await this.getPanePid(paneId);
     if (pid == null) {
       return { ok: false, code: "pane_pid_unavailable", message: `Could not resolve the pane pid for "${paneId}".` };
@@ -3120,6 +3134,8 @@ export class TmuxAdapter {
     if (current && standby?.observations && !standby.observations.includes(current)) standby.observations.push(current);
     try {
       beforeWrite();
+      // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
+      onAttempt?.();
       if (current && signal !== "HUP") await this.signalForegroundGroup(current.group, signal);
       if (!current || current.group !== current.rootGroup || signal === "HUP") await this.exec(`kill -${signal} ${pid}`);
       return { ok: true };

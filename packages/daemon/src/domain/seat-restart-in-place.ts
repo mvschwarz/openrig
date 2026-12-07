@@ -171,7 +171,7 @@ export interface InPlaceRestartReport {
   /** A restart of this seat that started under an earlier daemon run and never recorded a result. */
   staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string };
   /** The seat's latest recorded in-place restart result, if any. */
-  lastRestart?: { outcome: string; finishedAt: string };
+  lastRestart?: LastRestart;
   remainingStep?: string;
   recoveryCommand?: string;
   couldNotSee?: string[];
@@ -286,7 +286,7 @@ export class CodexInPlaceRestart {
       ? accountTextMark(await this.deps.tmux.capturePaneHistoryParts(result.pane).catch(() => null))
       : null;
     this.persist({
-      type: RESTART_FINISHED, rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
+      type: RESTART_FINISHED, sessionId: target.sessionId, rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
       outcome: result.outcome!, newPid: result.newProcess?.pid ?? null, newStartedAt: result.newProcess?.startedAt ?? null,
       codexHome: result.codexHome, paneHeld: result.paneHeld ? true : false, accountTextAtRestart, finishedAt: this.now().toISOString(),
     });
@@ -1336,19 +1336,22 @@ export function latestRestartStartedSeq(db: BetterSqlite3.Database, nodeId: stri
   return row?.seq ?? 0;
 }
 
+/** A seat's last recorded in-place restart; `fleetRun` names the fleet run it was part of (#3766), when it was. */
+export interface LastRestart { outcome: string; finishedAt: string; fleetRun?: string }
+
 /** #3766, shared by both in-place restarters: refuses while a restart of this seat is in flight under THIS daemon, or ran
  *  while the request waited. A started restart from before this daemon started can't still be running: it is reported,
  *  not refused. */
 export function restartHistory(db: BetterSqlite3.Database, nodeId: string, seenStartedSeq: number | null, daemonStartedAt: Date):
-  | { staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string }; lastRestart?: { outcome: string; finishedAt: string } }
+  | { staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string }; lastRestart?: LastRestart }
   | { ok: false; code: "restart_in_progress"; message: string } {
   const rows = db.prepare("SELECT seq, type, payload, created_at FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 2")
     .all(nodeId, RESTART_STARTED, RESTART_FINISHED) as Array<{ seq: number; type: string; payload: string; created_at: string }>;
   const latest = rows[0];
   const lastFinished = rows.find((row) => row.type === RESTART_FINISHED);
   const lastRestart = lastFinished ? (() => {
-    const payload = JSON.parse(lastFinished.payload) as { outcome: string; finishedAt: string };
-    return { lastRestart: { outcome: payload.outcome, finishedAt: payload.finishedAt } };
+    const payload = JSON.parse(lastFinished.payload) as { outcome: string; finishedAt: string; fleetRun?: string };
+    return { lastRestart: { outcome: payload.outcome, finishedAt: payload.finishedAt, ...(payload.fleetRun ? { fleetRun: payload.fleetRun } : {}) } };
   })() : {};
   if (seenStartedSeq !== null && latestRestartStartedSeq(db, nodeId) > seenStartedSeq) {
     return { ok: false, code: "restart_in_progress", message: "Another in-place restart of this seat ran while this request waited; not restarting again. Inspect its result first (--plan shows it as lastRestart)." };

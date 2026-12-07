@@ -6,15 +6,13 @@ import { Hono } from "hono";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { gatewayRoutes } from "../src/routes/gateway.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { addHumanFragment, loadHumanRegistry } from "../src/domain/gateway/human-registry.js";
 import { PROMPT_ALERT_TAG } from "../src/domain/queue-wake-ladder.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const homes: string[] = [];
 afterEach(() => { for (const h of homes.splice(0)) rmSync(h, { recursive: true, force: true }); });
@@ -31,8 +29,7 @@ function fixture() {
     expect(addHumanFragment({ entityId: id, class: "human", displayName: id, address: `${id}@external`, prefs: { deliveryClass: "B" },
       connectorBindings: [{ kind: "slack", connectorRef: "main", secretsRef: "vault://fixture", role: "primary", handle: `U-${id.toUpperCase()}` }] }, home).ok).toBe(true);
   }
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS); // the real schema: a row's summary is the question of an ask without structured ones
+  const db = createAllMigrationsTestDb(); // the real schema: a row's summary is the question of an ask without structured ones
   const repo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => loadHumanRegistry(home) });
   const app = new Hono();
   app.use("*", async (c, next) => { c.set("db" as never, db as never); c.set("queueRepo" as never, repo as never); await next(); });
