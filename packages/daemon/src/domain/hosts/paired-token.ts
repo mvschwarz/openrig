@@ -25,10 +25,10 @@ function isPairingName(file: string, hostId: string, home: string): boolean {
   return name === `host-${hostId}.token` || (name.startsWith(prefix) && /^[0-9a-f]{8}\.token$/.test(name.slice(prefix.length)));
 }
 
-/** Record that pairing wrote this file as it is now (the marker names its bytes' sha256). Throws when it can't be written. */
-export function recordPairedToken(tokenFile: string): void {
+/** Record the exact bytes pairing wrote (the marker names their sha256). Throws when it can't be written. */
+export function recordPairedToken(tokenFile: string, bytes: Buffer = readFileSync(tokenFile)): void {
   const marker = pairedMarkerOf(tokenFile), tmp = `${marker}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, `${sha256Of(readFileSync(tokenFile))}\n`, { mode: 0o600, flag: "wx" });
+  writeFileSync(tmp, `${sha256Of(bytes)}\n`, { mode: 0o600, flag: "wx" });
   try { renameSync(tmp, marker); } catch (err) { rmSync(tmp, { force: true }); throw err; }
 }
 

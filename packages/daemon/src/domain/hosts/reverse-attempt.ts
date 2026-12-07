@@ -115,7 +115,9 @@ export class ReverseAttempts {
    *  there (a person's, or one pairing can't tell), a fresh pairing file beside it. The person's file is never overwritten, and the
    *  pairing they approved still finishes. The file, its ownership marker and the entry change together: any step that fails puts the
    *  previous file and marker back (none, for a new file), so a failed attempt leaves the previous grant working and nothing
-   *  half-written. */
+   *  half-written. A person's edit that lands late is never claimed or rolled over: the marker names the bytes pairing wrote, a file
+   *  that changed before its marker sends the grant beside it, a rollback puts the previous file back only while it still holds this
+   *  attempt's bytes, and previous bytes that can't be read send the grant beside them too. */
   private store(a: Attempt, token: string): void {
     const fail = (why: string) => { a.status = "failed"; a.why = why; this.note(a, why); };
     const home = this.home(), own = this.tokenFile(a.hostId);
@@ -128,7 +130,7 @@ export class ReverseAttempts {
     let file = current ?? (!existsSync(own) || this.owns(a.hostId, own) ? own : besideTokenFileOf(a.hostId, home));
     let before: Buffer | null = null, beforeMarker: Buffer | null = null;
     try { before = existsSync(file) ? readFileSync(file) : null; beforeMarker = existsSync(pairedMarkerOf(file)) ? readFileSync(pairedMarkerOf(file)) : null; }
-    catch (err) { return fail(`the previous token file couldn't be read, so nothing was replaced: ${(err as Error).message}`); }
+    catch { file = besideTokenFileOf(a.hostId, home); before = null; beforeMarker = null; }
     // A new file, created exclusively; one that appears at pairing's own path meanwhile is someone's, so the grant goes beside it.
     const writeNew = () => {
       try { writeFileSync(file, `${token}\n`, { mode: 0o600, flag: "wx" }); }
@@ -149,16 +151,26 @@ export class ReverseAttempts {
         } catch (err) { rmSync(tmp, { force: true }); throw err; }   // the rename is atomic: the previous file is unchanged
       } else writeNew();
     } catch (err) { return fail(`the token file couldn't be written: ${(err as Error).message}`); }
-    const marker = pairedMarkerOf(file);
+    const written = Buffer.from(`${token}\n`);
+    let marker = pairedMarkerOf(file);
     const restore = () => {
       try {
+        // Roll back only our write. An intervening person edit (or unreadable evidence) stays.
+        if (!readFileSync(file).equals(written)) return;
         if (before) { const t = `${file}.${randomBytes(4).toString("hex")}.restore`; writeFileSync(t, before, { mode: 0o600, flag: "wx" }); renameSync(t, file); }
         else rmSync(file, { force: true });
         if (beforeMarker) writeFileSync(marker, beforeMarker, { mode: 0o600 }); else rmSync(marker, { force: true });
       } catch (err) { this.note(a, `the previous token file couldn't be put back (${(err as Error).message})`); }
     };
     // Ownership, recorded as part of pairing (as /pair/:id does): without the marker the pairing isn't finished.
-    try { recordPairedToken(file); } catch (err) { restore(); return fail(`the token file's ownership marker couldn't be written: ${(err as Error).message}`); }
+    try {
+      recordPairedToken(file, written);
+      // The file may have changed after the rename. Do not claim those bytes: deliver beside it.
+      if (!this.owns(a.hostId, file)) {
+        file = besideTokenFileOf(a.hostId, home); before = null; beforeMarker = null;
+        writeNew(); marker = pairedMarkerOf(file); recordPairedToken(file, written);
+      }
+    } catch (err) { restore(); return fail(`the token file's ownership marker couldn't be written: ${(err as Error).message}`); }
     const changed = existing ? replaceReversePairingCredential(a.hostId, file, registryPath)
       : addHostEntry({ id: a.hostId, transport: "reverse", bearer_file: file, notes: `paired over an attempt connection ${new Date(this.now()).toISOString().slice(0, 10)}` }, registryPath);
     if (!changed.ok) { restore(); a.status = "failed"; a.why = changed.error; this.note(a, `entry refused: ${changed.error}`); return; }
