@@ -98,18 +98,21 @@ describe.runIf(tmuxAvailable)("chatroom watch --tmux against a real tmux server 
     }
   });
 
-  // tmux versions differ in how they normalize dots and literal dollars in session names.
-  // The reported name must address the real session, while the watcher still gets the original rig name.
+  // tmux versions differ in how they normalize dots and literal dollars in session names, and in how `#{session_name}`
+  // prints them: 3.4 keeps `a\$HOME` and prints its backslash escaped (`a\\$HOME`), so an exact `=name:` target misses
+  // it. The reported name must still reach the real session the way a person uses it, through the printed attach hint,
+  // while the watcher still gets the original rig name.
   it.each([
     ["release-0.7", ["chatroom@release-0.7", "chatroom@release-0_7"]],
-    ["a$HOME", ["chatroom@a$HOME", "chatroom@a\\$HOME"]],
+    ["a$HOME", ["chatroom@a$HOME", "chatroom@a\\$HOME", "chatroom@a\\\\$HOME"]],
   ] as const)("reports the name tmux used for %s", async (rig, expected) => {
     const out = path.join(dir, `argv-normalized-${rig}.json`);
     const reported = start(rig, out);
     expect(expected).toContain(reported);
     expect(execFileSync("tmux", ["-L", TMUX_SOCKET, "list-sessions", "-F", "#{session_name}"], { encoding: "utf8" }).split("\n"))
       .toContain(reported);
-    expect(spawnSync("tmux", ["-L", TMUX_SOCKET, "has-session", "-t", `=${reported}:`]).status).toBe(0);
+    const reached = execFileSync("/bin/sh", ["-c", `tmux -L ${TMUX_SOCKET} list-panes -F '#{session_name}' -t ${hintWord(reported)}`], { encoding: "utf8" });
+    expect(reached.trim()).toBe(reported);
     await vi.waitFor(() => expect(JSON.parse(readFileSync(out, "utf8"))).toEqual(["chatroom", "watch", "--", rig]), { timeout: 5000 });
   });
 });

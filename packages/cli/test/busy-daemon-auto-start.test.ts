@@ -8,7 +8,7 @@ import type { DaemonStatus } from "../src/daemon-lifecycle.js";
 
 const lifecycle = vi.hoisted(() => ({
   status: { state: "unverified", host: "127.0.0.1", port: 7433 } as DaemonStatus,
-  startDaemon: vi.fn(async () => ({ pid: 1, port: 7433 })),
+  startDaemon: vi.fn(async () => ({ pid: 1, port: fixturePort })),
 }));
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
@@ -24,6 +24,15 @@ vi.mock("../src/daemon-lifecycle.js", async () => {
 vi.mock("../src/daemon-auto-start.js", () => ({
   prepareDaemonAutoStart: vi.fn(async () => ({ options: {}, preflight: { ready: true, checks: [] } })),
 }));
+
+// The start path's preflight checks that the daemon's port is free. A fixed 7433 is often in use on a shared test machine
+// (another daemon there), which stops a start before the spy; one free loopback port, in the status and in
+// OPENRIG_PORT, keeps the preflight about this test.
+const fixturePort = await new Promise<number>((resolve, reject) => {
+  const probe = http.createServer();
+  probe.once("error", reject);
+  probe.listen(0, "127.0.0.1", () => { const { port } = probe.address() as AddressInfo; probe.close(() => resolve(port)); });
+});
 
 const { upCommand } = await import("../src/commands/up.js");
 const { startCommand } = await import("../src/commands/start.js");
@@ -41,12 +50,14 @@ function client() {
 describe("auto-start only for a daemon confirmed down", () => {
   beforeEach(() => {
     lifecycle.startDaemon.mockClear();
+    vi.stubEnv("OPENRIG_PORT", String(fixturePort));
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
     process.exitCode = undefined;
   });
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     process.exitCode = undefined;
   });
 
@@ -55,7 +66,7 @@ describe("auto-start only for a daemon confirmed down", () => {
     ["rig start", startCommand, ["node", "start", "--all", "--json"]],
   ] as const) {
     it(`${name}: an unverified daemon is sent the real request, never a start`, async () => {
-      lifecycle.status = { state: "unverified", host: "127.0.0.1", port: 7433 };
+      lifecycle.status = { state: "unverified", host: "127.0.0.1", port: fixturePort };
       const c = client();
       const cmd = (command as (d: unknown) => import("commander").Command)({ lifecycleDeps: {}, clientFactory: c.factory, preflightExec: async () => "" });
       cmd.exitOverride();
@@ -65,7 +76,7 @@ describe("auto-start only for a daemon confirmed down", () => {
     });
 
     it.each(["EPERM", "EACCES"])(`${name}: a blocked health probe reaches the shared start path (%s)`, async (code) => {
-      lifecycle.status = { state: "unverified", host: "127.0.0.1", port: 7433, probeErrorCode: code };
+      lifecycle.status = { state: "unverified", host: "127.0.0.1", port: fixturePort, probeErrorCode: code };
       const c = client();
       const cmd = (command as (d: unknown) => import("commander").Command)({ lifecycleDeps: {}, clientFactory: c.factory, preflightExec: async () => "" });
       cmd.exitOverride();
@@ -96,7 +107,7 @@ describe("auto-start only for a daemon confirmed down", () => {
       return out.join("\n");
     };
     expect(await run({ state: "stopped" })).toContain("daemon_not_running");
-    const blocked = await run({ state: "unverified", host: "127.0.0.1", port: 7433, probeErrorCode: "EPERM" });
+    const blocked = await run({ state: "unverified", host: "127.0.0.1", port: fixturePort, probeErrorCode: "EPERM" });
     expect(blocked).not.toContain("daemon_not_running");
     expect(blocked).not.toContain("no daemon is running");
     expect(lifecycle.startDaemon).not.toHaveBeenCalled();
@@ -116,7 +127,7 @@ describe("auto-start only for a daemon confirmed down", () => {
       // Another home's daemon is alive and this home's own endpoint refused: an independent home, as on main.
       ["live sibling", { state: "unverified", siblingHint: { resolvedHome: "/homes/.openrig", siblingHome: "/homes/.openrig-b" }, probeErrorCode: "ECONNREFUSED" }, 1],
       ["HOME-MOVED", { state: "unverified", siblingHint: { resolvedHome: "/homes/.openrig", siblingHome: "/homes/.openrig-new", moved: true } }, 0],
-      ["busy own daemon", { state: "unverified", host: "127.0.0.1", port: 7433 }, 0],
+      ["busy own daemon", { state: "unverified", host: "127.0.0.1", port: fixturePort }, 0],
     ];
     const seen: Record<string, number> = {};
     for (const [label, status] of cells) {
