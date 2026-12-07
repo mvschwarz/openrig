@@ -57,14 +57,17 @@ it.runIf(tmuxAvailableSync())("removes only an unguarded staging session with th
   const adapter = new TmuxAdapter(exec);
   const [owned] = await adapter.listPanes(stage, true);
   expect(owned?.id).toMatch(/^%\d+$/);
+  const opts = { onlyPane: owned!.id, staging: true } as const;
 
   await tmux(`new-window -d -t ${q(`=${stage}:`)} -n extra`);
-  expect(await adapter.killSession(stage, undefined, owned!.id)).toMatchObject({ ok: false, code: "guard_target_changed" });
+  expect(await adapter.killSession(stage, undefined, opts)).toMatchObject({ ok: false, code: "guard_target_changed" });
   expect((await adapter.listPanes(stage, true)).map(pane => pane.id)).toContain(owned!.id);
   expect(await adapter.listWindows(stage)).toEqual(expect.arrayContaining([expect.objectContaining({ name: "extra" })]));
   await tmux(`kill-window -t ${q(`=${stage}:extra`)}`);
 
-  expect(await adapter.killSession(stage, undefined, owned!.id)).toEqual({ ok: true });
+  expect(await adapter.killSession(neighbor, undefined, opts)).toMatchObject({ ok: false, code: "guard_target_changed" });
+  expect(await adapter.killSession(stage, undefined, { onlyPane: opts.onlyPane })).toMatchObject({ ok: false, code: "guard_unavailable" });
+  expect(await adapter.killSession(stage, undefined, opts)).toEqual({ ok: true });
   expect(await adapter.probeSession(stage)).toMatchObject({ state: "absent" });
   expect(await adapter.probeSession(neighbor)).toMatchObject({ state: "present" });
 }, 30_000);

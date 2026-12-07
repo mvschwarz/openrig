@@ -1,13 +1,15 @@
 // A stored watchdog job whose spec the daemon can't use failed the same way on every scheduler pass, and each failure was
 // logged with its stack, so one bad job could fill a disk. It's now reported once for that spec and shown in
-// `rig watchdog list` and `status` with its code and field; it's retried as before, and the other jobs keep running.
+// `rig watchdog list` and `status` with its code and field, and the other jobs keep running. Evaluating it again cost a
+// full evaluation on every pass while the spec stayed the same (2,357 such jobs kept a daemon's main thread busy); now a
+// pass leaves it out until its spec changes. Any other error is still retried on each pass.
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import { EventBus } from "../src/domain/event-bus.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
-import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
+import { WatchdogPolicyEngine, parseWatchdogSpec } from "../src/domain/watchdog-policy-engine.js";
 import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
 import { updateWatchdogJob } from "../src/domain/watchdog-job-update.js";
 import { watchdogRoutes } from "../src/routes/watchdog.js";
@@ -20,6 +22,7 @@ describe("a watchdog job whose stored spec can't be used", () => {
   let log: WatchdogHistoryLog;
   let deliveries: Array<{ targetSession: string }>;
   let errors: unknown[];
+  let parsed: string[];
   let clock: number;
 
   beforeEach(() => {
@@ -29,6 +32,7 @@ describe("a watchdog job whose stored spec can't be used", () => {
     log = new WatchdogHistoryLog(db);
     deliveries = [];
     errors = [];
+    parsed = [];
     clock = Date.now();
   });
   afterEach(() => db.close());
@@ -45,6 +49,8 @@ describe("a watchdog job whose stored spec can't be used", () => {
     const engine = new WatchdogPolicyEngine({
       jobsRepo, historyLog: log, eventBus: bus, now: () => new Date(clock),
       deliver: async (req) => { deliveries.push(req); return { status: "ok" }; },
+      // Each evaluation parses its job's spec first, so the specs parsed are the evaluations made.
+      parseSpec: (specYaml) => { parsed.push(specYaml); return parseWatchdogSpec(specYaml); },
     });
     const scheduler = new WatchdogScheduler({ jobsRepo, policyEngine: engine, now: () => new Date(clock),
       onTickError: (err) => errors.push(err) });
@@ -81,6 +87,9 @@ describe("a watchdog job whose stored spec can't be used", () => {
     expect(((errors[0] as Error).cause as { code?: string }).code).toBe("spec_invalid");
     expect(reaching("good@rig")).toBe(6);
     expect(reaching("bad@rig")).toBe(0);
+    // The unusable spec was evaluated once; the next five passes left it out. The valid job was evaluated on each.
+    expect(parsed.filter((s) => s === "- not\n- a mapping\n")).toHaveLength(1);
+    expect(parsed.filter((s) => s.includes("good@rig"))).toHaveLength(6);
 
     const jobs = await listed();
     expect(jobs.find((j) => j.jobId === bad.jobId)?.invalid).toMatchObject({
@@ -103,6 +112,7 @@ describe("a watchdog job whose stored spec can't be used", () => {
     expect(errors).toHaveLength(1);
     expect(String((errors[0] as Error).message)).toContain("can't be used: policy_spec_invalid (message): periodic-reminder: message is required");
     expect(reaching("good@rig")).toBe(6);
+    expect(parsed.filter((s) => s === "target: { session: bad@rig }\n")).toHaveLength(1);
     expect((await listed()).find((j) => j.jobId === bad.jobId)?.invalid).toMatchObject({ code: "policy_spec_invalid", field: "message" });
     expect((await status(bad.jobId)).invalid).toMatchObject({ code: "policy_spec_invalid", field: "message", count: 6 });
   });
@@ -121,10 +131,17 @@ describe("a watchdog job whose stored spec can't be used", () => {
     expect(String((errors[1] as Error).message)).toContain("policy_spec_invalid (message)");
     expect((await listed()).find((j) => j.jobId === bad.jobId)?.invalid).toMatchObject({ code: "policy_spec_invalid", count: 3 });
 
+    // Each stored spec was evaluated once, the changed one on the first pass after the change.
+    expect(parsed.filter((s) => s === "- not\n- a mapping\n")).toHaveLength(1);
+    expect(parsed.filter((s) => s === "target: { session: bad@rig }\n")).toHaveLength(1);
+
     updateWatchdogJob(jobsRepo, bad.jobId, { specYaml: "target: { session: bad@rig }\nmessage: fixed\n" });
     // The list reads the job's current spec, so the old problem is gone before the next pass.
     expect((await listed()).find((j) => j.jobId === bad.jobId)).not.toHaveProperty("invalid");
-    await passes(2);
+    await passes(1);
+    // The replaced spec is evaluated on the next pass, without a restart.
+    expect(reaching("bad@rig")).toBe(1);
+    await passes(1);
     expect(errors).toHaveLength(2);
     expect(reaching("bad@rig")).toBe(2);
     expect((await listed()).find((j) => j.jobId === bad.jobId)).not.toHaveProperty("invalid");
@@ -162,16 +179,39 @@ describe("a watchdog job whose stored spec can't be used", () => {
     expect((refused as { code?: string } | undefined)?.code).toBe(refusal);
   });
 
-  it("any other evaluation error is still logged on each pass, as before", async () => {
+  it("a missing target.session, which the job's own target can supply, is evaluated on each pass, so a target set later is used", async () => {
+    const bad = register("bad@rig");
+    store(bad.jobId, "message: ping\n");
+    db.prepare("UPDATE watchdog_jobs SET target_session = '' WHERE job_id = ?").run(bad.jobId);
+    const { passes, listed } = setup();
+
+    await passes(3);
+    expect(errors).toHaveLength(1);
+    expect(String((errors[0] as Error).message)).toContain("policy_spec_invalid (target.session)");
+    expect(parsed.filter((s) => s === "message: ping\n")).toHaveLength(3);
+
+    db.prepare("UPDATE watchdog_jobs SET target_session = 'bad@rig' WHERE job_id = ?").run(bad.jobId);
+    await passes(1);
+    expect(reaching("bad@rig")).toBe(1);
+    expect((await listed()).find((j) => j.jobId === bad.jobId)).not.toHaveProperty("invalid");
+  });
+
+  it("any other evaluation error is still logged and retried on each pass, as before", async () => {
     register("good@rig");
+    let failures = 3;
     const engine = new WatchdogPolicyEngine({
       jobsRepo, historyLog: log, eventBus: bus, now: () => new Date(clock),
-      deliver: async () => ({ status: "ok" }),
-      parseSpec: () => { throw new Error("disk read failed"); },
+      deliver: async (req) => { deliveries.push(req); return { status: "ok" }; },
+      parseSpec: (specYaml) => {
+        if (failures > 0) { failures -= 1; throw new Error("disk read failed"); }
+        return parseWatchdogSpec(specYaml);
+      },
     });
     const scheduler = new WatchdogScheduler({ jobsRepo, policyEngine: engine, now: () => new Date(clock),
       onTickError: (err) => errors.push(err) });
-    for (let i = 0; i < 3; i++) { clock += 61_000; await scheduler.runTickNow(); }
+    for (let i = 0; i < 4; i++) { clock += 61_000; await scheduler.runTickNow(); }
     expect(errors.map((err) => (err as Error).message)).toEqual(["disk read failed", "disk read failed", "disk read failed"]);
+    // Retried on the next pass, which worked.
+    expect(reaching("good@rig")).toBe(1);
   });
 });

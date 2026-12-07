@@ -575,7 +575,8 @@ export class SuccessorSessionLauncher {
       // With the guard, recheck after its own identity reads and before each destructive effect.
       // A local unguarded adapter still checks all windows immediately before the call.
       if (!this.tmuxAdapter.deliveryGuard) await ensureSolePane();
-      const removed = await this.tmuxAdapter.killSession(session, this.tmuxAdapter.deliveryGuard ? ensureSolePane : undefined, pane);
+      const removed = await this.tmuxAdapter.killSession(session, this.tmuxAdapter.deliveryGuard ? ensureSolePane : undefined,
+        { onlyPane: pane, staging: true });
       if (!removed.ok) {
         const changed = removed.code === "guard_target_changed" ? await checkStaging() : null;
         return { ok: false, message: changed ?? removed.message ?? "The staging session could not be removed.", process };

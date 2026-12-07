@@ -75,9 +75,11 @@ them after an upgrade, a seat-directory move or an `OPENRIG_HOME` change.
 After Claude next updates its status line, inspect context usage in `rig ps` or
 `rig whoami --full` from the seat. Unknown or stale context is a reason to check
 the wrapper; it does not prove the collector is running. For a direct check,
-inspect the current session's JSON under the configured `state/context-usage`
-directory: its timestamp should advance and its `session_id` should match the
-current Claude session. A visible custom status line alone does not verify
+inspect the seat's JSON under the configured `state/context-usage` directory
+(since 0.7.31 it's named for the seat, `<seat>.json`, with any character outside
+`A-Za-z0-9@._-` written as `_`; a Claude session started without `OPENRIG_SESSION_NAME` is
+named for Claude's own session name or id instead. A file from before the upgrade stops updating): its timestamp should advance and its `session_id` should
+match the current Claude session. A visible custom status line alone does not verify
 collection or end-to-end adoption/handover recovery. The wrapper above suppresses
 collector errors; remove its stderr redirection temporarily when diagnosing it.
 
