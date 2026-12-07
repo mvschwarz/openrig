@@ -14,6 +14,9 @@ vi.mock("../src/domain/native-process-executable.js", () => ({
   readNativeExecutablePaths: async (pids: number[]) => new Map(pids.filter((pid) => osPaths.has(pid)).map((pid) => [pid, osPaths.get(pid)!] as const)),
 }));
 afterEach(() => osPaths.clear());
+import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
+import { observeClaudePermission } from "../src/domain/permission-drift.js";
+import type { StatusLineDecision } from "../src/domain/types.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
@@ -42,6 +45,7 @@ const RECOVERY = `env CLAUDE_CONFIG_DIR='/home/u/.claude-seat' '${CLAUDE}' --res
 type Shape = "shell_backed" | "direct_native";
 
 interface WorldOptions {
+  statusLineDecision?: StatusLineDecision | null;
   shape?: Shape;
   /** The running Claude's options after the binary (its --resume is added from `runningToken`). */
   runningOptions?: string[];
@@ -363,7 +367,8 @@ function world(options: WorldOptions = {}) {
       if (options.changesBeforeStop === "terminal") terminal = { ...terminal, sessionId: "$7" };
       builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}) });
       launchGenerations.push(["build", binding.launchGeneration]);
-      return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [] };
+      return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [],
+        ...(options.statusLineDecision === undefined ? {} : { statusLineDecision: options.statusLineDecision }) };
     },
     async sendRestartCommand(binding: NodeBinding, built: { command: string }): Promise<HarnessLaunchResult> {
       calls.push(`send ${built.command}`);
@@ -456,6 +461,31 @@ async function planThenRun(w: ReturnType<typeof world>, extra: { restartAnyway?:
 const effects = (calls: string[]) => calls.filter((call) => call !== "restartSelections" && !call.startsWith("retireArm "));
 
 describe("rig seat restart --keep-conversation, Claude: the plan", () => {
+  it.each([false, true])("replaces the status line decision only when the restart launches (custom=%s)", async custom => {
+    const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;
+    const w = world({ statusLineDecision: custom ? decision : null });
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    const prior = { ...observeClaudePermission("--permission-mode auto"), claudeAutoMode: null,
+      statusLineDecision: { ...decision, layer: "user" as const } };
+    expect(store.recordGeneration(generation, prior)).toBe(true);
+    await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(store.readCurrent(w.node.id)?.statusLineDecision).toEqual(prior.statusLineDecision);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(store.readCurrent(w.node.id)).toMatchObject({ value: "auto", claudeAutoMode: null });
+    expect(store.readCurrent(w.node.id)?.statusLineDecision).toEqual(custom ? decision : undefined);
+  });
+
+  it("creates no observation when the restart launches without a prior record", async () => {
+    const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;
+    const w = world({ statusLineDecision: decision });
+    const store = new AppliedLaunchObservationStore(w.db);
+    expect(store.readCurrent(w.node.id)).toBeNull();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(store.readCurrent(w.node.id)).toBeNull();
+    expect(w.db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 0 });
+  });
+
   it("has no effects: nothing signalled, built, journalled or recorded", async () => {
     const w = world();
     const before = w.db.prepare("SELECT * FROM sessions").all();
@@ -1016,6 +1046,25 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
     const result = await planThenRun(w);
     expect(result).toMatchObject({ outcome: "incomplete", remainingStep: expect.stringContaining("Resolve what Claude shows in the pane") });
     expect(result).not.toHaveProperty("recoveryCommand");
+  });
+
+  it.each([false, true])("a retained attention replacement updates only a defined status line decision (defined=%s)", async defined => {
+    const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;
+    const w = world({ shape, ...(defined ? { statusLineDecision: decision } : {}),
+      launch: { ok: false, error: "Claude is waiting at a prompt", recovery: "attention_required" } as HarnessLaunchResult });
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    const prior = { ...observeClaudePermission("--permission-mode auto"), claudeAutoMode: null,
+      statusLineDecision: { decision: "collector_added", collectorAdded: true } as const };
+    expect(store.recordGeneration(generation, prior)).toBe(true);
+    const before = w.db.prepare("SELECT * FROM applied_launch_observations WHERE generation_uuid = ?").get(generation);
+    const priorObservation = store.readCurrent(w.node.id);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "incomplete" });
+    expect(store.readCurrent(w.node.id)).toEqual({ ...priorObservation,
+      statusLineDecision: defined ? decision : prior.statusLineDecision });
+    if (!defined) {
+      expect(w.db.prepare("SELECT * FROM applied_launch_observations WHERE generation_uuid = ?").get(generation)).toEqual(before);
+    }
   });
 
   it("a replacement other than the one the launch pinned, proven in the pane, isn't reported as the replacement", async () => {

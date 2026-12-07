@@ -1784,6 +1784,25 @@ describe("StartupOrchestrator", () => {
     expect(new AppliedLaunchObservationStore(db).readCurrent(seed.nodeId)).toMatchObject(appliedLaunch);
   });
 
+  it.each(["trust_gate", "returned_to_shell"] as const)("records a successful launch's status line decision only for readiness attention: %s", async code => {
+    const seed = seedSession();
+    const generation = sessionRegistry.currentOccupantTenure(seed.nodeId)!.generationUuid;
+    const appliedLaunch = { ...observeClaudePermission("--permission-mode acceptEdits"),
+      statusLineDecision: { decision: "kept_custom", layer: "local", collectorAdded: false } as const };
+    const adapter = mockAdapter({
+      launchHarness: vi.fn(async () => ({ ok: true, appliedLaunch })),
+      checkReady: vi.fn(async () => ({ ready: false, code, reason: "fixture readiness failure" })),
+    });
+    const result = await createOrchestrator().startNode(makeInput(seed, { adapter, readinessTimeoutMs: 0 }));
+    expect(result).toMatchObject({ ok: false, startupStatus: code === "trust_gate" ? "attention_required" : "failed" });
+    const observation = new AppliedLaunchObservationStore(db).readCurrent(seed.nodeId);
+    if (code === "trust_gate") {
+      expect(observation).toMatchObject({ ...appliedLaunch, generationUuid: generation });
+    } else {
+      expect(observation).toBeNull();
+    }
+  });
+
   it("binds a delayed launch observation to the generation that actually launched", async () => {
     const seed = seedSession();
     const launchedGeneration = sessionRegistry.currentOccupantTenure(seed.nodeId)!.generationUuid;

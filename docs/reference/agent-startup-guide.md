@@ -439,8 +439,9 @@ adoption. Saved configuration isn't the live process's directory, and these exam
 running Claude seat:
 - **Claude context collection** stays with a managed session's launch settings while polling reads the samples it
   produces. For an adopted session, OpenRig configures the collector in the saved directory's
-  `.claude/settings.local.json` and preserves a custom status line. Both use the instance's
-  `$OPENRIG_HOME/state/claude-context-collector/context-collector.cjs`.
+  `.claude/settings.local.json` and preserves a custom status line. For a custom wrapper, use
+  `rig claude-context-collector "$OPENRIG_HOME/state/context-usage" "$OPENRIG_HOME/state/provider-usage"`;
+  see the [status line guide](claude-status-line.md#feed-both-commands-the-same-input).
 - **Managed compaction,** manual (`POST /api/compaction/trigger`) or automatic, asks the seat to write its restore map
   under it. That may be outside the seat's current workspace, so a seat without bypass permissions may meet a write
   prompt.

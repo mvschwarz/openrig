@@ -1032,6 +1032,7 @@ export interface NodeInventoryEntry {
   needsInputEvidence?: import("./activity-taxonomy.js").ArbitratedSeatState["needsInputEvidence"];
   agentActivity?: AgentActivity;
   contextUsage?: ContextUsage;
+  statusLineDecision?: StatusLineDecision;
   /** Health of the daemon-owned transcript capture for this seat. */
   transcriptIngest?: import("./transcript-store.js").TranscriptIngestHealth & {
     runtime: string | null;
@@ -1920,6 +1921,20 @@ export interface ConfiguredContextBudget {
   usedPercentage: number | null;
   source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 }
+
+/** The outcome of composing the settings actually sent to Claude. */
+export type StatusLineDecision = {
+  decision: "kept_custom";
+  layer?: "user" | "project" | "local" | "--settings";
+  collectorAdded: false;
+} | {
+  decision: "collector_added";
+  collectorAdded: true;
+} | {
+  decision: "unknown";
+  reason: "settings_unreadable" | "private_staging_failed" | "collector_unavailable" | "settings_disabled";
+  collectorAdded: false;
+};
 
 export interface ContextUsage {
   availability: ContextAvailability;

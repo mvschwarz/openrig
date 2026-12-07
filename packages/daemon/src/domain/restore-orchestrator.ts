@@ -3603,6 +3603,8 @@ export class RestoreOrchestrator {
       // L3: surface attention_required from the Claude probe (resume-selection prompt).
       if (result.code === "attention_required") {
         // The launch is retained, so its notes still describe the process that runs.
+        const retained = result as Extract<import("../adapters/claude-resume.js").ResumeResult, { code: "attention_required" }>;
+        if (retained.appliedLaunch && launchGeneration) this.appliedLaunchStore.recordGeneration(launchGeneration, retained.appliedLaunch);
         for (const note of (result as { warnings?: string[] }).warnings ?? []) warnings?.push(`${sessionName}: ${note}`);
         return {
           kind: "attention_required",

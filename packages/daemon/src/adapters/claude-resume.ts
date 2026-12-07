@@ -28,6 +28,7 @@ export type ResumeResult =
   // Non-terminal: a chooser or an inconclusive observation must preserve the
   // launch. Attention is not proof of native identity or successful continuity.
   | { ok: false; code: "attention_required"; message: string; evidence?: string;
+    appliedLaunch?: AppliedLaunchObservation;
     /** The launch notes of the launch it retained, as a resumed result carries them (such as rules not applied). */
     warnings?: string[] }
   | { ok: false; code: string; message: string;
@@ -159,8 +160,10 @@ export class ClaudeResumeAdapter {
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
     // The packet variable follows the grant this resume sends: a continuation sends the running Claude's arguments.
     const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs, { openrigHome: this.options.openrigHome, nativeSessionId: resumeToken! });
+    let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
     const transportSettings = async (args: string[]) => transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
       args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName,
+      onStatusLineDecision: decision => { statusLineDecision = decision; },
       configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
       executable: managed?.executable ?? executable, warnings: tokenWarnings,
     }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
@@ -179,7 +182,7 @@ export class ClaudeResumeAdapter {
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = managed || (continuation?.args && executable) ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");
-    const appliedLaunch = { ...observeClaudePermission(posture), claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode };
+    const appliedLaunch = { ...observeClaudePermission(posture), ...(statusLineDecision ? { statusLineDecision } : {}), claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode };
 
     const assertSelected = beforeNativeDispatch ? () => { if (!beforeNativeDispatch()) throw new Error("Selected history changed before Claude resume input"); } : undefined;
     const beforeManagedInput = beforeNativeDispatch ? () => { assertSelected?.(); managed?.assertCurrent?.(); } : managed?.assertCurrent;
@@ -248,8 +251,9 @@ export class ClaudeResumeAdapter {
     const warnings = result.ok ? [...tokenWarnings, ...(result.warnings ?? [])] : [];
     if (result.ok) return { ...result, appliedLaunch, ...(warnings.length ? { warnings } : {}) };
     // The launch is retained while it needs attention, so its notes still describe the process that runs.
-    if (result.code !== "attention_required" || !tokenWarnings.length) return result;
-    return { ...(result as Extract<ResumeResult, { code: "attention_required" }>), warnings: [...tokenWarnings] };
+    if (result.code !== "attention_required") return result;
+    return { ...(result as Extract<ResumeResult, { code: "attention_required" }>), appliedLaunch,
+      ...(tokenWarnings.length ? { warnings: [...tokenWarnings] } : {}) };
   }
 
   private async verifyResume(tmuxSessionName: string, resumeToken: string, launchLine?: string): Promise<ResumeResult> {
