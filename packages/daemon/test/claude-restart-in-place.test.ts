@@ -1028,6 +1028,25 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
     expect(result).not.toHaveProperty("recoveryCommand");
   });
 
+  it.each([false, true])("a retained attention replacement updates only a defined status line decision (defined=%s)", async defined => {
+    const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;
+    const w = world({ shape, ...(defined ? { statusLineDecision: decision } : {}),
+      launch: { ok: false, error: "Claude is waiting at a prompt", recovery: "attention_required" } as HarnessLaunchResult });
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    const prior = { ...observeClaudePermission("--permission-mode auto"), claudeAutoMode: null,
+      statusLineDecision: { decision: "collector_added", collectorAdded: true } as const };
+    expect(store.recordGeneration(generation, prior)).toBe(true);
+    const before = w.db.prepare("SELECT * FROM applied_launch_observations WHERE generation_uuid = ?").get(generation);
+    const priorObservation = store.readCurrent(w.node.id);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "incomplete" });
+    expect(store.readCurrent(w.node.id)).toEqual({ ...priorObservation,
+      statusLineDecision: defined ? decision : prior.statusLineDecision });
+    if (!defined) {
+      expect(w.db.prepare("SELECT * FROM applied_launch_observations WHERE generation_uuid = ?").get(generation)).toEqual(before);
+    }
+  });
+
   it("a replacement other than the one the launch pinned, proven in the pane, isn't reported as the replacement", async () => {
     // The launch pinned 999; the pane's Claude on the conversation is another process (300).
     const w = world({ shape, launch: { ok: true, launchedProcess: { pid: 999, startedAt: LATER } } as HarnessLaunchResult });

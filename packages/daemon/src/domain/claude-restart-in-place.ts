@@ -446,6 +446,10 @@ export class ClaudeInPlaceRestart {
     }
 
     if (!launched.ok) {
+      if (launched.recovery === "attention_required" && generation && built.statusLineDecision !== undefined) {
+        const observations = new AppliedLaunchObservationStore(this.deps.db);
+        observations.updateCurrentStatusLineDecision(target.seat.nodeId, generation, built.statusLineDecision);
+      }
       const missing = launched.recovery === "retry_fresh";
       // attention_required: the replacement may be running (at a prompt, or still starting), so no resume is offered beside it.
       return {
