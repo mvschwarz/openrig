@@ -7,7 +7,7 @@
 //   - input arrives the way `rig send` delivers it: one bracketed paste with raw newlines, then Enter.
 //
 //   node check-runner.mjs --runner '<command>' [--name <preset name>] [--resume] [--first-input] [--launch-wrapper]
-//                         [--cases 1,2,4] [--wait-ms 8000] [--pass-env NAME] [--json] [--keep]
+//                         [--cases 1,2,4] [--wait-ms 8000] [--launch-wait-ms 8000] [--pass-env NAME] [--json] [--keep]
 //
 // `{agent}` in the command is replaced with the fake agent's path, an executable that takes any arguments your runner
 // adds. For example: --runner 'my-runner --agent-command {agent}'. --resume and --first-input say your preset declares
@@ -30,7 +30,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const usage = "usage: node check-runner.mjs --runner '<command with {agent}>' [--name <preset>] [--resume] [--first-input] [--launch-wrapper] [--cases 1,2] [--wait-ms 8000] [--pass-env NAME] [--json] [--keep]";
 
 function parseArgs(argv) {
-  const opts = { name: "runner", cases: undefined, passEnv: [], resume: false, firstInput: false, launchWrapper: false, json: false, keep: false, waitMs: 8000 };
+  const opts = { name: "runner", cases: undefined, passEnv: [], resume: false, firstInput: false, launchWrapper: false, json: false, keep: false, waitMs: 8000, launchWaitMs: undefined };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = () => { if (i + 1 >= argv.length) throw new Error(`${flag} needs a value`); return argv[++i]; };
@@ -39,6 +39,7 @@ function parseArgs(argv) {
     else if (flag === "--cases") opts.cases = value().split(",").map((c) => c.trim()).filter(Boolean);
     else if (flag === "--pass-env") opts.passEnv.push(value());
     else if (flag === "--wait-ms") opts.waitMs = Number(value());
+    else if (flag === "--launch-wait-ms") opts.launchWaitMs = Number(value());
     else if (flag === "--resume") opts.resume = true;
     else if (flag === "--first-input") opts.firstInput = true;
     else if (flag === "--launch-wrapper") opts.launchWrapper = true;
@@ -50,6 +51,8 @@ function parseArgs(argv) {
   if (!opts.runner.includes("{agent}")) throw new Error("--runner must contain {agent}, where your runner takes its agent command");
   if (!/^[A-Za-z0-9._-]+$/.test(opts.name)) throw new Error("--name must be a preset name (letters, digits, '.', '_' or '-')");
   if (!(opts.waitMs > 0)) throw new Error("--wait-ms must be a positive number");
+  if (opts.launchWaitMs === undefined) opts.launchWaitMs = opts.waitMs;
+  if (!(opts.launchWaitMs > 0)) throw new Error("--launch-wait-ms must be a positive number");
   return opts;
 }
 
@@ -263,7 +266,9 @@ const precedes = (a, b) => postedAt(a) !== postedAt(b) ? postedAt(a) < postedAt(
 // Non-exit Stops the runner posted after `post` in that order. An idle report from before the turn began (a runner may report
 // idle at startup) is never one made during it, however late its POST arrives.
 const stopsAfter = (h, post) => nonExitStops(h).filter((p) => !post || !precedes(p, post));
-const ready = (h, ms) => waitFor(() => h.record()?.nativeRef && h.record(), ms);
+// The runner's start-up is not one of the protocol windows: how long a process takes to start and open its conversation does
+// not change with the pace the check keeps, so it has its own bound, --launch-wait-ms (default: --wait-ms).
+const ready = (h, ms = opts.launchWaitMs) => waitFor(() => h.record()?.nativeRef && h.record(), ms);
 
 function result(id, title, { proposed = false } = {}) {
   const r = { id, title, status: "pass", checks: [], ...(proposed ? { proposed: true } : {}) };
@@ -276,7 +281,7 @@ const cases = {
   async "1"() {
     const r = result("1", "Handshake: the launch record comes only after the conversation is open");
     const h = await launch("1", { scenario: { newDelayMs: scale(2000), sessionId: "fake-session-1" } });
-    const asked = await waitFor(() => h.received("session/new")[0]);
+    const asked = await waitFor(() => h.received("session/new")[0], opts.launchWaitMs);
     if (!r.check("the runner opens a conversation with session/new", asked, "no session/new arrived")) return r;
     // Until the agent's answer is logged, there must be no record. The agent logs each message before it sends it, so a
     // record read before a log that still holds no answer was written before the answer went out. Reading against the
@@ -287,7 +292,7 @@ const cases = {
       if (h.replyTo(asked)) return true;
       if (record) early = record;
       return early;
-    }, scale(2000) + opts.waitMs);
+    }, scale(2000) + opts.launchWaitMs);
     r.check("no launch record while session/new is still unanswered", !early, `a record was written early: ${JSON.stringify(early)}`);
     const record = await ready(h);
     r.check("a launch record arrives after session/new is answered", record, `no record with a nativeRef at ${h.recordPath}`);

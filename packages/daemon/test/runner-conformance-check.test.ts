@@ -20,6 +20,16 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
     expect(code).toBe(0);
   }, 120_000);
 
+  // The check's start-up bound is for how long a runner takes to start, which no clock speeds up. A runner that needs 3.5 s
+  // of real time to start would miss an 8 s bound read off a clock running 4 times faster (2 s of wall time).
+  it("gives a slow-starting runner its full start-up bound on the scaled clock", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "1", ...clock.args], "", [], 90_000, clock.env, "sleep 3.5 && ");
+    expect(failing(report)).toEqual([]);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["1", "pass"]]);
+    expect(code).toBe(0);
+  }, 60_000);
+
   it("checks native-child wrapping and environment scrubbing when the runner declares wrapper support", async () => {
     const clock = scaledClock();
     const { code, report } = await check(["--cases", "10", "--launch-wrapper", ...clock.args], "", [], 90_000, clock.env);

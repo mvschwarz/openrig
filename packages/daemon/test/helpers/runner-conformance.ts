@@ -18,8 +18,8 @@ type Check = { name: string; ok: boolean; detail?: string };
 type Result = { id: string; status: "pass" | "fail" | "skip" | "advisory"; met?: boolean; checks: Check[]; reason?: string };
 type Report = { results: Result[]; summary: { pass: number; fail: number; skip: number; advisory: number } };
 
-export async function check(args: string[], runnerFlags = "", nodeArgs: string[] = [], timeoutMs = 90_000, env?: NodeJS.ProcessEnv): Promise<{ code: number; report: Report }> {
-  const runner = `${shellQuote(process.execPath)} ${shellQuote(RUNNER)} --agent {agent}${runnerFlags}`;
+export async function check(args: string[], runnerFlags = "", nodeArgs: string[] = [], timeoutMs = 90_000, env?: NodeJS.ProcessEnv, runnerPrefix = ""): Promise<{ code: number; report: Report }> {
+  const runner = `${runnerPrefix}${shellQuote(process.execPath)} ${shellQuote(RUNNER)} --agent {agent}${runnerFlags}`;
   try {
     const { stdout } = await promisify(execFile)(process.execPath, [...nodeArgs, CHECK, "--runner", runner, "--name", "minimal", "--json", ...args], { timeout: timeoutMs, env });
     return { code: 0, report: JSON.parse(stdout) };
@@ -35,10 +35,13 @@ export const failing = (report: Report) => report.results.filter((r) => r.status
 
 // The check, the double and its fake agent all read one clock that runs `factor` times faster (scaled-clock.cjs), so each
 // window, beat and bound keeps its value in scaled time while the case takes 1/factor of the wall time. Only real I/O
-// latency counts for more in scaled terms, which is why the factor stays small.
+// latency counts for more in scaled terms, which is why the factor stays small. How long a runner takes to start and open
+// its conversation is such latency, and the check's default bound for it is 8 s: --launch-wait-ms keeps that bound at 8 s of
+// wall time, so a slow or busy machine gets the same time to start a runner as in an unscaled run.
+const DEFAULT_LAUNCH_WAIT_MS = 8_000;
 export function scaledClock(factor = 4): { args: string[]; env: NodeJS.ProcessEnv } {
   return {
-    args: ["--pass-env", "NODE_OPTIONS", "--pass-env", "OPENRIG_TEST_CLOCK_SCALE", "--pass-env", "OPENRIG_TEST_CLOCK_EPOCH"],
+    args: ["--launch-wait-ms", String(DEFAULT_LAUNCH_WAIT_MS * factor), "--pass-env", "NODE_OPTIONS", "--pass-env", "OPENRIG_TEST_CLOCK_SCALE", "--pass-env", "OPENRIG_TEST_CLOCK_EPOCH"],
     env: { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(SCALED_CLOCK)}`, OPENRIG_TEST_CLOCK_SCALE: String(factor), OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()) },
   };
 }
