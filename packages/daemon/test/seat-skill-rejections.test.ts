@@ -76,6 +76,7 @@ describe("a seat's skill files OpenRig can't index are named, never silently lef
     mkdirSync(join(paths.skillsRoot, "notes-only"), { recursive: true });
     const catalog = writeSeatSkillCatalog(paths);
     expect(catalog.rejected).toEqual([]);
+    expect(readFileSync(catalog.path, "utf8")).toContain("No OpenRig skills are kept for this seat.");
     expect(seatSkillRejectionNotes(catalog)).toEqual([]);
     expect(inspectSeatSkills(seat, null)).toMatchObject({ skills: [], rejected: [] });
   });
@@ -88,6 +89,20 @@ describe("a seat's skill files OpenRig can't index are named, never silently lef
       const catalog = writeSeatSkillCatalog(paths);
       expect(catalog.rejected).toEqual([{ path: locked, reason: expect.stringMatching(/^SKILL\.md read error: EACCES/) }]);
     } finally { chmodSync(locked, 0o644); }
+  });
+
+  it.skipIf(process.getuid?.() === 0)("tells the seat it couldn't read the skills folder, with the reason, instead of saying none are kept", () => {
+    const paths = codexSeat();
+    put(paths, "queue-handoff", good("queue-handoff"));
+    chmodSync(paths.skillsRoot, 0o000);
+    try {
+      const catalog = writeSeatSkillCatalog(paths);
+      const text = readFileSync(catalog.path, "utf8");
+      expect(text).toContain("OpenRig couldn't read this seat's skills folder (EACCES: ");
+      expect(text).toContain("), so this list can't say which skills the seat has.");
+      expect(text).not.toContain("No OpenRig skills are kept");
+      expect(catalog).toMatchObject({ count: 0, rejected: [{ path: paths.skillsRoot, reason: expect.stringMatching(/^skills folder read error: EACCES/) }] });
+    } finally { chmodSync(paths.skillsRoot, 0o755); }
   });
 
   it("a kept catalog says the current scan couldn't index the file and the catalog wasn't rewritten", () => {
