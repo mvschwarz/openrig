@@ -31,7 +31,7 @@ import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
 import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { shellQuote } from "../adapters/shell-quote.js";
-import { observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { claudeCommandSessionToken, observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, versionOfRunningFile } from "./claude-launch-record.js";
@@ -415,7 +415,7 @@ export class StartupOrchestrator {
    *  recorded, and the version stays unknown. */
   private async recordClaudeLaunch(sessionId: string, target: string | null | undefined, cwd: string | undefined,
     launched: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean } | undefined,
-    pinned: ClaudeLaunchedProcess | undefined): Promise<void> {
+    pinned: ClaudeLaunchedProcess | undefined, freshToken?: string): Promise<void> {
     try {
       if (!target) return;
       const observation = { target, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}),
@@ -423,6 +423,11 @@ export class StartupOrchestrator {
       const observed = pinned ? await observeClaudePaneRuntime(observation) : await verifyClaudePaneRuntime(observation);
       if (!observed?.process.startedAt) return;
       if (pinned && (observed.process.pid !== pinned.pid || observed.process.startedAt !== pinned.startedAt)) return;
+      // A fresh launch's process, when its argv names the --session-id this launch gave it: kept as a resume launch keeps
+      // its process, so a later /clear in it re-anchors the rotation instead of reading as another conversation.
+      if (freshToken && claudeCommandSessionToken(observed.process.command) === freshToken) {
+        this.sessionRegistry.recordFreshLaunchConversation(sessionId, freshToken, { pid: observed.process.pid, startedAt: observed.process.startedAt });
+      }
       const process = { pid: observed.process.pid, startedAt: observed.process.startedAt,
         executablePath: observed.process.executablePath ?? await this.claudeLaunchIo.readExecutable?.(observed.process.pid).catch(() => null) ?? null };
       let launcher: string | null;
@@ -551,6 +556,9 @@ export class StartupOrchestrator {
     let activityGrantId: string | undefined;
     let resumedProcess: { pid: number; startedAt: string } | undefined;
     let launchedExecutable: Extract<HarnessLaunchResult, { ok: true }>["launchedExecutable"];
+    // A fresh Claude launch's own --session-id, kept from the launch itself (never a later hook's token), so its record can
+    // be taken again once readiness shows the process.
+    let freshClaudeToken: string | undefined;
     const forkContext: PendingForkContext | undefined = input.adapter.runtime === "codex"
       && input.forkSource?.kind === "native_id" && input.forkSource.value?.trim()
       ? { parentToken: input.forkSource.value.trim(), isRestore: input.isRestore } : undefined;
@@ -891,8 +899,9 @@ export class StartupOrchestrator {
               await this.recordClaudeFreshLaunch(input.nodeId, input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession);
             }
             if (input.adapter.runtime === "claude-code") {
+              freshClaudeToken = launchResumeToken?.trim() ? undefined : launchResult.resumeToken?.trim() || undefined;
               await this.recordClaudeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, input.binding.cwd ?? undefined,
-                launchResult.launchedExecutable, launchResumeToken?.trim() ? launchResult.launchedProcess : undefined);
+                launchResult.launchedExecutable, launchResumeToken?.trim() ? launchResult.launchedProcess : undefined, freshClaudeToken);
             }
             const notice = nonInterruptiveNotice(input.adapter.runtime, input.binding);
             if (notice) warnings.push(`${input.sessionName ?? input.nodeId}: ${notice}`);
@@ -953,6 +962,9 @@ export class StartupOrchestrator {
           // status: "attention_required" + attentionEvidence (mirroring the
           // legacy mapping at :725-735).
           if (launchResult.recovery === "attention_required") {
+            if (launchResult.appliedLaunch && launchGeneration) {
+              this.appliedLaunchStore.recordGeneration(launchGeneration, launchResult.appliedLaunch);
+            }
             // Preserve the attempted lineage for later no-input reconciliation,
             // but do not certify it: attention also covers runner exits/timeouts.
             // retry_fresh already cleared launchResumeToken; ordinary failures
@@ -1035,6 +1047,9 @@ export class StartupOrchestrator {
         if (activityGrantId) new ActivityGrantStore(this.db).revoke({ grantId: activityGrantId }, "readiness_failed");
         const hasPendingReadinessWork = getPendingReadinessWork();
         if (isAttentionRequiredReadinessCode(readiness.code)) {
+          if (appliedLaunch && launchGeneration) {
+            this.appliedLaunchStore.recordGeneration(launchGeneration, appliedLaunch);
+          }
           errors.push(`Startup requires attention: ${readiness.reason ?? "unknown"}`);
           return this.fail(input, "attention_required", errors, undefined, isFreshLaunch || (forkContext ?? false), undefined, false, "readiness_check", hasPendingReadinessWork, undefined, readiness.code);
         }
@@ -1047,6 +1062,22 @@ export class StartupOrchestrator {
       if (activityGrantId) new ActivityGrantStore(this.db).revoke({ grantId: activityGrantId }, "readiness_failed");
       errors.push(`Readiness check error: ${(err as Error).message}`);
       return this.fail(input, "failed", errors, undefined, false, undefined, false, "readiness_check", getPendingReadinessWork());
+    }
+
+    // A fresh Claude launch is recorded right after it's sent, when the pane can still show only its shell. Once readiness
+    // has seen Claude, a record that didn't complete is taken again with the launch's own token, under the same guards: the
+    // fence's process only while the fence is still pending, and the conversation only for the process whose argv names that
+    // token. A complete record isn't taken again.
+    if (freshClaudeToken) {
+      let complete = true;
+      try { complete = this.sessionRegistry.launchedConversation(input.sessionId) === freshClaudeToken; } catch { /* unreadable: leave it */ }
+      if (!complete) {
+        const target = input.binding.tmuxPane ?? input.binding.tmuxSession;
+        let pending = false;
+        try { pending = this.sessionRegistry.launchFence(input.nodeId)?.state === "pending"; } catch { /* unreadable: publish nothing */ }
+        if (pending) await this.recordClaudeFreshLaunch(input.nodeId, input.sessionId, target);
+        await this.recordClaudeLaunch(input.sessionId, target, input.binding.cwd ?? undefined, launchedExecutable, undefined, freshClaudeToken);
+      }
     }
 
     if (input.skipHarnessLaunch && forkContext) {

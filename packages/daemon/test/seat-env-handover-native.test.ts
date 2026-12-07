@@ -17,7 +17,7 @@ import { createDb } from "../src/db/connection.js";
 
 // A one-off `rig up --env` value reaches the first pane and stays with it. This launches a seat through
 // the real NodeLauncher and hands it over through the real SeatHandoverService, on an ISOLATED tmux
-// server (per-run -L socket, torn down by session name, never kill-server), and reads what each
+// server (a per-run -L socket, stopped with kill-server at the end), and reads what each
 // pane's shell actually has in its environment. It runs wherever tmux does (Linux and macOS).
 
 const pexec = promisify(execFile);
@@ -36,7 +36,10 @@ const available = (() => { try { execFileSync("sh", ["-c", "command -v tmux"], {
 const SEAT = "dev-impl@envhandover-rig";
 const scratch = mkdtempSync(path.join(tmpdir(), "seatenv-"));
 afterAll(async () => {
-  await tmux(`kill-session -t ${q(SEAT)}`).catch(() => {});
+  // The adapter starts this server as a bare `tmux -D`, which tmux runs with exit-empty off: it outlives its last
+  // session, and only kill-server ends it.
+  // tmux() always adds -L ${SOCK}, so this stops this file's private server and no other.
+  await tmux("kill-server").catch(() => {});
   rmSync(scratch, { recursive: true, force: true });
 });
 

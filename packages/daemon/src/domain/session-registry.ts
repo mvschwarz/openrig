@@ -60,9 +60,10 @@ function launchedProcess(json: string | null | undefined): (ClaudeLaunchedProces
 }
 
 /** The rotation a Claude identity proof may accept besides the stored token (#1077): the token
- *  OpenRig launched this row's process to resume, when the first hook after that launch, sent by
- *  that process, said Claude continued it as the stored token; and that process, the only one whose
- *  argv may name it. The hook's process must be the one the launch path itself observed starting on
+ *  OpenRig launched this row's process on, when the first hook after that launch, sent by that
+ *  process, said Claude continued it as the stored token, or a later hook from that same process
+ *  moved its conversation there (`/clear`, an in-process `/resume`); and that process, the only one
+ *  whose argv may name it. The hook's process must be the one the launch path itself observed starting on
  *  that token (`resume_launch_process`): a process that replaced it before its hook arrived is not.
  *  Null unless the stored token is still that hook's own record. Callers pass it as `rotation`. */
 export function claudeResumeRotation(row: {
@@ -775,9 +776,13 @@ export class SessionRegistry {
    * not carry, and when the caller observed that the hook came from the launched process itself
    * (`claudeHookFromLaunchedProcess`): a child `claude -p --resume` inherits the marker but is a
    * different process. The rotation keeps that process (pid and start time), and only it may later
-   * name T1. Any later hook (an in-process `/resume`, a child `claude -p --resume` sharing the
-   * seat's environment, a replacement process) has no launch to name, which leaves today's refusal
-   * in place. */
+   * name T1.
+   *
+   * Once that first hook is consumed, a later current-generation hook that the launch's own recorded process sent
+   * (`resume_launch_process`, matched by pid and start time; the caller binds the hook to it as above) moves the
+   * conversation inside that process: `/clear`, an in-process `/resume` or `/compact`. Its argv still names the launch's
+   * token, so the rotation is re-anchored there instead of cleared. A child `claude -p --resume` sharing the seat's
+   * environment, or a replacement process, isn't that process, which leaves today's refusal in place. */
   recordHookSessionIdentity(
     sessionId: string,
     type: string,
@@ -788,16 +793,33 @@ export class SessionRegistry {
       const launched = (this.db.prepare("SELECT resume_launch_token FROM sessions WHERE id = ?").get(sessionId) as
         { resume_launch_token: string | null } | undefined)?.resume_launch_token?.trim() || null;
       const written = this.updateResumeToken(sessionId, type, token, "hook");
+      // `by` marks a re-anchor (a later move inside the launched process): the row holds a new conversation, so the native
+      // session list doesn't fold it into the launch's (native-session-history.ts). The proof reads only pid and start time.
+      const rotate = (from: string, process: ClaudeLaunchedProcess, by?: string) => this.db
+        .prepare("UPDATE sessions SET resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ?")
+        .run(from, JSON.stringify({ pid: process.pid, startedAt: process.startedAt, ...(by ? { by } : {}) }), sessionId);
       if (launched && evidence.currentGeneration) {
         this.db.prepare("UPDATE sessions SET resume_launch_token = NULL WHERE id = ?").run(sessionId);
         if (written && evidence.source === "resume" && evidence.resumeLaunch?.trim() === launched
-          && evidence.launchedProcess && launched !== token.trim()) {
-          this.db.prepare("UPDATE sessions SET resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ?").run(launched,
-            JSON.stringify({ pid: evidence.launchedProcess.pid, startedAt: evidence.launchedProcess.startedAt }), sessionId);
-        }
+          && evidence.launchedProcess && launched !== token.trim()) rotate(launched, evidence.launchedProcess);
+      } else if (!launched && written && evidence.currentGeneration && evidence.launchedProcess) {
+        const launch = launchedProcess((this.db.prepare("SELECT resume_launch_process FROM sessions WHERE id = ?").get(sessionId) as
+          { resume_launch_process: string | null } | undefined)?.resume_launch_process);
+        const from = typeof launch?.token === "string" ? launch.token.trim() : "";
+        if (launch && from && from !== token.trim() && launch.pid === evidence.launchedProcess.pid
+          && launch.startedAt === evidence.launchedProcess.startedAt) rotate(from, evidence.launchedProcess, evidence.source?.trim() || "later-hook");
       }
       return written;
     })();
+  }
+
+  /** The conversation this row's launch recorded its process starting on (`resume_launch_process`'s token): what that
+   *  process's argv names. Null when no launch recorded one. */
+  launchedConversation(sessionId: string): string | null {
+    const row = this.db.prepare("SELECT resume_launch_process FROM sessions WHERE id = ?").get(sessionId) as
+      { resume_launch_process: string | null } | undefined;
+    const token = launchedProcess(row?.resume_launch_process)?.token;
+    return typeof token === "string" && token.trim() ? token.trim() : null;
   }
 
   /** Record a Codex SessionStart hook's conversation id (#3484). The write follows `updateResumeToken`'s hook rank.
@@ -873,6 +895,24 @@ export class SessionRegistry {
    *  published with the fence's `required` state in one write (#3766). */
   recordResumeLaunchProcess(sessionId: string, token: string, process: ClaudeLaunchedProcess): void {
     this.publishLaunchProcess(sessionId, JSON.stringify({ token: token.trim(), pid: process.pid, startedAt: process.startedAt }));
+  }
+
+  /** A fresh launch's process with the conversation its `--session-id` named, as the launch's own record observed it: the
+   *  record a resume launch keeps (`resume_launch_process`), so a later `/clear` in that process re-anchors its rotation
+   *  (`recordHookSessionIdentity`). It never changes a launch fence: a seat whose fence applies (`launchFence`, for its
+   *  current occupant) only gains the token on a published record naming the same process, and a row armed for a resume
+   *  launch keeps that launch's record. A fence left from an earlier occupant doesn't apply, so it doesn't hold this back. */
+  recordFreshLaunchConversation(sessionId: string, token: string, process: ClaudeLaunchedProcess): void {
+    if (!token.trim()) return;
+    this.db.transaction(() => {
+      const row = this.db.prepare("SELECT node_id, resume_launch_token, resume_launch_process FROM sessions WHERE id = ?").get(sessionId) as
+        { node_id: string; resume_launch_token: string | null; resume_launch_process: string | null } | undefined;
+      if (!row || row.resume_launch_token?.trim()) return;
+      const current = launchedProcess(row.resume_launch_process);
+      if (current ? current.pid !== process.pid || current.startedAt !== process.startedAt : this.launchFence(row.node_id)) return;
+      this.db.prepare("UPDATE sessions SET resume_launch_process = ? WHERE id = ?")
+        .run(JSON.stringify({ token: token.trim(), pid: process.pid, startedAt: process.startedAt }), sessionId);
+    })();
   }
 
   /** #3766: a fresh launch's process on a fenced seat, as the launch path observed it (the pane's one foreground Claude).

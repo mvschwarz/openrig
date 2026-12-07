@@ -93,6 +93,9 @@ Keys:
   daemon.*               port, host, seat_poll_interval_ms (startup-only seat-pollers cadence, 1000–2000; default 1000),
                          identity_poll_interval_ms (startup-only identity-reconciler cadence, 5000–30000; default 5000),
                          start_readiness_wait_seconds (how long a start waits for its child's readiness, in seconds; default 180)
+                         queue_wait_max_seconds (ceiling for queue reads, in seconds; default 50)
+                         allowed_hosts, allowed_origins (comma lists: extra names and browser origins the daemon accepts,
+                         read at startup; OPENRIG_ALLOWED_HOSTS / OPENRIG_ALLOWED_ORIGINS win whenever set)
                          daemon.host is configuration, not a listener list. See rig daemon status.
   db.path
   transcripts.*          enabled, path, lines, poll_interval_seconds

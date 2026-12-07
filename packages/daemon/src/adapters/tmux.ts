@@ -2399,7 +2399,9 @@ export class TmuxAdapter {
    * buffer leaks. Unique temp + buffer names per call keep parallel `rig up`
    * seats from colliding.
    */
-  async sendText(target: string, text: string, beforeInput?: () => void, options?: { bracketed?: boolean; beforePaste?: (pane: string) => Promise<void> }): Promise<TmuxResult> {
+  async sendText(target: string, text: string, beforeInput?: () => void, options?: {
+    bracketed?: boolean; beforePaste?: (pane: string) => Promise<void>; noAutomaticResubmit?: boolean;
+  }): Promise<TmuxResult> {
     return this.guardedInput(target, (pane, beforeWrite) => {
       const guard = this.deliveryGuard;
       const identity = this.freshManaged.get(target)?.nodeId ?? target;
@@ -2417,7 +2419,7 @@ export class TmuxAdapter {
           const enter = async () => { beforeWrite(); beforeInput?.(); return (await this.sendKeysUnchecked(pane, ["Enter"])).ok; };
           if (checkDraft) await guard!.beforeInput(identity, false, text, { checks, enter });
         },
-        afterPaste: async () => { if (checkDraft) await guard!.notePasted(identity, text); },
+        afterPaste: async () => { if (checkDraft) await guard!.notePasted(identity, text, options?.noAutomaticResubmit); },
       } : undefined;
       return this.sendTextUnchecked(pane, text, () => { beforeWrite(); beforeInput?.(); }, options?.bracketed, policy);
     }, false, "text");
@@ -3101,12 +3103,14 @@ export class TmuxAdapter {
    *  pid then `kill`s it; an unresolvable pid is a structured, non-throwing failure. `paneChanged` (#3901), when given,
    *  is awaited after the pid read and before the `kill`: true refuses the signal (guard_target_changed), for a pane the
    *  caller positively saw in another session or on another server than it first read it in. A caller that can't tell
-   *  answers false, and the signal goes with this method's own checks.
+   *  answers false, and the signal goes with this method's own checks. `onAttempt` (#888), when given, is called past every
+   *  check, the delivery guard's last one included, just before the signal is sent: from there a failure may still have reached
+   *  the process, as signalPaneRuntime's `onAttempt`.
    *  Stays on the shell-string path deliberately: this is a Unix `kill`,
    *  not a multiplexer command (Windows needs taskkill — named follow-up). */
   async signalPaneProcess(paneId: string, signal: "TERM" | "HUP" | "KILL",
-    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness): Promise<TmuxResult> {
-    return this.guardedInput(paneId, (pane, beforeWrite) => this.signalPaneProcessUnchecked(pane, signal, beforeWrite, check));
+    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness, onAttempt?: () => void): Promise<TmuxResult> {
+    return this.guardedInput(paneId, (pane, beforeWrite) => this.signalPaneProcessUnchecked(pane, signal, beforeWrite, check, onAttempt));
   }
 
   /** #3901: signal one process in a seat's pane (its agent, which in a shell-backed pane runs under the shell), through
@@ -3127,7 +3131,7 @@ export class TmuxAdapter {
   }
 
   private async signalPaneProcessUnchecked(paneId: string, signal: "TERM" | "HUP" | "KILL", beforeWrite: () => void,
-    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness): Promise<TmuxResult> {
+    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness, onAttempt?: () => void): Promise<TmuxResult> {
     const pid = await this.getPanePid(paneId);
     if (pid == null) {
       return { ok: false, code: "pane_pid_unavailable", message: `Could not resolve the pane pid for "${paneId}".` };
@@ -3148,6 +3152,8 @@ export class TmuxAdapter {
     if (current && standby?.observations && !standby.observations.includes(current)) standby.observations.push(current);
     try {
       beforeWrite();
+      // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
+      onAttempt?.();
       if (current && signal !== "HUP") await this.signalForegroundGroup(current.group, signal);
       if (!current || current.group !== current.rootGroup || signal === "HUP") await this.exec(`kill -${signal} ${pid}`);
       return { ok: true };

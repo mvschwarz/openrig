@@ -191,6 +191,8 @@ export type HarnessLaunchResult = {
   | { ok: false; error: string; recovery?: HarnessLaunchRecovery; evidence?: string; missingConversation?: true;
     /** Claude explicitly rejected the exact fork ID in this launch's output. */
     claudeReopenRejected?: true;
+    /** The settings sent to a launch retained for attention; absent if native dispatch did not happen. */
+    appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation;
     /** With `recovery: "attention_required"`: the launch notes of the launch kept for attention, which still runs. */
     warnings?: string[];
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;

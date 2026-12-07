@@ -100,6 +100,17 @@ describe("what became of a stream observation", () => {
     expect(twice).toMatchObject({ stage: "work_closed", work: [{ qitemId: "q-3", state: "done", resolution: "fixed", handedOnFrom: ["qitem-stream-S1", "q-2"] }] });
   });
 
+  it.each(["row_read_failed", "successor_read_failed"])("keeps the disposition after a transport error (%s)", async (unknown) => {
+    const fake = client({ [DISP]: disposition({}), "/api/queue/qitem-stream-S1": row("handed-off") });
+    const get = fake.get.getMockImplementation()!;
+    fake.get.mockImplementation(async url => {
+      if (unknown === "row_read_failed" ? url === "/api/queue/qitem-stream-S1" : url.startsWith("/api/queue/list?"))
+        throw new Error("connection lost");
+      return get(url);
+    });
+    expect(await streamOutcome(fake, "S1")).toMatchObject({ stage: "work_unknown", accepted: { by: "intake@rig" }, work: [{ unknown }] });
+  });
+
   it("unknown, never closed: a failed read, a missing row, or a handoff whose successor can't be found", async () => {
     const S1 = "/api/queue/qitem-stream-S1", NEXT = "/api/queue/list?handedOffFrom=qitem-stream-S1";
     const failed = await streamOutcome(client({ [DISP]: disposition({}), [S1]: { status: 500, data: { error: "boom" } } }), "S1");

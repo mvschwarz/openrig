@@ -121,6 +121,7 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
   });
 
   it("show --host reads the row from the remote daemon with its bearer, and its full command keeps --host", async () => {
+    remoteRow.body = "x".repeat(4096);
     await run("show", "qitem-remote-1", "--host", "devbox", "--json");
     const [call] = remoteQueueCalls();
     expect(call).toMatchObject({ method: "GET", path: "/api/queue/qitem-remote-1" });
@@ -130,6 +131,7 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(localQueueCalls()).toEqual([]);
     const shown = JSON.parse(out.join("\n"));
     expect(shown.qitemId).toBe("qitem-remote-1");
+    expect(shown.body).toContain("rig queue show 'qitem-remote-1' --host 'devbox' --full]");
     expect(shown.readView.fullCommand).toBe("rig queue show 'qitem-remote-1' --host 'devbox' --full --json");
     expect(process.exitCode).toBeUndefined();
   });

@@ -108,6 +108,50 @@ describe("buildRestartCommand, classic launch", () => {
   });
 });
 
+// The fresh launch and the in-place restart leave a seat's token step out for the same checks the resume does, and say which.
+describe("a fresh launch and a restart that leave the seat's token step out say why", () => {
+  const step = "{ __openrig_token_step_fixture; }";
+  const managedWith = (tokenNotApplied: (nodeId: string, ref: unknown, reason: string) => string) => ({
+    seatTokenLaunch: vi.fn(() => ({ step, ref: { label: "team-sub", tokenFile: "/seat/token-file" }, warnings: [] })), tokenNotApplied,
+  }) as unknown as ClaudeManagedLaunch;
+
+  it("a fresh launch in a pane whose tmux session doesn't name the seat", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const tmux = mockTmux();
+      // The pane's shell, before Claude starts; the session carries no OpenRig identity (mockTmux's getSessionEnv).
+      (tmux.getPaneCommand as ReturnType<typeof vi.fn>).mockResolvedValueOnce("zsh");
+      const sendShellCommand = vi.fn(async (_target: string, _command: string, _beforeInput?: () => void, _options?: object) => ({ ok: true as const }));
+      (tmux as unknown as { sendShellCommand: typeof sendShellCommand }).sendShellCommand = sendShellCommand;
+      const { environment } = launchEnvironment(tmux);
+      const tokenNotApplied = vi.fn((_nodeId: string, _ref: unknown, reason: string) => `not applied: ${reason}`);
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {}, seatLaunchEnvironment: environment,
+        claudeManagedLaunch: managedWith(tokenNotApplied) });
+      await adapter.launchHarness(binding(), { name: "dev-claude@r" });
+      expect(tokenNotApplied).toHaveBeenCalledWith("n1", expect.objectContaining({ label: "team-sub" }),
+        "the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset), so the pane wasn't proven to be this seat's");
+      expect(sendShellCommand).toHaveBeenCalled();
+      expect(sendShellCommand.mock.calls[0]![1]).not.toContain(step);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("a restart in a pane whose shell is fish", async () => {
+    const tmux = mockTmux();
+    (tmux.getPaneCommand as ReturnType<typeof vi.fn>).mockResolvedValue("fish");
+    const identity: Record<string, string> = { OPENRIG_NODE_ID: "n1", OPENRIG_SESSION_NAME: "dev-claude@r" };
+    (tmux.getSessionEnv as ReturnType<typeof vi.fn>).mockImplementation(async (_session: string, key: string) => identity[key]);
+    const { environment } = launchEnvironment(tmux);
+    const tokenNotApplied = vi.fn((_nodeId: string, _ref: unknown, reason: string) => `not applied: ${reason}`);
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {}, seatLaunchEnvironment: environment,
+      claudeManagedLaunch: managedWith(tokenNotApplied) });
+    const built = await adapter.buildRestartCommand(binding(), { resumeToken: TOKEN, executable: CLAUDE, args: [], configDir: null });
+    expect(built).toMatchObject({ ok: true, posix: false });
+    if (!built.ok) return;
+    expect(built.command).not.toContain(step);
+    expect(built.warnings).toContain("not applied: the seat's pane shell is fish, which can't run the token step");
+  });
+});
+
 describe("buildRestartCommand, the settings files the running Claude names", () => {
   // CodeRabbit 4766295033: the composer can turn the running Claude's staged settings file into new inline JSON, so the
   // composed arguments no longer name it; a large value then spills, and the transport prunes the staged files no
@@ -145,6 +189,22 @@ describe("buildRestartCommand, managed launch (a seat with a permission mode)", 
   // The maintainer's item 7, after #3916: the restart runs its arguments through the step every launch runs on its settings
   // (main's withClaudeLaunchTelemetry here), so a collector an earlier launch sent from the seat's folder becomes this
   // install's, and the project's shared settings aren't cleaned while the running Claude may still read them.
+  it.each(["collector", "custom", "bare"] as const)("returns the composed restart decision for %s without persisting during the build", async state => {
+    const stateDir = tmpdir(), cwd = tmpdir(), configDir = tmpdir();
+    if (state === "custom") fs.writeFileSync(nodePath.join(configDir, "settings.json"), JSON.stringify({ statusLine: { type: "command", command: "echo renderer" } }));
+    const launchTelemetry: ClaudeLaunchTelemetry = async input => withClaudeLaunchTelemetry(input.args, {
+      openrigHome: stateDir, session: input.session, cwd, configDir, collector: contextCollectorPath(stateDir),
+      relay: nodePath.join(stateDir, "relay.cjs"), events: [], throttleSeconds: null, onStatusLineDecision: input.onStatusLineDecision,
+    }, input.warnings);
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir, launchTelemetry });
+    const built = await adapter.buildRestartCommand(binding({ cwd }), { resumeToken: TOKEN, executable: CLAUDE, args: state === "bare" ? ["--bare"] : [], configDir });
+    expect(built).toMatchObject({ ok: true, statusLineDecision: state === "custom"
+      ? { decision: "kept_custom", layer: "user", collectorAdded: false }
+      : state === "collector"
+        ? { decision: "collector_added", collectorAdded: true }
+        : { decision: "unknown", reason: "settings_disabled", collectorAdded: false } });
+  });
+
   it("the restart's arguments go through the launch's telemetry step, which replaces an earlier launch's collector, and keeps the project's settings", async () => {
     let sent: readonly string[] = [];
     const prepare = vi.fn(async () => ({ warnings: [], command: (args: readonly string[]) => { sent = args; return "MANAGED"; } }));

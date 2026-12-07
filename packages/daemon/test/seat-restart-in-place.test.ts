@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parse as parseToml } from "smol-toml";
 import { defaultTmuxFileOps, isStagedSendScriptPath, noticeLine, TmuxAdapter as RealTmuxAdapter } from "../src/adapters/tmux.js";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import type Database from "better-sqlite3";
@@ -62,6 +63,8 @@ interface WorldOptions {
   runningArgs?: string;
   runningArgv?: string[];
   savedModel?: string | null;
+  /** The seat's saved Codex profile (its spec's codex_config_profile). */
+  savedProfile?: string;
   /** nodes.effort (authored) and nodes.effort_choice (rig seat set-effort). */
   savedEffort?: { authored?: string; choice?: string };
   /** Shell-backed only: the command line of a process between the pane shell and Codex (OpenRig's
@@ -107,6 +110,8 @@ interface WorldOptions {
   /** A real Codex home: the running Codex and its session run on it, and the real resume builder brings that home's
    *  config.toml to OpenRig's managed hooks block whenever it builds a restart's command (never a preview's). */
   codexConfigHome?: string;
+  /** The Codex version the real builder reads with codexConfigHome; 0.155.1 when unset. */
+  codexVersion?: string;
   /** Executables placed on the daemon launch PATH when realResumeBuilder === "env". */
   wrapperEnvBins?: string[];
   /** Shell-backed root shell process name (default "bash"). */
@@ -150,6 +155,7 @@ function world(options: WorldOptions = {}) {
     cwd: "/work",
     ...(options.savedModel !== null ? { model: options.savedModel ?? "gpt-5.5" } : {}),
     ...(options.launchWrapper ? { launchWrapper: options.launchWrapper } : {}),
+    ...(options.savedProfile ? { codexConfigProfile: options.savedProfile } : {}),
   });
   if (options.savedEffort?.authored) rigRepo.setNodeEffort(node.id, options.savedEffort.authored);
   if (options.savedEffort?.choice) rigRepo.setNodeEffortChoice(node.id, options.savedEffort.choice);
@@ -302,7 +308,9 @@ function world(options: WorldOptions = {}) {
         fsOps: { homedir: os.tmpdir(), readFile: (p: string) => fs.readFileSync(p, "utf8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c),
           exists: fs.existsSync, mkdirp: (p: string) => { fs.mkdirSync(p, { recursive: true }); } },
         codexHome: configHome, activityRelayPath: path.join(configHome, "activity-relay.cjs"),
-        resolveManagedConfigSettings: async () => ({ enabled: true, codexVersion: "0.155.1" }),
+        // Fixture-local, so the machine's own /etc/codex (a managed config naming a plugin, say) can't change the outcome.
+        codexSystemConfigDir: path.join(path.dirname(configHome), "codex-system"),
+        resolveManagedConfigSettings: async () => ({ enabled: true, codexVersion: options.codexVersion ?? "0.155.1" }),
       })
     : options.realResumeBuilder
     ? new CodexRuntimeAdapter({
@@ -423,6 +431,22 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     expect(w.previews).toEqual([true]);
     expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
     expect(w.previews).toEqual([true, false]);
+  });
+
+  // PR #4488 review: a seat the fleet planned as Claude Code may be a Codex seat by its turn. A fleet request is for a
+  // Claude seat only: it's refused before either restart path, never run as a Codex restart.
+  it("#3766 fleet: a fleet request that reaches a Codex seat is refused before any restart path; a single-seat request isn't", async () => {
+    const w = world({});
+    let asked = 0;
+    const fleet = await w.service.restartInPlace({ seatRef: SEAT, nodeId: w.node.id, reason: "fleet", fingerprint: "f",
+      fleetRun: "fleet-20261205070000-abcdef", idleCheck: async () => { asked += 1; return { idle: true, state: "idle", detail: "idle" }; } });
+    expect(fleet).toMatchObject({ ok: false, code: "not_claude" });
+    expect((fleet as { message: string }).message).toContain("nothing was restarted");
+    expect(asked).toBe(0);
+    expect(w.calls).toEqual([]);
+    expect(w.previews).toEqual([]);
+    expect(w.events()).toEqual([]);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
   });
 
   it("after a new occupant tenure (a handover), the plan and the relaunch are built for the current occupant, whatever the session env names", async () => {
@@ -2517,4 +2541,57 @@ describe("observeAfterStop through the real tmux adapter: a pane that couldn't b
       });
     }
   }
+});
+
+// A seat started before OpenRig passed the override that leaves the person's conversation plugin out, in a home that
+// names that plugin, gains the override on its first in-place restart. That's OpenRig's own launch flag, not drift.
+describe("the conversation plugin override on an in-place restart", () => {
+  const roots: string[] = [];
+  afterEach(() => { for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true }); });
+  const OFF = "plugins.openrig@openrig-app.enabled=false";
+  const BASE = "-m gpt-5.5 -s workspace-write -c check_for_update_on_startup=false";
+  function home(config: string): string {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "inplace-conversation-plugin-")); roots.push(root);
+    const dir = path.join(root, "codex");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "activity-relay.cjs"), "");
+    fs.writeFileSync(path.join(dir, "config.toml"), config);
+    return dir;
+  }
+  const NAMED = '[plugins."openrig@openrig-app"]\nenabled = true\n';
+
+  it("restarts a seat started without it, gains it, and leaves the person's plugin entry as it is", async () => {
+    const dir = home(NAMED);
+    const w = world({ codexConfigHome: dir, runningArgs: `${BASE} resume ${TOKEN}` });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(w.launches[0]!.command).toContain(`-c '${OFF}'`);
+    // The restart's own managed-config step writes OpenRig's block as any launch does; the person's entry stays on.
+    const plugins = (parseToml(fs.readFileSync(path.join(dir, "config.toml"), "utf8")) as { plugins?: Record<string, unknown> }).plugins;
+    expect(plugins?.["openrig@openrig-app"]).toEqual({ enabled: true });
+  });
+
+  it("an override already passed is no change; another value of that key still refuses", async () => {
+    expect(await world({ codexConfigHome: home(NAMED), runningArgs: `${BASE} -c ${OFF} resume ${TOKEN}` }).service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: true });
+    expect(await world({ codexConfigHome: home(NAMED), runningArgs: `${BASE} -c plugins.openrig@openrig-app.enabled=true resume ${TOKEN}` })
+      .service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: false, code: "settings_drift", detail: { differs: ["config plugins.openrig@openrig-app.enabled"] } });
+  });
+
+  it.each([["started before this change", ""], ["launched with the flag", ` -c ${OFF}`]])(
+    "a plugin named only in the seat's profile file: a seat %s restarts in place with the flag", async (_label, flag) => {
+      const dir = home('[plugins."openrig-core@openrig"]\nenabled = true\n');
+      fs.writeFileSync(path.join(dir, "work.config.toml"), NAMED);
+      const w = world({ codexConfigHome: dir, savedProfile: "work", runningArgs: `-m gpt-5.5 -p work -c check_for_update_on_startup=false${flag} resume ${TOKEN}` });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+      expect(w.launches[0]!.command).toContain(`-c '${OFF}'`);
+    });
+
+  it("the restart reports what the relaunch can't establish, such as an older Codex", async () => {
+    const plan = await world({ codexConfigHome: home(NAMED), codexVersion: "0.150.1", runningArgs: `${BASE} resume ${TOKEN}` })
+      .service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan).toMatchObject({ ok: true, warnings: [expect.stringContaining("Codex 0.150.1 can't leave your conversation plugin openrig@openrig-app out of this seat")] });
+  });
 });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ExpectedConversation } from "./expected-conversation.js";
+import type { ExpectedActivity, ExpectedConversation } from "./expected-conversation.js";
 import type Database from "better-sqlite3";
 
 /**
@@ -197,12 +197,16 @@ export class OutboxHandler {
 
   /** The optional original-conversation constraint shares the existing durable delivery receipt. */
   expectedIdentity(outboxId: string): ExpectedConversation | undefined {
-    if (!this.hasGuardDeliveryColumn) return undefined;
-    const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(outboxId) as { guard_delivery: string | null } | undefined;
-    return row?.guard_delivery ? JSON.parse(row.guard_delivery).expectedIdentity : undefined;
+    return this.expectedInput(outboxId)?.expectedIdentity;
   }
 
-  bindExpectedIdentity(input: OutboxRecordInput & { outboxId: string }, expected: ExpectedConversation): void {
+  expectedInput(outboxId: string): { expectedIdentity?: ExpectedConversation; expectedActivity?: unknown } | undefined {
+    if (!this.hasGuardDeliveryColumn) return undefined;
+    const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(outboxId) as { guard_delivery: string | null } | undefined;
+    return row?.guard_delivery ? JSON.parse(row.guard_delivery) : undefined;
+  }
+
+  bindExpectedIdentity(input: OutboxRecordInput & { outboxId: string }, expected: ExpectedConversation, activity?: ExpectedActivity): void {
     if (!this.hasGuardDeliveryColumn) throw new OutboxHandlerError("expected_identity_unavailable", "The durable conditional-delivery schema is unavailable.");
     this.db.transaction(() => {
       const prior = this.getById(input.outboxId), bound = this.expectedIdentity(input.outboxId);
@@ -215,8 +219,16 @@ export class OutboxHandler {
       const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(input.outboxId) as { guard_delivery: string | null };
       const receipt = row.guard_delivery ? JSON.parse(row.guard_delivery) : { ids: [input.outboxId] };
       this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?")
-        .run(JSON.stringify({ ...receipt, expectedIdentity: expected }), input.outboxId);
+        .run(JSON.stringify({ ...receipt, expectedIdentity: expected, ...(activity ? { expectedActivity: activity } : {}) }), input.outboxId);
     })();
+  }
+
+  /** Once an activity-bound request may have written input, this ID never starts another attempt. */
+  claimExpectedActivityDelivery(outboxId: string): boolean {
+    return this.db.prepare(`UPDATE outbox_entries SET delivery_state='sending' WHERE outbox_id=?
+      AND delivery_state IN ('pending','retained','failed')
+      AND json_extract(guard_delivery,'$.runner') IS NULL AND json_extract(guard_delivery,'$.nativeRequestId') IS NULL`)
+      .run(outboxId).changes === 1;
   }
 
   inputRoute(id: string): "typed" | "native" | null {
