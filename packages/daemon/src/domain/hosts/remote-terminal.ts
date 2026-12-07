@@ -5,6 +5,7 @@
 // puts a credential, a registered URL or an exception's text into a result: a credential can sit in either.
 import { loadHostRegistry, resolveHost, type HostRegistryLoadResult } from "./hosts-registry-reader.js";
 import { resolveBearer } from "./remote-daemon-http.js";
+import { readHostHeaders, redirectNotFollowed } from "./host-headers.js";
 
 /** How long the check of that machine's terminal route may take before it reads as unavailable. */
 export const REMOTE_TERMINAL_CHECK_TIMEOUT_MS = 5_000;
@@ -36,13 +37,16 @@ export interface RemoteTerminalDeps {
   timeoutMs?: number;
   /** The upgrade's bound (REMOTE_TERMINAL_OPEN_TIMEOUT_MS when absent). */
   openTimeoutMs?: number;
+  /** Opens that machine's terminal socket; absent, a real WebSocket (today's behaviour). The reverse channel passes one that opens
+   *  it over the channel the machine dialed in on. */
+  openSocket?: (url: string, headers: Record<string, string>) => WebSocket;
 }
 
 export type RemoteTerminalReach =
-  | { ok: true; socketUrl: string; token?: string }
-  | { ok: false; why: RemoteTerminalWhy; detail: string; open?: { socketUrl: string; token?: string } };
+  | { ok: true; socketUrl: string; token?: string; headers?: Record<string, string> }
+  | { ok: false; why: RemoteTerminalWhy; detail: string; open?: { socketUrl: string; token?: string; headers?: Record<string, string> } };
 
-const fail = (why: RemoteTerminalWhy, detail: string, open?: { socketUrl: string; token?: string }): RemoteTerminalReach =>
+const fail = (why: RemoteTerminalWhy, detail: string, open?: { socketUrl: string; token?: string; headers?: Record<string, string> }): RemoteTerminalReach =>
   ({ ok: false, why, detail, ...(open ? { open } : {}) });
 
 /** A bearer goes in an Authorization header, and the transport itself (undici, under Node's fetch and WebSocket) refuses to
@@ -76,14 +80,24 @@ export async function remoteTerminalReach(hostId: string, session: string, deps:
     if (bearer.token !== undefined && transportRefusesHeader(bearer.token)) {
       return fail("invalid-entry", `This daemon's credential for host '${hostId}' can't be sent as a header value (it holds a line break, another control character, or a character above U+00FF).`);
     }
+    // The host's own extra headers (headers_file) go on the check and the socket's handshake, to this host only.
+    const extra = readHostHeaders(host, deps.readFile);
+    if (!extra.ok) return fail("credential", `This daemon's extra headers for host '${hostId}' are missing or unreadable here.`);
+    if (Object.values(extra.headers).some(transportRefusesHeader)) {
+      return fail("invalid-entry", `A header in host '${hostId}''s headers file can't be sent as a header value (it holds a control character or a character above U+00FF).`);
+    }
+    const hasExtra = Object.keys(extra.headers).length > 0;
     const socket = new URL(route.href);
     socket.protocol = route.protocol === "https:" ? "wss:" : "ws:";
     // Where the real attempt goes when this check has no usable answer: only a confirmed outcome stops it.
-    const open = { socketUrl: socket.href, ...(bearer.token ? { token: bearer.token } : {}) };
+    const open = { socketUrl: socket.href, ...(bearer.token ? { token: bearer.token } : {}), ...(hasExtra ? { headers: extra.headers } : {}) };
     let status: number;
     try {
       const res = await (deps.fetchImpl ?? fetch)(route, {
-        headers: bearer.token ? { Authorization: `Bearer ${bearer.token}` } : {},
+        headers: { ...(bearer.token ? { Authorization: `Bearer ${bearer.token}` } : {}), ...extra.headers },
+        // A redirect would carry the extra headers to the new address: it isn't followed. (The socket's handshake
+        // doesn't follow one either.)
+        ...(hasExtra ? { redirect: "manual" as const } : {}),
         signal: AbortSignal.timeout(deps.timeoutMs ?? REMOTE_TERMINAL_CHECK_TIMEOUT_MS),
       });
       status = res.status;
@@ -93,6 +107,7 @@ export async function remoteTerminalReach(hostId: string, session: string, deps:
       return fail("unavailable", `Host '${hostId}' didn't answer${timedOut ? " in time" : ""}.`, open);
     }
     if (status === 401 || status === 403) return fail("refused", `Host '${hostId}' rejected the credential this daemon presented for its terminals (HTTP ${status}).`);
+    if (hasExtra && status >= 300 && status < 400) return fail("unavailable", `Host '${hostId}' ${redirectNotFollowed(status)}.`, open);
     if (status >= 500) return fail("unavailable", `Host '${hostId}' answered its terminal route with a server error (HTTP ${status}).`, open);
     return { ok: true, ...open };
   } catch {

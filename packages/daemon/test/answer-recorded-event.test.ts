@@ -2,16 +2,14 @@
 // A click on an ask with questions, from Steering or from Slack, is one queue.answer_recorded event that says how much
 // of the set is answered; a typed reply that closes the whole ask is not one.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { eventsRoute } from "../src/routes/events.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = "human-test@external", ASKER = "requester@test-rig";
 const registry = { ok: true as const, entities: [{ entityId: "human-test", class: "human" as const, displayName: "Test person", address: PERSON,
@@ -29,8 +27,7 @@ afterEach(() => {
 });
 
 async function fixture() {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry,
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });

@@ -14,9 +14,6 @@ import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vites
 import { ClaudeCompactionEnforcer as ActualEnforcer, MANUAL_SEAT_READ_INTERVAL_MS, buildPostCompactRestorePrompt } from "../src/domain/claude-compaction-enforcer.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport } from "../src/domain/session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "../src/domain/user-settings/settings-store.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { reportRestoreDeliveryFailure, settleCompactionNotices } from "../src/domain/compaction-restore-notice.js";
@@ -28,6 +25,7 @@ import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, uti
 import { tmpdir } from "node:os";
 import { join, dirname, sep } from "node:path";
 import { createHash } from "node:crypto";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 const fixtureHomes: string[] = [];
 // The home these tests pass explicitly (and assert in prompt text). A fixed path such as
 // /tmp/openrig-test-home accumulates files across runs and fails when that path is a file,
@@ -335,7 +333,7 @@ describe("ClaudeCompactionEnforcer", () => {
   });
 
   it.each([false, true])("resolves the same restore notice only after all owed stages, even without a usage sample (cancel=%s)", async (cancel) => {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     try {
       const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
       const { transport } = makeSessionTransport();
@@ -391,7 +389,7 @@ describe("ClaudeCompactionEnforcer", () => {
     const seat = "claude-seat@rig";
     const settled = () => new Promise(resolve => setImmediate(resolve));
     async function withQueue(opts: Record<string, unknown> = {}) {
-      const db = createDb(); migrate(db, ALL_MIGRATIONS);
+      const db = createAllMigrationsTestDb();
       const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
       const ended = vi.fn(async (end: CompactionDebtEnded) => settleCompactionNotices(queue, end));
       const { transport } = makeSessionTransport();

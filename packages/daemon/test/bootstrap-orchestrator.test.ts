@@ -4,8 +4,6 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { BootstrapOrchestrator } from "../src/domain/bootstrap-orchestrator.js";
 import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { RuntimeVerifier } from "../src/domain/runtime-verifier.js";
@@ -20,7 +18,7 @@ import { InstallVerifier } from "../src/domain/install-verifier.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
 import { ProbeTimeoutError, RUNTIME_PROBE_TIMEOUT_MS } from "../src/adapters/bounded-probe-exec.js";
 import type { FsOps } from "../src/domain/package-resolver.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 const SIMPLE_SPEC_YAML = `
@@ -101,8 +99,7 @@ describe("BootstrapOrchestrator", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-"));
   });
 
@@ -897,8 +894,7 @@ edges: []
 
   // T17: Mismatched db handle throws at construction
   it("mismatched db handle throws at construction", () => {
-    const db2 = createDb();
-    migrate(db2, ALL_MIGRATIONS);
+    const db2 = createAllMigrationsTestDb();
 
     expect(() => {
       new BootstrapOrchestrator({

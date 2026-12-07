@@ -30,6 +30,9 @@ export interface NetworkInstallation {
   endedAt: string | null;
   /** For an unenrolled enrollment: whether the account confirmed it ended the installation there. */
   accountUnenroll: "confirmed" | "unconfirmed" | null;
+  /** The person's choice about sharing this machine's fleet inventory with this network: "on", "off", or null for no
+   *  choice, which shares it only on a network they own (fleet-inventory.ts). */
+  inventorySharing: "on" | "off" | null;
 }
 
 /** An enroll's answer. A replaced enrollment names the bindings it ended, whose names the old installation may still list,
@@ -41,6 +44,7 @@ export interface EnrollResult extends NetworkInstallation {
 interface Row {
   id: string; site: string; installation_id: string; name: string | null; allow_http: number; created_at: string;
   network_id: string | null; network_handle: string | null; network_label: string | null; ended_at: string | null; account_unenroll: string | null;
+  inventory_sharing: string | null;
 }
 
 const project = (row: Row): NetworkInstallation => ({
@@ -48,6 +52,7 @@ const project = (row: Row): NetworkInstallation => ({
   network: row.network_id ? { id: row.network_id, handle: row.network_handle, label: row.network_label } : null,
   endedAt: row.ended_at,
   accountUnenroll: row.account_unenroll === "confirmed" || row.account_unenroll === "unconfirmed" ? row.account_unenroll : null,
+  inventorySharing: row.inventory_sharing === "on" || row.inventory_sharing === "off" ? row.inventory_sharing : null,
 });
 
 /** An enrollment as a person reads it: the network's label and handle, or that it isn't known yet. */
@@ -92,6 +97,11 @@ export interface UnenrollResult extends NetworkInstallation {
   account: "confirmed" | "unconfirmed";
   accountProblem?: string;
   problems?: string[];
+}
+
+/** A replace whose code renewed a different enrollment here: that one's new key is kept, so the route wakes its export. */
+export class RenewedElsewhere extends NetworkBindingError {
+  constructor(message: string, readonly renewed: string) { super("already_enrolled", message, 409); }
 }
 
 /** The account answered an enroll with already_enrolled, and named the network when it could. */
@@ -143,8 +153,8 @@ class NotSent extends NetworkBindingError {}
 /** What the account answers for the installation's participant list. */
 interface Identities { participants: Array<{ name: string; state?: string; bearer?: string }>; mcp: string; rig: string }
 
-export type AccountFetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; redirect: "error"; signal: AbortSignal })
-  => Promise<{ status: number; json(): Promise<unknown> }>;
+export type AccountFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; redirect: "error"; signal: AbortSignal })
+  => Promise<{ status: number; json(): Promise<unknown>; headers?: { get(name: string): string | null } }>;
 
 /** How long one enroll, connect or disconnect may spend with the account in all, waiting for its turn included. */
 export const ACCOUNT_DEADLINE_MS = 30_000;
@@ -194,7 +204,14 @@ export class NetworkInstallationStore {
    *  `replace` (bare for the one enrollment at the site, or naming one of several) that enrollment's turn comes first, so
    *  its wait counts against the same deadline: a wait that runs out sends no code, and the new key takes the old one's
    *  place only after the account accepted the new code. */
-  async enroll(bindings: NetworkBindingStore, input: { code: unknown; site: unknown; allowHttp?: unknown; replace?: unknown }): Promise<EnrollResult> {
+  async enroll(bindings: NetworkBindingStore, input: { code: unknown; site: unknown; allowHttp?: unknown; replace?: unknown; shareInventory?: unknown }): Promise<EnrollResult> {
+    // The person chose to share this machine's fleet inventory as they enrolled (rig network enroll --share-inventory). It's
+    // written with the enrollment's own record, so a choice made while a replace still waits on the account stands. Without
+    // it, the enrollment keeps the choice it has: none, for a new one.
+    return this.enrollOnce(bindings, { ...input, share: input.shareInventory === true });
+  }
+
+  private async enrollOnce(bindings: NetworkBindingStore, input: { code: unknown; site: unknown; allowHttp?: unknown; replace?: unknown; share: boolean }): Promise<EnrollResult> {
     const code = typeof input.code === "string" ? input.code.trim() : "";
     if (!code || /\s/.test(code)) throw new NetworkBindingError("invalid_code", "Give the one-time code the account page shows.");
     const site = validSite(input.site, input.allowHttp === true);
@@ -215,12 +232,13 @@ export class NetworkInstallationStore {
           const next = await this.exchange(site, code, instance, until);
           const known = this.list().find((i) => i.site === site && i.installationId === next.installation.id);
           if (known) {
-            const kept = this.keepRetry(known, next.key, next.network);
+            // The choice goes with the enrollment the person named; a renewal of another one keeps that one's choice.
+            const kept = this.keepRetry(known, next.key, next.network, known.id === current.id && input.share);
             if (known.id === current.id) return kept;
-            throw new NetworkBindingError("already_enrolled",
-              `The account renewed ${networkName(known)} (${known.id}); its new key is kept here. ${networkName(current)} (${current.id}) wasn't replaced. Use a code for the network you want to replace.`, 409);
+            throw new RenewedElsewhere(
+              `The account renewed ${networkName(known)} (${known.id}); its new key is kept here. ${networkName(current)} (${current.id}) wasn't replaced. Use a code for the network you want to replace.`, known.id);
           }
-          return this.replace(bindings, current, next, allowHttp, instance, until);
+          return this.replace(bindings, current, next, allowHttp, instance, until, input.share);
         });
       }
       if (named) throw new NetworkBindingError("network_not_found", `This OpenRig has no enrollment at ${site} to replace. Enroll without --replace.`, 404);
@@ -236,12 +254,12 @@ export class NetworkInstallationStore {
       // The account's same-code retry answers with the installation this daemon already holds: its new key takes the place
       // of the one here, so a key the account just gave is never thrown away.
       const known = this.list().find((i) => i.site === site && i.installationId === next.installation.id);
-      if (known) return this.keepRetry(known, next.key, next.network);
+      if (known) return this.keepRetry(known, next.key, next.network, input.share);
       const id = this.opts.newId?.() ?? `neti-${randomBytes(10).toString("hex")}`;
       const cleanup = writePrivateToken(networkInstallationKeyFile(this.home, id), next.key);
       try {
-        this.db.prepare("INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-          .run(id, site, next.installation.id, next.installation.name, allowHttp, (this.opts.now?.() ?? new Date()).toISOString());
+        this.db.prepare("INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at, inventory_sharing) VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .run(id, site, next.installation.id, next.installation.name, allowHttp, (this.opts.now?.() ?? new Date()).toISOString(), input.share ? "on" : null);
       } catch (error) {
         cleanup();
         throw error;
@@ -252,12 +270,13 @@ export class NetworkInstallationStore {
   }
 
   /** Keep a same-installation retry's accepted key, without ending bindings or a different selected enrollment. */
-  private keepRetry(installation: NetworkInstallation, key: string, network: EnrolledNetwork | null): NetworkInstallation {
+  private keepRetry(installation: NetworkInstallation, key: string, network: EnrolledNetwork | null, share = false): NetworkInstallation {
     const file = networkInstallationKeyFile(this.home, installation.id);
     const staged = `${file}.next`;
     rmSync(staged, { force: true });
     writePrivateToken(staged, key);
     renameSync(staged, file);
+    if (share) this.db.prepare("UPDATE network_installations SET inventory_sharing = 'on' WHERE id = ?").run(installation.id);
     this.recordNetwork(installation.id, network && { ...network, explicit: true });
     return this.get(installation.id);
   }
@@ -358,7 +377,7 @@ export class NetworkInstallationStore {
    *  end the old installation, which drops its names there (best effort: a lost or refused key doesn't undo the replace).
    *  The ended bindings are returned with whether that was confirmed, and any cleanup that didn't finish. */
   private async replace(bindings: NetworkBindingStore, old: NetworkInstallation,
-    nextEnroll: { installation: { id: string; name: string | null }; key: string; network: EnrolledNetwork | null }, allowHttp: number, instance: string, until: number): Promise<EnrollResult> {
+    nextEnroll: { installation: { id: string; name: string | null }; key: string; network: EnrolledNetwork | null }, allowHttp: number, instance: string, until: number, share: boolean): Promise<EnrollResult> {
     const next = nextEnroll.installation;
     const key = nextEnroll.key;
     // The new installation's network, unless another active enrollment here holds it; otherwise it's learned later.
@@ -378,8 +397,11 @@ export class NetworkInstallationStore {
       renameSync(staged, file);
       movedNew = true;
       this.db.transaction(() => {
-        this.db.prepare("UPDATE network_installations SET installation_id = ?, name = ?, allow_http = ?, network_id = ?, network_handle = ?, network_label = ? WHERE id = ?")
-          .run(next.id, next.name, allowHttp, network?.id ?? null, network?.handle ?? null, network?.label ?? null, old.id);
+        // The sharing choice was made for the old network: it stays only when the new code is known to be for the same one.
+        // --share-inventory sets it on in this same write.
+        const sameNetwork = !!old.network && !!nextEnroll.network && old.network.id === nextEnroll.network.id;
+        this.db.prepare("UPDATE network_installations SET installation_id = ?, name = ?, allow_http = ?, network_id = ?, network_handle = ?, network_label = ?, inventory_sharing = CASE WHEN ? THEN 'on' WHEN ? THEN inventory_sharing ELSE NULL END WHERE id = ?")
+          .run(next.id, next.name, allowHttp, network?.id ?? null, network?.handle ?? null, network?.label ?? null, share ? 1 : 0, sameNetwork ? 1 : 0, old.id);
         bindings.markDisconnected(ending.map((b) => b.id), REPLACED_REASON);
       })();
     } catch (error) {
@@ -550,6 +572,38 @@ export class NetworkInstallationStore {
     });
   }
 
+  /** The fleet inventory snapshot (`fleet-inventory.ts`), whole, with this installation's key: the account's answer as it
+   *  came, with a 429's `Retry-After` in seconds. It lists no participant and changes nothing else at the account. A key
+   *  that's gone, or an account that can't be reached in time, throws as the other calls do. */
+  async putInventory(installation: NetworkInstallation, snapshot: unknown): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
+    const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
+      (file) => `The installation key for ${installation.id} isn't at ${file}.`);
+    return this.call(installation.site, "PUT", "/api/connector/inventory", key, snapshot, this.deadline());
+  }
+
+  /** Whether this enrollment's network is its person's own: the account's `ownAccount` (GET /api/connector/studio), true
+   *  exactly when the account that owns the network has this machine registered as its own computer. Null, with why, when
+   *  that isn't known: an older account that doesn't say, or a refusal. An account that can't be reached in time throws,
+   *  as the other calls do. Unknown is never read as the person's own. */
+  async ownAccount(installation: NetworkInstallation): Promise<{ ownAccount: boolean | null; reason: string | null }> {
+    const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
+      (file) => `The installation key for ${installation.id} isn't at ${file}.`);
+    const answer = await this.call(installation.site, "GET", `/api/connector/studio?instance=${encodeURIComponent(this.instance())}`, key, undefined, this.deadline());
+    if (answer.status !== 200) return { ownAccount: null, reason: errorCode(answer.body) ?? `http_${answer.status}` };
+    const own = (answer.body as { ownAccount?: unknown } | null)?.ownAccount;
+    return typeof own === "boolean" ? { ownAccount: own, reason: null } : { ownAccount: null, reason: "not_said" };
+  }
+
+  /** The person's choice about sharing this machine's fleet inventory with one network: "on", "off", or "auto" for no
+   *  choice, which shares it only on a network they own. `ref` names the enrollment as unenroll's does. */
+  setInventorySharing(ref: unknown, sharing: unknown): NetworkInstallation {
+    const value = sharing === "on" || sharing === "off" ? sharing : sharing === "auto" ? null : undefined;
+    if (value === undefined) throw new NetworkBindingError("invalid_sharing", "Choose on, off or auto.");
+    const target = this.select(ref, this.list(), "rig network sharing <network>");
+    this.db.prepare("UPDATE network_installations SET inventory_sharing = ? WHERE id = ?").run(value, target.id);
+    return this.get(target.id);
+  }
+
   /** `accountRemoval` against this binding's enrollment as it is now. A binding whose enrollment was unenrolled reads what
    *  the account said about ending that installation, which revoked every name it listed. */
   removalOf(binding: NetworkBinding): ReturnType<typeof accountRemoval> {
@@ -694,7 +748,7 @@ export class NetworkInstallationStore {
     }
   }
 
-  private async call(site: string, method: string, path: string, key: string | null, payload: unknown, until: number): Promise<{ status: number; body: unknown }> {
+  private async call(site: string, method: string, path: string, key: string | null, payload: unknown, until: number): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
     const left = until - Date.now();
     if (left <= 0) throw new NotSent("account_unavailable", `The account at ${site} wasn't reached in time: this command's time with the account ran out.`, 503);
     let res;
@@ -703,7 +757,7 @@ export class NetworkInstallationStore {
       res = await this.fetch(new URL(path, site).toString(), {
         method,
         headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-        body: JSON.stringify(payload),
+        ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
         redirect: "error",
         signal: AbortSignal.timeout(left),
       });
@@ -716,7 +770,9 @@ export class NetworkInstallationStore {
     }
     let body: unknown = null;
     try { body = await res.json(); } catch { /* no JSON body */ }
-    return { status: res.status, body };
+    // Whole seconds only; an HTTP date or anything else reads as no hint.
+    const retryAfter = res.headers?.get("retry-after")?.trim() ?? "";
+    return { status: res.status, body, retryAfterSeconds: /^\d{1,6}$/.test(retryAfter) ? Number(retryAfter) : null };
   }
 }
 

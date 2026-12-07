@@ -8,12 +8,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SEAT = "operator-agent@kernel";
 const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
@@ -28,8 +27,7 @@ describe("a conversation's close of a seat's row, with its words, goes back to t
   let app: Hono;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     outbox = new OutboxHandler(db);
@@ -112,8 +110,9 @@ describe("a conversation's close of a seat's row, with its words, goes back to t
       message: "The rigs skill you're following for this person (in your skills list, or the file you read it from) makes its optional openrig plugin offer here (its step 2). If this app "
         + "doesn't already have the plugin and you haven't offered it in this conversation, ask them once no other question to them "
         + "is still open (relay any that is, and wait for the reply, first), in a message of its own, before relaying anything new; "
-        + "in Codex, ask in your reply and end your turn. After a yes, until it's installed or they say not now, end each message to "
-        + "them with its install command." }));
+        + "in Codex, where asking ends your turn, relay anything new first in the same reply and ask last, as its own question "
+        + "(a bare yes to that reply isn't a yes to the plugin: ask once more, alone). After a yes, until it's installed or they say "
+        + "not now, end each message to them with its install command." }));
     const task = await repo.create({ sourceSession: "lead@team", destinationSession: SEAT, body: "Plan the launch", summary: "plan" });
     const as = { "content-type": "application/json", "x-openrig-session": SEAT };
     const seatClose = await (await app.request(`/api/queue/${task.qitemId}/update`, { method: "POST", headers: as,

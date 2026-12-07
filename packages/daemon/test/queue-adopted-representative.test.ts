@@ -1,19 +1,18 @@
 // An adopted bare tmux selector that rig detail reports as the representative takes queue work (#3799).
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeQueueRecordingCheck, makeTopologyDestinationCheck } from "../src/domain/queue-destination-check.js";
 import { resolveRigRepresentativeById, resolveSessionNodeId } from "../src/domain/queue-owner.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("queue recording admits an adopted representative's reported name", () => {
   let db: ReturnType<typeof createDb>, rigs: RigRepository, sessions: SessionRegistry, queue: QueueRepository;
   beforeEach(() => {
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigs = new RigRepository(db); sessions = new SessionRegistry(db);
     const topology = makeTopologyDestinationCheck({
       findRigsByName: name => rigs.findRigsByName(name),

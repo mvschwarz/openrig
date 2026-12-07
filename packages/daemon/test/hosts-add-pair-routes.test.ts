@@ -17,7 +17,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import http from "node:http";
 import net from "node:net";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync, statSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadHumanRegistry } from "../src/domain/gateway/human-registry.js";
@@ -977,6 +977,7 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
     const tokenPath = join(home, "secrets", "host-vps-paired.token");
     expect(readFileSync(tokenPath, "utf8")).toBe("remote-bearer-value\n");
     expectPrivateFile(tokenPath);
+    expect(existsSync(`${tokenPath}.paired`)).toBe(true);   // ownership recorded: Forget may remove this file, and only this kind`
     const yaml = readFileSync(join(home, "hosts.yaml"), "utf8");
     expect(yaml).toContain("vps-paired");
     expect(yaml).toContain(`bearer_file: ${tokenPath}`);
@@ -1082,7 +1083,46 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
     expect(((await done.json()) as { error: string }).error).toBe("pair_token_path_exists");
     expect(readFileSync(tokenPath, "utf8")).toBe("winner-credential\n");
     expectPrivateFile(tokenPath);
+    expect(existsSync(`${tokenPath}.paired`)).toBe(false);   // not this pairing's file, so never marked as its own
     expect(existsSync(join(home, "hosts.yaml"))).toBe(false);
+  });
+
+  it("Forget preserves a person's replacement file at a formerly paired pathname", async () => {
+    const started = await app.request("/api/hosts/pair", { method: "POST", headers: auth, body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-replaced" }) });
+    expect(started.status).toBe(200);
+    const { pairId } = await started.json() as { pairId: string };
+    targetState = { status: "approved", token: "issued-bearer" };
+    const done = await app.request(`/api/hosts/pair/${pairId}`, { headers: auth });
+    expect(done.status).toBe(200);
+    const token = join(home, "secrets", "host-vps-replaced.token");
+    expect(existsSync(`${token}.paired`)).toBe(true);
+    renameSync(token, `${token}.original-preserved`);
+    writeFileSync(token, "person-created-replacement\n", { mode: 0o600, flag: "wx" });
+    const removed = await app.request("/api/hosts/remove", { method: "POST", headers: auth, body: JSON.stringify({ id: "vps-replaced" }) });
+    expect(removed.status).toBe(200);
+    expect(await removed.json()).not.toHaveProperty("tokenFileRemoved");
+    expect(readFileSync(token, "utf8")).toBe("person-created-replacement\n");
+    rmSync(token, { force: true }); rmSync(`${token}.original-preserved`, { force: true }); rmSync(`${token}.paired`, { force: true });
+  });
+
+  it("a pairing whose ownership marker can't be written isn't finished: its own token goes, nothing is added, and it says so", async () => {
+    const started = await app.request("/api/hosts/pair", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-nomark" }),
+    });
+    expect(started.status).toBe(200);
+    const { pairId } = await started.json() as { pairId: string };
+    const tokenPath = join(home, "secrets", "host-vps-nomark.token");
+    mkdirSync(`${tokenPath}.paired`, { recursive: true });   // a directory where the marker goes: its write fails
+    targetState = { status: "approved", token: "issued-bearer" };
+    const done = await app.request(`/api/hosts/pair/${pairId}`, { headers: auth });
+    expect(done.status).toBe(500);
+    expect(((await done.json()) as { error: string }).error).toBe("pair_token_write_failed");
+    expect(existsSync(tokenPath)).toBe(false);
+    const yaml = existsSync(join(home, "hosts.yaml")) ? readFileSync(join(home, "hosts.yaml"), "utf8") : "";
+    expect(yaml).not.toContain("vps-nomark");
+    rmSync(`${tokenPath}.paired`, { recursive: true, force: true });
   });
 
   it("B1: add failure AFTER approval (preflight/add race) removes only the token THIS pairing created; the racing entry survives", async () => {
@@ -1106,5 +1146,6 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
 
     expect(readFileSync(join(home, "hosts.yaml"), "utf8")).toBe(yamlBefore);
     expect(existsSync(join(home, "secrets", "host-vps-race.token"))).toBe(false);
+    expect(existsSync(join(home, "secrets", "host-vps-race.token.paired"))).toBe(false);
   });
 });

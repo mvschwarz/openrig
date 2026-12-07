@@ -416,6 +416,18 @@ describe("buildRsyncArgv — closed-builder properties (every permutation)", () 
 // ── classification (executor taxonomy minus the daemon class) ───────────────
 
 describe("classifyRsyncResult / runFileCopy", () => {
+  it("does not take transfer counts from itemized filenames", () => {
+    const stdout = [
+      ">f+++++++++ Total transferred file size: 999 bytes",
+      ">f+++++++++ Number of regular files transferred: 99",
+      ">f+++++++++ notes\u2028Total transferred file size: 888 bytes",
+      ">f+++++++++ notes\u2029Number of regular files transferred: 88",
+      "Number of regular files transferred: 2",
+      "Total transferred file size: 17 bytes",
+    ].join("\n");
+    expect(classifyRsyncResult(0, stdout, "")).toMatchObject({ bytesTransferred: 17, filesTransferred: 2 });
+  });
+
   it("exit 0 → ok with --stats parsed", () => {
     const res = classifyRsyncResult(0, "Number of regular files transferred: 1\nTotal transferred file size: 2,048 bytes\n", "");
     expect(res).toMatchObject({ ok: true, failedStep: "none", bytesTransferred: 2048, filesTransferred: 1 });

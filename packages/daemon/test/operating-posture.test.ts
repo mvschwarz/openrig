@@ -25,6 +25,7 @@ import { adaptQueueTransitionEvidence, boundHealthEvidence, deriveHealthSourceFr
 import { rigModeRoutes } from "../src/routes/rig-mode.js";
 import { healthRoutes } from "../src/routes/health.js";
 import { attentionRoutes } from "../src/routes/attention.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const cleanup: Array<() => void> = [];
 const realpathSync = process.platform === "win32" ? fsRealpathSync.native : fsRealpathSync;
@@ -35,7 +36,7 @@ const record = (mode: "human-led" | "delegated" | "focus", scope: OperatorContex
 
 async function setup() {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "operating-posture-"))); cleanup.push(() => rmSync(home, { recursive: true, force: true }));
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const rigs = new RigRepository(db), rig = rigs.createRig("demo");
   const queue = new QueueRepository(db, new EventBus(db));
   const send = vi.fn(async () => ({ ok: true, verified: true })); queue.attachTransport({ send });
@@ -288,7 +289,7 @@ it("rechecks posture after notification readiness I/O and refuses an intervening
 
 it("reads the project catalog from the configured workspace.catalog_path, not only <workspace>/workspace.yaml", () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "operating-posture-catalog-"))); cleanup.push(() => rmSync(home, { recursive: true, force: true }));
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const workspace = join(home, "workspace"), catalog = join(home, "catalogs", "projects.yaml");
   mkdirSync(join(workspace, "gamma"), { recursive: true }); mkdirSync(join(home, "catalogs"), { recursive: true });
   writeFileSync(join(workspace, "gamma", "project.yaml"), "metadata: {id: gamma}\n");
@@ -311,7 +312,7 @@ it("keeps the default catalog beside the real workspace when workspace.root is a
   symlinkSync(workspace, alias, process.platform === "win32" ? "junction" : "dir");
   writeFileSync(join(workspace, "workspace.yaml"), "projects: [{id: gamma, root: ../gamma}]\n");
   writeFileSync(join(gamma, "project.yaml"), "metadata: {id: gamma}\n");
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const configPath = join(root, "config.json");
   const resolveWith = (workspaceConfig: Record<string, string>, projectId: string) => {
     writeFileSync(configPath, JSON.stringify({ workspace: workspaceConfig }));
@@ -335,7 +336,7 @@ it("keeps the default catalog beside the real workspace when workspace.root is a
 // association). A row that names only its mission must pick a project the way work-install does.
 async function inferenceSetup(catalog = "projects: [{id: bundle, root: bundle, rigs: [bundle-rig]}, {id: mine, root: mine}]\n") {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "operating-posture-infer-"))); cleanup.push(() => rmSync(home, { recursive: true, force: true }));
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
   const queue = new QueueRepository(db, new EventBus(db)); queue.attachTransport({ send: vi.fn(async () => ({ ok: true, verified: true })) });
   const write = (path: string, bytes: string) => { mkdirSync(join(home, path, ".."), { recursive: true }); writeFileSync(join(home, path), bytes); };

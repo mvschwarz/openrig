@@ -64,6 +64,7 @@ import { sharedChannelFor } from "../domain/gateway/participants.js";
 import { queryLimit, SQL_LIMIT_BOUND } from "./query-limit.js";
 import { feedPerspective } from "../domain/feed-perspective.js";
 import { waitForQueueItem } from "../domain/queue-read-wait.js";
+import { destinationReachability, waitForInboxWork } from "../domain/queue-inbox-wait.js";
 import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
 import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
 
@@ -320,6 +321,15 @@ export function queueRoutes(): Hono {
     try { return getRepo(c).destinationAdvisory(sessionRef); }
     catch { return null; }
   }
+  /** A new pending row's receipt says when a listener is waiting for it, or when nothing can hear it now. Read after the
+   *  write commits: a failed read leaves the receipt as it was. A wake that may land says so in its own receipt. */
+  function reachabilityAdvisory(c: { get: (key: string) => unknown }, row: { state: string; destinationSession: string }) {
+    if (row.state !== "pending") return null;
+    try {
+      const fact = destinationReachability(getRepo(c), row.destinationSession);
+      return fact.listening === true || fact.wakeReceiver === "none" ? fact : null;
+    } catch { return null; }
+  }
   function createScopeAdvisory(c: { get: (key: string) => unknown }, tags: string[] | null, context?: CreateScopeAdvisoryContext) {
     try {
       const check = evaluateCreateScope(tags, () => {
@@ -400,8 +410,9 @@ export function queueRoutes(): Hono {
       message: "The rigs skill you're following for this person (in your skills list, or the file you read it from) makes its optional openrig plugin offer here (its step 2). If this app "
         + "doesn't already have the plugin and you haven't offered it in this conversation, ask them once no other question to them "
         + "is still open (relay any that is, and wait for the reply, first), in a message of its own, before relaying anything new; "
-        + "in Codex, ask in your reply and end your turn. After a yes, until it's installed or they say not now, end each message to "
-        + "them with its install command.",
+        + "in Codex, where asking ends your turn, relay anything new first in the same reply and ask last, as its own question "
+        + "(a bare yes to that reply isn't a yes to the plugin: ask once more, alone). After a yes, until it's installed or they say "
+        + "not now, end each message to them with its install command.",
     };
   }
   /** What OpenRig changed in a Codex config that no person's conversation has heard yet (CodexConfigChanges): the
@@ -1481,7 +1492,8 @@ export function queueRoutes(): Hono {
       }
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
       const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
-      const advisories = [destinationAdvisory(c, responseItem.destinationSession), sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
+      const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
+        sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
         routeNotKept && !responseItem.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
@@ -1789,10 +1801,11 @@ export function queueRoutes(): Hono {
         if (state === STAGED_PULL_STATE) return STAGED_PULL_STATE;
         return state !== undefined || (entry as { batch?: unknown }).batch !== undefined ? QUEUE_ROW_RECORD : undefined;
       };
-      type Listed = { qitemId: unknown; action: unknown; batch?: unknown; record?: EraseRecord | null; originHostId?: unknown };
+      type Listed = { qitemId: unknown; action: unknown; batch?: unknown; record?: EraseRecord | null; originHostId?: unknown; markerKind?: unknown };
       const entries = listed.map((entry): Listed | null => typeof entry === "string" ? { qitemId: entry, action: fallback as EraseAction }
         : entry && typeof entry === "object" ? { qitemId: (entry as { qitemId?: unknown }).qitemId, action: (entry as { action?: unknown }).action ?? fallback,
-          batch: (entry as { batch?: unknown }).batch, record: recordOf(entry), originHostId: (entry as { originHostId?: unknown }).originHostId }
+          batch: (entry as { batch?: unknown }).batch, record: recordOf(entry), originHostId: (entry as { originHostId?: unknown }).originHostId,
+          markerKind: (entry as { markerKind?: unknown }).markerKind }
         : null);
       if (listed.length === 0 || entries.some((entry) => !entry || typeof entry.qitemId !== "string" || entry.qitemId.length === 0
         || entry.qitemId.trim() !== entry.qitemId || (entry.batch !== undefined && typeof entry.batch !== "string"))) {
@@ -1803,11 +1816,16 @@ export function queueRoutes(): Hono {
       if (entries.some((entry) => entry!.originHostId !== undefined && entry!.originHostId !== null && (typeof entry!.originHostId !== "string" || entry!.originHostId.length === 0))) {
         return refuse("erase_entry_invalid", "originHostId must be a host id or null.");
       }
+      const isMarkerKind = (value: unknown): value is EraseRecord => value === QUEUE_ROW_RECORD || value === STAGED_PULL_STATE;
       scope = { kind: "ids", entries: entries.map((entry) => ({ qitemId: entry!.qitemId as string, action: entry!.action as EraseAction,
         ...(typeof entry!.batch === "string" ? { batch: entry!.batch } : {}),
         ...(entry!.record ? { record: entry!.record } : {}),
         // Only a ledger line (it has a batch) carries a marker origin (#3269); a line from before origins reads as null.
-        ...(typeof entry!.batch === "string" ? { originHostId: typeof entry!.originHostId === "string" ? entry!.originHostId : null } : {}) })),
+        ...(typeof entry!.batch === "string" ? { originHostId: typeof entry!.originHostId === "string" ? entry!.originHostId : null } : {}),
+        // A ledger line's marker kind (#4345). A missing or unrecognized kind replays as unknown.
+        ...(typeof entry!.batch === "string" ? {
+          markerKind: isMarkerKind(entry!.markerKind) ? entry!.markerKind : null,
+        } : {}) })),
         ...(commits.length > 0 ? { commits } : {}) };
     } else {
       const days = (key: string): number => {
@@ -2361,6 +2379,34 @@ export function queueRoutes(): Hono {
 
   // GET /whoami — caller's queue position from the daemon's perspective.
   // MUST precede /:qitemId so the literal path wins.
+  // New work addressed to a seat (rig queue wait, the MCP wait tool): its pending rows that changed after `since`, all of
+  // them with no `since`, waiting up to waitSeconds for some to arrive. The answer's cursor is the next call's `since`. An
+  // open wait is listening, never a pickup: the caller claims what it takes.
+  app.get("/wait", async (c) => {
+    const seat = c.req.query("seat")?.trim();
+    if (!seat) return c.json({ error: "seat_required", message: "seat is required: the session whose new work to wait for" }, 400);
+    const seconds = Number(c.req.query("waitSeconds") ?? "0");
+    if (!Number.isInteger(seconds) || seconds < 0 || seconds > 50) {
+      return c.json({ error: "invalid_wait_seconds", message: "waitSeconds must be an integer from 0 to 50" }, 400);
+    }
+    const sinceRaw = c.req.query("since");
+    const since = sinceRaw === undefined || sinceRaw === "" ? null : Number(sinceRaw);
+    if (since !== null && (!Number.isSafeInteger(since) || since < 0)) {
+      return c.json({ error: "invalid_since", message: "since must be a cursor from an earlier wait: a whole number, 0 or more" }, 400);
+    }
+    if (seconds > 0) exemptSlowOpRequest(c);
+    // A seat waiting on its own queue is reading it, so it checks in as a list of its inbox does, when the wait starts and
+    // when it answers: the listening the create receipt and the stuck sweep report. Another actor's wait isn't the seat's.
+    const repo = getRepo(c);
+    const sender = transportSenderSession(c);
+    const ownWait = !!sender && repo.isSameSession(sender, seat);
+    if (ownWait) repo.recordInboxCheckIn(sender);
+    const result = await waitForInboxWork(repo, getEventBus(c), seat, since, seconds, c.req.raw.signal);
+    // Its answer is the seat's latest read, written past the once-a-minute limit so listening counts from it.
+    if (ownWait) repo.recordInboxCheckIn(sender, new Date(), { everyRead: true });
+    return c.json(result);
+  });
+
   app.get("/whoami", (c) => {
     const session = c.req.query("session");
     if (!session) return c.json({ error: "session is required" }, 400);
@@ -2916,6 +2962,11 @@ export function queueRoutes(): Hono {
       // #1933: a held row's current park wake (null when it has none), as the parked diagnosis reads it; what
       // `rig queue clear-timer` expects to clear.
       ...(item.state === "blocked" ? { parkWake: repo.getParkWakeStatus(qitemId) } : {}),
+      // Unclaimed work: whether its seat is listening, and whether anything can hear it now. A failed read omits it.
+      ...(item.state === "pending" ? (() => {
+        try { const { code: _code, ...reachability } = destinationReachability(repo, item.destinationSession); return { reachability }; }
+        catch { return {}; }
+      })() : {}),
       // #2446: what a settling Mission Control act can be guarded with (expectedRevision).
       decisionRevision: repo.decisionRevision(item),
       // The answer rows returned to this row, read by their link rather than their text; empty when none came back here.

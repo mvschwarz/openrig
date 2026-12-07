@@ -8,12 +8,12 @@ import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { createTestApp } from "./helpers/test-app.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { LegacyBundleSourceResolver } from "../src/domain/bundle-source-resolver.js";
 import type { FsOps } from "../src/domain/package-resolver.js";
 import * as tar from "tar";
 import { SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
 import { createHash } from "node:crypto";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 const VALID_SPEC = `
@@ -131,8 +131,7 @@ describe("Bundle API routes", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-routes-"));
     setup = createTestApp(db);
     app = setup.app;
@@ -3491,8 +3490,7 @@ describe("POST /api/bundles/install: pre-launch routing report", () => {
   let origHome: string | undefined;
 
   beforeEach(async () => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     home = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-install-routing-"));
     origHome = process.env.OPENRIG_HOME;
     process.env.OPENRIG_HOME = home;
@@ -3604,8 +3602,7 @@ describe("bundle create --context-pack: a world pack outside the rig folder", ()
   ].join("\n") + "\n";
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     setup = createTestApp(db);
     work = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-carried-world-"));
     contextRoot = path.join(work, "context");
@@ -3701,8 +3698,7 @@ describe("bundle create --project-dir: install registers the project and associa
   const saved: Record<string, string | undefined> = {};
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     setup = createTestApp(db);
     work = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-project-"));
     for (const key of ["OPENRIG_WORKSPACE_PROJECTS_ROOT", "OPENRIG_WORKSPACE_CATALOG_PATH"]) saved[key] = process.env[key];
