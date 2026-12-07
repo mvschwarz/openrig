@@ -1259,10 +1259,39 @@ export class SeatHandoverService {
     } catch {
       return [`Earlier Claude fork staging sessions for "${session}" could not be listed.`];
     }
+    return this.settleClaudeForkStages(stages, { nodeId, session, sessionId });
+  }
+
+  /** Run the same stage settlement before daemon startup serves new lifecycle requests. */
+  async recoverInterruptedClaudeForks(): Promise<string[]> {
+    let stages: string[];
+    try {
+      stages = (await this.tmuxAdapter.listSessions()).map(({ name }) => name);
+    } catch {
+      return ["Claude fork staging sessions could not be listed."];
+    }
+    const warnings: string[] = [];
+    for (const stage of stages) {
+      const match = /^openrig-fork-(.+)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.exec(stage);
+      if (!match) continue;
+      const row = this.db.prepare(`SELECT s.node_id, s.id, s.session_name FROM sessions s
+        WHERE lower(s.node_id) = ? ORDER BY s.id DESC LIMIT 1`).get(match[1]) as
+        { node_id: string; id: string; session_name: string } | undefined;
+      warnings.push(...await this.settleClaudeForkStages([stage], row
+        ? { nodeId: row.node_id, session: row.session_name, sessionId: row.id } : null));
+    }
+    return warnings;
+  }
+
+  private async settleClaudeForkStages(stages: string[],
+    seat: { nodeId: string; session: string; sessionId: string } | null): Promise<string[]> {
     const warnings: string[] = [];
     for (const stage of stages) {
       let reason: string | null;
-      try { reason = await this.settleClaudeForkStage(nodeId, session, stage, sessionId); }
+      try {
+        reason = seat ? await this.settleClaudeForkStage(seat.nodeId, seat.session, stage, seat.sessionId)
+          : "The seat's recorded session could not be found.";
+      }
       catch { reason = "The stage could not be inspected or recovered."; }
       if (!reason) continue;
       let panes = "unknown";
@@ -1314,7 +1343,8 @@ export class SeatHandoverService {
     const movement = await readMovement();
     if (movement.kind === "unknown") return "The interrupted fork's stage or exact panes could not be verified.";
     const { stagedPane } = movement;
-    const bound = this.sessionRegistry.getBindingForNode(nodeId)?.tmuxPane;
+    const binding = this.sessionRegistry.getBindingForNode(nodeId);
+    const bound = binding?.tmuxSession === session ? binding.tmuxPane : undefined;
     const beforeCommit = sessionId === stage.predecessorSessionId && bound === stage.predecessorPane;
     const afterCommit = !!successorPane && bound === successorPane
       && this.sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid === stage.generation;

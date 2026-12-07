@@ -712,7 +712,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // A launch kept for attention still runs: its notes (such as rules not applied) go with that result too.
       if (!verification.ok) return { ...verification, ...launchedProcess, ...(verification.recovery === "attention_required" ? launchNotes() : {}) };
       if (verification.warnings) tokenWarnings.push(...verification.warnings);
-      return { ok: true, resumeToken: opts.resumeToken, resumeType: "claude_id", appliedLaunch: launchApplied, ...launchedProcess, ...launchedExecutable, ...launchNotes() };
+      return { ok: true, resumeToken: opts.resumeToken, resumeType: "claude_id", appliedLaunch: launchApplied,
+        ...(verification.claudeReopenReady ? { claudeReopenReady: true } : {}),
+        ...launchedProcess, ...launchedExecutable, ...launchNotes() };
     }
 
     // Fresh launches already have an explicit --session-id. A same-name file
@@ -1149,7 +1151,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // "No conversation found" through the window (and a longer wait, below), and accept it at the final read if that's
       // still all there is.
       if (probe.status === "resumed" && !probe.foregroundOnly) {
-        return { ok: true };
+        return { ok: true, claudeReopenReady: true };
       }
 
       // OPR.0.3.4.5: Claude resume-selection prompt -> attention_required,
@@ -1254,7 +1256,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (finalDrawn !== undefined) finalProbe = await this.assessManagedProbe(binding, finalCommand, finalDrawn);
 
     if (finalProbe.status === "resumed") {
-      return finalProbe.foregroundOnly ? { ok: true, warnings: [CLAUDE_PROCESS_ONLY_RESUME] } : { ok: true };
+      return finalProbe.foregroundOnly ? { ok: true, warnings: [CLAUDE_PROCESS_ONLY_RESUME] }
+        : { ok: true, claudeReopenReady: true };
     }
     const probeEvidence = await resumeProbeEvidence(finalProbe, finalContent, this.tmux, tmuxSession);
 
