@@ -131,7 +131,7 @@ import { pluginPathsOf } from "./claude-core-plugin-env.js";
 import { seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode, type SeatLaunchAdditions } from "./seat-launch-additions.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { readRestorePoolState } from "./seat-pool-slots.js";
-import { stopBeforeStart } from "./seat-stop-before-start.js";
+import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
 export { resolveActiveSnapshotSession } from "./active-occupant.js";
 export type { ActiveSnapshotSessionResolution } from "./active-occupant.js";
 
@@ -1125,8 +1125,16 @@ export class RestoreOrchestrator {
       const currentEffort = liveChoice ? readSeatEffort(this.db, liveChoice.id) : null;
       const planEntry = { node: liveChoice ? { ...node, cwd: liveChoice.cwd, model: liveChoice.model,
         effort: currentEffort?.effective ?? null, effortChoice: currentEffort?.choice ?? null } : node };
+      // #4527: a seat stopped before its first start, none of whose sessions here ever reached a ready startup (migration
+      // 207's record), has no conversation anyone used, so the id it recorded (a Claude seat's is assigned at launch) can't
+      // be resumed. Start it fresh, as the advice for such a seat says. Neither fact alone is enough: a seat that started
+      // once keeps its resume, and so does one with no stop on record (a rig brought from another machine), and a history
+      // someone selected.
+      const neverStartedFresh = !opts.selectedHistory && !seatEverStarted(this.db, node.id) && stopBeforeStart(this.db, node.id) !== null;
+      if (neverStartedFresh) subsetWarnings.push(`${node.logicalId} was stopped before it ever started, so it has no conversation to resume: it was started fresh.`);
       const result = await this.restoreNodeWithCompensation(
         planEntry, rigId, snapshot.id, snapshot.data, { adapters: opts?.adapters, fsOps: opts?.fsOps, selectedHistory: opts.selectedHistory, resumePeriodicCarry, followCurrentSession, requireCurrentOccupant: opts.requireCurrentOccupant,
+          ...(neverStartedFresh ? { freshLogicalIds: [node.logicalId] } : {}),
           ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings,
       );
       launched.push(result);

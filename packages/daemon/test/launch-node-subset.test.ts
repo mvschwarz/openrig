@@ -278,6 +278,24 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     expect(result.code).toBe("rig_not_found");
   });
 
+  it.each([
+    ["stopped before it ever started", { started: false, stopped: true }, true],
+    ["started once, then stopped", { started: true, stopped: false }, false],
+    ["never started, with no stop on record (as a rig brought from another machine)", { started: false, stopped: false }, false],
+  ] as const)("#4527 a seat %s: launched fresh only when both facts hold", async (_case, seat, fresh) => {
+    const { rigId, nodeIds } = seedPodAwareRig();
+    seedSnapshot(rigId, nodeIds);
+    if (seat.stopped) expect(recordStopBeforeStart(db, nodeIds[0]!, "held at the trust prompt", "operator")).not.toBeNull();
+    if (seat.started) db.prepare("INSERT INTO seats_started (node_id) VALUES (?)").run(nodeIds[0]);
+    const restore = vi.spyOn(orchestrator as any, "restoreNodeWithCompensation")
+      .mockResolvedValue({ nodeId: nodeIds[0], logicalId: "dev.driver", status: "resumed" });
+    const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
+    expect(restore).toHaveBeenCalledOnce();
+    expect((restore.mock.calls[0]![4] as { freshLogicalIds?: string[] }).freshLogicalIds).toEqual(fresh ? ["dev.driver"] : undefined);
+    const note = "dev.driver was stopped before it ever started, so it has no conversation to resume: it was started fresh.";
+    expect((result.warnings ?? []).includes(note)).toBe(fresh);
+  });
+
   it("returns no_usable_snapshot when no snapshot exists", async () => {
     const { rigId } = seedPodAwareRig();
     const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
