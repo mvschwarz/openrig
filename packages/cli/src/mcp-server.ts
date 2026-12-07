@@ -2608,8 +2608,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         reopen: z.boolean().optional().describe("Reopen a closed item: give an active state (pending, in-progress or blocked) and a note (as rig queue update --reopen)"),
         summary: z.string().optional().describe("Replace the one-line summary"),
         evidenceRef: z.string().optional().describe("Pointer to the durable artifact, stored on the item with a state change (a park, a done close; a blank one isn't stored). For a code result, a JSON file of kind openrig.code-result/v1 with repo, base and revision (full commit ids) and paths lets a reader diff it exactly"),
-        blockedOn: z.string().optional().describe("What it waits on, when blocking: another qitemId (this item returns to pending when that one closes), or the address of the person this item came from, not a shared channel (they're asked with this item's summary, and their answer returns it to you in progress)"),
-        wakeAfterSeconds: z.number().int().positive().optional().describe("Wake this seat after this many seconds, when blocking. Delivered only to a seat with a terminal: an attached app can't receive it today, so the item just waits until it is checked."),
+        blockedOn: z.string().optional().describe("What it waits on, when blocking: another qitemId (returns to pending when that one closes), a named external:<gate>, or the address of the person this item came from (asks them using the item's summary). A scoped external caller must name a readable qitem or an external gate without an address."),
+        wakeAfterSeconds: z.number().int().positive().optional().describe("Record a timer for this many seconds when blocking. The parkTimerRecorded result reports the timer record. An attached app checks the item itself. Timer delivery still depends on a reachable seat terminal."),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },
@@ -2619,9 +2619,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         if ("content" in target) return target;
         const denied = await itemOutOfScope(qitemId, "owner");
         if (denied) return denied;
-        // An external caller waits only on an item it names and can read: parking on a person would ask them, parking on
-        // another item would say whether it exists, and a park that names nothing would restore a blocker the team set.
-        if (access?.external && (blockedOn || state === "blocked")) {
+        // An explicitly named external gate needs no lookup. Keep address-shaped values out: the daemon may classify
+        // one as a person even when it starts with external:. A park that names nothing could restore a team blocker.
+        const namedExternalGate = state === "blocked" && blockedOn?.startsWith("external:")
+          && blockedOn.slice("external:".length).trim().length > 0 && !blockedOn.includes("@");
+        if (access?.external && (blockedOn || state === "blocked") && !namedExternalGate) {
           const blocker = blockedOn?.startsWith("qitem-") ? await client.get(`/api/queue/${encodeURIComponent(blockedOn)}`) : null;
           if (!blocker || blocker.status >= 400 || !scope?.item(blocker.data)) return outOfScope(`Blocker ${blockedOn ?? "(none named)"}`);
         }
@@ -2632,7 +2634,14 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const routed = target.remote && res.status < 400 ? { ...res, data: noteAdvisoriesForHost(res.data, target.name) } : res;
         // An external caller's updated item goes through the same projection as show and list.
         const view = externalView(scope);
-        return mapResult(view && routed.status < 400 ? { ...routed, data: projectForExternal(routed.data, view) } : routed, undefined, { structured: true });
+        if (!view || routed.status >= 400) return mapResult(routed, undefined, { structured: true });
+        const data = projectForExternal(routed.data, view);
+        const receipt = structured(data);
+        if (namedExternalGate && Array.isArray(receipt.advisories)) {
+          // The daemon's no-timer advisory names CLI commands. The MCP receipt already reports parkTimerRecorded.
+          receipt.advisories = receipt.advisories.filter((advisory: unknown) => structured(advisory).code !== "park_without_wake");
+        }
+        return mapResult({ ...routed, data }, undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }
