@@ -10,6 +10,7 @@ import { shellQuote } from "../cross-host-executor.js";
 import { localSelfHostId, originFor, runOnSshHost, type RunOnHostDeps } from "../lib/run-on-host.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { runFleetRestart, type FleetCliOptions } from "./seat-fleet-restart.js";
+import { rigIdForHandle } from "../rig-handle.js";
 import { seatLaunchAdditionLines, type SeatLaunchAdditionsView } from "../seat-launch-additions-lines.js";
 
 export type SeatDeps = StatusDeps;
@@ -644,7 +645,7 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
     if (result.status >= 400) process.exitCode = result.status >= 500 ? 2 : 1;
   };
   cmd.command("history")
-    .requiredOption("--rig <id>", "Exact rig ID")
+    .requiredOption("--rig <rig>", "Rig name or ID")
     .requiredOption("--node-id <id>", "Exact durable node ID")
     .option("--snapshot-id <id>", "Validate a reference returned by this list")
     .option("--history-session-id <id>", "Validate a reference returned by this list")
@@ -659,7 +660,19 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
       const deps = getDeps(); const daemon = await getDaemonStatus(deps.lifecycleDeps, { cleanupStaleState: false });
       if (!daemonStatusGuard(daemon, { json: opts.json })) return;
       const client = deps.clientFactory(getDaemonUrl(daemon));
-      const path = `/api/startup/${encodeURIComponent(opts.rig)}/nodes/${encodeURIComponent(opts.nodeId)}/history`;
+      // The daemon reads this route by rig ID only, and answers any miss as an unavailable seat.
+      // So a rig name resolves here, and a shared or unknown name stops with what is actually wrong.
+      const target = await rigIdForHandle(client, opts.rig);
+      if (!target.ok || !target.known) {
+        const refusal = target.ok
+          ? { ok: false, code: "rig_not_found", message: `No active rig is named '${opts.rig}', and no rig has that ID. rig ps --json lists each rig's name and ID.` }
+          : { ok: false, code: "rig_ambiguous", message: target.message, candidates: target.candidates };
+        if (opts.json) console.log(JSON.stringify(refusal, null, 2));
+        else console.error(refusal.message);
+        process.exitCode = 1;
+        return;
+      }
+      const path = `/api/startup/${encodeURIComponent(target.id)}/nodes/${encodeURIComponent(opts.nodeId)}/history`;
       const response = opts.snapshotId && opts.historySessionId
         ? await client.post<Record<string, unknown>>(`${path}/validate`, { snapshotId: opts.snapshotId, historySessionId: opts.historySessionId }, { headers: terminalAuthHeaders() })
         : await client.get<Record<string, unknown>>(path, { headers: terminalAuthHeaders() });
@@ -798,6 +811,40 @@ Examples:
     .description("Show a seat's hook bridge: opted in, effective for this occupant, its waiter, queued messages and wakes")
     .action(async (seat: string, opts: { json?: boolean }) => {
       await guardRequest("GET", `/api/hook-bridge/seat/${encodeURIComponent(seat)}`, undefined, opts.json);
+    });
+  cmd.command("set-wake-window").argument("<seat>")
+    .requiredOption("--seconds <n>", "how long the first routine queue wake waits for others to share it, 1 to 20; 0 turns it off")
+    .option("--reason <text>", "optional; the time and the requesting seat (or unattributed) are always recorded").option("--json").description("Set or turn off a seat's queue wake window (off by default)")
+    .addHelpText("after", `
+Off (the default), each queue row's wake goes as the row arrives. On, the seat's activity decides whether a window
+opens: when a routine queue row that an agent creates or hands off (rig queue create, rig queue handoff) arrives for
+this seat while it is observed idle at its prompt and no window is open, its wake waits this many seconds. Once open,
+the routine rows that arrive for the seat join it until its fixed end or its cap of 20 rows, whatever the seat's
+activity by then, and share the one wake; the wait is never extended. After the cap, the next row opens another window
+only if the seat is idle. The rows themselves are recorded at once, as always. Turned off, the open window takes no more rows and still closes on time.
+
+Urgent and critical rows skip the wait and are woken at once; the open window keeps its other rows. Direct sends,
+explicit notifications, a registered person's rows and answers, OpenRig's own rows and notices, watchdog timers and
+permission prompts never wait. The wake goes through
+the usual queue delivery, typed or through the hook bridge, with the typing and draft guards unchanged; a row claimed,
+closed or moved while it waited is left out of the wake, and a row for a new occupant of the seat (relaunched or handed
+over while the window was open) never shares a wake with the previous occupant's rows. If the daemon stops with a window
+open, its rows are woken at the next start, like any wake not yet delivered. The reason is optional; who made the change
+and when are always recorded, and from a terminal with no seat identity the change is recorded as unattributed.
+
+Examples:
+  rig seat set-wake-window dev-impl@my-rig --seconds 3 --reason "bursts of handoffs"
+  rig seat set-wake-window dev-impl@my-rig --seconds 0
+  rig seat wake-window dev-impl@my-rig
+`)
+    .action(async (seat: string, opts: { seconds: string; reason?: string; json?: boolean }) => {
+      if (!/^\d+$/.test(opts.seconds) || Number(opts.seconds) > 20) { console.error("Choose --seconds from 0 (off) to 20."); process.exitCode = 1; return; }
+      await guardRequest("POST", `/api/seat/wake-window/${encodeURIComponent(seat)}`, { seconds: Number(opts.seconds), ...(opts.reason === undefined ? {} : { reason: opts.reason }) }, opts.json);
+    });
+  cmd.command("wake-window").argument("<seat>").option("--json")
+    .description("Show a seat's queue wake window: its seconds (0 is off), who set it, when, and the reason if one was given")
+    .action(async (seat: string, opts: { json?: boolean }) => {
+      await guardRequest("GET", `/api/seat/wake-window/${encodeURIComponent(seat)}`, undefined, opts.json);
     });
   cmd.command("held-messages").argument("<seat>").option("--limit <n>", "Page size", "100").option("--offset <n>", "Page offset", "0").option("--id <id>", "Read one retained or retired record by ID").option("--json")
     .description("Read retained messages outside the protected terminal; reading never delivers them")

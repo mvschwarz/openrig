@@ -28,6 +28,7 @@ import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
+import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
 import { PERMISSIONS_DENY } from "../domain/runner-permissions.js";
 
 export const seatRoutes = new Hono();
@@ -143,6 +144,40 @@ seatRoutes.post("/set-typing-guard/:seatRef", async c => {
     return c.json({ ...preference, tradeoff: "Hold retains all automatic input. Each draft-aware request attempts input or immediately holds with the exact refusal reason; retrying is a new attempt. Off permits new sends. Changing mode flushes no held message; a message held only for a draft is typed once draft-aware delivery sees a clear input." }, preference.pending ? 202 : 200);
   } catch (error) {
     return c.json({ error: (error as Error).message, code: (error as { code?: string }).code }, error instanceof DeliveryGuardError && error.code === "invalid_typing_guard" ? 400 : 409);
+  }
+});
+
+// #4490: a seat's optional wake window. The actor comes from the transport header, never the body; a terminal with no
+// seat identity is recorded as unattributed, as the typing guard records it.
+seatRoutes.get("/wake-window/:seatRef", c => {
+  const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter).deliveryGuard;
+  if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
+  try {
+    const target = guard.target(c.req.param("seatRef"));
+    return c.json({ ok: true, session: target.session, ...readWakeWindow(guard.db, target.nodeId) });
+  } catch (error) {
+    return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
+  }
+});
+
+seatRoutes.post("/wake-window/:seatRef", async c => {
+  const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter).deliveryGuard;
+  if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
+  const parsed = await c.req.json<unknown>().catch(() => null);
+  const body = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  if (typeof body.seconds !== "number" || (body.reason !== undefined && body.reason !== null && typeof body.reason !== "string")) {
+    return c.json({ ok: false, code: "invalid_wake_window", error: "Supply seconds (0 to turn it off) and, optionally, a reason as text." }, 400);
+  }
+  const actor = transportSenderSession(c) ?? UNATTRIBUTED_GUARD_ACTOR;
+  let target: ReturnType<typeof guard.target>;
+  try { target = guard.target(c.req.param("seatRef")); } catch (error) {
+    return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
+  }
+  try {
+    return c.json({ ok: true, session: target.session, ...setWakeWindow(guard.db, target.nodeId, body.seconds, actor, typeof body.reason === "string" ? body.reason : null) });
+  } catch (error) {
+    if (error instanceof WakeWindowError) return c.json({ ok: false, code: error.code, error: error.message }, 400);
+    throw error;
   }
 });
 
