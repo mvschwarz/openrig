@@ -1075,9 +1075,12 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       }
       // The file's ownership marker, as the daemon's pairing writes it: without it, rig host remove leaves the file behind and pairing
       // this id again refuses. A marker that can't be written undoes this pairing's own file, so nothing half-paired stays.
+      // What the undo did, said as it happened: removed, or left because the file no longer holds this request's bytes.
+      const undone = (removed: boolean) => removed ? "The token file (created by this request) was removed, so nothing persisted"
+        : `The token file at ${tokenPath} no longer holds this request's token (another writer's, or gone), so it was left as it is; nothing of this request's persisted`;
       try { recordPairingTokenFile(tokenPath, written); } catch (err) {
-        undoPairingTokenFile(tokenPath, written);
-        console.error(`pairing approved, but its token file's ownership marker couldn't be written (${(err as Error).message}). The token file (created by this request) was removed, so nothing persisted; pair again.`);
+        const removed = undoPairingTokenFile(tokenPath, written);
+        console.error(`pairing approved, but its token file's ownership marker couldn't be written (${(err as Error).message}). ${undone(removed)}; pair again.`);
         process.exitCode = 1;
         return;
       }
@@ -1090,8 +1093,8 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       });
       if (!added.ok) {
         // Only this request's own file and marker go: a file another writer put there in between stays.
-        undoPairingTokenFile(tokenPath, written);
-        console.error(`pairing approved but the registry write failed: ${added.error}. The token file (created by this request) was removed — nothing persisted.`);
+        const removed = undoPairingTokenFile(tokenPath, written);
+        console.error(`pairing approved but the registry write failed: ${added.error}. ${undone(removed)}.`);
         process.exitCode = 1;
         return;
       }

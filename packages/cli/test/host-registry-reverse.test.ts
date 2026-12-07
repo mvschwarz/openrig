@@ -156,7 +156,9 @@ describe("rig host list: reverse link states from this home's daemon", () => {
     writeFileSync(join(home, "hosts.yaml"), "hosts:\n  - id: mini\n    transport: reverse\n    bearer_file: /h/secrets/host-mini.token\n");
     const { createServer } = await import("node:http");
     const up = async (state: string) => { const seen: string[] = []; const server = createServer((req, res) => { seen.push(String(req.url)); res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ hosts: [{ id: "mini", link: { state } }] })); });
-      await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r())); return { seen, port: (server.address() as { port: number }).port, close: () => { server.closeAllConnections(); return new Promise<void>((r) => server.close(() => r())); } }; };
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+      // Closing twice is safe: the test closes its own daemon part-way, and finally closes both whatever happened before.
+      return { seen, port: (server.address() as { port: number }).port, close: () => { if (!server.listening) return Promise.resolve(); server.closeAllConnections(); return new Promise<void>((r) => server.close(() => r())); } }; };
     const own = await up("connected"), other = await up("refused");
     const out = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
@@ -167,6 +169,6 @@ describe("rig host list: reverse link states from this home's daemon", () => {
       expect(other.seen).toEqual([]);
       await own.close();
       expect(await run()).toEqual([expect.objectContaining({ id: "mini", status: "unknown" })]);
-    } finally { out.mockRestore(); await other.close(); }
+    } finally { out.mockRestore(); await own.close(); await other.close(); }
   });
 });
