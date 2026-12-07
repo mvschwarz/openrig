@@ -1359,6 +1359,17 @@ describe("#1196 round 1: every exit after started records a result; stale starts
     await w.service.restartInPlace({ seatRef: SEAT, reason: "x" });
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, lastRestart: { outcome: "restarted_account_unverified" } });
   });
+
+  // An unmatched start no longer refuses (#4628), so two can follow a recorded result: the result stays the last one shown.
+  it("--plan keeps the last recorded result after two starts that recorded none, beside the newest as stale", async () => {
+    const w = world({ daemonStartedAt: new Date("2026-10-12T21:00:00Z") });
+    await w.service.restartInPlace({ seatRef: SEAT, reason: "x" });
+    startedAt(w, "2026-10-12 21:00:05");
+    w.db.prepare("INSERT INTO events (rig_id, node_id, type, payload, created_at) VALUES (?, ?, 'seat.restart_in_place_started', ?, ?)")
+      .run("r", w.node.id, JSON.stringify({ oldPid: 78, pane: "%1" }), "2026-10-12 21:00:06");
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true,
+      lastRestart: { outcome: "restarted_account_unverified" }, staleRestart: { startedAt: "2026-10-12T21:00:06.000Z", oldPid: 78 } });
+  });
 });
 
 describe("#1196 round 1: launch choices come from the running Codex (LOW-1); verify reads only post-restart output (LOW-2)", () => {

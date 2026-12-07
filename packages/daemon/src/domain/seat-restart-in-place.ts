@@ -1357,10 +1357,11 @@ export async function whileRestartInFlight<T>(nodeId: string, restart: () => Pro
 export function restartHistory(db: BetterSqlite3.Database, nodeId: string, seenStartedSeq: number | null, daemonStartedAt: Date):
   | { staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string }; lastRestart?: LastRestart }
   | { ok: false; code: "restart_in_progress"; message: string } {
-  const rows = db.prepare("SELECT seq, type, payload, created_at FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 2")
-    .all(nodeId, RESTART_STARTED, RESTART_FINISHED) as Array<{ seq: number; type: string; payload: string; created_at: string }>;
-  const latest = rows[0];
-  const lastFinished = rows.find((row) => row.type === RESTART_FINISHED);
+  const latest = db.prepare("SELECT seq, type, payload, created_at FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 1")
+    .get(nodeId, RESTART_STARTED, RESTART_FINISHED) as { seq: number; type: string; payload: string; created_at: string } | undefined;
+  // Read apart from the latest event: starts with no result can follow the last recorded result, which still shows.
+  const lastFinished = db.prepare("SELECT payload FROM events WHERE node_id = ? AND type = ? ORDER BY seq DESC LIMIT 1")
+    .get(nodeId, RESTART_FINISHED) as { payload: string } | undefined;
   const lastRestart = lastFinished ? (() => {
     const payload = JSON.parse(lastFinished.payload) as { outcome: string; finishedAt: string; fleetRun?: string };
     return { lastRestart: { outcome: payload.outcome, finishedAt: payload.finishedAt, ...(payload.fleetRun ? { fleetRun: payload.fleetRun } : {}) } };
