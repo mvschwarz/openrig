@@ -459,6 +459,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // one per host. The contextMonitor + watchdog scheduler only start
   // once after the first successful bind callback fires.
   let monitorsStarted = false;
+  // On Windows a woken agent reaches the daemon through both its control publication and its HTTP listener, so wake
+  // recovery starts once both are up, whichever comes last.
+  let windowsControlPublished = false;
   let retentionTimer: ReturnType<typeof setInterval> | null = null;
   let stuckSweepTimer: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
@@ -499,8 +502,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         monitorsStarted = true;
         contextMonitor.start();
         // Recovered queue notifications are seat deliveries: they start once ready. Windows also waits for its control
-        // publication (started below after the listeners), so the bind callback starts them on POSIX only.
-        if (process.platform !== "win32") wakeRecovery.start();
+        // publication (started below after the listeners), which may finish before or after this bind.
+        if (process.platform !== "win32" || windowsControlPublished) wakeRecovery.start();
         // PL-004 Phase C: start watchdog scheduler. Joins the supervision
         // tree post-bind so the HTTP surface is ready before the first
         // tick (matches contextMonitor pattern).
@@ -629,7 +632,10 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   process.on("SIGTERM", () => shutdown("SIGTERM"));
   if (process.platform === "win32") closeWindowsControl = await startWindowsDaemonControl(OPENRIG_HOME, requestId => shutdown("Windows control", requestId));
   lifecycleReady = true;
-  if (process.platform === "win32") wakeRecovery.start();
+  if (process.platform === "win32") {
+    windowsControlPublished = true;
+    if (monitorsStarted) wakeRecovery.start();
+  }
 
   // Backward-compatible single-server return (callers that just need a
   // handle reference; multi-bind shutdown is wired via signal handlers).
