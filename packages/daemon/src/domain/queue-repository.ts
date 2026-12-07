@@ -7504,17 +7504,18 @@ export class QueueRepository {
 
   /** Human ownership includes reserved references and registered aliases, even when
    *  an alias has a terminal binding. Transport capability does not determine identity.
-   *  A canonical identity is unknown when the registry cannot be read: throw instead
-   *  of returning an agent classification that a caller could persist as a route. */
+   *  Nobody registered yet (the registry's `noHumans`) is an answer: no canonical address is a person's alias, as when
+   *  the registry names people and not this one. A canonical identity is unknown when the registry cannot be read:
+   *  throw instead of returning an agent classification that a caller could persist as a route. */
   isHumanDestination(destinationSession: string): boolean {
     if (isHumanSeatSessionRef(destinationSession)) return true;
     if (parseSessionName(destinationSession).kind !== "canonical") return false;
     const registry = this.readHumanRegistry();
-    if (!registry.ok) {
+    if (!registry.ok && registry.noHumans !== true) {
       throw new QueueRepositoryError("human_registry_unavailable",
         `Cannot classify '${destinationSession}' as human or agent: human registry unavailable (${registry.error}).`);
     }
-    return resolveRegisteredHumanAddress(destinationSession, registry.entities) !== null;
+    return resolveRegisteredHumanAddress(destinationSession, registeredPeople(registry) ?? []) !== null;
   }
 
   /** OPR.0.5.6.14 — the one destination-classification seam, as the wake path consults it.
