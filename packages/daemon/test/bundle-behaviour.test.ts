@@ -19,6 +19,66 @@ function fixture(runtime = "claude-code") {
 }
 const inspect = (files = fixture(), extra = {}) => describeBundleBehaviour({ files, manifest, generator, digestValid: true, filesVerified: true, ...extra });
 
+function wrapperProjection(files: Map<string, string>) {
+  const store = Object.fromEntries([...files].map(([name, content]) => [`/pkg/${name}`, content]));
+  const fsOps = { readFile: (path: string) => { if (!(path in store)) throw new Error(`Not found: ${path}`); return store[path]!; }, exists: (path: string) => path in store };
+  const ref = resolveAgentRef("local:agents/mine", "/pkg", fsOps);
+  if (!ref.ok) throw new Error(JSON.stringify(ref));
+  const member = { id: "worker", agentRef: "local:agents/mine", profile: "default", runtime: "claude-code", cwd: "." };
+  const pod = { id: "build", label: "Build", members: [member], edges: [] };
+  const config = resolveNodeConfig({ baseSpec: ref.resolved, importedSpecs: ref.imports, collisions: ref.collisions,
+    profileName: "default", member, pod, rig: { version: "0.2", name: "demo", pods: [pod], edges: [] }, homedir: "/fixture/empty-home" });
+  if (!config.ok) throw new Error(config.errors.join("; "));
+  const plan = planProjection({ config: config.config, collisions: ref.collisions, fsOps });
+  if (!plan.ok) throw new Error(plan.errors.join("; "));
+  return plan.plan.entries.filter(entry => entry.category === "skill" || entry.category === "subagent").map(entry => entry.category === "skill"
+    ? `.claude/skills/${entry.effectiveId}` : `.claude/agents/${entry.fileName ?? path.basename(entry.absolutePath)}`).sort();
+}
+
+describe("wrapper preview agrees with preserved source destinations (#4352)", () => {
+  it("keeps every selected skill and subagent when both preferred names are occupied", () => {
+    const files = fixture();
+    files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
+    files.set("agents/worker/agent.yaml", `name: worker\nversion: "1"\nresources:\n  skills:\n    - {id: "worker:tdd", path: skills/a}\n    - {id: "mine:tdd", path: skills/b}\n    - {id: tdd, path: skills/c}\n  subagents:\n    - {id: rev, path: agents/rev.md}\n    - {id: other, path: agents/mine-rev.md}\nprofiles:\n  default:\n    uses:\n      skills: ["worker:tdd", "mine:tdd", tdd]\n      subagents: [rev, other]\n`);
+    files.set("agents/mine/agent.yaml", `name: mine\nversion: "1"\nwraps:\n  ref: local:../worker\nresources:\n  skills:\n    - {id: tdd, path: skills/d}\n  subagents:\n    - {id: rev, path: other/rev.md}\nprofiles:\n  default:\n    adds:\n      uses:\n        skills: [tdd]\n        subagents: [rev]\n`);
+    for (const file of ["agents/worker/skills/a/SKILL.md", "agents/worker/skills/b/SKILL.md", "agents/worker/skills/c/SKILL.md", "agents/mine/skills/d/SKILL.md", "agents/worker/agents/rev.md", "agents/worker/agents/mine-rev.md", "agents/mine/other/rev.md"]) files.set(file, file);
+    const expected = [".claude/agents/rev.md", ".claude/agents/mine-rev.md", ".claude/agents/mine-rev-2.md", ".claude/skills/worker:tdd", ".claude/skills/mine:tdd", ".claude/skills/tdd", ".claude/skills/mine:tdd-2"].sort();
+    const view = inspect(files);
+    if (view.state !== "generated") throw new Error(view.reason);
+    expect(wrapperProjection(files)).toEqual(expected);
+    expect(view.writes.filter(write => write.kind === "skills" || write.kind === "subagents").map(write => write.path).sort()).toEqual(expected);
+    expect(view.unknownBeforeLaunch.filter(item => item.reason.includes("same file name"))).toEqual([]);
+  });
+
+  it("deduplicates stock aliases by origin before deciding which id is occupied", () => {
+    const files = fixture();
+    files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
+    files.set("agents/worker/agent.yaml", "name: worker\nversion: '1'\nimports:\n  - ref: local:../shared\nprofiles:\n  default:\n    uses:\n      skills: [x, shared:x]\n");
+    files.set("agents/shared/agent.yaml", "name: shared\nversion: '1'\nresources:\n  skills:\n    - {id: x, path: skills/x}\n");
+    files.set("agents/mine/agent.yaml", "name: mine\nversion: '1'\nwraps:\n  ref: local:../worker\nresources:\n  skills:\n    - {id: x, path: skills/x}\nprofiles:\n  default:\n    adds:\n      uses:\n        skills: [x]\n");
+    files.set("agents/shared/skills/x/SKILL.md", "Inherited");
+    files.set("agents/mine/skills/x/SKILL.md", "Added");
+    const expected = [".claude/skills/shared:x", ".claude/skills/x"];
+    const view = inspect(files);
+    if (view.state !== "generated") throw new Error(view.reason);
+    expect(wrapperProjection(files)).toEqual(expected);
+    expect(view.writes.filter(write => write.kind === "skills").map(write => write.path).sort()).toEqual(expected);
+  });
+
+  it("keeps skill-name occupancy separate from subagent filenames", () => {
+    const files = fixture();
+    files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
+    files.set("agents/worker/agent.yaml", "name: worker\nversion: '1'\nresources:\n  skills:\n    - {id: mine, path: skills/mine}\n  subagents:\n    - {id: mine, path: agents/rev.md}\nprofiles:\n  default:\n    uses:\n      skills: [mine]\n      subagents: [mine]\n");
+    files.set("agents/mine/agent.yaml", "name: mine\nversion: '1'\nwraps:\n  ref: local:../worker\nresources:\n  skills:\n    - {id: mine, path: skills/mine}\n  subagents:\n    - {id: mine, path: other/rev.md}\nprofiles:\n  default:\n    adds:\n      uses:\n        skills: [mine]\n        subagents: [mine]\n");
+    for (const file of ["agents/worker/skills/mine/SKILL.md", "agents/mine/skills/mine/SKILL.md", "agents/worker/agents/rev.md", "agents/mine/other/rev.md"]) files.set(file, file);
+    const expected = [".claude/agents/rev.md", ".claude/agents/mine.md", ".claude/skills/mine", ".claude/skills/worker:mine"].sort();
+    const view = inspect(files);
+    if (view.state !== "generated") throw new Error(view.reason);
+    expect(wrapperProjection(files)).toEqual(expected);
+    expect(view.writes.filter(write => write.kind === "skills" || write.kind === "subagents").map(write => write.path).sort()).toEqual(expected);
+  });
+});
+
 describe("archive-only bundle behaviour", () => {
   it("describes the selected team, explicit bypass, tells, writes and host references", () => {
     const view = inspect();

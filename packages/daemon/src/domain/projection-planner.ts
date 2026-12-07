@@ -299,6 +299,9 @@ function checkAmbiguity(selected: ResolvedResources, collisions: ResourceCollisi
 
   for (const { category, resources } of categoryEntries) {
     for (const qr of resources) {
+      // Wrapper imports cannot make a reference already resolved in the stock spec's own scope ambiguous.
+      // Genuinely ambiguous stock references were rejected by resolveProfileUses before reaching this plan.
+      if (qr.inheritedFrom) continue;
       // Only check unqualified ids (no colon)
       if (qr.effectiveId.includes(":")) continue;
 

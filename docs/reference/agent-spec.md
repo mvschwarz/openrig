@@ -262,18 +262,22 @@ profiles:
   any name, adds nothing. A subagent is written as a file named after its source file; the stock subagents come first,
   then the wrapper's in the order it selects them, and a wrapper subagent whose file name an earlier one already holds is
   written as `<its id>.<extension>` instead, or `<wrapper name>-<id>.<extension>` when that name is held too. The file
-  name is saved with the seat's selection, so a restore writes the same files. Two Claude settings fragments that declare one id are
+  name gains the first unused numeric suffix (`-2`, `-3`, and so on) when both choices are occupied. The file
+  name is saved with the seat's selection, so a restore writes the same files. Claude subagents with duplicate frontmatter
+  `name` values also receive distinct projected names; unique authored names and source files stay unchanged.
+  Two Claude settings fragments that declare one id are
   merged into one file, the later over the earlier, as for any two fragments. A skill found on disk rather than declared
   by the stock spec has no stock name to qualify it by, so a selected wrapper skill with the same name is named
-  `<wrapper name>:<id>`. The same name is used when a stock resource's `<stock name>:<id>` is already taken. An error is
-  left only where no unique name can be made at all; it names both resources and what to change.
+  `<wrapper name>:<id>`. The same name is used when a stock resource's `<stock name>:<id>` is already taken, with the
+  first unused numeric suffix if the wrapper-qualified name is occupied too. Existing stock destinations stay unchanged.
 - **Other clashes are as for any spec.** An unqualified id that two sources declare is the usual "ambiguous" error naming
   both, and a name nothing declares is "not found"; qualify the first.
 - **One level, one base.** The stock spec must not itself wrap, a wrapper must not share its stock spec's name, and a
   wrapper cannot be imported.
 - **Identity.** A wrapper's recorded `resolvedSpecName` is its own name and its hash covers the wrapper and the stock
-  spec together, so a change to either is a different identity. An ordinary spec's hash is unchanged. A seat re-resolves
-  on restore like any other, so it picks up a stock update and keeps the wrapper's additions.
+  spec together, so a change to either is a different identity. An ordinary spec's hash is unchanged. Restore replays
+  saved projection selections, including wrapper additions, rather than picking up changed stock profiles. Resources
+  with `on_restore: follow_source` use today's resolved selection. Skills follow the managed loadout's restore policy.
 - **Packaging.** A bundle vendors the wrapper, the stock spec and each import, and rewrites the `wraps` ref and the
   stock spec's own import refs to the vendored folders.
 

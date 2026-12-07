@@ -418,15 +418,15 @@ describe("wraps: every resource keeps its own origin", () => {
       ]);
     });
 
-    it("falls back to the wrapper's name when the added id is the other file's own stem, and refuses only when that name is held too", () => {
+    it("falls back to the wrapper's name and then an unused suffix when both preferred names are held", () => {
       expect(projected(withSubagent("other/rev.md"))).toEqual([
         ["implementer:rev", "/stock/implementer/agents/rev.md", undefined],
         ["rev", "/mine/local-builder/other/rev.md", "local-builder-rev.md"],
       ]);
       const held = { ...withSubagent("other/rev.md"), "/stock/implementer/agent.yaml": withSubagent("x")["/stock/implementer/agent.yaml"].replace("- { id: rev, path: agents/rev.md }", "- { id: rev, path: agents/rev.md }\n    - { id: other, path: agents/local-builder-rev.md }").replace("subagents: [rev]", "subagents: [rev, other]") };
       const result = resolveNodeConfig(ctxFor(resolve(held)));
-      expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.errors.join(" ")).toContain("would both be projected to the file");
+      if (!result.ok) throw new Error(result.errors.join("; "));
+      expect(result.config.selectedResources.subagents.find(entry => entry.sourceSpec === "local-builder")?.projectedFile).toBe("local-builder-rev-2.md");
     });
   });
 
@@ -584,6 +584,15 @@ describe("wraps: a stock update reaches the wrapper by ordinary re-resolution", 
 });
 
 describe("wraps: two selected resources never share a destination", () => {
+  it("plans an inherited stock-owned short name in its original scope even when a stock import declares it too", () => {
+    const result = resolve(FILES);
+    const resolved = resolveNodeConfig(ctxFor(result));
+    if (!resolved.ok) throw new Error(resolved.errors.join("; "));
+    const plan = planProjection({ config: resolved.config, collisions: result.collisions, fsOps: { readFile: () => "{}", exists: () => true } });
+    if (!plan.ok) throw new Error(plan.errors.join("; "));
+    expect(plan.plan.entries.filter(entry => entry.category === "skill" && entry.effectiveId === "tdd").map(entry => entry.absolutePath)).toEqual(["/stock/implementer/skills/tdd"]);
+  });
+
   it("a stock selection repeated twice is one copy, and only that copy is qualified against the wrapper's same-id resource", () => {
     const result = resolve({
       ...FILES,
