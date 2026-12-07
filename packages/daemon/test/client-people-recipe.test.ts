@@ -18,6 +18,7 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { browserBoundary } from "../src/middleware/browser-boundary.js";
 import { addHumanFragment, loadHumanRegistry } from "../src/domain/gateway/human-registry.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 const run = promisify(execFile);
 const reference = readFileSync(new URL("../../../docs/reference/daemon-http-clients.md", import.meta.url), "utf8");
@@ -125,7 +126,7 @@ it("the documented separate-process client reads people, asks, FYIs, closure and
       deliveredAt: expect.any(String), deliveryReceipt: "slack-owner-notification-posted 1000.0001" }]);
     expect(JSON.stringify([result, slack])).not.toContain("vault://");
     expect(JSON.stringify([result, slack])).not.toContain("secretsRef");
-    expect(f.db.serialize()).toEqual(before);
+    expectSameBytes(f.db.serialize(), before);
     console.info("[client recipe]", JSON.stringify({ default: result.default, asks: result.asks.map((q: QueueItem) => q.qitemId),
       updates: result.updates.items.map((q: QueueItem) => q.qitemId).sort(), receiptsWithoutSlack: result.receipts.items.length,
       closed: "acknowledged", rigHistory: result.rigHistory.length, rigOutbox: result.messages.map((m: { outboxId: string }) => m.outboxId).sort(),
@@ -141,7 +142,7 @@ it("the documented read families retain the browser-origin boundary", async () =
     const statuses = await f.boundary(["/api/gateway/participants", "/api/queue/list?destinationSession=alex%40external",
       "/api/queue/open-human-updates?view=alex", "/api/queue/human-updates?view=alex", "/api/queue/outbox/list?rig=fixture"]);
     expect(statuses).toEqual([403, 403, 403, 403, 403]);
-    expect(f.db.serialize()).toEqual(before);
+    expectSameBytes(f.db.serialize(), before);
     console.info("[client boundary]", JSON.stringify({ statuses, readOnly: true }));
   } finally { await f.close(); }
 });

@@ -144,6 +144,7 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
     const rows: ExportRow[] = [];
     const selectedIds = new Set<string>();
     const selectedRigs = new Set<string>();
+    const scrubbedIds: string[] = [];
     const tagScope = selection.kind === "mission" || selection.kind === "slice";
     for (const item of statement(`SELECT * FROM (SELECT ${projections.queue_items} FROM queue_items) WHERE ${predicate} ORDER BY qitem_id`).iterate(params)) {
       const id = item.qitem_id;
@@ -158,6 +159,7 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
       }
       const scrubbed = item.content_erased_at !== null;
       if (scrubbed) {
+        scrubbedIds.push(id);
         item.body = "";
         for (const key of ["summary", "resolution", "tags", "blocked_on", "chain_of_record", "evidence_ref", "evidence_ref_roots", "human_detail",
           "human_questions", "human_answers", "delegated_decision", "last_nudge_input_box"]) item[key] = null;
@@ -194,9 +196,14 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
       rows.push({ ...row, qitemId: id, transitions: history, wakeEvidence, missionControlActions });
     }
     const wholeHost = selection.kind === "host";
+    // The erased stage belonged to the source host. Keep its known marker there when the scrubbed row moves.
+    // Source verification applies the same filter, so an archive that includes this marker requires a fresh export.
+    const stageMarkerFilter = scrubbedIds.length > 0
+      && db.prepare("SELECT 1 FROM pragma_table_info('queue_erased_ids') WHERE name = 'record_kind'").get()
+      ? "AND NOT (record_kind IS 'staged-pull' AND qitem_id IN (SELECT value FROM json_each(@scrubbedIds)))" : "";
     const erasedIds = projections.queue_erased_ids === null ? [] : collect(`SELECT ${projections.queue_erased_ids} FROM queue_erased_ids
-      WHERE ${wholeHost ? "1" : `qitem_id IN ${scopeValues}`} ORDER BY qitem_id`,
-    { names: JSON.stringify(selection.kind === "qitems" ? names : [...selectedIds]) }, "queue_erased_ids");
+      WHERE ${wholeHost ? "1" : `qitem_id IN ${scopeValues}`} ${stageMarkerFilter} ORDER BY qitem_id`,
+    { names: JSON.stringify(selection.kind === "qitems" ? names : [...selectedIds]), scrubbedIds: JSON.stringify(scrubbedIds) }, "queue_erased_ids");
     const erasedRigPredicate = selection.kind === "rig" ? `rig_id IN ${scopeValues} OR rig_name IN ${scopeValues}`
       : `rig_name IN ${scopeValues}`;
     const erasedRigs = projections.queue_erased_rigs === null ? [] : collect(`SELECT ${projections.queue_erased_rigs} FROM queue_erased_rigs

@@ -190,7 +190,7 @@ import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME,
 import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
 import { SeatPoolSlotsRepository } from "./domain/seat-pool-slots.js";
 import { escalateUnclaimedReminder } from "./domain/parked-owner-escalation.js";
-import { makeSeatPoolExecutor, readSeatPoolHold, seatPoolQueueEffects } from "./domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, readSeatPoolDispatchWindow, readSeatPoolHold, seatPoolQueueEffects, type SeatPoolStateReads } from "./domain/seat-pool-executor.js";
 import { armSeatPoolOnLaunch, reconcileSeatPoolsAtStartup, seatPoolArming, seatPoolNotArmedText } from "./domain/seat-pool-registration.js";
 import { runSeatPoolDispatchGuard } from "./domain/seat-pool-dispatch-guard.js";
 import { SeatLifecycleService } from "./domain/seat-lifecycle-service.js";
@@ -1713,8 +1713,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       degradedTimeoutMs,
       // A kernel a reboot left down comes back the way `rig up kernel --existing` brings it back.
       // Synchronous, so the restore is registered before any request can ask for the same one.
-      restoreLostKernel: (rigId) =>
-        restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p)),
+      restoreLostKernel: (rigId, interrupted) =>
+        restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p), interrupted),
+      probeKernelSession: (name) => tmuxAdapter.probeSession(name),
       detachedAtStart,
     });
     try {
@@ -2832,17 +2833,21 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // runtime adapters and the filesystem, and the dispatch guard's runner; it runs only through the policy.
     const seatPoolSlots = new SeatPoolSlotsRepository(db);
     const seatPoolStops = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter });
-    const seatPoolExecutor = makeSeatPoolExecutor({
+    // The pool's reads, shared by the executor and the parked-owner consumer's dispatch window (#4502).
+    const seatPoolReads: SeatPoolStateReads = {
       db,
-      rigRepo,
-      slots: seatPoolSlots,
-      jobsRepo: watchdogJobsRepoInstance,
       queue: seatPoolQueueEffects(queueRepoInstance),
       heldCount: (nodeId) => outboxHandlerInstance.heldCount(nodeId),
       confirmedStopped: (nodeId) => nodeExecutorConfirmedStopped(db, nodeId),
       seatState: (nodeId) => seatActivityService.getSeatState(nodeId),
-      custody: (nodeIds, fn) => deliveryGuard.custody(nodeIds, fn),
       now: () => new Date(),
+    };
+    const seatPoolExecutor = makeSeatPoolExecutor({
+      ...seatPoolReads,
+      rigRepo,
+      slots: seatPoolSlots,
+      jobsRepo: watchdogJobsRepoInstance,
+      custody: (nodeIds, fn) => deliveryGuard.custody(nodeIds, fn),
       drain: {
         lifecycle: (nodeIds, fn) => deliveryGuard.lifecycle(nodeIds, fn),
         // The refresh rig down runs before its snapshot, for the session the drain stops.
@@ -2996,6 +3001,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             // outside the index, the pass held the loop 5-6 s for a seat with 233 open rows. Preferred over the per-row read.
             recoveryOwnedAmong: (qitemIds) =>
               queueRecoveryOwnedAmong(db, qitemIds, (qitemId) => queueRepoInstance.getById(qitemId, { waiting: false })),
+            // #4502: a row an armed seat pool is about to move is the pool's while inside its dispatch window. An unarmed
+            // pool's job moves nothing, so it has no window.
+            ...(seatPoolArmed.armed
+              ? { inPoolDispatchWindow: (sessionName: string, qitemIds: string[]) => readSeatPoolDispatchWindow(
+                { ...seatPoolReads, rigRepo, slots: seatPoolSlots, jobsRepo: watchdogJobsRepoInstance }, sessionName, qitemIds) }
+              : {}),
             listTransitions: (qitemId: string) =>
               queueRepoInstance
                 .listTransitions(qitemId)

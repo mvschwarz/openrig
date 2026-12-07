@@ -88,6 +88,14 @@ describe("rig start kernel wait evidence", () => {
     expect(result.errors).toBe(""); expect(result.exitCode).toBe(0);
     expect(result.received).toContain("/api/rigs/summary");
   });
+  it("prints the reason and recovery command for an interrupted kernel restore", async () => {
+    const detail = "Interrupted kernel restore attempt-1 could not continue because a recorded seat no longer qualifies. Bring it back with: rig up kernel --existing";
+    const result = await run("skipped", 200, 200, {}, false, detail);
+    expect(result.logs).toContain(`Kernel auto-boot skipped: ${detail}`);
+    expect(result.errors).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.received).toContain("/api/rigs/summary");
+  });
   it("keeps the opt-out explanation when the kernel was skipped on purpose", async () => {
     const result = await run("skipped", 200, 200, {}, false, "OPENRIG_NO_KERNEL=1");
     expect(result.logs).toContain("Kernel auto-boot skipped (--no-kernel or test mode)");

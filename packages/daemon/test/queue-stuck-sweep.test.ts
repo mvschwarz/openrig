@@ -32,6 +32,7 @@ import { nodeSessionConfirmedMissing } from "../src/domain/node-inventory.js";
 import { noticeRosterReady, rosterReadyNoticeId } from "../src/domain/roster-ready-notice.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 const sweepMod = () => import("../src/domain/queue-stuck-sweep.js");
 
@@ -2956,7 +2957,7 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(repo.getById(row.qitemId)).toMatchObject({ state: "pending", humanIntent: "update" });
     expect(repo.list({ destinationSession: destination }).map((item) => item.qitemId)).toContain(row.qitemId);
     repo.waitingView(row.qitemId);
-    expect(db.serialize()).toEqual(beforeRead);
+    expectSameBytes(db.serialize(), beforeRead);
     expect(repo.getById(finding!.qitemId)?.state).toBe("pending");
     const second = await sweep();
     expect(second.outcome, second.error).not.toBe("failed");
