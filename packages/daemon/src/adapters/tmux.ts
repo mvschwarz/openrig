@@ -2810,7 +2810,7 @@ export class TmuxAdapter {
         }
         const { sessionId, server: { pid, start } } = terminal;
         if (nodeId) {
-          const unproven = await this.unprovenSeatSession(name, sessionId, nodeId);
+          const unproven = await this.unprovenSeatSession(name, sessionId, this.sessionIdAddress(pane, sessionId), nodeId);
           if (unproven) return unproven;
         }
         const kill = async () => {
@@ -2850,10 +2850,12 @@ export class TmuxAdapter {
   /** The session a seat's stop would end is the seat's own: every session OpenRig creates for a seat carries its node's
    *  OPENRIG_NODE_ID. One without it (adopted, bound or discovered from outside), or with another seat's, is left
    *  running and named; nothing is detached or killed. */
-  private async unprovenSeatSession(name: string, sessionId: string, nodeId: string): Promise<TmuxResult | null> {
+  /** `address` is `sessionId` as `sessionIdAddress` gives it for the pane it was read from, so the marker is read on that
+   *  session's own server. */
+  private async unprovenSeatSession(name: string, sessionId: string, address: string, nodeId: string): Promise<TmuxResult | null> {
     let marker: string | null = null;
     try {
-      const out = (await this.run(["tmux", "show-environment", "-t", sessionId, "OPENRIG_NODE_ID"])).trim();
+      const out = (await this.run(["tmux", "show-environment", "-t", address, "OPENRIG_NODE_ID"])).trim();
       if (out.startsWith("OPENRIG_NODE_ID=")) marker = out.slice("OPENRIG_NODE_ID=".length);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -2879,7 +2881,7 @@ export class TmuxAdapter {
       const [id, pid, start, foundPane, ended, name, windows, panes] = out.split("|");
       if (!id || !/^\$\d+$/.test(id) || !pid || !/^\d+$/.test(pid) || !start || !/^\d+$/.test(start)
         || foundPane !== pane || ended !== (dead ? "1" : "0") || name !== session || windows !== "1" || panes !== "1"
-        || await this.unprovenSeatSession(session, id, nodeId)) return null;
+        || await this.unprovenSeatSession(session, id, this.sessionIdAddress(pane, id), nodeId)) return null;
       return `${id}|${pid}|${start}|${pane}`;
     } catch (error) {
       if (!(error instanceof Error)) throw error;
