@@ -538,6 +538,13 @@ describe("rig seat restart --keep-conversation, Claude: plan and fingerprint", (
     expect(w.events()).toEqual([]);
   });
 
+  it("the plan_required guidance names a restart the CLI accepts: --reason as well as --keep-conversation (#4632)", async () => {
+    const w = world();
+    const result = await w.service.restartInPlace({ seatRef: SEAT, reason: "x" });
+    expect(result).toMatchObject({ ok: false, code: "plan_required",
+      guidance: "rig seat restart <seat> --keep-conversation --reason <text> shows this plan and passes its fingerprint." });
+  });
+
   it("a seat that changed since its plan was shown (another target file) is refused with the plan now", async () => {
     const w = world();
     const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
