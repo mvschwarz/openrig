@@ -721,7 +721,10 @@ const cases = {
     }
     {
       const h = await launch("6-other", { scenario: { reopenError: "error" }, env: { OPENRIG_RESUME_REF: "fake-elsewhere" } });
-      await waitFor(() => reopenCalls(h)[0] && h.log().some((e) => e.dir === "out" && e.msg.error), opts.launchWaitMs);
+      const reached = await waitFor(() => reopenCalls(h)[0] && h.log().some((e) => e.dir === "out" && e.msg.error), opts.launchWaitMs);
+      // Without the reopen call and the agent's error there is nothing to judge: the checks below would pass on an untouched launch.
+      if (!r.check("other failure: the agent is asked to reopen and answers with an error", reached,
+        `no reopen call and agent error within ${opts.launchWaitMs} ms of the launch`)) return r;
       await sleep(scale(2500));
       const record = h.record();
       r.check("other failure: not reported missing or resumed", !record || (record.error && record.error !== "missing" && !record.nativeRef),

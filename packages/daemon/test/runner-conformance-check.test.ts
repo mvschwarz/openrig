@@ -49,6 +49,17 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
     expect(code).toBe(1);
   }, 90_000);
 
+  // A runner that never reaches the agent on the other-error reopen must not pass case 6 on checks that hold for an untouched launch.
+  it("fails case 6 when the other-error reopen never reaches the agent within the start-up bound", async () => {
+    const clock = scaledClock();
+    const stall = 'if [ "$OPENRIG_RESUME_REF" = fake-elsewhere ]; then sleep 30; fi && ';
+    const { code, report } = await check(["--cases", "6", "--resume", ...clock.args], "", [], 90_000, clock.env, stall);
+    const result = report.results.find((r) => r.id === "6")!;
+    expect(result.status).toBe("fail");
+    expect(result.checks.filter((c) => !c.ok).map((c) => c.name)).toEqual(["other failure: the agent is asked to reopen and answers with an error"]);
+    expect(code).toBe(1);
+  }, 90_000);
+
   it("checks native-child wrapping and environment scrubbing when the runner declares wrapper support", async () => {
     const clock = scaledClock();
     const { code, report } = await check(["--cases", "10", "--launch-wrapper", ...clock.args], "", [], 90_000, clock.env);
