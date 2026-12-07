@@ -19,13 +19,13 @@ export type ClaudeLaunchTelemetry = (input: {
   executable?: string;
   activitySelected?: boolean;
   warnings: string[];
-  onStatusLineDecision?: (decision: StatusLineDecision | null) => void;
+  onStatusLineDecision?: (decision: StatusLineDecision) => void;
   /** #3766: leave the project's shared settings as they are (an in-place restart, whose running Claude may still read them). */
   keepProjectSettings?: boolean;
 }) => Promise<string[]>;
 
 type Settings = Record<string, unknown>;
-type SettingsLayer = { file: string; name: NonNullable<StatusLineDecision["layer"]>; settings: Settings };
+type SettingsLayer = { file: string; name: "user" | "project" | "local"; settings: Settings };
 export type ClaudeLocalSettingsCleanup = { file: string; apply: () => void };
 function asObject(value: unknown): Settings | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Settings : undefined;
@@ -107,7 +107,7 @@ type LaunchMaterial = ClaudeSettingsSeat & {
   events: readonly ActivityRelayEvent[] | undefined;
   throttleSeconds: number | null;
   prepareLocalCleanup?: () => ClaudeLocalSettingsCleanup | undefined;
-  onStatusLineDecision?: (decision: StatusLineDecision | null) => void;
+  onStatusLineDecision?: (decision: StatusLineDecision) => void;
 };
 
 function settingsPath(file: string): string {
@@ -117,13 +117,16 @@ function settingsPath(file: string): string {
 
 /** Put telemetry in Claude's one launch-local settings value before applying any planned project cleanup. */
 export function withClaudeLaunchTelemetry(args: string[], material: LaunchMaterial, warnings: string[]): string[] {
-  if (args.includes("--bare") || args.includes("--safe-mode")) return args;
+  if (args.includes("--bare") || args.includes("--safe-mode")) {
+    material.onStatusLineDecision?.({ decision: "unknown", reason: "settings_disabled", collectorAdded: false });
+    return args;
+  }
   const layers = settingsLayers(args, material.cwd, material.configDir, warnings);
   const layerSettings = layers.map(layer => layer?.settings);
   const layersReadable = !layerSettings.includes(undefined);
   const node = durableNodeExecutable();
   let customLineKept = false;
-  let decision: StatusLineDecision | null = null;
+  let decision: StatusLineDecision = { decision: "unknown", reason: layersReadable ? "collector_unavailable" : "settings_unreadable", collectorAdded: false };
   let cleanup: ClaudeLocalSettingsCleanup | undefined;
   return composeClaudeLaunchSettings(args, material, material.cwd, warnings, (settings, requirePrivateFile) => {
     const result = { ...settings };
@@ -163,6 +166,7 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
       });
       const statusFields = layerSettings.reduce<Settings>((fields, layer) => ({ ...fields, ...asObject(layer?.statusLine) }), {});
       result.statusLine = { ...statusFields, ...statusLine, type: "command", command };
+      decision = { decision: "collector_added", collectorAdded: true };
     } else {
       if (customLine && customLine !== commandedLines[0] && layersReadable) {
         // A project collector can stay in place for another occupant. Give this launch the renderer it would mask.
@@ -176,7 +180,7 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
       }
       customLineKept = !!customLine && (layersReadable || customLine === statusLine);
       if (customLineKept) {
-        const layer = layers.find(layer => asObject(layer?.settings.statusLine) === customLine)?.name;
+        const layer = customLine === statusLine ? "--settings" : layers.find(layer => asObject(layer?.settings.statusLine) === customLine)?.name;
         decision = { decision: "kept_custom", ...(layer ? { layer } : {}), collectorAdded: false };
       }
     }
@@ -188,5 +192,8 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
     }
     material.onStatusLineDecision?.(decision);
     cleanup?.apply();
+  }, reason => {
+    // The private overlay never took effect. Its renderer/collector decision does not describe the fallback arguments.
+    material.onStatusLineDecision?.({ decision: "unknown", reason, collectorAdded: false });
   });
 }

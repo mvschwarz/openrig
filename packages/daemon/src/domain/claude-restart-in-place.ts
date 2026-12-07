@@ -1,5 +1,4 @@
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
-import { observeClaudePermission } from "./permission-drift.js";
 import type { StatusLineDecision } from "./types.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -463,8 +462,7 @@ export class ClaudeInPlaceRestart {
     // Preparation did not record a launch. Replace its status line choice now, keeping the permission observation.
     if (generation && built.statusLineDecision !== undefined) {
       const observations = new AppliedLaunchObservationStore(this.deps.db);
-      const prior = observations.readCurrent(target.seat.nodeId) ?? observeClaudePermission("");
-      observations.recordGeneration(generation, { ...prior, statusLineDecision: built.statusLineDecision ?? undefined });
+      observations.updateCurrentStatusLineDecision(target.seat.nodeId, generation, built.statusLineDecision);
     }
     const verified = await this.verifyReplacement(target, report, launched.launchedProcess ?? null, observed.launchRecord);
     if (verified.outcome !== "restarted" || !held) return held ? { ...verified, paneHeld: held } : verified;

@@ -16,9 +16,14 @@ function parseAppliedAutoMode(json: string): AppliedClaudeAutoMode | undefined {
 function parseStatusLineDecision(json: string | null | undefined): StatusLineDecision | undefined {
   try {
     const value = JSON.parse(json ?? "null");
+    if (value?.decision === "collector_added" && value.collectorAdded === true) return { decision: "collector_added", collectorAdded: true };
+    if (value?.decision === "unknown" && value.collectorAdded === false
+      && ["settings_unreadable", "private_staging_failed", "collector_unavailable", "settings_disabled"].includes(value.reason)) {
+      return { decision: "unknown", reason: value.reason, collectorAdded: false };
+    }
     if (value?.decision !== "kept_custom" || value.collectorAdded !== false) return undefined;
-    const layer = ["user", "project", "local"].includes(value.layer) ? value.layer as StatusLineDecision["layer"] : undefined;
-    return { decision: "kept_custom", ...(layer ? { layer } : {}), collectorAdded: false };
+    if (value.layer !== undefined && !["user", "project", "local", "--settings"].includes(value.layer)) return undefined;
+    return { decision: "kept_custom", ...(value.layer ? { layer: value.layer } : {}), collectorAdded: false };
   } catch { return undefined; }
 }
 
@@ -66,6 +71,24 @@ function rowToStoredObservation(row: ObservationRow): StoredAppliedLaunchObserva
  */
 export class AppliedLaunchObservationStore {
   constructor(private readonly db: Database.Database) {}
+
+  /** An in-place restart changes only this choice, and cannot create an observation or update a successor. */
+  updateCurrentStatusLineDecision(nodeId: string, generationUuid: string, decision: StatusLineDecision | null): boolean {
+    try {
+      return this.db.prepare(`
+        UPDATE applied_launch_observations SET status_line_decision_json = ?
+         WHERE generation_uuid = ?
+           AND generation_uuid = (
+             SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM applied_launch_observation_invalidations WHERE generation_uuid = ?
+           )
+      `).run(decision ? JSON.stringify(decision) : null, generationUuid, nodeId, generationUuid).changes > 0;
+    } catch {
+      return false;
+    }
+  }
 
   recordGeneration(generationUuid: string, observation: AppliedLaunchObservation): boolean {
     try {

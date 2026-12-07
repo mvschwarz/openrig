@@ -1916,12 +1916,19 @@ export interface ConfiguredContextBudget {
   source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 }
 
-/** The launch preserved a renderer; its wrapper may still supply context samples. */
-export interface StatusLineDecision {
+/** The outcome of composing the settings actually sent to Claude. */
+export type StatusLineDecision = {
   decision: "kept_custom";
-  layer?: "user" | "project" | "local";
+  layer?: "user" | "project" | "local" | "--settings";
   collectorAdded: false;
-}
+} | {
+  decision: "collector_added";
+  collectorAdded: true;
+} | {
+  decision: "unknown";
+  reason: "settings_unreadable" | "private_staging_failed" | "collector_unavailable" | "settings_disabled";
+  collectorAdded: false;
+};
 
 export interface ContextUsage {
   availability: ContextAvailability;

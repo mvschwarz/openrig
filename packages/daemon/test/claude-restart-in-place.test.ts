@@ -474,6 +474,16 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(store.readCurrent(w.node.id)?.statusLineDecision).toEqual(custom ? decision : undefined);
   });
 
+  it("creates no observation when the restart launches without a prior record", async () => {
+    const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;
+    const w = world({ statusLineDecision: decision });
+    const store = new AppliedLaunchObservationStore(w.db);
+    expect(store.readCurrent(w.node.id)).toBeNull();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(store.readCurrent(w.node.id)).toBeNull();
+    expect(w.db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 0 });
+  });
+
   it("has no effects: nothing signalled, built, journalled or recorded", async () => {
     const w = world();
     const before = w.db.prepare("SELECT * FROM sessions").all();

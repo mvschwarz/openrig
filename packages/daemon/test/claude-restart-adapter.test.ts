@@ -155,7 +155,10 @@ describe("buildRestartCommand, managed launch (a seat with a permission mode)", 
     const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir, launchTelemetry });
     const built = await adapter.buildRestartCommand(binding({ cwd }), { resumeToken: TOKEN, executable: CLAUDE, args: state === "bare" ? ["--bare"] : [], configDir });
     expect(built).toMatchObject({ ok: true, statusLineDecision: state === "custom"
-      ? { decision: "kept_custom", layer: "user", collectorAdded: false } : null });
+      ? { decision: "kept_custom", layer: "user", collectorAdded: false }
+      : state === "collector"
+        ? { decision: "collector_added", collectorAdded: true }
+        : { decision: "unknown", reason: "settings_disabled", collectorAdded: false } });
   });
 
   it("the restart's arguments go through the launch's telemetry step, which replaces an earlier launch's collector, and keeps the project's settings", async () => {

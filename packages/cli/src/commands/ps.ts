@@ -134,7 +134,9 @@ export interface NodeEntry {
     stale?: boolean;
     fallback?: boolean;
   };
-  statusLineDecision?: { decision: "kept_custom"; layer?: "user" | "project" | "local"; collectorAdded: false };
+  statusLineDecision?: { decision: "kept_custom"; layer?: "user" | "project" | "local" | "--settings"; collectorAdded: false }
+    | { decision: "collector_added"; collectorAdded: true }
+    | { decision: "unknown"; reason: string; collectorAdded: false };
   // PL-012: context-usage block surfaced from the daemon's
   // /api/rigs/:id/nodes route (already populated). Optional because
   // older daemons may not emit it.
@@ -1694,6 +1696,10 @@ async function handleNodes(
         ? usage.fresh ? `samples arriving (fresh as of ${usage.sampledAt})` : `latest sample stale as of ${usage.sampledAt}`
         : "no samples yet";
       console.log(`Status line (${n.canonicalSessionName ?? n.logicalId}): kept custom line${layer}; collector not added; ${sample}`);
+    } else if (n.statusLineDecision?.decision === "collector_added") {
+      console.log(`Status line (${n.canonicalSessionName ?? n.logicalId}): collector added`);
+    } else if (n.statusLineDecision?.decision === "unknown") {
+      console.log(`Status line (${n.canonicalSessionName ?? n.logicalId}): couldn't tell (${n.statusLineDecision.reason})`);
     }
     if (n.contextUsage?.source === "claude_statusline_json") {
       const budget = n.contextUsage.configuredBudget;

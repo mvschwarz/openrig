@@ -128,6 +128,25 @@ describe("Node Inventory Projection", () => {
       .toEqual(state === "collector" ? undefined : decision);
   });
 
+  it("projects the collector-added and unknown decisions beside the samples", () => {
+    seedPodAwareRig(db);
+    seedSession(db, "node-1", "dev-impl@test-rig");
+    const registry = new SessionRegistry(db);
+    registry.mintOccupantTenure("node-1", "initial");
+    const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
+    const store = new AppliedLaunchObservationStore(db);
+    const context = new ContextUsageStore(db, { stateDir: "/unused" });
+    const read = () => getNodeInventoryWithContext(db, "rig-1", context).find(n => n.nodeId === "node-1")?.statusLineDecision;
+    const added = { decision: "collector_added", collectorAdded: true } as const;
+    expect(store.recordGeneration(generation, { ...observeClaudePermission(""), statusLineDecision: added })).toBe(true);
+    expect(read()).toEqual(added);
+    const unknown = { decision: "unknown", reason: "private_staging_failed", collectorAdded: false } as const;
+    expect(store.updateCurrentStatusLineDecision("node-1", generation, unknown)).toBe(true);
+    expect(read()).toEqual(unknown);
+    expect(store.recordGeneration(generation, observeClaudePermission(""))).toBe(true);
+    expect(read()).toBeUndefined();
+  });
+
   it("projects only a configured Claude account label, preserving unknowns", () => {
     seedPodAwareRig(db);
     const read = () => getNodeInventory(db, "rig-1");

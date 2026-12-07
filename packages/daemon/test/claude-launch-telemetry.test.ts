@@ -51,7 +51,7 @@ describe("Claude seat launch telemetry", () => {
       hooks: { ...prior.hooks, SessionStart: [...prior.hooks.SessionStart, { hooks: [{ type: "command", command: expect.stringContaining(f.relay) }] }] } });
     expect(fs.existsSync(f.local)).toBe(false);
     expect(f.warnings).toEqual([]);
-    expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith(null);
+    expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith({ decision: "collector_added", collectorAdded: true });
   });
 
   it.each(["user", "project", "local", "flag"] as const)("keeps a %s status line while preparing selected activity hooks", layer => {
@@ -65,7 +65,7 @@ describe("Claude seat launch telemetry", () => {
     expect(result.hooks).toHaveProperty("SessionStart");
     expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE]);
     expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith({
-      decision: "kept_custom", ...(layer === "flag" ? {} : { layer }), collectorAdded: false,
+      decision: "kept_custom", ...(layer === "flag" ? { layer: "--settings" } : { layer }), collectorAdded: false,
     });
     if (filename) expect(fs.readFileSync(filename, "utf8")).toBe(JSON.stringify(renderer));
   });
@@ -99,7 +99,7 @@ describe("Claude seat launch telemetry", () => {
     const settings = f.read(withClaudeLaunchTelemetry(args, { ...f.material, throttleSeconds: 17 }, f.warnings));
     expect(settings.statusLine).toEqual({ user, project, launch }[winner]);
     expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith({
-      decision: "kept_custom", ...(winner === "launch" ? {} : { layer: winner }), collectorAdded: false,
+      decision: "kept_custom", ...(winner === "launch" ? { layer: "--settings" } : { layer: winner }), collectorAdded: false,
     });
     expect(fs.readFileSync(f.local, "utf8")).toBe(retained);
     expect(f.warnings).toEqual([expect.stringContaining("skipped its context collector throttle")]);
@@ -250,6 +250,7 @@ describe("Claude seat launch telemetry", () => {
     const args = ["--settings", origin === "file" ? source : '{"permissions":{"deny":["Read(/fixture)"]}}'];
     expect(withClaudeLaunchTelemetry(args, { ...f.material, throttleSeconds: 17 }, f.warnings)).toEqual(args);
     expect(f.warnings).toEqual([expect.stringContaining("could not be staged privately")]);
+    expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith({ decision: "unknown", reason: "private_staging_failed", collectorAdded: false });
   });
 
   it("keeps a malformed project settings file and does not override an unreadable status-line choice", () => {
@@ -258,6 +259,21 @@ describe("Claude seat launch telemetry", () => {
     expect(f.read(f.compose()).statusLine).toBeUndefined();
     expect(f.warnings.join(" ")).toContain("left the status line to Claude");
     expect(fs.readFileSync(f.local, "utf8")).toBe("{unparseable");
+    expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith({ decision: "unknown", reason: "settings_unreadable", collectorAdded: false });
+  });
+
+  it.each(["--bare", "--safe-mode"] as const)("reports that the status line could not be told under %s", flag => {
+    const f = fixture();
+    expect(f.compose([flag])).toEqual([flag]);
+    expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith({ decision: "unknown", reason: "settings_disabled", collectorAdded: false });
+  });
+
+  it("keeps a custom line from the launch's own --settings when the settings layers are unreadable", () => {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.cwd, ".claude", "settings.json"), "{unparseable");
+    const renderer = JSON.stringify({ statusLine: { type: "command", command: "echo launch" } });
+    expect(f.read(f.compose(["--settings", renderer])).statusLine).toEqual({ type: "command", command: "echo launch" });
+    expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith({ decision: "kept_custom", layer: "--settings", collectorAdded: false });
   });
 
   it.skipIf(process.platform === "win32")("leaves the status line alone when an enabled settings path is a FIFO", async () => {

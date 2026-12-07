@@ -28,6 +28,7 @@ export type ResumeResult =
   // Non-terminal: a chooser or an inconclusive observation must preserve the
   // launch. Attention is not proof of native identity or successful continuity.
   | { ok: false; code: "attention_required"; message: string; evidence?: string;
+    appliedLaunch?: AppliedLaunchObservation;
     /** The launch notes of the launch it retained, as a resumed result carries them (such as rules not applied). */
     warnings?: string[] }
   | { ok: false; code: string; message: string };
@@ -246,8 +247,9 @@ export class ClaudeResumeAdapter {
     const warnings = result.ok ? [...tokenWarnings, ...(result.warnings ?? [])] : [];
     if (result.ok) return { ...result, appliedLaunch, ...(warnings.length ? { warnings } : {}) };
     // The launch is retained while it needs attention, so its notes still describe the process that runs.
-    if (result.code !== "attention_required" || !tokenWarnings.length) return result;
-    return { ...(result as Extract<ResumeResult, { code: "attention_required" }>), warnings: [...tokenWarnings] };
+    if (result.code !== "attention_required") return result;
+    return { ...(result as Extract<ResumeResult, { code: "attention_required" }>), appliedLaunch,
+      ...(tokenWarnings.length ? { warnings: [...tokenWarnings] } : {}) };
   }
 
   private async verifyResume(tmuxSessionName: string, resumeToken: string, launchLine?: string): Promise<ResumeResult> {

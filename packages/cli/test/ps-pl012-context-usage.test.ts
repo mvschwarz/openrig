@@ -186,6 +186,26 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     expect(entries[0]).toMatchObject({ statusLineDecision: decision, contextUsage: { sampledAt: null } });
   });
 
+  it("shows the collector-added and unknown decisions in human and JSON nodes", async () => {
+    const added = { decision: "collector_added", collectorAdded: true };
+    const unknown = { decision: "unknown", reason: "private_staging_failed", collectorAdded: false };
+    nodesByRig["rig-1"] = [
+      { ...nodeAt("added", 42), statusLineDecision: added },
+      { ...nodeAt("unknown", 42), statusLineDecision: unknown },
+    ];
+    const human = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]); });
+    const status = human.logs.filter(line => line.startsWith("Status line ("));
+    expect(status).toEqual([
+      "Status line (demo-added): collector added",
+      "Status line (demo-unknown): couldn't tell (private_staging_failed)",
+    ]);
+    const json = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json"]); });
+    const body = JSON.parse(json.logs.join(""));
+    const entries = Array.isArray(body) ? body : body.entries;
+    expect(entries[0].statusLineDecision).toEqual(added);
+    expect(entries[1].statusLineDecision).toEqual(unknown);
+  });
+
   it("displays configured budget beside raw usage while filters still use raw usage", async () => {
     nodesByRig["rig-1"] = [{ ...nodeAt("budget", 15), contextUsage: {
       ...nodeAt("budget", 15).contextUsage, source: "claude_statusline_json",
