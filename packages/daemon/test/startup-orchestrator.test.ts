@@ -2952,32 +2952,54 @@ describe("StartupOrchestrator", () => {
   describe("#4527 freshOnMissingConversation", () => {
     const missing = { ok: false as const, error: "Claude resume failed: no conversation found for the requested session",
       recovery: "retry_fresh" as const, missingConversation: true as const };
-    async function start(first: Awaited<ReturnType<RuntimeAdapter["launchHarness"]>>, freshOnMissingConversation: boolean) {
+    // The contained resume replays nothing; the seat's fresh-start inputs are what a fresh launch of it has.
+    const freshBinding = { ...makeBinding(), cwd: "/seat/fresh" };
+    const freshInputs = () => ({ binding: freshBinding, plan: emptyPlan(), resolvedStartupFiles: [],
+      startupActions: [makeAction({ type: "send_text", value: "the seat's role text" })], refreshClaudeFragments: true });
+    async function start(first: Awaited<ReturnType<RuntimeAdapter["launchHarness"]>>, withFresh: boolean) {
       const seed = seedSession();
       const launch = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValue({ ok: true });
       launch.mockResolvedValueOnce(first);
+      const freshOnMissingConversation = vi.fn(freshInputs);
       const result = await createOrchestrator().startNode(makeInput(seed, {
         isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
-        adapter: mockAdapter({ launchHarness: launch }), ...(freshOnMissingConversation ? { freshOnMissingConversation } : {}),
+        adapter: mockAdapter({ launchHarness: launch }), ...(withFresh ? { freshOnMissingConversation } : {}),
       }));
-      return { result, launch };
+      return { result, launch, freshOnMissingConversation };
     }
 
-    it("starts fresh when the runtime reports the conversation missing, with no earlier-session recap", async () => {
-      const { result, launch } = await start(missing, true);
+    it("starts fresh when the runtime reports the conversation missing, with the seat's fresh-start inputs and no earlier-session recap", async () => {
+      const { result, launch, freshOnMissingConversation } = await start(missing, true);
       expect(launch).toHaveBeenCalledTimes(2);
       expect(launch.mock.calls[0]![1].resumeToken).toBe("assigned-id");
       expect(launch.mock.calls[1]![1].resumeToken).toBeUndefined();
+      expect(freshOnMissingConversation).toHaveBeenCalledOnce();
+      // The fresh start ran with the seat's own binding and actions, which the resume's emptied plan didn't have.
+      expect(launch.mock.calls[1]![0].cwd).toBe("/seat/fresh");
+      expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toContain("the seat's role text");
       expect(result).toMatchObject({ ok: true, continuityOutcome: "fresh", freshAfterMissingConversation: true });
       expect((result.warnings ?? []).filter(w => w.includes("earlier-session recap"))).toEqual([]);
     });
 
-    it("resumes when the runtime finds the conversation, in whatever home it keeps it (a launch wrapper's, say)", async () => {
+    it("resumes when the runtime finds the conversation, in whatever home it keeps it (a launch wrapper's, say), replaying nothing", async () => {
       // A managed Claude resume that worked returns the identity it resumed.
-      const { result, launch } = await start({ ok: true, resumeToken: "assigned-id", resumeType: "claude_id" }, true);
+      const { result, launch, freshOnMissingConversation } = await start({ ok: true, resumeToken: "assigned-id", resumeType: "claude_id" }, true);
       expect(launch).toHaveBeenCalledOnce();
+      expect(freshOnMissingConversation).not.toHaveBeenCalled();
+      expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).not.toContain("the seat's role text");
       expect(result).toMatchObject({ ok: true, continuityOutcome: "resumed" });
       expect(result).not.toHaveProperty("freshAfterMissingConversation");
+    });
+
+    it("a missing conversation fails as before when the seat's fresh-start inputs can't be had", async () => {
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValueOnce(missing);
+      const result = await createOrchestrator().startNode(makeInput(seed, {
+        isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }), freshOnMissingConversation: () => null,
+      }));
+      expect(launch).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ ok: false, missingConversation: true });
     });
 
     it.each([
