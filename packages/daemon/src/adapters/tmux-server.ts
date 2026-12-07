@@ -110,15 +110,31 @@ export function tmuxOnDaemonServer(): string {
  *  as the name. A name starting with `$` is the one that cannot be rescued this way:
  *  `cmd_find_get_session` reads it as a session id before the exact-match flag is consulted.
  *
- *  tmux 3.7 and later keep a `.` in a session name, and a target with no `:` is split at its `.`, so a name with a `.`
+ *  tmux 3.7a and later keep a `.` in a session name, and a target with no `:` is split at its `.`, so a name with a `.`
  *  gets a final `:` (`a.b:` is session `a.b`; `a.b` would be session `a`, pane `b`). That word no longer ends in `;`.
- *  A name with a `:` can't be written as a target at all; only its `$N` id reaches it. */
+ *  Other names print as before. A name with a `:` can't be written as a target at all; only its `$N` id reaches it. */
 function tmuxSessionWord(session: string): string {
   const markedTarget = session === "~" || session === "{marked}";
   let word = /^[=@%]/.test(session) || markedTarget ? `=${session}` : session;
   if (word.includes(".")) return `${word}:`;
   if (word.endsWith(";")) word = `${word.slice(0, -1)}\\;`;
   return word;
+}
+
+/**
+ * An exact tmux target for a session by name: `=name:`. tmux resolves a bare name by prefix when no session has that
+ * exact name, so a read or pipe for a session that just ended would act on another (`dev-impl@my-rig` on
+ * `dev-impl@my-rig2`); the `=` stops that. tmux splits a target at its first `:`, then at a `.` (cmd-find.c), so without
+ * the final `:` a name with a `.` would be read as session and pane: `=a.b` acts on session `a`. tmux 3.7a and later keep
+ * a `.` in an adopted session's name (3.6 and earlier write `_`, 3.7 refuses it). Every command that takes a session,
+ * window or pane target reads `=name:` as that session.
+ * Pane, window and session ids (`%3`, `@1`, `$2`) and targets that already name a window (`name:window.pane`) pass
+ * through. Limit: from 3.7a a session name can also hold a `:`, and no target written by name reaches it (only its `$N`
+ * id does), so a `:` here is read as an explicit target.
+ */
+export function exactTarget(target: string): string {
+  if (/^[%@$]\d+$/.test(target) || target.includes(":")) return target;
+  return `=${target}:`;
 }
 
 /** `tmux attach -t <session>`, with the daemon's server flags when it isn't on the default server.

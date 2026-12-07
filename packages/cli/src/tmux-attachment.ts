@@ -11,11 +11,11 @@ export interface TmuxAttachment {
   readOnly?: boolean;
 }
 
-/** An exact tmux target for a session name: `=name`, or `=name:` when the name has a `.`. tmux 3.7 and later keep a `.`
- *  in a session name and split a target with no `:` at its `.`, so `=a.b` would look up session `a`. A name with a `:`
- *  can't be written as a target at all; only its `$N` id reaches it. */
+/** An exact tmux target for a session name: `=name:`, as the daemon's exactTarget writes it. The `=` stops a prefix
+ *  match; the final `:` stops tmux splitting the name at a `.` (tmux 3.7a and later keep one in a session name), so
+ *  `=a.b` would look up session `a`. A name with a `:` can't be written as a target at all; only its `$N` id reaches it. */
 export function exactSessionTarget(session: string): string {
-  return session.includes(".") ? `=${session}:` : `=${session}`;
+  return `=${session}:`;
 }
 
 /** The daemon supplies server options as data; clients never parse a shell command. */

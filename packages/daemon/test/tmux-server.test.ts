@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { setDaemonTmuxServer, tmuxAttachCommand, tmuxServerArgs, tmuxUnsetWindowSizeCommand } from "../src/adapters/tmux-server.js";
+import { exactTarget, setDaemonTmuxServer, tmuxAttachCommand, tmuxServerArgs, tmuxUnsetWindowSizeCommand } from "../src/adapters/tmux-server.js";
 import { composeView, type ViewMemberInput } from "../src/domain/terminal/view-composer.js";
 
 describe("the daemon's tmux server", () => {
@@ -104,8 +104,15 @@ describe("the daemon's tmux server", () => {
     expect(tmuxAttachCommand("dev-build@starter")).toBe("tmux attach -t dev-build@starter");
   });
 
-  it("ends a dotted session's word with `:`, so tmux 3.7 and later don't split it at the `.`", () => {
-    // tmux 3.7+ keeps a `.` in an adopted session's name, and reads `a.b` as session `a`, pane `b`; `a.b:` is session `a.b`.
+  it("writes an exact session target as `=name:`, and passes ids and window targets through", () => {
+    expect(exactTarget("dev-impl@my-rig")).toBe("=dev-impl@my-rig:");
+    expect(exactTarget("a.b@c")).toBe("=a.b@c:");
+    expect(exactTarget("=lit")).toBe("==lit:");
+    for (const passed of ["$2", "%3", "@1", "dev-impl@my-rig:1", "=dev-impl@my-rig:0.1"]) expect(exactTarget(passed)).toBe(passed);
+  });
+
+  it("ends a dotted session's word with `:`, so tmux 3.7a and later don't split it at the `.`", () => {
+    // tmux 3.7a+ keeps a `.` in an adopted session's name, and reads `a.b` as session `a`, pane `b`; `a.b:` is session `a.b`.
     expect(tmuxAttachCommand("dev.impl@my.rig")).toBe("tmux attach -t dev.impl@my.rig:");
     expect(tmuxAttachCommand("=odd.name")).toBe("tmux attach -t '==odd.name:'");
     // With the `:` after it, a final `;` no longer ends the word, so it needs no escape.

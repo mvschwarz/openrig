@@ -104,16 +104,16 @@ export function validateSessionComponents(
   return errors;
 }
 /**
- * A session name some tmux versions create under a different name. tmux before 3.7 replaces "."
- * with "_" in a session name, so there `dev-impl@demo.v2` runs as `dev-impl@demo_v2` and every
- * later lookup by the recorded name misses it; 3.7 and later keep the ".". Launch preflight refuses
- * these on every version; parsing and validation above still accept "." (existing records, attach
- * and restore are unchanged).
+ * A session name some tmux versions can't create as written. tmux 3.6 and earlier replace "." with
+ * "_" in a session name, so there `dev-impl@demo.v2` runs as `dev-impl@demo_v2` and every later
+ * lookup by the recorded name misses it; tmux 3.7 refuses the name; 3.7a and later keep it. Launch
+ * preflight refuses these on every version; parsing and validation above still accept "." (existing
+ * records, attach and restore are unchanged).
  * Returns null for a name without ".", or an error naming the session older tmux would create.
  */
 export function tmuxRenamedSessionError(sessionName: string): string | null {
   if (!sessionName.includes(".")) return null;
-  return `session name "${sessionName}" contains ".", and tmux before 3.7 creates it as "${sessionName.replace(/\./g, "_")}", so OpenRig could not reach the seat there; use a rig name without dots`;
+  return `session name "${sessionName}" contains ".": tmux 3.6 and earlier create it as "${sessionName.replace(/\./g, "_")}" and tmux 3.7 refuses it, so OpenRig could not reach the seat there; use a rig name without dots`;
 }
 
 // Single-letter format aliases tmux 3.6a replaces after "#" (format.c format_upper and format_lower).
@@ -151,9 +151,9 @@ function tmuxFormatChange(name: string): string | null {
  * reused unless something on the restore, send or capture path changes it or can't find it:
  * - tmux 3.6a refuses an empty name, turns ":" and "." into "_", escapes control characters, "\" and invalid UTF-8
  *   (session.c session_check_name), and changes some "#" sequences in a new session's name (tmuxFormatChange).
- * - OpenRig addresses a session as "=name" (exactTarget, probeSession and listPanes in adapters/tmux.ts), and tmux strips
- *   the "=" and then reads a leading "$" as a session id (cmd-find.c). A name shaped like an id ("%3", "@1") is passed
- *   through as that id. A leading "%", "@" or "=" is otherwise found as written.
+ * - OpenRig addresses a session as "=name:" (exactTarget in adapters/tmux-server.ts, probeSession and listPanes in
+ *   adapters/tmux.ts), and tmux strips the "=" and then reads a leading "$" as a session id (cmd-find.c). A name shaped
+ *   like an id ("%3", "@1") is passed through as that id. A leading "%", "@" or "=" is otherwise found as written.
  * - A name with two or more "@" is read as already carrying a host (`rig send`'s origin, run-on-host originFor), and
  *   `rig send --to` splits on "," and trims each part.
  */
@@ -163,7 +163,7 @@ export function boundSessionNameProblem(sessionName: string): string | null {
   if (sessionName.split("@").length >= 3) return 'it contains more than one "@", so OpenRig reads its last part as a host';
   if (sessionName.includes(",")) return 'it contains ",", which `rig send --to` reads as a list separator';
   const renamed = [":", "."].find((ch) => sessionName.includes(ch));
-  if (renamed) return `tmux turns "${renamed}" into "_" in a session name`;
+  if (renamed) return `tmux 3.6 and earlier turn "${renamed}" into "_" in a session name, and tmux 3.7 refuses it`;
   // Control characters, and unpaired surrogates (which aren't valid UTF-8): iterating by code point leaves a lone
   // surrogate as its own value in 0xd800-0xdfff.
   const escaped = [...sessionName].some((ch) => {

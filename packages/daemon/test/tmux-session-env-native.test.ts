@@ -76,18 +76,28 @@ describe.skipIf(process.platform === "win32")("native tmux session launch enviro
 
     it(`${mode}: a dotted session name reaches that session, never the one its first part names`, async () => {
       await withServer(mode, async (adapter, _home, tmux) => {
-        // tmux 3.7 and later keep the "." (an adopted session can carry one); earlier versions create "a_b@c". On every
-        // version, a target written `=a.b@c` is split at the "." and acts on session "a".
+        // tmux 3.7a and later keep the "." (an adopted session can carry one), 3.7 refuses it, and earlier versions create
+        // "a_b@c". On every version, a target written `=a.b@c` is split at the "." and acts on session "a".
         await tmux(["new-session", "-d", "-s", "a", "sleep 60"]);
-        const created = (await tmux(["new-session", "-d", "-P", "-F", "#{session_name}", "-s", "a.b@c", "sleep 60"])).trim();
+        const created = await tmux(["new-session", "-d", "-P", "-F", "#{session_name}", "-s", "a.b@c", "sleep 60"])
+          .then((out) => out.trim(), (error: unknown) => {
+            // Only tmux 3.7's refusal of the name means "not created"; any other setup failure stays a failure.
+            if (String((error as { stderr?: unknown }).stderr ?? error).includes("invalid session name")) return null;
+            throw error;
+          });
+        const kept = created === "a.b@c";
         const write = adapter.setSessionEnv("a.b@c", "OPENRIG_DOT_FIXTURE", "dotted");
-        if (created === "a.b@c") {
+        if (kept) {
           await write;
           expect(await adapter.getSessionEnv("a.b@c", "OPENRIG_DOT_FIXTURE")).toBe("dotted");
         } else {
           await write.catch(() => {});
         }
         expect(await adapter.getSessionEnv("a", "OPENRIG_DOT_FIXTURE")).toBeUndefined();
+        // The presence probe answers for the dotted session itself: present where tmux kept the name, absent elsewhere.
+        expect((await adapter.probeSession("a.b@c")).state).toBe(kept ? "present" : "absent");
+        // A plain name's server start time is read through the same exact target.
+        expect(await adapter.serverStartTime("a")).toBeGreaterThan(0);
       });
     });
 

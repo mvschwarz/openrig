@@ -8514,7 +8514,7 @@ describe("RestoreOrchestrator", () => {
     });
 
     it.each([
-      ["c42a.lead", 'tmux turns "." into "_" in a session name'],
+      ["c42a.lead", 'tmux 3.6 and earlier turn "." into "_" in a session name, and tmux 3.7 refuses it'],
       ["c42a#Slead", 'tmux replaces "#S" with a value in a new session\'s name'],
       ["c42a#{x}", 'tmux expands "#{…}" in a new session\'s name'],
       ["c42a##lead", 'tmux reads "##" as "#" in a new session\'s name'],
