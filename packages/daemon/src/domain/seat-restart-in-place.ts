@@ -266,8 +266,7 @@ export class CodexInPlaceRestart {
         pane: report.pane, paneShape: report.paneShape, oldPid: observed.codexPid, oldStartedAt: observed.codexStartedAt,
         codexHome: report.codexHome, reason: input.reason.trim(), operator: input.operator,
       });
-      // From here every exit records a result, including a throw: a started restart with no result would
-      // otherwise refuse every later restart and preview of this seat.
+      // From here every exit attempts to record a result, including a throw.
       const progress: RestartProgress = { stage: "stop", paneHeld: undefined };
       let result: InPlaceRestartReport;
       try {

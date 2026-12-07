@@ -1207,8 +1207,8 @@ as `lastRestart`.
 - `resume_binding_unverified`: no single Claude process in the pane can be tied to the stored conversation.
 - `pane_unverified`, `pane_shape_unknown`: the pane can't be verified, or isn't one of the two shapes.
 - `restart_in_progress`: another restart ran while this request waited, or one is still running in this daemon. A
-  restart that started and never recorded a result, under an earlier daemon or this one, isn't running and doesn't
-  refuse: the plan shows it as `staleRestart` and the restart goes ahead.
+  restart that started and never recorded a result, under an earlier daemon or this one, doesn't refuse when no
+  restart of that seat is running in this daemon: the plan shows it as `staleRestart` and the restart goes ahead.
 - `tmux_probe_failed`: tmux couldn't be asked about the pane, or its remain-on-exit setting couldn't be read.
 - `permission_selection_refused`: the seat's saved permission selection can't be applied to the relaunch.
 - `runtime_adapter_missing`: this daemon has no Claude runtime adapter that can restart in place.

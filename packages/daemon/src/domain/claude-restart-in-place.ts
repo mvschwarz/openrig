@@ -330,7 +330,7 @@ export class ClaudeInPlaceRestart {
         conversationId: report.conversation.requested, fingerprint: report.fingerprint, restartAnyway: input.restartAnyway,
         reason: input.reason.trim(), operator: input.operator, ...fleet,
       });
-      // From here every exit records a result, a throw included: a started restart with no result refuses later ones.
+      // From here every exit attempts to record a result, a throw included.
       const progress: Progress = { stage: "stop", paneHeld: undefined };
       let result: ClaudeRestartReport;
       try {
