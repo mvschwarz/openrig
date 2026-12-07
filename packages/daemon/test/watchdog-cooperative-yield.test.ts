@@ -13,7 +13,7 @@ function harness(ids: string[], onEvaluate: (id: string, scheduler: () => Watchd
   scheduler = new WatchdogScheduler({
     jobsRepo: { listActive: () => jobs, getById: (id: string) => ({ ...jobs.find(j => j.jobId === id)!, state: state.get(id) }) } as never,
     policyEngine: { evaluate: async (job: { jobId: string }) => { evaluated.push(job.jobId); onEvaluate(job.jobId, () => scheduler); },
-      passesOverInvalidSpec: () => false, deliverHeldReminders: async () => {} } as never,
+      invalidSpecPassOver: () => null, deliverHeldReminders: async () => {} } as never,
     setTimer: () => 0 as never, clearTimer: () => {},
   });
   return { scheduler, evaluated, state };
