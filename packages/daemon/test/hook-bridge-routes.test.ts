@@ -183,6 +183,25 @@ describe("the hook bridge's routes (slice 13, #3270 round 1)", () => {
     expect((answer.body.messages as Array<{ outboxId: string }>).map((m) => m.outboxId)).toEqual(["m1"]);
   });
 
+  // #4405: a failed mint leaves the current generation UNKNOWN (null). A waiter whose own generation is registered keeps
+  // polling through it (the 503 an unreadable generation gives on main), and is stopped only by a KNOWN different one.
+  it("an unknown current generation keeps a registered waiter polling: retryable, never 'replaced'", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const armed = await f.post("arm", INSTALL_TOKEN, armBody(f));
+    const body = armBody(f, { armId: armed.body.armId });
+    queueOne(f, "m1");
+    const mark = (unknown: 0 | 1) => f.db.prepare("UPDATE sessions SET occupant_tenure_unknown = ? WHERE node_id = ?").run(unknown, f.seat.id);
+    mark(1);
+    expect(f.sessions.currentOccupantTenure(f.seat.id)).toBeNull();
+    const unknown = await f.post("poll", INSTALL_TOKEN, body);
+    expect(unknown).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(unknown.body.stop).toBeUndefined();
+    expect(f.bridge.queued(f.seat.id).map((r) => r.outboxId)).toEqual(["m1"]);
+    mark(0); // the generation reads again: the same waiter is delivered to
+    expect(await f.post("poll", INSTALL_TOKEN, body)).toMatchObject({ status: 200, body: { action: "deliver" } });
+  });
+
   it("answers the opt-in route's JSON null body as a refusal, not a server error (optional)", async () => {
     const f = fixture();
     const res = await f.post(`seat/${SEAT}`, null, null);

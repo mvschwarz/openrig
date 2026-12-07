@@ -8,6 +8,7 @@ import { resumeMetadataSchema } from "../src/db/migrations/006_resume_metadata.j
 import { nodeSpecFieldsSchema } from "../src/db/migrations/007_node_spec_fields.js";
 import { externalCliAttachmentSchema } from "../src/db/migrations/019_external_cli_attachment.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import { launchFenceVerdict } from "../src/domain/claude-launch-fence.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 
 function setupDb(): Database.Database {
@@ -658,13 +659,29 @@ describe("SessionRegistry — tenure mint failure with the ledger present", () =
     }
   }
 
-  it("a COLUMN probe that errors inserts without the column, as before the mark, and registration continues", () => {
+  it("a COLUMN probe that errors inserts without the column; a failed mint then marks the row, so the generation is unknown", () => {
     registry.registerSession("node-1", "r01-dev1-impl");
     failMints();
     const s = registerWithProbeError("pragma_table_info");
     expect(sessionCount()).toBe(2);
-    // The column exists here, so the row takes its default: the INSERT never named it.
+    // The INSERT never named the column, but it exists here: the failed mint marks the row after the fact (#4405 review).
+    expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(1);
+    expect(registry.currentOccupantTenure("node-1")).toBeNull();
+  });
+
+  it("a COLUMN probe that errors and a SUCCESSFUL mint leave the row unmarked: its own tenure is current", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    const s = registerWithProbeError("pragma_table_info");
     expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(0);
+    expect(registry.currentOccupantTenure("node-1")).toMatchObject({ generationOrdinal: 2 });
+  });
+
+  it("a COLUMN probe that errors and a failed mint on a pre-209 schema still register (the late mark has no column)", () => {
+    db.exec("ALTER TABLE sessions DROP COLUMN occupant_tenure_unknown");
+    registry.registerSession("node-1", "r01-dev1-impl");
+    failMints();
+    expect(() => registerWithProbeError("pragma_table_info")).not.toThrow();
+    expect(sessionCount()).toBe(2);
   });
 
   it("a COLUMN probe that errors on a pre-209 schema still registers (the INSERT names no missing column)", () => {
@@ -682,6 +699,44 @@ describe("SessionRegistry — tenure mint failure with the ledger present", () =
     expect(sessionCount()).toBe(2);
     expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(1);
     expect(registry.currentOccupantTenure("node-1")).toBeNull();
+  });
+
+  // #4405 review (CodeRabbit 12-07 21:19Z): an UNKNOWN generation must not retire the launch fence; only a KNOWN
+  // different generation does. Otherwise a delayed report from the earlier process of the same occupant meets no fence.
+  describe("the launch fence while the generation is unknown", () => {
+    const markNewest = (unknown: 0 | 1) => db.prepare(
+      "UPDATE sessions SET occupant_tenure_unknown = ? WHERE rowid = (SELECT MAX(rowid) FROM sessions WHERE node_id = 'node-1')",
+    ).run(unknown);
+
+    it("is kept while the generation is unknown, so a report still meets the fence", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      const gen = registry.currentOccupantTenure("node-1")!.generationUuid;
+      registry.enterLaunchFence("node-1", gen);
+      expect(registry.launchFence("node-1")).toMatchObject({ state: "pending", generation: gen });
+      markNewest(1);
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+      const kept = registry.launchFence("node-1");
+      expect(kept).toMatchObject({ state: "pending", generation: gen });
+      // With the fence kept, a report is held for retry, not accepted as an unfenced seat's would be.
+      expect(launchFenceVerdict(kept, 4242, { pid: 4242, startedAt: "x" })).toMatchObject({ ok: false, retry: true });
+      expect(launchFenceVerdict(null, 4242, { pid: 4242, startedAt: "x" })).toEqual({ ok: true });
+    });
+
+    it("is retired by a KNOWN different generation", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      registry.enterLaunchFence("node-1", registry.currentOccupantTenure("node-1")!.generationUuid);
+      registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover"); // a new occupant, minted
+      expect(registry.currentOccupantTenure("node-1")!.generationOrdinal).toBe(2);
+      expect(registry.launchFence("node-1")).toBeNull();
+    });
+
+    it("is kept for the matching known generation (the normal process check applies)", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      const gen = registry.currentOccupantTenure("node-1")!.generationUuid;
+      registry.enterLaunchFence("node-1", gen);
+      markNewest(1); markNewest(0);
+      expect(registry.launchFence("node-1")).toMatchObject({ state: "pending", generation: gen });
+    });
   });
 
   describe("the newest mark is chosen by insertion order (rowid), not the clock or the id", () => {

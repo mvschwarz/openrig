@@ -357,7 +357,7 @@ export class SessionRegistry {
       )
       .run(id, nodeId, sessionName, nodeId);
     this.recordLaunchedCwd(id, opts?.launchedCwd);
-    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration, id, mark.marked); // atom-B: mint this occupant generation
+    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration, id, mark); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
     return this.rowToSession(
       this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as SessionRow
@@ -386,7 +386,7 @@ export class SessionRegistry {
         `INSERT INTO sessions (id, node_id, session_name, status, origin, startup_status, restore_policy${mark.column}) VALUES (?, ?, ?, 'running', 'claimed', 'ready', COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible')${mark.value})`
       )
       .run(id, nodeId, sessionName, nodeId);
-    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration, id, mark.marked); // atom-B: mint this occupant generation
+    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration, id, mark); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
     try { new ActivityGrantStore(this.db).reconcileBinding(nodeId); }
     catch { /* Optional run attribution must not fail an already registered claimed session. */ }
@@ -422,7 +422,7 @@ export class SessionRegistry {
     kind: OccupantKind,
     reservedGeneration: string | null | undefined,
     sessionId: string,
-    marked: boolean,
+    mark: { marked: boolean; probeErrored: boolean },
   ): void {
     let known = false;
     try {
@@ -441,9 +441,16 @@ export class SessionRegistry {
         );
       }
     }
-    if (known && marked) {
+    if (known && mark.marked) {
       try { this.db.prepare("UPDATE sessions SET occupant_tenure_unknown = 0 WHERE id = ?").run(sessionId); }
       catch { /* The mark stays: the generation reads as unknown until a later registration mints. */ }
+    }
+    if (!known && mark.probeErrored) {
+      // The column probe errored, so the row was inserted without naming the mark. Where the column does exist, that left
+      // the default 0, and the ledger's newest tenure (the PREVIOUS occupant's) would read as current. Mark it now, on
+      // the failure path only. On a pre-209 schema this write fails for the missing column, and there is no mark to set.
+      try { this.db.prepare("UPDATE sessions SET occupant_tenure_unknown = 1 WHERE id = ?").run(sessionId); }
+      catch { /* no column (pre-209), or an unwritable row: registration still succeeds */ }
     }
   }
   private static tenureMintWarned = false;
@@ -452,14 +459,16 @@ export class SessionRegistry {
    *  confirmed it: a probe that finds no column (pre-209), or that errors, inserts without it, as before the mark
    *  existed, so a schema that can't be read never stops registration. With the column confirmed, a ledger probe
    *  that finds no ledger (pre-060) has no tenure to mistake and keeps the default 0; one that errors inserts marked.
-   *  Either way registration makes no second write for the mark. */
-  private initialTenureMark(): { column: string; value: string; marked: boolean } {
-    const MARKED = { column: ", occupant_tenure_unknown", value: ", 1", marked: true };
-    const UNMARKED = { column: "", value: "", marked: false };
+   *  A successful mint makes no second write for the mark. When the column probe errored and the mint then fails, the
+   *  row is marked after the fact (best effort; see mintOccupantTenureBestEffort), so a migrated schema still reads the
+   *  generation as unknown rather than the previous occupant's. */
+  private initialTenureMark(): { column: string; value: string; marked: boolean; probeErrored: boolean } {
+    const MARKED = { column: ", occupant_tenure_unknown", value: ", 1", marked: true, probeErrored: false };
+    const UNMARKED = { column: "", value: "", marked: false, probeErrored: false };
     let hasColumn: boolean;
     try {
       hasColumn = Boolean(this.db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'occupant_tenure_unknown'").get());
-    } catch { return UNMARKED; }
+    } catch { return { ...UNMARKED, probeErrored: true }; }
     if (!hasColumn) return UNMARKED;
     let hasLedger: boolean;
     try {
@@ -942,14 +951,18 @@ export class SessionRegistry {
   }
 
   /** #3766: the seat's launch fence, when it applies: set, and set for the seat's current occupant generation (a new
-   *  occupant retires it; the generation check already refuses the old one's waiters and hooks). Null for an unfenced
-   *  seat, whose paths are unchanged. */
+   *  occupant retires it; the generation check already refuses the old one's waiters and hooks). While the current
+   *  generation is unknown the fence is kept: only a known mismatch retires it. Null for an unfenced seat, whose paths
+   *  are unchanged. */
   launchFence(nodeId: string): ClaudeLaunchFence | null {
     if (!this.hasLaunchFence()) return null;
     const row = this.db.prepare("SELECT launch_fence, launch_fence_generation FROM seat_hook_bridge WHERE node_id = ?")
       .get(nodeId) as { launch_fence: string | null; launch_fence_generation: string | null } | undefined;
     if (row?.launch_fence !== "pending" && row?.launch_fence !== "required") return null;
-    if ((this.currentOccupantTenure(nodeId)?.generationUuid ?? null) !== row.launch_fence_generation) return null;
+    // Only a KNOWN different generation retires the fence. An unknown one (null: a failed mint, or a mark that can't be
+    // read) keeps it, so a delayed report from the earlier process of the same occupant still meets the process check.
+    const current = this.currentOccupantTenure(nodeId)?.generationUuid ?? null;
+    if (current !== null && current !== row.launch_fence_generation) return null;
     const latest = this.db.prepare("SELECT resume_launch_process FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
       .get(nodeId) as { resume_launch_process: string | null } | undefined;
     const process = launchedProcess(latest?.resume_launch_process);
