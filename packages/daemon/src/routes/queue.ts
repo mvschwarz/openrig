@@ -62,6 +62,7 @@ import { HUMAN_ALERT_TAG } from "../domain/gateway/human-registry.js";
 import type { HumanQuestion } from "../domain/human-questions.js";
 import { sharedChannelFor } from "../domain/gateway/participants.js";
 import { queryLimit, SQL_LIMIT_BOUND } from "./query-limit.js";
+import { listCommitTransitions } from "../domain/queue-commit-transitions.js";
 import { feedPerspective } from "../domain/feed-perspective.js";
 import { waitForQueueItem } from "../domain/queue-read-wait.js";
 import { destinationReachability, waitForInboxWork } from "../domain/queue-inbox-wait.js";
@@ -2678,6 +2679,17 @@ export function queueRoutes(): Hono {
     const rows = window.filter((row) => inView(row.destinationSession));
     return c.json({ items: rows.slice(0, raw), limit: raw, truncated: rows.length > raw || (perspective !== undefined && window.length > 100),
       ...(perspective ? { perspective } : {}) });
+  });
+
+  app.get("/commit-transitions", (c) => {
+    const { rig, targetRepo, tag, commit, limit: rawLimit } = c.req.query();
+    const limit = rawLimit === undefined ? LIST_DEFAULT_LIMIT : Number(rawLimit);
+    if (!rig || !targetRepo || !tag || !commit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) ||
+        !Number.isInteger(limit) || limit < 1 || limit > 10_000) {
+      return c.json({ error: "invalid_commit_transition_scope",
+        message: "Supply rig, targetRepo, tag, a full commit hash, and an optional limit from 1 to 10000." }, 400);
+    }
+    return c.json(listCommitTransitions(getRepo(c).db, { rig, targetRepo, tag, commit }, limit));
   });
 
   app.get("/list", (c) => {
