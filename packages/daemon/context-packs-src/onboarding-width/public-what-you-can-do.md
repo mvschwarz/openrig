@@ -600,9 +600,9 @@ your context, your compaction and your replacement — and it is the only thing 
   delivery, the row's transitions are the receipt ledger; `undelivered` does not answer whether a
   person received the escalation. **`overdue` and `undelivered` are the two halves of "is anything
   silently stuck", and a rig can be clean on one and rotten on the other.**
-  Since 0.7.31 the stuck-work sweep does its per-task work for at most 200 tasks a pass, oldest first
+  Since 0.7.31 the stuck-work sweep routes findings for at most 200 tasks a pass, oldest first
   (`queue.stuck_sweep_max_rows_per_pass`; 0 means no cap), and reaches the rest in later passes, which
-  take the tasks left over before any others. The cap bounds that work, not the pass's scan; `/healthz`
+  take the tasks left over before any others. The pass still reads every task and records the overdue ones; `/healthz`
   reports a pass that left tasks over as `partial`.
 - **Stall findings go to the work's owner first** (since 0.7.27). A stall finding on claimed work
   goes to its owner; if the owner doesn't answer within 30 minutes (or twice
@@ -1276,8 +1276,8 @@ not have to tear one down to change it, and you rarely have to start from nothin
 - **`rig add`** / **`rig expand`** — graft one more member, or a whole new pod, onto a rig that is
   already running. `rig add`, `rig grow` and `rig remove` take the rig's name or ID; a name two active rigs share is refused
   with `rig_ambiguous` and the candidates. `rig grow --new-pod` and `rig expand` are one ingress; choose by input shape.
-  Since 0.7.31 a Claude seat added to a rig with an assigned Claude account starts on that account, unless
-  the member names its own `claude_token` or an absolute `CLAUDE_CONFIG_DIR` (see `rig provider assign`).
+  Since 0.7.31 a Claude seat added to a rig with an assigned Claude account starts on that account (if it
+  hasn't been removed with `rig provider account remove`), unless the member names its own `claude_token` or an absolute `CLAUDE_CONFIG_DIR` (see `rig provider assign`).
 - **`rig edge add <rig> <from> <to> --kind <kind>`** / **`rig edge remove <rig> <edge-id>`** —
   change one edge on a running rig, such as a replaced seat's, instead of taking the rig down.
   `--plan` shows the change without writing, and a `delegates_to` change says when it moves who
