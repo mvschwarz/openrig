@@ -1228,7 +1228,24 @@ export function queueRoutes(): Hono {
    * path.
    */
   function priorSelfForwardSuccessor(c: { get: (key: string) => unknown }, qitemId: string, toSession: string, hostId: string): boolean {
-    return Boolean(getRepo(c).getById(deriveCrossHostSuccessorId(qitemId, toSession, hostId)));
+    return Boolean(getRepo(c).getById(deriveCrossHostSuccessorId(qitemId, toSession, hostId)))
+      || keptSelfDelivery(c, qitemId, toSession, hostId);
+  }
+  /**
+   * A delivery to this destination that the source keeps a record of, such as one made through a registry entry of another
+   * name that points here (#4419). Its successor id derives from that entry's name, so the lookup above misses it. The
+   * cross-host choreography compares the record with this daemon's own identity: it answers from a record of this receiver,
+   * and sends again for one it can't compare, keeping the source's changed state either way. The fresh local path would make
+   * a second successor and close that source. A record of another verified receiver is not this daemon's delivery: the
+   * handoff stays local.
+   */
+  function keptSelfDelivery(c: { get: (key: string) => unknown }, qitemId: string, toSession: string, hostId: string): boolean {
+    const source = getRepo(c).getById(qitemId);
+    const own = hostResolver(c)(hostId)?.receiver;
+    if (!source || !own) return false;
+    const verified = (receiver: string) => receiver.startsWith("self:") || receiver.startsWith("selfhash:");
+    return getRepo(c).keptHandoffRecords(source)
+      .some((r) => sameKeptDestination(r.toSession, toSession) && (r.receiver === own || !verified(r.receiver ?? "")));
   }
   function createSuccessorInProcess(c: { get: (key: string) => unknown; json: (body: unknown, status?: number) => Response }) {
     return async (forwardBody: Record<string, unknown>): Promise<{ ok: true; payload: unknown } | { ok: false; response: Response }> => {

@@ -568,7 +568,8 @@ describe("self-addressed handoff retried after a pre-upgrade self-forward", () =
   beforeEach(() => setSelfHostId("self"));
   afterEach(() => setSelfHostId(null));
 
-  function fullHarness() {
+  // `registry` replaces the self entry; `loopback` sends a forward to this same app, as a registry alias of this daemon does.
+  function fullHarness(opts: { registry?: HostRegistry; loopback?: boolean } = {}) {
     const db = createAllMigrationsTestDb();
     const bus = new EventBus(db);
     const sends: string[] = [];
@@ -589,8 +590,10 @@ describe("self-addressed handoff retried after a pre-upgrade self-forward", () =
         findRigsByName: (name: string) => (name === "rig" ? [{ id: "rig-id" }] : []),
         getRigWorkspace: () => ({ repos: workspaceRepos.map((name) => ({ name })) }),
       });
-      set("hostRegistryLoader", () => ({ ok: true, registry: SELF_REGISTRY }));
-      set("remoteFetchImpl", (async () => { throw new Error("a self-addressed write must not forward"); }) as typeof fetch);
+      set("hostRegistryLoader", () => ({ ok: true, registry: opts.registry ?? SELF_REGISTRY }));
+      set("remoteFetchImpl", (opts.loopback
+        ? async (url: string | URL | Request, init?: RequestInit) => app.request(new URL(String(url)).pathname, init)
+        : async () => { throw new Error("a self-addressed write must not forward"); }) as typeof fetch);
       await next();
     });
     app.route("/api/queue", queueRoutes());
@@ -663,6 +666,78 @@ describe("self-addressed handoff retried after a pre-upgrade self-forward", () =
       expect(res.status).toBe(409);
       expect(h.repo.keptHandoffRecords(h.repo.getById("source")!)).toEqual([expect.objectContaining({ hostId: "self", receiver: "self:self" })]);
     } finally { h.db.close(); }
+  });
+
+  // A handoff through `alias`, a registry entry that points at this daemon, whose receiving create commits before another seat
+  // cancels the source: the forward's answer finds the source canceled, so the source keeps that state and a record.
+  async function aliasDeliveredThenCanceled(verb: string, alias: HostRegistry["hosts"][number]) {
+    const h = fullHarness({ registry: { hosts: [...SELF_REGISTRY.hosts, alias] }, loopback: true });
+    await h.repo.create({ qitemId: "source", sourceSession: "lead@rig", destinationSession: "worker@rig", body: "retained work", nudge: false });
+    const aliasSuccessor = deriveCrossHostSuccessorId("source", "next@rig", alias.id);
+    const create = h.repo.create.bind(h.repo);
+    h.repo.create = (async (...args: Parameters<typeof create>) => {
+      const made = await create(...args);
+      if (made.qitemId === aliasSuccessor) h.repo.update({ qitemId: "source", actorSession: "other@rig", state: "canceled", transitionNote: "set to canceled" });
+      return made;
+    }) as typeof h.repo.create;
+    expect((await post(h.app, `/api/queue/source/${verb}`, { fromSession: "worker@rig", toSession: "next@rig", hostId: alias.id, nudge: true })).status).toBe(409);
+    expect(h.repo.getById("source")!.state).toBe("canceled");
+    return { h, aliasSuccessor };
+  }
+  const selfRetry = (h: ReturnType<typeof fullHarness>, verb: string, toSession = "next@rig") =>
+    post(h.app, `/api/queue/source/${verb}`, { fromSession: "worker@rig", toSession, hostId: "self", nudge: true });
+
+  it.each(verbs)("%s: a retry by this daemon's own id answers from the record an alias of this daemon delivered, and keeps the cancel", async (verb) => {
+    // "mirror" declares this daemon's id, so its delivery is recorded under self:self.
+    const { h, aliasSuccessor } = await aliasDeliveredThenCanceled(verb, { id: "mirror", hostId: "self", transport: "http", url: "http://self.invalid" });
+    try {
+      expect(h.repo.keptHandoffRecords(h.repo.getById("source")!)).toEqual([expect.objectContaining({ hostId: "mirror", successorId: aliasSuccessor, receiver: "self:self" })]);
+      expect(h.rows()).toBe(2);
+      const res = await selfRetry(h, verb);
+      expect(res.status).toBe(409);
+      const out = (await res.json()) as { error: string; successor: string; message: string };
+      expect(out).toMatchObject({ error: "cross_host_handoff_partial", successor: aliasSuccessor });
+      expect(out.message).toContain("Nothing was sent again");
+      expect(h.repo.getById("source")!.state).toBe("canceled");
+      expect(h.rows()).toBe(2);
+    } finally { h.db.close(); }
+  });
+
+  it.each(verbs)("%s: a retry by this daemon's own id after an alias with no declared id delivered is sent again and keeps the cancel", async (verb) => {
+    // With no declared or learned id, the alias's record holds only an endpoint label: nothing to compare with this daemon's id.
+    const { h, aliasSuccessor } = await aliasDeliveredThenCanceled(verb, { id: "mirror", transport: "http", url: "http://self.invalid" });
+    try {
+      expect(h.repo.keptHandoffRecords(h.repo.getById("source")!)).toEqual([expect.objectContaining({ hostId: "mirror", receiver: expect.stringMatching(/^entry:/) })]);
+      const res = await selfRetry(h, verb);
+      expect(res.status).toBe(409);
+      const out = (await res.json()) as { error: string; successor: string; advisories: Array<{ code: string }> };
+      expect(out).toMatchObject({ error: "cross_host_handoff_partial", successor: deriveCrossHostSuccessorId("source", "next@rig", "self") });
+      expect(out.advisories.map((a) => a.code)).toContain("earlier_handoff_not_completed");
+      expect(h.repo.getById("source")!.state).toBe("canceled");
+      expect(h.repo.keptHandoffRecords(h.repo.getById("source")!).map((r) => r.successorId))
+        .toEqual([aliasSuccessor, deriveCrossHostSuccessorId("source", "next@rig", "self")]);
+      expect(h.rows()).toBe(3);
+    } finally { h.db.close(); }
+  });
+
+  // Controls: a record of another verified receiver, or of another seat, isn't this daemon's delivery to that seat, so a
+  // handoff by this daemon's own id stays the ordinary local one: one transaction, a successor linked to the source.
+  it.each(verbs)("%s: after another verified receiver's delivery, or for another seat, a handoff by this daemon's own id stays local", async (verb, terminalState) => {
+    for (const [alias, toSession] of [
+      [{ id: "remote", hostId: "host-remote", transport: "http", url: "http://self.invalid" }, "next@rig"],
+      [{ id: "mirror", hostId: "self", transport: "http", url: "http://self.invalid" }, "other@rig"],
+    ] as const) {
+      const { h } = await aliasDeliveredThenCanceled(verb, alias);
+      try {
+        const res = await selfRetry(h, verb, toSession);
+        expect(res.status).toBe(201);
+        const out = (await res.json()) as { closed: { state: string; closureTarget: string }; created: { qitemId: string; handedOffFrom: string | null; destinationSession: string } };
+        expect(out.created).toMatchObject({ handedOffFrom: "source", destinationSession: toSession });
+        expect(out.created.qitemId).not.toBe(deriveCrossHostSuccessorId("source", toSession, "self"));
+        // The local close names the destination seat; a cross-host close would name the successor at a host.
+        expect(out.closed).toMatchObject({ state: terminalState, closureTarget: toSession });
+      } finally { h.db.close(); }
+    }
   });
 
   it.each(verbs)("%s: a completed self-forward converges, including under the pre-convention close key", async (verb) => {
