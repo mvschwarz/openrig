@@ -3,7 +3,7 @@
 // the meantime share its one wake. QueueRepository applies it; this module only reads and records the setting.
 import type Database from "better-sqlite3";
 
-/** Under the 30 s that `rig queue create/handoff --verify` waits for a wake's receipt, so a verified create to an idle
+/** Under the 30 s that `rig queue create --verify` waits for a wake's receipt, so a verified create to an idle
  *  seat with a window still sees its wake land. */
 export const WAKE_WINDOW_MAX_SECONDS = 20;
 /** The most rows one window holds; the next routine row opens a new window, so a large burst is several wakes of a

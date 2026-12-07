@@ -475,7 +475,8 @@ rig seat wake-window dev-impl@my-rig
 rig seat set-wake-window dev-impl@my-rig --seconds 0
 ```
 
-The reason is optional; who made the change and when are always recorded.
+The reason is optional. The time of the change is always recorded, and so is who made it: the seat that sent the
+request, or `unattributed (no seat identity)` when the request carries no seat identity.
 
 - The seat's activity decides whether a window opens. When a routine queue row that an agent creates or hands off
   (`rig queue create`, `rig queue handoff`) arrives for a seat with a window set and no window is open, and the seat is
@@ -486,8 +487,9 @@ The reason is optional; who made the change and when are always recorded.
   in it never extends it. After the cap, the next row is treated as the first again and opens another window only if
   the seat is idle.
 - Rows are recorded at once. Only the wake waits; `rig queue` shows a waiting row as pending, with no wake result yet.
-  `rig queue create --verify` and `rig queue handoff --verify` wait up to 30 seconds for the wake's receipt, which is
-  why the window is at most 20 seconds: a verified row to a seat with a window still reports its wake.
+  `rig queue create --verify` waits up to 30 seconds for the wake's receipt, which is why the window is at most 20
+  seconds: the window's wake can land within that wait. It can still return without a wake result, when the row is
+  claimed before its wake or the 30 seconds run out.
 - Turning the window off (`--seconds 0`) stops new rows from joining at once; a window already open still closes at its
   time. If the seat is relaunched or handed over while a window is open, the new occupant's rows are woken apart from
   the previous occupant's when the window closes: a wake is only ever shared by rows for the same occupant.

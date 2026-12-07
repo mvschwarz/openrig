@@ -800,13 +800,14 @@ Examples:
     });
   cmd.command("set-wake-window").argument("<seat>")
     .requiredOption("--seconds <n>", "how long the first routine queue wake waits for others to share it, 1 to 20; 0 turns it off")
-    .option("--reason <text>", "optional; who set it and when are always recorded").option("--json").description("Set or turn off a seat's queue wake window (off by default)")
+    .option("--reason <text>", "optional; the time and the requesting seat (or unattributed) are always recorded").option("--json").description("Set or turn off a seat's queue wake window (off by default)")
     .addHelpText("after", `
-Off (the default), each queue row's wake goes as the row arrives. On, when a routine queue row that an agent creates or
-hands off (rig queue create, rig queue handoff) arrives for this seat while it is observed idle at its prompt, its wake
-waits this many seconds; the routine rows that arrive for the seat in
-that time share the one wake (up to 20 rows; the next opens another window), and the wait is never extended. The rows
-themselves are recorded at once, as always. Turned off, the open window takes no more rows and still closes on time.
+Off (the default), each queue row's wake goes as the row arrives. On, the seat's activity decides whether a window
+opens: when a routine queue row that an agent creates or hands off (rig queue create, rig queue handoff) arrives for
+this seat while it is observed idle at its prompt and no window is open, its wake waits this many seconds. Once open,
+the routine rows that arrive for the seat join it until its fixed end or its cap of 20 rows, whatever the seat's
+activity by then, and share the one wake; the wait is never extended. After the cap, the next row opens another window
+only if the seat is idle. The rows themselves are recorded at once, as always. Turned off, the open window takes no more rows and still closes on time.
 
 Urgent and critical rows skip the wait and are woken at once; the open window keeps its other rows. Direct sends,
 explicit notifications, a registered person's rows and answers, OpenRig's own rows and notices, watchdog timers and
