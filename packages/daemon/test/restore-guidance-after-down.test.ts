@@ -837,7 +837,7 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
     expect(result.nodes[0]?.status).toBe("resumed");
     expect(fs.readFileSync(guidanceFile, "utf8")).toContain("Mis notas 📚");
     const notes = result.warnings.filter(w => w.includes("project_doc_max_bytes") || w.includes("effective Codex project guidance"));
-    expect(notes).toEqual(mode === "write" ? [expect.stringContaining(`${guidanceFile} is ${bytes} bytes`)] : []);
+    expect(notes).toEqual(mode === "write" ? [expect.stringContaining(`${result.nodes[0]?.nodeId}: ${guidanceFile} is ${bytes} bytes`)] : []);
   });
 
   it("an older Codex keeps the put-back: the blocks return to AGENTS.md beside the person's text, and the launch carries none", async () => {

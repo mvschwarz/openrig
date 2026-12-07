@@ -7,9 +7,13 @@ const names = z.array(z.string().refine(name => !!name && name !== "." && name !
 const settingsSchema = z.object({
   project_doc_max_bytes: z.number().int().nonnegative().optional(),
   project_doc_fallback_filenames: names.optional(),
-  project_root_markers: names.optional(),
 });
-const configReadSchema = z.object({ config: settingsSchema });
+const layerSchema = z.object({
+  name: z.object({ type: z.string() }),
+  disabledReason: z.string().nullish(),
+  config: z.object({ project_root_markers: z.unknown() }).optional(),
+});
+const configReadSchema = z.object({ config: settingsSchema, layers: z.array(layerSchema).nullish() });
 type Settings = { limit: number; fallbacks: string[]; rootMarkers: string[] };
 export type CodexGuidanceSettings = { settings: Settings } | { reason: string };
 export interface CodexGuidanceObservation {
@@ -20,11 +24,15 @@ export interface CodexGuidanceObservation {
 export function codexGuidanceSettings(configRead: unknown): CodexGuidanceSettings {
   const parsed = configReadSchema.safeParse(configRead);
   if (!parsed.success) return { reason: "Codex did not report usable project instruction settings" };
-  const config = parsed.data.config;
+  const { config, layers } = parsed.data;
+  // The app server reports highest precedence first. Codex discovery skips project and disabled layers.
+  const layer = layers?.find(entry => entry.name.type !== "project" && entry.disabledReason == null
+    && entry.config?.project_root_markers !== undefined);
+  const markers = names.safeParse(layer?.config?.project_root_markers);
   return { settings: {
     limit: config.project_doc_max_bytes ?? DEFAULT_PROJECT_DOC_BYTES,
     fallbacks: config.project_doc_fallback_filenames ?? [],
-    rootMarkers: config.project_root_markers ?? [".git"],
+    rootMarkers: markers.success ? markers.data : [".git"],
   } };
 }
 

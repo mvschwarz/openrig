@@ -610,8 +610,9 @@ describe("StartupOrchestrator", () => {
         path: nodePath.basename(absolutePath), absolutePath, ownerRoot: nodePath.dirname(absolutePath),
         deliveryHint: "guidance_merge" as const, required: true, appliesOn: ["restore" as const],
       }));
+      const seed = seedSession();
       const result = await createOrchestrator({ readinessSettings, readFile: f => nodeFs.readFileSync(f, "utf8") })
-        .startNode(makeInput(seedSession(), { adapter, isRestore: true, binding: { ...makeBinding(), cwd }, resolvedStartupFiles: files }));
+        .startNode(makeInput(seed, { adapter, isRestore: true, binding: { ...makeBinding(), cwd }, resolvedStartupFiles: files }));
       expect(result.ok).toBe(true);
       expect(adapter.deliverStartup).toHaveBeenCalledTimes(2);
       expect(adapter.launchHarness).toHaveBeenCalledOnce();
@@ -619,7 +620,7 @@ describe("StartupOrchestrator", () => {
       const file = nodePath.join(cwd, "AGENTS.md");
       expect(nodeFs.readFileSync(file, "utf8")).toContain("Use the team checklist.");
       expect(result.warnings?.filter(note => note.includes("project_doc_max_bytes"))).toEqual([
-        expect.stringContaining(`${file} is ${nodeFs.statSync(file).size} bytes.`),
+        expect.stringContaining(`${seed.nodeId}: ${file} is ${nodeFs.statSync(file).size} bytes.`),
       ]);
     } finally {
       read.mockRestore();

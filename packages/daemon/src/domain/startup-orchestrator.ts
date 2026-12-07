@@ -364,7 +364,7 @@ export class StartupOrchestrator {
     if (guidance) input = { ...input, binding: { ...input.binding, codexGuidance: guidance } };
     const result = await this.startNodeWithWarnings(input, warnings);
     const guidanceWarning = guidance && codexGuidanceWarning(guidance);
-    if (guidanceWarning) warnings.push(guidanceWarning);
+    if (guidanceWarning) warnings.push(`${input.nodeId}: ${guidanceWarning}`);
     return { ...result, ...(warnings.length ? { warnings: [...new Set(warnings)] } : {}) };
   }
 

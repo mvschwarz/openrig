@@ -748,7 +748,7 @@ export class SeatHandoverService {
     // starts), then the launch's own, such as an unreadable environment marker's. A failure from here on reports them
     // as a success does.
     const guidanceBudgetNote = codexGuidanceWarning(codexGuidance);
-    const raisedWarnings = [...(guidanceBudgetNote ? [guidanceBudgetNote] : []), ...coreCopyNotes, ...(launch.warnings ?? [])];
+    const raisedWarnings = [...(guidanceBudgetNote ? [`${node.id}: ${guidanceBudgetNote}`] : []), ...coreCopyNotes, ...(launch.warnings ?? [])];
     if (!launch.ok) {
       // #3253: a respawn that went on without the seat's limit says so in the failure too.
       const limitsFailure = launch.processLimits ? { processLimits: launch.processLimits } : {};

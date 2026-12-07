@@ -3274,7 +3274,7 @@ const { createInterface } = require('node:readline');
 const { appendFileSync } = require('node:fs');
 createInterface({ input: process.stdin }).on('line', line => {
   const request = JSON.parse(line);
-  appendFileSync(${JSON.stringify(received)}, request.method + '\\n');
+  appendFileSync(${JSON.stringify(received)}, JSON.stringify(request) + '\\n');
   if (request.method === 'initialize') return console.log(JSON.stringify({ id: request.id, result: {} }));
   if (request.method !== 'config/read') return;
   console.log(JSON.stringify(${fails ? "{ id: request.id, error: { code: -32603 } }"
@@ -3283,7 +3283,9 @@ createInterface({ input: process.stdin }).on('line', line => {
 `, { mode: 0o700 });
       const codexGuidance: CodexGuidanceObservation = { written: { path: nodePath.join(root, "AGENTS.md"), bytes: 40_000 } };
       const sendText = vi.fn(async () => {
-        expect(fs.readFileSync(received, "utf8")).toBe("initialize\ninitialized\nconfig/read\n");
+        const requests = fs.readFileSync(received, "utf8").trim().split("\n").map(line => JSON.parse(line));
+        expect(requests.map(request => request.method)).toEqual(["initialize", "initialized", "config/read"]);
+        expect(requests[2]?.params).toEqual({ includeLayers: true, cwd: root });
         return { ok: true as const };
       });
       const tmux = mockTmux({ sendText });

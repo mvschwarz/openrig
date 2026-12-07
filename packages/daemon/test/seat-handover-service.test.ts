@@ -237,7 +237,7 @@ describe("SeatHandoverService", () => {
       });
       const handover = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "replace occupant", source });
       expect(handover).toMatchObject({ ok: true, result: { warnings: expect.arrayContaining([
-        expect.stringContaining(`${agents} is ${fs.statSync(agents).size} bytes`),
+        expect.stringContaining(`${node.id}: ${agents} is ${fs.statSync(agents).size} bytes`),
       ]) } });
       expect(atLaunch).toContain("Team culture.");
     } finally { fs.rmSync(root, { recursive: true, force: true }); }

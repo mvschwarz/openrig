@@ -219,7 +219,7 @@ function converse(child: ReturnType<typeof spawn>, cwd: string, deadlineMs: numb
         if (message.error !== undefined) return finish(unread(`codex app-server returned an error for request ${message.id}`));
         if (message.id === 1) {
           send({ method: "initialized", params: {} });
-          send({ id: 2, method: "config/read", params: { includeLayers: !configurationOnly, cwd } });
+          send({ id: 2, method: "config/read", params: { includeLayers: true, cwd } });
           if (!configurationOnly) send({ id: 3, method: "configRequirements/read", params: {} });
           continue;
         }

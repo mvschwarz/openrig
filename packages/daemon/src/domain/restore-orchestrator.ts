@@ -1488,7 +1488,7 @@ export class RestoreOrchestrator {
     args[4] = { ...args[4], codexGuidance: guidance };
     const result = await this.restoreNodeCore(...args);
     const budgetWarning = codexGuidanceWarning(guidance);
-    if (budgetWarning) args[5]?.push(budgetWarning);
+    if (budgetWarning) args[5]?.push(`${result.nodeId}: ${budgetWarning}`);
     if (this.armContinuity && CONTINUITY_ARMED_STATUSES.has(result.status)) {
       try {
         const problem = await this.armContinuity(args[1], result.nodeId);

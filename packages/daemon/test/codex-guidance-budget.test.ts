@@ -15,8 +15,8 @@ describe("a Codex launch's project guidance budget", () => {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, text);
   }
-  function configuration(config: Record<string, unknown>): void {
-    observation.configuration = codexGuidanceSettings({ config });
+  function configuration(config: Record<string, unknown>, layers?: unknown[]): void {
+    observation.configuration = codexGuidanceSettings({ config, layers });
   }
 
   beforeEach(() => {
@@ -60,16 +60,53 @@ describe("a Codex launch's project guidance budget", () => {
     write(fallback, "x".repeat(12));
     write(join(project, "OTHER_GUIDE.md"), "ignored");
     configuration({ project_doc_max_bytes: 26, project_root_markers: [".project-root"],
-      project_doc_fallback_filenames: ["TEAM_GUIDE.md", "OTHER_GUIDE.md"] });
+      project_doc_fallback_filenames: ["TEAM_GUIDE.md", "OTHER_GUIDE.md"] }, [
+      { name: { type: "user" }, config: { project_root_markers: [".project-root"] } },
+    ]);
     const warning = codexGuidanceWarning(observation);
     expect(warning).toContain("14 bytes left");
     expect(warning).toContain(fallback);
     expect(warning).not.toContain("OTHER_GUIDE.md");
   });
 
+  it("uses the account root markers when the trusted project overrides them in the effective config", () => {
+    write(join(project, ".git"), "gitdir: /fixture");
+    const parent = join(project, "AGENTS.md");
+    write(parent, "a".repeat(700));
+    write(target, "b".repeat(400));
+    recordCodexGuidanceWrite(observation, target, 400);
+    configuration({ project_doc_max_bytes: 1000, project_root_markers: [] }, [
+      { name: { type: "project" }, config: { project_root_markers: [] } },
+      { name: { type: "user" }, config: { project_root_markers: [".git"] } },
+    ]);
+    expect(codexGuidanceWarning(observation)).toEqual(expect.stringContaining("300 bytes left"));
+    expect(codexGuidanceWarning(observation)).toContain(parent);
+  });
+
+  it("preserves the highest enabled non-project markers, even an empty list", () => {
+    write(join(project, ".git"), "gitdir: /fixture");
+    write(join(project, "AGENTS.md"), "a".repeat(20));
+    configuration({ project_doc_max_bytes: 24, project_root_markers: [".git"] }, [
+      { name: { type: "legacyManagedConfigTomlFromFile" }, disabledReason: "disabled", config: { project_root_markers: [".git"] } },
+      { name: { type: "sessionFlags" }, config: { project_root_markers: [] } },
+      { name: { type: "project" }, config: { project_root_markers: [".git"] } },
+      { name: { type: "user" }, config: { project_root_markers: [".git"] } },
+    ]);
+    expect(codexGuidanceWarning(observation)).toBeUndefined();
+  });
+
+  it("keeps the configured budget and default discovery when merged markers are null", () => {
+    write(join(project, ".git"), "gitdir: /fixture");
+    write(join(project, "AGENTS.md"), "a".repeat(12));
+    configuration({ project_doc_max_bytes: 30, project_root_markers: null }, []);
+    expect(codexGuidanceWarning(observation)).toContain("18 bytes left");
+  });
+
   it("checks only the seat directory when there is no project root", () => {
     write(join(project, "AGENTS.md"), "not selected".repeat(12));
-    configuration({ project_doc_max_bytes: 24, project_root_markers: [".no-codex-guidance-fixture-root"] });
+    configuration({ project_doc_max_bytes: 24, project_root_markers: [".no-codex-guidance-fixture-root"] }, [
+      { name: { type: "user" }, config: { project_root_markers: [".no-codex-guidance-fixture-root"] } },
+    ]);
     expect(codexGuidanceWarning(observation)).toBeUndefined();
   });
 
