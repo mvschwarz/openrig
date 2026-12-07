@@ -30,6 +30,7 @@ import { managedBlockRecords } from "./managed-block-records.js";
 import { readFootprintAnswer } from "./footprint-choice.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { SuccessorSessionLauncher } from "./successor-session-launcher.js";
+import { claudeForkStorage } from "./claude-fork-reopen.js";
 import { findClaudeTranscriptByToken } from "./continuity-policy-materializer.js";
 import { deriveResumeToken, type ResumeTokenCaptureDeps } from "./resume-token-capture.js";
 import { validateResumeToken } from "./resume-token-validation.js";
@@ -1136,7 +1137,8 @@ export class SeatHandoverService {
     const token = this.successorLaunchToken(input.forkSource, launch.resumeToken, launch.resumeType, latestSession.id, launch.resumeProvenance);
     const sourceOutcome = {
       mode: "fork", forkedFrom: input.source.ref ?? canonicalSession, forkId: token ? "captured" : "pending",
-      claudeFork: { source: "reopened", successor: this.claudeForkStorage(node, token?.token) },
+      claudeFork: { source: "reopened", successor: claudeForkStorage(nodePath.resolve(node.cwd ?? process.cwd(),
+        claudeConfigRootFor(this.db, node.id), "projects"), token?.token) },
     } as const;
     const readMovement = () => this.readClaudeForkMovement(canonicalSession, stagingSession, predecessorPane, successorPane);
     const boundTo = (pane: string, expectedGeneration: string | undefined) => {
@@ -1272,7 +1274,7 @@ export class SeatHandoverService {
     }
     const warnings: string[] = [];
     for (const stage of stages) {
-      const match = /^openrig-fork-(.+)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.exec(stage);
+      const match = /^openrig-fork-([0-9a-hjkmnp-tv-z]{26})(?:-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?$/.exec(stage);
       if (!match) continue;
       const row = this.db.prepare(`SELECT s.node_id, s.id, s.session_name FROM sessions s
         WHERE lower(s.node_id) = ? ORDER BY s.id DESC LIMIT 1`).get(match[1]) as
@@ -1361,7 +1363,9 @@ export class SeatHandoverService {
           canonicalPane: movement.canonicalPane, stagedPane, allowOtherCanonicalPanes: true, restoreClaudeFork: true });
       } catch { /* Observe the effect below. */ }
       const restored = await readMovement();
-      if (restored.kind !== "original" || this.sessionRegistry.getBindingForNode(nodeId)?.tmuxPane !== stage.predecessorPane) {
+      const restoredBinding = this.sessionRegistry.getBindingForNode(nodeId);
+      if (restored.kind !== "original" || restoredBinding?.tmuxSession !== session
+        || restoredBinding.tmuxPane !== stage.predecessorPane) {
         return "The interrupted exchange could not be verified as reversed.";
       }
       const recovered = await this.tmuxAdapter.adoptRuntimeSwitchStaging({ nodeId, stagingSession: staging,
@@ -1371,18 +1375,6 @@ export class SeatHandoverService {
     }
     const retired = await this.successorLauncher.retireStagedClaudePane(staging, retirePane);
     return retired.ok ? null : retired.message;
-  }
-
-  private claudeForkStorage(node: NodeRow, token: string | undefined): "interactive_only" | "stored" | "unknown" {
-    if (!token || !validateResumeToken("claude-code", token).ok) return "unknown";
-    try {
-      const projects = nodePath.resolve(node.cwd ?? process.cwd(), claudeConfigRootFor(this.db, node.id), "projects");
-      const file = findClaudeTranscriptByToken(projects, token, "require-complete");
-      if (!file) return "interactive_only";
-      accessSync(file, constants.R_OK);
-      const stat = statSync(file);
-      return stat.isFile() && stat.size > 0 ? "stored" : "unknown";
-    } catch { return "unknown"; }
   }
 
   /** Stat the exact incumbent file without reading its contents or waiting for another turn. */

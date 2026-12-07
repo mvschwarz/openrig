@@ -166,7 +166,7 @@ export type HarnessLaunchResult = {
    *  command's send succeeded, "uncertain" when typing began and the send then failed. Never proof of the model that runs. */
   modelInput?: { model: string; dispatch: "confirmed" | "uncertain" } } & (
   | { ok: true; resumeToken?: string; resumeType?: string; appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation;
-    /** A later Claude resume reached the ready screen after launching the requested conversation. */
+    /** The fork reopen showed Claude's current composer for the exact launched conversation. */
     claudeReopenReady?: true;
     /** Where resumeToken came from, when not a pane scrape: a community harness's launcher reported it. */
     resumeProvenance?: "launcher" | "passed";
@@ -189,6 +189,8 @@ export type HarnessLaunchResult = {
   // conversation doesn't exist; other `retry_fresh` failures (such as a pane back at its shell)
   // leave it unset.
   | { ok: false; error: string; recovery?: HarnessLaunchRecovery; evidence?: string; missingConversation?: true;
+    /** Claude explicitly rejected the exact fork ID in this launch's output. */
+    claudeReopenRejected?: true;
     /** With `recovery: "attention_required"`: the launch notes of the launch kept for attention, which still runs. */
     warnings?: string[];
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
@@ -328,6 +330,8 @@ export interface RuntimeAdapter {
       firstInputText?: string;
       /** The saved token's type, when known (a community harness resumes only its own `community:<name>` ids). */
       resumeType?: string;
+      /** Gather evidence for a recorded Claude fork during the normal resume. */
+      observeClaudeReopen?: boolean;
       /** Explicit selected-history startup rechecks identity at the adapter's actual input boundary. */
       beforeNativeDispatch?: () => boolean;
       /** A successor launched in a reused pane that still holds the retired occupant's output. */

@@ -152,7 +152,8 @@ describe("Claude fresh in-place handover readiness", () => {
   it.each(["idle", "unknown", "unreadable", "one-turn", "retirement-fails", "cleanup-untouched", "extra-window", "commit-fails", "tenure-write-fails",
     "swap-lost-before", "swap-lost-after", "swap-lost-unreadable", "reverse-lost-after", "post-commit-failure", "interrupted-exchange",
     "unaccounted-stage", "transcript-moved", "neighbor-active-before-exchange", "recorded-stage-other-window",
-    "neighbor-unreadable-membership", "neighbor-active-after-exchange"] as const)("keeps the incumbent across A → B → C (%s)", async mode => {
+    "neighbor-unreadable-membership", "neighbor-active-after-exchange",
+    "startup-before-commit", "startup-after-commit", "startup-ambiguous"] as const)("keeps the incumbent across A → B → C (%s)", async mode => {
     const { rig, node, sessionId } = seedSeat({ runtime: "claude-code" });
     const seat = "dev-impl@seat-rig";
     const a = "11111111-1111-4111-8111-111111111111";
@@ -318,6 +319,31 @@ describe("Claude fresh in-place handover readiness", () => {
       }
       neighborActive = mode === "neighbor-active-before-exchange" || mode === "neighbor-unreadable-membership"
         || mode === "recorded-stage-other-window";
+      if (mode === "startup-before-commit" || mode === "startup-after-commit" || mode === "startup-ambiguous") {
+        const stage = `openrig-fork-${node.id.toLowerCase()}-11111111-1111-4111-8111-111111111111`;
+        const afterCommit = mode === "startup-after-commit";
+        // A crash left the exchange applied. Before commit the database still binds the predecessor.
+        panes.set(seat, afterCommit ? "%1" : "%2");
+        panes.set(stage, afterCommit ? "%0" : "%1");
+        stageEnv.clear();
+        stageEnv.set("OPENRIG_HANDOVER_FORK_STAGE", JSON.stringify({
+          canonical: seat, predecessorSessionId: afterCommit ? sessionId : incumbentSession,
+          predecessorPane: afterCommit ? "%0" : "%1", generation: afterCommit ? incumbentGeneration : "fixture-reserved",
+        }));
+        stageEnv.set("OPENRIG_HANDOVER_FORK_PANE", afterCommit ? "%1" : mode === "startup-ambiguous" ? "%3" : "%2");
+        const warnings = await handover.recoverInterruptedClaudeForks();
+        const ambiguous = mode === "startup-ambiguous";
+        expect(warnings).toEqual(ambiguous ? [expect.stringContaining(stage)] : []);
+        expect(panes.get(seat)).toBe(ambiguous ? "%2" : "%1");
+        expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe("%1");
+        expect(panes.get(stage)).toBe(ambiguous ? "%1" : undefined);
+        expect(sessionRegistry.findResumeContextByName(seat)?.sessionId).toBe(incumbentSession);
+        expect(retired).toEqual(ambiguous ? ["%0"] : ["%0", afterCommit ? "%0" : "%2"]);
+        expect(await handover.recoverInterruptedClaudeForks()).toEqual(warnings);
+        expect(sendText).not.toHaveBeenCalled();
+        expect(respawnPane).not.toHaveBeenCalled();
+        return;
+      }
       if (recordedStage) {
         const recorded = sessionRegistry.findResumeContextByName(seat);
         if (!recorded) throw new Error("No committed fixture fork");

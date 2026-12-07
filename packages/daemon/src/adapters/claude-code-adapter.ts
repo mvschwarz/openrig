@@ -19,7 +19,7 @@ import type {
 } from "../domain/runtime-adapter.js";
 import { resolveConcreteHint } from "../domain/runtime-adapter.js";
 import type { ClaudeFragmentEntry, ProjectionPlan, ProjectionEntry } from "../domain/projection-planner.js";
-import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInEvidence, claudeResumeSignInMessage, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner } from "../domain/native-resume-probe.js";
+import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeForkRejection, claudeResumeSignInEvidence, claudeResumeSignInMessage, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner, outputAfterStagedLaunch } from "../domain/native-resume-probe.js";
 import { resumeProbeEvidence } from "../domain/native-resume-probe-evidence.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
 import { subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
@@ -464,7 +464,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
   async launchHarness(
     binding: NodeBinding,
-    opts: { name: string; resumeToken?: string; forkSource?: import("../domain/runtime-adapter.js").ForkSource; inPlace?: boolean; beforeNativeDispatch?: () => boolean },
+    opts: { name: string; resumeToken?: string; forkSource?: import("../domain/runtime-adapter.js").ForkSource; inPlace?: boolean; beforeNativeDispatch?: () => boolean; observeClaudeReopen?: boolean },
   ): Promise<HarnessLaunchResult> {
     binding = { ...binding };
     if (binding.accountHome !== undefined && (!this.claudeManagedLaunch || !this.seatLaunchEnvironment)) {
@@ -706,7 +706,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // A launch sent through sendShellCommand (managed, or classic with the seat's launch environment) went as a staged
       // script, run by the line it typed; that line marks this launch in the pane. One typed inline has none.
       const launchLine = managed || this.seatLaunchEnvironment ? this.tmux.stagedLaunchTypedLine?.(binding.tmuxSession) : undefined;
-      const verification = await this.verifyResumeLaunch(binding, launchLine);
+      const verification = await this.verifyResumeLaunch(binding, launchLine, opts.observeClaudeReopen
+        ? { fork: { nativeId: opts.resumeToken, typedLine: managed || this.seatLaunchEnvironment ? launchLine : classicCommand } } : undefined);
       // The process readiness pinned first, if it observed one: the caller records it, not a later read.
       const launchedProcess = launch.process ? { launchedProcess: { ...launch.process } } : {};
       // A launch kept for attention still runs: its notes (such as rules not applied) go with that result too.
@@ -1105,7 +1106,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       ? "absent" : "unknown";
   }
 
-  private async verifyResumeLaunch(binding: NodeBinding, launchLine?: string, opts?: { autoDrive?: boolean }): Promise<HarnessLaunchResult> {
+  private async verifyResumeLaunch(binding: NodeBinding, launchLine?: string, opts?: { autoDrive?: boolean; fork?: { nativeId: string; typedLine?: string } }): Promise<HarnessLaunchResult> {
     const tmuxSession = binding.tmuxSession!;
     // A quick window, then a longer one only while the boot is still in progress, as the Codex adapter does it.
     // The longer one is the readiness setting less the quick window, as a number of polls counted from here; it is per
@@ -1127,6 +1128,18 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const notFoundOwner = (content: string) => noConversationFoundOwner(content,
       { typedLine: launchLine, unread: this.tmux.stagedLaunchUnread?.(tmuxSession) === true });
 
+    const unread = () => this.tmux.stagedLaunchUnread?.(tmuxSession) === true;
+    const fork = opts?.fork;
+    const rejection = (content: string) => fork && claudeForkRejection(content, fork.typedLine, unread(), fork.nativeId)
+      ? { claudeReopenRejected: true as const } : {};
+    const observedReady = async (content: string): Promise<HarnessLaunchResult> => {
+      if (!fork || unread()) return { ok: true };
+      const screen = (fork.typedLine ? outputAfterStagedLaunch(content, fork.typedLine) : null) ?? content;
+      const current = await this.assessManagedProbe(binding, null, screen, { requireCurrentLaunch: true });
+      return current.status === "resumed" && !current.foregroundOnly
+        ? { ok: true, claudeReopenReady: true } : { ok: true };
+    };
+
     for (let attempt = 0; attempt < attempts; attempt++) {
       const paneCommand = await this.tmux.getPaneCommand(tmuxSession);
       const paneContent = (await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "";
@@ -1140,6 +1153,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           error: "Claude resume failed: no conversation found for the requested session",
           recovery: "retry_fresh",
           missingConversation: true,
+          ...rejection(paneContent),
         };
       }
       const drawn = report?.owner === "earlier" ? report.since : undefined;
@@ -1151,7 +1165,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // "No conversation found" through the window (and a longer wait, below), and accept it at the final read if that's
       // still all there is.
       if (probe.status === "resumed" && !probe.foregroundOnly) {
-        return { ok: true, claudeReopenReady: true };
+        return observedReady(paneContent);
       }
 
       // OPR.0.3.4.5: Claude resume-selection prompt -> attention_required,
@@ -1257,7 +1271,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
     if (finalProbe.status === "resumed") {
       return finalProbe.foregroundOnly ? { ok: true, warnings: [CLAUDE_PROCESS_ONLY_RESUME] }
-        : { ok: true, claudeReopenReady: true };
+        : observedReady(finalContent);
     }
     const probeEvidence = await resumeProbeEvidence(finalProbe, finalContent, this.tmux, tmuxSession);
 
@@ -1291,6 +1305,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         error: "Claude resume failed: no conversation found for the requested session",
         recovery: "retry_fresh",
         missingConversation: true,
+        ...rejection(finalContent),
       };
     }
 

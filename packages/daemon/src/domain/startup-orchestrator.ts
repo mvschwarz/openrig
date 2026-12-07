@@ -469,7 +469,7 @@ export class StartupOrchestrator {
     const fork = !input.skipHarnessLaunch && input.adapter.runtime === "claude-code"
       ? claudeForkForResume(this.db, input.nodeId, input.resumeType, input.resumeToken?.trim()) : undefined;
     const forkGeneration = fork ? this.sessionRegistry.currentOccupantTenure(input.nodeId)?.generationUuid : undefined;
-    let forkReadyScreen = false;
+    let forkReadyProcess: ClaudeLaunchedProcess | undefined;
     if (fork && forkReopenResult(fork) === "unavailable") {
       return this.fail(input, "failed", [forkUnavailableMessage(this.db, fork)], undefined, false,
         undefined, true, "harness_launch", false);
@@ -851,17 +851,20 @@ export class StartupOrchestrator {
             resumeToken: launchResumeToken,
             ...(launchResumeToken && input.resumeType ? { resumeType: input.resumeType } : {}),
             ...(input.beforeNativeLaunch ? { beforeNativeDispatch: input.beforeNativeLaunch } : {}),
+            ...(fork ? { observeClaudeReopen: true } : {}),
             ...(input.forkSource && !launchResumeToken ? { forkSource: input.forkSource } : {}),
           });
           if (fork) {
-            const rejected = !launchResult.ok && launchResult.missingConversation === true;
+            const rejected = !launchResult.ok && launchResult.claudeReopenRejected === true;
             recordForkReopen(this.db, fork, input.sessionId, forkGeneration, rejected ? "unavailable" : "unknown");
             if (rejected) {
               return this.fail(input, "failed", [forkUnavailableMessage(this.db, fork)], undefined, false,
                 undefined, true, "harness_launch", false, launchResult.probe);
             }
-            forkReadyScreen = launchResult.ok && launchResult.claudeReopenReady === true
-              && launchResult.resumeType === "claude_id" && launchResult.resumeToken === fork.resume_token;
+            if (launchResult.ok && launchResult.claudeReopenReady
+              && launchResult.resumeType === "claude_id" && launchResult.resumeToken === fork.resume_token) {
+              forkReadyProcess = launchResult.launchedProcess;
+            }
           }
           if (launchResult.firstInput) {
             input.firstInputPassed = deliveryInput.firstInputPassed = true;
@@ -981,6 +984,10 @@ export class StartupOrchestrator {
               undefined, false, "harness_launch", true, launchResult.probe);
           }
 
+          if (fork && launchResult.missingConversation) {
+            return this.fail(input, "attention_required", ["Claude's output did not establish whether this fork can reopen. The launch was kept for inspection."],
+              undefined, false, undefined, false, "harness_launch", true, launchResult.probe);
+          }
           errors.push(`Harness launch failed: ${launchResult.error}`);
           return this.fail(input, "failed", errors, undefined, false, launchResult.recovery, launchResult.missingConversation === true, "harness_launch", true, launchResult.probe);
         }
@@ -1279,11 +1286,14 @@ export class StartupOrchestrator {
     const heldNotice = input.binding.tmuxSession ? heldMessagesNotice(this.db, input.nodeId, input.sessionName ?? input.binding.tmuxSession) : null;
     if (heldNotice) {
       warnings.push(heldNotice);
-      if (input.adapter.runtime === "omp-tui") {
-        const failure = await this.sendInteractiveText(deliveryInput, heldNotice, "after_ready");
-        if (failure) warnings.push(`Held-message notice submission unconfirmed: ${failure.error}`);
-      } else {
-        await this.sessionTransport.send(input.binding.tmuxSession!, heldNotice, { openrigNotice: true }).catch(() => undefined);
+      // For a fork reopen, report in the result without starting a native turn.
+      if (!fork) {
+        if (input.adapter.runtime === "omp-tui") {
+          const failure = await this.sendInteractiveText(deliveryInput, heldNotice, "after_ready");
+          if (failure) warnings.push(`Held-message notice submission unconfirmed: ${failure.error}`);
+        } else {
+          await this.sessionTransport.send(input.binding.tmuxSession!, heldNotice, { openrigNotice: true }).catch(() => undefined);
+        }
       }
     }
 
@@ -1304,7 +1314,7 @@ export class StartupOrchestrator {
       const identity = await rebindAndVerifyPaneIdentity({ db: this.db, sessionRegistry: this.sessionRegistry,
         tmux: this.tmuxAdapter, nodeId: input.nodeId, sessionName: input.binding.tmuxSession,
         runtime: input.adapter.runtime, expectedResumeToken: session?.resumeToken,
-        ...(forkReadyScreen ? { requireExactResumeLineage: true } : {}),
+        ...(forkReadyProcess ? { requireExactResumeLineage: true } : {}),
         launchedExecutable, listProcesses: this.listProcesses, assertCurrent: current });
       if (!current()) return changed();
       if (!identity.ok && identity.reason === "tmux_unavailable") {
@@ -1319,7 +1329,8 @@ export class StartupOrchestrator {
           undefined, false, undefined, false, "identity_verification", false, undefined,
           emptyShell ? "returned_to_shell" : "runtime_identity_unverified");
       } else {
-        forkIdentityVerified = forkReadyScreen && session?.resumeToken === fork?.resume_token;
+        forkIdentityVerified = !!forkReadyProcess && identity.nativeProcess?.pid === forkReadyProcess.pid
+          && identity.nativeProcess.startedAt === forkReadyProcess.startedAt && session?.resumeToken === fork?.resume_token;
       }
     }
 
