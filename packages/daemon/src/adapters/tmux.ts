@@ -2668,8 +2668,10 @@ export class TmuxAdapter {
    *  server); otherwise the sentence the refusal adds: the session may still be running, and how to look and stop it.
    *  Without a printed identity nothing is removed, never by name (a same-named session may not be this launch's). */
   private async removeRefusedSession(name: string, made: CreatedIdentity | null): Promise<string | null> {
-    const look = ` Look with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(exactTarget(name))}\` and stop it with `
-      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(exactTarget(name))}\` if it is this launch's.`;
+    // The printed commands name the session by name, always: `=name:`. exactTarget would print an id-shaped name ("%1") bare,
+    // and tmux reads that as a pane, so a pasted stop could end another session.
+    const look = ` Look with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(`=${name}:`)}\` and stop it with `
+      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}:`)}\` if it is this launch's.`;
     if (!made) return `Its session "${name}" may still be running: tmux didn't print the session it made, so it was not removed.${look}`;
     const removed = await this.killSessionUnchecked(made.session, undefined, undefined, made.server)
       .catch((err: unknown) => classifyWriteError(err));
@@ -2758,8 +2760,8 @@ export class TmuxAdapter {
     return { ok: false, code: "seat_target_unproven", message: `'${name}' was left running: its tmux session ${sessionId} ${why}, so it can't be shown `
       + "to be this seat's terminal, and nothing was detached or killed. A session OpenRig didn't create, such as an adopted one, has no marker. "
       // On the daemon's own tmux server: a person's plain `tmux` can reach another server, and a namesake there.
-      + `If it is this seat's, look first with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(exactTarget(name))}\`, then stop it with `
-      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(exactTarget(name))}\` and run the command again.` };
+      + `If it is this seat's, look first with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(`=${name}:`)}\`, then stop it with `
+      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}:`)}\` and run the command again.` };
   }
 
   /** A standby witness names the same pane on the same server, not merely a reusable pane id. */

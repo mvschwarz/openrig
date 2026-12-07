@@ -455,6 +455,15 @@ describe("a fresh launch with a limit counts only once its scope is seen to star
     expect(message).not.toContain("Command failed");
   });
 
+  it("prints the stop for an id-shaped session name by name (=%1:), never as the pane tmux would read %1 as", async () => {
+    const h = makeAdapter({ limits: { "node-a": 256 }, killError: "Command failed: tmux if-shell -F -t $3\nlost server: timed out" });
+    seen(h, true, "pending\n");
+    const message = ((await h.adapter.createSession("%1", "/work", A)) as { message: string }).message;
+    expect(message).toContain("attach -t '=%1:'");
+    expect(message).toContain("kill-session -t '=%1:'");
+    expect(message).not.toContain("kill-session -t '%1'");
+  });
+
   it("a refused fresh launch whose new-session printed no identity removes nothing (never by name) and says so", async () => {
     for (const printed of ["", "%1"]) {
       const h = makeAdapter({ limits: { "node-a": 256 }, printed });
