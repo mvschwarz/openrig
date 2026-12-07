@@ -9,7 +9,7 @@ import type {
 } from "./terminal-provider.js";
 import { RexError, type RexProbeResult, type RexTransport } from "./rex-transport.js";
 import { buildRexGrid, REX_LABEL_LIMIT, rexLabel } from "./rex-layout.js";
-import { planTileLabels } from "./tile-layout.js";
+import { namedTabLabel, planTileLabels } from "./tile-layout.js";
 
 /** Sentinel host for a seat Rex itself failed to show. */
 const REX_SURFACE_HOST = "rex";
@@ -186,7 +186,7 @@ export class RexAdapter implements TerminalProvider {
     for (const [index, pagePanes] of view.pages.entries()) {
       try {
         const window = await this.transport.request("session.new_window", {
-          session_id: sessionId, window_label: rexLabel(labels.pages[index]!), ...(index > 0 ? { focus: false } : {}), layout: grids[index]!.root,
+          session_id: sessionId, window_label: rexLabel(namedTabLabel(pagePanes)), ...(index > 0 ? { focus: false } : {}), layout: grids[index]!.root,
         });
         const ids = window["block_ids"];
         painted++;

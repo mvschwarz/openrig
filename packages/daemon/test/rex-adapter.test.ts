@@ -129,7 +129,7 @@ describe("rex adapter: openView", () => {
     expect(requests[1]!.params).toEqual({ label: "acme" });
     expect(requests[2]!.params).toEqual({
       session_id: "session:new",
-      window_label: "openrig:rig:acme#0123456789abcdef#tok",
+      window_label: "pod.a@r · s02",
       layout: { block: { flavor: FLAVOR, label: "pod.a@r · s02", options: { command: ["sh", "-c", "tmux attach -t 'a@r'"], exit: HOLD } } },
     });
     expect(requests[3]!.params).toEqual({ session_id: "session:new" });
@@ -203,10 +203,10 @@ describe("rex adapter: openView", () => {
     ]);
     const [first, second] = requests.filter((r) => r.method === "session.new_window").map((r) => r.params);
     expect(first).not.toHaveProperty("focus");
-    expect(first!["window_label"]).toBe("openrig:rig:acme#t/1");
+    expect(first!["window_label"]).toBe(rexLabel(seats.slice(0, 16).map((s) => s.label).join(" · ")));
     expect(blockIds("w", first!["layout"] as RexLayoutNode)).toHaveLength(16);
     expect(second).toEqual({
-      session_id: "session:new", window_label: "openrig:rig:acme#t/2", focus: false,
+      session_id: "session:new", window_label: "pod.s16@r · s02", focus: false,
       layout: { block: { flavor: FLAVOR, label: "pod.s16@r · s02", options: { command: ["sh", "-c", "tmux attach -t 's16@r'"], exit: HOLD } } },
     });
     const checked = requests.filter((r) => r.method === "com.superlogical.terminal.process").map((r) => r.params["block_id"]);
