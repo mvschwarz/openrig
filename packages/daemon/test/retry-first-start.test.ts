@@ -7,6 +7,7 @@ import nodePath from "node:path";
 import os from "node:os";
 import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { seatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
+import { resolveAgentRef } from "../src/domain/agent-resolver.js";
 
 const root = "/fixture/first-start";
 const skillIds = ["development-team", "systematic-debugging", "test-driven-development", "verification-before-completion"];
@@ -301,5 +302,40 @@ describe("a first start whose selection the planner refuses (#4352)", () => {
     expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
     expect(terminals()).toBe(before + 1);
   });
-});
 
+  // The retry API admits a failed first start an older build recorded (exited, failed startup, no startup context, a projection-failure
+  // event, a spec hash that still matches). Nothing in its eligibility checks plans the selection, so such a record can reach the
+  // same early refusal; it must come back refused, with no terminal, no launch, and the sibling and the history untouched.
+  it("an admissible legacy failed first start whose selection the planner refuses is refused through the retry API with its reason, before any terminal", async () => {
+    const f = await failedAdd();
+    const agentFile = `${root}/agent/agent.yaml`;
+    f.files[agentFile] = f.files[agentFile]!
+      .replace("resources:\n  skills:\n", `resources:\n  plugins:\n    - id: bad\n      source: { kind: local, path: "openrig-home:/abs/plugin" }\n  skills:\n`)
+      .replace("uses:\n      skills: [", "uses:\n      plugins: [bad]\n      skills: [");
+    expect(f.files[agentFile]).toContain("openrig-home:/abs/plugin");
+    // The retained identity: the seat's recorded spec hash is that of the spec now on disk, so the retry reaches the launch.
+    const resolved = resolveAgentRef("local:agent", root, { exists: path => path in f.files, readFile: path => f.files[path]! });
+    if (!resolved.ok) throw new Error(JSON.stringify(resolved));
+    f.db.prepare("UPDATE nodes SET resolved_spec_hash = ? WHERE id = ?").run(resolved.resolved.hash, f.node.id);
+
+    const terminals = () => vi.mocked(f.tmux.createSession).mock.calls.length;
+    const before = terminals();
+    const sibling = f.rigRepo.getRig(f.rig.id)!.nodes.find(n => n.logicalId === "dev.sibling")!;
+    const siblingSessions = f.sessionRegistry.getSessionsForRig(f.rig.id).filter(s => s.nodeId === sibling.id);
+    const sessionsBefore = f.sessionRegistry.getSessionsForRig(f.rig.id).filter(s => s.nodeId === f.node.id);
+    const failures = f.db.prepare("SELECT * FROM events WHERE node_id = ? AND type = 'node.startup_failed'").all(f.node.id);
+
+    const res = await f.request();
+    const body = await res.json();
+    expect({ status: res.status, body }, JSON.stringify(body)).toMatchObject({ status: expect.any(Number), body: { ok: false } });
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(JSON.stringify(body)).toContain("openrig-home: requires a relative path");
+    expect(terminals()).toBe(before);
+    expect(f.adapter.launchHarness).not.toHaveBeenCalled();
+    expect(f.adapter.project).toHaveBeenCalledTimes(1);
+    expect(f.sessionRegistry.getSessionsForRig(f.rig.id).filter(s => s.nodeId === f.node.id)).toEqual(sessionsBefore);
+    expect(f.sessionRegistry.getSessionsForRig(f.rig.id).filter(s => s.nodeId === sibling.id)).toEqual(siblingSessions);
+    expect(f.db.prepare("SELECT * FROM events WHERE node_id = ? AND type = 'node.startup_failed'").all(f.node.id)).toEqual(failures);
+    expect(f.db.prepare("SELECT 1 FROM node_startup_context WHERE node_id = ?").get(f.node.id)).toBeUndefined();
+  });
+});
