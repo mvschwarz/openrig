@@ -2255,6 +2255,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   /** Whether Codex reads `blockId` in the seat's AGENTS.md whole and as `content`: every copy matches it, no marker lost its
    *  pair, no AGENTS.override.md takes the file's place, and the block ends within Codex's default 32 KiB project-document
    *  budget, counted from the nearest `.git` folder up the tree (the seat's folder alone without one). A launch wrapper, a
+   *  folder Codex isn't established to trust (codexTrustsProject: Codex reads no project document in an untrusted one), a
    *  config layer setting `project_doc_max_bytes`, `project_root_markers` or `project_doc_fallback_filenames`, or anything
    *  unreadable answers no, so the launch carries the block. */
   private codexReadsCurrentBlock(binding: NodeBinding, targetPath: string, blockId: string, content: string): boolean {
@@ -2263,6 +2264,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (binding.launchWrapper?.length) return false;
     try {
       const cwd = nodePath.dirname(targetPath);
+      if (!this.codexTrustsProject(binding, cwd)) return false;
       if (!this.fs.exists(targetPath) || this.fs.exists(nodePath.join(cwd, "AGENTS.override.md"))) return false;
       const text = this.fs.readFile(targetPath);
       const found = findManagedBlocks(text, blockId);
@@ -2334,12 +2336,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   }
 
   /** The first visible Codex config layer that sets `key` or can't be read, by the layers `configuredDeveloperInstructions` reads. */
-  private configLayerSetting(binding: NodeBinding, key: string): string | null {
+  /** The config files Codex merges for this seat: the system file, the home file and the selected profile's (named as
+   *  prepareLaunch selects it, trimmed), the managed file, and each `.codex/config.toml` from the seat's folder up. */
+  private codexConfigLayers(binding: NodeBinding): string[] {
     const home = this.homeFor(binding) ?? nodePath.join(this.fs.homedir ?? os.homedir(), ".codex");
+    const profile = binding.codexConfigProfile?.trim();
     const layers = [
       nodePath.join(this.codexSystemConfigDir, "config.toml"),
       nodePath.join(home, "config.toml"),
-      ...(binding.codexConfigProfile ? [nodePath.join(home, `${binding.codexConfigProfile}.config.toml`)] : []),
+      ...(profile ? [nodePath.join(home, `${profile}.config.toml`)] : []),
       nodePath.join(this.codexSystemConfigDir, "managed_config.toml"),
     ];
     for (let dir = nodePath.normalize(binding.cwd);;) {
@@ -2348,7 +2353,33 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       if (parent === dir) break;
       dir = parent;
     }
-    for (const path of new Set(layers)) {
+    return [...new Set(layers)];
+  }
+
+  /** Whether Codex will treat the seat's folder as a trusted project, and so load its AGENTS.md at all: Codex skips project
+   *  documents for an untrusted one (0.164.0 agents_md.rs). Codex takes the first `projects` entry for the folder's real path,
+   *  then for the path as given (project_trust.rs). OpenRig writes a trusted table for both (provisionWorkspaceTrust) but keeps an
+   *  inline or dotted entry as the person wrote it. Only an entry that every config file holding it marks "trusted" answers yes;
+   *  untrusted, no trust level, no entry, or a file that can't be read as TOML answers no, so the launch carries the block. */
+  private codexTrustsProject(binding: NodeBinding, cwd: string): boolean {
+    const given = nodePath.resolve(cwd);
+    let real = given;
+    try { real = fs.realpathSync.native(cwd); } catch { /* the path as given is the only key */ }
+    let parsed: unknown[];
+    try {
+      parsed = this.codexConfigLayers(binding).filter((path) => this.fs.exists(path)).map((path) => parseToml(this.fs.readFile(path)));
+    } catch {
+      return false;
+    }
+    for (const key of new Set([real, given])) {
+      const entries = parsed.map((layer) => projectEntry(layer, key)).filter((entry) => entry !== undefined);
+      if (entries.length > 0) return entries.every((entry) => entry !== null && typeof entry === "object" && (entry as { trust_level?: unknown }).trust_level === "trusted");
+    }
+    return false;
+  }
+
+  private configLayerSetting(binding: NodeBinding, key: string): string | null {
+    for (const path of this.codexConfigLayers(binding)) {
       if (!this.fs.exists(path)) continue;
       let value: unknown;
       try { value = parseToml(this.fs.readFile(path)); } catch { return `${path} can't be read as TOML`; }
@@ -2976,6 +3007,12 @@ function holdsKey(value: unknown, key: string): boolean {
   if (!value || typeof value !== "object") return false;
   if (Array.isArray(value)) return value.some((item) => holdsKey(item, key));
   return Object.entries(value).some(([name, item]) => name === key || holdsKey(item, key));
+}
+
+/** A parsed config's `projects` entry for exactly this path (table, inline or dotted form alike), or undefined when it has none. */
+function projectEntry(config: unknown, path: string): unknown {
+  const projects = config && typeof config === "object" ? (config as { projects?: unknown }).projects : undefined;
+  return projects && typeof projects === "object" && Object.hasOwn(projects, path) ? (projects as Record<string, unknown>)[path] : undefined;
 }
 
 export function isCodex013xOrLater(version: string): boolean {
