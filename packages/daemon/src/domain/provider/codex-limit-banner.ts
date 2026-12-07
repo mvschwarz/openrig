@@ -25,26 +25,108 @@ const BANNER_LINE_RE = /^\s*■ You['’]ve hit your usage limit\b/u;
 const RESET_RE = /try again at ([^.!\n]+)/i;
 const RESET_COMPLETE_RE = /try again at [^.!\n]+[.!]/i;
 
-// Per-token date/time check (no cross-token regex backtracking). Matches wrapped continuations like
-// "10th, 2026 9:14 AM." or "10th, 2026 9:14 AM UTC." while rejecting prose or short replies like "OK.".
+// Per-token date/time validation (no cross-token regex backtracking). Matches wrapped reset phrases such as
+// "4:14 AM", "Dec 10th, 2026 9:14 AM", or "Mon, Dec 10, 2026 9:14 AM UTC" while rejecting prose, short replies
+// ("OK."), and incomplete fragments ("May.", "Monday.", "2026.", "Dec 10th, 2026.").
 const RESET_TIMEZONE_RE = /^(?:UTC|GMT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|CET|CEST|BST|IST|JST|AEST|AEDT|NZST|NZDT|PT|ET|CT|MT)$/;
-const RESET_MONTH_OR_DAY_RE = /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\.?$/i;
+const RESET_MONTH_RE = /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)$/i;
+const RESET_WEEKDAY_RE = /^(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)$/i;
+const RESET_ISO_DATE_RE = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
+const RESET_DAY_RE = /^(?:[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?$/i;
+const RESET_YEAR_RE = /^2\d{3}$/;
+const RESET_COLON_TIME_RE = /^(\d{1,2}):([0-5]\d)(?::([0-5]\d))?$/;
+const RESET_COMPACT_TIME_RE = /^(?:([1-9]|1[0-2])(?::([0-5]\d)(?::([0-5]\d))?)?)(?:am|pm|a\.m\.|p\.m\.)$/i;
+const RESET_MERIDIEM_RE = /^(?:am|pm|a\.m\.|p\.m\.)$/i;
+const RESET_HOUR12_RE = /^(?:[1-9]|1[0-2])$/;
 const RESET_PRE_PHRASE_RE = /(?:https?:\/\/|settings\/usage|\bupgrade\b|\bpurchase\b|\bcredits?\b|\bvisit\b|\btry\s+again\b)/i;
 
+function stripTrailingComma(raw: string): string {
+  return raw.endsWith(",") ? raw.slice(0, -1) : raw;
+}
+
 function isResetDateTimeToken(raw: string): boolean {
-  const token = raw.endsWith(",") ? raw.slice(0, -1) : raw;
+  const token = stripTrailingComma(raw);
   if (!token) return false;
-  return /^\d{1,4}(?:st|nd|rd|th)?$/.test(token)
-    || /^\d{1,2}:\d{2}(?::\d{2})?$/.test(token)
-    || /^(?:am|pm|a\.m\.|p\.m\.)$/i.test(token)
-    || RESET_MONTH_OR_DAY_RE.test(token)
-    || RESET_TIMEZONE_RE.test(token);
+  return RESET_DAY_RE.test(token)
+    || RESET_YEAR_RE.test(token)
+    || RESET_ISO_DATE_RE.test(token)
+    || RESET_COLON_TIME_RE.test(token)
+    || RESET_COMPACT_TIME_RE.test(token)
+    || RESET_MERIDIEM_RE.test(token)
+    || RESET_MONTH_RE.test(token)
+    || RESET_WEEKDAY_RE.test(token)
+    || RESET_TIMEZONE_RE.test(token)
+    || /^at$/i.test(token);
 }
 
 function isResetContinuationLine(line: string): boolean {
   const trimmed = line.trim().replace(/[.!]$/, "").trimEnd();
   if (!trimmed) return false;
   return trimmed.split(/\s+/).every(isResetDateTimeToken);
+}
+
+/**
+ * True only when `resetText` (the substring captured after `try again at `) forms a complete
+ * `[DatePrefix] ClockTime [Timezone]` phrase. Incomplete fragments like "May", "Monday", "2026",
+ * or "Dec 10th, 2026" return false so they are never consumed as a finished banner.
+ */
+function isCompleteResetPhrase(resetText: string): boolean {
+  const trimmed = resetText.trim();
+  if (!trimmed) return false;
+  const tokens = trimmed.split(/\s+/);
+  if (tokens.length > 8) return false;
+
+  let pos = 0;
+  // Optional date prefix: ISO date, or [Weekday] [Month Day [Year]].
+  if (RESET_ISO_DATE_RE.test(stripTrailingComma(tokens[pos]!))) {
+    pos += 1;
+  } else {
+    if (pos < tokens.length && RESET_WEEKDAY_RE.test(stripTrailingComma(tokens[pos]!))) {
+      pos += 1;
+    }
+    if (pos < tokens.length && RESET_MONTH_RE.test(tokens[pos]!)) {
+      if (pos + 1 >= tokens.length || !RESET_DAY_RE.test(stripTrailingComma(tokens[pos + 1]!))) {
+        return false;
+      }
+      pos += 2;
+      if (pos < tokens.length && RESET_YEAR_RE.test(stripTrailingComma(tokens[pos]!))) {
+        pos += 1;
+      }
+    }
+  }
+
+  // Optional "at" connector between a date prefix and clock time (e.g. "Monday at 5 PM").
+  if (pos > 0 && pos < tokens.length && /^at$/i.test(tokens[pos]!)) {
+    pos += 1;
+  }
+
+  // Required clock time: HH:MM[:SS] [AM/PM], H AM/PM, or compact 5PM / 4:14AM.
+  if (pos >= tokens.length) return false;
+  const timeToken = tokens[pos]!;
+  const colonMatch = RESET_COLON_TIME_RE.exec(timeToken);
+  if (colonMatch) {
+    const hour = Number(colonMatch[1]);
+    if (pos + 1 < tokens.length && RESET_MERIDIEM_RE.test(tokens[pos + 1]!)) {
+      if (hour < 1 || hour > 12) return false;
+      pos += 2;
+    } else {
+      if (hour < 0 || hour > 23) return false;
+      pos += 1;
+    }
+  } else if (RESET_HOUR12_RE.test(timeToken) && pos + 1 < tokens.length && RESET_MERIDIEM_RE.test(tokens[pos + 1]!)) {
+    pos += 2;
+  } else if (RESET_COMPACT_TIME_RE.test(timeToken)) {
+    pos += 1;
+  } else {
+    return false;
+  }
+
+  // Optional single timezone abbreviation.
+  if (pos < tokens.length && RESET_TIMEZONE_RE.test(tokens[pos]!)) {
+    pos += 1;
+  }
+
+  return pos === tokens.length;
 }
 
 function isPreResetBannerContinuation(previousJoined: string, candidate: string): boolean {
@@ -68,7 +150,9 @@ function isPreResetBannerContinuation(previousJoined: string, candidate: string)
   if (/\btry\s+again\s+at$/i.test(previousJoined)) {
     return isResetContinuationLine(trimmed);
   }
-  if (!/[.!?]$/.test(previousJoined) && /^(?:or\s+)?try$/i.test(trimmed)) {
+  if (/^try$/i.test(trimmed)) return true;
+  if (!/[.!?]$/.test(previousJoined)
+      && trimmed.split(/\s+/).every((token) => /^(?:to|pro|plus|more|or|try)$/i.test(token))) {
     return true;
   }
   return false;
@@ -119,11 +203,13 @@ export function detectCodexLimitBanner(paneContent: string): CodexLimitBanner | 
           break;
         }
         const joined = lines.slice(i, j + 1).map((l) => l.trim()).join(" ");
+        const joinedReset = RESET_RE.exec(joined);
+        const completeReset = joinedReset !== null && isCompleteResetPhrase(joinedReset[1]!);
         if (RESET_COMPLETE_RE.test(joined)) {
-          blockEnd = j;
+          if (completeReset) blockEnd = j;
           break;
         }
-        if (RESET_RE.test(joined)) {
+        if (completeReset) {
           blockEnd = j;
         }
       }
