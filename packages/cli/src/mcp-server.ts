@@ -10,6 +10,7 @@ import { hostRequestHeaders, loadHostRegistry, resolveHost, type HostRegistryLoa
 import { loadHostBindings, type HostBindingsFile } from "./host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { CONVERSATION_KEY_TAG_PREFIX, conversationKeyTag } from "@openrig/daemon/conversation-key";
+import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, MAX_QUEUE_WAIT_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, QUEUE_WAIT_REQUEST_MARGIN_MS } from "@openrig/daemon/queue-wait-settings";
 import { readOpenRigEnv } from "./openrig-compat.js";
 import { resolveRigHandle } from "./rig-handle.js";
 import { formatSeatActivity, type SeatActivityFields } from "./lib/seat-activity.js";
@@ -849,7 +850,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_add", routes: ["POST /api/rigs/:rigId/pods/:podNamespace/members"], effect: "additive", access: "owner" },
   { tool: "rig_network_request", routes: ["GET /api/network/bindings", "POST /api/network/bindings/:id/requests"], effect: "additive", access: "work" },
   { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId"], effect: "additive", access: "work" },
-  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list"], effect: "read", access: "work" },
+  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key"], effect: "read", access: "work" },
   { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work" },
   { tool: "rig_queue_wait", routes: ["GET /api/queue/wait"], effect: "read", access: "work" },
   { tool: "rig_queue_claim", routes: ["POST /api/queue/:qitemId/claim"], effect: "destructive", access: "work" },
@@ -2298,7 +2299,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       ...worded("rig_queue_show", "Read one queue item and its transitions. For a task you handed off, this is where its answer is: the state, the closure reason and target, the notes the assignee recorded, and evidenceRef when it names an artifact (read it with rig_artifact_read). When the item was handed off, successor names the next item (on another host: its id and host); follow it with rig_queue_show. null means none was found. A revision names the work it revises in chainOfRecord. The item's sourceSession is who created it, and each transition's actorSession and identityPrincipal (with its grant) name who made that change, not necessarily you; for an external connection, viewer is you (this connection), and createdBy and each transition's actor say whether that one is you (you: null when no principal was recorded to tell). host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.", READ_ONLY),
       inputSchema: z.object({
         qitemId: z.string().describe("The qitemId returned by rig_queue_create (or any queue item)"),
-        waitSeconds: z.number().int().min(0).max(50).optional().describe("Wait at most this many seconds while this item is pending or in-progress. Omitted or 0 reads immediately. Other states return immediately; no successor is followed. At the bound, waited names a timeout, not completion."),
+        waitSeconds: z.number().int().min(0).optional().describe(`Wait at most this many seconds while this item is pending or in-progress, up to the serving daemon's ${QUEUE_WAIT_MAX_SECONDS_KEY} (default ${DEFAULT_QUEUE_WAIT_MAX_SECONDS}). Omitted or 0 reads immediately. Other states return immediately; no successor is followed. At the bound, waited names a timeout, not completion.`),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },
@@ -2319,6 +2320,19 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       try {
         const target = hostTarget(host);
         if ("content" in target) return target;
+        // Keep the schema synchronous. Only the selected daemon can confirm a ceiling above the built-in default.
+        let checkCeilingOnQueueRoute = false;
+        if (waitSeconds !== undefined && waitSeconds > DEFAULT_QUEUE_WAIT_MAX_SECONDS) {
+          const settings = await hostGet(target, `/api/config/${QUEUE_WAIT_MAX_SECONDS_KEY}`,
+            options.requestSignal ? { signal: options.requestSignal } : undefined);
+          const configured = settings.status === 200 ? structured(settings.data).value : undefined;
+          if (!isQueueWaitCeiling(configured)) {
+            checkCeilingOnQueueRoute = true;
+          } else if (waitSeconds > configured) {
+            const message = `waitSeconds must be an integer from 0 to ${configured}`;
+            return errorResult(message, "invalid_wait_seconds", message);
+          }
+        }
         const id = encodeURIComponent(qitemId);
         let item = await hostGet(target, `/api/queue/${id}`);
         if (item.status >= 400) return mapResult(item);
@@ -2351,11 +2365,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           if (httpSignal.aborted) onStop();
           else httpSignal.addEventListener("abort", onStop, { once: true });
         }
-        if (waitSeconds && ["pending", "in-progress"].includes(String(structured(item.data).state))) {
+        if (waitSeconds && (checkCeilingOnQueueRoute || ["pending", "in-progress"].includes(String(structured(item.data).state)))) {
           // Scope is checked before parking and again after: the item may have changed parties while waiting.
           // Only this call gets a longer deadline; the client's ordinary five-second default stays intact.
           item = await hostGet(target, `/api/queue/${id}?waitSeconds=${waitSeconds}`, {
-            timeoutMs: waitSeconds * 1000 + WAIT_FOR_IDLE_REQUEST_OVERHEAD_MS,
+            timeoutMs: Math.min(waitSeconds, MAX_QUEUE_WAIT_SECONDS) * 1000 + QUEUE_WAIT_REQUEST_MARGIN_MS,
             signal,
           });
           if (item.status >= 400) return withFollowUpOnError(mapResult(item));
@@ -2399,7 +2413,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_queue_wait")) server.registerTool(
     "rig_queue_wait",
     {
-      ...worded("rig_queue_wait", "Wait for new work addressed to this seat, then return it. It returns each new request's qitemId, sender and summary, or says nothing new arrived. The first call, with no since, returns work already waiting; pass the cursor each answer returns as since on the next call, so a request isn't returned twice. Waiting claims nothing: claim what you take with rig_queue_claim, read it with rig_queue_show, then wait again. An answer to a request this seat sent comes back the same way: set your own item blocked with blockedOn that request's qitemId, and when the request closes your item returns here as new work. While a wait is open, and for 2 minutes after one answers, this seat shows as listening to whoever sends it work. "
+      ...worded("rig_queue_wait", "Wait for new work addressed to this seat, then return it. It returns each new request's qitemId, sender and summary, or says nothing new arrived. The first call, with no since, returns work already waiting; pass the cursor each answer returns as since on the next call, so a request is returned again only if it has changed since and is pending. Waiting claims nothing: claim what you take with rig_queue_claim, read it with rig_queue_show, then wait again. An answer to a request this seat sent comes back the same way: set your own item blocked with blockedOn that request's qitemId, and when the request closes your item returns here as new work. While a wait is open, and for 2 minutes after one answers, this seat shows as listening to whoever sends it work. "
         + `It waits ${waitDefault} seconds by default${waitCeiling > waitDefault ? `, and up to ${waitCeiling}` : ""}, and sends progress while it waits when the client asks for progress.`, READ_ONLY),
       inputSchema: z.object({
         since: z.number().int().min(0).optional().describe("The cursor an earlier rig_queue_wait returned. Omit it on the first call to get work already waiting."),

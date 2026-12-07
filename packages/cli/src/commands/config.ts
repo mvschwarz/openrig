@@ -93,6 +93,7 @@ Keys:
   daemon.*               port, host, seat_poll_interval_ms (startup-only seat-pollers cadence, 1000–2000; default 1000),
                          identity_poll_interval_ms (startup-only identity-reconciler cadence, 5000–30000; default 5000),
                          start_readiness_wait_seconds (how long a start waits for its child's readiness, in seconds; default 180)
+                         queue_wait_max_seconds (ceiling for queue reads, in seconds; default 50)
                          daemon.host is configuration, not a listener list. See rig daemon status.
   db.path
   transcripts.*          enabled, path, lines, poll_interval_seconds
@@ -139,7 +140,7 @@ Keys:
   snapshots.periodic.*   enabled, interval_seconds, retention_keep
   queue.*                pickup_stall_threshold_minutes (S04 pickup-receipt stall threshold),
                          stuck_sweep_interval_seconds, stuck_sweep_unclaimed_age_minutes,
-                         stuck_sweep_max_rows_per_pass (S02 standing stuck sweep; 0 = unlimited),
+                         stuck_sweep_max_rows_per_pass (S02 standing stuck sweep; default 200, 0 = unlimited),
                          wake_retry_interval_seconds, wake_retry_cap, wake_unconfirmed_window_minutes,
                          wake_swap_grace_seconds (S01 wake-or-escalate ladder),
                          wake_human_rung (always | explicit-only — post agent-to-agent escalations to a person;

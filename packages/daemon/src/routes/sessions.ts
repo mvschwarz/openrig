@@ -284,6 +284,12 @@ nodesRoutes.get("/:logicalId", async (c) => {
     seatActivity: deps.seatActivityService,
     agentActivity: deps.agentActivityStore,
   });
+  if (detail.canonicalSessionName && deps.agentActivityStore) {
+    detail.latestHookActivity = deps.agentActivityStore.getLatestForNode({
+      nodeId: detail.nodeId, sessionName: detail.canonicalSessionName,
+      order: detail.runtime === "claude-code" ? "source" : "arrival",
+    });
+  }
   Object.assign(detail, {
     needsAttention: detailWithTerminalAndWork?.needsAttention,
     arbitratedNeedsInput: detailWithTerminalAndWork?.arbitratedNeedsInput,

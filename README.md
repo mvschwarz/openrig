@@ -20,9 +20,9 @@ Not setting this up today? Get the next walkthrough and occasional OpenRig updat
 
 ## Install and first run
 
-**Let your coding agent set it up.** First check that `node --version` shows 22 or 24: the command below needs
-Node.js and the `npx` that comes with it. Then, in your project folder, add OpenRig's `rigs` skill to the agent you
-use:
+**Let your coding agent set it up.** First check `node --version`. The command below needs Node.js 22 (22.14.0 or
+newer) or 24 and the `npx` that comes with it. Then, in your project folder, add OpenRig's `rigs` skill to the agent
+you use:
 
 ```sh
 # Claude Code
@@ -48,8 +48,8 @@ skill yet, and `/reload-skills` is the person's to type. Read the `SKILL.md` the
 folder, such as `~/project/.claude/skills/rigs`) with your file-read tool now, and follow it from there. It carries the
 install, the OpenRig view and the handoff to the operator, so adding it isn't the last setup step: it's the first.
 
-You need Node.js 22 or 24 (22 on Apple silicon), tmux, macOS or Linux (WSL2 on Windows), and Claude Code or Codex
-signed in. One provider is enough to start.
+You need Node.js 22 (22.14.0 or newer) or 24, tmux, macOS or Linux (WSL2 on Windows), and Claude Code or Codex
+signed in. Use Node.js 22 on Apple silicon. One provider is enough to start.
 
 Already have OpenRig? Use the tag that matches `rig --version`, or upgrade first.
 
@@ -101,7 +101,7 @@ npm install -g @openrig/cli
 rig setup --dry-run
 ```
 
-To install with Bun instead, run `bun add -g @openrig/cli`. OpenRig still runs on Node.js, so install Node.js 22 as well. Bun may block this package's postinstall script, in which case the Node.js and SQLite check described under [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine) does not run at install time.
+To install with Bun instead, run `bun add -g @openrig/cli`. OpenRig still runs on Node.js, so install a [supported Node.js version](#requirements) as well. Bun may block this package's postinstall script, in which case the Node.js and SQLite check described under [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine) does not run at install time.
 
 npm 11 and later can skip that postinstall script and print `npm warn install-scripts` naming `@openrig/cli`. That's expected: the CLI still works, and only the Node.js and SQLite check was skipped. To run it yourself, use `node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs"`; `rig doctor` checks the Node.js version only.
 
@@ -419,7 +419,7 @@ The first words you meet, in plain language: [What these words mean](docs/refere
 - **Seat**: A stable role and address in a rig, such as `dev-build@starter`. The conversation occupying it can change while its identity and authored context remain.
 - **Pod**: A group of related seats with shared guidance and context. Each agent still has its own context window.
 - **Discovery**: `rig discover` fingerprints existing tmux sessions. `rig adopt` brings them under management.
-- **Snapshot/Restore**: `rig down --snapshot` captures full state. `rig up <name>` restores from latest snapshot. Restore reports per-node outcomes: resumed, fresh-primed, awaiting-decision (the original conversation can't resume; choose `--fresh`), attention_required, or failed.
+- **Snapshot/Restore**: `rig down --snapshot` captures full state. `rig up <name>` restores from the snapshot restore ranks first: the newest usable automatic one other than `auto-rehydrate`, even when a manual one is newer, or the newest other usable one when there's none of those (`rig launch <rig> <seat> --snapshot-id <id>` restores a seat from a particular snapshot). Restore reports per-node outcomes: resumed, fresh-primed, awaiting-decision (the original conversation can't resume; choose `--fresh`), attention_required, or failed.
 - **RigBundle**: Portable archive with vendored AgentSpecs and SHA-256 integrity. Share topologies across machines. `rig up`, `rig bundle create`, `inspect` and `install` also take a GitHub folder link, `rig bundle check` checks a folder before you share it, and `rig bundle inspect` shows what a bundle will do before you install it. See [publishing a rig bundle](docs/reference/publishing-a-rig-bundle.md).
 - **Culture**: A rig's `CULTURE.md` (its `culture_file`) sets coordination norms for the group, on top of OpenRig's default culture, which every seat receives.
 
@@ -505,8 +505,8 @@ seat, plugin, and release lifecycle actions remain agent-owned.
 
 ## Requirements
 
-- Node.js 22 or 24 (the supported versions in this release). Node 20 is no
-  longer supported. Node 26 and other versions are untested. On a Mac with Apple
+- Node.js 22 (22.14.0 or newer) or 24. Node 20 is no longer supported. Node 26
+  and other versions are untested. On a Mac with Apple
   silicon, use Node.js 22: see the [compatibility history](docs/releases/v0.5.15.md#known-compatibility-limitation).
 - tmux
 - macOS or Linux. On Windows, use WSL2, the Windows route OpenRig supports; native

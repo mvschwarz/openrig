@@ -191,21 +191,64 @@ export function seatPoolRoom(spec: Pick<SeatPoolPlanSpec, "max">, agents: readon
   return Math.max(0, spec.max - agents.filter(takesRoom).length);
 }
 
+/**
+ * The pending rows the pool moves once they have waited `dispatch_after_s`, oldest first. A row to a `drained` agent is
+ * the pool's whatever its tag; a row to an agent in `adding`, `live` or `draining` stays with that agent and counts only
+ * through its occupancy. A row to the model is the pool's only with the dispatch tag, if set.
+ */
+function poolRows(spec: Pick<SeatPoolPlanSpec, "dispatchTag">, state: Pick<SeatPoolPlanState, "modelSession" | "agents" | "pending">): SeatPoolPendingRow[] {
+  const drainedSessions = new Set(
+    state.agents.filter((agent) => agent.phase === "drained" && agent.sessionName !== null).map((agent) => agent.sessionName),
+  );
+  return state.pending
+    .filter((row) => drainedSessions.has(row.destination)
+      || (row.destination === state.modelSession && (spec.dispatchTag === null || row.tags.includes(spec.dispatchTag))))
+    .sort((a, b) => Date.parse(a.waitingSince) - Date.parse(b.waitingSince) || compareIds(a.qitemId, b.qitemId));
+}
+
+/**
+ * #4502: the rows to the model the pool is about to move, inside its dispatch window: the pool's by its tag matching,
+ * waiting less than `dispatch_after_s` plus `evaluationSeconds` (the job's next scheduled evaluation), and within what
+ * the pool can take, the oldest of its rows first: its free agents, the agents being added under `max` with no open row
+ * or held message of their own, and, while it can add (`canAdd`), the agents planSeatPool itself adds by the last moment
+ * of the row's window, with the pool as read now: the rows that can move by then, the cooldown after `lastStepAt` as it
+ * stands then, and an agent being added that the plan counts toward the size it wants. Free agents and agents being
+ * added count during the cooldown. Under `drain` none is. Pure, as the plan; the caller reads the pool only while it
+ * can dispatch at all.
+ */
+export function seatPoolDispatchWindow(
+  spec: SeatPoolPlanSpec,
+  state: Pick<SeatPoolPlanState, "modelSession" | "agents" | "pending" | "lastStepAt">,
+  evaluationSeconds: number,
+  canAdd: boolean,
+  nowMs: number,
+): Set<string> {
+  const window = new Set<string>();
+  if (spec.drain) return window;
+  const aboveMax = seatPoolAboveMax(spec, state.agents);
+  const ready = state.agents.filter((agent) => canReceive(spec, aboveMax, agent)).length
+    + state.agents.filter((agent) => agent.phase === "adding" && agent.openRows === 0 && agent.heldCount === 0
+      && !aboveMax.has(agent.slotNumber)).length;
+  // The plan never adds past the room under `max`, so no row beyond it is looked at.
+  const room = canAdd ? seatPoolRoom(spec, state.agents) : 0;
+  /** The agents planSeatPool adds at `atMs`. */
+  const adds = (atMs: number) => planSeatPool(spec, state, atMs).intents
+    .reduce((count, intent) => count + (intent.kind === "add" ? intent.count : 0), 0);
+  for (const [index, row] of poolRows(spec, state).slice(0, ready + room).entries()) {
+    const waitingSinceMs = Date.parse(row.waitingSince);
+    if (row.destination !== state.modelSession || !Number.isFinite(waitingSinceMs)) continue;
+    const windowEndMs = waitingSinceMs + (spec.dispatchAfterSeconds + evaluationSeconds) * 1000;
+    if (nowMs < windowEndMs && (index < ready || index - ready < adds(windowEndMs - 1))) window.add(row.qitemId);
+  }
+  return window;
+}
+
 /** The plan for one cycle. Pure: the same spec, state and clock always give the same plan. */
 export function planSeatPool(spec: SeatPoolPlanSpec, state: SeatPoolPlanState, nowMs: number): SeatPoolPlan {
   const { agents } = state;
   const intents: SeatPoolIntent[] = [];
 
-  // A row to a `drained` agent is movable whatever its tag; a row to an agent in `adding`, `live` or `draining` stays
-  // with that agent and counts only through its occupancy. A row to the model moves only with the dispatch tag, if set.
-  const drainedSessions = new Set(
-    agents.filter((agent) => agent.phase === "drained" && agent.sessionName !== null).map((agent) => agent.sessionName),
-  );
-  const movable = state.pending
-    .filter((row) => elapsed(row.waitingSince, spec.dispatchAfterSeconds, nowMs))
-    .filter((row) => drainedSessions.has(row.destination)
-      || (row.destination === state.modelSession && (spec.dispatchTag === null || row.tags.includes(spec.dispatchTag))))
-    .sort((a, b) => Date.parse(a.waitingSince) - Date.parse(b.waitingSince) || compareIds(a.qitemId, b.qitemId));
+  const movable = poolRows(spec, state).filter((row) => elapsed(row.waitingSince, spec.dispatchAfterSeconds, nowMs));
 
   // Oldest row first, each to the lowest-numbered free agent not taken yet. Under `drain` nothing moves.
   const aboveMax = seatPoolAboveMax(spec, agents);
