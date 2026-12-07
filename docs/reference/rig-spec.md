@@ -1085,7 +1085,8 @@ the login a running session uses.
 **What it doesn't do.**
 - It doesn't sign in, or create or copy credentials. Signing in on another machine is tracked in #3628.
 - It doesn't assign Codex seats added to the rig later: run the assignment again. Since 0.7.31 a Claude seat added later
-  with `rig add`, `rig expand` or `rig grow` starts on the rig's assigned Claude account, unless the member names its own
+  with `rig add`, `rig expand` or `rig grow` starts on the rig's assigned Claude account (if that account hasn't been
+  removed with `rig provider account remove`), unless the member names its own
   `claude_token` or an absolute `CLAUDE_CONFIG_DIR`.
 - A Codex seat moves in place only on Linux and macOS.
 

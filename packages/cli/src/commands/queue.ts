@@ -2874,7 +2874,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .addHelpText("after", `
 New work is a pending row addressed to the seat. With no --since, work already waiting is printed at once.
 The wait only listens: it claims nothing. Claim what you take with rig queue claim <qitemId>.
-Run it again with the printed cursor (--since) to wait for the next work, so a row is printed again only if it changes while still pending.
+Run it again with the printed cursor (--since) to wait for the next work, so a row is printed again only if it has changed since and is pending.
 An answer to a request you sent comes back the same way: block your own row on it (rig queue update <your row>
 --state blocked --blocked-on <request id>), and when the request closes your row is pending again and the wait prints it.
 Run as a background task, an open wait is a running command: Claude Desktop asks before quitting while one runs, and

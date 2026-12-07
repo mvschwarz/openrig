@@ -47,7 +47,7 @@ in the case named:
 | `slowOperations` | When the slow-operation recorder runs. |
 | `bind` | The bind plan: `mode` (`explicit` or `default`), `hosts` (the addresses bound), `tailscaleDetected`, and `ignoredRoutingHost` when a routing value was ignored. |
 | `listeners` | The daemon's HTTP sockets as bound, each with `address` and `port`. The guest activity listener isn't included. |
-| `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one. Since 0.7.31 it's `partial` when the last pass left findings without a route (`findingsUndelivered`) or reached `queue.stuck_sweep_max_rows_per_pass` (default 200; 0 means no cap), and `candidatesDeferred` counts the tasks left for later passes. The cap bounds the per-task work, not the pass's scan. |
+| `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one. Since 0.7.31 it's `partial` when the last pass left findings without a route (`findingsUndelivered`) or left tasks for later passes under `queue.stuck_sweep_max_rows_per_pass` (default 200; 0 means no cap), and `candidatesDeferred` counts the tasks left for later passes. The cap bounds the per-task work, not the pass's scan. |
 | `terminals` | Whether the daemon reaches its tmux server, from what it last observed (healthz doesn't call tmux). `state` is `ok`, `degraded` (a server doesn't answer) or `unknown` (none observed yet, or a server's last reading couldn't be made); each entry of `servers` has `socket`, `state` (`reachable`, `unreachable`, or `unknown` when the return probe couldn't be read: not held, with the loss it was watching in `lastLoss`), `since` (when that state began), `lastCheckedAt`, `transitions`, and in `cause` the tmux diagnostic while unreachable or why the reading is unknown. `status` stays `"ok"`: the daemon is up even when its terminals can't be reached. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
 
@@ -529,11 +529,12 @@ Detail reads remain separate; clients need not fetch every body just to label co
 - **A seat's earlier conversations:** since 0.7.31, `GET /api/rigs/<rigId>/nodes/<logicalId>/native-sessions` lists the
   seat's native sessions newest first: how each began, every start into it, what was seen of a recap, when it ended and
   whether its record can still be read. It's paged (`limit`, then pass `nextCursor` back as `cursor`) and carries no
-  native ids or tokens. `GET /api/sessions/<session>/generation-record-session?nodeId=<node>&session=<entry id>` reads one
-  earlier session's record, under the terminal bearer token.
+  native ids or tokens. `GET /api/sessions/<session>/generation-record-session?nodeId=<node>&session=<entry id>` returns one
+  earlier session's record identity and size, under the terminal bearer token. Add `&sinceBytes=<n>` (`0` from the
+  start) for its bytes from that offset; while the answer says `truncated`, ask again from the next offset.
 - **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns
-  the seat's new pending work without claiming it, as `rig queue wait` does. Other `waitSeconds` values return
-  `invalid_wait_seconds`, and a `since` that isn't a whole number returns `invalid_since`.
+  the seat's new pending work without claiming it, as `rig queue wait` does. A `waitSeconds` that isn't a whole number from 0 to 50
+  returns `invalid_wait_seconds`, and a `since` that isn't a whole number returns `invalid_since`.
 - **A rig's queue history:** `GET /api/queue/list?rig=<rig>&updatedSince=<ISO time>&sort=updated` returns the
   rig's queue items (any whose source or destination seat is in the rig) updated at or after that time: open items
   (`pending`, `in-progress`, `blocked`) first, then the rest by latest update. `limit` defaults to 100 and has no

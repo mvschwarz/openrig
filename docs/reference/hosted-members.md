@@ -384,7 +384,7 @@ unavailable. Other grants are unaffected. No service or service-shaped principal
 With `rig mcp serve --http --grant-service <url>`, an outside service answers each connection's key with its grant
 (`openrig.grant/v1`): the seat it acts as, any further seats a conversation may choose (`seats`), its rigs, and the
 object/action pairs it may use. Each pair offers one tool,
-and nothing else is offered:
+and nothing else is offered, except `rig_join` when the grant names further `seats`:
 
 | Pair | Tool |
 |---|---|
