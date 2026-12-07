@@ -239,8 +239,16 @@ it("enforces the whole-shutdown deadline with no other referenced handles", asyn
 // shutdown never reads as a seat falling.
 it("stops the keep-alive supervisor as the first phase, after it was started once the daemon listens", () => {
   const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
-  expect(source).toMatch(/phases: \[\s*(?:\/\/[^\n]*\n\s*)*\["keep-alive", \(\) => deps\.keepAliveSupervisor\?\.stop\(\)\],/);
+  expect(source).toMatch(/phases: \[\s*(?:\/\/[^\n]*\n\s*)*\["keep-alive", \(\) => (?:\{[^\n]*?return )?deps\.keepAliveSupervisor\?\.stop\(\);? ?\}?\],/);
   expect(source).toMatch(/const srv = serve\([\s\S]*?if \(!monitorsStarted\) \{[\s\S]*?deps\.keepAliveSupervisor\?\.start\(\);[\s\S]*?\n {4}\}\);/);
+});
+
+// #4490: queue wake windows stop opening when shutdown starts, before the keep-alive phase waits; the wake-recovery
+// phase still cancels the open ones and awaits a send under way.
+it("stops queue wake windows from opening at the start of the keep-alive phase, before it waits", () => {
+  const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+  expect(source).toMatch(/phases: \[\s*(?:\/\/[^\n]*\n\s*)*\["keep-alive", \(\) => \{ deps\.queueRepo\?\.beginStoppingWakeWindows\(\); return deps\.keepAliveSupervisor\?\.stop\(\); \}\],/);
+  expect(source).toContain('["wake-recovery", () => Promise.all([deps.queueRepo?.stopWakeWindows(), wakeRecovery.stop()])],');
 });
 
 it("stops the saved-settings health timer in a shutdown phase", () => {

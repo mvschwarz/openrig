@@ -2144,11 +2144,17 @@ export class QueueRepository {
     return false;
   }
 
+  /** The daemon has started stopping: from now on no new window opens, and a wake that would have opened one stays
+   *  `pending` for the next start's recovery. Open windows keep their timers until `stopWakeWindows`. */
+  beginStoppingWakeWindows(): void {
+    this.wakeWindowsStopping = true;
+  }
+
   /** The daemon is stopping: the open windows' timers are cancelled before the transport goes, so no window sends into a
    *  closing daemon, and no new window opens. Their members, and the wakes that would have opened one, stay `pending`,
    *  and the next start's recovery wakes them like any pending wake. A window's send already under way is awaited. */
   async stopWakeWindows(): Promise<void> {
-    this.wakeWindowsStopping = true;
+    this.beginStoppingWakeWindows();
     for (const window of this.liveWakeWindows) if (window.timer) clearTimeout(window.timer);
     this.liveWakeWindows.clear();
     this.wakeWindows.clear();

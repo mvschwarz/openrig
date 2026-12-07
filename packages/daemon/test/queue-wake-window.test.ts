@@ -450,6 +450,20 @@ describe("a seat's queue wake window", () => {
     expect(restarted.getById(a)!.lastNudgeResult).toBe("verified");
   });
 
+  it("once shutdown has begun, before the windows stop, a new row opens no window: its wake stays pending", async () => {
+    windowSeconds(3);
+    repo.beginStoppingWakeWindows();
+    const a = await row("a");
+    await advance(3000);
+    expect(sends).toEqual([]);
+    expect(wakeOf(a).state).toBe("pending");
+    await repo.stopWakeWindows();
+    const restarted = build();
+    await restarted.drainPendingWakeIntents();
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`]]);
+    expect(restarted.getById(a)!.lastNudgeResult).toBe("verified");
+  });
+
   it("with nobody registered as a person yet, an agent's rows still share the window", async () => {
     humans = { ok: false, error: "No people are registered.", noHumans: true };
     windowSeconds(3);
