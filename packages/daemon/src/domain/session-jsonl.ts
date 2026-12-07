@@ -35,21 +35,30 @@ function extractText(content: unknown, codex = false): string {
   return "";
 }
 
+/** Codex user messages that carry the context Codex adds itself (the AGENTS.md instructions and the environment), not
+ *  something a person or agent typed. Codex adds them at the start and again after a compaction, just before the last
+ *  real user message, so they would otherwise fill a recap. */
+const CODEX_CONTEXT_PREFIXES = ["# AGENTS.md instructions for ", "<environment_context>"];
+
 /** Interpret ONE parsed JSONL object as an exchange, or null if it carries no user-visible message
- *  (metadata, thinking/tool_use-only, unrecognized shape). */
+ *  (metadata, thinking/tool_use-only, unrecognized shape), or is text the harness added rather than a turn. */
 export function toExchange(obj: unknown): JsonlExchange | null {
   if (!obj || typeof obj !== "object") return null;
   const o = obj as Record<string, unknown>;
   // claude-projects: {type:"user"|"assistant", message:{role, content}}
   const msg = o.message as { role?: unknown; content?: unknown } | undefined;
   if (msg && typeof msg.role === "string") {
+    // Claude Code also copies each request it sends into the record ("api-request-blob" lines: system reminders,
+    // CLAUDE.md, the environment), and marks the user lines it makes itself with isMeta. Neither is a turn.
+    if ((typeof o.type === "string" && o.type !== "user" && o.type !== "assistant") || o.isMeta === true) return null;
     const content = extractText(msg.content);
     return content.length > 0 ? { role: msg.role, content } : null;
   }
-  // codex rollout: {payload:{type:"message", role, content}}
+  // codex rollout: {payload:{type:"message", role, content}}; developer and system messages are Codex's own instructions.
   const payload = o.payload as { type?: unknown; role?: unknown; content?: unknown } | undefined;
-  if (payload && payload.type === "message" && typeof payload.role === "string") {
+  if (payload && payload.type === "message" && (payload.role === "user" || payload.role === "assistant")) {
     const content = extractText(payload.content, true);
+    if (payload.role === "user" && CODEX_CONTEXT_PREFIXES.some((prefix) => content.trimStart().startsWith(prefix))) return null;
     return content.length > 0 ? { role: payload.role, content } : null;
   }
   return null;
