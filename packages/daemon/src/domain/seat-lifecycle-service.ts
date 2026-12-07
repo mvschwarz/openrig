@@ -2690,6 +2690,7 @@ export class SeatLifecycleService {
         || !hasStrings(raw, ["effectiveId", "sourceSpec", "sourcePath", "resourcePath", "absolutePath"])
         || !isOptionalString(raw["resourceType"])
         || !isOptionalString(raw["target"])
+        || !isOptionalString(raw["fileName"])
         || !isOptionalOneOf(raw["mergeStrategy"], ["managed_block", "append"] as const)
         || !isOptionalOneOf(raw["pluginType"], ["claude", "codex", "auto"] as const)) {
         return this.malformedStartupContext(nodeId, "projection_entries_json contains an invalid entry");
@@ -2709,6 +2710,7 @@ export class SeatLifecycleService {
         ...(typeof raw["resourceType"] === "string" ? { resourceType: raw["resourceType"] } : {}),
         ...(typeof raw["mergeStrategy"] === "string" ? { mergeStrategy: raw["mergeStrategy"] as ProjectionEntry["mergeStrategy"] } : {}),
         ...(typeof raw["target"] === "string" ? { target: raw["target"] } : {}),
+        ...(typeof raw["fileName"] === "string" ? { fileName: raw["fileName"] } : {}),
         ...(typeof raw["pluginType"] === "string" ? { pluginType: raw["pluginType"] as ProjectionEntry["pluginType"] } : {}),
         ...(raw["onRestore"] === "follow_source" ? { onRestore: "follow_source" as const } : {}),
       }));

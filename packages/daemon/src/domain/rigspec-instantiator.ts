@@ -336,7 +336,7 @@ import { resolveAdvisorModel, resolveKeepAlive, selectedPluginPaths, type Resolu
 import { resolveNodeConfigAsync, withNodeConfigResolver } from "./profile-resolution-worker.js";
 import { resolveStartup } from "./startup-resolver.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
-import { planProjection, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
+import { planProjection, projectionRejections, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
   type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
 import { StartupOrchestrator } from "./startup-orchestrator.js";
@@ -2793,6 +2793,10 @@ export class PodRigInstantiator {
     if (!configResult.ok) {
       return { status: "failed", error: configResult.errors.join("; ") };
     }
+
+    // A selection the planner would refuse is refused before the terminal exists: nothing to clean up, and the other seats launch.
+    const unplannable = projectionRejections(configResult.config, resolveResult.collisions);
+    if (unplannable.length > 0) return { status: "failed", error: unplannable.join("; ") };
 
     this.updateNodeResolvedConfig(input.nodeId, configResult.config);
 

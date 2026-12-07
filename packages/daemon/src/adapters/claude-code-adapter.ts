@@ -1285,7 +1285,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (pluginLoss) warnings.push(pluginLoss);
     } else {
       // File-shaped: single file copy (subagents, hooks as YAML files)
-      const destFile = nodePath.join(targetDir, nodePath.basename(entry.absolutePath));
+      const destFile = nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath));
       const refusedFile = seatSkillsRoot && entry.category === "skill" ? seatSkillWriteRefusal(seatSkillsRoot, destFile) : undefined;
       if (refusedFile) { warnings.push(`${entry.effectiveId}: ${refusedFile}`); return false; }
       const content = this.fs.readFile(entry.absolutePath);

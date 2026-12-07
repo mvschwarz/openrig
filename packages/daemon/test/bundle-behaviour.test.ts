@@ -1,5 +1,9 @@
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { describeBundleBehaviour } from "../src/domain/bundle-behaviour.js";
+import { resolveAgentRef } from "../src/domain/agent-resolver.js";
+import { resolveNodeConfig } from "../src/domain/profile-resolver.js";
+import { planProjection } from "../src/domain/projection-planner.js";
 
 const manifest = { schema_version: 2, rig_spec: "rig.yaml", integrity: { files: { "rig.yaml": "a".repeat(64) } } };
 const generator = { openrigVersion: "0.6.6", commit: "1234567" };
@@ -51,7 +55,7 @@ describe("archive-only bundle behaviour", () => {
     expect(view.unknownBeforeLaunch.map((u) => u.subject).filter((subject) => /extra|role|worker:|mine/.test(subject))).toEqual([]);
   });
 
-  it("lists two same-id skills of a stock spec and its wrapper under the names the resolver gives them, and flags two subagents that would share a file (#4314)", () => {
+  it("lists two same-id skills of a stock spec and its wrapper under the names the resolver gives them, and writes two subagents of one file name to two files (#4314, #4352)", () => {
     const mine = (subagentFile: string) => {
       const files = fixture();
       files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
@@ -72,8 +76,21 @@ describe("archive-only bundle behaviour", () => {
 
     const shared = mine("other/rev.md");
     if (shared.state !== "generated") throw new Error(shared.reason);
-    expect(shared.writes.filter((w) => w.path.startsWith(".claude/agents/"))).toEqual([]);
-    expect(shared.unknownBeforeLaunch.map((u) => u.reason).join(" ")).toContain("same file name");
+    // The added one is written under the wrapper's name (its id is the other file's stem, so its own id would clash again).
+    expect(shared.writes.filter((w) => w.path.startsWith(".claude/agents/")).map((w) => w.path).sort()).toEqual([".claude/agents/mine-rev.md", ".claude/agents/rev.md"]);
+    expect(shared.unknownBeforeLaunch.map((u) => u.reason).join(" ")).not.toContain("same file name");
+  });
+
+  it("lists a wrapper skill whose name a stock skill found on disk at launch already holds under the wrapper's name (#4352)", () => {
+    const files = fixture();
+    files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
+    files.set("agents/worker/agent.yaml", files.get("agents/worker/agent.yaml")!.replace("      guidance: [role]", "      guidance: [role]\n      skills: [dynamic]"));
+    files.set("agents/mine/agent.yaml", "name: mine\nversion: '1'\nwraps:\n  ref: local:../worker\nresources:\n  skills:\n  - {id: dynamic, path: skills/dynamic}\nprofiles:\n  default:\n    adds:\n      uses:\n        skills: [dynamic]\n");
+    files.set("agents/mine/skills/dynamic/SKILL.md", "x");
+    const view = inspect(files);
+    if (view.state !== "generated") throw new Error(view.reason);
+    expect(view.writes.filter((w) => w.path.includes("/skills/")).map((w) => w.path)).toEqual([".claude/skills/mine:dynamic"]);
+    expect(view.unknownBeforeLaunch.map((u) => u.reason).join(" ")).toContain("host catalog");
   });
 
   it("says the wrapped spec is unknown when the archive does not hold it, rather than showing nothing (#4314)", () => {
@@ -280,7 +297,7 @@ it.each([true, false])("reports authored non-interruptive default %s separately 
   }
 });
 
-it("reports a shared subagent destination when the stock profile selects an import by qualified name", () => {
+it("writes a subagent the stock profile selects by qualified name and a wrapper subagent of the same file name to two files (#4352)", () => {
   const files = fixture();
   files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
   files.set("agents/worker/agent.yaml", files.get("agents/worker/agent.yaml")!
@@ -293,13 +310,13 @@ it("reports a shared subagent destination when the stock profile selects an impo
   const view = inspect(files);
   if (view.state !== "generated") throw new Error(view.reason);
   expect({
-    writes: view.writes.filter(entry => entry.path === ".claude/agents/rev.md")
-      .map(entry => entry.sourceRefs[0]?.path),
+    writes: view.writes.filter(entry => entry.path.startsWith(".claude/agents/"))
+      .map(entry => [entry.path, entry.sourceRefs[0]?.path]).sort(),
     conflict: view.unknownBeforeLaunch.some(entry => entry.reason.includes("same file name")),
-  }).toEqual({ writes: [], conflict: true });
+  }).toEqual({ writes: [[".claude/agents/mine-rev.md", "agents/mine/agent.yaml"], [".claude/agents/rev.md", "agents/shared/agent.yaml"]], conflict: false });
 });
 
-it("reports a shared destination between two wrapper-only subagents", () => {
+it("writes two wrapper-only subagents of one file name to two files (#4352)", () => {
   const files = fixture();
   files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
   files.set("agents/mine/agent.yaml", `name: mine
@@ -321,7 +338,27 @@ profiles:
   const view = inspect(files);
   if (view.state !== "generated") throw new Error(view.reason);
   expect({
-    writes: view.writes.filter(entry => entry.path === ".claude/agents/rev.md").length,
+    writes: view.writes.filter(entry => entry.path.startsWith(".claude/agents/")).map(entry => entry.path).sort(),
     conflict: view.unknownBeforeLaunch.some(entry => entry.reason.includes("same file name")),
-  }).toEqual({ writes: 0, conflict: true });
+  }).toEqual({ writes: [".claude/agents/rev.md", ".claude/agents/second.md"], conflict: false });
+
+  // The same files through the resolver and planner a launch uses: each destination holds the same subagent as the preview says.
+  const store: Record<string, string> = Object.fromEntries([...files].map(([name, text]) => [`/pkg/${name}`, text]));
+  const fsOps = { readFile: (path: string) => { if (path in store) return store[path]!; throw new Error(`Not found: ${path}`); }, exists: (path: string) => path in store };
+  const resolvedRef = resolveAgentRef("local:agents/mine", "/pkg", fsOps);
+  if (!resolvedRef.ok) throw new Error(JSON.stringify(resolvedRef));
+  const member = { id: "worker", agentRef: "local:agents/mine", profile: "default", runtime: "claude-code", cwd: "." };
+  const pod = { id: "build", label: "Build", members: [member], edges: [] };
+  const resolvedConfig = resolveNodeConfig({ baseSpec: resolvedRef.resolved, importedSpecs: resolvedRef.imports, collisions: resolvedRef.collisions, profileName: "default", member, pod,
+    rig: { version: "0.2", name: "demo", pods: [pod], edges: [] }, homedir: "/home/nobody" });
+  if (!resolvedConfig.ok) throw new Error(resolvedConfig.errors.join("; "));
+  const planned = planProjection({ config: resolvedConfig.config, collisions: resolvedRef.collisions, fsOps });
+  if (!planned.ok) throw new Error(planned.errors.join("; "));
+  const launch = planned.plan.entries.filter(entry => entry.category === "subagent")
+    .map(entry => [`.claude/agents/${entry.fileName ?? path.basename(entry.absolutePath)}`, `resources.subagents.${entry.effectiveId}`] as const).sort();
+  const preview = view.writes.filter(entry => entry.path.startsWith(".claude/agents/"))
+    .map(entry => [entry.path, entry.sourceRefs[0]?.field] as const).sort();
+  // First claims rev.md, second moves to second.md: in the preview and at launch alike.
+  expect(launch).toEqual([[".claude/agents/rev.md", "resources.subagents.first"], [".claude/agents/second.md", "resources.subagents.second"]]);
+  expect(preview).toEqual(launch);
 });

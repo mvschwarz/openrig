@@ -179,11 +179,14 @@ profiles:
     if (result.ok) expect(ids(result.config.selectedResources.skills)).toEqual(["dynamic", "extra"]);
   });
 
-  it.each(["claude-code", "codex"] as const)("%s: when the wrapper really selects its own same-name skill, both are named in a refusal: a discovered skill has no spec name to qualify it by", (runtime) => {
+  it.each(["claude-code", "codex"] as const)("%s: when the wrapper really selects its own same-name skill, both stay: the discovered one keeps its name and the wrapper's takes the wrapper's (#4352)", (runtime) => {
     const home = homeWithSkill(runtime);
     const result = run(runtime, home, filesFor(true, true));
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.errors.join(" ")).toContain('"dynamic" is ambiguous');
+    expect(result.ok, result.ok ? "" : result.errors.join("; ")).toBe(true);
+    if (!result.ok) return;
+    const skills = result.config.selectedResources.skills;
+    expect(skills.filter((s) => s.sourceSpec === "discovered").map((s) => s.effectiveId)).toEqual(["dynamic"]);
+    expect(skills.filter((s) => s.sourceSpec === "local-builder").map((s) => s.effectiveId)).toContain("local-builder:dynamic");
   });
 });
 
@@ -388,25 +391,46 @@ describe("wraps: every resource keeps its own origin", () => {
   });
 
   describe("subagents are projected as one file named after their source file", () => {
-    const withSubagent = (wrapperFile: string) => ({
+    const withSubagent = (wrapperFile: string, wrapperId = "rev") => ({
       ...FILES,
       "/stock/implementer/agent.yaml": STOCK.replace("resources:\n  skills:", "resources:\n  subagents:\n    - { id: rev, path: agents/rev.md }\n  skills:").replace("      guidance: [role, shared:norms]", "      guidance: [role, shared:norms]\n      subagents: [rev]"),
-      "/mine/local-builder/agent.yaml": WRAPPER.replace("resources:\n  skills:", `resources:\n  subagents:\n    - { id: rev, path: ${wrapperFile} }\n  skills:`).replace("        skills: [unslop]", "        skills: [unslop]\n        subagents: [rev]"),
+      "/mine/local-builder/agent.yaml": WRAPPER.replace("resources:\n  skills:", `resources:\n  subagents:\n    - { id: ${wrapperId}, path: ${wrapperFile} }\n  skills:`).replace("        skills: [unslop]", `        skills: [unslop]\n        subagents: [${wrapperId}]`),
     });
+    const projected = (files: Record<string, string>) => {
+      // The shared spec's own `tdd` is left out: this is about subagents, not the stock/shared skill ambiguity.
+      const result = resolve({ ...files, "/stock/shared/agent.yaml": SHARED.replace("    - { id: tdd, path: skills/shared-tdd }\n", "") });
+      const resolved = resolveNodeConfig(ctxFor(result));
+      if (!resolved.ok) throw new Error(resolved.errors.join("; "));
+      const plan = planProjection({ config: resolved.config, collisions: result.collisions, fsOps: { readFile: () => "{}", exists: () => true } });
+      if (!plan.ok) throw new Error(plan.errors.join("; "));
+      return plan.plan.entries.filter((e) => e.category === "subagent").map((e) => [e.effectiveId, e.absolutePath, e.fileName] as const).sort();
+    };
 
     it("keeps both when their files have different names", () => {
       const config = select(withSubagent("agents/mine-rev.md"));
       expect(ids(config.selectedResources.subagents)).toEqual(["implementer:rev", "rev"]);
     });
 
-    it("refuses, naming the file, when both would be written to the same one", () => {
-      const result = resolveNodeConfig(ctxFor(resolve(withSubagent("other/rev.md"))));
+    it("writes the one the wrapper adds under its own name when both files are named alike, and the stock one as it is (#4352)", () => {
+      expect(projected(withSubagent("other/rev.md", "mine"))).toEqual([
+        ["mine", "/mine/local-builder/other/rev.md", "mine.md"],
+        ["rev", "/stock/implementer/agents/rev.md", undefined],
+      ]);
+    });
+
+    it("falls back to the wrapper's name when the added id is the other file's own stem, and refuses only when that name is held too", () => {
+      expect(projected(withSubagent("other/rev.md"))).toEqual([
+        ["implementer:rev", "/stock/implementer/agents/rev.md", undefined],
+        ["rev", "/mine/local-builder/other/rev.md", "local-builder-rev.md"],
+      ]);
+      const held = { ...withSubagent("other/rev.md"), "/stock/implementer/agent.yaml": withSubagent("x")["/stock/implementer/agent.yaml"].replace("- { id: rev, path: agents/rev.md }", "- { id: rev, path: agents/rev.md }\n    - { id: other, path: agents/local-builder-rev.md }").replace("subagents: [rev]", "subagents: [rev, other]") };
+      const result = resolveNodeConfig(ctxFor(resolve(held)));
       expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.errors.join(" ")).toContain('"rev" (declared in: local-builder) and "implementer:rev" (declared in: implementer) would be projected to the same file, rev.md');
+      if (!result.ok) expect(result.errors.join(" ")).toContain("would both be projected to the file");
     });
   });
 
-  it("a stock skill found on disk and a selected wrapper skill of the same name are refused, naming both: a discovered skill has no spec name to qualify it by", () => {
+  it("a stock skill found on disk and a selected wrapper skill of the same name both stay: the stock one keeps its name and the wrapper's takes the wrapper's (#4352)", () => {
     const home = mkdtempSync(join(tmpdir(), "wrap-disc2-"));
     mkdirSync(join(home, ".claude", "skills", "dynamic"), { recursive: true });
     writeFileSync(join(home, ".claude", "skills", "dynamic", "SKILL.md"), "---\nname: dynamic\ndescription: Found\n---\nBody\n");
@@ -415,8 +439,24 @@ describe("wraps: every resource keeps its own origin", () => {
       "/mine/local-builder/agent.yaml": `name: local-builder\nversion: "1.0"\nwraps:\n  ref: path:/stock/discoverer\nresources:\n  skills:\n    - { id: dynamic, path: skills/dynamic }\nprofiles:\n  default:\n    adds:\n      uses:\n        skills: [dynamic]\n`,
     };
     const result = resolveNodeConfig({ ...ctxFor(resolve(files)), homedir: home });
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.errors.join(" ")).toContain('"dynamic" is ambiguous with the profile\'s own "dynamic" (found on disk at');
+    expect(result.ok, result.ok ? "" : result.errors.join("; ")).toBe(true);
+    if (!result.ok) return;
+    const skills = result.config.selectedResources.skills;
+    expect(skills.map((s) => [s.effectiveId, s.sourceSpec]).sort()).toEqual([["dynamic", "discovered"], ["local-builder:dynamic", "local-builder"]]);
+  });
+
+  it("keeps both when the stock qualifier is already taken, the wrapper's resource taking the wrapper's own name (#4352)", () => {
+    const skill = (id: string, path: string) => `    - { id: "${id}", path: ${path} }\n`;
+    const files = {
+      // The stock spec declares `plain:tdd` and `tdd`, so `plain:tdd` is not free to name the stock `tdd` by.
+      "/stock/plain/agent.yaml": `name: plain\nversion: "1"\nresources:\n  skills:\n${skill("plain:tdd", "skills/a")}${skill("tdd", "skills/b")}profiles:\n  default:\n    uses:\n      skills: ["plain:tdd", tdd]\n`,
+      "/mine/local-builder/agent.yaml": `name: local-builder\nversion: "1"\nwraps:\n  ref: path:/stock/plain\nresources:\n  skills:\n${skill("tdd", "skills/c")}profiles:\n  default:\n    adds:\n      uses:\n        skills: [tdd]\n`,
+    };
+    const result = resolve(files);
+    const resolved = resolveNodeConfig(ctxFor(result));
+    if (!resolved.ok) throw new Error(resolved.errors.join("; "));
+    expect(resolved.config.selectedResources.skills.map((s) => [s.effectiveId, (s.resource as { path: string }).path]).sort())
+      .toEqual([["local-builder:tdd", "skills/c"], ["plain:tdd", "skills/a"], ["tdd", "skills/b"]]);
   });
 
   it("a name no spec declares and a name two specs declare keep their own errors, the second with the qualified-name remedy", () => {
@@ -563,19 +603,22 @@ describe("wraps: two selected resources never share a destination", () => {
     ]);
   });
 
-  it("refuses a stock subagent selected by its qualified name and a wrapper subagent that would be written to the same file", () => {
-    const result = resolveNodeConfig(ctxFor(resolve({
+  it("writes a stock subagent selected by its qualified name and a wrapper subagent of the same file name to different files (#4352)", () => {
+    const files = {
       ...FILES,
-      "/stock/shared/agent.yaml": SHARED.replace("resources:\n", "resources:\n  subagents:\n    - { id: rev, path: agents/rev.md }\n"),
+      "/stock/shared/agent.yaml": SHARED.replace("    - { id: tdd, path: skills/shared-tdd }\n", "").replace("resources:\n", "resources:\n  subagents:\n    - { id: rev, path: agents/rev.md }\n"),
       "/stock/implementer/agent.yaml": STOCK.replace("      guidance: [role, shared:norms]", "      guidance: [role, shared:norms]\n      subagents: [shared:rev]"),
       "/mine/local-builder/agent.yaml": WRAPPER
         .replace("resources:\n", "resources:\n  subagents:\n    - { id: rev, path: other/rev.md }\n")
         .replace("        skills: [unslop]", "        skills: [unslop]\n        subagents: [rev]"),
-    })));
-    const planned = result.ok
-      ? result.config.selectedResources.subagents.map(entry => [entry.effectiveId, entry.sourcePath, entry.resource.path])
-      : result.errors;
-    expect(planned).toEqual(expect.arrayContaining([expect.stringContaining("same file, rev.md")]));
+    };
+    const result = resolve(files);
+    const resolved = resolveNodeConfig(ctxFor(result));
+    if (!resolved.ok) throw new Error(resolved.errors.join("; "));
+    const plan = planProjection({ config: resolved.config, collisions: result.collisions, fsOps: { readFile: () => "{}", exists: () => true } });
+    if (!plan.ok) throw new Error(plan.errors.join("; "));
+    expect(plan.plan.entries.filter(entry => entry.category === "subagent").map(entry => [entry.effectiveId, entry.absolutePath, entry.fileName]).sort())
+      .toEqual([["rev", "/mine/local-builder/other/rev.md", "local-builder-rev.md"], ["shared:rev", "/stock/shared/agents/rev.md", undefined]]);
   });
 });
 
@@ -609,14 +652,10 @@ describe("wraps: same-id Claude settings fragments", () => {
     expect(planned.plan.entries.filter(entry => entry.category === "runtime_resource")).toHaveLength(2);
   });
 
-  it("names the setting and both fragments when they set one value differently, before either replaces the other", () => {
+  it("plans both, with no refusal, when they set one value differently: the merge into the settings file stays as it is (#4352)", () => {
     const { plan: planned } = plan({ model: "stock-model" }, { model: "wrapper-model" });
-    expect(planned.ok).toBe(false);
-    if (!planned.ok) {
-      const text = planned.errors.join(" ");
-      expect(text).toContain('"implementer:seat-hook" and "seat-hook" both set "model"');
-      expect(text).toContain("give the added resource its own id");
-    }
+    if (!planned.ok) throw new Error(planned.errors.join("; "));
+    expect(planned.plan.entries.filter(entry => entry.category === "runtime_resource").map(entry => entry.effectiveId).sort()).toEqual(["implementer:seat-hook", "seat-hook"]);
   });
 });
 
@@ -641,4 +680,30 @@ profiles:
     fsOps: { readFile: path => JSON.stringify({ model: path.endsWith("one.json") ? "first" : "second" }), exists: () => true } });
   if (!planned.ok) throw new Error(planned.errors.join("; "));
   expect(planned.plan.entries.map(entry => entry.effectiveId)).toEqual(["alpha:config", "config"]);
+});
+
+it("plans two imports that both declare the id config as it does on main: each under its own spec's name, both applied (#4352)", () => {
+  const fragment = (id: string) => `name: ${id}\nversion: "1"\nresources:\n  runtime_resources:\n    - { id: config, runtime: claude-code, type: claude_settings_fragment, path: ${id}.json }\n`;
+  const result = resolve({
+    "/stock/alpha/agent.yaml": fragment("alpha"),
+    "/stock/beta/agent.yaml": fragment("beta"),
+    "/stock/plain/agent.yaml": `name: plain
+version: "1"
+imports:
+  - ref: path:/stock/alpha
+  - ref: path:/stock/beta
+profiles:
+  default:
+    uses:
+      runtime_resources: [alpha:config, beta:config]
+`,
+  }, "path:/stock/plain");
+  const resolved = resolveNodeConfig(ctxFor(result));
+  if (!resolved.ok) throw new Error(resolved.errors.join("; "));
+  expect(resolved.config.selectedResources.runtimeResources.map(item => [item.effectiveId, item.resource.id])).toEqual([["alpha:config", "config"], ["beta:config", "config"]]);
+  // Two settings fragments that set one value differently are merged, never refused.
+  const planned = planProjection({ config: resolved.config, collisions: result.collisions,
+    fsOps: { readFile: path => JSON.stringify({ model: path.endsWith("alpha.json") ? "first" : "second" }), exists: () => true } });
+  if (!planned.ok) throw new Error(planned.errors.join("; "));
+  expect(planned.plan.entries.map(entry => [entry.effectiveId, entry.absolutePath])).toEqual([["alpha:config", "/stock/alpha/alpha.json"], ["beta:config", "/stock/beta/beta.json"]]);
 });

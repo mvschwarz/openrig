@@ -511,6 +511,8 @@ export interface PersistedProjectionEntry {
   resourceType?: string;
   mergeStrategy?: string;
   target?: string;
+  /** The file a subagent is written to when another selected subagent's source file has its name (#4352). */
+  fileName?: string;
   /** A skill or supported runtime fragment whose resource follows today's source. */
   onRestore?: SkillOnRestore;
 }

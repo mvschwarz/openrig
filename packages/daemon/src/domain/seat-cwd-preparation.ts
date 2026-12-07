@@ -40,7 +40,7 @@ export function planCwdPreparation(
 
   for (const entry of plan.entries) {
     const targetDir = projectionCopyDirectory(entry, plan.runtime, binding, adapter);
-    if (targetDir) copies.push(...copyFiles(entry.absolutePath, targetDir).map(([source, target]) => inspect(source, target)));
+    if (targetDir) copies.push(...copyFiles(entry.absolutePath, targetDir, new Set(), entry.fileName).map(([source, target]) => inspect(source, target)));
   }
 
   for (const file of files) {
@@ -100,8 +100,8 @@ function projectionCopyDirectory(entry: ProjectionEntry, runtime: string, bindin
 }
 
 /** Inspect every file in a directory projection, including nested helpers. */
-function copyFiles(source: string, targetDir: string, ancestors = new Set<string>()): Array<[string, string]> {
-  if (!fs.statSync(source).isDirectory()) return [[source, path.join(targetDir, path.basename(source))]];
+function copyFiles(source: string, targetDir: string, ancestors = new Set<string>(), fileName?: string): Array<[string, string]> {
+  if (!fs.statSync(source).isDirectory()) return [[source, path.join(targetDir, fileName ?? path.basename(source))]];
   const realSource = fs.realpathSync(source);
   if (ancestors.has(realSource)) throw new Error(`Cyclic startup resource directory: ${source}`);
   const parents = new Set(ancestors).add(realSource);

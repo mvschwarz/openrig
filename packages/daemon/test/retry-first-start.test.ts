@@ -254,3 +254,52 @@ describe("a Claude seat's first-start retry (OPR.0.7.0.9)", () => {
     }
   });
 });
+
+describe("a first start whose selection the planner refuses (#4352)", () => {
+  it("is refused with its reason before any terminal exists, again on the kernel's first-start launch, and launches once the selection is fixed", async () => {
+    const db = createFullTestDb();
+    closers.push(() => db.close());
+    // The planner refuses an absolute path after `openrig-home:`.
+    const refused = `name: implementer\nversion: "1.0.0"\nresources:\n  plugins:\n    - id: bad\n      source: { kind: local, path: "openrig-home:/abs/plugin" }\nprofiles:\n  default:\n    uses:\n      plugins: [bad]\n`;
+    const fixed = `name: implementer\nversion: "1.0.0"\nprofiles:\n  default:\n    uses: {}\n`;
+    const files: Record<string, string> = { [root]: "", [`${root}/agent/agent.yaml`]: refused };
+    const adapter: RuntimeAdapter = {
+      runtime: "pi",
+      listInstalled: vi.fn(async () => []),
+      project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })),
+      checkReady: vi.fn(async () => ({ ready: true })),
+      launchHarness: vi.fn(async () => ({ ok: true })),
+    };
+    const tmux = mockTmuxAdapter();
+    const setup = createTestApp(db, { tmux, adapters: { pi: adapter },
+      podInstantiatorFsOps: { exists: path => path in files, readFile: path => { if (!(path in files)) throw new Error(`Missing ${path}`); return files[path]!; } } });
+    const rig = setup.rigRepo.createRig("first-start");
+    expect((await setup.rigExpansionService.expand({ rigId: rig.id, pod: { id: "dev", label: "Dev", members: [{ id: "sibling", agentRef: "builtin:terminal", profile: "none", runtime: "terminal", cwd: root }], edges: [] } })).ok).toBe(true);
+    const terminals = () => vi.mocked(tmux.createSession).mock.calls.length;
+    const before = terminals();
+
+    const added = await setup.podInstantiator.addMemberToPod(rig.id, "dev", member, root);
+    expect(added, JSON.stringify(added)).toMatchObject({ ok: true, result: { node: { status: "failed", logicalId: "dev.pi" } } });
+    const node = setup.rigRepo.getRig(rig.id)!.nodes.find(n => n.logicalId === "dev.pi")!;
+    expect(terminals()).toBe(before);
+    expect(setup.sessionRegistry.getSessionsForRig(rig.id).filter(s => s.nodeId === node.id)).toEqual([]);
+
+    // The kernel's first start of the same seat (launchBinding) goes through the same launch and is refused the same way.
+    const pod = { id: "dev", label: "Dev", members: [{ id: "pi", agentRef: "local:agent", profile: "default", runtime: "pi", model: "provider/model", cwd: root }], edges: [] };
+    const rigSpec = { version: "0.2", name: "first-start", pods: [pod], edges: [] };
+    const start = () => setup.podInstantiator.launchBinding({ rigId: rig.id, rigSpec: rigSpec as never, rigRoot: root, pod: pod as never, member: pod.members[0] as never, qualifiedId: "dev.pi", nodeId: node.id });
+    const again = await start();
+    expect(again.status, JSON.stringify(again)).toBe("failed");
+    expect(JSON.stringify(again)).toContain("openrig-home: requires a relative path");
+    expect(terminals()).toBe(before);
+    expect(adapter.launchHarness).not.toHaveBeenCalled();
+
+    files[`${root}/agent/agent.yaml`] = fixed;
+    const launched = await start();
+    expect(launched.status, JSON.stringify(launched)).toBe("launched");
+    expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
+    expect(terminals()).toBe(before + 1);
+  });
+});
+

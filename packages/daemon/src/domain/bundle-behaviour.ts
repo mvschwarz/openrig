@@ -6,6 +6,7 @@ import { parsePolicySpec, validatePolicySpec } from "./permission-policy/policy-
 import { resolveConcreteHint } from "./runtime-adapter.js";
 import type { AgentSpec, StartupBlock } from "./types.js";
 import { seatAdditionPluginFolder } from "./rigspec-schema.js";
+import { allocateSubagentFiles, type SubagentFileClaim } from "./profile-resolver.js";
 import { normalizePreconditionsBlock } from "./bundle-types.js";
 
 type ObjectValue = Record<string, unknown>;
@@ -320,31 +321,48 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
           // A wrapper's own resource and a stock one that share an id and are both selected stay two resources: the stock one is
           // shown under its spec's qualifier, as the resolver names it, and the wrapper's keeps the id its author wrote.
           const stockUnder = new Map<string, string>();
-          const sameFile = new Set<string>();   // two selected subagents whose files share a name: the adapters would overwrite one with the other
+          const addedUnder = new Map<string, string>();   // #4352: an added resource that takes the wrapper's own name (`<wrapper>:<id>`) as the resolver gives it
+          const projectedFiles = new Map<string, string>();   // an added subagent whose file name another selected subagent holds: the file it is written to instead
+          const sameFile = new Set<string>();   // ...unless that name is held too: no unique file name can be made
           if (scopes.length > 1) {
-            // The same rule the resolver applies to the merged selections, whatever the two are called.
-            const stockAgents = (scopes[0]!.uses?.subagents ?? []).map(selected => candidatesFor(scopes[0]!.root, scopes[0]!.imports, "subagents", selected))
-              .filter(found => found.length === 1).map(([found]) => ({ once: `${found!.owner.file}#subagents#${found!.resource.id}`, file: path.basename((found!.resource as { path: string }).path) }));
-            const selectedAgents = [...stockAgents];   // the stock selections, then each addition in turn: an addition is checked against both
-            for (const selected of scopes[1]!.uses?.subagents ?? []) {
-              const found = candidatesFor(scopes[1]!.root, scopes[1]!.imports, "subagents", selected);
-              if (found.length !== 1) continue;
-              const once = `${found[0]!.owner.file}#subagents#${found[0]!.resource.id}`;
-              const file = path.basename((found[0]!.resource as { path: string }).path);
-              for (const other of selectedAgents) if (other.once !== once && other.file === file) sameFile.add(once).add(other.once);
-              selectedAgents.push({ once, file });
-            }
+            const wrapperName = scopes[1]!.root.spec.name;
             const stockSelected = new Map<string, { file: string; once: string; qualified: string }>();
             for (const category of categories) for (const selected of scopes[0]!.uses?.[category] ?? []) {
               const only = candidatesFor(scopes[0]!.root, scopes[0]!.imports, category, selected);
               if (only.length === 1) stockSelected.set(`${category}#${selected}`, { file: (only[0]!.resource as { path?: string }).path ?? "", once: `${only[0]!.owner.file}#${category}#${only[0]!.resource.id}`, qualified: `${only[0]!.owner.spec.name}:${only[0]!.resource.id}` });
             }
+            // The same rule the resolver applies to the merged selections, whatever the two are called.
             for (const category of categories) for (const selected of scopes[1]!.uses?.[category] ?? []) {
               const added = candidatesFor(scopes[1]!.root, scopes[1]!.imports, category, selected);
               const stock = stockSelected.get(`${category}#${selected}`);
               const addedOnce = added.length === 1 ? `${added[0]!.owner.file}#${category}#${added[0]!.resource.id}` : undefined;
-              if (!added.length || addedOnce === undefined || !stock || stock.once === addedOnce) continue;
-              stockUnder.set(stock.once, stock.qualified);
+              if (!added.length || addedOnce === undefined) continue;
+              const own = `${wrapperName}:${added[0]!.resource.id}`;
+              // A stock skill found on disk at launch has no spec name to qualify it by, so the added one takes the wrapper's name.
+              if (!stock && category === "skills" && (scopes[0]!.uses?.skills ?? []).includes(selected) && !candidatesFor(scopes[0]!.root, scopes[0]!.imports, category, selected).length) {
+                addedUnder.set(addedOnce, own);
+                continue;
+              }
+              if (!stock || stock.once === addedOnce) continue;
+              // The stock qualifier is used unless another selection of the category already holds it.
+              const held = [...stockSelected.keys()].some(key => key === `${category}#${stock.qualified}`) || [...stockUnder.values()].includes(stock.qualified);
+              if (held) addedUnder.set(addedOnce, own); else stockUnder.set(stock.once, stock.qualified);
+            }
+            // The resolver's own allocation (`allocateSubagentFiles`), given the same claims in the same order: the stock selections,
+            // then each addition in turn.
+            const claims: SubagentFileClaim[] = [];
+            for (const selected of scopes[0]!.uses?.subagents ?? []) {
+              const found = candidatesFor(scopes[0]!.root, scopes[0]!.imports, "subagents", selected);
+              if (found.length === 1) claims.push({ key: `${found[0]!.owner.file}#subagents#${found[0]!.resource.id}`, file: path.basename((found[0]!.resource as { path: string }).path) });
+            }
+            for (const selected of scopes[1]!.uses?.subagents ?? []) {
+              const found = candidatesFor(scopes[1]!.root, scopes[1]!.imports, "subagents", selected);
+              if (found.length !== 1) continue;
+              const key = `${found[0]!.owner.file}#subagents#${found[0]!.resource.id}`;
+              claims.push({ key, file: path.basename((found[0]!.resource as { path: string }).path), candidates: [addedUnder.get(key) ?? selected, `${wrapperName}:${found[0]!.resource.id}`] });
+            }
+            for (const [once, got] of allocateSubagentFiles(claims)) {
+              if ("blockedBy" in got) sameFile.add(once); else projectedFiles.set(once, got.file);
             }
           }
           const seen = new Set<string>();
@@ -366,7 +384,7 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
               const once = `${owner.file}#${category}#${resource.id}`;
               if (seen.has(once)) continue;
               seen.add(once);
-              const named = stockUnder.get(once) ?? selected;   // what the seat's folder and the merged files call it
+              const named = stockUnder.get(once) ?? addedUnder.get(once) ?? selected;   // what the seat's folder and the merged files call it
               if ("runtime" in resource && resource.runtime !== runtime) continue;
               if (category === "plugins" && "pluginType" in resource &&
                 ((resource.pluginType === "codex" && runtime === "claude-code") || (resource.pluginType === "claude" && runtime === "codex"))) continue;
@@ -379,13 +397,13 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
               else view.toldFiles.push(fact);
               if (category === "guidance") continue; // the managed destination is listed once per seat
               if (category === "subagents" && sameFile.has(once)) {
-                unknown(selected, "Two selected subagents would be projected to the same file name.", fact.sourceRefs, seat);
+                unknown(selected, "Two selected subagents would be projected to the same file name, and the added one's own file name is taken too.", fact.sourceRefs, seat);
                 continue;
               }
               const root = runtime === "claude-code" ? ".claude" : runtime === "codex" ? ".agents" : undefined;
               if (root && category === "skills") write(seat, category, "seat_cwd", `${root}/skills/${named}`, fact.sourceRefs);
               else if (root && category === "plugins") write(seat, category, "seat_cwd", `${runtime === "codex" ? ".codex" : root}/plugins/${named}`, fact.sourceRefs);
-              else if (root && category === "subagents") write(seat, category, "seat_cwd", `${runtime === "claude-code" ? ".claude/agents" : ".agents"}/${path.basename(ref)}`, fact.sourceRefs);
+              else if (root && category === "subagents") write(seat, category, "seat_cwd", `${runtime === "claude-code" ? ".claude/agents" : ".agents"}/${projectedFiles.get(once) ?? path.basename(ref)}`, fact.sourceRefs);
               else if (root && category === "runtimeResources" && "type" in resource) {
                 // Match the adapters' declared destinations without calling them or reading host settings.
                 if (runtime === "codex" && resource.type === "codex_config_fragment") {

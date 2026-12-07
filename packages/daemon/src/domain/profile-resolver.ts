@@ -22,6 +22,9 @@ export interface QualifiedResource {
   sourceSpec: string;
   sourcePath: string;
   resource: SkillResource | GuidanceResource | SubagentResource | RuntimeResource | PluginResource;
+  /** A selected subagent that shares its source file's name with another selected subagent (a wrapper's and its stock spec's, #4352):
+   *  the file it is written to, named after its effective id, so the two stay two files. Absent: the source file's own name. */
+  projectedFile?: string;
 }
 
 export interface ResolvedResources {
@@ -509,10 +512,51 @@ function sameResource(a: QualifiedResource, b: QualifiedResource): boolean {
 }
 
 /** A subagent is projected as one file named after its source file, whatever its id, so two selected subagents whose files share a
- *  name would overwrite one another. Skills, plugins and extensions are projected under their effective id, and guidance is merged
- *  by it, so distinct ids keep those apart. */
+ *  name would overwrite one another (#4352: the one the wrapper adds is then written under its effective id, `projectedFile`).
+ *  Skills, plugins and extensions are projected under their effective id, and guidance is merged by it, so distinct ids keep those apart. */
 function subagentFile(entry: QualifiedResource): string {
-  return nodePath.basename((entry.resource as { path: string }).path);
+  return entry.projectedFile ?? nodePath.basename((entry.resource as { path: string }).path);
+}
+
+/** The file a subagent is written to when its source file's name is taken by another selected subagent: its effective id, with any
+ *  character a file name should not carry (the qualifier's colon among them) turned into a dash, and the source file's extension.
+ *  The package preview names the destination with the same function. */
+export function projectedSubagentFile(effectiveId: string, sourceFile: string): string {
+  return `${effectiveId.replace(/[^A-Za-z0-9._-]/g, "-")}${nodePath.extname(sourceFile)}`;
+}
+
+/** One selected subagent as the allocation sees it. `candidates` is present for a subagent the wrapper adds: the names it may be
+ *  written under (its effective id first, then the wrapper's own name) when its source file's name is already held. */
+export interface SubagentFileClaim {
+  key: string;
+  file: string;
+  candidates?: string[];
+}
+
+/** The one rule for which file each subagent is written to (#4352), shared by the resolver and the package preview. The claims come
+ *  in selection order, the stock ones first, then each addition in turn: an addition keeps its source file's name unless an earlier
+ *  claim holds it, then takes its first free candidate. Only an addition that changed (`file`) or could not be placed (`blockedBy`,
+ *  the key of the claim holding its last candidate, and the file name in dispute) appears in the result. */
+export function allocateSubagentFiles(claims: SubagentFileClaim[]): Map<string, { file: string } | { blockedBy: string; file: string }> {
+  const placed: Array<{ key: string; file: string }> = [];
+  const result = new Map<string, { file: string } | { blockedBy: string; file: string }>();
+  for (const claim of claims) {
+    const holder = (name: string) => placed.find((other) => other.key !== claim.key && other.file === name);
+    let file = claim.file;
+    if (claim.candidates && holder(file)) {
+      const names = claim.candidates.map((name) => projectedSubagentFile(name, claim.file));
+      const free = names.find((name) => !holder(name));
+      if (free) {
+        file = free;
+        result.set(claim.key, { file: free });
+      } else {
+        const last = names[names.length - 1]!;
+        result.set(claim.key, { blockedBy: holder(last)!.key, file: last });
+      }
+    }
+    placed.push({ key: claim.key, file });
+  }
+  return result;
 }
 
 function resolveSelections(
@@ -538,29 +582,48 @@ function resolveSelections(
         // Two different resources under one id, both selected: the stock one is shown under the stock spec's qualifier,
         // exactly the name the wrapper's pool already gives it, and the added one keeps the id the wrapper's author wrote.
         const clash = inherited[cat][clashAt]!;
-        if (clash.sourceSpec === "discovered") {   // found on disk, not declared by a spec: there is no spec name to qualify it by
-          errors.push(`Profile adds ${cat}: "${entry.effectiveId}" is ambiguous with the profile's own "${clash.effectiveId}" (found on disk at ${clash.sourcePath}; declared in: ${entry.sourceSpec}). Give the added resource its own id, or leave it out`);
+        const resourceId = (clash.resource as { id: string }).id;
+        const qualified = `${clash.sourceSpec}:${resourceId}`;
+        const taken = (name: string) => inherited[cat].some((existing) => existing.effectiveId === name) || addedHere.some((existing) => existing.effectiveId === name);
+        if (clash.sourceSpec !== "discovered" && qualified !== clash.effectiveId && !taken(qualified)) {
+          inherited[cat][clashAt] = { ...clash, effectiveId: qualified };
+        } else {
+          // #4352: a stock resource found on disk has no spec name to qualify it by, and a stock qualifier can already be taken. Either way
+          // the added resource takes the wrapper's own name instead: `<wrapper>:<id>`. The stock resource keeps what it has.
+          const own = `${baseSpecName}:${(entry.resource as { id: string }).id}`;
+          if (taken(own) || own === entry.effectiveId) {   // no unique name can be made: the two cannot be told apart
+            errors.push(`Profile adds ${cat}: "${entry.effectiveId}" is ambiguous with the profile's own "${clash.effectiveId}" (declared in: ${clash.sourceSpec === "discovered" ? `found on disk at ${clash.sourcePath}` : clash.sourceSpec}; added from: ${entry.sourceSpec}), and "${own}" is taken too. Qualify the added resource's id with its spec name (${entry.sourceSpec}:<id>), give it another id, or leave it out`);
+            continue;
+          }
+          inherited[cat].push({ ...entry, effectiveId: own });
+          addedHere.push({ ...entry, effectiveId: own });
           continue;
         }
-        const qualified = `${clash.sourceSpec}:${(clash.resource as { id: string }).id}`;
-        if (qualified === clash.effectiveId || inherited[cat].some((existing) => existing.effectiveId === qualified)) {   // the name is taken: the two cannot be told apart
-          errors.push(`Profile adds ${cat}: "${entry.effectiveId}" is declared by both ${clash.sourceSpec} and ${entry.sourceSpec} under one name. Give the added resource its own id, or leave it out`);
-          continue;
-        }
-        inherited[cat][clashAt] = { ...clash, effectiveId: qualified };
       }
       inherited[cat].push(entry);
       addedHere.push(entry);
     }
-    // Checked on the merged selections, whatever the two are called: a subagent is written as one file named after its source file.
+    // #4352: a subagent is written as one file named after its source file. An added subagent whose file name another selected subagent
+    // already holds is written under its effective id instead, so both land in their own files with their own content.
     if (cat === "subagents") {
-      for (const entry of addedHere) {
-        const other = inherited[cat].find((existing) => existing !== entry && subagentFile(existing) === subagentFile(entry) && !sameResource(existing, entry));
-        if (other) {
-          errors.push(`Profile adds ${cat}: "${entry.effectiveId}" (declared in: ${entry.sourceSpec}) and "${other.effectiveId}" (declared in: ${other.sourceSpec}) would be projected to the same file, ${subagentFile(entry)}. ` +
-            "Give the added resource's file its own name, or leave it out");
+      // Its effective id first; when that is the very name already held (an id that equals the other file's stem), the wrapper's own name.
+      const keyOf = (entry: QualifiedResource) => `${entry.sourcePath}#${(entry.resource as { id: string }).id}`;
+      const addedKeys = new Set(addedHere.map(keyOf));
+      const all = inherited[cat];
+      const allocation = allocateSubagentFiles(all.map((entry) => ({
+        key: keyOf(entry), file: subagentFile(entry),
+        ...(addedKeys.has(keyOf(entry)) ? { candidates: [entry.effectiveId, `${baseSpecName}:${(entry.resource as { id: string }).id}`] } : {}),
+      })));
+      inherited[cat] = all.map((entry) => {
+        const got = allocation.get(keyOf(entry));
+        if (!got) return entry;
+        if ("blockedBy" in got) {   // no unique file name can be made
+          const taken = all.find((other) => keyOf(other) === got.blockedBy)!;
+          errors.push(`Profile adds ${cat}: "${entry.effectiveId}" (declared in: ${entry.sourceSpec}) and "${taken.effectiveId}" (declared in: ${taken.sourceSpec}) would both be projected to the file ${got.file}. Give the added resource's id or file its own name, or leave it out`);
+          return entry;
         }
-      }
+        return { ...entry, projectedFile: got.file };
+      });
     }
   }
   return errors.length > 0 ? null : inherited;

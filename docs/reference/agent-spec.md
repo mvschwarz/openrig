@@ -259,12 +259,14 @@ profiles:
   with the same id, both are kept: the wrapper's under the id its author wrote, the stock spec's under
   `<stock name>:<id>`, so a skill folder, a guidance block or a saved record for one never replaces the other. A
   wrapper resource with that id that the profile does not select changes nothing. Selecting the same resource again, by
-  any name, adds nothing. Two selected subagents are written as files named after their source files, so a wrapper
-  subagent whose file has the same name as a stock one's, or as another wrapper subagent's, is refused, naming the file, whatever the two are called; give
-  one file another name. Two Claude settings fragments that declare one id are merged into one file, the later over the earlier,
-  so when they set the same value differently the plan is refused, naming the setting and both fragments; fragments that
-  set different things are both applied. A skill found on disk rather than declared by the stock spec has no stock name
-  to qualify it by, so a selected wrapper skill with the same name is refused, naming both.
+  any name, adds nothing. A subagent is written as a file named after its source file; the stock subagents come first,
+  then the wrapper's in the order it selects them, and a wrapper subagent whose file name an earlier one already holds is
+  written as `<its id>.<extension>` instead, or `<wrapper name>-<id>.<extension>` when that name is held too. The file
+  name is saved with the seat's selection, so a restore writes the same files. Two Claude settings fragments that declare one id are
+  merged into one file, the later over the earlier, as for any two fragments. A skill found on disk rather than declared
+  by the stock spec has no stock name to qualify it by, so a selected wrapper skill with the same name is named
+  `<wrapper name>:<id>`. The same name is used when a stock resource's `<stock name>:<id>` is already taken. An error is
+  left only where no unique name can be made at all; it names both resources and what to change.
 - **Other clashes are as for any spec.** An unqualified id that two sources declare is the usual "ambiguous" error naming
   both, and a name nothing declares is "not found"; qualify the first.
 - **One level, one base.** The stock spec must not itself wrap, a wrapper must not share its stock spec's name, and a

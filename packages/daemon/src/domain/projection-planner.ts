@@ -39,6 +39,9 @@ export interface ProjectionEntry {
   pluginType?: "claude" | "codex" | "auto";
   /** Set for skills and supported Claude fragments that explicitly follow today's source. */
   onRestore?: SkillOnRestore;
+  /** The file name a file-shaped resource (a subagent) is written under, where it differs from its source file's own name
+   *  (an added subagent whose file name another selected subagent already holds). Absent: the source file's name. */
+  fileName?: string;
 }
 
 export type ClaudeFragmentEntry = ProjectionEntry & { category: "runtime_resource"; resourceType: ClaudeJsonFragmentType };
@@ -74,7 +77,9 @@ export interface ProjectionInput {
   fsOps: ProjectionFsOps;
   /** Optional: resolve target path for conflict detection. If absent, all entries are safe_projection.
    *  P17: the source absolutePath rides as the 4th arg so file-shaped targets
-   *  (subagent basenames) can be derived; existing 3-arg callers unaffected. */
+   *  (subagent basenames) can be derived; existing 3-arg callers unaffected.
+   *  A subagent written under another file name (`ProjectionEntry.fileName`) rides as a path in the source's folder
+   *  that ends in that name, so the basename is the file's destination name. */
   resolveTargetPath?: (category: string, effectiveId: string, cwd: string, sourcePath?: string) => string | null;
   /** P20 — the projector's LAST-written hash for a target (from the projection
    *  manifest), or null. Absent → classify falls back to P17 (hash_conflict).
@@ -105,16 +110,11 @@ const CATEGORY_MAP: Record<string, ProjectionEntry["category"]> = {
  */
 export function planProjection(input: ProjectionInput): PlanResult {
   const { config, collisions, fsOps } = input;
-  const errors: string[] = [];
   const diagnostics: string[] = [];
   const entries: ProjectionEntry[] = [];
-  const fragmentSources: FragmentSource[] = [];
 
-  // Check for import/import ambiguity in selected resources
-  const ambiguityErrors = checkAmbiguity(config.selectedResources, collisions);
-  if (ambiguityErrors.length > 0) {
-    return { ok: false, errors: ambiguityErrors };
-  }
+  const rejections = projectionRejections(config, collisions);
+  if (rejections.length > 0) return { ok: false, errors: rejections };
 
   // Record collision diagnostics
   for (const col of collisions) {
@@ -147,10 +147,6 @@ export function planProjection(input: ProjectionInput): PlanResult {
       if (catKey === "plugins") {
         const pluginSource = (qr.resource as { source: { kind: string; path: string } }).source;
         resourcePath = pluginSource.path;
-        if (resourcePath.startsWith("openrig-home:") && nodePath.isAbsolute(resourcePath.slice("openrig-home:".length))) {
-          errors.push(`Plugin "${qr.effectiveId}": openrig-home: requires a relative path.`);
-          return { ok: false, errors };
-        }
         absolutePath = resolvePluginPath(resourcePath, qr.sourcePath, OPENRIG_HOME);
       } else {
         resourcePath = (qr.resource as { path: string }).path;
@@ -177,8 +173,9 @@ export function planProjection(input: ProjectionInput): PlanResult {
         if (resource.runtime === "claude-code" && isClaudeJsonFragmentType(resource.type) && resource.onRestore === "follow_source") {
           entry.onRestore = "follow_source";
         }
-        if (isClaudeJsonFragmentType(resource.type)) fragmentSources.push({ id: resource.id, effectiveId: qr.effectiveId, type: resource.type, absolutePath });
       }
+
+      if (catKey === "subagents" && qr.projectedFile) entry.fileName = qr.projectedFile;
 
       if (catKey === "plugins") {
         const pluginRes = qr.resource as { pluginType?: "claude" | "codex" | "auto" };
@@ -194,7 +191,10 @@ export function planProjection(input: ProjectionInput): PlanResult {
 
       // Classify using hash-based conflict detection
       if (input.resolveTargetPath) {
-        const targetPath = input.resolveTargetPath(catSingular, qr.effectiveId, config.cwd, entry.absolutePath);
+        const targetPath = input.resolveTargetPath(
+          catSingular, qr.effectiveId, config.cwd,
+          entry.fileName ? nodePath.join(nodePath.dirname(entry.absolutePath), entry.fileName) : entry.absolutePath,
+        );
         if (targetPath) {
           // P17 dir-shaped realism: a skill source is a DIRECTORY — compare the
           // representative SKILL.md (readFile on a dir would throw the classifier
@@ -229,11 +229,6 @@ export function planProjection(input: ProjectionInput): PlanResult {
     }
   }
 
-  // Two settings fragments of one declared id (a stock one and a wrapper's own) are merged into one file, the later over the earlier:
-  // a value they set differently is said before either is written.
-  const fragmentErrors = sameIdFragmentConflicts(fragmentSources, fsOps);
-  if (fragmentErrors.length > 0) return { ok: false, errors: fragmentErrors };
-
   // Sort deterministically: by category then effectiveId
   entries.sort((a, b) => {
     const catCmp = a.category.localeCompare(b.category);
@@ -261,35 +256,31 @@ export function planProjection(input: ProjectionInput): PlanResult {
   };
 }
 
-// -- Same-id fragments --
+// -- What a seat's saved startup context keeps of an entry --
 
-/** The first key path at which both objects set a different plain value (arrays are merged, never replaced), or null. */
-function conflictingPath(a: unknown, b: unknown, at = ""): string | null {
-  const plain = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-  if (plain(a) && plain(b)) {
-    for (const key of Object.keys(a)) if (Object.prototype.hasOwnProperty.call(b, key)) { const found = conflictingPath(a[key], b[key], at ? `${at}.${key}` : key); if (found) return found; }
-    return null;
-  }
-  if (Array.isArray(a) && Array.isArray(b)) return null;
-  return Object.is(a, b) ? null : (at || "(whole file)");
+/** The properties of a plan entry that a seat's saved startup context keeps (`projection_entries_json`), for a launch and a runtime
+ *  switch alike: a restore replays the saved entries without resolving the spec again, so a property left out here is lost to it (#4352:
+ *  the file name a subagent was given). */
+export function savedProjectionEntry(e: ProjectionEntry) {
+  return {
+    category: e.category, effectiveId: e.effectiveId, sourceSpec: e.sourceSpec, sourcePath: e.sourcePath, resourcePath: e.resourcePath,
+    absolutePath: e.absolutePath, resourceType: e.resourceType, mergeStrategy: e.mergeStrategy, target: e.target,
+    ...(e.fileName ? { fileName: e.fileName } : {}),
+    ...(e.onRestore ? { onRestore: e.onRestore } : {}),
+  };
 }
 
-/** A selected Claude JSON fragment: the id its manifest declares (an id may itself contain a colon), the name it is selected under, and its source. */
-interface FragmentSource { id: string; effectiveId: string; type: string; absolutePath: string }
+// -- Rejections that need no terminal --
 
-function sameIdFragmentConflicts(fragments: FragmentSource[], fsOps: Pick<ProjectionFsOps, "readFile">): string[] {
-  const errors: string[] = [];
-  for (let i = 0; i < fragments.length; i += 1) {
-    for (let j = i + 1; j < fragments.length; j += 1) {
-      const a = fragments[i]!; const b = fragments[j]!;
-      if (a.type !== b.type || a.id !== b.id || a.absolutePath === b.absolutePath) continue;
-      let at: string | null;
-      try { at = conflictingPath(JSON.parse(fsOps.readFile(a.absolutePath)), JSON.parse(fsOps.readFile(b.absolutePath))); } catch { continue; }   // an unreadable source is the adapter's to report
-      if (at) errors.push(`Runtime resources "${a.effectiveId}" and "${b.effectiveId}" both set "${at}" in ${a.type === "claude_mcp_fragment" ? ".mcp.json" : ".claude/settings.local.json"} to different values, and the later would replace the earlier. ` +
-        "Make one of them leave that setting out, or give the added resource its own id");
-    }
-  }
-  return errors;
+/** Every reason this node's selection cannot be planned. They read only the selection, so a launch asks before it creates a terminal. */
+export function projectionRejections(config: Pick<ResolvedNodeConfig, "selectedResources">, collisions: ResourceCollision[]): string[] {
+  const ambiguous = checkAmbiguity(config.selectedResources, collisions);
+  if (ambiguous.length > 0) return ambiguous;
+  return config.selectedResources.plugins.flatMap((qr) => {
+    const path = (qr.resource as { source: { path: string } }).source.path;
+    return path.startsWith("openrig-home:") && nodePath.isAbsolute(path.slice("openrig-home:".length))
+      ? [`Plugin "${qr.effectiveId}": openrig-home: requires a relative path.`] : [];
+  });
 }
 
 // -- Ambiguity guard --
