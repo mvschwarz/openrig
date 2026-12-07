@@ -165,7 +165,7 @@ export class PiResumeAdapter {
       // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
       // keeps the pane's own lookup, as before.
     const runnerCommand = process.platform === "win32" ? `${shellQuote(process.execPath)} ${cmd.slice("node ".length)}` : cmd;
-    const bareCommand = process.platform === "win32" ? renderWindowsLaunch(runnerCommand, {}) : cmd;
+    const bareCommand = process.platform === "win32" ? renderWindowsLaunch(runnerCommand, {}) : buildPiRunnerCommand(runnerOpts);
     const beforeInput = () => {
       if (beforeNativeDispatch && !beforeNativeDispatch()) throw new Error("Selected history changed before runner resume input");
       const prior = this.fs.exists(seat.runnerStatePath) ? parsePiRunnerState(this.readSafe(seat.runnerStatePath)) : null;
