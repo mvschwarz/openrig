@@ -380,8 +380,16 @@ function claudeArgvIdentity(ids: ClaudeArgvIds, fork: boolean): string | null | 
 
 // Managed fresh/resume/fork launches name the current Claude identity explicitly.
 // Claude flags that take no value, so a launcher can add them without hiding the session it names (#2341: a seat's
-// launcher that adds --no-chrome). Claude's own help lists both as switches (2.1.282).
-const CLAUDE_SWITCH_FLAGS: ReadonlySet<string> = new Set(["--chrome", "--no-chrome"]);
+// launcher that adds --no-chrome). Claude's own help lists them as switches (2.1.282). #4549: a launch wrapper that
+// execs the binary may also add --allow-dangerously-skip-permissions and repeat argv[0] as a positional token; neither
+// names a conversation, so both parsers skip them (claudeWrapperToken).
+const CLAUDE_SWITCH_FLAGS: ReadonlySet<string> = new Set([
+  "--chrome", "--no-chrome", "--allow-dangerously-skip-permissions",
+]);
+
+function claudeWrapperToken(arg: string): boolean {
+  return CLAUDE_SWITCH_FLAGS.has(arg) || (!arg.startsWith("-") && claudeExecutable(arg));
+}
 
 function claudeSessionToken(args: string[]): string | null {
   const parsed = claudeArgvIds(args);
@@ -419,7 +427,7 @@ function claudeArgvIds(args: string[]): { ids: ClaudeArgvIds; fork: boolean } | 
     if (["--permission-mode", "--model", "--name", "--effort"].includes(arg)) { index += 1; continue; }
     if (/^--(?:permission-mode|model|name|settings|effort)=/.test(arg)
       || arg.startsWith("--remote-control=") || arg === "--dangerously-skip-permissions"
-      || CLAUDE_SWITCH_FLAGS.has(arg)) continue;
+      || claudeWrapperToken(arg)) continue;
     const mcpEnd = claudeMcpValueEnd(args, index);
     if (mcpEnd === null) return null;
     if (mcpEnd !== undefined) { index = mcpEnd; continue; }
@@ -472,7 +480,7 @@ function claudeSessionIdentity(args: string[]): string | null | { unparsed: true
     }
     if (/^--(?:permission-mode|model|name|settings|effort)=/.test(arg)
       || arg.startsWith("--remote-control=") || arg === "--dangerously-skip-permissions"
-      || CLAUDE_SWITCH_FLAGS.has(arg)) continue;
+      || claudeWrapperToken(arg)) continue;
     const mcpEnd = claudeMcpValueEnd(args, index);
     if (mcpEnd === null) return unparsed;
     if (mcpEnd !== undefined) { index = mcpEnd; continue; }
