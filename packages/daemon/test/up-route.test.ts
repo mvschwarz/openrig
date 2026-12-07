@@ -29,6 +29,10 @@ function insertStartupContextRow(db: Database.Database, nodeId: string) {
   ).run(nodeId, "[]", "[]", "[]", "claude-code");
 }
 
+// Native Windows always sends the exact-match `=<name>` target; POSIX passes an ordinary name
+// through tmuxSessionWord, which prefixes `=` only for a name that is already a target expression.
+const exactTarget = (name: string): string => (process.platform === "win32" ? `=${name}` : name);
+
 describe("Up API route", () => {
   let db: Database.Database;
   let app: ReturnType<typeof createTestApp>["app"];
@@ -1037,10 +1041,6 @@ edges: []
   //     without needing the full daemon harness.
 
   describe("OPR.0.3.2.CT BLOCKER-2: HG-4 3-part error shape", () => {
-    // Native Windows always sends the exact-match `=<name>` target; POSIX passes an ordinary name
-    // through tmuxSessionWord, which prefixes `=` only for a name that is already a target expression.
-    const exactTarget = (name: string): string => (process.platform === "win32" ? `=${name}` : name);
-
     it("returns null when no import_rig stage is blocked/attention_required (normal partial path)", () => {
       const result = {
         rigId: "rig-1",

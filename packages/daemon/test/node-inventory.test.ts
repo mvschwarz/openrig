@@ -344,7 +344,7 @@ describe("Node Inventory Projection", () => {
     const detail = getNodeDetail(db, "rig-1", "dev.impl");
     expect(detail?.recoveryGuidance?.summary).toContain("native Claude resume");
     expect(detail?.recoveryGuidance?.commands).toContain("claude --permission-mode acceptEdits --resume 'abc-123-def' --name 'dev-impl@test-rig'");
-    expect(detail?.recoveryGuidance?.commands).toContain(process.platform === "win32" ? "Set-Location -LiteralPath '/project'" : "cd '/project'");
+    expect(detail?.recoveryGuidance?.commands).toContain(process.platform === "win32" ? "Set-Location -LiteralPath '/project'" : "cd /project");
     expect(detail?.recoveryGuidance?.commands).toContain("claude --resume");
     expect(detail?.recoveryGuidance?.notes).toContain("Look for session name: dev-impl@test-rig");
     expect(detail?.recoveryGuidance?.notes).toContain("Choose the full conversation option, not summary.");
@@ -366,7 +366,7 @@ describe("Node Inventory Projection", () => {
       "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume --last"
     );
     expect(detail?.recoveryGuidance?.commands).toEqual([
-      process.platform === "win32" ? "Set-Location -LiteralPath '/workspace/app'" : "cd '/workspace/app'",
+      process.platform === "win32" ? "Set-Location -LiteralPath '/workspace/app'" : "cd /workspace/app",
       "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume --last",
     ]);
     expect(detail?.recoveryGuidance?.notes).toContain("flags from current settings");

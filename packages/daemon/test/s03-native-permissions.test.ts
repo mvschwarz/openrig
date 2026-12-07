@@ -174,7 +174,7 @@ describe("S03 future native permission selections (offline; no native effect cla
     expect(resume).toHaveBeenCalledWith(...(runtime === "codex"
       ? ["seat", "codex_id", "original", "/inert", null, "full_bypass", "model"]
       : ["seat", "claude_id", "original", "/inert", "floor", "model", "auto", f.node.id, undefined, undefined, undefined, undefined, undefined, undefined, memberRules,
-        ...Array(6).fill(undefined), f.registry.currentOccupantTenure(f.node.id)!.generationUuid]));
+        ...Array(7).fill(undefined), f.registry.currentOccupantTenure(f.node.id)!.generationUuid]));
   });
   it.each(["fresh", "resume", "fork"])("shared startup applies selected Claude auto on %s and keeps inherited posture separate", async path => {
     const f = fixture("claude-code"); await f.service.setPermissions(input("auto"));

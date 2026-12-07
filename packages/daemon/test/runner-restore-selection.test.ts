@@ -18,6 +18,6 @@ it.each(["pi", "omp"].flatMap(runtime => [false, true].map(selected => ({ runtim
       os.tmpdir(), undefined, undefined, "floor", undefined, [], undefined, guard);
     expect(result).toMatchObject({ kind: "attention_required" });
     expect(resume).toHaveBeenCalledTimes(selected ? 1 : 0);
-    if (selected) expect((resume.mock.calls[0] as unknown[])[7]).toBe(guard);
+    if (selected) expect((resume.mock.calls[0] as unknown[])[8]).toBe(guard);
   } finally { db.close(); }
 });
