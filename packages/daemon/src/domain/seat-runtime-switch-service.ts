@@ -733,20 +733,19 @@ export class SeatRuntimeSwitchService {
         ? null : hooked.successor_resume_token;
       const nativeId = hookedToken ?? ctx.launchResume?.token;
       const nativeType = hookedToken ? hooked.successor_resume_type : ctx.launchResume?.type;
-      let recorded = false;
       if (nativeId) {
         // A community harness's launcher reports `community:<name>`; that type is the preset's own, not a built-in's, so it is
         // accepted here when it names this target. The built-in validator still decides every built-in token.
         const communityToken = isCommunityHarnessRuntime(target) && nativeType === `community:${target}` && usableCommunityNativeRef(nativeId)
           ? { ok: true as const, resumeType: `community:${target}`, token: nativeId } : null;
         const token = communityToken ?? (isCommunityHarnessRuntime(target) ? null : validateResumeToken(target, nativeId));
-        if (token?.ok) recorded = sessionRegistry.updateResumeToken(successor.id, token.resumeType, token.token, hookedToken ? "hook" : "scrape");
+        if (token?.ok) sessionRegistry.updateResumeToken(successor.id, token.resumeType, token.token, hookedToken ? "hook" : "scrape");
       }
       // #4551: a launcher that names its conversation at its first prompt (the handover) may have written its record after
       // the launch wait but before the confirmation. Read that attempt now, so the snapshot below carries it.
-      if (!recorded && ctx.launchResultFile) {
+      if (ctx.launchResultFile) {
         const late = readLaunchResult(launchAttemptAt(ctx.launchResultFile), target);
-        if (late.ok) sessionRegistry.recordLauncherReportedToken(successor.id, `community:${target}`, late.nativeRef);
+        if (late.ok) sessionRegistry.fillLauncherReportedToken(successor.id, `community:${target}`, late.nativeRef);
       }
       const observations = new AppliedLaunchObservationStore(db);
       observations.invalidateGeneration(ctx.predecessorGeneration);

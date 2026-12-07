@@ -273,9 +273,9 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
           : "Run-bound reporting unavailable; using existing unbound install-token reporting."] } : {}) }; }
       const unavailable = `community harness "${this.runtime}": its launch identity is unavailable: ${read.reason}`;
       if (preset.runner) return { ok: false, recovery: "attention_required", error: unavailable };
-      // A launcher that names its conversation only later (at its first prompt) writes after the wait: the seat keeps this
-      // attempt's file, and the refresh before a snapshot reads it then (#4551).
-      return { ok: true, warnings: [unavailable], ...(read.reason.endsWith("wasn't written") ? { launchResultFile: attempt.file } : {}) };
+      // A launcher that names its conversation only later (at its first prompt) writes after the wait, or is still writing
+      // when it ends: the seat keeps this attempt's file, and the refresh before a snapshot reads it then (#4551).
+      return { ok: true, warnings: [unavailable], launchResultFile: attempt.file };
 
     } finally {
       try { await authority?.finish(launchSucceeded); } catch { /* optional reporting cannot change a native launch outcome */ }
