@@ -74,7 +74,7 @@ describe("rig up --existing — resume-original default (OPR.0.3.4.2)", () => {
         res.writeHead(404).end();
       });
     });
-    await new Promise<void>((r) => { server.listen(0, r); });
+    await new Promise<void>((r) => { server.listen(0, "127.0.0.1", r); });
     port = (server.address() as { port: number }).port;
   });
 
@@ -134,6 +134,20 @@ describe("rig up --existing — resume-original default (OPR.0.3.4.2)", () => {
     expect(exitCode).toBe(1);
     // CRITICAL: exactly one POST — nothing auto-substituted a fresh session.
     expect(upBodies).toHaveLength(1);
+  });
+
+  it.each([false, true])("all-drained keptDown is named once and preserved in JSON=%s", async json => {
+    const keptDown = [{ nodeId: "n-agent", logicalId: "worker-s1", reason: "drained pool agent, not started" }];
+    const warning = "Restore: nothing to launch: worker-s1 is a drained seat pool agent, kept down until the pool brings it back.";
+    respond = () => ({ status: "restored", rigId: "rig-1", rigName: "myrig", rigResult: "fully_restored",
+      nodes: [], keptDown, warnings: [warning] });
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "up", "myrig", "--existing", ...(json ? ["--json"] : [])]));
+    expect(exitCode).toBeUndefined();
+    if (json) expect(JSON.parse(logs.find(line => line.startsWith("{"))!).keptDown).toEqual(keptDown);
+    else {
+      expect(logs.join("\n").match(/worker-s1/g)).toHaveLength(1);
+      expect(logs.join("\n")).toContain(warning);
+    }
   });
 
   it("#1332 a partial restore names each awaiting seat by the rig's name and its exact logical id", async () => {

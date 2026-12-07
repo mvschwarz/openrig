@@ -18,7 +18,7 @@ import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { HarnessLaunchResult, NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { InPlaceRestartIo, ProcessFacts } from "../src/domain/seat-restart-in-place.js";
-import { accountLineNames, accountTextMark, darwinProcessFacts, defaultInPlaceRestartIo, linesAfterAnchor, parseEffectiveSettings, procCmdlineArgv, shellWords } from "../src/domain/seat-restart-in-place.js";
+import { accountLineNames, accountTextMark, darwinProcessFacts, defaultInPlaceRestartIo, linesAfterAnchor, observeAfterStop, parseEffectiveSettings, procCmdlineArgv, shellWords } from "../src/domain/seat-restart-in-place.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { CodexThreadIdResolver, type CodexThreadEvidence } from "../src/domain/codex-thread-id.js";
@@ -207,7 +207,7 @@ function world(options: WorldOptions = {}) {
       seatProcessLimitsSet: limitsAdapter.seatProcessLimitsSet.bind(limitsAdapter),
       seatProcessLimitsNotApplied: limitsAdapter.seatProcessLimitsNotApplied.bind(limitsAdapter) } : {}),
     ...(options.processLimitsKeep ? { seatProcessLimitsKeepPlan: async () => options.processLimitsKeep! } : {}),
-    probeSession: async () => ({ state: "present" as const }),
+    probeSession: async () => (paneGone ? { state: "absent" as const } : { state: "present" as const }),
     listPanes: async () => (paneGone ? [] : [{ id: "%1", index: 0, cwd: "/work", width: 80, height: 24, active: true }]),
     getPanePid: async () => (shape === "shell_backed" ? 100 : rows[0]?.pid ?? null),
     getPaneCommand: async () => paneCommand,
@@ -269,6 +269,8 @@ function world(options: WorldOptions = {}) {
   const builds: Array<{ running?: unknown; launchWrapper?: string[]; launchShell?: string }> = [];
   /** Whether each resume command was built as a preview (one that may not write the Codex config). */
   const previews: boolean[] = [];
+  /** The occupant generation each build was given (the binding's launchGeneration). */
+  const launchGenerations: Array<string | undefined> = [];
   const wrapperEnv = options.realResumeBuilder === "env"
     ? (() => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-inplace-wrapper-"));
@@ -313,6 +315,7 @@ function world(options: WorldOptions = {}) {
     runtime: "codex",
     async buildResumeCommand(binding: NodeBinding, opts: { resumeToken: string; running?: { networkOverride: boolean; daemonOptOut: boolean; addDirs: string[] }; launchShell?: string; preview?: boolean }) {
       previews.push(opts.preview === true);
+      launchGenerations.push(binding.launchGeneration);
       builds.push({
         running: opts.running,
         ...(binding.launchWrapper ? { launchWrapper: binding.launchWrapper } : {}),
@@ -397,7 +400,7 @@ function world(options: WorldOptions = {}) {
   });
   const events = () => (db.prepare("SELECT type, payload FROM events WHERE type LIKE 'seat.restart_in_place%' ORDER BY seq").all() as Array<{ type: string; payload: string }>)
     .map((row) => ({ type: row.type, ...JSON.parse(row.payload) }));
-  return { db, service, node, session, calls, launches, proofHomes, builds, previews, events, sessionRegistry, tmux, respawnOpts,
+  return { db, service, node, session, calls, launches, proofHomes, builds, previews, launchGenerations, events, sessionRegistry, tmux, respawnOpts,
     wrapperBinDir: wrapperEnv?.binDir,
     replacementYields, get replacementReads() { return replacementReads; }, get relaunched() { return relaunched; },
     setRows: (next: NativeProcessRow[]) => { rows = next; },
@@ -420,6 +423,25 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     expect(w.previews).toEqual([true]);
     expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
     expect(w.previews).toEqual([true, false]);
+  });
+
+  it("after a new occupant tenure (a handover), the plan and the relaunch are built for the current occupant, whatever the session env names", async () => {
+    const w = world({});
+    const first = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    // A handover mints the successor's tenure (its write of it to the session env, #4225, is best-effort).
+    const current = w.sessionRegistry.mintOccupantTenure(w.node.id, "handover").generationUuid;
+    expect(current).not.toBe(first);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, planOnly: true });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
+    expect(w.launchGenerations).toEqual([current, current]);
+  });
+
+  it("an unreadable occupant ledger doesn't stop the restart: the relaunch is built as before, with no generation of its own", async () => {
+    const w = world({});
+    w.sessionRegistry.currentOccupantTenure = () => { throw new Error("no such table: occupant_tenures"); };
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, planOnly: true });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
+    expect(w.launchGenerations).toEqual([undefined, undefined]);
   });
 
   it("plan reports activity, child processes and settings, and changes nothing", async () => {
@@ -760,8 +782,11 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
   it("names the shared seat refusals: reason, runtime, adopted session", async () => {
     const w = world();
     expect(await w.service.restartInPlace({ seatRef: SEAT })).toMatchObject({ ok: false, code: "missing_reason" });
-    w.db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = ?").run(w.node.id);
+    w.db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(w.node.id);
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "not_codex" });
+    // #3766: a Claude seat is the Claude restart's, unless the caller restarts Codex seats only (the provider switch).
+    w.db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = ?").run(w.node.id);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true, codexOnly: true })).toMatchObject({ ok: false, code: "not_codex" });
     w.db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.node.id);
     w.db.prepare("UPDATE sessions SET origin = 'claimed' WHERE id = ?").run(w.session.id);
     const claimed = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
@@ -870,6 +895,7 @@ describe("rig seat restart --keep-conversation: outcomes", () => {
     expect(w.launches[0]).toEqual({ resumeToken: TOKEN, command: `env CODEX_HOME='${HOME}' codex -m 'gpt-5.5' -s workspace-write resume '${TOKEN}'` });
     expect(w.events().map((event) => [event.type, event.outcome])).toEqual([
       ["seat.restart_in_place_started", undefined], ["seat.restart_in_place_finished", "restarted_account_unverified"]]);
+    expect(w.events().at(-1)).toMatchObject({ sessionId: w.session.id });
   });
 
   it.each([
@@ -1479,6 +1505,19 @@ describe("#3253: a seat with process limits: a restart in place never stops for 
     expect(result).not.toMatchObject({ outcome: "not_started" });
     expect("processLimits" in (result as object)).toBe(false);
     expect(w.respawnOpts).toEqual([expect.objectContaining({ keepLimitOf: w.node.id, processLimitsMode: "recovery" })]);
+    // #3328: the launch dir rides along as launchEnv, not env, so the kept-scope branch is still the one that runs.
+    expect(w.respawnOpts[0]).not.toHaveProperty("env");
+  });
+
+  it("#3328: a direct respawn gives the replacement the folder it runs in as its launch dir, with and without a kept limit", async () => {
+    for (const keep of [true, false]) {
+      const w = world({ shape: "direct_native", remainOnExit: "off", ...(keep ? { processLimited: true, processLimitsKeep: { keep: true } } : {}) });
+      const result = await w.service.restartInPlace({ seatRef: SEAT, reason: "x" });
+      expect(result, `keep=${keep}`).not.toMatchObject({ outcome: "not_started" });
+      const opts = w.respawnOpts[0] as { cwd: string; launchEnv?: Record<string, string> };
+      expect(opts.launchEnv, `keep=${keep}`).toEqual({ OPENRIG_SEAT_LAUNCH_DIR: opts.cwd });
+      expect(opts, `keep=${keep}`).not.toHaveProperty("env");
+    }
   });
 
   it("a bare pane kept in a new scope whose start can't be told reports unknown, not that it went on without the limit", async () => {
@@ -1768,7 +1807,8 @@ describe("post-relaunch identity observation window", () => {
     const rows = replacement(shape);
     const w = world({ shape, replacementRows: read => read <= 4 ? rows.slice(0, -1) : rows,
       afterReplacementYield: async () => {
-        expect(verdicts(w).at(-1)?.verdict).toBe("mismatch");
+        // Only the launcher runs before the native child appears: missing proof, so unconfirmed.
+        expect(verdicts(w).at(-1)?.verdict).toBe("unconfirmed");
         expect(w.events().map(event => event.type)).toEqual(["seat.restart_in_place_started"]);
         expect(w.sessionRegistry.getBindingForNode(w.node.id)?.tmuxPane).toBe("%1");
         if (shape === "direct_native") expect(await w.tmux.getPaneLocalOption("%1", "remain-on-exit")).toBe("on");
@@ -1780,7 +1820,7 @@ describe("post-relaunch identity observation window", () => {
     // Two null attempts each use one strict OS read and one secondary snapshot.
     // The successful attempt uses two fresh strict reads and ONE cached secondary snapshot.
     expect(w.replacementReads).toBe(7);
-    expect(verdicts(w).map(row => row.verdict)).toEqual(["mismatch", "mismatch", "verified"]);
+    expect(verdicts(w).map(row => row.verdict)).toEqual(["unconfirmed", "unconfirmed", "verified"]);
     expect(w.events().map(event => [event.type, event.outcome])).toEqual([
       ["seat.restart_in_place_started", undefined], ["seat.restart_in_place_finished", "restarted_account_unverified"]]);
     expect(w.builds).toHaveLength(1);
@@ -1809,7 +1849,7 @@ describe("post-relaunch identity observation window", () => {
     expect(w.replacementYields).toEqual(Array(30).fill(100));
     // The final failed attempt reads the process table once more to name the failing check; earlier attempts do not.
     expect(w.replacementReads).toBe(63);
-    expect(verdicts(w).map(row => row.verdict)).toEqual(Array(31).fill("mismatch"));
+    expect(verdicts(w).map(row => row.verdict)).toEqual(Array(31).fill("unconfirmed"));
     expect(w.events()).toHaveLength(2);
     expect(w.builds).toHaveLength(1);
     if (shape === "shell_backed") expect(w.launches).toHaveLength(1);
@@ -1978,7 +2018,7 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
         : w.calls.find((call) => call.startsWith("respawn "))!.slice("respawn ".length);
       expect(launchedCommand).toContain(expectedPrefix);
       expect(launchedCommand).toContain("--no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -m 'gpt-5.5' -c 'model_reasoning_effort=\"high\"' resume");
-      expect(launchedCommand).toContain(`'${TOKEN}' --add-dir '/shared/one'`);
+      expect(launchedCommand).toContain(`'${TOKEN}' -C '/work' --add-dir '/shared/one'`);
       // The running Codex kept its login shell, so the relaunch does too.
       expect(launchedCommand).not.toContain("allow_login_shell");
       if (shape === "shell_backed") {
@@ -2031,6 +2071,56 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
     expect("launchShell" in w.builds[0]!).toBe(false);
     expect(w.launches[0]!.command).toContain(`'${path.join(w.wrapperBinDir!, "codex")}' -s workspace-write '-c' 'check_for_update_on_startup=false' -m 'gpt-5.5' resume '${TOKEN}'`);
     expect(w.launches[0]!.command).not.toContain("mtn");
+  });
+
+  it.each([
+    { form: "separate short", args: ["-C", "/seat root"], expected: "/seat root" },
+    { form: "separate long", args: ["--cd", "/seat root"], expected: "/seat root" },
+    { form: "long equals", args: ["--cd=/seat root"], expected: "/seat root" },
+    { form: "joined short", args: ["-C/seat root"], expected: "/seat root" },
+    { form: "joined short equals", args: ["-C=/seat root"], expected: "/seat root" },
+    { form: "relative joined", args: ["-C../seat root"], expected: "/seat root" },
+    { form: "last directory", args: ["-C", "/first", "-C=/seat root"], expected: "/seat root" },
+    { form: "no directory", args: [], expected: "/work" },
+    { form: "other options' values", args: ["--add-dir", "-C/extra", "--image", "-C=/image"], expected: "/work" },
+    { form: "escaped prompt", args: ["--", "-C/prompt"], expected: "/work" },
+    { form: "escaped prompt, spaced", args: ["--", "-C", "/prompt"], expected: "/work" },
+  ])("keeps the running working root for $form on in-place restart", async ({ args, expected }) => {
+    const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, ...args];
+    const w = world({ realResumeBuilder: "env", runningArgs: argv.slice(1).join(" "), runningArgv: argv });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "preserve working root" }))
+      .toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(w.launches[0]!.command).toContain(`resume '${TOKEN}' -C '${expected}'`);
+  });
+
+  it.each([{ args: ["-C../target"] }, { args: ["-C=../target"] }, { args: ["--cd", "../target"] }])(
+    "does not stop when relative cwd $args has no verified Codex process directory", async ({ args }) => {
+      const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, ...args];
+      const w = world({ realResumeBuilder: "env", runningArgv: argv, runningArgs: argv.slice(1).join(" "), facts: { 200: facts({ cwd: null }) } });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "unknown relative base" }))
+        .toMatchObject({ ok: false, code: "settings_unverified" });
+      expect(w.calls).not.toContainEqual(expect.stringMatching(/^signal/));
+      expect(w.launches).toEqual([]);
+    },
+  );
+
+  it("an absolute cwd needs no Codex process-directory base", async () => {
+    const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, "-C=/other/target"];
+    const w = world({ realResumeBuilder: "env", runningArgv: argv, runningArgs: argv.slice(1).join(" "), facts: { 200: facts({ cwd: null }) } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "absolute root" })).toMatchObject({ ok: true });
+    expect(w.launches[0]!.command).toContain(`resume '${TOKEN}' -C '/other/target'`);
+  });
+
+  // Codex launched with -C works there while its process cwd stays the launcher's, so the relaunch keeps the running -C.
+  it("relaunches in the running Codex's -C directory, and in the observed directory when it had none", async () => {
+    const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, "-C", "/seat root"];
+    const withRoot = world({ realResumeBuilder: "env", runningArgs: `-m gpt-5.5 -s workspace-write -c check_for_update_on_startup=false resume ${TOKEN} -C /seat root`, runningArgv: argv });
+    expect(await withRoot.service.restartInPlace({ seatRef: SEAT, reason: "keeps -C" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(withRoot.launches[0]!.command).toContain(`resume '${TOKEN}' -C '/seat root'`);
+
+    const without = world({ realResumeBuilder: "env" });
+    expect(await without.service.restartInPlace({ seatRef: SEAT, reason: "observed cwd" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(without.launches[0]!.command).toContain(`resume '${TOKEN}' -C '/work'`);
   });
 
   it("refuses before stopping or typing when launch_wrapper is selected but SeatLaunchEnvironment is unavailable (never falls back to bare)", async () => {
@@ -2366,4 +2456,65 @@ describe("rig provider assign's plan over a Codex seat", () => {
     expect(result!.detail).toBe(`seat_name_shared: "dev-codex@r" now names the seat in rig r (${takenBy}), not the one this restart was for; nothing was restarted.`);
     expect(result!.recovery).toBeUndefined();
   });
+});
+
+// #3766, the maintainer's round 3: the observer both restarters use after a stop that didn't complete. A link read in
+// state Z (exited, not yet reaped) doesn't run; a row with no state read still counts; an empty read stays unknown.
+describe("observeAfterStop (shared by the Claude and Codex restarts): zombies", () => {
+  const tmux = { listPanes: async () => [{ id: "%1" }] } as never;
+  const links = [{ pid: 10, startedAt: "s10" }, { pid: 11, startedAt: "s11" }];
+  const row = (pid: number, state?: string) => ({ pid, ppid: 1, pgid: pid, executableName: "claude", command: "claude", startedAt: `s${pid}`, ...(state ? { state } : {}) });
+  const observe = (rows: Array<Record<string, unknown>>) => observeAfterStop(tmux, () => rows as never, "dev@rig", "%1", links);
+  it("every link a zombie, same pids and start times: exited", async () => {
+    expect(await observe([row(10, "Z"), row(11, "Z")])).toEqual({ pane: "present", process: "exited", alive: [] });
+  });
+  it("a live link and a zombie: partial, naming only the live one", async () => {
+    expect(await observe([row(10, "S"), row(11, "Z")])).toEqual({ pane: "present", process: "partial", alive: [10] });
+  });
+  it("live links, with or without a state read: running", async () => {
+    expect(await observe([row(10, "R"), row(11, "S")])).toMatchObject({ process: "running", alive: [10, 11] });
+    expect(await observe([row(10), row(11)])).toMatchObject({ process: "running", alive: [10, 11] });
+  });
+  it("an unreadable enumeration stays unknown", async () => {
+    expect(await observe([])).toEqual({ pane: "present", process: "unknown", alive: [] });
+    expect(await observeAfterStop(tmux, () => { throw new Error("ps failed"); }, "dev@rig", "%1", links)).toMatchObject({ process: "unknown" });
+  });
+});
+
+// #4258, the maintainer's round 4, item 2: the final pane read through the real adapter's error classes. The adapter's
+// list-panes answers an empty list when tmux can't be reached, so only a session positively absent reads gone.
+describe("observeAfterStop through the real tmux adapter: a pane that couldn't be read isn't gone", () => {
+  const links = [{ pid: 10, startedAt: "s10" }, { pid: 11, startedAt: "s11" }];
+  const row = (pid: number, state?: string) => ({ pid, ppid: 1, pgid: pid, executableName: "claude", command: "claude", startedAt: `s${pid}`, ...(state ? { state } : {}) });
+  const PANE = "%1|0|/w|80|24|1\n";
+  /** list-panes and has-session answer as given; anything else answers empty. */
+  const adapter = (listPanes: string | Error, hasSession: string | Error) => new RealTmuxAdapter(async (cmd: string) => {
+    const answer = cmd.includes("list-panes") ? listPanes : cmd.includes("has-session") ? hasSession : "";
+    if (answer instanceof Error) throw answer;
+    return answer;
+  });
+  const NO_SERVER = () => new Error("no server running on /tmp/tmux-1000/default");
+  const NO_SOCKET = () => new Error("error connecting to /tmp/tmux-1000/default (No such file or directory)");
+  const ABSENT = () => new Error("can't find session: =dev@rig");
+  const pane = {
+    present: () => adapter(PANE, ""),
+    "another pane listed": () => adapter("%7|0|/w|80|24|1\n", ""),
+    "confirmed absent": () => adapter(ABSENT(), ABSENT()),
+    "no server": () => adapter(NO_SERVER(), NO_SERVER()),
+    "socket unreachable": () => adapter(NO_SOCKET(), NO_SOCKET()),
+    "empty list, then the session present": () => adapter("", ""),
+    "empty list, then the probe denied": () => adapter("", new Error("error connecting to /tmp/tmux-1000/default (Permission denied)")),
+  } as const;
+  const expected = { present: "present", "another pane listed": "gone", "confirmed absent": "gone", "no server": "unknown",
+    "socket unreachable": "unknown", "empty list, then the session present": "unknown", "empty list, then the probe denied": "unknown" } as const;
+  const processes = { exited: [row(99)], running: [row(10), row(11)], "all zombie": [row(10, "Z"), row(11, "Z")], unknown: [] } as const;
+  const processExpected = { exited: "exited", running: "running", "all zombie": "exited", unknown: "unknown" } as const;
+  for (const [paneCase, make] of Object.entries(pane)) {
+    for (const [processCase, rows] of Object.entries(processes)) {
+      it(`pane ${paneCase}, process ${processCase}`, async () => {
+        const seen = await observeAfterStop(make(), () => rows as never, "dev@rig", "%1", links);
+        expect(seen).toMatchObject({ pane: expected[paneCase as keyof typeof expected], process: processExpected[processCase as keyof typeof processExpected] });
+      });
+    }
+  }
 });

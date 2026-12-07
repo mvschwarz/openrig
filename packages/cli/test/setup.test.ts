@@ -54,13 +54,34 @@ function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCod
     .finally(() => { console.log = orig; });
 }
 
+// The daemon writes OpenRig's activity hooks to the Codex home's hooks.json when that file already exists, and inline in
+// config.toml otherwise; their trust and the hooks feature stay in config.toml. Setup's list says the same, per home.
+it.each([false, true])("names hooks.json for the activity hooks only when the Codex home already has one: %s", async (hasHooksJson) => {
+  const result = await runSetup(makeDeps({ env: { HOME: "/synthetic/home", CODEX_HOME: "/synthetic/codex" },
+    exists: (p: string) => hasHooksJson && p === "/synthetic/codex/hooks.json" }), { dryRun: true });
+  const config = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/config.toml"))!.purpose;
+  const hooksJson = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/hooks.json"));
+  expect(config).toContain("Codex hooks turned on");
+  if (hasHooksJson) {
+    expect(result.runtimeConfig).toHaveLength(9);
+    expect(hooksJson?.purpose).toContain("OpenRig's four activity hooks (SessionStart, UserPromptSubmit, Stop and PermissionRequest)");
+    expect(config).toContain("the trust for OpenRig's four activity hooks");
+    expect(config).not.toContain("OpenRig's four activity hooks and their trust");
+  } else {
+    expect(result.runtimeConfig).toHaveLength(8);
+    expect(hooksJson).toBeUndefined();
+    expect(config).toContain("OpenRig's four activity hooks and their trust");
+  }
+});
+
 function expectRuntimeConfigDisclosure(result: SetupResult): void {
   // Setup leaves cmux configuration alone; only managed runtime disclosures remain.
-  expect(result.runtimeConfig).toHaveLength(9);
+  expect(result.runtimeConfig).toHaveLength(8);
   expect(result.runtimeConfig.find((d) => d.path === "~/.claude/settings.json")).toBeUndefined();
-  // The other writes are disclosed beside the router-line choice: guidance blocks, the collector, plugins, ignore entries.
+  // The other writes are disclosed beside the router-line choice: guidance blocks, plugins, ignore entries.
+  // (The context collector no longer writes into the project: it lives in instance state, #3768.)
   expect(result.runtimeConfig.map((d) => `${d.runtime} ${d.path}`)).toEqual(expect.arrayContaining([
-    "claude-code CLAUDE.md (or CLAUDE.local.md when the rig chooses it)", "codex AGENTS.md", "claude-code .openrig/context-collector.cjs",
+    "claude-code CLAUDE.md (or CLAUDE.local.md when the rig chooses it)", "codex AGENTS.md",
     "codex .codex/plugins/<plugin>", "codex .git/info/exclude",
   ]));
   expect(result.runtimeConfig).toEqual(expect.arrayContaining([
@@ -89,6 +110,12 @@ function expectRuntimeConfigDisclosure(result: SetupResult): void {
       purpose: expect.stringContaining("the openrig marketplace and openrig-core plugin"),
     },
   ]));
+  // Each kind of Codex config change is named, the stock MCP servers with their endpoints.
+  const codex = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/config.toml"))!.purpose;
+  for (const named of ["each Codex seat's folder as a workspace", "OpenRig's four activity hooks and their trust", "Codex hooks turned on",
+    "exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp)", "configured, not a record of any call"]) {
+    expect(codex).toContain(named);
+  }
 }
 
 describe("rig setup", () => {
@@ -371,13 +398,44 @@ describe("rig setup", () => {
     expect(out).not.toContain("rig workflow list");
   });
 
+  it("puts the openrig plugin offer after the goal's handover and its wait, apart from the questions before it", () => {
+    // Before the daemon, the offer sat beside the start, register and goal questions and was asked together with them.
+    const out = goldenPathNextSteps().join("\n");
+    const daemonIdx = out.indexOf("rig daemon start");
+    const waitIdx = out.indexOf("Right after the handover, start the rigs skill's background wait");
+    const pluginIdx = out.indexOf("offer its openrig plugin as its own question");
+    expect.soft(waitIdx).toBeGreaterThan(daemonIdx);
+    expect.soft(pluginIdx).toBeGreaterThan(waitIdx);
+    expect.soft(out.indexOf("offer this app's openrig plugin")).toBe(-1);
+    expect.soft(out).not.toMatch(/plugin offer is the exception/);
+    // The closing reminder names the offer's own point, not the crowded moment right after the handover.
+    // One observable trigger when the operator asks nothing, and one order: questions already put to the person, the offer, then
+    // seat prompts that came in meanwhile (in Codex, those first in the same reply, since the offer ends the turn).
+    expect(installingAgentReminderLines().join(" ")).toContain("Then offer the plugin alone, unless this app has it or, in Codex, you already "
+      + "offered it with the shared config writes before Codex seats started (after a no there, ask again only once the team's first "
+      + "question is answered and recorded): once the person's "
+      + "answers to the operator's first questions are relayed, or, at your first turn after the handover, if no question from it is waiting "
+      + "then. Finish any question you've already put to the person first. Keep the handover message to the handover; at that point the "
+      + "offer is your very next message, on its own, and seat prompts that came in meanwhile follow it (in Codex, where the offer ends "
+      + "your turn, relay those first in the same reply and put the offer last, as its own question).");
+    expect(installingAgentReminderLines().join(" ")).not.toMatch(/if it asks none|other open questions first/);
+    // CodeRabbit on #4526: in Codex the offer comes with the config writes before seats start, so the golden path's
+    // later offer skips Codex when that early offer was made, and an early no is asked again only as the skill allows.
+    expect(out).toContain("unless this app already has it or, in Codex, you already offered it with the shared config writes "
+      + "before Codex seats started (after a no there, ask again only once the team's first question is answered and recorded)");
+    expect(installingAgentReminderLines().join(" ")).not.toMatch(/after step 5's handover and wait, offer the plugin/);
+    // An agent may read only setup's tail, so the reminder carries step 5's handover command, not only its number.
+    expect(installingAgentReminderLines().join(" ")).toContain("rig queue create --destination <it> --return-route auto");
+  });
+
   it("ends on the installing agent's path, not the manual one, since an agent can read only setup's end (0.7.26 re-walk)", () => {
     const lines = goldenPathNextSteps();
     const out = lines.join("\n");
     // A C4 leg's agent ran `rig setup | tail -40`, followed the manual path's rig send, and lost the return route.
     expect(out).toMatch(/Manual path \(without the operator\)[^\n]*no return route/);
-    expect(lines.slice(-2).join(" ")).toContain("Installing agent: steps 1-5 above, with the rigs skill, are your path");
-    expect(lines.slice(-2).join(" ")).toContain("read its SKILL.md with your file-read tool");
+    const reminder = lines.slice(-installingAgentReminderLines().length).join(" ");
+    expect(reminder).toContain("Installing agent: steps 1-5 above, with the rigs skill, are your path");
+    expect(reminder).toContain("read its SKILL.md with your file-read tool");
     expect(out.indexOf("Installing agent: steps 1-5")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
   });
 
@@ -387,7 +445,7 @@ describe("rig setup", () => {
     program.addCommand(setupCommand(makeDeps()));
     const { logs } = await captureLogs(() => program.parseAsync(["node", "rig", "setup", "--dry-run"]));
     const out = logs.join("\n").split("\n");
-    expect(out.filter((l) => l.trim()).slice(-2)).toEqual(installingAgentReminderLines());
+    expect(out.filter((l) => l.trim()).slice(-installingAgentReminderLines().length)).toEqual(installingAgentReminderLines());
     const at = (s: string) => out.findIndex((l) => l.includes(s));
     const reminders = out.flatMap((l, i) => (l.includes("Installing agent: steps 1-5") ? [i] : []));
     expect(reminders).toHaveLength(2);

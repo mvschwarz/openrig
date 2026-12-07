@@ -92,7 +92,7 @@ describe("Up CLI", () => {
         res.end(JSON.stringify({ error: "not found" }));
       }
     });
-    await new Promise<void>((resolve) => { server.listen(0, resolve); });
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
     port = (server.address() as { port: number }).port;
   });
 
@@ -229,7 +229,7 @@ describe("Up CLI", () => {
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "failed", error: "boom", stages: [], errors: ["boom"] }));
     });
-    await new Promise<void>((resolve) => { failServer.listen(0, resolve); });
+    await new Promise<void>((resolve) => { failServer.listen(0, "127.0.0.1", resolve); });
     const failPort = (failServer.address() as { port: number }).port;
 
     const prog = new Command();
@@ -254,7 +254,7 @@ describe("Up CLI", () => {
         errors: [],
       }));
     });
-    await new Promise<void>((resolve) => { failServer.listen(0, resolve); });
+    await new Promise<void>((resolve) => { failServer.listen(0, "127.0.0.1", resolve); });
     const failPort = (failServer.address() as { port: number }).port;
 
     const prog = new Command();
@@ -1075,7 +1075,7 @@ describe("Up CLI", () => {
     // Start a TCP server on a port to trigger port-in-use
     const net = await import("node:net");
     const blockingServer = net.createServer();
-    await new Promise<void>((resolve) => blockingServer.listen(0, resolve));
+    await new Promise<void>((resolve) => blockingServer.listen(0, "127.0.0.1", resolve));
     const blockedPort = (blockingServer.address() as { port: number }).port;
 
     // Create deps where daemon is NOT running (triggers auto-start → preflight)
@@ -1130,6 +1130,9 @@ describe("Up CLI", () => {
     expect(text.exitCode).toBe(1);
     expect(text.logs.join("\n")).toContain("A preview doesn't start one");
     expect(text.logs.join("\n")).toContain("rig daemon start --no-kernel");
+    // An installing agent took --no-kernel as an equal choice and lost the operator; installation keeps the kernel.
+    expect(text.logs.join("\n")).toContain("Start it with rig daemon start, as installation does");
+    expect(text.logs.join("\n")).toContain("rig daemon start --no-kernel starts it with no agents, for automation or when the person asks for that");
     const json = await run(["--json"]);
     expect(JSON.parse(json.logs.at(-1)!)).toMatchObject({ ok: false, code: "daemon_not_running", plan: true, changed: false });
     expect(spawn).not.toHaveBeenCalled(); // no daemon, so no kernel and no agent turns

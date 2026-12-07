@@ -76,8 +76,9 @@ These daemon-backed flows feed the Library UI:
   `DELETE /:id`, `POST /:id/rename` and GET/POST/DELETE `/active-lens`.
   On a non-local host, list and review reads carry `?host=<id>`; the
   active lens stays local.
-- **CLI mirror:** `rig specs ls/show/preview/add/sync/remove/rename`;
+- **CLI mirror:** `rig specs ls/show/preview/add/refresh/sync/remove/rename`;
   `rig specs add` installs a single YAML spec or a full spec directory;
+  `rig specs refresh` copies it again from its recorded path or `--from`;
   `rig up` / `rig bootstrap` resolve name-shaped sources through the
   library.
 - **Seat details:** graph, tree and table clicks navigate to

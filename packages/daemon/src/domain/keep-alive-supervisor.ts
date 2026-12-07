@@ -6,6 +6,8 @@ import { launchStatusIsRunning, type NarrowLaunchResult } from "./restore-orches
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 import { automaticRestoreInProgress } from "./existing-rig-restore.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { stopBeforeStart } from "./seat-stop-before-start.js";
+import { getLatestStartupFailedEvent } from "./startup-orchestrator.js";
 import type { RigEvent } from "./types.js";
 
 /**
@@ -25,7 +27,9 @@ import type { RigEvent } from "./types.js";
  *     tmux still shows; a recorded process still running, or one an unreadable process table can't check. A tmux socket
  *     a reboot's /tmp cleanup removed is the exception when the seat's process recorded for its latest session is
  *     proven gone: as `rig down` does, the reconcile starts an empty server and probes again.
- *     An `exited` session without a stop request ended cleanly or by an internal action, and is left as it is;
+ *     An `exited` session without a stop request ended cleanly or by an internal action, and is left as it is.
+ *     A failed Codex startup can leave a live terminal after its harness timed out. The restore path can retire that
+ *     shell only with proof of the current launch's timeout, managed terminal identity, and an empty shell;
  *   - it relaunches through the existing one-seat launch (`launchSingleNode` with `keepAlive`), which under the seat's
  *     lifecycle lease refuses if a stop was recorded meanwhile, or if the daemon began shutting down while the launch
  *     waited for the lease. It never asks for a fresh start.
@@ -91,6 +95,7 @@ export interface KeepAliveSupervisorDeps {
       keepAlive?: boolean | { shouldContinue?: () => boolean };
     }): Promise<NarrowLaunchResult>;
     restoreInProgress?(rigId: string): boolean;
+    retireFailedCodexStartup?(rigId: string, nodeId: string, sessionId: string, shouldContinue: () => boolean): Promise<boolean>;
   };
   adapters?: Record<string, RuntimeAdapter>;
   /** The file check every other one-seat launch passes (a saved cwd that is gone, a transcript to re-anchor). */
@@ -109,7 +114,7 @@ export interface KeepAliveSupervisorDeps {
   onTickError?: (err: unknown) => void;
 }
 
-interface Seat { nodeId: string; rigId: string; logicalId: string }
+interface Seat { nodeId: string; rigId: string; logicalId: string; runtime: string | null }
 interface LatestSession {
   id: string; session_name: string; status: string; origin: string | null; flag: number; stop_attempt: string | null; created_at: string;
   /** The harness's startup: 'ready' once it completed; 'pending' while it runs; 'attention_required' or 'failed' when it
@@ -230,7 +235,7 @@ export class KeepAliveSupervisor {
   private async tick(): Promise<void> {
     if (this.stopping) return;
     const seats = this.db.prepare(
-      `SELECT n.id AS nodeId, n.rig_id AS rigId, n.logical_id AS logicalId
+      `SELECT n.id AS nodeId, n.rig_id AS rigId, n.logical_id AS logicalId, n.runtime
        FROM nodes n JOIN rigs r ON r.id = n.rig_id
        WHERE n.keep_alive = 1 AND r.archived_at IS NULL
        ORDER BY n.rig_id, n.created_at`,
@@ -248,6 +253,8 @@ export class KeepAliveSupervisor {
   private async superviseSeat(seat: Seat): Promise<void> {
     const latest = this.latestSession(seat.nodeId);
     if (!latest || latest.origin === "claimed" || this.attachedFromOutside(seat.nodeId)) return;
+    // A stop recorded before the seat ever started, with no start of it ready since: it stays down.
+    if (stopBeforeStart(this.db, seat.nodeId)) return;
     let budget = this.readBudget(seat.nodeId);
     if (latest.flag === 1) {
       // A seat stop or a rig down: the seat stays down, and its incident, if any, ends once the stop is confirmed. An
@@ -289,6 +296,11 @@ export class KeepAliveSupervisor {
 
     const open = !!budget && !budget.recovered_at && budget.attempts > 0;
     if (current.status === "running") {
+      if (this.failedCodexStartup(seat, current)
+        && await this.restoreOrchestrator.retireFailedCodexStartup?.(seat.rigId, seat.nodeId, current.id, () => !this.stopping)) {
+        // The next tick rechecks positive terminal absence and uses the durable incident's existing retry schedule.
+        return;
+      }
       if (!budget || current.id !== budget.launched_session_id) return;
       // A session running is a recovered agent only once its harness's startup has completed. A bare shell (its harness
       // not started) or a startup still running recovers nothing and ends nothing: the incident and its budget stay as
@@ -404,6 +416,15 @@ export class KeepAliveSupervisor {
     const launched = result!.launched?.find((entry) => entry.nodeId === seat.nodeId);
     if (!launched) return this.recordFailure(seat, budget, fallenId, "failed", "the launch reported no outcome for this seat");
     const error = launched.error ?? `the launch ended '${launched.status}'`;
+    const current = this.latestSession(seat.nodeId);
+    if (current && current.id !== fallenId && this.failedCodexStartup(seat, current)) {
+      // Codex can report its timeout after OpenRig's launch proof expires. Keep the attempt charged and give the next
+      // tick a chance to establish what happened before exhausting the incident on a retained terminal.
+      this.db.prepare(
+        "UPDATE node_keep_alive_budget SET last_error = ?, launched_session_id = ?, last_outcome = 'failed', updated_at = ? WHERE node_id = ? AND incident_id = ?",
+      ).run(error, current.id, this.now().toISOString(), seat.nodeId, budget.incident_id);
+      return;
+    }
     if (TERMINAL_STATUSES.has(launched.status)) return this.markExhausted(seat, budget, launched.status, error);
     if (launchStatusIsRunning(launched.status)) {
       // A running status counts only with a new session running: a launch can report one without starting anything
@@ -426,6 +447,13 @@ export class KeepAliveSupervisor {
       return this.recordFailure(seat, budget, fallenId, launched.status, `the launch reported '${launched.status}' but started no session`);
     }
     return this.recordFailure(seat, budget, fallenId, launched.status, error);
+  }
+
+  private failedCodexStartup(seat: Seat, session: LatestSession): boolean {
+    if (seat.runtime !== "codex" || session.status !== "running" || session.origin === "claimed"
+      || (session.startup_status !== "attention_required" && session.startup_status !== "failed")) return false;
+    const failure = getLatestStartupFailedEvent(this.db, seat.nodeId, session.id);
+    return failure?.stage === "harness_launch" || failure?.stage === "readiness_check";
   }
 
   /** A failed attempt, or one whose effect is unknown: it stays counted, and the next waits for its turn. The last

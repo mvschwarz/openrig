@@ -184,7 +184,7 @@ export function restoreCommand(depsOverride?: StatusDeps): Command {
         error?: string;
         attemptId?: number;
         snapshotSelection?: { snapshotId: string; mode: string; kind: string; ageMs: number; rationale: string } | null;
-        originalResult?: { rigResult: string; warnings?: string[] };
+        originalResult?: { rigResult: string; warnings?: string[]; keptDown?: Array<{ logicalId: string; reason: string }> };
         currentIntendedSetVerdict?: string;
         intendedRoster?: unknown[];
         excludedNodes?: Array<{ logicalId?: string; reason?: string }>;
@@ -207,6 +207,10 @@ export function restoreCommand(depsOverride?: StatusDeps): Command {
       console.log(`Original verdict: ${res.data.originalResult?.rigResult ?? "unknown"}`);
       for (const warning of res.data.originalResult?.warnings ?? []) console.warn(`Original attempt warning: ${warning}`);
       console.log(`Current intended-set verdict: ${res.data.currentIntendedSetVerdict ?? "unknown"}`);
+      // The all-drained warning above already names these agents.
+      if (!(res.data.originalResult?.warnings ?? []).some(w => w.startsWith("Restore: nothing to launch:"))) {
+        for (const node of res.data.originalResult?.keptDown ?? []) console.log(`  ${node.logicalId}: kept down — ${node.reason}`);
+      }
       // A current seat outside the snapshot's roster (claimed after the topology was recorded) was skipped, not historical.
       const excluded = res.data.excludedNodes ?? [];
       const skipped = excluded.filter((node) => node.reason === "current_seat_not_in_intended_roster");

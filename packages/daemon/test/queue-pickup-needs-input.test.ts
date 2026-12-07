@@ -3,11 +3,10 @@
 // stays set until the next stop), so recovery keeps main's behaviour: the stall rides along and the sweep acts on it.
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { derivePickup, stalledPickupFinding, type PickupFacts } from "../src/domain/queue-pickup.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const now = new Date("2026-10-23T12:00:00.000Z");
 const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000).toISOString();
@@ -63,8 +62,7 @@ describe("the stuck sweep keeps main's stall recovery for an input wait", () => 
   let needsInput = { count: 1, reason: "permission_prompt" as string | null };
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     needsInput = { count: 1, reason: "permission_prompt" };
     // The owner's arbitrated activity, as the seat-activity service reports it.

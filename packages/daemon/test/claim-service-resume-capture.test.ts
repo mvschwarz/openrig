@@ -12,8 +12,6 @@ import path from "node:path";
 import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -21,7 +19,7 @@ import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { ClaimService } from "../src/domain/claim-service.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 type SidecarResult = { ok: true; data: { session_id?: string; sampled_at?: string } } | { ok: false; reason: string };
@@ -49,8 +47,7 @@ describe("ClaimService FR-3 — adoption-boundary resume-token capture", () => {
   beforeEach(() => {
     claudeProcessStartedAt = undefined;
     listProcesses = undefined;
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     eventBus = new EventBus(db);

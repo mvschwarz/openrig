@@ -73,6 +73,9 @@ export interface RestoreFleetStatus {
 
 export interface TerminalOpenResult {
   provider: string;
+  workspaceId?: string;
+  /** CLI-local Orca navigation outcome, independent of placement and connection. */
+  orcaFocus?: { state: "confirmed" | "skipped" | "unconfirmed"; reason?: string };
   ok: boolean;
   opened: string[];
   absent: Array<{ seat: string; reason: string }>;
@@ -335,7 +338,7 @@ export class DaemonClient {
   rigsSummary(host?: string) {
     return this.get(host ? `/api/rigs/summary?host=${encodeURIComponent(host)}` : `/api/rigs/summary`, this.fetchImpl, TOPOLOGY_READ_WAIT_MS);
   }
-  /** The registered hosts (`rig host list`), each with a quick reachability probe. */
+  /** Transport entries with status, and the registry's pull receivers. */
   hosts() {
     return this.get(`/api/hosts`, this.fetchImpl, TOPOLOGY_READ_WAIT_MS);
   }
@@ -553,7 +556,7 @@ export class DaemonClient {
    *  Rex's layout from inside Rex and otherwise Herdr's (falling back to plain tmux), or, from inside cmux, through
    *  `rig terminal open --provider cmux`. Preview with the provider it will use: its planId is the open's expected plan.
    *  A provider-less preview may pick cmux, whose plan the window opener never matches. */
-  async previewTerminal(view: string, target: import("./terminals/open-window.js").WindowTarget | "herdr" | "rex" | "cmux" = { provider: "herdr" }): Promise<import("./terminals/terminal-model.js").TerminalPreview> {
+  async previewTerminal(view: string, target: Exclude<import("./terminals/open-window.js").WindowTarget, { provider: "orca" }> | "herdr" | "rex" | "cmux" = { provider: "herdr" }): Promise<import("./terminals/terminal-model.js").TerminalPreview> {
     const t = typeof target === "string" ? { provider: target } : target;
     // The interactive TUI has a TTY; measure each preview again after a resize. Unknown stays narrow. The cmux and
     // herdr-app opens send no width (the view opens in that app's window, not at this TUI's width), and a wide one
@@ -563,6 +566,10 @@ export class DaemonClient {
     // herdr-app's plan belongs to one client: the preview names the same app home the open will.
     const client = t.provider === "herdr-app" ? `&appHome=${encodeURIComponent(t.appHome)}` : "";
     return await this.get(`/api/terminal/preview?view=${encodeURIComponent(view)}&provider=${t.provider}${viewport}${client}`) as import("./terminals/terminal-model.js").TerminalPreview;
+  }
+  /** Match the CLI-local Orca opener's unmeasured composition request. */
+  async previewOrcaTerminal(view: string): Promise<import("./terminals/terminal-model.js").TerminalPreview> {
+    return await this.get(`/api/terminal/preview?view=${encodeURIComponent(view)}&provider=herdr`) as import("./terminals/terminal-model.js").TerminalPreview;
   }
   async openTerminal(view: string, expectedPlan?: string): Promise<TerminalOpenResult> {
     const result = (await this.post(`/api/terminal/open`, { view, ...(expectedPlan !== undefined ? { expectedPlan } : {}) })) as TerminalOpenResult;

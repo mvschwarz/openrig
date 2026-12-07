@@ -131,7 +131,7 @@ const YAML_CATEGORY_MAP: Record<string, ResourceCategory> = {
   runtimeResources: "runtimeResources",
 };
 
-const RESTORE_POLICY_LEVEL: Record<string, number> = {
+export const RESTORE_POLICY_LEVEL: Record<string, number> = {
   resume_if_possible: 0,
   relaunch_fresh: 1,
   checkpoint_only: 2,
@@ -211,7 +211,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
   // rig-local declarations are not overwritten by discovery.
   let rejectedSkillsByBasename: Map<string, { path: string; reason: string }> = new Map();
   const scanCache = scanCacheFor(ctx.scanScope);
-  if (runtime === "claude-code" || runtime === "codex" || runtime === "pi") {
+  if (runtime === "claude-code" || runtime === "codex" || runtime === "pi" || runtime === "omp-tui") {
     const discoveryPaths = {
       runtime: runtime as SkillRuntime,
       homedir: ctx.homedir ?? osHomedir(),

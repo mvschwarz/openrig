@@ -8,6 +8,8 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import type { CodexRigReachPaths } from "./codex-member-permissions.js";
+import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
+import { durableNodeExecutable, homebrewNodeExecutable } from "./durable-node-executable.js";
 
 // Explicit public launch metadata, not a prefix/denylist over credential names.
 // Provider keys and OPENRIG_ACTIVITY_HOOK_TOKEN keep their non-typed channel.
@@ -17,6 +19,60 @@ export const SEAT_PUBLIC_ENV_KEYS = [
   "OPENRIG_OCCUPANT_GENERATION", "OPENRIG_TRANSCRIPTS_LINES",
   "OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS",
 ] as const;
+
+/** The absolute working directory a seat's launch used (#3328): launch metadata for seat-scoped tools such as an MCP
+ *  server. Not a permission to write there, and not proof of the current directory (a child may have changed it). */
+export const SEAT_LAUNCH_DIR_ENV = "OPENRIG_SEAT_LAUNCH_DIR";
+
+/** The launch-dir variable for a launch that gives its terminal `cwd`. Set whenever that cwd is absolute, so every
+ *  respawn's own value replaces a copy an earlier launch left in the tmux session; without an absolute cwd tmux picks
+ *  the folder, which OpenRig doesn't know, so the variable is left out. */
+export function launchDirEnv(cwd: string | null | undefined): Record<string, string> {
+  return cwd && path.isAbsolute(cwd) ? { [SEAT_LAUNCH_DIR_ENV]: cwd } : {};
+}
+
+/** The seat-folder variables a launch gives its process, which the tmux session's own copy must follow (#3870).
+ *  OPENRIG_NODE goes with the project dir: every launch sets or drops the two together, and the Codex plugin hooks run
+ *  only when both are there, so the session's copy must never hold one launch's project dir beside another's interpreter. */
+export const SEAT_FOLDER_ENV_NAMES = [SEAT_LAUNCH_DIR_ENV, SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] as const;
+
+/** #3870: make the tmux session's stored copy of each seat-folder variable this launch's value: set where the launch
+ *  gives one, unset where it doesn't. A replacement process gets its own value with `-e`, which tmux doesn't store in the
+ *  session, so without this a later bare respawn (a Codex restart in place) or a new pane in the session would start
+ *  from an earlier launch's folder. Called after the old process has ended, right before the respawn. Every name is
+ *  tried; the names that couldn't be updated are returned for the caller's warning, and never fail the launch. */
+export async function recordSeatFolderEnvInSession(tmux: Pick<TmuxAdapter, "setSessionEnv" | "unsetSessionEnv">,
+  session: string, launchEnv: Readonly<Record<string, string | undefined>>): Promise<string[]> {
+  const failed: string[] = [];
+  for (const name of SEAT_FOLDER_ENV_NAMES) {
+    const value = launchEnv[name];
+    try {
+      if (value) await tmux.setSessionEnv(session, name, value);
+      else await tmux.unsetSessionEnv(session, name);
+    } catch {
+      failed.push(name);
+    }
+  }
+  return failed;
+}
+
+const SEAT_FOLDER_ENV_WARNING_HEAD = "Could not update ";
+const SEAT_FOLDER_ENV_WARNING_TAIL = "; the seat runs with this launch's value, "
+  + "but a later restart in place or a new pane in that session may start with an earlier launch's folder.";
+
+/** The launch warning for names `recordSeatFolderEnvInSession` couldn't update. It carries no value. */
+export function seatFolderEnvWarning(session: string, failed: readonly string[]): string | undefined {
+  if (!failed.length) return undefined;
+  return `${SEAT_FOLDER_ENV_WARNING_HEAD}${failed.join(" and ")} in tmux session "${session}"${SEAT_FOLDER_ENV_WARNING_TAIL}`;
+}
+
+/** The `seatFolderEnvWarning` inside a stored message, so a later attempt that can't redo the update can still report it. */
+export function seatFolderEnvWarningIn(text: string | null | undefined): string | undefined {
+  const end = text?.indexOf(SEAT_FOLDER_ENV_WARNING_TAIL) ?? -1;
+  if (!text || end < 0) return undefined;
+  const start = text.lastIndexOf(SEAT_FOLDER_ENV_WARNING_HEAD, end);
+  return start < 0 ? undefined : text.slice(start, end + SEAT_FOLDER_ENV_WARNING_TAIL.length);
+}
 
 export function publicSeatEnvironment(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
   const result: Record<string, string> = {};
@@ -50,24 +106,23 @@ function pairedCli(): { folder: string; rig: string } {
   throw new Error("Paired CLI unavailable");
 }
 
-/** The command that runs this daemon's paired `rig`: the node it runs on, then the CLI's rig file. The daemon records it
- *  in its home's activity-endpoint.json, where the openrig plugin finds it when an app has `rig` on no PATH. Null when
- *  there's no paired CLI. */
+/** The daemon records its paired `rig` command (its Node installation and CLI entry file) in activity-endpoint.json.
+ *  The openrig plugin reads this when an app has `rig` on no PATH. Null when there's no paired CLI. */
 export function pairedRigCommand(): string[] | null {
-  try { return [process.execPath, pairedCli().rig]; } catch { return null; }
+  try { return [durableNodeExecutable(), pairedCli().rig]; } catch { return null; }
 }
 
 /** The folders a seat's rig reads, for the Codex sandbox check (codexRigReach): the OpenRig home holding the seat's
  * rig link, the paired CLI that link resolves to, and the node running this daemon. rig in the seat runs on the first
- * node on the pane's PATH, which may be another one, so that node is a hint, never a definite gap. A folder that can't
- * be found is left out. */
+ * node on the pane's PATH, which may be another one, so that node is a hint, never a definite gap. Keep Homebrew's
+ * stable hook interpreter path rather than resolving it to a keg. A path that can't be found is left out. */
 export function seatRigReachPaths(env: Readonly<Record<string, string | undefined>> = {}): Omit<CodexRigReachPaths, "cwd"> {
   const real = (find: () => string) => { try { return realpathSync(find()); } catch { return undefined; } };
   const openrigHome = path.resolve(getOpenRigHome());
   const rigEntry = real(() => pairedCli().rig);
   return { openrigHome, rigInstall: real(() => pairedCli().folder), rigEntry,
     rigAlias: rigEntry ? path.join(rigAliasDirectory(openrigHome, rigEntry), "rig") : undefined,
-    node: real(() => process.execPath), home: env.HOME ?? os.homedir(),
+    node: homebrewNodeExecutable(process.execPath) ?? real(() => process.execPath), home: env.HOME ?? os.homedir(),
     tmpdir: env.TMPDIR ?? process.env.TMPDIR ?? os.tmpdir() };
 }
 

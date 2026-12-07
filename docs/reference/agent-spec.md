@@ -298,7 +298,7 @@ exactly like that list: when the profile is selected, a resource that isn't avai
 **Skills resolve more widely than other resources.** For Claude Code and Codex seats, a skill ID that no declared
 resource provides is looked up at launch in the project's runtime skill folder in the seat's cwd (`<cwd>/.claude/skills` or
 `<cwd>/.agents/skills`), then the `skills/` folder beside the RigSpec, then the home skill folder, then the managed
-skills root. Pi looks only in the `skills/` folder beside the RigSpec. OMP does no filesystem discovery, so its
+skills root. Pi and `omp-tui` look in the `skills/` folder beside the RigSpec. RPC OMP does no filesystem discovery, so its
 `uses.skills` references need declared resources. A discovered skill's ID is its `SKILL.md` frontmatter `name`, and a declared resource wins over a discovered skill with the
 same ID. When a profile selects a skill from inside the spec's own folder and the managed catalog holds a different
 copy, the spec's copy is used and launch warns `skill_bundle_precedence`. Any other differing copy fails launch with
@@ -387,10 +387,12 @@ version.
 Recognized runtime resource types:
 - `claude_settings_fragment` — merge a JSON object into `<cwd>/.claude/settings.local.json`.
 - `claude_mcp_fragment` — merge a JSON object into `<cwd>/.mcp.json`.
-- `claude_activity_hooks` — reconcile OpenRig's activity hooks into `<cwd>/.claude/settings.local.json`.
+- `claude_activity_hooks` — add OpenRig's activity hooks to each managed Claude launch's own settings, not `<cwd>/.claude/settings.local.json`.
 - `codex_config_fragment` — upsert a TOML fragment into `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) inside an OpenRig-managed block.
 
 Unknown runtime resource types are still copied to the Claude or Codex runtime extension directory for agent-visible context.
+
+The `omp-tui` adapter loads native OMP extensions and selected portable plugin skills. It writes managed guidance under the seat’s private agent directory.
 
 #### Following Claude fragments
 
@@ -500,8 +502,9 @@ Source file symlinks are dereferenced, including links to files outside the skil
 Codex launch projection. The seat receives an ordinary file containing the target's bytes. A broken link or a link to
 a directory makes the source unreadable and keeps the saved copy; links in the seat's destination remain protected.
 
-Only a restore does this; a running seat isn't changed, and neither is a Codex seat restarted in place. A Claude seat
-loads its seat plugin when its session starts, so it sees the new copies. A Codex seat with following skills receives
+Only a restore does this; a running seat isn't changed, and neither is a Codex or Claude Code seat restarted in place
+(`rig seat restart --keep-conversation`). After a restore, a Claude seat loads its seat plugin when its session starts,
+so it sees the new copies. A Codex seat with following skills receives
 its rebuilt catalog after its resumed session is ready. The catalog lists the skills actually present, replaces its
 earlier OpenRig skill list, and asks it to read current skill files before using them. This includes newly selected
 skills and the removal of the last following skill. An edited or linked catalog is kept and not sent, with a warning;

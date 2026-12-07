@@ -207,16 +207,20 @@ export async function followInstance(
     //    snapshot and attach. Events are buffered by the reader until
     //    the snapshot has rendered.
     const sseUrl = `${client.baseUrl}/api/workflow/sse`;
-    let streamRes: Response | null = null;
-    try {
-      streamRes = await fetchWithTimeout(io.fetchImpl, sseUrl, {
-        headers: { Accept: "text/event-stream" },
-        signal: aborter.signal,
-      }, { timeoutMs: streamConnectTimeoutMs, timeoutMessage: "Workflow stream connection timed out." });
-      if (!streamRes.ok || !streamRes.body) streamRes = null;
-    } catch {
-      streamRes = null;
-    }
+    const openStream = async () => {
+      try {
+        const response = await fetchWithTimeout(io.fetchImpl, sseUrl, {
+          headers: { Accept: "text/event-stream" },
+          signal: aborter.signal,
+        }, { timeoutMs: streamConnectTimeoutMs, timeoutMessage: "Workflow stream connection timed out." });
+        if (response.ok) return response.body;
+        void response.body?.cancel().catch(() => {});
+      } catch {
+        // The reconnect and polling paths handle connection failures.
+      }
+      return null;
+    };
+    let stream = await openStream();
 
     // 2. Snapshot + render.
     const snap = await fetchSnapshot(client, instanceId);
@@ -241,25 +245,17 @@ export async function followInstance(
     let polling = false;
     // 3. Stream loop with honest degradation.
     while (true) {
-      if (streamRes?.body) {
-        const outcome = await consumeStream(streamRes.body, instanceId, seenClosures, io, opts.json);
+      if (stream) {
+        const outcome = await consumeStream(stream, instanceId, seenClosures, io, opts.json);
         if (outcome !== null) return outcome;
         // Stream ended without a terminal event — the drop path.
-        streamRes = null;
+        stream = null;
       }
       if (reconnectsLeft > 0) {
         reconnectsLeft -= 1;
         io.err(`stream dropped — reconnecting (${maxReconnects - reconnectsLeft}/${maxReconnects})`);
-        try {
-          const retry = await fetchWithTimeout(io.fetchImpl, sseUrl, {
-            headers: { Accept: "text/event-stream" },
-            signal: aborter.signal,
-          }, { timeoutMs: streamConnectTimeoutMs, timeoutMessage: "Workflow stream connection timed out." });
-          if (retry.ok && retry.body) streamRes = retry;
-        } catch {
-          // fall through to next reconnect / poll fallback
-        }
-        if (!streamRes) continue;
+        stream = await openStream();
+        if (!stream) continue;
       } else {
         if (!polling) io.err(`stream unavailable — degrading to poll fallback every ${Math.round(pollIntervalMs / 1000)}s`);
         polling = true;

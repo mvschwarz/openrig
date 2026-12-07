@@ -1100,7 +1100,7 @@ export class WorkflowRuntime {
     return { instance, frontier, failures, unknowns, boundaryObligations: lifecycleObligations(this.db, instanceId, instance.lifecycleBinding, spec?.steps ?? [], instance.currentFrontier) };
   }
 
-  async abort(input: { instanceId: string; reason: string; actorSession: string; identityProvenance?: string | null }): Promise<{
+  async abort(input: { instanceId: string; reason: string; actorSession: string; identityProvenance?: string | null; writerRuntime?: string }): Promise<{
     instanceId: string;
     closedPacketIds: string[];
     /** Frontier packets the queue had already closed (done or handed-off): recorded on the workflow, queue row untouched. */
@@ -1152,6 +1152,7 @@ export class WorkflowRuntime {
             qitemId: packetId,
             actorSession: input.actorSession,
             identityProvenance: input.identityProvenance ?? null,
+            writerRuntime: input.writerRuntime,
             viaWorkflowVerb: true,
             state: "canceled",
             transitionNote: `workflow abort by ${input.actorSession}: ${input.reason}`,
@@ -1240,6 +1241,7 @@ export class WorkflowRuntime {
     ownerSession?: string;
     actorSession: string;
     identityProvenance?: string | null;
+    writerRuntime?: string;
   }): Promise<{
     instanceId: string;
     stepId: string;
@@ -1349,6 +1351,7 @@ export class WorkflowRuntime {
         qitemId: redrivePacketId,
         sourceSession: input.actorSession,
         identityProvenance: input.identityProvenance ?? null,
+        writerRuntime: input.writerRuntime,
         destinationSession: owner,
         body: withWorkflowContinuation({
           binding: instance.lifecycleBinding,
@@ -1487,7 +1490,7 @@ export class WorkflowRuntime {
     instanceId: string,
     failedPacketId: string,
     stepId: string,
-    input: { actorSession: string; decision?: string; identityProvenance?: string | null },
+    input: { actorSession: string; decision?: string; identityProvenance?: string | null; writerRuntime?: string },
     register: (event: PersistedEvent) => void,
   ): number {
     const openItems = this.db.prepare(
@@ -1502,6 +1505,7 @@ export class WorkflowRuntime {
         qitemId: row.qitem_id,
         actorSession: input.actorSession,
         identityProvenance: input.identityProvenance ?? null,
+        writerRuntime: input.writerRuntime,
         state: "done",
         closureReason: "no-follow-on",
         transitionNote: `workflow resume: occurrence resolved by ${input.actorSession} redriving step ${stepId}${input.decision ? ` — ${input.decision}` : ""}`,
@@ -1548,6 +1552,7 @@ export class WorkflowRuntime {
     ownerSession?: string;
     actorSession: string;
     identityProvenance?: string | null;
+    writerRuntime?: string;
   }): Promise<{
     instanceId: string;
     stepId: string;
@@ -1634,6 +1639,7 @@ export class WorkflowRuntime {
         qitemId: redrivePacketId,
         sourceSession: input.actorSession,
         identityProvenance: input.identityProvenance ?? null,
+        writerRuntime: input.writerRuntime,
         destinationSession: owner,
         body: withWorkflowContinuation({
           binding: instance.lifecycleBinding,
@@ -1692,6 +1698,7 @@ export class WorkflowRuntime {
     toSession: string;
     actorSession: string;
     identityProvenance?: string | null;
+    writerRuntime?: string;
     reason?: string;
   }): Promise<{
     instanceId: string;
@@ -1903,6 +1910,7 @@ export class WorkflowRuntime {
         qitemId: oldPacketId,
         actorSession: input.actorSession,
         identityProvenance: input.identityProvenance ?? null,
+        writerRuntime: input.writerRuntime,
         viaWorkflowVerb: true,
         state: "handed-off",
         closureReason: "handed_off_to",
@@ -1928,6 +1936,7 @@ export class WorkflowRuntime {
         qitemId: routedPacketId,
         sourceSession: input.actorSession,
         identityProvenance: input.identityProvenance ?? null,
+        writerRuntime: input.writerRuntime,
         destinationSession: input.toSession,
         body: withWorkflowContinuation({
           binding: instance.lifecycleBinding,
@@ -1994,6 +2003,7 @@ export class WorkflowRuntime {
           qitemId: created.qitemId,
           actorSession: input.actorSession,
           identityProvenance: input.identityProvenance ?? null,
+          writerRuntime: input.writerRuntime,
           state: "blocked",
           closureReason: "blocked_on",
           closureTarget: oldPacket.blockedOn,

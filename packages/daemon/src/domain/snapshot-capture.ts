@@ -9,7 +9,7 @@ import {
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
-import type { SnapshotRepository } from "./snapshot-repository.js";
+import { carriesDownSeatResumeSources, type SnapshotRepository } from "./snapshot-repository.js";
 import type { PersistedEvent } from "./types.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
 import type { Snapshot, SnapshotData } from "./types.js";
@@ -183,7 +183,7 @@ export class SnapshotCapture {
     // A periodic tick between separate per-agent launches must not erase the
     // down agents' selected resume sources. Keep occupancy absent, and copy the
     // entire source into this snapshot so pruning the predecessor is harmless.
-    if (kind === "auto-periodic" && rig.nodes.some(node => activeOccupantsByNode[node.id]?.kind === "absent")) {
+    if (carriesDownSeatResumeSources(kind) && rig.nodes.some(node => activeOccupantsByNode[node.id]?.kind === "absent")) {
       let previous: Snapshot | null = null;
       try { previous = this.snapshotRepo.findLatestRestoreUsable(rigId); }
       catch (error) {
@@ -207,7 +207,8 @@ export class SnapshotCapture {
           if (!newest || newest.id !== source.id
             || (Object.hasOwn(fresh, node.id) && fresh[node.id] !== source.id)) continue;
           const retained = newest.resumeToken ? newest : source;
-          if (newest.restorePolicy !== "resume_if_possible" || retained.restorePolicy !== "resume_if_possible"
+          if ((node.restorePolicy ?? newest.restorePolicy ?? "resume_if_possible") !== "resume_if_possible"
+            || (node.restorePolicy ?? retained.restorePolicy ?? "resume_if_possible") !== "resume_if_possible"
             || !retained.resumeToken?.trim() || !retained.resumeType || retained.resumeType === "none") continue;
           (data.periodicResumeSourcesByNode ??= {})[node.id] = structuredClone({
             ...retained, status: newest.status,

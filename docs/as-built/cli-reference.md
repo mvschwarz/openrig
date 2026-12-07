@@ -136,6 +136,15 @@ option cells are mechanically transcribed; the explanations above are authored.
 
 Root: `rig`; declared option: `-V, --version`.
 
+### resource
+
+| Invocation | Aliases | Declared options |
+|---|---|---|
+| `rig resource` | — | `--rig <name>` |
+| `rig resource link <kind> <url> <ref>` | — | — |
+| `rig resource unlink <kind> <url> <ref>` | — | — |
+| `rig resource list` | — | `--json` |
+
 ### start
 
 | Invocation | Aliases | Declared options |
@@ -167,7 +176,9 @@ the sections that were not read are `null`. On `running` and `unverified`, `daem
 daemon's two bearer checks had when it started, never a token: `operator` is `configured`, `empty`, `absent` or `unknown`,
 and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 [Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
-the same as one line.
+the same as one line. `rig daemon status` also prints the addresses the daemon listens on and its bind plan, and warns
+when a listener outside loopback and the tailnet has no operator or terminal bearer check, or when one is on a public
+address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning.
 
 ### snapshot
 
@@ -373,10 +384,10 @@ terminal then closed is the stop's own result: the session count and any warning
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig host` | — | — |
-| `rig host add` | — | `--id <id>` **required**<br>`--transport <transport>` **required**<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--notes <text>`<br>`--json` |
+| `rig host add` | — | `--id <id>` **required**<br>`--transport <transport>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--json` |
 | `rig host select <id>` | — | `--json` |
 | `rig host rename <name>` | — | `--json` |
-| `rig host edit <id>` | — | `--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--notes <text>`<br>`--json` |
+| `rig host edit <id>` | — | `--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--json` |
 | `rig host remove <id>` | — | `--json` |
 | `rig host pair <url>` | — | `--id <id>`<br>`--timeout <seconds>`<br>`--human <address>`<br>`--json` |
 | `rig host approve <request>` | — | `--bearer <token>`<br>`--json` |
@@ -507,7 +518,8 @@ for retry and waiting behavior, including the external client's need to check ag
 |---|---|---|
 | `rig exec` | — | — |
 | `rig exec harnesses` | — | `--json` |
-| `rig exec run <qitemId>` | — | `--harness <name>` **required**<br>`--cwd <dir>`<br>`--permissions-to <session>`<br>`--load-session <id>`<br>`--wait`<br>`--plan`<br>`--again`<br>`--poll-seconds <n>` |
+| `rig exec run <qitemId> [agent...]` | — | `--harness <name>`<br>`--cwd <dir>`<br>`--permissions-to <session>`<br>`--load-session <id>`<br>`--from-run <runId>`<br>`--wait`<br>`--plan`<br>`--again`<br>`--poll-seconds <n>` |
+| `rig exec history` | — | `--rig <name>`<br>`--json` |
 | `rig exec status <runIdOrQitemId>` | — | `--json` |
 | `rig exec cancel <runId>` | — | — |
 | `rig exec connector <runId>` (hidden) | — | — |
@@ -575,14 +587,25 @@ As with the other stages that have no automatic work, work a reader linked with 
 
 ### queue
 
+`rig queue create --expires-at <iso>` records an informational ISO timestamp. Passing the date leaves
+the item and its dependents in their current state. To wake the item owner to reassess a blocker, use
+`rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>`.
+For example, this parks the item on an external blocker and reminds the owner in 30 minutes.
+
+```sh
+rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
+  --continuation "Check whether CI passed and update this item."
+```
+
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig queue` | — | — |
-| `rig queue create` | — | `--source <session>`<br>`--destination <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--body-context <ref>`<br>`--mission <id>`<br>`--slice <id>`<br>`--gate <role>`<br>`--priority <priority>`<br>`--tier <tier>`<br>`--tags <tags>`<br>`--expires-at <iso>`<br>`--id <qitemId>`<br>`--target-repo <name>`<br>`--summary <text>`<br>`--human-intent <intent>`<br>`--alert`<br>`--human-detail-file <path>`<br>`--reply-to <qitemId>`<br>`--human-questions-file <path>`<br>`--evidence-ref <path>`<br>`--host <id>`<br>`--return-route <route>`<br>`--no-nudge`<br>`--verify`<br>`--full`<br>`--json` |
+| `rig queue create` | — | `--source <session>`<br>`--destination <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--body-context <ref>`<br>`--mission <id>`<br>`--slice <id>`<br>`--gate <role>`<br>`--priority <priority>`<br>`--tier <tier>`<br>`--tags <tags>`<br>`--expires-at <iso>`<br>`--blocked-on <blocker>`<br>`--wake-after <duration>`<br>`--id <qitemId>`<br>`--target-repo <name>`<br>`--summary <text>`<br>`--human-intent <intent>`<br>`--alert`<br>`--human-detail-file <path>`<br>`--reply-to <qitemId>`<br>`--human-questions-file <path>`<br>`--evidence-ref <path>`<br>`--host <id>`<br>`--return-route <route>`<br>`--no-nudge`<br>`--verify`<br>`--full`<br>`--json` |
 | `rig queue claim <qitemId>` | — | `--destination <session>`<br>`--full`<br>`--json` |
 | `rig queue unclaim <qitemId>` | — | `--destination <session>`<br>`--reason <text>`<br>`--full`<br>`--json` |
-| `rig queue update <qitemId>` | — | `--actor <session>`<br>`--state <state>`<br>`--expect-state <state>`<br>`--reopen`<br>`--closure-reason <reason>`<br>`--closure-target <target>`<br>`--closure-required-at <iso>`<br>`--resolution <text>`<br>`--blocked-on <blocker>`<br>`--wake-watchdog <jobId>`<br>`--wake-after <duration>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--note <text>`<br>`--source <name@external>`<br>`--host <id>`<br>`--full`<br>`--json` |
+| `rig queue update <qitemId>` | — | `--actor <session>`<br>`--state <state>`<br>`--expect-state <state>`<br>`--reopen`<br>`--closure-reason <reason>`<br>`--closure-target <target>`<br>`--closure-required-at <iso>`<br>`--resolution <text>`<br>`--blocked-on <blocker>`<br>`--wake-watchdog <jobId>`<br>`--wake-after <duration>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--note <text>`<br>`--note-file <path>`<br>`--source <name@external>`<br>`--host <id>`<br>`--full`<br>`--json` |
 | `rig queue block <qitemId>` | — | `--on <blocker>` **required**<br>`--actor <session>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--note <text>`<br>`--continuation <text>`<br>`--wake-watchdog <jobId>`<br>`--wake-after <duration>`<br>`--host <id>`<br>`--full`<br>`--json` |
+| `rig queue clear-timer <qitemId>` | — | `--json` |
 | `rig queue resolve <qitemId>` | — | `--decision <text>` **required**<br>`--actor <session>`<br>`--bearer <token>`<br>`--no-notify`<br>`--json` |
 | `rig queue handoff <qitemId>` | — | `--from <session>`<br>`--to <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--note <text>`<br>`--priority <priority>`<br>`--tier <tier>`<br>`--tags <tags>`<br>`--gate <role>`<br>`--target-repo <name>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--alert`<br>`--host <id>`<br>`--no-nudge`<br>`--full`<br>`--json` |
 | `rig queue handoff-and-complete <qitemId>` | — | `--from <session>`<br>`--to <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--note <text>`<br>`--priority <priority>`<br>`--tier <tier>`<br>`--tags <tags>`<br>`--gate <role>`<br>`--target-repo <name>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--alert`<br>`--host <id>`<br>`--no-nudge`<br>`--full`<br>`--json` |
@@ -591,9 +614,12 @@ As with the other stages that have no automatic work, work a reader linked with 
 | `rig queue show <qitemId>` | — | `--full`<br>`--json`<br>`--host <id>` |
 | `rig queue artifact <qitemId>` | — | `--root <name>`<br>`--json` |
 | `rig queue transitions <qitemId>` | — | `--json`<br>`--full`<br>`--host <id>` |
-| `rig queue list` | — | `-a, --all`<br>`-A, --all-rigs`<br>`--full`<br>`--owned`<br>`--mine`<br>`-o <format>`<br>`--destination <session>`<br>`--source <session>`<br>`--state <state>`<br>`--target-repo <name>`<br>`--tag <tag>` (repeatable, AND)<br>`--mission <id>` (repeatable)<br>`--slice <id>` (repeatable)<br>`--limit <n>`<br>`--json`<br>`--host <id>` |
+| `rig queue list` | — | `-a, --all`<br>`-A, --all-rigs`<br>`--full`<br>`--owned`<br>`--mine`<br>`-o <format>`<br>`--destination <session>`<br>`--source <session>`<br>`--state <state>`<br>`--target-repo <name>`<br>`--tag <tag>` (repeatable, AND)<br>`--mission <id>` (repeatable)<br>`--slice <id>` (repeatable)<br>`--updated-since <time>`<br>`--limit <n>`<br>`--json`<br>`--host <id>` |
 | `rig queue overdue` | — | `--rig <name>`<br>`-A, --all-rigs`<br>`--full`<br>`--limit <n>`<br>`--json` |
 | `rig queue undelivered` | — | `--rig <name>`<br>`-A, --all-rigs`<br>`--full`<br>`--limit <n>`<br>`--json` |
+| `rig queue pull` | — | `--host <id>` (repeatable)<br>`--json` |
+| `rig queue staged` | — | `--for <host>`<br>`--state <state>` (`awaiting-pull`, `accepted`, `all`)<br>`--limit <n>`<br>`--after <qitemId>`<br>`--json` |
+| `rig queue staged-ack` | — | `--for <host>` **required**<br>`--sender <hostId>` **required**<br>`--json` |
 | `rig queue inbox-drop <destinationSession>` | — | `--sender <session>`<br>`--body <text>`<br>`--body-file <path>`<br>`--tags <tags>`<br>`--urgency <urgency>`<br>`--audit <pointer>`<br>`--id <inboxId>`<br>`--json` |
 | `rig queue inbox-absorb <inboxId>` | — | `--receiver <session>` **required**<br>`--json` |
 | `rig queue inbox-deny <inboxId>` | — | `--receiver <session>` **required**<br>`--reason <text>` **required**<br>`--json` |
@@ -769,6 +795,7 @@ Only Claude and Codex tenures can be woken.
 | `rig specs show <name-or-id>` | — | `--kind <kind>`<br>`--json` |
 | `rig specs preview <name-or-id>` | — | `--kind <kind>`<br>`--json` |
 | `rig specs add <path>` | — | `--json` |
+| `rig specs refresh <name-or-id>` | — | `--from <path>`<br>`--json` |
 | `rig specs sync` | — | `--json` |
 | `rig specs remove <name-or-id>` | — | `--json` |
 | `rig specs rename <name-or-id> <new-name>` | — | `--json` |
@@ -934,7 +961,7 @@ It drives the maintained OpenShell reference; see the [OpenShell example](../ref
 | `rig auth` | — | — |
 | `rig auth status` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth list` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
-| `rig auth save <profile>` | — | `--runtime <runtime>` |
+| `rig auth save <profile>` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth switch <profile>` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth sign-out` | — | `--runtime <runtime>`<br>`--profile <profile>`<br>`--codex-home <dir>`<br>`--json` |
 | `rig auth validate <profile>` | — | `--runtime <runtime>` |
@@ -1120,6 +1147,16 @@ for input and receipt examples, rollback, and snapshot behavior.
 
 - Claude-only, read-only threshold triage. Pi support in `rig compact` does not extend this planner to Pi or OMP.
 - `--threshold-tokens` and `--threshold-percent` set the plan's own candidate thresholds (the percentage applies when a seat's context window size is missing). They are not the automatic compaction setting: the output labels them as the plan's own and shows `policies.claude_compaction` (`enabled`, `threshold_percent`) separately, for comparison only, or says it couldn't be read.
+- `thresholdRoom` has one entry per Claude seat, built from the inventory's latest sample:
+  - **The basis automatic compaction compares:** Claude's compaction figure on Claude Code 2.1.336+, else the full-window percentage.
+  - **The observed input tokens.**
+  - **The configured window:** `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, labelled configured.
+  - **The estimates:** the window estimated from that sample (input ÷ Claude's figure), the threshold's tokens, Claude's assumed point (the window less 33,000) and the margin between them.
+  - **`room`:** `may_be_too_small` under a 40,000-token allowance for the preparation turn, `estimated`, or `unknown` with `unknownReason`. A stale or missing sample, a pre-2.1.336 sample, a figure under 10% or an unreadable threshold is unknown, never zero.
+  - **`sample.conversationBinding`:** the sample's conversation id against the seat's recorded `claude_id`. `verified` when they match; `mismatched` when they differ, which makes the room unknown; `unverified` when either id is missing, where the estimate stands with that label.
+  - **Policy fields:** `policy.thresholdRoomAssumptions` names the assumptions, and `policy.automaticCompactionThresholdSource` says where the threshold came from (`env`, `file` or `default`).
+  - **Human output:** a summary line, and each seat whose room may be too small.
+  - Nothing here changes when compaction runs.
 
 ### compact
 
@@ -1200,7 +1237,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat set-input-route <seat>` | — | `--route <route>` **required**<br>`--reason <text>` **required**<br>`--json` |
 | `rig seat set-hook-bridge <seat>` | — | `--enabled <boolean>` **required**<br>`--reason <text>` **required**<br>`--json` |
 | `rig seat hook-bridge <seat>` | — | `--json` |
-| `rig seat handover <seat>` | — | `--source <source>`<br>`--reason <reason>`<br>`--operator <address>`<br>`--dry-run`<br>`--recover`<br>`--json` |
+| `rig seat handover <seat>` | — | `--source <source>`<br>`--reason <reason>`<br>`--operator <address>`<br>`--expect-occupant <generation>`<br>`--dry-run`<br>`--recover`<br>`--json` |
 | `rig seat switch-client <seat>` | — | `--to-window <n>`<br>`--client <id>`<br>`--json` |
 | `rig seat clear-attention <session>` | — | `--reason <text>`<br>`--json` |
 | `rig seat set-terminal-policy <seat>` | — | `--preset <preset>` **required**<br>`--helper <addresses...>`<br>`--rig-default`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json`<br>`--peer-compaction <decision>`<br>`--peer-model <decision>`<br>`--self-compaction <decision>`<br>`--self-model <decision>`<br>`--openrig-compaction <decision>`<br>`--openrig-model <decision>` |
@@ -1212,16 +1249,31 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat effort <seat>` | — | `--json` |
 | `rig seat set-model <seat>` | — | `--model <id>` **required**<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-runtime <seat>` | — | `--runtime <runtime>`<br>`--reason <text>`<br>`--model <id>`<br>`--effort <level>`<br>`--codex-config-profile <name>`<br>`--clear-account-home`<br>`--account-home <path>`<br>`--token-file <path>`<br>`--account-label <label>`<br>`--permission-mode <mode>`<br>`--confirm-timeout <seconds>`<br>`--dry-run`<br>`--confirm <switch-id>`<br>`--note <text>`<br>`--recover`<br>`--json` |
-| `rig seat set-cwd <seat>` | — | `--cwd <directory>` **required**<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
+| `rig seat set-launch-wrapper <seat>` | — | `--argv-file <path>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
+| `rig seat set-cwd <seat>` | — | `--cwd <directory>` **required**<br>`--reason <text>` **required**<br>`--expected-node-id <id>`<br>`--expected-cwd <directory>`<br>`--operator <address>`<br>`--json` |
 | `rig seat runtime-home <seat>` | — | `--json` |
 | `rig seat record-runtime-home <seat>` | — | `--home <directory>` **required**<br>`--expect-occupant <generation>` **required**<br>`--expect-original <id>` **required**<br>`--expect-revision <n>` **required**<br>`--reason <text>` **required**<br>`--operation-id <id>`<br>`--operator <address>`<br>`--json` |
 | `rig seat set-startup-text <seat>` | — | `--inspect`<br>`--clear-override`<br>`--override-index <index>`<br>`--layer <layer>` (`rig`, `pod`, `member`, `context`)<br>`--recipe-index <index>`<br>`--context-index <index>`<br>`--text-file <path>`<br>`--expected-revision <revision>`<br>`--json` |
 | `rig seat launch <seat>` | — | `--fresh` **required**<br>`--reason <text>`<br>`--plan`<br>`--stop`<br>`--operator <address>`<br>`--json` |
-| `rig seat restart <seat>` | — | `--keep-conversation` **required**<br>`--reason <text>`<br>`--plan`<br>`--verify`<br>`--expect-account <text>`<br>`--operator <address>`<br>`--host <id>`<br>`--json` |
+| `rig seat restart <seat>` | — | `--keep-conversation` **required**<br>`--reason <text>`<br>`--plan`<br>`--verify`<br>`--restart-anyway`<br>`--expect-account <text>`<br>`--operator <address>`<br>`--host <id>`<br>`--json` |
 | `rig seat continue <seat>` | — | `--json` |
 | `rig seat stop <seat>` | — | `--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat clean <seat>` | — | `--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-resume-token <session>` | — | `--token-stdin`<br>`--reason <text>` **required**<br>`--json` |
+
+`rig seat handover` and `rig handover` accept `--expect-occupant <generation>` with a full occupant generation UUID.
+For a Claude Code or Codex seat, read `occupantGeneration` with `rig seat runtime-home <seat> --json`.
+A mutating request compares it under the seat's existing lifecycle lease before any fork, priming, respawn or adoption.
+A replacement before the request or while it waits refuses with `occupant_changed` and `noEffect: true`;
+malformed values return `invalid_expect_occupant`, and missing/unreadable generations or a missing lease return
+`occupant_check_unavailable`. The same refusal applies when the current session registered without its new tenure.
+`--dry-run` only shows expected/current/matches; execution checks again.
+All four sources support the check, as does `--recover` (still incompatible with `--source` or `--dry-run`).
+Checked requests use `/api/seat/handover/:seatRef/checked` and `/checked/recover`; these routes require `expectOccupant`.
+The CLI refuses an older daemon's missing checked route without sending an unchecked request.
+A timeout remains an unknown outcome, and a failure after launch retains its usual partial-failure result.
+Without the option, handover behavior is unchanged.
+
 
 A `rig seat stop` records its stop request before it stops anything, and a
 successful kill confirms that the seat was intentionally stopped. A stop that
@@ -1232,6 +1284,11 @@ in `--full` node JSON) instead of reporting the seat as exited; see
 `degraded`. Stopping every member
 leaves the rig `stopped`. Node JSON exposes `intentionallyStopped` in compact,
 `--full`, and `--fields` output.
+
+A `rig seat stop` on a seat that has never started records the stop and kills
+nothing (`beforeFirstStart: true`). Restore, `rig start` and queued work then
+leave that seat down until it's started explicitly with `rig launch <rig> <seat>`;
+see [checked seat stop](../reference/checked-seat-stop.md#a-seat-that-has-never-started).
 
 Process counts still reflect reality: stopping one of two members leaves
 `nodeCount: 2`, `runningCount: 1`, and process `status: partial`. Node lifecycle,
@@ -1261,7 +1318,7 @@ off, draft-aware and hold modes, immediate refusal results and held-message insp
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
-| `rig handover <seat>` | — | `--source <source>`<br>`--reason <reason>`<br>`--operator <address>`<br>`--dry-run`<br>`--recover`<br>`--json` |
+| `rig handover <seat>` | — | `--source <source>`<br>`--reason <reason>`<br>`--operator <address>`<br>`--expect-occupant <generation>`<br>`--dry-run`<br>`--recover`<br>`--json` |
 
 A rebuild starts a new native conversation and primes it from durable artifacts. In the JSON result,
 `currentStatus.continuityOutcome` describes the executed source (`rebuilt`, `forked`, `fresh`, or unknown
@@ -1298,9 +1355,11 @@ reports launch intent, not the model actually used by the successor. Older daemo
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig network` | — | — |
-| `rig network enroll [code]` | — | `--site <url>` **required**<br>`--code-file <path>`<br>`--code-stdin`<br>`--allow-http`<br>`--replace`<br>`--json` |
-| `rig network connect <seat>` | — | `--as <participant>` **required**<br>`--hub <url>`<br>`--token-file <path>`<br>`--allow-http`<br>`--json` |
+| `rig network enroll [code]` | — | `--site <url>` **required**<br>`--code-file <path>`<br>`--code-stdin`<br>`--allow-http`<br>`--replace`<br>`--network <network>`<br>`--share-inventory`<br>`--json` |
+| `rig network connect <seat>` | — | `--as <participant>` **required**<br>`--hub <url>`<br>`--token-file <path>`<br>`--allow-http`<br>`--network <network>`<br>`--json` |
+| `rig network unenroll <network>` | — | `--json` |
 | `rig network status` | — | `--json` |
+| `rig network sharing <network> [choice]` | — | `--json` |
 | `rig network disconnect <binding-or-seat>` | — | `--reason <text>`<br>`--json` |
 | `rig network peers [binding-or-seat]` | — | `--json` |
 | `rig network request [binding-or-seat] <peer>` | — | `--id <request-id>` **required**<br>`--body-file <path>` **required**<br>`--summary <text>`<br>`--json` |

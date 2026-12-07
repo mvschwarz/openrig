@@ -1,3 +1,4 @@
+import { closeComposedDaemon } from "./helpers/close-composed-daemon.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,7 +59,7 @@ fs.renameSync(${JSON.stringify(`${output}.tmp`)}, ${JSON.stringify(output)});
       expect(daemon.deps.terminalBearerToken).toBe("synthetic-terminal");
       expect(daemon.deps.missionControlBearerToken).toBe("synthetic-auth");
     } finally {
-      try { await run(["kill-server"]); } finally { daemon.eventLoopMonitor.stop(); daemon.db.close(); rmSync(home, { recursive: true, force: true }); }
+      try { await run(["kill-server"]); } finally { daemon.eventLoopMonitor.stop(); await closeComposedDaemon(daemon); rmSync(home, { recursive: true, force: true }); }
     }
   }, 30_000);
 
@@ -72,6 +73,6 @@ fs.renameSync(${JSON.stringify(`${output}.tmp`)}, ${JSON.stringify(output)});
       expect(env.OPENRIG_TERMINAL_BEARER_TOKEN).toBe(mode === "override" ? "selected-terminal" : undefined);
       expect(env.OPENRIG_AUTH_BEARER_TOKEN).toBe(mode === "override" ? "selected-auth" : undefined);
       expect(daemon.deps.tmuxAdapter.launchEnvironment!().env).toMatchObject(env);
-    } finally { daemon.eventLoopMonitor.stop(); daemon.db.close(); }
+    } finally { daemon.eventLoopMonitor.stop(); await closeComposedDaemon(daemon); }
   });
 });

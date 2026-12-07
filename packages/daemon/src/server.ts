@@ -135,7 +135,9 @@ import { telemetryRoutes } from "./routes/telemetry.js";
 import { proofRoutes } from "./routes/proof.js";
 import { scopeApproveRoutes } from "./routes/scope-approve.js";
 import { registerTerminalWs } from "./routes/terminal-ws.js";
+import { closeWebSocketServer } from "./daemon-shutdown.js";
 import { createNodeWebSocket } from "@hono/node-ws";
+import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute } from "./domain/hosts/reverse-channel.js";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -172,6 +174,8 @@ export interface AppDeps {
   proofSourceWatch?: import("./domain/proof/source-watch.js").ProofSourceWatch;
   /** S20 — effective bind plan for the health surface (absent = legacy body). */
   bindPlan?: { mode: "explicit" | "default"; hosts: string[]; tailscaleDetected: boolean; ignoredRoutingHost?: string };
+  /** Main daemon HTTP sockets actually bound, independent of the startup bind plan. */
+  boundListeners?: () => Array<{ address: string; port: number }>;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
   /** P7 — daemon lifecycle record store + this boot's epoch (heartbeat + clean-shutdown). */
@@ -256,6 +260,8 @@ export interface AppDeps {
   shadowCaptureError?: string;
   projectClassifier?: ProjectClassifier;
   classifierLeaseManager?: ClassifierLeaseManager;
+  /** What OpenRig wrote to a Codex config, for the person's conversation's next handover or close (routes/queue.ts). */
+  codexConfigChanges?: import("./domain/codex-config-changes.js").CodexConfigChanges;
   /** 0.6.0 S02 P1: durable classification attempt ledger. */
   classificationAttemptLedger?: ClassificationAttemptLedger;
   viewProjector?: ViewProjector;
@@ -268,8 +274,12 @@ export interface AppDeps {
   keepAliveSupervisor?: import("./domain/keep-alive-supervisor.js").KeepAliveSupervisor;
   /** The outbound network connector (`rig network`); started after the listener binds. */
   networkConnector?: import("./domain/network/network-connector.js").NetworkConnectorService;
+  /** The fleet inventory export to enrolled accounts; made after the app (it reads this daemon's routes), started with the
+   *  connector. */
+  fleetInventory?: import("./domain/network/fleet-inventory.js").FleetInventoryExporter;
   /** B8 / slice-07 A3 — the model-divergence monitor (effective-vs-pinned, four-channel proclaim). */
   modelDivergenceMonitor?: import("./domain/model-divergence/model-divergence-monitor.js").ModelDivergenceMonitor;
+  savedSettingsHealth?: import("./domain/saved-settings-health.js").SavedSettingsHealthSource;
   /** S10 — the in-daemon gateway subsystem (amended M1 §3: in-process, no second deployable).
    *  Optional so test harnesses constructing AppDeps directly need not provide one; the health
    *  route reports honestly when absent. */
@@ -422,6 +432,9 @@ export interface AppDeps {
    * evidence (loop lag / last-tick age / utilization / healthy verdict).
    */
   eventLoopMonitor?: import("./domain/event-loop-monitor.js").EventLoopMonitor;
+  /** The host's CPU sampler and the home and database paths `GET /api/ps/resources` measures. Constructed in startup.ts;
+   *  absent in direct-construction test harnesses, where the route leaves its host figures out. */
+  hostResources?: import("./domain/host-resources.js").HostResources;
   /**
    * OPR.0.4.3.21 — request-duration recorder for the expensive topology
    * routes. Optional (same rationale). When present, one timing middleware is
@@ -641,6 +654,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("rigExpansionService" as never, deps.rigExpansionService);
     c.set("rigLifecycleService" as never, deps.rigLifecycleService);
     c.set("psProjectionService" as never, deps.psProjectionService);
+    c.set("hostResources" as never, deps.hostResources);
     c.set("upRouter" as never, deps.upRouter);
     c.set("teardownOrchestrator" as never, deps.teardownOrchestrator);
     c.set("podInstantiator" as never, deps.podInstantiator);
@@ -660,6 +674,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("shadowCaptureError" as never, deps.shadowCaptureError);
     c.set("projectClassifier" as never, deps.projectClassifier);
     c.set("classifierLeaseManager" as never, deps.classifierLeaseManager);
+    c.set("codexConfigChanges" as never, deps.codexConfigChanges);
     c.set("classificationAttemptLedger" as never, deps.classificationAttemptLedger);
     c.set("viewProjector" as never, deps.viewProjector);
     c.set("watchdogJobsRepo" as never, deps.watchdogJobsRepo);
@@ -667,6 +682,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("watchdogPolicyEngine" as never, deps.watchdogPolicyEngine);
     c.set("watchdogScheduler" as never, deps.watchdogScheduler);
     c.set("networkConnector" as never, deps.networkConnector);
+    c.set("fleetInventory" as never, deps.fleetInventory);
     c.set("workflowRuntime" as never, deps.workflowRuntime);
     c.set("workflowBuiltinSpecsDir" as never, deps.workflowBuiltinSpecsDir);
     c.set("workflowsFolderDir" as never, deps.workflowsFolderDir);
@@ -749,6 +765,12 @@ export function createApp(deps: AppDeps): Hono {
     app.use("*", createMutationTraceMiddleware(deps.mutationTrace));
   }
 
+  // The reverse channel: a machine with no route in dials this home and holds one WebSocket; its `transport: reverse` entry is
+  // served over that channel through the same fetch, registry and socket seams every remote path reads (domain/hosts/reverse-channel.ts).
+  // On when OPENRIG_REVERSE_CHANNEL=1 (a home that machines dial sets it); off, nothing below changes and no route exists.
+  const reverseHub = process.env.OPENRIG_REVERSE_CHANNEL === "1" ? new ReverseChannelHub({ pingMs: 15_000 }) : null;
+  if (reverseHub) app.use("*", reverseChannelContext(reverseHub));
+
   // Browser boundary: target name and browser Origin, checked once per /api request
   // (WebSocket upgrades included), before the remote read-through and every route.
   app.use("/api/*", browserBoundary({
@@ -802,9 +824,12 @@ export function createApp(deps: AppDeps): Hono {
       ? { slowOperations: deps.slowOpRecorder.snapshot() }
       : {};
     // S20 — bind provenance on the health surface (ADDITIVE; absent = legacy body):
-    // adoption gates derive the REQUIRED listener set from this and then prove each
-    // host by probing it — binding evidence, never config echo.
-    const bind = deps.bindPlan ? { bind: deps.bindPlan } : {};
+    // adoption gates derive the REQUIRED listener set from the plan. Bound sockets
+    // are separate evidence, and do not imply reachability from another machine.
+    const bind = {
+      ...(deps.bindPlan ? { bind: deps.bindPlan } : {}),
+      ...(deps.boundListeners ? { listeners: deps.boundListeners() } : {}),
+    };
     // S02 — quiet is cheap but observable: the standing stuck sweep's heartbeat rides
     // healthz (ADDITIVE; absent = legacy body), so a clean sweep needs no row and a
     // failing sweep is loud without one.
@@ -895,8 +920,11 @@ export function createApp(deps: AppDeps): Hono {
     const ws = createNodeWebSocket({ app });
     injectWebSocket = ws.injectWebSocket as never;
     _lastInjectWebSocket = injectWebSocket;
-    registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
+    const closeTerminalSessions = registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
       fixedGeometry: () => deps.settingsStore?.resolveOne("terminal.fixed_geometry").value === true });
+    if (reverseHub) registerReverseChannelRoute(app, ws.upgradeWebSocket as never, reverseHub);
+    // Shutdown's connections phase closes these clients; the terminals' cleanup is awaited before tmux control closes.
+    _lastWebSocketShutdown = { closeWebSocketConnections: () => closeWebSocketServer(ws.wss), closeTerminalSessions };
   }
   app.route("/api/activity", activityRoutes);
   app.route("/api/ask", askRoutes);
@@ -943,7 +971,7 @@ export function createApp(deps: AppDeps): Hono {
   // are deliberately open (pre-token bootstrap).
   app.route(
     "/api/hosts",
-    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null }),
+    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, reverseHub }),
   );
   // A selected local seat's connections to a remote hub (`rig network`): bindings, status and disconnect. Its writes carry
   // a participant's token, so they take the same operator-bearer posture as the hosts routes.
@@ -1044,11 +1072,24 @@ export function createApp(deps: AppDeps): Hono {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let _lastInjectWebSocket: ((server: any) => void) | null = null;
+let _lastWebSocketShutdown: WebSocketShutdown | null = null;
+
+/** The daemon's WebSocket side of shutdown: close the clients (connections phase), then await the terminals' cleanup. */
+export interface WebSocketShutdown {
+  closeWebSocketConnections: () => Promise<void>;
+  closeTerminalSessions: () => Promise<void>;
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function createAppWithWebSocket(deps: AppDeps): { app: Hono; injectWebSocket: (server: any) => void } {
+export function createAppWithWebSocket(deps: AppDeps): { app: Hono; injectWebSocket: (server: any) => void } & WebSocketShutdown {
   deps.enableNodeWebSocket = true;
   _lastInjectWebSocket = null;
+  _lastWebSocketShutdown = null;
   const app = createApp(deps);
-  return { app, injectWebSocket: _lastInjectWebSocket ?? (() => {}) };
+  const none = async () => {};
+  // createApp sets it; the cast keeps TypeScript from reading the reset above as its only value.
+  const shutdown = _lastWebSocketShutdown as WebSocketShutdown | null;
+  return { app, injectWebSocket: _lastInjectWebSocket ?? (() => {}),
+    closeWebSocketConnections: shutdown?.closeWebSocketConnections ?? none,
+    closeTerminalSessions: shutdown?.closeTerminalSessions ?? none };
 }

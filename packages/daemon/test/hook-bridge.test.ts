@@ -6,9 +6,11 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
+import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { HOOK_BRIDGE_LIVE_BOUND_MS, HOOK_BRIDGE_TURN_BOUND_MS, HookBridge, UNATTRIBUTED_ACTOR, type HookBridgeEvent } from "../src/domain/hook-bridge.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("the hook bridge (slice 13)", () => {
   let db: Database.Database;
@@ -23,8 +25,7 @@ describe("the hook bridge (slice 13)", () => {
   const target = () => ({ nodeId, session, occupant, pane: "%1" });
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     const repo = new RigRepository(db);
     rigId = repo.createRig("team").id;
     nodeId = repo.addNode(rigId, "dev.impl", { runtime: "claude-code" }).id;
@@ -38,6 +39,19 @@ describe("the hook bridge (slice 13)", () => {
   const optIn = () => bridge.setPreference(nodeId, true, "human@team", "wake at turn boundaries");
   const queue = (text: string, id: string) => bridge.deposit(target(), session, text, { actorSession: "peer@team" }, [id]);
   const state = (id: string) => new OutboxHandler(db).getById(id)?.deliveryState;
+
+  it.each(["latest", "unobserved", undefined] as const)("records the pending retry order %s in the existing armed event", (pendingOrder) => {
+    optIn();
+    bridge.recordPendingEvent({ nodeId, generation: occupant, event: "arm", armId: "pending-observation" });
+    bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "SessionStart", pendingOrder });
+    const armed = events.find((event) => event.type === "transport.hook_bridge_armed");
+    expect(armed).toBeDefined();
+    new EventBus(db).emit(armed!);
+    const row = db.prepare("SELECT payload FROM events WHERE type = ? ORDER BY seq DESC LIMIT 1").get("transport.hook_bridge_armed") as { payload: string };
+    const payload = JSON.parse(row.payload);
+    if (pendingOrder) expect(payload.pendingOrder).toBe(pendingOrder);
+    else expect(payload).not.toHaveProperty("pendingOrder");
+  });
 
   it("records who opted a seat in and why, and routes only an occupant whose own waiter armed", async () => {
     expect(() => bridge.setPreference(nodeId, true, "human@team", " ")).toThrow(/reason is required/);
@@ -92,6 +106,26 @@ describe("the hook bridge (slice 13)", () => {
     const next = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
     expect(bridge.poll(nodeId, armId)).toEqual({ action: "superseded" });
     expect(bridge.poll(nodeId, next.armId)).toMatchObject({ action: "deliver" });
+  });
+
+  // #4272: Claude Code sends StopFailure, not Stop, when an API error ends the turn. Its waiter arms a boundary like Stop's,
+  // so the messages queued during the failed turn are delivered there, not held until the turn bound and then typed.
+  it("counts a StopFailure as a turn boundary: the woken turn that ends on an API error re-arms idle and delivers what's queued", () => {
+    optIn();
+    const first = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
+    queue("wakes the seat", "m1");
+    const polled = bridge.poll(nodeId, first.armId) as { batchId: string };
+    bridge.ack(nodeId, session, occupant, first.armId, polled.batchId);
+    bridge.turnStarted(nodeId); // the woken input's own prompt
+    queue("during the turn that fails", "m2");
+    now += 2_000;
+    const failed = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "StopFailure" });
+    expect(bridge.live(nodeId)).toBe(true);
+    expect(bridge.status(nodeId, occupant)).toMatchObject({ live: true, arm: { hookEvent: "StopFailure" },
+      turn: { state: "idle", since: new Date(now).toISOString() } });
+    const delivered = bridge.poll(nodeId, failed.armId);
+    expect(delivered.action === "deliver" && delivered.messages.map((m) => m.outboxId)).toEqual(["m2"]);
+    expect(bridge.dueForFallback()).toEqual([]);
   });
 
   it("types after the live bound when the waiter is gone, and reports why", () => {

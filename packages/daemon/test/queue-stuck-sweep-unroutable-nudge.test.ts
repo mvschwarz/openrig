@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -16,18 +15,9 @@ import { isTmuxBoundSession, wireTerminalReachability } from "../src/domain/term
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { recoveryTag } from "../src/domain/queue-recovery.js";
 import * as stuckSweep from "../src/domain/queue-stuck-sweep.js";
-import {
-  BACKLOG_FOLDED_TAG,
-  createStuckSweepStatus,
-  runStuckSweep,
-  STUCK_SWEEP_FINDING_TAG,
-  STUCK_SWEEP_YIELD_EVERY_ROWS,
-  unclaimedBacklogTag,
-  UNROUTABLE_NOTICE_PREFIX,
-  UNROUTABLE_NOTICE_SEPARATOR,
-  unroutableNoticeTag,
-} from "../src/domain/queue-stuck-sweep.js";
+import { BACKLOG_FOLDED_TAG, createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG, STUCK_SWEEP_YIELD_EVERY_ROWS, unclaimedBacklogTag, UNROUTABLE_NOTICE_PREFIX, UNROUTABLE_NOTICE_SEPARATOR, unroutableNoticeTag } from "../src/domain/queue-stuck-sweep.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("stuck sweep: create-once unreachable notices (#514)", () => {
   let db: Database.Database;
@@ -136,8 +126,7 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
   const isOpen = (row: QueueItem): boolean => row.state === "pending" || row.state === "in-progress" || row.state === "blocked";
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     seq = 0;
     nudgesSent = [];
@@ -443,7 +432,43 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
     expect(nudgesSent.filter((n) => n.destination === "senderA@ops")).toHaveLength(1);
   });
 
-  it("R6: creates notice once without rewriting count/body and follows tag-identified handoff children", async () => {
+  it("counts both qualifying rows under a one-row cap and notes only changes on the same notice", async () => {
+    seedSeat("ops", "coord.lead", "lead@ops");
+    seedSeat("ops", "work.parked", "parked@ops", { running: false, bound: false });
+
+    const now = new Date();
+    const older = await createNoNudge("lead@ops", "parked@ops", "First task", 120, now);
+    const newer = await createNoNudge("lead@ops", "parked@ops", "Second task", 5, now);
+    const opts = { now, maxRowsPerPass: 1 };
+
+    await sweep(opts);
+    const [notice] = unroutableNotices();
+    expect(notice?.body).toContain("1 unclaimed row from lead@ops to parked@ops");
+
+    const countNotes = () => db.prepare(
+      "SELECT transition_note FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'stuck-sweep count:%' ORDER BY transition_id",
+    ).pluck().all(notice!.qitemId);
+
+    await ageRow(newer.qitemId, 90, now);
+    const firstCappedPass = await sweep(opts);
+    expect(firstCappedPass.deferredCount).toBe(1);
+    expect(countNotes()).toEqual(["stuck-sweep count: 2 unclaimed rows from lead@ops to parked@ops"]);
+    const secondCappedPass = await sweep(opts);
+    expect(secondCappedPass.deferredCount).toBe(1);
+    expect(unroutableNotices().map((row) => row.qitemId)).toEqual([notice!.qitemId]);
+    expect(countNotes()).toEqual(["stuck-sweep count: 2 unclaimed rows from lead@ops to parked@ops"]);
+
+    await sweep(opts);
+    expect(countNotes()).toHaveLength(1);
+    queue.update({ qitemId: older.qitemId, actorSession: "lead@ops", state: "canceled" });
+    await sweep(opts);
+    expect(countNotes()).toEqual([
+      "stuck-sweep count: 2 unclaimed rows from lead@ops to parked@ops",
+      "stuck-sweep count: 1 unclaimed row from lead@ops to parked@ops",
+    ]);
+  });
+
+  it("R6: creates notice once without rewriting the summary or body and follows tag-identified handoff children", async () => {
     seedSeat("ops", "coord.lead", "lead@ops");
     seedSeat("ops", "coord.helper", "helper@ops");
     seedSeat("ops", "work.parked", "parked@ops", { running: false, bound: false });
@@ -456,7 +481,7 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
     const initialSummary = notice!.summary;
     expect(initialBody).toContain("1 unclaimed row from lead@ops to parked@ops");
 
-    // Additional qualifying row arrives -> notice is NOT rewritten and count stays "1 unclaimed row".
+    // An additional qualifying row updates the count through a note.
     const r2 = await createNoNudge("lead@ops", "parked@ops", "Second task", 90, now, "Second summary");
     await sweep({ now });
     const afterAdd = queue.getByIdOrThrow(notice!.qitemId);

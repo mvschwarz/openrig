@@ -3,9 +3,6 @@ import { Hono } from "hono";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
@@ -13,6 +10,7 @@ import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { ProcessCensus } from "../src/domain/process-census.js";
 import { CodexThreadIdResolver } from "../src/domain/codex-thread-id.js";
 import { sessionAdminRoutes } from "../src/routes/sessions.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // Set the daemon home before importing the route, including its old module-scoped resolver.
 // Only process/pane observations are scripted; both native SQLite lookups and the HTTP route are real.
@@ -60,7 +58,7 @@ function fixture(selection: Selection = "member") {
   const root = mkdtempSync(join(homes.root, "seat-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = { account: join(root, "account"), member: join(root, "member"), rig: join(root, "rig"), daemon: homes.daemon };
   for (const [key, home] of Object.entries(paths)) nativeRecords(home, key === selection ? A : B);
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const repo = new RigRepository(db), rig = repo.createRig("generation-home"), node = repo.addNode(rig.id, "worker", { runtime: "codex" });
   if (selection !== "daemon") db.prepare("UPDATE rigs SET env_json=? WHERE id=?").run(JSON.stringify({ CODEX_HOME: paths.rig }), rig.id);
   if (selection === "member" || selection === "account") db.prepare("UPDATE nodes SET env_json=? WHERE id=?").run(JSON.stringify({ CODEX_HOME: paths.member }), node.id);
@@ -196,4 +194,79 @@ it.each(["no single database home", "an unreadable open-file list"] as const)("s
   });
   const response = await f.request(), body = await response.json();
   expect(response.status).toBe(409); expect(body.error).toBe("record_identity_unverified"); expect(body.suffix).toBeUndefined();
+});
+
+// Adapted from fsafey's #3886 / #3879 route cases: compare recorded identities,
+// retain intermediate launchers and re-read tenure/binding after the closing await.
+it.each(["pane root", "native process", "legacy root"] as const)("plain generation record rejects positive recorded PID reuse: %s", async changed => {
+  const f = fixture();
+  f.db.prepare("UPDATE seat_identity_verdicts SET observed_pid_started_at=?, observed_pane_pid_started_at=? WHERE node_id=?").run(startedAt, startedAt, f.node.id);
+  if (changed === "legacy root") f.db.prepare("UPDATE seat_identity_verdicts SET observed_pid=10, observed_pane_pid=NULL WHERE node_id=?").run(f.node.id);
+  const at = changed === "native process" ? 1 : 0;
+  f.processes[at] = { ...f.processes[at]!, startedAt: "Sun Sep  6 23:59:59 2026" };
+  if (changed === "native process") f.editLogs(`UPDATE logs SET ts=${Math.floor(Date.parse(f.processes[at]!.startedAt) / 1000) + 1}`);
+  const response = await f.request(), body = await response.json();
+  expect(response.status, JSON.stringify(body)).toBe(409);
+  expect(body.error).toBe("record_identity_unverified");
+  expect(body.suffix).toBeUndefined();
+});
+
+it.each(["unknown recorded start", "unknown root start", "same-second verification"] as const)("plain generation record still serves with %s", async condition => {
+  const f = fixture();
+  if (condition === "unknown root start") f.processes[0] = { ...f.processes[0]!, startedAt: "" };
+  if (condition === "same-second verification") {
+    const now = new Date(Date.now() + 1_000); now.setMilliseconds(0);
+    const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const two = (n: number) => String(n).padStart(2, "0");
+    const exact = `${days[now.getDay()]} ${months[now.getMonth()]} ${String(now.getDate()).padStart(2, " ")} ${two(now.getHours())}:${two(now.getMinutes())}:${two(now.getSeconds())} ${now.getFullYear()}`;
+    for (const row of f.processes) row.startedAt = exact;
+    f.editLogs(`UPDATE logs SET ts=${Math.floor(now.getTime() / 1000) + 1}`);
+    f.db.prepare("UPDATE seat_identity_verdicts SET observed_at=?, observed_pid_started_at=?, observed_pane_pid_started_at=? WHERE node_id=?")
+      .run(now.toISOString(), exact, exact, f.node.id);
+  }
+  const response = await f.request(), body = await response.json();
+  expect(response.status, JSON.stringify(body)).toBe(200);
+  expect(body.sessionId).toBe(A);
+  expect(body.suffix).toContain(JSON.stringify({ marker: f.selectedHome }));
+});
+
+it("plain generation record catches a replaced intermediate launcher while the root and native PIDs survive", async () => {
+  const f = fixture();
+  f.processes[1] = { ...f.processes[1]!, ppid: 15 };
+  const launcher = { pid: 15, ppid: 10, command: "node /opt/codex/bin/codex.js", startedAt };
+  f.processes.push(launcher);
+  const resolve = CodexThreadIdResolver.prototype.resolveWithHome;
+  vi.spyOn(CodexThreadIdResolver.prototype, "resolveWithHome").mockImplementation(async function (this: CodexThreadIdResolver, ...args) {
+    const found = await resolve.apply(this, args);
+    f.processes[2] = { ...launcher, startedAt: "Sun Sep  6 23:59:59 2026" };
+    return found;
+  });
+  const response = await f.request(), body = await response.json();
+  expect(response.status, JSON.stringify(body)).toBe(409);
+  expect(body.error).toBe("record_identity_unverified");
+  expect(body.suffix).toBeUndefined();
+});
+
+it.each(["occupant", "binding"] as const)("plain generation record rereads %s after the closing pane await", async changed => {
+  const f = fixture();
+  f.tmux.getPanePid.mockResolvedValueOnce(10).mockImplementation(async () => {
+    if (changed === "occupant") f.registry.mintOccupantTenure(f.node.id, "handover", "successor-native-id");
+    else f.registry.updateBinding(f.node.id, { tmuxSession: f.sessionName, tmuxPane: "%2" });
+    return 10;
+  });
+  const response = await f.request(), body = await response.json();
+  expect(response.status, JSON.stringify(body)).toBe(409);
+  expect(body.error).toBe("record_identity_unverified");
+  expect(body.suffix).toBeUndefined();
+});
+
+it.each(["plain", "expected"] as const)("%s record ignores a codex-named tool child after the verified native thread resolves", async route => {
+  const f = fixture();
+  f.census.mockImplementation(async options => {
+    if (options?.fresh && f.tmux.getPanePid.mock.calls.length >= 2) return [...f.processes, { pid: 30, ppid: 20, command: "codex exec tool", startedAt }];
+    return f.processes;
+  });
+  const response = await f.request(route === "plain" ? undefined : `/generation-record-expected?sinceBytes=0&expectedNodeId=${f.node.id}&expectedRuntime=codex&expectedNativeId=${A}`), body = await response.json();
+  expect(response.status, JSON.stringify(body)).toBe(200);
+  expect(body.sessionId).toBe(A);
 });

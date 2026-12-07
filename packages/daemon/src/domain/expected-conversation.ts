@@ -6,7 +6,12 @@ import type { ContextUsageStore } from "./context-usage-store.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import { ProcessCensus } from "./process-census.js";
 import { CodexThreadIdResolver } from "./codex-thread-id.js";
-import { resolveIdentityVerifiedClaudeRecord, resolveLiveCodexThreadId } from "./model-divergence/current-generation-record.js";
+import {
+  processStartMismatchesVerdict,
+  resolveIdentityVerifiedClaudeRecord,
+  resolveLiveCodexThreadId,
+  verifiedPaneProcessChain,
+} from "./model-divergence/current-generation-record.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
 
@@ -35,8 +40,8 @@ export function sameConversation(a: ExpectedConversation, b: ExpectedConversatio
   return a.nodeId === b.nodeId && a.sessionName === b.sessionName && a.runtime === b.runtime && a.nativeId === b.nativeId;
 }
 
-/** Opt-in consumer check; a registry resume token alone never authorizes the operation. */
-export async function resolveExpectedConversation(expected: ExpectedConversation, registry: SessionRegistry, tmux: TmuxAdapter,
+/** Shared current-native proof for conditional consumers and the plain generation-record route. */
+export async function resolveVerifiedConversation(expected: Omit<ExpectedConversation, "nativeId">, registry: SessionRegistry, tmux: TmuxAdapter,
   store: ContextUsageStore | undefined): Promise<{ identity: ExpectedConversation; path: string; generation: string; pane: string; assertCurrent: () => void }> {
   if (!store) unavailable("No native record resolver is available; no conditional input or record is served.");
   const context = registry.findResumeContextByName(expected.sessionName);
@@ -52,7 +57,7 @@ export async function resolveExpectedConversation(expected: ExpectedConversation
     const current = registry.findResumeContextByName(expected.sessionName), bound = registry.getBindingForNode(expected.nodeId);
     if (current?.nodeId !== expected.nodeId || current.runtime !== expected.runtime || bound?.tmuxSession !== expected.sessionName
       || bound.tmuxPane !== pane || registry.currentOccupantTenure(expected.nodeId)?.generationUuid !== generation)
-      mismatch("The occupant binding changed during the conditional operation.");
+      mismatch("The occupant binding changed while resolving the native conversation.");
   };
   const codexHome = expected.runtime === "codex"
     ? effectiveRuntimeHome(registry.db, expected.nodeId, "codex", process.env.CODEX_HOME || undefined)
@@ -62,8 +67,29 @@ export async function resolveExpectedConversation(expected: ExpectedConversation
   try {
     rootPid = await tmux.getPanePid(pane);
     if (!rootPid || rootPid !== (proof.evidence.observedPanePid ?? proof.evidence.observedPid)) unavailable("The pane process no longer matches its verified occupant.");
-    const deps = { getPanePid: () => tmux.getPanePid(pane), listProcesses: (opts?: { fresh?: boolean }) => census.list(opts),
-      readThreadIdByPid: async (pid: number, startedAt?: string) => startedAt ? threads.resolve(pid, startedAt) : undefined };
+    const processes = await census.list();
+    const nativePid = proof.evidence.observedPanePid != null ? proof.evidence.observedPid ?? undefined : undefined;
+    const recordedRootStart = proof.evidence.observedPanePidStartedAt
+      ?? (proof.evidence.observedPanePid == null || proof.evidence.observedPid === rootPid ? proof.evidence.observedPidStartedAt : undefined);
+    const verifiedProcesses: Array<[string, number, string | null | undefined]> = [["pane root", rootPid, recordedRootStart]];
+    if (nativePid !== undefined && nativePid !== rootPid) {
+      verifiedProcesses.push([
+        `native ${expected.runtime === "claude-code" ? "Claude" : "Codex"} process`,
+        nativePid,
+        proof.evidence.observedPidStartedAt,
+      ]);
+    }
+    for (const [label, verifiedPid, recordedStart] of verifiedProcesses) {
+      if (processStartMismatchesVerdict(processes.find((row) => row.pid === verifiedPid), recordedStart)) {
+        unavailable(`The pane process no longer matches its verified occupant: its ${label} start time changed since verification.`);
+      }
+    }
+    const chain = verifiedPaneProcessChain(processes, rootPid, expected.runtime, nativePid);
+    const deps = {
+      getPanePid: async () => rootPid!,
+      listProcesses: async (opts?: { fresh?: boolean }) => opts?.fresh ? census.list(opts) : processes,
+      readThreadIdByPid: async (pid: number, startedAt?: string) => startedAt ? threads.resolve(pid, startedAt) : undefined,
+    };
     if (expected.runtime === "claude-code") {
       const sidecar = store.readSidecar(expected.sessionName);
       const selected = await resolveIdentityVerifiedClaudeRecord({ sessionName: expected.sessionName, generation,
@@ -83,19 +109,31 @@ export async function resolveExpectedConversation(expected: ExpectedConversation
       } });
       if (!selected.ok) unavailable(selected.reason);
       nativeId = selected.id;
-      if (proof.evidence.observedPanePid != null && verifiedThread !== nativeId) unavailable("The selected thread is not owned by the verified native process.");
+      if (proof.evidence.observedPanePid != null && verifiedThread !== nativeId) unavailable(`The Codex conversation in the pane for '${expected.sessionName}' isn't the one its verified process owned, so no generation record is served.`);
       const recordHome = verifiedHome ?? (homes.size === 1 ? [...homes][0] : undefined);
       if (!recordHome) unavailable("The current native process's record home could not be established.");
       recordPath = store.readCodexTranscriptPath(nativeId, recordHome);
     }
     assertCurrent();
     if (await tmux.getPanePid(pane) !== rootPid) mismatch("The pane process changed during native resolution.");
+    const closingProcesses = await census.list({ fresh: true });
+    if (verifiedPaneProcessChain(closingProcesses, rootPid, expected.runtime, nativePid) !== chain) {
+      mismatch("The pane process changed during native resolution.");
+    }
     assertCurrent();
   } catch (error) {
     if (error instanceof DeliveryGuardError) throw error;
     unavailable(`Native identity could not be resolved: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (nativeId! !== expected.nativeId) mismatch("The current native conversation differs from the expected original.");
-  if (!recordPath!) unavailable("The expected native record is unavailable.");
-  return { identity: { ...expected }, path: recordPath!, generation, pane, assertCurrent };
+  if (!recordPath!) unavailable("The current native record is unavailable.");
+  return { identity: { ...expected, nativeId: nativeId! }, path: recordPath!, generation, pane, assertCurrent };
+}
+
+/** Opt-in consumer check; a registry resume token alone never authorizes the operation. */
+export async function resolveExpectedConversation(expected: ExpectedConversation, registry: SessionRegistry, tmux: TmuxAdapter,
+  store: ContextUsageStore | undefined): ReturnType<typeof resolveVerifiedConversation> {
+  const current = await resolveVerifiedConversation(expected, registry, tmux, store);
+  if (current.identity.nativeId !== expected.nativeId) mismatch("The current native conversation differs from the expected original.");
+  current.assertCurrent();
+  return current;
 }

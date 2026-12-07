@@ -129,6 +129,37 @@ export function closeHttpServer(server: ServerShutdownHandle, graceMs = DAEMON_H
   });
 }
 
+interface WebSocketServerShutdownHandle {
+  clients: Iterable<{ close(code?: number, reason?: string): void; terminate(): void }>;
+  close(callback: (error?: Error) => void): unknown;
+}
+
+/** Stop accepting WebSocket upgrades and give every connected client a normal going-away close (1001); terminate the
+ *  clients still open after the grace period. Settles once every client is gone. An upgraded socket isn't one of the
+ *  HTTP server's idle connections, so without this an open terminal holds the connections phase until the budget ends. */
+export function closeWebSocketServer(server: WebSocketServerShutdownHandle, graceMs = DAEMON_HTTP_CONNECTION_GRACE_MS): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const terminateTimer = setTimeout(() => {
+      for (const client of server.clients) {
+        try { client.terminate(); } catch { /* already gone */ }
+      }
+    }, graceMs);
+    try {
+      server.close((error) => {
+        clearTimeout(terminateTimer);
+        if (error) reject(error);
+        else resolve();
+      });
+      for (const client of server.clients) {
+        try { client.close(1001, "daemon shutting down"); } catch { /* already closing */ }
+      }
+    } catch (error) {
+      clearTimeout(terminateTimer);
+      reject(error as Error);
+    }
+  });
+}
+
 /** One budget for the existing sequential cleanup, including its first await.
  * ponytail: this bounds asynchronous shutdown only; a synchronous event-loop
  * wedge still needs identity-checked operator recovery, not another supervisor. */

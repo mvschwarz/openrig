@@ -1,8 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
 import { noServerTerminal } from "./helpers/no-server-terminal.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -18,7 +16,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { checkRunningNameGuard, makeRunningSessionCounter, confirmStoppedGenerations } from "../src/domain/running-name-guard.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { execFile } from "node:child_process";
@@ -26,6 +23,7 @@ import { promisify } from "node:util";
 import { managedBlockText, mergeManagedBlock } from "../src/domain/managed-blocks.js";
 import { SEAT_SKILLS_BOOTSTRAP_LINE, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
+import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { replaceFile } from "../src/adapters/replace-file.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
@@ -36,6 +34,7 @@ import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
 import { Pane, bash, claude, claudePane, codexPane, timing as exitTiming } from "./fixtures/runtime-exit-pane.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 function mockTmux(killResult?: { ok: boolean; code?: string; message?: string }): TmuxAdapter {
@@ -69,8 +68,7 @@ describe("RigTeardownOrchestrator", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     eventBus = new EventBus(db);
@@ -1143,7 +1141,7 @@ describe("RigTeardownOrchestrator", () => {
   describe("OpenRig's Claude collector, status line and activity hooks in a seat's cwd", () => {
     const COLLECTOR = "// shipped collector\n";
 
-    /** A Claude seat's cwd after a real collector install, with the person's own settings text if given. */
+    /** A migrated Claude seat, with an old cwd collector left over and the person's own settings text if given. */
     function claudeCwd(ownSettings?: string) {
       const cwd = fs.mkdtempSync(path.join(tmpDir, "claude-cwd-"));
       const state = path.join(tmpDir, "openrig-home");
@@ -1158,11 +1156,15 @@ describe("RigTeardownOrchestrator", () => {
         readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"),
         exists: (p: string) => fs.existsSync(p), mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),
         copyFile: replaceFile, homedir: os.homedir(),
+        regularFileSize: (p: string) => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
       };
       new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, fsOps, stateDir: state, collectorAssetPath: asset })
         .ensureContextCollector({ cwd, tmuxSession: "dev@claude-rig" });
       const relay = `${shellQuote(process.execPath)} ${shellQuote(claudeActivityRelayPath(state))}`;
-      return { cwd, asset, settings, collector: path.join(cwd, ".openrig", "context-collector.cjs"), relay };
+      const collector = path.join(cwd, ".openrig", "context-collector.cjs");
+      fs.mkdirSync(path.dirname(collector), { recursive: true });
+      fs.copyFileSync(asset, collector); // Left behind by the legacy cwd provisioner.
+      return { cwd, asset, settings, collector, instanceCollector: contextCollectorPath(state), relay };
     }
 
     /** Add hook groups the way the adapter writes them. */
@@ -1196,6 +1198,7 @@ describe("RigTeardownOrchestrator", () => {
 
       expect(fs.readFileSync(s.settings, "utf-8")).toBe(own);
       expect(fs.existsSync(s.collector)).toBe(false);
+      expect(fs.readFileSync(s.instanceCollector, "utf-8")).toBe(COLLECTOR);
       expect(fs.existsSync(path.join(s.cwd, ".openrig"))).toBe(false);
       expect(result.keptFiles).toBeUndefined();
       expect(result.errors).toEqual([]);
@@ -1215,7 +1218,7 @@ describe("RigTeardownOrchestrator", () => {
 
       const old = claudeCwd(own);
       const current = JSON.parse(fs.readFileSync(old.settings, "utf-8")) as Record<string, any>;
-      current["statusLine"]["command"] = current["statusLine"]["command"].replace(/^exec /, "");
+      current["statusLine"]["command"] = current["statusLine"]["command"].replace(/^exec /, "").replace(old.instanceCollector, old.collector);
       fs.writeFileSync(old.settings, JSON.stringify(current, null, 2));
 
       await teardownWith(old.asset).teardown(claudeRig("claude-rig-old", old.cwd));
@@ -1897,8 +1900,7 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       await hook?.(argv, tmux);
       return out;
     }, ["-L", "own", "-f", "/dev/null"]);
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
     const guard = new SeatDeliveryGuard(db, (target) => resolveGuardTarget(db, target));
     guard.recoverActivation();

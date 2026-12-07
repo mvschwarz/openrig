@@ -12,9 +12,6 @@ import path from "node:path";
 import { Hono } from "hono";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
@@ -33,6 +30,7 @@ import { SessionAddressConflict } from "../src/domain/session-registry.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
 import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const relay = createRequire(import.meta.url)(path.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs")) as {
   buildSessionIdentityPayload(p: unknown, env: Record<string, string>): Record<string, unknown> | null;
@@ -173,8 +171,7 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(startedAtMs);
     for (const fn of Object.values(calls)) fn.mockReset();
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     discoveryRepo = new DiscoveryRepository(db);
@@ -1344,6 +1341,23 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
       if (!result.ok || !("result" in result)) throw new Error(`expected a committed recovery: ${JSON.stringify(result)}`);
       expect(resumeTarget()).toBe(successorToken);
       expect(result.result.warnings).toEqual([expect.stringContaining("couldn't be read")]);
+    });
+
+    it("#3915: a recovery whose commit fails returns its own warning, and not the failed attempt's", async () => {
+      const earlier = "Could not reconcile EXTRA for %9 before respawn.";
+      (tmuxRef.respawnPane as ReturnType<typeof vi.fn>).mockImplementationOnce(async (...a: unknown[]) => {
+        calls.respawnPane(...a); return { ok: true, warnings: [earlier] };
+      });
+      const generation = await failedHandover();
+      expect(calls.respawnPane).toHaveBeenCalledTimes(1);   // the failed attempt's launch raised `earlier`
+      // The generation is taken elsewhere, so the recovery's commit fails and rolls back.
+      const rig = rigRepo.createRig("other-rig");
+      const other = rigRepo.addNode(rig.id, "dev.other", { runtime: "claude-code", cwd: "/other" });
+      sessionRegistry.mintOccupantTenure(other.id, "adopt", null, generation);
+      // No session file for the successor's process, so its current conversation is unread: the recovery's own warning.
+      const result = await service().recover({ seatRef: SEAT, reason: "adopt" });
+      expect(result).toMatchObject({ ok: false, code: "handover_commit_failed", warnings: [expect.stringContaining("couldn't be read")] });
+      expect(JSON.stringify(result)).not.toContain(earlier);
     });
 
     // The maintainer's review (:1050): a session file that can't be read and one that confirms the launch's conversation

@@ -333,6 +333,13 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
         ? { readSessionFile: omp.readSessionFile.bind(omp) }
         : undefined;
     })(),
+    ompTuiStateStore: (() => {
+      const adapters = c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined;
+      const omp = adapters?.["omp-tui"] as { readLiveSessionFile?: (sessionName: string) => Promise<{ ok: true; sessionFile: string } | { ok: false; reason: string }> } | undefined;
+      return typeof omp?.readLiveSessionFile === "function"
+        ? { readSessionFile: omp.readLiveSessionFile.bind(omp) }
+        : undefined;
+    })(),
     // GHOST-STAGE (e/Class-B) — the canonical OccupantInvalidator so commit()'s re-key call fires
     // (invalidate the retiring occupant's seat-name-keyed stores before the successor accumulates any).
     occupantInvalidator: (c.get("occupantInvalidator" as never) as import("../domain/occupant-invalidator.js").OccupantInvalidator | undefined) ?? undefined,
@@ -413,8 +420,14 @@ seatRoutes.post("/set-runtime/:seatRef/recover", async (c) => {
 });
 
 
-seatRoutes.post("/handover/:seatRef", async (c) => {
+// A separate checked route is intentional: an older daemon returns 404 instead of ignoring a new body field.
+const handoverHandler = (checked: boolean) => async (c: Context) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  if (checked && (!body || typeof body !== "object" || Array.isArray(body) || typeof body["expectOccupant"] !== "string")) return c.json({ ok: false,
+    code: "invalid_expect_occupant", noEffect: true, message: "A checked handover requires expectOccupant as a full generation UUID." }, 400);
+  // Refuse misplaced expectations too: a caller must never mistake this route for a checked operation.
+  if (!checked && "expectOccupant" in body) return c.json({ ok: false, code: "occupant_check_unavailable", noEffect: true,
+    message: "Use the checked handover route to enforce expectOccupant." }, 409);
   const service = new SeatHandoverService(handoverDeps(c));
   const result = await service.handover({
     seatRef: c.req.param("seatRef")!,
@@ -422,12 +435,15 @@ seatRoutes.post("/handover/:seatRef", async (c) => {
     source: typeof body["source"] === "string" ? body["source"] : null,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
     dryRun: body["dryRun"] === true,
+    ...(checked && typeof body["expectOccupant"] === "string" ? { expectOccupant: body["expectOccupant"] } : {}),
   });
 
   if (result.ok) {
     return c.json("plan" in result ? result.plan : result.result);
   }
 
+  if (result.code === "invalid_expect_occupant") return c.json(result, 400);
+  if (result.code === "occupant_changed" || result.code === "occupant_check_unavailable") return c.json(result, 409);
   if (result.code === "missing_reason" || result.code === "invalid_source") {
     return c.json(result, 400);
   }
@@ -458,18 +474,30 @@ seatRoutes.post("/handover/:seatRef", async (c) => {
     return c.json(result, 500);
   }
   return c.json(result, 404);
-});
+};
+seatRoutes.post("/handover/:seatRef", handoverHandler(false));
+seatRoutes.post("/handover/:seatRef/checked", handoverHandler(true));
 
 // #2985 / #2861: adopt the running successor of a handover that failed after launching it, keeping its conversation.
-seatRoutes.post("/handover/:seatRef/recover", async (c) => {
+const handoverRecoverHandler = (checked: boolean) => async (c: Context) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const service = new SeatHandoverService(handoverDeps(c));
+  if (checked && (!body || typeof body !== "object" || Array.isArray(body))) return c.json({ ok: false,
+    code: "invalid_expect_occupant", noEffect: true, message: "A checked recovery requires an object with expectOccupant." }, 400);
+  if (checked && ("source" in body || body["dryRun"] === true)) return c.json({ ok: false,
+    code: "invalid_options", noEffect: true, message: "Checked recovery takes no source and has no dry run." }, 400);
+  if (checked && typeof body["expectOccupant"] !== "string") return c.json({ ok: false,
+    code: "invalid_expect_occupant", noEffect: true, message: "A checked recovery requires expectOccupant as a full generation UUID." }, 400);
+  if (!checked && "expectOccupant" in body) return c.json({ ok: false, code: "occupant_check_unavailable", noEffect: true,
+    message: "Use the checked recovery route to enforce expectOccupant." }, 409);
   const result = await service.recover({
+    ...(checked && typeof body["expectOccupant"] === "string" ? { expectOccupant: body["expectOccupant"] } : {}),
     seatRef: c.req.param("seatRef")!,
     reason: typeof body["reason"] === "string" ? body["reason"] : null,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
   });
   if (result.ok) return c.json("plan" in result ? result.plan : result.result);
+  if (result.code === "invalid_expect_occupant") return c.json(result, 400);
   if (result.code === "missing_reason" || result.code === "seat_ref_required") return c.json(result, 400);
   if (result.code === "no_handover_to_recover" || result.code === "discovered_not_found") return c.json(result, 404);
   if (result.code === "recover_runtime_unsupported") return c.json(result, 501);
@@ -477,7 +505,9 @@ seatRoutes.post("/handover/:seatRef/recover", async (c) => {
   if (result.code === "handover_commit_failed") return c.json(result, 500);
   if (result.code === "seat_not_found") return c.json(result, 404);
   return c.json(result, 409);
-});
+};
+seatRoutes.post("/handover/:seatRef/recover", handoverRecoverHandler(false));
+seatRoutes.post("/handover/:seatRef/checked/recover", handoverRecoverHandler(true));
 
 // S5 (OPR.0.5.4.7) — the seat-lifecycle verb surface: set-model / stop / clean.
 // One service, one resolution path, one status mapping shared by all three verbs.
@@ -500,22 +530,24 @@ export function seatLifecycleService(c: { get(key: never): unknown }): SeatLifec
     transcripts: (c.get("contextUsageStore" as never) as ContextUsageStore | undefined) ?? undefined,
     piRecords: (c.get("currentModelReader" as never) as import("../domain/model-divergence/current-model-reader.js").CurrentModelReader | undefined) ?? undefined,
     humanRegistry: queueRepo ? () => queueRepo.humanRegistry() : undefined,
+    hookBridge: (c.get("hookBridge" as never) as import("../domain/hook-bridge.js").HookBridge | undefined) ?? undefined,
   });
 }
 
 function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
   if (code === "seat_ref_required" || code === "missing_model" || code === "missing_reason" || code === "fresh_required"
     || code === "missing_effort" || code === "invalid_effort" || code === "invalid_policy" || code === "invalid_statusline_throttle"
-    || code === "missing_cwd" || code === "invalid_cwd" || code === "invalid_stop_precondition"
+    || code === "missing_cwd" || code === "invalid_cwd" || code === "invalid_launch_wrapper" || code === "invalid_expectation" || code === "invalid_stop_precondition"
     || code === "missing_permissions_to" || code === "permissions_to_not_a_person"
-    || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id") return 400;
+    || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id"
+    || code === "plan_required") return 400;
   if (code === "seat_not_found") return 404;
   if (code === "tmux_probe_failed") return 502;
   // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry (409).
   if (code === "process_limits_unsupported" || code === "process_limits_setup" || code === "process_limits_invalid") return 422;
   if (code === "launch_unavailable" || code === "runtime_adapter_missing" || code === "launch_failed" || code === "startup_failed"
     || code === "effort_unavailable" || code === "statusline_throttle_unavailable" || code === "cwd_check_failed" || code === "cwd_persistence_failed"
-    || code === "permissions_to_unavailable" || code === "runtime_home_unavailable") return 500;
+    || code === "permissions_to_unavailable" || code === "runtime_home_unavailable" || code === "launch_wrapper_persistence_failed") return 500;
   // seat_ambiguous / session_live / session_not_live / no_session / claimed_session /
   // nothing_to_clean — state conflicts, not client syntax errors.
   return 409;
@@ -610,9 +642,25 @@ seatRoutes.post("/set-cwd/:seatRef", async (c) => {
     cwd: typeof body.cwd === "string" ? body.cwd : "",
     reason: typeof body.reason === "string" ? body.reason : "",
     operator: transportSenderSession(c) ?? (typeof body.operator === "string" ? body.operator : null),
+    ...(Object.prototype.hasOwnProperty.call(body, "expectedNodeId") ? { expectedNodeId: body.expectedNodeId } : {}),
+    ...(Object.prototype.hasOwnProperty.call(body, "expectedCwd") ? { expectedCwd: body.expectedCwd } : {}),
   });
   return c.json(result, result.ok ? 200 : seatLifecycleStatus(result.code));
 });
+
+const setLaunchWrapperHandler = async (c: Context) => {
+  const value: unknown = await c.req.json().catch(() => null);
+  const body = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const result = await seatLifecycleService(c).setLaunchWrapper({
+    ...settingTarget(c),
+    argv: body.clear === true ? [] : body.wrapper !== undefined ? body.wrapper : body.argv,
+    reason: typeof body.reason === "string" ? body.reason : "",
+    operator: transportSenderSession(c) ?? (typeof body.operator === "string" ? body.operator : null),
+  });
+  return c.json(result, result.ok ? 200 : seatLifecycleStatus(result.code));
+};
+seatRoutes.post("/set-launch-wrapper/:seatRef", setLaunchWrapperHandler);
+seatRoutes.post("/set-launch-wrapper/node/:nodeId", setLaunchWrapperHandler);
 
 // A seat's runtime home and what a recording is made against; read only.
 seatRoutes.get("/runtime-home/:seatRef", (c) => {
@@ -723,6 +771,7 @@ seatRoutes.post("/launch/:seatRef", async (c) => {
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     stop: body["stop"] === true,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
+    recap: body["recap"] === true,
   });
   if (result.ok) return c.json(result);
   return c.json(result, seatLifecycleStatus(result.code));
@@ -742,6 +791,9 @@ seatRoutes.post("/restart/:seatRef", async (c) => {
     seatRef: c.req.param("seatRef")!,
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
+    // #3766, a Claude seat: the fingerprint of the plan the caller showed, and --restart-anyway. Codex seats ignore both.
+    fingerprint: typeof body["fingerprint"] === "string" ? body["fingerprint"] : null,
+    restartAnyway: body["restartAnyway"] === true,
   });
   return result.ok ? c.json(result) : c.json(result, seatLifecycleStatus(result.code));
 });

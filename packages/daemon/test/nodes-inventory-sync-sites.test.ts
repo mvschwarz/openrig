@@ -10,9 +10,13 @@ import { configureSyncSiteRecorder, runSyncSiteWhenSlow } from "../src/domain/sy
 // slow-op-recorder.test.ts.
 describe("the node inventory's synchronous steps in the slow-operation log", () => {
   const slow: Array<{ site: string; durationMs: number; outcome: string; at: number }> = [];
-  /** Takes every record; the first one then holds the event loop for `holdMs`, after its own time was measured. */
+  /** Takes every step record; the first one then holds the event loop for `holdMs`, after its own time was measured. */
   const record = (holdMs = 0) => configureSyncSiteRecorder({
     recordSlowSync(site: string, durationMs: number, outcome: "ok" | "failed"): void {
+      // A single SQLite statement reaches the recorder (as `sqlite.<method>.<verb>`, through recordSlowSyncSite) only
+      // when it took the real 250 ms slow threshold, which a loaded runner can hit. It isn't an inventory step, and
+      // counting it here would add it to the list or let it take the hold meant for the first step.
+      if (site.startsWith("sqlite.")) return;
       slow.push({ site, durationMs, outcome, at: performance.now() });
       if (slow.length === 1 && holdMs > 0) { const until = performance.now() + holdMs; while (performance.now() < until) { /* hold */ } }
     },

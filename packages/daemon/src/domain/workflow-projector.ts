@@ -181,6 +181,7 @@ export interface ProjectStepInput {
   actorSession: string;
   /** How actorSession was known (the P21 era-stamp), recorded on the queue rows this projection writes. */
   identityProvenance?: string | null;
+  writerRuntime?: string;
   /**
    * Optional explicit override for the next-step destination session.
    * When omitted, the projector resolves from the next step's
@@ -655,6 +656,7 @@ export class WorkflowProjector {
           qitemId: input.currentPacketId,
           actorSession: input.actorSession,
           identityProvenance: input.identityProvenance ?? null,
+          writerRuntime: input.writerRuntime,
           viaWorkflowVerb: true,
           state: closure.state,
           closureReason: closure.closureReason,
@@ -738,6 +740,7 @@ export class WorkflowProjector {
           qitemId: nextPacketId,
           sourceSession: input.actorSession,
           identityProvenance: input.identityProvenance ?? null,
+          writerRuntime: input.writerRuntime,
           destinationSession: resolvedNextOwner,
           body: workflowHandoffBody({
             library: this.guidanceLibrary,
@@ -789,6 +792,7 @@ export class WorkflowProjector {
             qitemId: createdNext.qitemId,
             actorSession: input.actorSession,
             identityProvenance: input.identityProvenance ?? null,
+            writerRuntime: input.writerRuntime,
             state: "blocked",
             closureReason: "blocked_on",
             closureTarget: gateCompile.parkOn,
@@ -1124,6 +1128,7 @@ export class WorkflowProjector {
       return this.queueRepo.createWithinTransaction({
         sourceSession: input.actorSession,
         identityProvenance: input.identityProvenance ?? null,
+        writerRuntime: input.writerRuntime,
         destinationSession: destination,
         body: itemBody,
         priority: "urgent",
@@ -1199,6 +1204,7 @@ export class WorkflowProjector {
     plans: SuccessorPlan[];
     actorSession: string;
     identityProvenance: string | null;
+    writerRuntime?: string;
     chainOfRecord: string[];
     body: (plan: SuccessorPlan) => string;
     binding: { branchDrive: number; hopCount: number; hopsBaseline: number };
@@ -1210,6 +1216,7 @@ export class WorkflowProjector {
         qitemId: plan.packetId,
         sourceSession: actorSession,
         identityProvenance,
+        writerRuntime: input.writerRuntime,
         destinationSession: plan.owner,
         body: input.body(plan),
         priority: "routine",
@@ -1226,6 +1233,7 @@ export class WorkflowProjector {
           qitemId: created.qitemId,
           actorSession,
           identityProvenance,
+          writerRuntime: input.writerRuntime,
           state: "blocked",
           closureReason: "blocked_on",
           closureTarget: plan.gate.parkOn,
@@ -1416,6 +1424,7 @@ export class WorkflowProjector {
           qitemId: input.currentPacketId,
           actorSession: input.actorSession,
           identityProvenance: input.identityProvenance ?? null,
+          writerRuntime: input.writerRuntime,
           viaWorkflowVerb: true,
           state: closure.state,
           closureReason: closure.closureReason,
@@ -1457,7 +1466,7 @@ export class WorkflowProjector {
 
       createdPackets.push(...this.createSuccessors({
         instance, spec, plans: ownerPlans, actorSession: input.actorSession,
-        identityProvenance: input.identityProvenance ?? null, chainOfRecord: [input.currentPacketId], addEvent,
+        identityProvenance: input.identityProvenance ?? null, writerRuntime: input.writerRuntime, chainOfRecord: [input.currentPacketId], addEvent,
         body: (plan) => workflowHandoffBody({
           library: this.guidanceLibrary,
           spec,

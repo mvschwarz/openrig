@@ -36,6 +36,12 @@ without an owner.
   `rig queue block <id> --on external:<what> --wake-after <duration>
   --continuation "<what resumes>"`. It stays yours and reads parked, not
   stalled, and the timer wakes you.
+- **Asking another seat a question, or answering one.** Ask with a queue item
+  addressed to them, and park the work that waits on it (`rig queue block <id>
+  --on <question id>`): their close of that item returns your work with a wake.
+  A note added to a row someone else owns goes into its history and doesn't
+  wake them, so send an answer they need now as a message or as a queue item
+  of its own, not only as a note.
 - **Escalating to the human.** Make the escalation a durable attention
   item, not just a chat message.
 
@@ -150,14 +156,23 @@ recipient.
   at the file for the detail. A pasted dump makes `rig queue show <id>
   --full --json` large. Compact defaults limit a preview, but the stored body
   still costs readers who need full detail. Keep evidence in its durable artifact.
-- **Substantive bodies go through `--body-file`, not inline `--body`.**
-  For anything beyond a short line, write the body to a file and pass
-  `--body-file <path>` (or `-` for stdin). Inline `--body` with shell
-  metacharacters is fragile.
-- **No raw backticks in bodies.** Backticks in an inline body are shell
-  command-substitution and corrupt the payload (or execute). If you need
-  code/command spans, use `--body-file`, or drop the backticks and write
-  the command in plain text.
+- **Substantive bodies and notes go through a file, not an inline flag.**
+  For anything beyond a short line, write the text to a file and pass
+  `--body-file <path>` for a body, or `--note-file <path>` for a transition
+  note (`update`, `block`, `handoff`, `handoff-and-complete`); `-` reads
+  stdin, for one of them at a time. `unclaim` and `fallback` take
+  `--reason-file`, and `rig send` takes `--text-file`. The shell never
+  parses text that arrives this way.
+- **No raw backticks or `$(...)` in inline text.** Inside double quotes the
+  shell treats them as command substitution: it **runs** the command
+  before `rig` starts and passes on its output, so the result is more than
+  a corrupted body or note. A note with `rig daemon stop` in backticks
+  stops the OpenRig daemon, and with it queue, send and capture for every
+  seat it runs. Single quotes stop substitution but end at the first
+  apostrophe, so use the file form rather than relying on quoting. A
+  program that calls `rig` should pass the text as one argument in an
+  argument list (for example `subprocess.run([...])` without
+  `shell=True`), never inside a shell command string.
 
 Heuristic: if the thing you want to include is more than a few lines or
 contains shell metacharacters (backticks, `$`, quotes, newlines-with-pipes),

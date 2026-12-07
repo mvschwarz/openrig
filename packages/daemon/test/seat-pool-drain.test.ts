@@ -1,7 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -18,18 +16,14 @@ import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { makeSeatPoolPolicy, seatPoolRoom, type SeatPoolAgentFacts } from "../src/domain/policies/seat-pool.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { reconcileSeatPoolNode } from "../src/domain/seat-pool-registration.js";
-import {
-  makeSeatPoolExecutor,
-  seatPoolQueueEffects,
-  type SeatPoolExecutorDeps,
-  type SeatPoolSeatStop,
-} from "../src/domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, seatPoolQueueEffects, type SeatPoolExecutorDeps, type SeatPoolSeatStop } from "../src/domain/seat-pool-executor.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #3395 (Piece 1): the seat pool drains a free agent idle past `idle_grace_s`. Under the agent's lifecycle lease it
 // reads the agent again, captures an `auto-rehydrate` snapshot while the agent still runs, and stops it with the
@@ -58,8 +52,7 @@ type Model = { rigId: string; nodeId: string; logicalId: string; podId: string; 
 type Agent = { nodeId: string; session: string };
 
 function drainWorld() {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const bus = new EventBus(db);
   const rigRepo = new RigRepository(db);
   const podRepo = new PodRepository(db);
@@ -225,7 +218,9 @@ function realCheckedStop(
   adapter.deliveryGuard = w.guard;
   const service = new SeatLifecycleService({ db: w.db, rigRepo: w.rigRepo, sessionRegistry: w.sessions, eventBus: w.bus, tmuxAdapter: adapter });
   w.stopSeat.mockImplementation(async ({ seatRef, reason, expected, recheck }) => {
-    const stopped = await service.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), ...(opts.retryable === false ? {} : { retryable: true }) });
+    // As the daemon wires the pool's stop (startup.ts): retryable, and no stop recorded before a first start.
+    const stopped = await service.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), ...(opts.retryable === false ? {} : { retryable: true }),
+      recordBeforeFirstStart: false });
     if (stopped.ok) return { ok: true };
     return { ok: false, code: stopped.code, message: stopped.message, ...(stopped.partialEffect ? { partialEffect: true } : {}) };
   });
@@ -1193,13 +1188,15 @@ describe("seat-pool: a live agent whose session ended outside the pool (#3395 Pi
       expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 0, attempt: null });
 
       // the next evaluation gives the slot back to `live`, and the gone check, which no longer reads it stopped on
-      // purpose, drains it: tmux finds the session absent
+      // purpose, drains it: tmux finds the session absent. This agent's session never reached ready, but the pool's own
+      // stop records no stop before a first start: its `drained` phase is the pool's hold.
       const second = await w.cycle(job.jobId);
       expect(w.stopSeat).toHaveBeenCalledTimes(2);
       expect(second.drains).toEqual([
         expect.objectContaining({ slotNumber: 1, outcome: "returned", phase: "live", code: "drain_not_finished" }),
         expect.objectContaining({ slotNumber: 1, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "absent" }) }),
       ]);
+      expect(w.db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start WHERE node_id = ?").get(s1.nodeId)).toEqual({ n: 0 });
       expect(w.phases(m)).toEqual(["drained"]);
       expect(stop.effectsSent()).toEqual([]);
     } finally {
