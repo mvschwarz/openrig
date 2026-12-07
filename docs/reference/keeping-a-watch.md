@@ -346,7 +346,7 @@ Unknown: not said yet.
   transport failure ends it at once), and then the timer ends. None of this is a delivery guarantee.
 - **An agent's context as "usage".** `context-usage-threshold` measures an agent's own context, not an account's
   allowance: its transcript bytes, or the tokens or percent of its context window in its usage samples
-  (`--threshold-tokens`, `--threshold-percent`); it can also fire on the occupant's observed compaction count or on the floor in tokens after its latest compaction (`--threshold-compactions`, `--threshold-floor-tokens`), which read the observed compactions, not the current usage sample. On Claude Code 2.1.336 and later the percent is a share of the
+  (`--threshold-tokens`, `--threshold-percent`); it can also fire on the occupant's observed compaction count or on the floor in tokens after its latest compaction (`--threshold-compactions`, `--threshold-floor-tokens`), which read the observed compactions, not the current usage sample, and which need a recorded OpenRig launch of the seat (an adopted or attached seat has none: its watch says so once and doesn't act). On Claude Code 2.1.336 and later the percent is a share of the
   model's full window, so where Claude's auto-compact window is smaller it reads lower, and fires later, than Claude's
   own compaction figure. For an allowance, see "A usage warning" above.
 
