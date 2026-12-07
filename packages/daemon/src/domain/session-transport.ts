@@ -6050,14 +6050,22 @@ function fleetComposerReading(pane: string | null): InputBoxReading | "text_abov
   const { markerLine, closingRuleLine } = composerRegion(pane, "claude-code");
   if (markerLine === null || closingRuleLine === null) return "unrecognized";
   const lines = pane!.split("\n");
-  const indent = /^[ \t]*/.exec(lines[closingRuleLine - 1]!)![0];
+  const { indent, isFrameRule } = claudeFrameOf(lines[closingRuleLine - 1]!);
   if (/^[ \t]*/.exec(lines[markerLine - 1]!)![0] !== indent) return "text_above_input_row";
   for (let i = markerLine - 2; i >= 0; i--) {
     const row = lines[i]!;
-    if (row.startsWith(indent) && CLAUDE_FRAME_RULE.test(row.slice(indent.length).trimEnd())) return "empty";
+    if (isFrameRule(row)) return "empty";
     if (row.trim()) return "text_above_input_row";
   }
   return "unrecognized";
+}
+
+/** Claude Code's composer frame from its closing rule, as the fleet's empty-box check and capture read it (#4488, #4630):
+ *  the frame is at that rule's indent, and a rule at that indent is the frame's. A rule or prompt row nested in a draft,
+ *  deeper in, never opens or closes it. */
+function claudeFrameOf(closingRule: string): { indent: string; isFrameRule: (line: string) => boolean } {
+  const indent = /^[ \t]*/.exec(closingRule)![0];
+  return { indent, isFrameRule: (line) => line.startsWith(indent) && CLAUDE_FRAME_RULE.test(line.slice(indent.length).trimEnd()) };
 }
 
 /** The input box's rows on the screen: Claude Code's prompt row inside its frame (the opening rule directly above it,
@@ -6071,15 +6079,21 @@ function inputBoxRows(lines: string[], runtime: "claude-code" | "codex"): { firs
     return { first: box.inputAt, last: box.inputAt + Math.max(box.rows.length, 1) - 1, empty: box.text === "" };
   }
   const promptClass = composerPromptClassForRuntime("claude-code");
-  const first = findComposerInputLineIndex(lines, promptClass);
-  if (first < 1 || composerNumberedChoicePattern(promptClass).test(lines[first]!.trimStart())) return null;
-  // A rule at the prompt's own indent: an input's later rows are indented, so a rule typed inside it never closes it.
-  const indent = /^[ \t]*/.exec(lines[first]!)![0];
-  const frame = (line: string) => line.startsWith(indent) && CLAUDE_FRAME_RULE.test(line.slice(indent.length).trimEnd());
-  if (!frame(lines[first - 1]!)) return null;
-  let close = first + 1;
-  while (close < lines.length && !frame(lines[close]!)) close++;
-  return close < lines.length ? { first, last: close - 1 } : null;
+  // The composer's outer frame (#4630), as the fleet's check reads it: at the indent of its closing rule, here the last
+  // rule on the screen (capture reads a box with no footer under it too: a menu, or output below the frame). Its input row
+  // is the one under the opening rule at that indent; a rule or prompt row nested in a draft is the draft's text.
+  let close = lines.length - 1;
+  while (close >= 0 && !CLAUDE_FRAME_RULE.test(lines[close]!.trim())) close--;
+  if (close < 2) return null;
+  const { indent, isFrameRule } = claudeFrameOf(lines[close]!);
+  let open = close - 1;
+  while (open >= 0 && !isFrameRule(lines[open]!)) open--;
+  const first = open + 1;
+  if (open < 0 || first >= close || !lines[first]!.startsWith(indent)) return null;
+  const input = lines[first]!.slice(indent.length);
+  if (/^\s/.test(input) || findComposerInputLineIndex([input], promptClass) !== 0
+    || composerNumberedChoicePattern(promptClass).test(input)) return null;
+  return { first, last: close - 1 };
 }
 
 export function annotateInputBox(

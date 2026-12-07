@@ -188,6 +188,46 @@ describe("annotateInputBox: Claude Code", () => {
   it("an unreadable screen is unknown, never a guess", () => {
     expect(annotateInputBox(null, cursorAt(2, 2), "claude-code")).toMatchObject({ status: "unknown", confidence: "unknown", input: null });
   });
+
+  // #4630: a draft can hold an indented rule and an indented prompt glyph. The box is the composer's outer frame, at the
+  // indent of its closing rule, as the fleet's empty-box check reads it (#4488): rows nested in a draft never open or close it.
+  describe("a draft holding a nested rule and prompt glyph (#4630)", () => {
+    const NESTED_RULE = `  ${"─".repeat(40)}`;
+    /** The idle frame with its prompt row replaced by these rows, unstyled text in a styled capture. */
+    function withRows(rows: string[]): { screen: string; row: number } {
+      const lines = frame("claude-code-2.1.296/openrig-seat-accept-edits-idle.txt");
+      const row = lines.findLastIndex((line) => line.startsWith("❯"));
+      lines.splice(row, 1, ...rows);
+      return { screen: STYLED + lines.join("\n"), row };
+    }
+
+    it("the issue's screen: a draft ending in a nested rule and an empty nested prompt row is the person's whole draft", () => {
+      for (const last of ["  ❯", "  ❯ "]) {
+        const { screen, row } = withRows(["❯ note", NESTED_RULE, last]);
+        // The cursor after the draft, on its last row, and moved up into its first.
+        for (const cursor of [cursorAt(4, row + 2), cursorAt(6, row)]) {
+          const box = annotateInputBox(screen, cursor, "claude-code");
+          expect([last, cursor.y, box.status]).toEqual([last, cursor.y, "typed"]);
+          expect(box.input).toMatchObject({ startRow: row, endRow: row + 2, text: `note\n${"─".repeat(40)}\n❯` });
+        }
+      }
+    });
+
+    it("a nested prompt row framed by nested rules isn't an empty box, with the cursor on it or not", () => {
+      const { screen, row } = withRows(["❯ note", NESTED_RULE, "  ❯", NESTED_RULE]);
+      for (const cursor of [cursorAt(4, row + 2), cursorAt(42, row + 3), null]) {
+        const box = annotateInputBox(screen, cursor, "claude-code");
+        expect([cursor?.y ?? null, box.status]).not.toEqual([cursor?.y ?? null, "empty"]);
+        expect(box.input).toMatchObject({ startRow: row, endRow: row + 3, text: `note\n${"─".repeat(40)}\n❯\n${"─".repeat(40)}` });
+      }
+      expect(annotateInputBox(screen, cursorAt(42, row + 3), "claude-code")).toMatchObject({ status: "typed", confidence: "high" });
+    });
+
+    it("a prompt row nested directly inside the frame isn't the box's input row", () => {
+      const { screen, row } = withRows(["  ❯"]);
+      expect(annotateInputBox(screen, cursorAt(4, row), "claude-code")).toMatchObject({ status: "no-input-box", input: null });
+    });
+  });
 });
 
 describe("annotateInputBox: Codex", () => {
