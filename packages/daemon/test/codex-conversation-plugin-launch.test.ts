@@ -6,7 +6,7 @@ import { mockShellCommand } from "./helpers/shell-command-mock.js";
 import { CodexRuntimeAdapter, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import {
-  CODEX_CONVERSATION_PLUGIN_OFF, codexConfigNamesConversationPlugin, codexHonoursPluginOverride, type CodexConfigLayerRead,
+  CODEX_CONVERSATION_PLUGIN_OFF, codexConversationPluginPlan, codexHonoursPluginOverride, type CodexVisibleLayer,
 } from "../src/domain/codex-core-plugin-install.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -17,9 +17,11 @@ const NAMED = '[marketplaces.openrig-app]\nsource_type = "local"\nsource = "/opt
   + '[plugins."openrig@openrig-app"]\nenabled = true\n\n[plugins."openrig-core@openrig"]\nenabled = true\n';
 const CORE_ONLY = '[plugins."openrig-core@openrig"]\nenabled = true\n';
 
-function layer(content: string | null, name = "user config"): CodexConfigLayerRead {
-  return content === null ? { name, path: `/x/${name}`, state: "absent" } : { name, path: `/x/${name}`, state: "read", content };
+function layer(content: string | null, name = "user config", managed = false): CodexVisibleLayer {
+  const base = { name, path: `/x/${name}`, ...(managed ? { managed: true } : {}) };
+  return content === null ? { ...base, state: "absent" } : { ...base, state: "read", content };
 }
+const SUPPORTED = { value: "0.171.0" };
 
 function mockTmux(overrides?: Partial<TmuxAdapter>): TmuxAdapter {
   return mockShellCommand({
@@ -38,10 +40,12 @@ function mockTmux(overrides?: Partial<TmuxAdapter>): TmuxAdapter {
   } as unknown as TmuxAdapter);
 }
 
-function mockFs(files: Record<string, string>): CodexAdapterFsOps & { _store: Record<string, string> } {
+/** `unreadable`: paths that exist but can't be read. */
+function mockFs(files: Record<string, string>, unreadable: string[] = []): CodexAdapterFsOps & { _store: Record<string, string> } {
   const store: Record<string, string> = { ...files };
+  for (const path of unreadable) store[path] = "";
   return {
-    readFile: (p: string) => { if (p in store) return store[p]!; throw new Error(`Not found: ${p}`); },
+    readFile: (p: string) => { if (unreadable.includes(p)) throw new Error("EACCES: permission denied"); if (p in store) return store[p]!; throw new Error(`Not found: ${p}`); },
     writeFile: (p: string, c: string) => { store[p] = c; },
     exists: (p: string) => p in store,
     mkdirp: () => {},
@@ -55,26 +59,56 @@ function binding(overrides: Partial<NodeBinding> = {}): NodeBinding {
     cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", cwd: "/project", ...overrides };
 }
 
-function adapter(files: Record<string, string>, extra: Partial<ConstructorParameters<typeof CodexRuntimeAdapter>[0]> = {}) {
-  const tmux = mockTmux();
-  const fsOps = mockFs(files);
+function adapter(files: Record<string, string>, extra: Partial<ConstructorParameters<typeof CodexRuntimeAdapter>[0]> = {}, unreadable: string[] = []) {
+  const tmux = (extra.tmux as TmuxAdapter | undefined) ?? mockTmux();
+  const fsOps = mockFs(files, unreadable);
   const codex = new CodexRuntimeAdapter({ tmux, fsOps, codexHome: "/codex-home", codexSystemConfigDir: "/codex-system",
-    listProcesses: () => [], sleep: async () => {}, ...extra });
+    listProcesses: () => [], sleep: async () => {}, resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.171.0" }), ...extra });
   return { codex, tmux, fsOps, sent: () => (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string) };
 }
 
-describe("which config names the conversation plugin", () => {
-  it("is named by an entry for openrig@openrig-app in any readable layer, whatever its enabled value", () => {
-    expect(codexConfigNamesConversationPlugin([layer(null, "system config"), layer(NAMED)])).toBe(true);
-    expect(codexConfigNamesConversationPlugin([layer('[plugins."openrig@openrig-app"]\nenabled = false\n', "system config")])).toBe(true);
+describe("what a managed launch does about the conversation plugin", () => {
+  it("leaves it out when any file Codex loads names it, a profile table or a managed file included, and says nothing more on a supported Codex", () => {
+    expect(codexConversationPluginPlan([layer(null, "system config"), layer(NAMED)], SUPPORTED)).toEqual({ off: true, notes: [] });
+    expect(codexConversationPluginPlan([layer('[plugins."openrig@openrig-app"]\nenabled = false\n', "system config")], SUPPORTED).off).toBe(true);
+    expect(codexConversationPluginPlan([layer('[profiles.work.plugins."openrig@openrig-app"]\nenabled = true\n')], SUPPORTED).off).toBe(true);
   });
 
-  it("isn't named by the team plugin alone, an absent or unparseable file, or another marketplace's openrig", () => {
-    expect(codexConfigNamesConversationPlugin([layer(CORE_ONLY)])).toBe(false);
-    expect(codexConfigNamesConversationPlugin([layer(null)])).toBe(false);
-    expect(codexConfigNamesConversationPlugin([layer("[plugins\nbroken")])).toBe(false);
-    expect(codexConfigNamesConversationPlugin([layer('[plugins."openrig@other"]\nenabled = true\n')])).toBe(false);
-    expect(codexConfigNamesConversationPlugin([{ name: "user config", path: "/x", state: "unreadable", reason: "EACCES" }])).toBe(false);
+  it("says nothing and adds nothing when the plugin is plainly absent, whatever the version", () => {
+    for (const files of [[layer(CORE_ONLY)], [layer(null)], [layer('[plugins."openrig@other"]\nenabled = true\n')],
+      [layer('[hooks.state."openrig@openrig-app:hooks/codex.json:session_start:0:0"]\nenabled = false\n')]]) {
+      expect(codexConversationPluginPlan(files, {})).toEqual({ off: false, notes: [] });
+    }
+  });
+
+  it("names a file it couldn't read or parse that could enable the plugin where the flag doesn't reach, and refuses nothing", () => {
+    const unread: CodexVisibleLayer = { name: "user config", path: "/x/user", state: "unreadable", reason: "EACCES" };
+    const absent = codexConversationPluginPlan([unread], SUPPORTED);
+    expect(absent.off).toBe(false);
+    expect(absent.notes).toEqual([expect.stringContaining("OpenRig couldn't read /x/user (EACCES), so it can't tell whether that file enables your conversation plugin openrig@openrig-app")]);
+    expect(codexConversationPluginPlan([layer("[plugins\nbroken")], SUPPORTED).notes[0]).toContain("OpenRig couldn't read /x/user config (");
+    // With the flag passed, a plain unread file can't outrank it; an unread managed file can.
+    expect(codexConversationPluginPlan([layer(NAMED), unread], SUPPORTED)).toEqual({ off: true, notes: [] });
+    const managedUnread = codexConversationPluginPlan([layer(NAMED), { ...unread, path: "/x/managed", managed: true }], SUPPORTED);
+    expect(managedUnread.notes).toEqual([expect.stringContaining("OpenRig couldn't read /x/managed (EACCES)")]);
+  });
+
+  it("says Codex's managed config outranks the flag when it enables the plugin, and still passes the flag", () => {
+    const plan = codexConversationPluginPlan([layer(NAMED), layer('[plugins."openrig@openrig-app"]\nenabled = true\n', "managed", true)], SUPPORTED);
+    expect(plan.off).toBe(true);
+    expect(plan.notes).toEqual([expect.stringContaining("Codex's managed config /x/managed enables your conversation plugin openrig@openrig-app, and it outranks launch flags")]);
+    expect(codexConversationPluginPlan([layer(NAMED), layer('[plugins."openrig@openrig-app"]\nenabled = false\n', "managed", true)], SUPPORTED).notes).toEqual([]);
+  });
+
+  it("says when the Codex version is unknown or unreadable, and when it's older than 0.151.0", () => {
+    for (const version of [{}, { error: "codex --version failed" }, { value: "codex-cli" }]) {
+      const plan = codexConversationPluginPlan([layer(NAMED)], version);
+      expect(plan.off).toBe(true);
+      expect(plan.notes).toEqual([expect.stringContaining("OpenRig couldn't read this seat's Codex version")]);
+    }
+    expect(codexConversationPluginPlan([layer(NAMED)], { error: "codex --version failed" }).notes[0]).toContain("(codex --version failed)");
+    expect(codexConversationPluginPlan([layer(NAMED)], { value: "0.150.1" }).notes).toEqual([
+      expect.stringContaining("Codex 0.150.1 can't leave your conversation plugin openrig@openrig-app out of this seat (that needs Codex 0.151.0 or later)")]);
   });
 
   it("keeps the key unquoted with .enabled, the form Codex's dot-splitting override parser targets", () => {
@@ -152,6 +186,54 @@ describe("a managed Codex launch leaves the conversation plugin out", () => {
   });
 });
 
+describe("which files a launch reads, and what it reports", () => {
+  const HOOK_REVIEW = "Hooks need review\n1. Review hooks\n2. Trust all and continue\n3. Continue without trusting";
+  const OLD = { resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.150.1" }) };
+
+  it("reads the selected profile's file and each project .codex/config.toml from cwd up", async () => {
+    const profile = adapter({ "/codex-home/config.toml": CORE_ONLY, "/codex-home/work.config.toml": NAMED });
+    expect((await profile.codex.conversationPluginOff("/codex-home", { cwd: "/project", profile: "work" })).arg).toBe(OFF);
+    expect((await profile.codex.conversationPluginOff("/codex-home", { cwd: "/project" })).arg).toBe("");
+    const project = adapter({ "/codex-home/config.toml": CORE_ONLY, "/repo/.codex/config.toml": NAMED });
+    expect((await project.codex.conversationPluginOff("/codex-home", { cwd: "/repo/packages/app" })).arg).toBe(OFF);
+    expect((await project.codex.conversationPluginOff("/codex-home", { cwd: "/elsewhere" })).arg).toBe("");
+  });
+
+  it("a launch says what it couldn't read, and still starts", async () => {
+    const { codex, sent } = adapter({}, {}, ["/codex-home/config.toml"]);
+    const result = await codex.launchHarness(binding(), { name: "dev-qa@test-rig" });
+    expect(result.ok).toBe(true);
+    expect(sent()[0]).not.toContain("openrig@openrig-app");
+    expect(result.ok && result.warnings).toEqual([expect.stringContaining("OpenRig couldn't read /codex-home/config.toml (EACCES: permission denied)")]);
+  });
+
+  it("a launch says when it couldn't read the Codex version, and still passes the flag", async () => {
+    for (const resolve of [async () => ({ enabled: false }), async () => { throw new Error("codex --version failed"); }]) {
+      const { codex, sent } = adapter({ "/codex-home/config.toml": NAMED }, { resolveManagedConfigSettings: resolve });
+      const result = await codex.launchHarness(binding(), { name: "dev-qa@test-rig" });
+      expect(sent()[0]).toContain(OFF);
+      expect(result.ok && result.warnings).toEqual([expect.stringContaining("OpenRig couldn't read this seat's Codex version")]);
+    }
+  });
+
+  it("the in-place restart's command carries the notes", async () => {
+    const { codex } = adapter({ "/codex-home/config.toml": NAMED }, OLD);
+    const built = await codex.buildResumeCommand(binding(), { name: "dev-qa@test-rig", resumeToken: "sess-456",
+      running: { networkOverride: false, daemonOptOut: false, nonLoginShell: true, addDirs: [] } });
+    expect(built.ok && built.core).toContain(OFF);
+    expect(built.ok && built.warnings).toEqual([expect.stringContaining("Codex 0.150.1 can't leave your conversation plugin")]);
+  });
+
+  it("a managed resume held at Codex's hook review keeps the notes with the attention it reports", async () => {
+    const capture = vi.fn(async () => HOOK_REVIEW);
+    const tmux = mockTmux({ capturePaneContent: capture, capturePaneScreen: capture, getPaneCommand: vi.fn(async () => "codex"), getPanePid: vi.fn(async () => 901) });
+    const { codex } = adapter({ "/codex-home/config.toml": NAMED }, { ...OLD, tmux });
+    const result = await codex.launchHarness(binding(), { name: "dev-qa@test-rig", resumeToken: "sess-456" });
+    expect(result).toMatchObject({ ok: false, recovery: "attention_required", gate: "hook_trust_gate" });
+    expect((result as { warnings?: string[] }).warnings).toEqual([expect.stringContaining("Codex 0.150.1 can't leave your conversation plugin")]);
+  });
+});
+
 describe("restore's resume path leaves it out the same way", () => {
   it("asks for the home it resumes in and carries the override and any note", async () => {
     const sendText = vi.fn(async () => ({ ok: true as const }));
@@ -162,12 +244,26 @@ describe("restore's resume path leaves it out the same way", () => {
       createSession: async () => ({ ok: true as const }), killSession: async () => ({ ok: true as const }),
       listSessions: async () => [], listWindows: async () => [], listPanes: async () => [], hasSession: async () => false,
     } as unknown as TmuxAdapter);
-    const asked: Array<string | undefined> = [];
+    const asked: Array<[string | undefined, { cwd: string; profile?: string }]> = [];
     const resume = new CodexResumeAdapter(tmux, { codexHome: "/codex-home",
-      conversationPluginOff: async (home) => { asked.push(home); return { arg: OFF, warning: "a note" }; } });
+      conversationPluginOff: async (home, seat) => { asked.push([home, seat]); return { arg: OFF, notes: ["a note"] }; } });
     const result = await resume.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo");
-    expect(asked).toEqual(["/codex-home"]);
+    expect(asked).toEqual([["/codex-home", { cwd: "/repo" }]]);
     expect(sendText.mock.calls[0]![1]).toContain(`'-c' 'check_for_update_on_startup=false'${OFF}`);
     expect(result.ok && result.warnings).toEqual(["a note"]);
+  });
+
+  it("keeps the notes on a resume that stops at Codex's hook review", async () => {
+    const review = "Hooks need review\n1. Review hooks\n2. Trust all and continue\n3. Continue without trusting";
+    const tmux = mockShellCommand({
+      sendText: vi.fn(async () => ({ ok: true as const })), sendKeys: vi.fn(async () => ({ ok: true as const })),
+      getPaneCommand: vi.fn(async () => "codex"), capturePaneContent: vi.fn(async () => review),
+      createSession: async () => ({ ok: true as const }), killSession: async () => ({ ok: true as const }),
+      listSessions: async () => [], listWindows: async () => [], listPanes: async () => [], hasSession: async () => false,
+    } as unknown as TmuxAdapter);
+    const resume = new CodexResumeAdapter(tmux, { codexHome: "/codex-home", sleep: async () => {}, maxWaitMs: 0,
+      conversationPluginOff: async () => ({ arg: OFF, notes: ["a note"] }) });
+    const result = await resume.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo");
+    expect(result).toMatchObject({ ok: false, warnings: ["a note"] });
   });
 });

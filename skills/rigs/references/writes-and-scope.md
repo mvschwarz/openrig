@@ -40,7 +40,7 @@ above, in plain words]. OK to go ahead? Separately: do you also want the optiona
 (`openrig@openrig-app`, not the team's `openrig-core@openrig`)? It would bring the team's questions and result in here
 between turns; without it they wait until you next write. It adds its marketplace and plugin entry to the same file and a
 copy of the plugin under `plugins/cache`, and it works after you exit and resume this conversation and trust its two hooks.
-OpenRig's own seats don't load it (Codex 0.151.0 or later)."
+OpenRig's own seats leave it out, so its review stays here (Codex 0.151.0 or later, unless a managed Codex config turns it on)."
 
 With OpenRig's Codex hooks turned off (`runtime.codex.hooks_enabled` false), the hooks and the team plugin aren't added;
 the workspace trust and the MCP servers still are. A yes that covered these same writes counts. A yes to "plugin and
@@ -63,9 +63,11 @@ team's writes. Say:
   plus a copy of the plugin under `plugins/cache` in that Codex home. When Codex next starts this conversation, it asks
   them to trust the plugin's two hooks;
 - what it means for the team's seats: OpenRig's Codex seats leave `openrig@openrig-app` out of their own launch (a launch
-  flag; nothing is written), so its hook review comes up where they use it, in this conversation. On a Codex older than
-  0.151.0 that flag has no effect: a Codex seat started from this Codex home may then stop at Codex's "Hooks need review"
-  for the plugin's two hooks, and the choice there is theirs ("Continue without trusting" keeps the seat working);
+  flag; nothing is written), so its hook review comes up where they use it, in this conversation. The flag has no effect
+  on a Codex older than 0.151.0, or where Codex's managed config (`managed_config.toml`) turns the plugin on, since that
+  outranks launch flags: a Codex seat started from this Codex home may then stop at Codex's "Hooks need review" for the
+  plugin's two hooks, and the choice there is theirs ("Continue without trusting" keeps the seat working). A launch says
+  so when it sees either, or when it can't read a config file or the Codex version;
 - that it works here only after one more step: they exit Codex and resume this same conversation
   ([install-and-plugin.md](install-and-plugin.md)).
 

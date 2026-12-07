@@ -30,7 +30,9 @@ export type ResumeResult =
   | { ok: false; code: "attention_required"; message: string; evidence?: string;
     /** The launch notes of the launch it retained, as a resumed result carries them (such as rules not applied). */
     warnings?: string[] }
-  | { ok: false; code: string; message: string };
+  | { ok: false; code: string; message: string;
+    /** The launch's own notes, kept when it didn't resume (such as a seat held at a startup gate). */
+    warnings?: string[] };
 
 const CLAUDE_TYPES = new Set(["claude_name", "claude_id"]);
 

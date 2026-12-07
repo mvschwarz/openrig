@@ -833,10 +833,12 @@ Codex 0.164.0 alone, on fresh launches without tools.
   `CODEX_HOME`, read its login and fetch managed policy, as a Codex start does.
 - Managed launches pass `-c check_for_update_on_startup=false`, so Codex skips its startup update check; your Codex
   config is not changed.
-- When the seat's Codex config names your conversation plugin `openrig@openrig-app`, managed launches (fresh, fork and
-  resume) also pass `-c plugins.openrig@openrig-app.enabled=false`, so the seat doesn't load it or stop at its hook
-  review; your config, plugin cache and own conversation are not changed. Codex older than 0.151.0 ignores the flag,
-  and the launch says so.
+- When a config file Codex loads for the seat (system, user, the selected profile's file, a project `.codex/config.toml`
+  or the managed config) names your conversation plugin `openrig@openrig-app`, managed launches (fresh, fork, resume and
+  an in-place restart) also pass `-c plugins.openrig@openrig-app.enabled=false`, so the seat doesn't load it or stop at
+  its hook review; your config, plugin cache and own conversation are not changed. Codex older than 0.151.0 ignores the
+  flag, and a managed config (`managed_config.toml`) that turns the plugin on outranks it; the launch, restart or restore
+  result says so then, and when it can't read a config file or the seat's Codex version.
 - Can self-install dependencies from instructions but timer/recurring behavior is not reliably available
 
 **Pi and OMP:**

@@ -22,6 +22,7 @@ import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import type { RunningCodexLaunch } from "../adapters/codex-runtime-adapter.js";
 import { emittedEffortFromArgv } from "./seat-effort.js";
 import { CODEX_NETWORK_DEFAULT_OVERRIDE } from "./codex-network-default.js";
+import { CODEX_CONVERSATION_PLUGIN_OFF } from "./codex-core-plugin-install.js";
 import { CODEX_NON_LOGIN_SHELL_OVERRIDE } from "./native-resume-probe.js";
 import { launchDirEnv } from "./seat-launch-environment.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
@@ -53,7 +54,7 @@ export type InPlaceRestartTmux = Pick<TmuxAdapter,
 export interface InPlaceCodexLauncher {
   /** `preview` builds the same command without bringing the Codex config to OpenRig's managed state. */
   buildResumeCommand(binding: NodeBinding, opts: { name: string; resumeToken: string; running?: RunningCodexLaunch; launchShell?: string; preview?: boolean }):
-    Promise<{ ok: true; command: string; core: string } | { ok: false; error: string }>;
+    Promise<{ ok: true; command: string; core: string; warnings?: string[] } | { ok: false; error: string }>;
   /** `nodeId` lets the resume proof read the seat's own CODEX_HOME when it declares one; `home`, the one the running
    *  Codex was read using, wins over both that and the daemon's. */
   verifyResumeInPane(tmuxSession: string, resumeToken: string, nodeId?: string, home?: string): Promise<HarnessLaunchResult>;
@@ -647,7 +648,8 @@ export class CodexInPlaceRestart {
       peers: await this.peers(seat.nodeId, codexHome),
       oldProcess: { pid: process.pid, startedAt },
       ...history,
-      warnings: [],
+      // The relaunch's own notes, such as what it can't establish about leaving the conversation plugin out.
+      warnings: [...(relaunch.warnings ?? [])],
     };
     return { ok: true, report, codexPid: top.pid, codexStartedAt: top.startedAt ?? null, panePid, relaunch, priorRemainOnExit, cwd, oldExe: facts.exe };
   }
@@ -1121,15 +1123,18 @@ export function parseEffectiveSettings(argv: string[]): EffectiveSettings {
 /** The one command-line override exempted from drift refusal; its ownership is not inferred from its key. */
 const DEVELOPER_INSTRUCTIONS_DRIFT = "config developer_instructions";
 
-/** Which settings differ. Config overrides are named by key only; their values may be paths. */
+/** Which settings differ. Config overrides are named by key only; their values may be paths. OpenRig's own exact
+ *  override that leaves the person's conversation plugin out of a seat is no drift: a seat started before OpenRig
+ *  passed it, in a home that names the plugin, gains it on restart. Any other value of that key still differs. */
 function settingsDrift(running: EffectiveSettings, relaunch: EffectiveSettings): string[] {
   const differs: string[] = [];
   for (const key of ["model", "profile", "sandbox", "approval"] as const) if (running[key] !== relaunch[key]) differs.push(key);
   if (running.bypass !== relaunch.bypass) differs.push("approval/sandbox bypass");
   const configKey = (entry: string) => entry.split("=")[0]!;
-  const a = new Set(running.config);
-  const b = new Set(relaunch.config);
-  const keys = new Set([...running.config.filter((entry) => !b.has(entry)), ...relaunch.config.filter((entry) => !a.has(entry))].map(configKey));
+  const owned = (entries: string[]) => entries.filter((entry) => entry !== CODEX_CONVERSATION_PLUGIN_OFF);
+  const a = new Set(owned(running.config));
+  const b = new Set(owned(relaunch.config));
+  const keys = new Set([...owned(running.config).filter((entry) => !b.has(entry)), ...owned(relaunch.config).filter((entry) => !a.has(entry))].map(configKey));
   for (const key of [...keys].sort()) differs.push(key === "model_reasoning_effort" ? "effort" : `config ${key}`);
   return differs;
 }
