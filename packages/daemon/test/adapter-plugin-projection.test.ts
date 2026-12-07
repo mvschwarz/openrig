@@ -24,7 +24,7 @@ import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/clau
 import { CodexRuntimeAdapter, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
 import { OmpTuiRuntimeAdapter } from "../src/adapters/omp-tui-runtime-adapter.js";
 import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
-import type { planProjection, type ProjectionPlan, type ProjectionEntry } from "../src/domain/projection-planner.js";
+import { planProjection, type ProjectionPlan, type ProjectionEntry } from "../src/domain/projection-planner.js";
 import type { ResolvedNodeConfig } from "../src/domain/profile-resolver.js";
 import type { NodeBinding } from "../src/domain/types.js";
 

@@ -35,7 +35,7 @@ it("observes a project policy at the filesystem root without widening recursive 
   });
   handle();
   const invalidate = vi.fn(), emit = vi.fn();
-  const instance = watchProofSources(missions, invalidate, { emit } as unknown as EventBus);
+  const instance = await watchProofSources(missions, invalidate, { emit } as unknown as EventBus);
   try {
     expect(instance.observation().state).toBe("watching");
     const policyWatch = watch.mock.calls.find(([dir, options]) => dir === project && !options.recursive);
