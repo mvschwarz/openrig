@@ -302,3 +302,55 @@ describe("the machine's side: the home's word alone never links it", () => {
     } finally { h.close(); }
   });
 });
+
+// An approved pairing again for a machine whose channel is still held: that channel was opened with the previous grant, and the home's
+// requests for the host (its new grant included) would go down it until the machine dials in again. The replacement closes it.
+describe("pairing again closes the channel the previous grant opened", () => {
+  const wire = () => { const closed: Array<{ code?: number; reason?: string }> = [];
+    return { closed, w: { readyState: 1, send: () => {}, close: (code?: number, reason?: string) => { closed.push({ code, reason }); } } }; };
+
+  it("an approved re-pair closes the held channel, so nothing for this host goes down the previous connection", async () => {
+    paired("office", "old-grant");
+    const hub = new ReverseChannelHub(), held = wire();
+    hub.attach("office", held.w);
+    const at = new ReverseAttempts(hub, { home: () => home, registryPath: reg });
+    const a = at.create("office", "home") as { status?: string };
+    store(at, a, "new-grant");
+    expect(a.status).toBe("approved");
+    expect(readFileSync(grant("office"), "utf8")).toBe("new-grant\n");
+    expect(held.closed).toEqual([{ code: 4000, reason: "replaced by a new pairing" }]);
+    expect(hub.channelOf("office")).toBeUndefined();
+    // Until the machine dials in with its new grant, a request for this host fails as unreachable; it is never sent down the old channel.
+    await expect(hub.fetchVia(undefined)("http://reverse-channel.openrig.invalid/office/api/whoami")).rejects.toThrow(/no reverse channel connected/);
+    // The machine's next dial is the only channel again.
+    const next = wire(); hub.attach("office", next.w);
+    expect(hub.channelOf("office")).toBeDefined(); expect(next.closed).toEqual([]);
+    hub.detach("office");
+  });
+
+  it("a re-pair that fails leaves the held channel alone, with the previous grant still in place", () => {
+    paired("office", "old-grant");
+    const hub = new ReverseChannelHub(), held = wire();
+    hub.attach("office", held.w);
+    const at = new ReverseAttempts(hub, { home: () => home, registryPath: reg });
+    const a = at.create("office", "home") as { status?: string };
+    fail.rename = (to) => to === reg();
+    store(at, a, "new-grant");
+    expect(a.status).toBe("failed");
+    expect(readFileSync(grant("office"), "utf8")).toBe("old-grant\n");
+    expect(held.closed).toEqual([]); expect(hub.channelOf("office")).toBeDefined();
+    hub.detach("office");
+  });
+
+  it("a first pairing has no channel to close and closes none", () => {
+    const hub = new ReverseChannelHub(), other = wire();
+    hub.attach("lab", other.w);
+    const at = new ReverseAttempts(hub, { home: () => home, registryPath: reg });
+    mkdirSync(join(home, "secrets"), { recursive: true });
+    const a = at.create("office", "home") as { status?: string };
+    store(at, a, "first-grant");
+    expect(a.status).toBe("approved");
+    expect(other.closed).toEqual([]); expect(hub.channelOf("lab")).toBeDefined();
+    hub.detach("lab");
+  });
+});

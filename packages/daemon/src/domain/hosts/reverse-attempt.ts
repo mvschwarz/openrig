@@ -174,6 +174,10 @@ export class ReverseAttempts {
     const changed = existing ? replaceReversePairingCredential(a.hostId, file, registryPath)
       : addHostEntry({ id: a.hostId, transport: "reverse", bearer_file: file, notes: `paired over an attempt connection ${new Date(this.now()).toISOString().slice(0, 10)}` }, registryPath);
     if (!changed.ok) { restore(); a.status = "failed"; a.why = changed.error; this.note(a, `entry refused: ${changed.error}`); return; }
+    // The entry now names the new grant. A channel still held under this id was opened with the previous one (a machine pairing again,
+    // or another machine taking over the id), so it's closed now: until the machine dials in with its new grant, nothing sent for this
+    // host, the new grant included, can go down the previous connection. Nothing to close for a first pairing.
+    this.hub.detach(a.hostId, 4000, "replaced by a new pairing");
     a.status = "approved";
     this.note(a, file !== own && file !== current ? `token file written beside ${own}, a file pairing didn't write, which stays as it is`
       : existing ? "token file replaced; the machine dials in with its new grant" : "token file and reverse entry written");

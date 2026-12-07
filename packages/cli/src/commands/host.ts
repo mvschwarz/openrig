@@ -24,12 +24,12 @@ import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node
 import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
-import { getOpenRigHome } from "../openrig-compat.js";
+import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigUrl } from "../openrig-compat.js";
 import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
 import { headersFileOpenToOthers, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
-import { DaemonClient, RemoteOutcomeUnconfirmedError, operatorAuthHeaders, unconfirmedAnswer } from "../client.js";
+import { DaemonClient, RemoteOutcomeUnconfirmedError, homeDaemonUrl, operatorAuthHeaders, unconfirmedAnswer } from "../client.js";
 import { readOwnHostName, readSelectedHost } from "../host-selection.js";
 import { parseFeedHostSubscriptionKey } from "../config-store.js";
 
@@ -869,8 +869,16 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       const loaded = loadHostRegistry();
       const reverse = loaded.ok ? loaded.registry.reverseHosts?.find((r) => r.id === id.trim()) : undefined;
       if (reverse) {
+        // The entry was read from this home's registry, so this home's daemon removes it. OPENRIG_URL naming another daemon would remove
+        // that daemon's entry of the same id (its channel and credential with it) and leave this one: said, and nothing is removed.
+        const own = homeDaemonUrl(), selected = readOpenRigUrl();
+        if (selected && normalizeOpenRigUrl(selected) !== normalizeOpenRigUrl(own)) {
+          console.error(`'${reverse.id}' is in this home's host registry (${defaultHostRegistryPath()}), whose daemon is ${own}, but OPENRIG_URL points at ${selected}. Removing it there would remove that daemon's '${reverse.id}' and leave this one. Nothing was removed. Unset OPENRIG_URL to remove it here, or run rig host remove where that daemon's home is.`);
+          process.exitCode = 1;
+          return;
+        }
         let r: { status: number; data: { ok?: boolean; error?: string; message?: string; tokenFileRemoved?: boolean; path?: string } };
-        try { r = await new DaemonClient().post("/api/hosts/remove", { id: reverse.id }, { headers: operatorAuthHeaders() }); }
+        try { r = await new DaemonClient(own).post("/api/hosts/remove", { id: reverse.id }, { headers: operatorAuthHeaders() }); }
         catch (err) { console.error(`${(err as Error).message}. Couldn't confirm whether '${reverse.id}' was removed. Check rig host list before trying again; this daemon removes machines that dial in and closes their live channels.`); process.exitCode = 1; return; }
         if (r.status !== 200 || !r.data?.ok) { console.error(r.data?.message ?? r.data?.error ?? `remove failed (HTTP ${r.status})`); process.exitCode = 1; return; }
         if (opts.json) { console.log(JSON.stringify({ ok: true, entry: reverse, tokenFileRemoved: r.data.tokenFileRemoved ?? false })); return; }

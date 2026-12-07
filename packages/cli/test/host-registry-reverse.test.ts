@@ -93,3 +93,57 @@ describe("the CLI registry twin: reverse entries", () => {
     expect(loaded.ok && loaded.registry.reverseHosts?.map((r) => r.id)).toEqual(["mini"]);
   });
 });
+
+// rig host remove of a machine that dials in reads THIS home's registry, so THIS home's daemon removes it. A default client followed
+// OPENRIG_URL, so a URL naming another daemon removed that daemon's entry of the same id (its channel and credential with it) and left
+// this one, reporting success. Now a mismatch is said and nothing is removed; without OPENRIG_URL, or with it naming this daemon, it's removed here.
+describe("rig host remove (a machine that dials in) changes the registry it read", () => {
+  async function daemon() {
+    const { createServer } = await import("node:http");
+    const seen: string[] = [];
+    const server = createServer((req, res) => { seen.push(`${req.method} ${req.url}`); res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ ok: true, tokenFileRemoved: true })); });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const port = (server.address() as { port: number }).port;
+    return { seen, port, url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((r) => server.close(() => r())) };
+  }
+  async function remove(id: string) {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {}), out = vi.spyOn(console, "log").mockImplementation(() => {});
+    const prevExit = process.exitCode; process.exitCode = undefined;
+    try {
+      const p = new Command(); p.addCommand(hostCommand()); await p.parseAsync(["node", "rig", "host", "remove", id]);
+      return { code: process.exitCode ?? 0, err: err.mock.calls.map((c) => String(c[0])).join("\n"), out: out.mock.calls.map((c) => String(c[0])).join("\n") };
+    } finally { err.mockRestore(); out.mockRestore(); process.exitCode = prevExit; }
+  }
+
+  it("OPENRIG_URL naming another daemon: refused, naming both; neither daemon is asked; this entry stays", async () => {
+    const home = mkdtempSync(join(tmpdir(), "reverse-remove-")); dirs.push(home); process.env.OPENRIG_HOME = home;
+    writeFileSync(join(home, "hosts.yaml"), "hosts:\n  - id: mini\n    transport: reverse\n    bearer_file: /h/secrets/host-mini.token\n");
+    const own = await daemon(), other = await daemon();
+    try {
+      writeFileSync(join(home, "daemon.json"), JSON.stringify({ pid: process.pid, port: own.port, host: "127.0.0.1" }));
+      process.env.OPENRIG_URL = other.url;
+      const r = await remove("mini");
+      expect(r.code).toBe(1);
+      expect(r.err).toContain(`OPENRIG_URL points at ${other.url}`); expect(r.err).toContain(`whose daemon is ${own.url}`); expect(r.err).toContain("Nothing was removed");
+      expect(other.seen).toEqual([]); expect(own.seen).toEqual([]);
+      expect(readFileSync(join(home, "hosts.yaml"), "utf8")).toContain("id: mini");
+    } finally { await own.close(); await other.close(); }
+  });
+
+  it("no OPENRIG_URL, or one naming this home's daemon: removed through this home's daemon", async () => {
+    const home = mkdtempSync(join(tmpdir(), "reverse-remove-")); dirs.push(home); process.env.OPENRIG_HOME = home;
+    writeFileSync(join(home, "hosts.yaml"), "hosts:\n  - id: mini\n    transport: reverse\n    bearer_file: /h/secrets/host-mini.token\n");
+    const own = await daemon(), other = await daemon();
+    try {
+      writeFileSync(join(home, "daemon.json"), JSON.stringify({ pid: process.pid, port: own.port, host: "127.0.0.1" }));
+      delete process.env.OPENRIG_URL;
+      let r = await remove("mini");
+      expect(r.code).toBe(0); expect(r.out).toContain("Forgot 'mini'");
+      expect(own.seen).toContain("POST /api/hosts/remove"); expect(other.seen).toEqual([]);
+      own.seen.length = 0;
+      process.env.OPENRIG_URL = `${own.url}/`;   // the same daemon, written with a trailing slash
+      r = await remove("mini");
+      expect(r.code).toBe(0); expect(own.seen).toContain("POST /api/hosts/remove"); expect(other.seen).toEqual([]);
+    } finally { await own.close(); await other.close(); }
+  });
+});
