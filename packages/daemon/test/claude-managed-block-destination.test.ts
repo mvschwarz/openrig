@@ -6,6 +6,7 @@ import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { migrationsForFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -107,7 +108,7 @@ function rigYaml(managedBlocksYaml: string, cwd: string, name = "issue25-rig"): 
     `        agent_ref: "local:agents/impl"`,
     `        profile: default`,
     `        runtime: claude-code`,
-    `        cwd: "${cwd}"`,
+    `        cwd: ${JSON.stringify(cwd)}`,
     `    edges: []`,
     `edges: []`,
   ].filter(Boolean).join("\n") + "\n";
@@ -296,9 +297,9 @@ describe("#25 selected-file semantics — preservation, idempotence, the other f
   });
 
   it("the conflict target follows the selection; the default is unchanged", () => {
-    expect(claudeConflictTargetPath("guidance", "g", "/cwd")).toBe("/cwd/CLAUDE.md");
-    expect(claudeConflictTargetPath("guidance", "g", "/cwd", undefined, "CLAUDE.local.md")).toBe("/cwd/CLAUDE.local.md");
-    expect(claudeConflictTargetPath("skill", "s", "/cwd", undefined, "CLAUDE.local.md")).toBe("/cwd/.claude/skills/s/SKILL.md");
+    expect(claudeConflictTargetPath("guidance", "g", "/cwd")).toBe(nodePath.join("/cwd", "CLAUDE.md"));
+    expect(claudeConflictTargetPath("guidance", "g", "/cwd", undefined, "CLAUDE.local.md")).toBe(nodePath.join("/cwd", "CLAUDE.local.md"));
+    expect(claudeConflictTargetPath("skill", "s", "/cwd", undefined, "CLAUDE.local.md")).toBe(nodePath.join("/cwd", ".claude", "skills", "s", "SKILL.md"));
   });
 
   it("the Codex adapter ignores the Claude selection and stays on AGENTS.md", async () => {
@@ -408,6 +409,38 @@ describe("#25 carriage — the selection holds across the lifecycle", () => {
     expect(f.read("CLAUDE.local.md", cwd2)).toContain(BEGIN);
     expect(f.read("CLAUDE.md", cwd2)).toBe(OLD_BLOCKS_CLAUDE_MD);
     f.db.close();
+  });
+
+  it.each([
+    { before: "", after: LOCAL, selected: "CLAUDE.local.md", previous: "CLAUDE.md" },
+    { before: LOCAL, after: "", selected: "CLAUDE.md", previous: "CLAUDE.local.md" },
+  ])("applies an edited rig spec when relaunching a Claude seat into $selected", async ({ before, after, selected, previous }) => {
+    const f = fixture(before);
+    try {
+      const rigId = await launched(f);
+      const { id: nodeId } = f.rigRepo.getRig(rigId)!.nodes[0]!;
+      const previousContents = f.read(previous);
+      const specPath = nodePath.join(f.rigRoot, "rig.yaml");
+      const bootstraps = new BootstrapRepository(f.db);
+      const run = bootstraps.createRun("rig_spec", specPath);
+      bootstraps.updateRunStatus(run.id, "completed", { rigId });
+      fs.writeFileSync(specPath, rigYaml(after, f.cwd));
+      for (const session of f.sessionRegistry.getSessionsForRig(rigId)) {
+        f.sessionRegistry.markDetached(session.id);
+        f.sessionRegistry.clearBinding(session.nodeId);
+      }
+      f.tmux.startServer = vi.fn(async () => {});
+      f.tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+
+      const outcome = await f.inst.launchPersistedFresh(rigId, nodeId);
+
+      expect(outcome, JSON.stringify(outcome)).toMatchObject({ status: "launched" });
+      expect(f.rigRepo.getRigClaudeManagedBlockFile(rigId)).toBe(after ? selected : null);
+      expect(f.read(selected)).toContain(BEGIN);
+      expect(f.read(previous)).toBe(previousContents);
+    } finally {
+      f.db.close();
+    }
   });
 
   it("export → YAML → import round trip keeps the selection (and the default exports nothing)", async () => {

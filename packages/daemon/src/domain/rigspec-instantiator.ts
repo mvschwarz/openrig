@@ -329,7 +329,8 @@ export class RigInstantiator {
 // -- Pod-aware instantiator (AgentSpec reboot) --
 
 import { RigSpecCodec as PodRigSpecCodec } from "./rigspec-codec.js";
-import { RigSpecSchema as PodRigSpecSchema, VALID_EDGE_KINDS, poolAdvisories } from "./rigspec-schema.js";
+import { RigSpecSchema as PodRigSpecSchema, VALID_EDGE_KINDS, poolAdvisories, validateManagedBlocks } from "./rigspec-schema.js";
+import { DEFAULT_CLAUDE_MANAGED_BLOCK_FILE, type ClaudeManagedBlockFile } from "./managed-blocks.js";
 import { rigPreflight, preflightValidatedSpec } from "./rigspec-preflight.js";
 import { resolveAgentRef, type AgentResolverFsOps, agentSpecAdvisoryWarnings } from "./agent-resolver.js";
 import { resolveAdvisorModel, resolveKeepAlive, selectedPluginPaths, type ResolutionResult } from "./profile-resolver.js";
@@ -2772,6 +2773,32 @@ export class PodRigInstantiator {
     } catch { /* best-effort on launch refresh only */ }
   }
 
+  private refreshClaudeManagedBlockFile(rigId: string): ClaudeManagedBlockFile {
+    const repo = this.deps.rigRepo;
+    const saved = repo.getRigClaudeManagedBlockFile(rigId);
+    const source = repo.getRigSpecBootstrapSource(rigId);
+    if (!source || !nodePath.isAbsolute(source)) return saved ?? DEFAULT_CLAUDE_MANAGED_BLOCK_FILE;
+    let yaml: string;
+    try {
+      yaml = this.deps.fsOps.readFile(source);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return saved ?? DEFAULT_CLAUDE_MANAGED_BLOCK_FILE;
+      throw error;
+    }
+    try {
+      const raw = PodRigSpecCodec.parse(yaml);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("expected a rig spec mapping");
+      const managed = (raw as Record<string, unknown>)["managed_blocks"];
+      const errors = managed === undefined ? [] : validateManagedBlocks(managed);
+      if (errors.length) throw new Error(errors.join("; "));
+      const selected = (managed as PodRigSpec["managedBlocks"])?.["claude-code"] ?? null;
+      if (selected !== saved) repo.setRigClaudeManagedBlockFile(rigId, selected);
+      return selected ?? DEFAULT_CLAUDE_MANAGED_BLOCK_FILE;
+    } catch (error) {
+      throw new Error(`Cannot apply Claude managed blocks from ${source}: ${(error as Error).message}`, { cause: error });
+    }
+  }
+
   private async launchExistingAgentMember(input: {
     rigId: string;
     rigSpec: PodRigSpec;
@@ -2805,6 +2832,14 @@ export class PodRigInstantiator {
     const guard = this.deps.tmuxAdapter?.deliveryGuard;
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingAgentMember(input));
+    }
+    let claudeManagedBlockFile: ClaudeManagedBlockFile | undefined;
+    if (input.member.runtime === "claude-code") {
+      try {
+        claudeManagedBlockFile = this.refreshClaudeManagedBlockFile(input.rigId);
+      } catch (error) {
+        return { status: "failed", error: (error as Error).message };
+      }
     }
     const resolveResult = input.resolveResult ?? resolveAgentRef(input.member.agentRef, input.rigRoot, this.deps.fsOps);
     if (!resolveResult.ok) {
@@ -3030,7 +3065,7 @@ export class PodRigInstantiator {
             ? adapter.skillTargetPath(launchResult.binding.tmuxSession, effectiveId)
             : claudeConflictTargetPath(
               category, effectiveId, cwd, sourcePath,
-              input.member.runtime === "claude-code" ? this.deps.rigRepo.getRigClaudeManagedBlockFile(input.rigId) ?? undefined : undefined,
+              claudeManagedBlockFile,
             ),
       lastHashLookup: (targetPath) => projectionManifest.lastHash(targetPath),
     });
@@ -3231,7 +3266,7 @@ export class PodRigInstantiator {
       rigId: input.rigId,
       nodeId: input.nodeId,
       sessionId: launchResult.session.id,
-      binding,
+      binding: claudeManagedBlockFile ? { ...binding, claudeManagedBlockFile } : binding,
       adapter,
       plan: planResult.plan,
       resolvedStartupFiles: finalResolvedStartupFiles,
