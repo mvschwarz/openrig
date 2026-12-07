@@ -97,7 +97,7 @@ export function codexPluginChildEnv(
   return {
     ...withoutTmuxCredentialEnv(base),
     CODEX_HOME: opts.codexHome,
-    ...(opts.launchPath ? { PATH: opts.launchPath } : {}),
+    ...(opts.launchPath != null ? { PATH: opts.launchPath } : {}),
   };
 }
 
@@ -3798,9 +3798,7 @@ async function defaultProfilePreflight(profile: string, selected: { cwd?: string
   const { verifyCodexProfileLoads } = await import("../domain/codex-profile-preflight.js");
   const execFn = (cmd: string) => execRuntimeProbe("codex.runtime.profile_preflight", cmd, {
     cwd: selected.cwd,
-    ...(selected.codexHome || selected.launchPath !== undefined
-      ? { env: { ...process.env, ...(selected.codexHome ? { CODEX_HOME: selected.codexHome } : {}), ...(selected.launchPath !== undefined ? { PATH: selected.launchPath } : {}) } }
-      : {}),
+    ...(selected.codexHome ? { env: { ...process.env, CODEX_HOME: selected.codexHome, ...(selected.launchPath ? { PATH: selected.launchPath } : {}) } } : {}),
   });
   return verifyCodexProfileLoads(profile, execFn, undefined, selected.codexHome, selected.cwd);
 }

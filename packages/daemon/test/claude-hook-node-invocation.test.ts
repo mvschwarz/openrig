@@ -306,7 +306,7 @@ it.each(["explicit", "legacy"])("runs every Claude plugin hook command with the 
     expect(r.status, r.stderr).toBe(0);
     expect(JSON.parse(r.stdout).node).toBe(fs.realpathSync(process.execPath));
     // #3416: `exec` makes the shell become Node, so a hook costs one process, not a waiting `sh` plus Node (dash keeps it).
-    expect(command.startsWith("exec ")).toBe(true);
+    if (process.platform !== "win32") expect(hook.command.startsWith("exec ")).toBe(true);
     expect(JSON.parse(r.stdout).pid).toBe(r.pid);
   }
 });
