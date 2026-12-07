@@ -300,6 +300,43 @@ setInterval(() => {}, 1000);
       await at(sentinelSocketPath, ["kill-session", "-t", "unrelated"]).catch(() => {});
     }
   });
+
+  it("waits for an empty scaffold-owned tmux server to exit", async () => {
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const run = promisify(execFile);
+    const scaffold = prepareHermeticEnv({ baseEnv: cleanBase() });
+    scaffolds.push(scaffold);
+    const tmux = (...args: string[]) => run("tmux", args, {
+      env: scaffold.env as NodeJS.ProcessEnv,
+    });
+
+    const { stdout } = await tmux("new-session", "-d", "-P", "-F", "#{pid}", "-s", "empty-cleanup", "sleep 600");
+    const serverPid = Number(stdout.trim());
+    expect(Number.isInteger(serverPid)).toBe(true);
+    expect(serverPid).toBeGreaterThan(1);
+    const expectServerExited = () =>
+      expect(() => process.kill(serverPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    let serverExited = false;
+    try {
+      await tmux("set-option", "-g", "exit-empty", "off");
+      await tmux("kill-session", "-t", "empty-cleanup");
+      expect(process.kill(serverPid, 0)).toBe(true);
+
+      scaffold.cleanup();
+
+      expectServerExited();
+      serverExited = true;
+      expect(existsSync(scaffold.root)).toBe(false);
+    } finally {
+      // The original bug removes the socket while this fixture's server is alive.
+      if (!serverExited) {
+        try { process.kill(serverPid, "SIGTERM"); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+        await vi.waitFor(expectServerExited, { timeout: 2_000, interval: 10 });
+      }
+    }
+  });
 });
 
 // Guard finding 4: the previous version snapshotted only top-level `tmux-*`

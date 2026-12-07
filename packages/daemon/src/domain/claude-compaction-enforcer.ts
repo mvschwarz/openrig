@@ -1,4 +1,5 @@
 import type { InputReadDiagnostic } from "./input-read-diagnostic.js";
+import type { PickupCompaction } from "./queue-pickup.js";
 import type { TerminalActor, TerminalPolicyStore } from "./terminal-policy.js";
 import { TerminalPolicyRefusal } from "./terminal-policy.js";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
@@ -573,6 +574,8 @@ export interface PreparationState {
 /** An open record from before a restart, too old to resume: the seat's restore steps may still be owed. */
 export interface StrandedCompaction { attemptId: string; mapPath: string; phase: string; recordedAt: string }
 interface PreparationAttempt extends PreparationState {
+  /** Older recovered attempts may have no recorded start. */
+  startedAt?: number;
   sends: number;
   policyWasEnabled: boolean;
   /** The explicit preparation root selected when this attempt began; null keeps the default flow. */
@@ -679,6 +682,7 @@ interface CompactionRecord {
    *  `compact_uncertain`: the attempt stopped after a /compact whose outcome is unknown, so its restore is owed if it ran.
    *  `done`: the post-restore audit was sent. `ended`: the attempt stopped or was cancelled. */
   phase: "preparing" | PendingPostCompactStage | "compact_uncertain" | "done" | "ended";
+  startedAt?: number;
   /** Diagnostic only; older records may omit the reason an attempt stopped. */
   reason?: string;
   delivery: PreparationState["delivery"];
@@ -1018,6 +1022,17 @@ export class ClaudeCompactionEnforcer {
    *  or this daemon's recovery of one recorded before a restart (a lower bound then) — or null when none is owed. */
   postCompactStageOwedSince(sessionName: string): number | null {
     return this.pendingPostCompactRestore.has(sessionName) ? this.lastAutoCompactAt.get(sessionName) ?? null : null;
+  }
+
+  /** The clock for a claimed row's bounded grace. Reading it never drives the controller. */
+  pickupCompaction(sessionName: string): PickupCompaction | null {
+    const owed = this.postCompactStageOwedSince(sessionName);
+    if (owed !== null) return { stage: "restore-pending", since: owed };
+    const attempt = this.pendingPreCompactPrep.get(sessionName);
+    if ((attempt?.status === "sending" || attempt?.status === "waiting") && attempt.startedAt !== undefined) {
+      return { stage: "compaction-preparing", since: attempt.startedAt };
+    }
+    return null;
   }
 
   /** The first time this daemon reaches a seat (a poll, a manual request, a state read): pick up its record from before a
@@ -1724,7 +1739,7 @@ export class ClaudeCompactionEnforcer {
     const occupantGeneration = this.resolveOccupantGeneration?.(input.sessionName)
       ?? this.sessionTransport.deliveryGuard?.maybeTarget(input.sessionName)?.occupant ?? null;
     const attempt: PreparationAttempt = {
-      policyActor, attemptId, occupantGeneration, mode, status: "sending", delivery: "pending", compact: "not_sent", sends: 0,
+      policyActor, attemptId, occupantGeneration, mode, startedAt, status: "sending", delivery: "pending", compact: "not_sent", sends: 0,
       deadlineAt: mode === "manual" ? startedAt + this.manualPrepWaitMs : null,
       mapPath: preparationRoot ? path.join(preparationRoot, sanitizeSessionKey(input.sessionName), attemptId, "RESTORE-MAP.md") : fallbackMapPath,
       marker: `<!-- openrig-compaction-complete ${JSON.stringify({ attemptId, session: input.sessionName, occupantGeneration })} -->`,
@@ -2252,7 +2267,7 @@ export class ClaudeCompactionEnforcer {
       ? previous?.preparationFailures : undefined;
     this.records.set(sessionName, { file: path.join(path.dirname(attempt.mapPath), COMPACTION_RECORD_FILE), record: {
       daemon: this.daemonInstance, attemptId: attempt.attemptId, session: sessionName, occupantGeneration: attempt.occupantGeneration, mode: attempt.mode,
-      phase: "preparing", delivery: attempt.delivery, deadlineAt: attempt.deadlineAt, sends: attempt.sends, preparationFailures,
+      phase: "preparing", startedAt: attempt.startedAt, delivery: attempt.delivery, deadlineAt: attempt.deadlineAt, sends: attempt.sends, preparationFailures,
       mapPath: attempt.mapPath, marker: attempt.marker, compactInstruction: attempt.compactInstruction,
       preparationRoot: attempt.preparationRoot, ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
       ...(attempt.afterEnded !== undefined ? { afterEnded: attempt.afterEnded, afterEndedSessionId: attempt.afterEndedSessionId ?? null } : {}),
@@ -2385,6 +2400,9 @@ export class ClaudeCompactionEnforcer {
       this.records.set(session, newest);
       this.pendingPreCompactPrep.set(session, {
         policyActor: { source: "openrig" }, attemptId: record.attemptId, occupantGeneration: record.occupantGeneration,
+        // Earlier records lack a start. A later journal update must never renew this attempt's grace.
+        startedAt: typeof record.startedAt === "number" && Number.isFinite(record.startedAt) && record.startedAt <= record.updatedAt
+          ? record.startedAt : undefined,
         mapPath: record.mapPath, marker: record.marker, mode: record.mode,
         status: record.delivery === "not_sent" ? "sending" : "waiting",
         delivery: record.delivery === "pending" ? "uncertain" : record.delivery,
@@ -2587,7 +2605,7 @@ export class ClaudeCompactionEnforcer {
     this.reconcilePreparations();
     const attempt = this.pendingPreCompactPrep.get(session);
     if (!attempt) return null;
-    const { controller: _controller, sends: _sends, policyWasEnabled: _enabled, preparationRoot: _preparationRoot,
+    const { controller: _controller, sends: _sends, startedAt: _startedAt, policyWasEnabled: _enabled, preparationRoot: _preparationRoot,
       compactInstruction: _instruction, stoppedAt: _stoppedAt, cancelled: _cancelled, belowSince: _belowSince,
       compactInFlight: _inFlight, sessionId: _sessionId, afterEnded: _afterEnded,
       afterEndedSessionId: _afterEndedSessionId, ...state } = attempt;

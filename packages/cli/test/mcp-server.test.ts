@@ -79,10 +79,10 @@ describe("MCP Server", () => {
     if (cleanup) await cleanup();
   });
 
-  // T1: MCP server lists all 39 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
+  // T1: MCP server lists all 40 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
   // the team, slice, mission and two context reads, the artifact read, the decision room and delegated decision, the
-  // worker's handoff and unclaim, and the answer to a seat's permission ask
-  it("lists all 39 tools", async () => {
+  // worker's handoff and unclaim, the answer to a seat's permission ask, and the wait for new work
+  it("lists all 40 tools", async () => {
     await setup();
     const result = await mcpClient.listTools();
     const names = result.tools.map((t) => t.name).sort();
@@ -112,6 +112,7 @@ describe("MCP Server", () => {
       "rig_queue_show",
       "rig_queue_unclaim",
       "rig_queue_update",
+      "rig_queue_wait",
       "rig_restore",
       "rig_restore_status",
       "rig_rig_nodes",
@@ -275,7 +276,7 @@ describe("MCP Server", () => {
   it("declares read and change hints on every tool, so a client can let the reads through once", async () => {
     await setup();
     const { tools } = await mcpClient.listTools();
-    const reads = ["rig_agent_validate", "rig_bundle_inspect", "rig_capture", "rig_chatroom_watch", "rig_ps", "rig_queue_list", "rig_queue_show",
+    const reads = ["rig_agent_validate", "rig_bundle_inspect", "rig_capture", "rig_chatroom_watch", "rig_ps", "rig_queue_list", "rig_queue_show", "rig_queue_wait",
       "rig_restore_status", "rig_rig_nodes", "rig_rig_validate", "rig_snapshot_list", "rig_status", "rig_telemetry_events", "rig_whoami",
       "rig_team", "rig_slices", "rig_mission", "rig_context_pack", "rig_context_get", "rig_artifact_read", "rig_human_decision_room"];
     const additive = ["rig_network_request", "rig_environment_export", "rig_add", "rig_chatroom_send", "rig_queue_create", "rig_snapshot_create"];
@@ -1137,7 +1138,7 @@ describe("MCP Server", () => {
     const instructions = mcpClient.getInstructions() ?? "";
     for (const paragraph of [
       "This server reaches an OpenRig team as one seat: the one named by OPENRIG_SESSION_NAME where the server was configured, or, over authenticated HTTP, the seat of the caller's grant (rig_whoami shows which, and whether the caller is authenticated; rig_team shows a rig's seats and its lead). The daemon attributes this server's writes to that seat.",
-      "To hand work to a seat, use rig_queue_create and keep its qitemId; read the answer later with rig_queue_show, which names the next item when the work was handed on. To pass on work this seat holds, use rig_queue_handoff rather than closing it and creating another, so the work stays one chain. Queue items are durable: they outlive this conversation and this server.",
+      "To hand work to a seat, use rig_queue_create and keep its qitemId; read the answer later with rig_queue_show, which names the next item when the work was handed off. To pass on work this seat holds, use rig_queue_handoff rather than closing it and creating another, so the work stays one chain. Queue items are durable: they outlive this conversation and this server.",
       "Tools marked read-only change nothing. A seat whose activity is unknown is not idle, and an accepted request (a restore's attemptId) is not a finished one.",
       "A question reserved for a person is theirs to answer: don't answer it on their behalf. rig_queue_decide records a decision only inside the decision room of the mode they have on, beside their answers and never as one.",
     ]) expect(instructions).toContain(paragraph);
@@ -1151,8 +1152,9 @@ describe("MCP Server", () => {
       rig_queue_list: ["List my OpenRig requests", "Lists the requests addressed to this assistant, or that it sent."],
       rig_queue_show: ["Show one request", "Shows one request, who picked it up, and its answer."],
       rig_queue_create: ["Send a request", "Sends a request to another assistant on your team."],
-      rig_queue_claim: ["Pick up a request", "Marks a request addressed to this assistant as picked up, so others see it's being worked on."],
-      rig_queue_update: ["Answer a request", "Adds this assistant's answer to a request, or a note while it works."],
+      rig_queue_claim: ["Claim a request", "Marks a request addressed to this assistant as picked up, so others see it's being worked on."],
+      rig_queue_update: ["Mark a request done", "Marks a request done with this assistant's answer, or adds a note while it works."],
+      rig_queue_wait: ["Wait for my requests", "Waits for new requests addressed to this assistant, then returns them."],
       rig_artifact_read: ["Read a shared file", "Reads a file attached to a request."],
       rig_team: ["Show my team", "Shows the assistants on your team, each one's address for sending it a request, and which one leads."],
       rig_whoami: ["Show this connection", "Shows which assistant this connection is and which team it belongs to."],
@@ -1171,7 +1173,7 @@ describe("MCP Server", () => {
     };
     const local = await catalog();
     const external = await catalog({ seat: "cus-1-caller@team", access: { principal: "cus-1", owner: false, rigs: ["team"], roots: [], workspace: false,
-      external: { objects: { queue: ["create", "show", "list", "claim", "update"], team: ["list"], artifact: ["read"] } } } });
+      external: { objects: { queue: ["create", "show", "list", "claim", "update", "wait"], team: ["list"], artifact: ["read"] } } } });
     for (const [name, [title, sentence]] of Object.entries(plain)) {
       const own = local.get(name)!;
       // rig_whoami isn't offered to an external grant, and its plain text is true for every caller, so the local one shows it.
@@ -1321,7 +1323,7 @@ describe("MCP Server", () => {
 
     // Verify server is responsive
     const result = await mcpClient.listTools();
-    expect(result.tools.length).toBe(39);
+    expect(result.tools.length).toBe(40);
 
     // Clean disconnect
     await cleanup();
@@ -1335,7 +1337,7 @@ describe("MCP Server", () => {
     await client2.connect(ct2);
 
     const result2 = await client2.listTools();
-    expect(result2.tools.length).toBe(39);
+    expect(result2.tools.length).toBe(40);
 
     await client2.close();
     await server2.close();
@@ -1468,6 +1470,23 @@ describe("MCP Server", () => {
     const parsed = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
     expect(parsed.ok).toBe(true);
     expect(parsed.sessionName).toBe("dev-impl@my-rig");
+    await cleanup();
+  });
+
+  it("an unseated rig_send returns the daemon's no-route advisory with the send's own result", async () => {
+    // No seat: the request carries no sender header, the case in which the daemon advises routed work for a team seat.
+    const postFn = vi.fn(async () => ({
+      status: 200,
+      data: { ok: true, sessionName: "team-unrouted", verified: false, submission: "unconfirmed", warning: "This message carries no sender identity, so team-unrouted has no way of knowing who sent it, and it created no queue task and no return route, so team-unrouted can't send its questions back to this conversation. If you're handing team-unrouted work, record the same goal as a queue task, which also signs it: `rig queue create --destination team-unrouted --return-route auto --summary \"<the goal in a sentence>\" --body-file <file>`." },
+    }));
+    await setup({ post: postFn });
+    const result = await mcpClient.callTool({ name: "rig_send", arguments: { session: "team-unrouted", text: "Build the login page" } });
+    expect(postFn.mock.calls[0]?.[2]).toBeUndefined();
+    expect(postFn.mock.calls[0]?.[1]).not.toHaveProperty("fromAnotherHost");
+    expect(result.isError).toBeUndefined();
+    const parsed = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+    expect(parsed.submission).toBe("unconfirmed");
+    expect(parsed.warning).toContain("rig queue create --destination team-unrouted --return-route auto");
     await cleanup();
   });
 
@@ -1993,11 +2012,12 @@ describe("MCP host routing", () => {
   }
 
   /** A remote client whose real request pipeline runs, recording each call's path and headers. */
-  function recordingRemote(url = "http://127.0.0.1:17433"): { client: DaemonClient; calls: Array<{ path: string; headers: Record<string, string> }> } {
-    const calls: Array<{ path: string; headers: Record<string, string> }> = [];
+  function recordingRemote(url = "http://127.0.0.1:17433"): { client: DaemonClient; calls: Array<{ path: string; headers: Record<string, string>; body?: unknown }> } {
+    const calls: Array<{ path: string; headers: Record<string, string>; body?: unknown }> = [];
     const client = new DaemonClient(url, {
       fetchImpl: (async (input: string | URL, init?: RequestInit) => {
-        calls.push({ path: new URL(String(input)).pathname, headers: Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>)) });
+        calls.push({ path: new URL(String(input)).pathname, headers: Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>)),
+          ...(typeof init?.body === "string" ? { body: JSON.parse(init.body) } : {}) });
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
       }) as unknown as typeof fetch,
     });
@@ -2043,6 +2063,41 @@ describe("MCP host routing", () => {
     expect(result.isError).toBe(true);
     expect((result.structuredContent as { code?: string } | undefined)?.code).toBe("unknown_host");
     expect(local.get).not.toHaveBeenCalled();
+  });
+
+  it("uses the selected host's ceiling for a queue wait", async () => {
+    const settingsPath = "/api/config/daemon.queue_wait_max_seconds";
+    const itemPath = "/api/queue/qitem-remote-wait";
+    const local = mockClient({ get: vi.fn(async () => ({ status: 200, data: { value: 300 } })) });
+    const remote = remoteMock();
+    const getRemote = vi.fn(async path => {
+      if (path === settingsPath) return { status: 200, data: { value: 70 } };
+      if (path === itemPath) return { status: 200, data: { state: "done" } };
+      return { status: 200, data: [] };
+    });
+    remote.get = getRemote;
+    const options = {
+      clientFactory: () => remote,
+      hostRegistryLoader: () => registryOf({ id: "unipc", transport: "http", url: "http://127.0.0.1:17433" }),
+      hostBindingsLoader: () => noBindings,
+    };
+    const args = { host: "unipc", qitemId: "qitem-remote-wait" };
+    expect((await run(local, options, "rig_queue_show", { ...args, waitSeconds: 70 })).structuredContent).toMatchObject({ item: { state: "done" } });
+    expect(getRemote.mock.calls.filter(([path]) => path === settingsPath)).toHaveLength(1);
+    getRemote.mockClear();
+    const refused = await run(local, options, "rig_queue_show", { ...args, waitSeconds: 71 });
+    expect(refused.isError).toBe(true);
+    expect(refused.content).toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("70") })]));
+    expect(getRemote.mock.calls.map(([path]) => path)).toEqual([settingsPath]);
+    expect(local.get).not.toHaveBeenCalled();
+  });
+
+  it("returns a daemon connection error when reading the queue wait ceiling fails", async () => {
+    const get = vi.fn(async (_path: string) => { throw new DaemonConnectionError("The fixture daemon is unreachable"); });
+    const result = await run(mockClient({ get }), {}, "rig_queue_show", { qitemId: "qitem-daemon-down", waitSeconds: 55 });
+    expect(result).toMatchObject({ isError: true,
+      structuredContent: { code: "daemon_unreachable", message: "The fixture daemon is unreachable" } });
+    expect(get.mock.calls).toEqual([["/api/config/daemon.queue_wait_max_seconds"]]);
   });
 
   it("an ssh host says MCP reaches http hosts only", async () => {
@@ -2158,6 +2213,8 @@ describe("MCP host routing", () => {
     expect(result.isError).toBeFalsy();
     const send = box.calls.find((call) => call.path === "/api/transport/send");
     expect(send?.headers["X-OpenRig-Session"]).toBeUndefined();
+    // The remote daemon learns the send came from another host, so its receipt offers no queue create made from here.
+    expect(send?.body).toMatchObject({ session: "qa@team", fromAnotherHost: true });
   });
 
   /** The eight tools that take a `host`, with arguments each accepts. */

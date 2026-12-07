@@ -1,4 +1,5 @@
 import { claudeAutoModeStatus, type ClaudeAutoModeStatus } from "./claude-auto-mode.js";
+import { readObservedCompactions, type ObservedCompactionsStatus } from "./compaction-observations.js";
 import type { ClaudeCompactionEnforcer, ObservedCompaction } from "./claude-compaction-enforcer.js";
 import path from "node:path";
 import { TerminalPolicyStore } from "./terminal-policy.js";
@@ -26,6 +27,9 @@ export interface SeatStatus {
   /** Latest bounded observation across actors, not aggregate pending state or proof a guard ran.
    * Completion applies only to the displayed actor; other actors' pending state is unknown. */
   permission_stop?: PermissionStopStatus;
+  /** #4219: compactions the runtime itself reported, by occupant, with the context size before and after each. Unknown
+   *  (never 0) for a runtime with no confirmed signal. */
+  observed_compactions?: ObservedCompactionsStatus & { managedAttemptContext?: { stage: string; detail: string; counted: false } };
   compaction?: ObservedCompaction & { owedRestore: ReturnType<ClaudeCompactionEnforcer["getOwedRestore"]> };
   /** Claude and Codex seats: what OpenRig's own refocus hook has recorded for this seat, from its state files. Evidence
    *  of what ran, not readiness from configuration. */
@@ -62,6 +66,8 @@ export interface SeatStatus {
   /** Beside the lifecycle, as `rig ps --nodes` reads it (node-inventory's agentLiveness): the current identity check saw a
    *  shell in the pane's foreground and didn't verify the seat's agent. Absent otherwise. */
   agent_liveness?: NonNullable<NodeInventoryEntry["agentLiveness"]>;
+  /** Beside the startup status, as `rig ps --nodes` reads it (node-inventory's conversationUnverified, #4443). */
+  conversation_unverified?: NonNullable<NodeInventoryEntry["conversationUnverified"]>;
   session_reason: SeatIdentityVerdict["reason"];
   startup_status: NodeInventoryEntry["startupStatus"];
   occupant_lifecycle: NodeInventoryEntry["occupantLifecycle"];
@@ -191,6 +197,7 @@ export class SeatStatusService {
     return {
       permission_stop: this.permissionStopStatus(entry),
       ...this.compactionStatus(entry),
+      observed_compactions: this.observedCompactions(entry),
       ...this.refocusStatus(entry),
       seat_ref: seatRef,
       inputRoute: this.rigRepo.getNodeInputRoute(entry.nodeId),
@@ -210,6 +217,7 @@ export class SeatStatusService {
       ...(entry.standbyStopped ? { standby_stopped: true as const } : {}),
       lifecycle_state: entry.lifecycleState,
       ...(entry.agentLiveness ? { agent_liveness: entry.agentLiveness } : {}),
+      ...(entry.conversationUnverified ? { conversation_unverified: entry.conversationUnverified } : {}),
       ...(entry.activityState !== undefined ? { activityState: entry.activityState } : {}),
       session_reason: entry.identityVerdict?.reason ?? null,
       startup_status: entry.startupStatus,
@@ -257,6 +265,14 @@ export class SeatStatusService {
       if (row && (row.origin === "claimed" || row.origin === "launched")) session = { origin: row.origin, createdAt: row.created_at, startupCompletedAt: row.startup_completed_at };
     } catch { /* no session to place the blocks against: they read unknown */ }
     return { guidance: readGuidanceProjection({ db, file, runtime: entry.runtime, session }) };
+  }
+
+  /** The count is only what the runtime reported. A managed attempt or its pre-compact step shows a compaction was asked for
+   *  or prepared, not that it happened: it rides beside the count as context and is never counted. */
+  private observedCompactions(entry: NodeInventoryEntry): ObservedCompactionsStatus & { managedAttemptContext?: { stage: string; detail: string; counted: false } } {
+    const observed = readObservedCompactions(this.rigRepo.db, entry.nodeId, entry.runtime);
+    const managed = this.compactionStatus(entry).compaction;
+    return managed ? { ...observed, managedAttemptContext: { stage: managed.stage, detail: managed.detail, counted: false } } : observed;
   }
 
   private compactionStatus(entry: NodeInventoryEntry): Pick<SeatStatus, "compaction"> {

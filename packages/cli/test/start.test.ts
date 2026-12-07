@@ -5,7 +5,7 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from "vitest";
 import http from "node:http";
 import { Command } from "commander";
-import { startCommand, lastStopState } from "../src/commands/start.js";
+import { startCommand, lastStopState, summarizeReadiness } from "../src/commands/start.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import { allowFetchTarget, resetFetchAllowlist } from "./fetch-guard.js";
@@ -126,7 +126,7 @@ describe("rig start (OPR.0.3.4.1)", () => {
         res.writeHead(404).end();
       });
     });
-    await new Promise<void>((r) => { server.listen(0, r); });
+    await new Promise<void>((r) => { server.listen(0, "127.0.0.1", r); });
     port = (server.address() as { port: number }).port;
   });
 
@@ -1522,4 +1522,24 @@ describe("S20 — start auto-start: routing env never becomes bind intent", () =
       else process.env["OPENRIG_HOST"] = savedHost;
     }
   }, 30_000);
+});
+
+describe("rig start's readiness summary names what restore keeps down (#3395)", () => {
+  const preview = (nodes: Array<{ logicalId: string; intendedAction: string; reason?: string }>) => ({
+    preview: { status: "plan", mode: "restore", rigId: "rig-1", rigName: "team", snapshot: null, wouldCaptureCurrentState: false, nodes, mutated: false },
+  });
+  const pool = { intendedAction: "kept-down", reason: "drained pool agent, not started" };
+  const stopped = { intendedAction: "kept-down", reason: "stopped before its first start, not started. Start it with: rig launch team dev.ns" };
+
+  it("a seat stopped before its first start is kept down, not a pool agent and not a question", () => {
+    expect(summarizeReadiness(preview([{ logicalId: "dev.a", intendedAction: "resume-original" }, { logicalId: "dev.ns", ...stopped }])))
+      .toBe("[ready to resume; 1 seat stopped before first start, kept down]");
+  });
+
+  it("drained pool agents keep their wording, and both reasons are named when both apply", () => {
+    expect(summarizeReadiness(preview([{ logicalId: "dev.a", intendedAction: "resume-original" }, { logicalId: "dev.pw-s2", ...pool }])))
+      .toBe("[ready to resume; 1 pool agent kept down]");
+    expect(summarizeReadiness(preview([{ logicalId: "dev.pw-s1", ...pool }, { logicalId: "dev.pw-s2", ...pool }, { logicalId: "dev.ns", ...stopped }])))
+      .toBe("[2 pool agents kept down; 1 seat stopped before first start, kept down]");
+  });
 });

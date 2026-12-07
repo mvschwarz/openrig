@@ -209,6 +209,10 @@ describe("Send CLI", () => {
             const inputRequest = { observedAt: "2026-11-20T03:30:00.000Z", notice: "request-seat's main session made a permission or elicitation request (as recorded). That doesn't establish that a dialog is open." };
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ ok: true, sessionName: parsed.session, inputRequest }));
+          } else if (parsed.session === "team-unrouted") {
+            // The daemon's advisory for an unsigned send to one team seat, beside a submission it couldn't confirm.
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, sessionName: "team-unrouted", verified: false, submission: "unconfirmed", warning: "This message carries no sender identity, so team-unrouted has no way of knowing who sent it, and it created no queue task and no return route, so team-unrouted can't send its questions back to this conversation. If you're handing team-unrouted work, record the same goal as a queue task, which also signs it: `rig queue create --destination team-unrouted --return-route auto --summary \"<the goal in a sentence>\" --body-file <file>`." }));
           } else if (parsed.session === "unknown-advisory") {
             // OPR.0.4.3.28 — unknown telemetry now PROCEEDS with a non-blocking advisory (warning).
             res.writeHead(200, { "Content-Type": "application/json" });
@@ -222,7 +226,7 @@ describe("Send CLI", () => {
         }
       });
     });
-    await new Promise<void>((resolve) => { server.listen(0, resolve); });
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
     port = (server.address() as { port: number }).port;
     // Use an actual connection refusal: fetch blocks port1 before connecting,
     // without a cause code, so it cannot exercise the coded no-connect branch.
@@ -964,6 +968,24 @@ describe("Send CLI", () => {
     expect(exitCode).toBeUndefined();
   });
 
+  it("shows the no-route advisory as the daemon gave it, and keeps the unconfirmed submission as it is", async () => {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "send", "team-unrouted", "Build the login page"]);
+    });
+    const output = logs.join("\n");
+    expect(output).toContain("Typed into team-unrouted, unconfirmed");
+    expect(output).not.toContain("Sent to team-unrouted");
+    expect(output).toContain("Advisory: This message carries no sender identity");
+    expect(output).toContain("rig queue create --destination team-unrouted --return-route auto");
+    expect(exitCode).toBeUndefined();
+    const json = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "send", "team-unrouted", "Build the login page", "--json"]);
+    });
+    const parsed = JSON.parse(json.logs.join("\n"));
+    expect(parsed.submission).toBe("unconfirmed");
+    expect(parsed.warning).toContain("--return-route auto");
+  });
+
   it("carries the advisory as `warning` in --json output", async () => {
     const { logs } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "send", "unknown-advisory", "hello", "--json"]);
@@ -1068,7 +1090,7 @@ describe("Send CLI", () => {
         setTimeout(() => res.socket?.destroy(), 20);
       });
     });
-    await new Promise<void>((resolve) => { cut.listen(0, resolve); });
+    await new Promise<void>((resolve) => { cut.listen(0, "127.0.0.1", resolve); });
     try {
       let thrown: unknown;
       const { logs } = await captureLogs(async () => {
@@ -1288,6 +1310,39 @@ describe("Send CLI", () => {
   });
 
 
+  // Over SSH the remote `rig send` makes the request, and its receipt is printed back on this host: it's told so.
+  it("send --host over ssh asks the remote rig send to say the send came from another host", async () => {
+    let options: { fromAnotherHost?: boolean } | undefined;
+    const deps: SendDeps = {
+      ...runningDeps(port),
+      hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "vm-test", transport: "ssh", target: "vm.local" }] } }),
+      crossHostRun: async (_host, _argv, opts) => { options = opts; return { ok: true, stdout: "remote ok", stderr: "" }; },
+    };
+    await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "send", "dev-impl@my-rig", "Build the login page", "--host", "vm-test"]);
+    });
+    expect(options?.fromAnotherHost).toBe(true);
+  });
+
+  it("a send run with OPENRIG_SEND_FROM_ANOTHER_HOST=1 says so in its request; without it, the request is as before", async () => {
+    try {
+      vi.stubEnv("OPENRIG_SEND_FROM_ANOTHER_HOST", "1");
+      await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "send", "team-unrouted", "Build the login page"]);
+      });
+      expect(lastSendBody?.["fromAnotherHost"]).toBe(true);
+      vi.stubEnv("OPENRIG_SEND_FROM_ANOTHER_HOST", "");
+      lastSendBody = null;
+      await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "send", "team-unrouted", "Build the login page"]);
+      });
+      expect(lastSendBody).not.toBeNull();
+      expect(lastSendBody).not.toHaveProperty("fromAnotherHost");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("send --host over ssh forwards --urgent, so the remote seat's level sees the mark", async () => {
     let captured: readonly string[] | null = null;
     const deps: SendDeps = {
@@ -1311,7 +1366,8 @@ describe("Send CLI", () => {
         "--host", "vm-test", "--dangerously-interact", "--reason", "explicit key"]);
     });
     expect(result.exitCode).toBeFalsy();
-    expect(captured.slice(0, 4)).toEqual(["rig", "send", "dev-impl@my-rig", answer]);
+    expect(captured.slice(0, 2)).toEqual(["rig", "send"]);
+    expect(captured.slice(-3)).toEqual(["--", "dev-impl@my-rig", answer]);
     expect(captured).toContain("--dangerously-interact");
     expect(captured[captured.indexOf("--reason") + 1]).toBe("explicit key");
   });

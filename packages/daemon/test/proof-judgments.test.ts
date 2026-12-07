@@ -334,7 +334,9 @@ async function worker(f: ReturnType<typeof fixture>, input: JudgeInput, crash: "
     if (crash === "stale-read") {
       let reads = 0; const originalRead = fs.readdirSync;
       fs.readdirSync = (...args) => {
-        if (String(args[0]).endsWith("/proof/judgments") && ++reads === 2) { process.send({ stopped: crash }); process.kill(process.pid, "SIGSTOP"); }
+        // Park on a blocking read of stdin, not SIGSTOP: a resume the test sends before this line runs waits in the
+        // pipe, where an early SIGCONT would be lost and leave the worker stopped.
+        if (String(args[0]).endsWith("/proof/judgments") && ++reads === 2) { process.send({ stopped: crash }); fs.readSync(0, Buffer.alloc(1)); }
         return originalRead(...args);
       }; syncBuiltinESMExports();
     }
@@ -349,7 +351,7 @@ async function worker(f: ReturnType<typeof fixture>, input: JudgeInput, crash: "
       if (!crash) process.disconnect();
     }); process.send({ ready: true });
   `;
-  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { stdio: [crash === "stale-read" ? "pipe" : "ignore", "ignore", "pipe", "ipc"] });
   await once(child, "message"); return child;
 }
 async function request(child: ChildProcess) {
@@ -405,7 +407,7 @@ describe("real process publication and recovery", () => {
     try {
       expect(await request(child)).toEqual({ stopped: "stale-read" });
       const intervening = f.judge(f.input(undefined, "withdraw"));
-      const reply = once(child, "message"); child.kill("SIGCONT");
+      const reply = once(child, "message"); child.stdin!.write("c");
       expect((await reply)[0].error).toBe("revision_conflict");
       expect(readSliceReadiness(f.alpha).items[0]!.judgment!.id).toBe(intervening.judgment.id);
       expect(readSliceReadiness(f.alpha).items[0]!.state).toBe("withdrawn");

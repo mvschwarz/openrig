@@ -1,13 +1,12 @@
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { buildQueueTransfer, QUEUE_TRANSFER_COLUMNS, readQueueTransfer } from "../src/domain/queue-transfer-export.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 let db: Database.Database;
 beforeEach(() => {
-  db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
 });
 afterEach(() => db.close());
 
@@ -27,14 +26,16 @@ function seed() {
     INSERT INTO queue_transition_wakes VALUES (3, 'qitem-a', 'armed', 'timer', 'timer-a', NULL);
     INSERT INTO mission_control_actions (action_id, action_verb, qitem_id, actor_session, acted_at, reason, identity_provenance)
       VALUES ('action-a', 'note', 'qitem-a', 'a@demo@origin', '2', 'audit reason', 'transport:v1');
-    INSERT INTO queue_erased_ids VALUES ('qitem-erased', '2', 'delete'), ('qitem-unrelated', '2', 'delete');
+    INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES ('qitem-erased', '2', 'delete'), ('qitem-unrelated', '2', 'delete');
     INSERT INTO queue_erased_rigs VALUES ('rig-demo', 'demo', 'digest', '1', NULL), ('rig-other', 'other', 'digest', '1', NULL);`);
 }
 
 it("matches the migrated queue and source history column inventories", () => {
   for (const [table, columns] of Object.entries({ ...QUEUE_TRANSFER_COLUMNS,
     mission_control_actions: [...QUEUE_TRANSFER_COLUMNS.mission_control_actions, "imported_from"],
-    queue_transitions_archive: [...QUEUE_TRANSFER_COLUMNS.queue_transitions, "archived_at"] })) {
+    queue_transitions_archive: [...QUEUE_TRANSFER_COLUMNS.queue_transitions, "archived_at"],
+    // #4345: a marker's record kind stays on its host; a transferred marker has none, and keeps the rule for unknown kinds.
+    queue_erased_ids: [...QUEUE_TRANSFER_COLUMNS.queue_erased_ids, "record_kind"] })) {
     expect(db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all().map(row => row.name).sort()).toEqual([...columns].sort());
   }
   expect(QUEUE_TRANSFER_COLUMNS.queue_items).toHaveLength(40);
@@ -91,7 +92,7 @@ it("selects only local endpoints and includes receipts for named rigs or IDs", (
 it.each([{ kind: "mission", name: "demo" }, { kind: "slice", name: "one" }] as const)(
   "includes only traceable erasure receipts when exporting a $kind", ({ kind, name }) => {
     seed();
-    db.exec("INSERT INTO queue_erased_ids VALUES ('qitem-a', '0', 'delete')");
+    db.exec("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES ('qitem-a', '0', 'delete')");
     const result = readQueueTransfer(db, { kind, names: [name] });
     expect(result.scope.qitemIds).toEqual(["qitem-a"]);
     expect(result.erasedIds.map(row => row.qitemId)).toEqual(["qitem-a"]);
@@ -134,7 +135,7 @@ it("leaves claims, unrelated work and late reports untouched across disjoint exp
   db.pragma("query_only = ON");
   const earlier = buildQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] });
   buildQueueTransfer(db, { kind: "qitems", names: ["qitem-b"] });
-  expect(db.serialize()).toEqual(before);
+  expectSameBytes(db.serialize(), before);
   db.pragma("query_only = OFF");
   db.exec(`UPDATE queue_items SET state = 'done', resolution = 'late report' WHERE qitem_id = 'qitem-a';
     UPDATE queue_items SET state = 'in-progress' WHERE qitem_id = 'qitem-b';`);

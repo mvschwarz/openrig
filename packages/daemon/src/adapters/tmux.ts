@@ -309,6 +309,12 @@ function isPaneAbsenceError(err: unknown): boolean {
   return msg.includes("can't find pane") || msg.includes("pane not found") || msg.includes("no such pane");
 }
 
+function isWindowAbsenceError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return msg.includes("can't find window") || msg.includes("window not found") || msg.includes("no such window");
+}
+
 // Post-reboot the tmux socket file at /tmp/tmux-<uid>/<name> is gone, so
 // `tmux has-session` exits non-zero with a transport-absent message rather than
 // a server/session-absent message. probeSession() classifies this class as
@@ -1616,7 +1622,7 @@ export class TmuxAdapter {
       if (probe.state !== "present") return false;
       const panes = await this.listPanes(target.session);
       return panes.length === 1 && panes[0]!.id === target.pane && await this.isPaneDead(target.pane);
-    }, target => this.lastClientActivity(target.session));
+    }, target => this.lastClientActivity(target.session), target => this.cancelPaneMode(target.session));
   }
 
   /** When a writable tmux client attached to this session last had activity (epoch ms, whole seconds), or null when no
@@ -2076,6 +2082,44 @@ export class TmuxAdapter {
   }
 
   /**
+   * The same classified answer for one pane (`%N`) or window (`@N`). A pane or window outlives the session that made
+   * it when it's also linked into another session, so a session's absence doesn't say whether its pane or window is
+   * gone; only this does. `list-panes` is the read, because `display-message` prints an empty value, and exits 0, for
+   * a pane or window that doesn't exist. `absent` needs tmux's own can't-find answer; no server or socket is
+   * `transport_unavailable`, which proves nothing either way. Anything else rethrows.
+   * With the server the id was read on (pid and start time), tmux checks the server and reads the id in one command:
+   * another server can't show that id gone, so it answers `transport_unavailable`, never `absent`.
+   */
+  async probeTarget(target: string, server?: { pid: string; start: string }): Promise<SessionProbe> {
+    if (!/^[%@]\d+$/.test(target)) throw new Error(`probeTarget takes a pane (%N) or window (@N) id, not '${target}'`);
+    const startedIn = this.readServerEpoch();
+    const changed = "openrig-probe-server-changed";
+    try {
+      const out = await this.run(server
+        ? ["tmux", "if-shell", "-F", `#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}`,
+          `list-panes -t '${target}'`, `display-message -p ${changed}`]
+        : ["tmux", "list-panes", "-t", target, "-F", "#{pane_id}"],
+        server ? undefined : `tmux list-panes -t ${shellQuote(target)} -F "#{pane_id}"`);
+      this.noteServer({ reachable: true }, startedIn);
+      if (server && out.includes(changed)) {
+        return { state: "transport_unavailable", cause: `the tmux server that held ${target} was replaced, so this one can't show whether it's gone` };
+      }
+      return { state: "present" };
+    } catch (err) {
+      const error = tmuxReportedError(err);
+      if (isPaneAbsenceError(error) || isWindowAbsenceError(error)) {
+        this.noteServer({ reachable: true }, startedIn); // the server answered: the pane or window is what is missing
+        return { state: "absent" };
+      }
+      if (isNoServerError(error) || isTmuxTransportAbsentError(error)) {
+        this.noteServer({ reachable: false, cause: serverDiagnostic(error) }, startedIn);
+        return { state: "transport_unavailable", cause: (error as Error).message };
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Collapsed presence view. Kept for the consumers outside the bound
    * send/capture/nudge/walk resolution path (OPR.0.5.4.2 mini-req 6 — their
    * adoption of the classification is a named follow-on). Callers that must
@@ -2349,7 +2393,9 @@ export class TmuxAdapter {
    * buffer leaks. Unique temp + buffer names per call keep parallel `rig up`
    * seats from colliding.
    */
-  async sendText(target: string, text: string, beforeInput?: () => void, options?: { bracketed?: boolean; beforePaste?: (pane: string) => Promise<void> }): Promise<TmuxResult> {
+  async sendText(target: string, text: string, beforeInput?: () => void, options?: {
+    bracketed?: boolean; beforePaste?: (pane: string) => Promise<void>; noAutomaticResubmit?: boolean;
+  }): Promise<TmuxResult> {
     return this.guardedInput(target, (pane, beforeWrite) => {
       const guard = this.deliveryGuard;
       const identity = this.freshManaged.get(target)?.nodeId ?? target;
@@ -2367,7 +2413,7 @@ export class TmuxAdapter {
           const enter = async () => { beforeWrite(); beforeInput?.(); return (await this.sendKeysUnchecked(pane, ["Enter"])).ok; };
           if (checkDraft) await guard!.beforeInput(identity, false, text, { checks, enter });
         },
-        afterPaste: async () => { if (checkDraft) await guard!.notePasted(identity, text); },
+        afterPaste: async () => { if (checkDraft) await guard!.notePasted(identity, text, options?.noAutomaticResubmit); },
       } : undefined;
       return this.sendTextUnchecked(pane, text, () => { beforeWrite(); beforeInput?.(); }, options?.bracketed, policy);
     }, false, "text");
@@ -2648,11 +2694,15 @@ export class TmuxAdapter {
    *  A seat's session is stopped only when it carries that seat's OpenRig marker, and each effect runs only while that
    *  id still names a session on the server it was read from: a replaced server reuses ids for other terminals.
    *  A checked caller's validation may be asynchronous (a fresh process observation); it's awaited right before each
-   *  effect, after this method's own reads, and the guard's synchronous check runs after it. */
-  async killSession(name: string, beforeEffect?: () => void | Promise<void>): Promise<TmuxResult> {
+   *  effect, after this method's own reads, and the guard's synchronous check runs after it. `onlyPane` also checks
+   *  the expected pane and the session's window and pane counts in the tmux command that performs each effect. */
+  async killSession(name: string, beforeEffect?: () => void | Promise<void>, options?: { onlyPane: string }): Promise<TmuxResult> {
     let stopPhase: StopPhase = "none";
     if (this.deliveryGuard) {
       const result = await this.guardedInput(name, async (pane, beforeWrite, nodeId) => {
+        if (options && (options.onlyPane !== pane || !/^%\d+$/.test(pane))) {
+          return { ok: false, code: "guard_target_changed", message: "The expected pane no longer matches the stop target; no session killed." };
+        }
         // The session id and its server (pid and start time) in one read, so the effects below can be held to both.
         const terminal = await this.readPaneTerminal(pane);
         if (!terminal) {
@@ -2664,7 +2714,7 @@ export class TmuxAdapter {
           if (unproven) return unproven;
         }
         const kill = async () => {
-          const result = await this.killSessionUnchecked(sessionId, beforeEffect && (async () => { await beforeEffect(); beforeWrite(); }), phase => { stopPhase = phase; }, { pid, start });
+          const result = await this.killSessionUnchecked(sessionId, beforeEffect && (async () => { await beforeEffect(); beforeWrite(); }), phase => { stopPhase = phase; }, { pid, start }, options?.onlyPane);
           if (result.ok) { this.freshProbes.delete(name); this.freshProbes.delete(pane); this.freshManaged.delete(name); }
           return result;
         };
@@ -2674,7 +2724,7 @@ export class TmuxAdapter {
       // #2940: a failure always says how far the stop got, so "no effect" can be proven without a checked stop.
       return beforeEffect || !result.ok ? { ...result, stopPhase } : result;
     }
-    if (beforeEffect) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard.", stopPhase };
+    if (beforeEffect || options) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard.", stopPhase };
     const result = await this.killSessionUnchecked(name, undefined, phase => { stopPhase = phase; });
     return result.ok ? result : { ...result, stopPhase };
   }
@@ -2739,23 +2789,29 @@ export class TmuxAdapter {
 
   /** Keep effect checks outside command catches so a selection refusal retains its code and phase. */
   private async killSessionUnchecked(name: string, beforeEffect?: () => void | Promise<void>, phase?: (value: StopPhase) => void,
-    server?: { pid: string; start: string }): Promise<TmuxResult> {
+    server?: { pid: string; start: string }, onlyPane?: string): Promise<TmuxResult> {
     // The guarded path passes the immutable `$N` id, which stays as it is; a bare name is made exact.
     const session = exactTarget(name, "session");
     // With its server, an effect runs only while this id is that session on that server: tmux checks and acts in one
     // command, so a server replaced since the read (whose ids name other terminals) is left alone.
     const changed = "openrig-stop-target-changed";
-    const effect = (verb: string, flag: string): string[] => server
-      ? ["tmux", "if-shell", "-F", "-t", session,
-        `#{&&:#{==:#{session_id},${session}},#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}}`,
-        `${verb} ${flag} '${session}'`, `display-message -p ${changed}`]
-      : ["tmux", verb, flag, session];
+    const changedTarget = onlyPane ? `${session} no longer matches the verified session with sole pane ${onlyPane}`
+      : `${session} is no longer that session on the tmux server it was read from (the server may have been replaced)`;
+    const effect = (verb: string, flag: string): string[] => {
+      if (!server) return ["tmux", verb, flag, session];
+      const identity = `#{&&:#{==:#{session_id},${session}},#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}}`;
+      const condition = onlyPane
+        ? `#{&&:${identity},#{&&:#{==:#{pane_id},${onlyPane}},#{&&:#{==:#{session_windows},1},#{==:#{window_panes},1}}}}`
+        : identity;
+      return ["tmux", "if-shell", "-F", "-t", session, condition,
+        `${verb} ${flag} '${session}'`, `display-message -p ${changed}`];
+    };
     // Detach first so `detach-on-destroy off` cannot switch views onto another session.
     await beforeEffect?.();
     phase?.("detach_attempted");
     try {
       const out = await this.run(effect("detach-client", "-s"), server ? undefined : `tmux detach-client -s ${shellQuote(session)}`);
-      if (out.includes(changed)) return { ok: false, code: "guard_target_changed", message: `${session} is no longer that session on the tmux server it was read from (the server may have been replaced); nothing was detached or killed.` };
+      if (out.includes(changed)) return { ok: false, code: "guard_target_changed", message: `${changedTarget}; nothing was detached or killed.` };
     } catch (err) {
       // tmux 3.7 says "no current client" when nothing is attached (and for a missing session, which the kill classifies).
       const message = err instanceof Error ? err.message : String(err);
@@ -2766,7 +2822,7 @@ export class TmuxAdapter {
     phase?.("kill_attempted");
     try {
       const out = await this.run(effect("kill-session", "-t"), server ? undefined : `tmux kill-session -t ${shellQuote(session)}`);
-      if (out.includes(changed)) return { ok: false, code: "guard_target_changed", message: `${session} is no longer that session on the tmux server it was read from (the server may have been replaced); it was detached, but nothing was killed.` };
+      if (out.includes(changed)) return { ok: false, code: "guard_target_changed", message: `${changedTarget}; it was detached, but nothing was killed.` };
       const pane = this.freshProbes.get(name);
       this.freshProbes.delete(name);
       if (pane) this.freshProbes.delete(pane);
@@ -2802,6 +2858,9 @@ export class TmuxAdapter {
       keepLimitOf?: string;
       /** #80: a bare respawn (no `env`) of this seat, which goes beneath its rig's slice when the rig groups its seats. */
       groupSeatOf?: string;
+      /** #3328: launch metadata (`launchDirEnv`) for the replacement process, set with `-e` like `env`. Unlike `env`, it
+       *  doesn't make the respawn a seat launch: a bare respawn stays bare, and `keepLimitOf`/`groupSeatOf` keep their branch. */
+      launchEnv?: Record<string, string>;
       /** Synchronize only OpenRig-owned names in a retained session before spawning its successor. */
       seatEnvironment?: SeatEnvironmentReconciliation },
   ): Promise<TmuxResult> {
@@ -2845,11 +2904,15 @@ export class TmuxAdapter {
 
   private async respawnPaneUnchecked(paneTarget: string, command?: string,
     opts?: { cwd?: string; env?: Record<string, string>; processLimitsMode?: ProcessLimitsMode; keepLimitOf?: string;
-      groupSeatOf?: string; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string; retryLoginShell?: string }): Promise<TmuxResult> {
+      groupSeatOf?: string; launchEnv?: Record<string, string>; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string;
+      retryLoginShell?: string }): Promise<TmuxResult> {
     const exact = exactTarget(paneTarget, "pane");
     const argv = ["tmux", "respawn-pane", "-t", exact];
     if (opts?.cwd != null) argv.push("-c", opts.cwd);
-    if (opts?.env) for (const [k, v] of Object.entries(opts.env)) argv.push("-e", `${k}=${v}`);
+    // Everything the replacement gets with -e. Only `env` chooses the scope branch below; a seat launch it selects exports
+    // all of it, because its `env -i` would otherwise drop the launchEnv values.
+    const paneEnv = opts?.env || opts?.launchEnv ? { ...opts.launchEnv, ...opts.env } : undefined;
+    if (paneEnv) for (const [k, v] of Object.entries(paneEnv)) argv.push("-e", `${k}=${v}`);
     const warnings: string[] = [];
     let scopedCommand: string[] | null;
     const notices: ScopeNotices = { ...(opts?.failedStart ? { failedStart: opts.failedStart } : {}),
@@ -2859,27 +2922,27 @@ export class TmuxAdapter {
     try {
       scopedCommand = bareSeat
         ? await this.keptScopeCommand(bareSeat, exact, command, warnings, notices, Boolean(opts?.keepLimitOf))
-        : await this.scopedLaunchCommand(opts?.env ?? {}, command, warnings, opts?.processLimitsMode, notices);
+        : await this.scopedLaunchCommand(opts?.env ? paneEnv! : {}, command, warnings, opts?.processLimitsMode, notices);
     } catch (error) { if (error instanceof SeatProcessLimitsNotApplied) return processLimitsNotAppliedResult(error); throw error; }
     // A configured command remains one argument for tmux's shell. An explicit login shell on retry
     // replaces the failed wrapper even when the scoped launch environment could not be prepared.
     const launchArgv = scopedCommand ?? (command ? [command] : opts?.retryLoginShell ? [opts.retryLoginShell, "-l"] : []);
     argv.push(...launchArgv);
-    const quote = opts?.env && Object.keys(opts.env).length ? tmuxConfigQuote : shellQuote;
+    const quote = paneEnv && Object.keys(paneEnv).length ? tmuxConfigQuote : shellQuote;
     const legacyRespawn = ["tmux", "respawn-pane", "-t", quote(exact)];
     if (opts?.cwd != null) legacyRespawn.push("-c", quote(opts.cwd));
-    if (opts?.env) for (const [k, v] of Object.entries(opts.env)) legacyRespawn.push("-e", quote(`${k}=${v}`));
+    if (paneEnv) for (const [k, v] of Object.entries(paneEnv)) legacyRespawn.push("-e", quote(`${k}=${v}`));
     legacyRespawn.push(...launchArgv.map(quote));
     // The successor starts from the session environment: exclude inherited
     // parent-session identity there first (sessions made before this existed).
     // A failure here is a warning; the respawn goes ahead as it did before.
     try {
-      await this.excludeParentSessionEnv(exact, Object.keys(opts?.env ?? {}));
+      await this.excludeParentSessionEnv(exact, Object.keys(paneEnv ?? {}));
     } catch (err) {
       warnings.push(parentSessionEnvWarning(exact, err));
     }
     try {
-      if (opts?.env && Object.keys(opts.env).length) await this.runEnvironmentCommand(argv, legacyRespawn.join(" "));
+      if (paneEnv && Object.keys(paneEnv).length) await this.runEnvironmentCommand(argv, legacyRespawn.join(" "));
       else await this.run(argv, legacyRespawn.join(" "));
       // #3253: a capped respawn counts only once its scope is seen to start. A fresh one that isn't is refused (the pane
       // is not this launch's to remove). A recovery never stops for the limit, also when systemd-run fails at this
@@ -3022,12 +3085,14 @@ export class TmuxAdapter {
    *  pid then `kill`s it; an unresolvable pid is a structured, non-throwing failure. `paneChanged` (#3901), when given,
    *  is awaited after the pid read and before the `kill`: true refuses the signal (guard_target_changed), for a pane the
    *  caller positively saw in another session or on another server than it first read it in. A caller that can't tell
-   *  answers false, and the signal goes with this method's own checks.
+   *  answers false, and the signal goes with this method's own checks. `onAttempt` (#888), when given, is called past every
+   *  check, the delivery guard's last one included, just before the signal is sent: from there a failure may still have reached
+   *  the process, as signalPaneRuntime's `onAttempt`.
    *  Stays on the shell-string path deliberately: this is a Unix `kill`,
    *  not a multiplexer command (Windows needs taskkill — named follow-up). */
   async signalPaneProcess(paneId: string, signal: "TERM" | "HUP" | "KILL",
-    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness): Promise<TmuxResult> {
-    return this.guardedInput(paneId, (pane, beforeWrite) => this.signalPaneProcessUnchecked(pane, signal, beforeWrite, check));
+    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness, onAttempt?: () => void): Promise<TmuxResult> {
+    return this.guardedInput(paneId, (pane, beforeWrite) => this.signalPaneProcessUnchecked(pane, signal, beforeWrite, check, onAttempt));
   }
 
   /** #3901: signal one process in a seat's pane (its agent, which in a shell-backed pane runs under the shell), through
@@ -3035,18 +3100,20 @@ export class TmuxAdapter {
    *  for that pane, that the pid is still the process the caller observed (a reused pid, or another occupant, is refused);
    *  the guard's synchronous check runs last, right before the `kill`. */
   async signalPaneRuntime(paneTarget: string, pid: number, signal: "TERM" | "KILL",
-    stillThatProcess: (pane: string) => Promise<boolean>): Promise<TmuxResult> {
+    stillThatProcess: (pane: string) => Promise<boolean>, onAttempt?: () => void): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
       if (!await stillThatProcess(pane)) {
         return { ok: false, code: "process_changed", message: `pid ${pid} is no longer the agent observed in pane ${pane}; nothing was signalled.` };
       }
       beforeWrite();
+      // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
+      onAttempt?.();
       return this.signalPid(pid, signal);
     });
   }
 
   private async signalPaneProcessUnchecked(paneId: string, signal: "TERM" | "HUP" | "KILL", beforeWrite: () => void,
-    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness): Promise<TmuxResult> {
+    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness, onAttempt?: () => void): Promise<TmuxResult> {
     const pid = await this.getPanePid(paneId);
     if (pid == null) {
       return { ok: false, code: "pane_pid_unavailable", message: `Could not resolve the pane pid for "${paneId}".` };
@@ -3067,6 +3134,8 @@ export class TmuxAdapter {
     if (current && standby?.observations && !standby.observations.includes(current)) standby.observations.push(current);
     try {
       beforeWrite();
+      // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
+      onAttempt?.();
       if (current && signal !== "HUP") await this.signalForegroundGroup(current.group, signal);
       if (!current || current.group !== current.rootGroup || signal === "HUP") await this.exec(`kill -${signal} ${pid}`);
       return { ok: true };
@@ -3309,12 +3378,22 @@ export class TmuxAdapter {
     }
   }
 
-  /** Stop pipe-pane on a session. */
-  async stopPipePane(sessionName: string): Promise<TmuxResult> {
+  /** Stop pipe-pane on a session or pane. With the pane's server (pid and start time, as `paneTerminal` reads them), tmux
+   *  checks the server and stops in one command, so a pane id that a replaced server gave another session's pane is left
+   *  alone. The check reads the server itself, not the pane, so another server answers `guard_target_changed` whether or
+   *  not it has a pane with that id. */
+  async stopPipePane(sessionName: string, server?: { pid: string; start: string }): Promise<TmuxResult> {
     const target = exactTarget(sessionName, "pane");
+    const changed = "openrig-stop-target-changed";
+    const argv = server
+      ? ["tmux", "if-shell", "-F", `#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}`,
+        `pipe-pane -t '${target}'`, `display-message -p ${changed}`]
+      : ["tmux", "pipe-pane", "-t", target];
     try {
-      await this.run(["tmux", "pipe-pane", "-t", target],
-        `tmux pipe-pane -t ${shellQuote(target)}`);
+      const out = await this.run(argv, server ? undefined : `tmux pipe-pane -t ${shellQuote(target)}`);
+      if (server && out.includes(changed)) {
+        return { ok: false, code: "guard_target_changed", message: `${target} is no longer that pane on the tmux server it was read from (the server may have been replaced); its pipe was left alone.` };
+      }
       return { ok: true };
     } catch (err) {
       return classifyWriteError(err);

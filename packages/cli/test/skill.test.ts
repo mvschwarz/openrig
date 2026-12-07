@@ -93,6 +93,27 @@ describe("rig skill audit", () => {
     expect(logs.some((l) => l.includes("PASS"))).toBe(true);
   });
 
+  it("names each skill file it couldn't index, with the parser's reason, in the text output, and still passes and exits 0", async () => {
+    const deps = makeDeps({
+      status: 200,
+      data: {
+        ok: true,
+        entries: [],
+        totalFindings: 0,
+        rejected: [{ path: "/h/.openrig/state/seats/r/dev.impl/codex/skills/tour-guide",
+          reason: "frontmatter YAML parse error: Nested mappings are not allowed in compact mappings\n\ndescription: folders with tour: true\n             ^\n" }],
+      },
+    });
+
+    await skillCommand(deps).parseAsync(["node", "rig", "audit"]);
+
+    expect(logs.some((l) => l.startsWith("NOT INDEXED (OpenRig couldn't read these skill files"))).toBe(true);
+    expect(logs).toContain("  /h/.openrig/state/seats/r/dev.impl/codex/skills/tour-guide");
+    expect(logs).toContain("    reason: frontmatter YAML parse error: Nested mappings are not allowed in compact mappings");
+    expect(logs.some((l) => l.includes("PASS"))).toBe(true);
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it("clean audit with no mirrorDriftError prints PASS and exits 0", async () => {
     const deps = makeDeps({
       status: 200,
@@ -115,7 +136,7 @@ describe("rig skill audit", () => {
       logs.length = 0;
       await skillCommand(makeDeps({ status: 200, data })).parseAsync(["node", "rig", "audit"]);
       expect(logs.at(-1)).toContain("doesn't say whether that's safe");
-      expect(logs.at(-1)).toContain("rig skill loadout --runtime <claude-code|codex> --cwd <target> --project-root <project> --json");
+      expect(logs.at(-1)).toContain("rig skill loadout --runtime <claude-code|codex|omp-tui> --cwd <target> --project-root <project> --json");
     }
   });
 
@@ -126,7 +147,7 @@ describe("rig skill audit", () => {
     audit.outputHelp();
     expect(help).toContain('"stale" is a date finding');
     expect(help).toContain("whether a copy is safe to refresh or overwrite");
-    expect(help).toContain("rig skill loadout --runtime <claude-code|codex> --cwd <target> --project-root <project> --json");
+    expect(help).toContain("rig skill loadout --runtime <claude-code|codex|omp-tui> --cwd <target> --project-root <project> --json");
     expect(help).toContain("which leaves any difference unknown");
     expect(help).toContain("its origin stays unknown");
   });

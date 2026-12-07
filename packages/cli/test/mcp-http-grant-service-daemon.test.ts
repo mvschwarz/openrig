@@ -904,6 +904,23 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       expect(audit(row.qitemId)).toHaveLength(1);
     });
 
+    it("a person's answer from a conversation joined as another of the grant's seats is still recorded as the person", async () => {
+      register(PERSON, true);
+      answer = () => [200, { ...grantFor(PERSON), seats: [CALLER, "review@team-a"] }];
+      const asPerson = await connect((await listen()).url);
+      const row = await ask(`${PERSON}@external`);
+      const handle = (await asPerson("rig_join", { seat: "review@team-a" })).structured.handle as string;
+      expect(handle).toMatch(/^oh1\./);
+      const listed = await asPerson("rig_question_list", { as: handle });
+      const item = listed.structured.items.find((entry: any) => entry.qitemId === row.qitemId);
+      const answered = await asPerson("rig_question_answer", { as: handle, qitemId: row.qitemId, revision: item.revision,
+        choices: [{ questionId: "layout", optionId: "b" }] });
+      expect(answered.structured).toMatchObject({ ok: true, outcome: "answered", effectiveSeat: "review@team-a" });
+      // The answer is the person's, and the conversation's seat is the route it came by.
+      expect(audit(row.qitemId)).toEqual([expect.objectContaining({ actor: `${PERSON}@external`,
+        notes: expect.objectContaining({ route: "external-assistant", assistantSeat: "review@team-a", person: `${PERSON}@external` }) })]);
+    });
+
     /** #3512: a token-file grant bound to a person with --person, served with no grant service. */
     const fileGrant = async (opts: { person?: string; owner?: boolean } = {}) => {
       if (!db.prepare("SELECT 1 FROM sessions WHERE session_name = 'assistant@team-a'").get()) seat("team-a", "assistant");
@@ -1388,7 +1405,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     const shown = await asExternal("rig_queue_show", { qitemId: own });
     expect(shown.text).not.toContain("impl@team-a");
     expect(shown.structured.item).toMatchObject({ state: "handed-off", closureReason: "handed_off_to", handedOffTo: null, closureTarget: null,
-      closingTransition: { closureReason: "handed_off_to", closureTarget: null, transitionNote: "handed on (out of scope)" } });
+      closingTransition: { closureReason: "handed_off_to", closureTarget: null, transitionNote: "handed off (out of scope)" } });
     expect(shown.structured.successor).toEqual({ unknown: true, code: "out_of_scope" });
     for (const derived of ["successors", "successorsTruncated", "successorNote"]) expect(shown.structured.item).not.toHaveProperty(derived);
     expect(JSON.stringify((await asExternal("rig_queue_list", { all: true })).structured)).not.toContain("impl@team-a");
@@ -1572,6 +1589,19 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       expect(text).not.toContain(child.qitemId);
       expect(text).not.toContain("qa@team-b");
     }
+  });
+
+  it("a task held with its own timer shows no park wake to an assistant, while the seat's own read keeps it", async () => {
+    const { asExternal, asLead, mine } = await externalAndLead();
+    const parked = await mine("park me with a timer");
+    expect((await asLead(`${parked}/update`, { state: "blocked", blockedOn: "external:release-notes", wakeAfterSeconds: 3600 })).status).toBe(200);
+    const seatRead = await (await fetch(`${daemonUrl}/api/queue/${parked}`, { headers: { "X-OpenRig-Session": "lead@team-a" } })).json() as
+      { parkWake?: { kind?: string; ref?: string } | null };
+    expect(seatRead.parkWake).toMatchObject({ kind: "timer" });
+    const shown = await asExternal("rig_queue_show", { qitemId: parked });
+    expect(shown.structured.item).toMatchObject({ state: "blocked" });
+    expect(shown.structured.item).not.toHaveProperty("parkWake");
+    expect(shown.text).not.toContain(seatRead.parkWake!.ref!);
   });
 
   it("projects observed network waits without exposing another hub's ids or blocker state", async () => {

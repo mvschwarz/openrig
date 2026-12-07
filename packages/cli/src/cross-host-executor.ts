@@ -21,6 +21,9 @@ export type CrossHostResult =
 
 export type { FailedStep } from "./cross-host-types.js";
 
+/** #3269: how long an ssh process has to close after the timeoutMs SIGTERM before it gets SIGKILL. */
+export const KILL_GRACE_MS = 2_000;
+
 /**
  * Pluggable spawn function for testing. The default uses Node's
  * `child_process.spawn` directly. Tests inject a mock that returns a
@@ -30,6 +33,10 @@ export type SpawnFn = (
   command: string,
   args: readonly string[],
 ) => ChildProcess;
+
+/** Set on a `rig send` the SSH relay runs on the seat's host for a caller on this one: that `rig send` tells its daemon the
+ *  send came from another host, so the receipt printed back here offers no queue create made from here (routes/transport.ts). */
+export const SEND_FROM_ANOTHER_HOST_ENV = "OPENRIG_SEND_FROM_ANOTHER_HOST";
 
 export interface RunCrossHostCommandOpts {
   /** Optional stdin to write to the spawned ssh process (forwarded to remote stdin). */
@@ -47,6 +54,14 @@ export interface RunCrossHostCommandOpts {
    * (byte-unchanged). This is a DERIVED origin, never a caller-supplied identity claim.
    */
   originTriple?: string;
+  /** #3269: stop the ssh process after this long and report `ssh-unreachable` (timed out), for a caller that must not
+   *  wait on one host for ever. Absent: no limit beyond the connect timeout (unchanged). A remote command that changed
+   *  something before the limit may still have done so. */
+  timeoutMs?: number;
+  /** A `rig send` relayed for a caller on this host: prefixed as `OPENRIG_SEND_FROM_ANOTHER_HOST=1` inside the remote
+   *  `sh -lc` line, after any origin, so the remote CLI tells its daemon (see SEND_FROM_ANOTHER_HOST_ENV). Absent ⇒ no
+   *  prefix. An older remote CLI ignores the variable. */
+  fromAnotherHost?: boolean;
 }
 
 /**
@@ -97,9 +112,11 @@ export async function runCrossHostCommand(
   // INSIDE the sh -lc line so the remote's rig derives the ORIGIN identity, not its own seat. The
   // prefix rides the SAME shellQuote layer as the argv; absent ⇒ byte-unchanged from D13.
   const quotedArgv = argv.map(shellQuote).join(" ");
-  const innerCommand = opts.originTriple
-    ? `OPENRIG_SESSION_NAME=${shellQuote(opts.originTriple)} ${quotedArgv}`
-    : quotedArgv;
+  const innerCommand = [
+    ...(opts.originTriple ? [`OPENRIG_SESSION_NAME=${shellQuote(opts.originTriple)}`] : []),
+    ...(opts.fromAnotherHost ? [`${SEND_FROM_ANOTHER_HOST_ENV}=1`] : []),
+    quotedArgv,
+  ].join(" ");
   const remoteCommandLine = `sh -lc ${shellQuote(innerCommand)}`;
   // SEP-1: `--` ends ssh's own option parsing, so a target that begins with `-` reaches ssh as the
   // destination instead of being read as one more option. That misreading is the harm: `-V`, for
@@ -111,6 +128,13 @@ export async function runCrossHostCommand(
   const spawn = opts.spawn ?? (nodeSpawn as unknown as SpawnFn);
   const child = spawn("ssh", fullArgs);
 
+  let stdout = "";
+  let stderr = "";
+  // #3269: ssh that exits before reading stdin (a refused login) closes the pipe; the write's EPIPE is recorded with the
+  // rest of stderr, never thrown as an unhandled error. (Test doubles may give a stdin without `on`.)
+  if (child.stdin && typeof child.stdin.on === "function") {
+    child.stdin.on("error", (err: Error) => { stderr += `\n[stdin error] ${err.message}`; });
+  }
   if (opts.stdin !== undefined && child.stdin) {
     child.stdin.write(opts.stdin);
     child.stdin.end();
@@ -118,8 +142,6 @@ export async function runCrossHostCommand(
     child.stdin.end();
   }
 
-  let stdout = "";
-  let stderr = "";
   const stdoutDecoder = new StringDecoder("utf8");
   const stderrDecoder = new StringDecoder("utf8");
   if (child.stdout) {
@@ -133,16 +155,52 @@ export async function runCrossHostCommand(
     });
   }
 
-  const exitCode: number = await new Promise((resolve) => {
-    child.on("close", (code: number | null) => resolve(code ?? -1));
-    child.on("error", (err: Error) => {
-      stderr += `\n[spawn error] ${err.message}`;
-      resolve(-1);
-    });
+  let timedOut = false;
+  let ended = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  // The first of close, error or the end of the grace period settles; later events are ignored.
+  let settle: (code: number) => void = () => {};
+  const settled = new Promise<number>((resolve) => {
+    settle = (code) => {
+      if (ended) return;
+      ended = true;
+      resolve(code);
+    };
   });
+  child.on("close", (code: number | null) => settle(code ?? -1));
+  child.on("error", (err: Error) => {
+    if (!ended) stderr += `\n[spawn error] ${err.message}`;
+    // After the limit asked the child to stop, an error (a failed signal, say) doesn't settle the call: the grace timer
+    // still forces SIGKILL and stream cleanup unless the child closes first.
+    if (!timedOut) settle(-1);
+  });
+  // SIGTERM first; an ssh that hasn't closed KILL_GRACE_MS later gets SIGKILL, so the limit really ends it. The call
+  // settles then without waiting for close: a helper holding a stdio stream open could delay close for ever.
+  const timer = opts.timeoutMs !== undefined
+    ? setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => {
+        if (ended) return;
+        child.kill("SIGKILL");
+        settle(-1);
+        // Release the pipes and the handle so they can't keep this process alive.
+        for (const stream of [child.stdin, child.stdout, child.stderr]) {
+          if (stream && typeof stream.destroy === "function") stream.destroy();
+        }
+        if (typeof child.unref === "function") child.unref();
+      }, KILL_GRACE_MS);
+    }, opts.timeoutMs)
+    : undefined;
+  const exitCode = await settled;
+  if (timer) clearTimeout(timer);
+  if (killTimer) clearTimeout(killTimer);
 
   stdout += stdoutDecoder.end();
   stderr += stderrDecoder.end();
+  if (timedOut) {
+    return { ok: false, failedStep: "ssh-unreachable", sshStderr: `timed out after ${opts.timeoutMs} ms; the remote command may still have run${stderr.trim() ? `\n${stderr.trim()}` : ""}` };
+  }
   return classifyResult(exitCode, stdout, stderr);
 }
 

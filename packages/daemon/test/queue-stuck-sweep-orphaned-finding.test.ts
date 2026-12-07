@@ -1,13 +1,12 @@
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { makeQueueRecordingCheck, makeTopologyDestinationCheck } from "../src/domain/queue-destination-check.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
 import { lastMeaningfulTransition, pendingSince } from "../src/domain/queue-waiting.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("#3529 orphaned sweep findings", () => {
   const source = "sender@origin";
@@ -18,8 +17,7 @@ describe("#3529 orphaned sweep findings", () => {
   let status: ReturnType<typeof createStuckSweepStatus>;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     addRig("origin");
     addRig("archived");
     const validateRig = makeTopologyDestinationCheck({

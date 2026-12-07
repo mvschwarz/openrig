@@ -20,7 +20,9 @@ describe("#4220 UTF-8 tile generation and kept-view recognition", () => {
     expect(argv.slice(3)).toEqual(kept.slice(3));
     expect(argv[2]!.match(/"\$@" -u attach/g)).toHaveLength(3);
     expect(argv[2]!.match(/"\$@" -u display-message -p -t "=\$target:"/g)).toHaveLength(2);
-    expect(argv[2]!.replaceAll('"$@" -u ', '"$@" ')).toBe(kept[2]);
+    // #4288 changed pin() itself (tile-seat-pin.test.ts); from giveback on, the script is still 0.7.26's apart from -u.
+    const fromGiveback = (script: string) => { expect(script).toContain("giveback() {"); return script.slice(script.indexOf("giveback() {")); };
+    expect(fromGiveback(argv[2]!.replaceAll('"$@" -u ', '"$@" '))).toBe(fromGiveback(kept[2]!));
   });
   it("also requests UTF-8 for generic writable tiles and preserves the observer capture script apart from its name probes", () => {
     const args = ["/usr/bin/tmux", ["-S", "/tmp/prior-tmux.sock"], "seat@rig"] as const;

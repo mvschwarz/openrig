@@ -47,6 +47,43 @@ describe("the hook bridge's waiter (slice 13)", () => {
     expect(d.calls[3]!.body).toMatchObject({ armId: "a1", batchId: "b1" });
   });
 
+  it("names its own pid on every request, and waits to arm while its seat's relaunch isn't published yet (#3766)", async () => {
+    const pending = { status: 409, ok: false, code: "hook_bridge_fence_pending", retryAfterMs: 1000 };
+    const d = daemon({ arm: [{ ...pending, code: "hook_bridge_generation_pending" }, pending, { ok: true, armId: "a1", expireAfterSeconds: 7080 }],
+      poll: [{ ok: true, action: "deliver", batchId: "b1", messages: [{ outboxId: "m1", text: "hello" }] }] });
+    const waits: number[] = [];
+    const code = await script.waiter({ hookEvent: "SessionStart", out: { write: (_s, done) => { done?.(); } },
+      deps: { fetchImpl: d.fetchImpl, env, sleep: async (ms: number) => { waits.push(ms); } } });
+    expect(code).toBe(2);
+    expect(d.calls.map((c) => c.route)).toEqual(["arm", "arm", "arm", "poll", "ack"]);
+    expect(waits.slice(0, 2)).toEqual([1000, 1000]);
+    for (const call of d.calls) expect(call.body.hookPid).toBe(process.pid);
+    const arms = d.calls.filter((call) => call.route === "arm");
+    expect(new Set(arms.map((call) => call.body.armId)).size).toBe(1);
+    expect(arms[0]!.body.generationPending).toBeUndefined();
+    expect(arms.slice(1).map((call) => call.body.generationPending)).toEqual([true, true]);
+  });
+
+  it("gives up arming after two minutes of \"try again\" and exits 0, so a fence left pending doesn't keep waiters polling (#3766)", async () => {
+    const pending = { status: 409, ok: false, code: "hook_bridge_fence_pending", retryAfterMs: 1000 };
+    const d = daemon({ arm: Array.from({ length: 1000 }, () => ({ ...pending })) });
+    let clock = 0;
+    const code = await script.waiter({ hookEvent: "Stop", out: { write: (_s, done) => { done?.(); } },
+      deps: { fetchImpl: d.fetchImpl, env, now: () => clock, sleep: async (ms: number) => { clock += ms; } } });
+    expect(code).toBe(0);
+    // One arm a second for two minutes, then it stops asking: no poll, no expiry report (it never armed).
+    expect(d.calls.every((c) => c.route === "arm")).toBe(true);
+    expect(d.calls.length).toBeGreaterThanOrEqual(120);
+    expect(d.calls.length).toBeLessThanOrEqual(121);
+    expect(clock).toBeLessThanOrEqual(2 * 60 * 1000);
+  });
+
+  it("a waiter the fence refuses for good (another process, or none named) stops at once (#3766)", async () => {
+    const d = daemon({ arm: [{ status: 409, ok: false, code: "hook_bridge_retired_process", stop: true }] });
+    expect(await script.waiter({ hookEvent: "Stop", out: { write: (_s, done) => { done?.(); } }, deps: { fetchImpl: d.fetchImpl, env, sleep: async () => {} } })).toBe(0);
+    expect(d.calls.map((c) => c.route)).toEqual(["arm"]);
+  });
+
   it("exits 0 without writing when it isn't armed or is superseded", async () => {
     for (const answers of [{ arm: [{ ok: true, stop: true }] }, { arm: [{ ok: true, armId: "a1" }], poll: [{ ok: true, action: "superseded" }] }]) {
       const d = daemon(answers);

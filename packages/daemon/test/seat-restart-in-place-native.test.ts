@@ -16,6 +16,7 @@
 // between tmux and the pane's root process on images whose shell doesn't exec a lone `-c` command.
 import { describe, it, expect, afterAll } from "vitest";
 import { execFile, execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { promisify } from "node:util";
 import fs from "node:fs";
 import os from "node:os";
@@ -102,7 +103,10 @@ describe.runIf(available())("in-place restart, native (private tmux socket, stub
     /** Shell-backed: type the launch the way OpenRig does (tmux adapter's staged `/bin/sh <script>`). */
     staged?: boolean;
     /** Persisted launch_wrapper for wrapped in-place restart coverage against real tmux. */
-    launchWrapper?: string[] } = {}) {
+    launchWrapper?: string[];
+    /** OpenRig's launch environment, and the seat's identity in the session env with its first occupant's generation, as
+     *  a managed launch leaves them. */
+    occupants?: boolean } = {}) {
     // One seat at a time: end the previous test's session and wait for its stub to exit.
     for (const name of sessions) await tmux(`kill-session -t ${q(name)}`).catch(() => {});
     for (let i = 0; i < 50 && stubPids().length > 0; i++) await sleep(100);
@@ -114,9 +118,10 @@ describe.runIf(available())("in-place restart, native (private tmux socket, stub
       execFileSync("cc", ["-o", nodePath.join(bin, "codex"), nodePath.join(root, "codex.c")], { env: cleanEnv });
     }
     const wrapperLog = nodePath.join(root, "wrapper-invocations.log");
+    const launchEnvironment = !!opts.launchWrapper || !!opts.occupants;
+    if (launchEnvironment) fs.writeFileSync(nodePath.join(bin, "rig"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     if (opts.launchWrapper) {
       fs.rmSync(wrapperLog, { force: true });
-      fs.writeFileSync(nodePath.join(bin, "rig"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
       fs.writeFileSync(
         nodePath.join(bin, "mtn"),
         `#!/bin/sh\nprintf '%s\\n' "$*" >> ${q(wrapperLog)}\nwhile [ "$#" -gt 0 ]; do\n  arg="$1"\n  shift\n  [ "$arg" = "--" ] && break\ndone\nexec "$@"\n`,
@@ -131,7 +136,7 @@ describe.runIf(available())("in-place restart, native (private tmux socket, stub
     sessions.push(seat);
     const db = createFullTestDb();
     const realTmux = new TmuxAdapter(exec);
-    const seatLaunchEnvironment = opts.launchWrapper
+    const seatLaunchEnvironment = launchEnvironment
       ? new SeatLaunchEnvironment(realTmux, { PATH: launchPath, OPENRIG_HOME: root }, work, nodePath.join(bin, "rig"), home)
       : undefined;
     const adapter = new CodexRuntimeAdapter({
@@ -141,7 +146,7 @@ describe.runIf(available())("in-place restart, native (private tmux socket, stub
       // #1524 (b): the stub keeps no Codex records, so stand in for them: the conversation, for a running stub process only.
       readResumeEvidence: (pid) => stubPids().includes(pid) ? { threadId: TOKEN } : { reason: "no_log_row" },
     });
-    const setupApp = createTestApp(db, { tmux: realTmux, adapters: { codex: adapter },
+    const setupApp = createTestApp(db, { tmux: realTmux, adapters: { codex: adapter }, activityHookToken: "fixture",
       appDeps: { seatActivityService: { getSeatState: () => ({ seatNodeId: "", activity: "working", needsInput: { count: 0, reason: null },
         needsInputEvidence: null, decidedBy: null, seq: 1, changedAt: "", rungs: [], lastSwap: null }) } as never } });
     const rig = setupApp.rigRepo.createRig(seat.split("@")[1]!);
@@ -153,6 +158,7 @@ describe.runIf(available())("in-place restart, native (private tmux socket, stub
     const session = setupApp.sessionRegistry.registerSession(node.id, seat);
     setupApp.sessionRegistry.updateStatus(session.id, "running");
     setupApp.sessionRegistry.updateResumeToken(session.id, "codex_id", TOKEN, "scrape");
+    const first = setupApp.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid ?? null;
 
     // The running Codex starts with exactly the flags the seat's managed relaunch composes.
     const override = new NativePermissionStore(db).launchOverride(node.id, "codex");
@@ -164,7 +170,7 @@ describe.runIf(available())("in-place restart, native (private tmux socket, stub
     }, { name: seat, resumeToken: TOKEN, ...(opts.running ? { running: opts.running } : {}) });
     if (!built.ok) throw new Error(built.error);
     // Session env for respawns; the pane processes themselves start from env -i, non-login.
-    const env = `-e ${q(`PATH=${launchPath}`)} -e ${q(`CODEX_HOME=${home}`)} -e ${q(`HOME=${root}`)}${opts.launchWrapper ? ` -e ${q(`OPENRIG_NODE_ID=${node.id}`)} -e ${q(`OPENRIG_SESSION_NAME=${seat}`)} -e ${q("OPENRIG_RUNTIME=codex")}` : ""}`;
+    const env = `-e ${q(`PATH=${launchPath}`)} -e ${q(`CODEX_HOME=${home}`)} -e ${q(`HOME=${root}`)}${launchEnvironment ? ` -e ${q(`OPENRIG_NODE_ID=${node.id}`)} -e ${q(`OPENRIG_SESSION_NAME=${seat}`)} -e ${q("OPENRIG_RUNTIME=codex")}` : ""}${opts.occupants ? ` -e ${q(`OPENRIG_OCCUPANT_GENERATION=${first}`)}` : ""}`;
     const cleanStart = ["env", "-i", `PATH=${launchPath}`, `HOME=${root}`, `CODEX_HOME=${home}`, "TERM=screen", ...(opts.quiet ? ["STUB_QUIET=1"] : []), "/bin/sh"];
     const preflight = `[ "$(command -v codex)" = ${q(stub)} ] && [ "$CODEX_HOME" = ${q(home)} ]`;
     if (shape === "shell_backed") {
@@ -194,7 +200,7 @@ describe.runIf(available())("in-place restart, native (private tmux socket, stub
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       return { status: res.status, body: await res.json() as Record<string, any> };
     };
-    return { seat, pane, post, realTmux, wrapperLog };
+    return { seat, pane, post, realTmux, wrapperLog, node, setupApp, first };
   }
 
   it("shell-backed: the same conversation resumes in the same pane under the same shell, with the running choices", async () => {
@@ -326,6 +332,36 @@ describe.runIf(available())("in-place restart, native (private tmux socket, stub
       const logged = fs.readFileSync(wrapperLog, "utf8").trim();
       expect(logged).toContain(`sandbox --profile=dev team -- ${nodePath.join(bin, "codex")}`);
       expect(logged).toContain(`resume ${TOKEN}`);
+    },
+    60_000,
+  );
+  it.each(["shell_backed", "direct_native"] as const)(
+    "%s: a new occupant the session env doesn't name (a handover whose session write failed, or one by a daemon before #4225): the replacement runs as the current occupant and its identity is recorded",
+    async (shape) => {
+      const { seat, post, node, setupApp, first } = await setup(shape, { occupants: true });
+      expect(first, "the launch's occupant").toBeTruthy();
+      // The handover's successor: a new tenure, given to it with respawn-pane -e. Its commit's write to the session env
+      // (#4225) is best-effort; this is the env when that write failed, or when a daemon from before it did the handover.
+      const current = setupApp.sessionRegistry.mintOccupantTenure(node.id, "handover").generationUuid;
+      expect(current).not.toBe(first);
+      expect((await tmux(`show-environment -t ${q(seat)} OPENRIG_OCCUPANT_GENERATION`)).trim()).toBe(`OPENRIG_OCCUPANT_GENERATION=${first}`);
+
+      const result = await post("restart", { reason: `native occupant ${shape}` });
+      expect(result.body, JSON.stringify(result.body)).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+      const replacement = result.body.newProcess.pid as number;
+      for (const pid of stubPids()) pids.add(pid);
+      const env = Object.fromEntries(fs.readFileSync(`/proc/${replacement}/environ`, "utf8").split("\0").filter(Boolean)
+        .map((pair) => [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)]));
+      expect(env.OPENRIG_OCCUPANT_GENERATION, "the replacement's own environment").toBe(current);
+
+      // Its SessionStart hook, as OpenRig's relay builds it from that environment, to the production route.
+      const relay = createRequire(import.meta.url)("../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs") as {
+        buildSessionIdentityPayload(payload: Record<string, unknown>, env: Record<string, string>): Record<string, unknown> | null };
+      const identity = relay.buildSessionIdentityPayload({ hook_event_name: "SessionStart", session_id: TOKEN, source: "resume" }, env);
+      expect(identity).toMatchObject({ runtime: "codex", sessionName: seat, generation: current });
+      const res = await setupApp.app.request("/api/activity/hooks", { method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer fixture" }, body: JSON.stringify(identity) });
+      expect({ status: res.status, body: await res.json() }).toMatchObject({ status: 200, body: { ok: true, tokenPersisted: true } });
     },
     60_000,
   );

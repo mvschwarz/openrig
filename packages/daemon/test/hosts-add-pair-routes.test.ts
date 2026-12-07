@@ -14,7 +14,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import http from "node:http";
 import net from "node:net";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync, statSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadHumanRegistry } from "../src/domain/gateway/human-registry.js";
@@ -148,6 +148,73 @@ describe("POST /api/hosts/add — the narrow named add seam", () => {
       expect(body.hosts.map((h) => [h.id, h.status])).toEqual([["v6", "reachable"]]);
     } finally {
       await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  // What a client reads before offering a terminal there: `terminal` is false only for a confirmed outcome. With no usable
+  // answer the relay still makes the real attempt, so it stays true, and terminalReason says the check didn't confirm.
+  async function terminalCheckTarget(status: number): Promise<{ port: number; close: () => Promise<unknown> }> {
+    const server = http.createServer((_req, res) => { res.statusCode = status; res.end(); });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return { port: (server.address() as net.AddressInfo).port, close: () => new Promise((resolve) => server.close(resolve)) };
+  }
+
+  it("GET /api/hosts keeps a terminal offered when that machine's check answers a server error, with the reason", async () => {
+    const target = await terminalCheckTarget(503);
+    try {
+      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: busy\n    transport: http\n    url: http://127.0.0.1:${target.port}\n`);
+      const body = (await (await app.request("/api/hosts", { headers: auth })).json()) as { hosts: Array<Record<string, unknown>> };
+      expect(body.hosts.map((h) => [h.id, h.terminal, h.terminalReason])).toEqual([["busy", true, "unavailable"]]);
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("GET /api/hosts offers no terminal when that machine rejects the credential presented, with the reason", async () => {
+    const target = await terminalCheckTarget(401);
+    try {
+      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: locked\n    transport: http\n    url: http://127.0.0.1:${target.port}\n`);
+      const body = (await (await app.request("/api/hosts", { headers: auth })).json()) as { hosts: Array<Record<string, unknown>> };
+      expect(body.hosts.map((h) => [h.id, h.terminal, h.terminalReason])).toEqual([["locked", false, "refused"]]);
+    } finally {
+      await target.close();
+    }
+  });
+
+  // A person tells paired machines apart by the name each machine gives itself (its own GET /api/info). This daemon relays
+  // that name and never makes one up: no answer, or an older daemon that sends none, reads as unknown (null).
+  async function machineTarget(info: Record<string, unknown>): Promise<{ port: number; close: () => Promise<unknown> }> {
+    const server = http.createServer((req, res) => {
+      if (req.url === "/api/info") { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(info)); return; }
+      res.statusCode = 404; res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return { port: (server.address() as net.AddressInfo).port, close: () => new Promise((resolve) => server.close(resolve)) };
+  }
+
+  it("GET /api/hosts names a paired machine by the name it gives itself", async () => {
+    const target = await machineTarget({ installRoot: "/opt/openrig", name: "lab-box-1" });
+    try {
+      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: host-1a2b3c4d\n    transport: http\n    url: http://127.0.0.1:${target.port}\n`);
+      const body = (await (await app.request("/api/hosts", { headers: auth })).json()) as { hosts: Array<Record<string, unknown>> };
+      expect(body.hosts.map((h) => [h.id, h.name])).toEqual([["host-1a2b3c4d", "lab-box-1"]]);
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("GET /api/hosts reads a remote name as unknown when that machine sends none or can't be reached, never borrowing this machine's", async () => {
+    const older = await machineTarget({ installRoot: "/opt/openrig" });
+    const gone = await machineTarget({ name: "never-read" });
+    await gone.close();
+    try {
+      writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: older\n    transport: http\n    url: http://127.0.0.1:${older.port}\n`
+        + `  - id: offline\n    transport: http\n    url: http://127.0.0.1:${gone.port}\n`);
+      const body = (await (await app.request("/api/hosts", { headers: auth })).json()) as { ownName: string; hosts: Array<Record<string, unknown>> };
+      expect(body.hosts.map((h) => [h.id, h.name])).toEqual([["older", null], ["offline", null]]);
+      expect(body.hosts.map((h) => h.name)).not.toContain(body.ownName);
+    } finally {
+      await older.close();
     }
   });
 
@@ -906,6 +973,7 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
     const tokenPath = join(home, "secrets", "host-vps-paired.token");
     expect(readFileSync(tokenPath, "utf8")).toBe("remote-bearer-value\n");
     expect(statSync(tokenPath).mode & 0o777).toBe(0o600);
+    expect(existsSync(`${tokenPath}.paired`)).toBe(true);   // ownership recorded: Forget may remove this file, and only this kind`
     const yaml = readFileSync(join(home, "hosts.yaml"), "utf8");
     expect(yaml).toContain("vps-paired");
     expect(yaml).toContain(`bearer_file: ${tokenPath}`);
@@ -1011,7 +1079,46 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
     expect(((await done.json()) as { error: string }).error).toBe("pair_token_path_exists");
     expect(readFileSync(tokenPath, "utf8")).toBe("winner-credential\n");
     expect(statSync(tokenPath).mode & 0o777).toBe(0o600);
+    expect(existsSync(`${tokenPath}.paired`)).toBe(false);   // not this pairing's file, so never marked as its own
     expect(existsSync(join(home, "hosts.yaml"))).toBe(false);
+  });
+
+  it("Forget preserves a person's replacement file at a formerly paired pathname", async () => {
+    const started = await app.request("/api/hosts/pair", { method: "POST", headers: auth, body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-replaced" }) });
+    expect(started.status).toBe(200);
+    const { pairId } = await started.json() as { pairId: string };
+    targetState = { status: "approved", token: "issued-bearer" };
+    const done = await app.request(`/api/hosts/pair/${pairId}`, { headers: auth });
+    expect(done.status).toBe(200);
+    const token = join(home, "secrets", "host-vps-replaced.token");
+    expect(existsSync(`${token}.paired`)).toBe(true);
+    renameSync(token, `${token}.original-preserved`);
+    writeFileSync(token, "person-created-replacement\n", { mode: 0o600, flag: "wx" });
+    const removed = await app.request("/api/hosts/remove", { method: "POST", headers: auth, body: JSON.stringify({ id: "vps-replaced" }) });
+    expect(removed.status).toBe(200);
+    expect(await removed.json()).not.toHaveProperty("tokenFileRemoved");
+    expect(readFileSync(token, "utf8")).toBe("person-created-replacement\n");
+    rmSync(token, { force: true }); rmSync(`${token}.original-preserved`, { force: true }); rmSync(`${token}.paired`, { force: true });
+  });
+
+  it("a pairing whose ownership marker can't be written isn't finished: its own token goes, nothing is added, and it says so", async () => {
+    const started = await app.request("/api/hosts/pair", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-nomark" }),
+    });
+    expect(started.status).toBe(200);
+    const { pairId } = await started.json() as { pairId: string };
+    const tokenPath = join(home, "secrets", "host-vps-nomark.token");
+    mkdirSync(`${tokenPath}.paired`, { recursive: true });   // a directory where the marker goes: its write fails
+    targetState = { status: "approved", token: "issued-bearer" };
+    const done = await app.request(`/api/hosts/pair/${pairId}`, { headers: auth });
+    expect(done.status).toBe(500);
+    expect(((await done.json()) as { error: string }).error).toBe("pair_token_write_failed");
+    expect(existsSync(tokenPath)).toBe(false);
+    const yaml = existsSync(join(home, "hosts.yaml")) ? readFileSync(join(home, "hosts.yaml"), "utf8") : "";
+    expect(yaml).not.toContain("vps-nomark");
+    rmSync(`${tokenPath}.paired`, { recursive: true, force: true });
   });
 
   it("B1: add failure AFTER approval (preflight/add race) removes only the token THIS pairing created; the racing entry survives", async () => {
@@ -1035,5 +1142,6 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
 
     expect(readFileSync(join(home, "hosts.yaml"), "utf8")).toBe(yamlBefore);
     expect(existsSync(join(home, "secrets", "host-vps-race.token"))).toBe(false);
+    expect(existsSync(join(home, "secrets", "host-vps-race.token.paired"))).toBe(false);
   });
 });

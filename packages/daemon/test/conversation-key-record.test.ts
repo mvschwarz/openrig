@@ -9,13 +9,12 @@ import Database from "better-sqlite3";
 import { networkInterfaces } from "node:os";
 import type { AddressInfo } from "node:net";
 import { serve, type ServerType } from "@hono/node-server";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { issuedReturnAddress } from "../src/domain/return-route.js";
 import { conversationKeyTag } from "../src/conversation-key-surface.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 /** The request's TCP peer as @hono/node-server gives it to a route (c.env.incoming.socket). */
 const peer = (remoteAddress: string) => ({ incoming: { socket: { remoteAddress } } });
@@ -28,8 +27,7 @@ describe("the conversation key's record and read", () => {
   let repo: QueueRepository;
   const servers: ServerType[] = [];
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     app = new Hono();
     app.use("*", async (c, next) => { c.set("queueRepo" as never, repo); c.set("eventBus" as never, new EventBus(db)); await next(); });

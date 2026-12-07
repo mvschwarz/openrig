@@ -10,7 +10,7 @@
 
 OpenRig runs a team of coding agents on your machine as one system. A local daemon keeps the team's
 state in SQLite and runs each agent as an ordinary Claude Code or Codex session (or a plain
-terminal, a Pi or Oh My Pi (OMP) runner, or a scripted test stub) inside tmux. People and agents drive it through the
+terminal, a Pi or Oh My Pi (OMP) runner, an opt-in native OMP terminal UI, or a scripted test stub) inside tmux. People and agents drive it through the
 `rig` CLI, a terminal UI (TUI) and an MCP server, all of which talk to the daemon over local HTTP.
 The agents themselves are unmodified. What OpenRig adds is the coordination around them: launching
 and restoring agents, delivering messages, keeping durable work in a queue, and giving each agent
@@ -318,9 +318,11 @@ packages.
   blocked: by a `sandbox-exec` profile on macOS, and on Ubuntu by a private network namespace
   with loopback only. On Ubuntu, the filesystem, pathname Unix sockets, and the runner user's
   processes and `/proc` stay shared; see `docs/as-built/test-layers.md`),
-  `daemon-ubuntu` (the daemon suite again on Ubuntu under that confinement, with a summary of
-  the tests that failed or did not run and the full JSON report as an artifact; macOS daemon
-  coverage is unchanged), `linux-seat-environment` and
+  `daemon-ubuntu` (the full daemon suite on Ubuntu split across 6 parallel Vitest shards under
+  that confinement and merged by `daemon-ubuntu`, which verifies pass integrity, exact partition
+  completeness and recorded test-interval non-overlap for timing-isolated files via
+  `scripts/ci-shard-completeness.mjs`, with a summary of the tests that failed or did not run and
+  the full JSON report as an artifact; macOS daemon coverage is unchanged), `linux-seat-environment` and
   `installed-scenario`.
 
 ## Pointers

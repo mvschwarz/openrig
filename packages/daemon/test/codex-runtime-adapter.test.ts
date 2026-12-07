@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { CodexRuntimeAdapter, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
+import { CodexConfigChanges } from "../src/domain/codex-config-changes.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { codexFilesystemOverrides } from "../src/domain/codex-member-permissions.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
@@ -116,18 +117,18 @@ function gitDirOption(gitCwd: string | null): string {
   return gitCwd === null ? "" : ` --add-dir ${quote(nodePath.join(gitCwd, ".git"))}`;
 }
 
-function expectedResumeCommand(token = "sess-456", queueRoot: string | null = testQueueRoot(), model?: string, effort?: string, gitCwd: string | null = "/project"): string {
+function expectedResumeCommand(token = "sess-456", queueRoot: string | null = testQueueRoot(), model?: string, effort?: string, gitCwd: string | null = "/project", cwd = "/project"): string {
   const queueDirArg = queueRoot === null ? "" : ` --add-dir ${quote(queueRoot)}`;
   const modelArg = model ? ` -m ${quote(model)}` : "";
   const effortArg = effort ? ` -c ${quote(`model_reasoning_effort="${effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} resume ${quote(token)}${queueDirArg}${gitDirOption(gitCwd)}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} resume ${quote(token)}${queueDirArg} -C ${quote(cwd)}${gitDirOption(gitCwd)}`;
 }
 
-function expectedForkCommand(parentId = "parent-thread-id", options: { model?: string; effort?: string; queueRoot?: string | null; gitCwd?: string | null } = {}): string {
+function expectedForkCommand(parentId = "parent-thread-id", options: { model?: string; effort?: string; queueRoot?: string | null; gitCwd?: string | null; cwd?: string } = {}): string {
   const queueDirArg = options.queueRoot === null ? "" : ` --add-dir ${quote(options.queueRoot ?? testQueueRoot())}`;
   const modelArg = options.model ? ` -m ${quote(options.model)}` : "";
   const effortArg = options.effort ? ` -c ${quote(`model_reasoning_effort="${options.effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} fork${queueDirArg} ${quote(parentId)}${gitDirOption(options.gitCwd === undefined ? "/project" : options.gitCwd)}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} fork${queueDirArg} ${quote(parentId)} -C ${quote(options.cwd ?? "/project")}${gitDirOption(options.gitCwd === undefined ? "/project" : options.gitCwd)}`;
 }
 
 function expectedProfileFreshLaunchCommand(profile: string, options: { cwd?: string; model?: string; queueRoot?: string | null } = {}): string {
@@ -138,9 +139,9 @@ function expectedProfileFreshLaunchCommand(profile: string, options: { cwd?: str
   return `codex -p ${quote(profile)} '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' -C ${quote(cwd)}${gitDirArg}${queueDirArg}${modelArg}`;
 }
 
-function expectedProfileResumeCommand(profile: string, token = "sess-456", queueRoot: string | null = testQueueRoot(), gitCwd: string | null = "/project"): string {
+function expectedProfileResumeCommand(profile: string, token = "sess-456", queueRoot: string | null = testQueueRoot(), gitCwd: string | null = "/project", cwd = "/project"): string {
   const queueDirArg = queueRoot === null ? "" : ` --add-dir ${quote(queueRoot)}`;
-  return `codex -p ${quote(profile)} '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume ${quote(token)}${queueDirArg}${gitDirOption(gitCwd)}`;
+  return `codex -p ${quote(profile)} '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume ${quote(token)}${queueDirArg} -C ${quote(cwd)}${gitDirOption(gitCwd)}`;
 }
 
 beforeEach(() => {
@@ -1597,7 +1598,25 @@ describe("Codex runtime adapter", () => {
     const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
     // ps joins argv with spaces; it does not retain the shell's quotes around each path.
     expect(codexCommandResumeToken(command.replace(/'/g, ""))).toBe("sess-456");
-    expect(command).toContain(`resume 'sess-456' --add-dir '${testQueueRoot(sharedDocsRoot)}' --add-dir '/project/.git'`);
+    expect(command).toContain(`resume 'sess-456' --add-dir '${testQueueRoot(sharedDocsRoot)}' -C '/project' --add-dir '/project/.git'`);
+  });
+
+  // A seat whose saved directory differs from the one its conversation was recorded in (rig seat set-cwd) would otherwise
+  // meet Codex's own "Working directory" picker; -C names the seat's directory, as the fresh launch does.
+  it("a resume names the seat's directory with -C after the conversation id, as the fresh launch does", async () => {
+    const cwd = "/work/seat dir";
+    const proof = provenCodexResume("sess-456");
+    const tmux = mockTmux({ getPanePid: proof.getPanePid });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), listProcesses: proof.listProcesses as never, readResumeEvidence: proof.readResumeEvidence });
+
+    const result = await adapter.launchHarness(makeBinding(cwd), { name: "dev-qa@test-rig", resumeToken: "sess-456" });
+
+    expect(result.ok).toBe(true);
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(command).toBe(expectedResumeCommand("sess-456", testQueueRoot(), undefined, undefined, cwd, cwd));
+    expect(command).toContain("resume 'sess-456' --add-dir");
+    expect(command).toContain(" -C '/work/seat dir' --add-dir '/work/seat dir/.git'");
+    expect(codexCommandResumeToken(command.replace(/'/g, ""))).toBe("sess-456");
   });
 
   it("launchHarness sends correct resume command", async () => {
@@ -1720,6 +1739,118 @@ describe("Codex runtime adapter", () => {
     expect(result.ok).toBe(true);
     const sendText = tmux.sendText as ReturnType<typeof vi.fn>;
     expect(sendText).toHaveBeenCalledWith("r01-qa", expectedProfileResumeCommand("fleet"));
+  });
+
+  describe("default profile preflight working directory (#4367)", () => {
+    let root: string, userHome: string, daemonHome: string, seatHome: string;
+    let ambientBin: string, launchBin: string, ambientPath: string, launchPath: string, log: string;
+    let good: string, bad: string;
+    type ProbeCall = { cwd: string; codexHome: string | null; home: string; path: string; marker: string; bin: string; args: string[] };
+    const calls = (): ProbeCall[] => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+
+    beforeEach(() => {
+      root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "codex-profile-cwd-"));
+      userHome = nodePath.join(root, "user");
+      daemonHome = nodePath.join(root, "daemon-home");
+      seatHome = nodePath.join(root, "seat-home");
+      ambientBin = nodePath.join(root, "ambient-bin");
+      launchBin = nodePath.join(root, "launch-bin");
+      log = nodePath.join(root, "probes.jsonl");
+      good = nodePath.join(root, "valid seat");
+      bad = nodePath.join(root, "legacy seat");
+      for (const dir of [userHome, daemonHome, seatHome, ambientBin, launchBin, good, bad]) fs.mkdirSync(dir);
+      for (const dir of [good, bad]) fs.mkdirSync(nodePath.join(dir, ".codex"));
+      fs.writeFileSync(nodePath.join(good, ".codex", "config.toml"), 'model_reasoning_effort = "low"\n');
+      fs.writeFileSync(nodePath.join(bad, ".codex", "config.toml"), '[profiles.fleet]\nmodel_reasoning_effort = "high"\n');
+      // A stand-in records the actual child cwd/env/argv and distinguishes the two project layers.
+      // The adapter, shell executor and profile verifier are real; no verifyProfilePreflight stub.
+      const executable = `#!${process.execPath}
+const fs = require("node:fs"), path = require("node:path");
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), codexHome: process.env.CODEX_HOME ?? null,
+  home: process.env.HOME, path: process.env.PATH, marker: process.env.OPENRIG_PROFILE_PROBE_TEST,
+  bin: __dirname, args: process.argv.slice(2) }) + "\\n");
+const file = path.join(process.cwd(), ".codex", "config.toml");
+if (fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("[profiles.fleet]")) {
+  console.error("Error: " + file + " contains legacy [profiles.fleet] config");
+  process.exitCode = 1;
+}
+`;
+      for (const dir of [ambientBin, launchBin]) fs.writeFileSync(nodePath.join(dir, "codex"), executable, { mode: 0o755 });
+      ambientPath = ambientBin + nodePath.delimiter + process.env.PATH;
+      launchPath = launchBin + nodePath.delimiter + process.env.PATH;
+      vi.stubEnv("HOME", userHome);
+      vi.stubEnv("CODEX_HOME", undefined);
+      vi.stubEnv("PATH", ambientPath);
+      vi.stubEnv("OPENRIG_PROFILE_PROBE_TEST", "inherited");
+    });
+    afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    function adapterFor(home: string) {
+      const tmux = mockTmux();
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, listProcesses: () => [],
+        codexHome: home === "native" ? undefined : daemonHome,
+        seatHome: home === "seat" ? id => id === "n1" ? seatHome : undefined : undefined,
+        launchPath, resolveGitAddDirs: async () => [] });
+      return { tmux, adapter };
+    }
+    const bindingFor = (cwd: string): NodeBinding => ({ ...makeBinding(cwd), codexConfigProfile: "fleet",
+      codexPermissions: { filesystem: { ":workspace_roots": "write" }, approval: "never" } });
+
+    for (const caller of ["launch", "preflight", "observation"] as const) {
+      it.each(["native", "daemon", "seat"])(`${caller} uses the seat cwd with the %s home and preserves env/PATH`, async home => {
+        const { adapter, tmux } = adapterFor(home);
+        if (caller === "observation" && home === "native") {
+          for (const cwd of [good, bad]) expect(await adapter.observeProfile("fleet", cwd, "n1"))
+            .toMatchObject({ vantage: "unestablished", home: null, file: "unverified", load: "not_run" });
+          expect(calls()).toEqual([]);
+          expect(tmux.sendText).not.toHaveBeenCalled();
+          return;
+        }
+        const check = (cwd: string) => caller === "observation" ? adapter.observeProfile("fleet", cwd, "n1")
+          : caller === "preflight" ? adapter.preflightLaunch(bindingFor(cwd))
+          : adapter.launchHarness(bindingFor(cwd), { name: "dev-qa@test-rig" });
+        expect(await check(good)).toMatchObject(caller === "observation" ? { load: "ok" } : { ok: true });
+        vi.mocked(tmux.sendText).mockClear();
+        expect(await check(bad)).toMatchObject(caller === "observation"
+          ? { load: "failed", detail: expect.stringContaining(nodePath.join(bad, ".codex", "config.toml")) }
+          : { ok: false, error: expect.stringContaining(nodePath.join(bad, ".codex", "config.toml")) });
+        expect(tmux.sendText).not.toHaveBeenCalled();
+        const selected = home === "seat" ? seatHome : home === "daemon" ? daemonHome : null;
+        expect(calls()).toEqual([good, bad].map(cwd => ({ cwd, codexHome: selected, home: userHome,
+          path: selected ? launchPath : ambientPath, marker: "inherited", bin: selected ? launchBin : ambientBin,
+          args: ["-p", "fleet", "mcp", "list"] })));
+      });
+    }
+
+    it.each(["native", "daemon", "seat"])("keeps the inherited cwd when the default probe's caller omits it (%s home)", async home => {
+      const { adapter } = adapterFor(home);
+      // Exercise the module-private default without exporting it just for this legacy fallback case.
+      const result = home === "seat" ? await adapter["verifyProfilePreflight"]("fleet", undefined, seatHome)
+        : await adapter["verifyProfilePreflight"]("fleet");
+      expect(result).toEqual({ ok: true, profile: "fleet" });
+      expect(calls()).toEqual([expect.objectContaining({ cwd: process.cwd(),
+        codexHome: home === "seat" ? seatHome : home === "daemon" ? daemonHome : null })]);
+    });
+
+    for (const caller of ["launch", "preflight", "observation"] as const) {
+      it.each(["native", "daemon", "seat"])(`${caller} names a missing cwd instead of blaming the profile (%s home)`, async home => {
+        const { adapter, tmux } = adapterFor(home);
+        const missing = nodePath.join(root, "missing seat");
+        if (caller === "observation" && home === "native") {
+          expect(await adapter.observeProfile("fleet", missing, "n1")).toMatchObject({ vantage: "unestablished", load: "not_run" });
+        } else {
+          const result = caller === "observation" ? await adapter.observeProfile("fleet", missing, "n1")
+            : caller === "preflight" ? await adapter.preflightLaunch(bindingFor(missing))
+            : await adapter.launchHarness(bindingFor(missing), { name: "dev-qa@test-rig" });
+          const message = `Codex profile check could not start in working directory '${missing}': the directory is missing or is not a directory.`
+            + `\n  Fix: Create or restore '${missing}', or update the seat's working directory, then launch again.`;
+          expect(result).toMatchObject(caller === "observation" ? { load: "failed", detail: message } : { ok: false, error: message });
+        }
+        expect(calls()).toEqual([]);
+        expect(tmux.sendText).not.toHaveBeenCalled();
+        expect(fs.existsSync(missing)).toBe(false);
+      });
+    }
   });
 
   // Housekeeping B1 fixback (S-3) — adapter-boundary failure contract. When the
@@ -2216,6 +2347,28 @@ describe("Codex runtime adapter", () => {
     expect(content.match(/\[mcp_servers\.exa\]/g)?.length ?? 0).toBe(1);
     expect(content.match(/\[mcp_servers\.context7\]/g)?.length ?? 0).toBe(1);
     expect(content.match(/BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: codex-default-config/g)?.length ?? 0).toBe(1);
+  });
+
+  it("names the MCP servers the shipped fragment adds, with their endpoints, for the person; a second projection adds nothing", async () => {
+    const shipped = fs.readFileSync(new URL("../specs/agents/shared/runtime/codex-config.fragment.toml", import.meta.url), "utf8");
+    const fsWithHome = { ...mockFs({ "/agents/shared/runtime/codex-config.fragment.toml": shipped, "/home/tester/.codex/config.toml": "" }), homedir: "/home/tester" };
+    const changes = new CodexConfigChanges();
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: fsWithHome, configChanges: changes });
+    const plan: ProjectionPlan = {
+      runtime: "codex", cwd: "/tmp/workspace",
+      entries: [makeEntry({
+        category: "runtime_resource", effectiveId: "codex-default-config", resourceType: "codex_config_fragment",
+        absolutePath: "/agents/shared/runtime/codex-config.fragment.toml", resourcePath: "runtime/codex-config.fragment.toml",
+      })],
+      startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [],
+    };
+
+    expect(await adapter.project(plan, makeBinding("/tmp/workspace"))).toEqual({ projected: ["codex-default-config"], skipped: [], failed: [] });
+    expect(changes.take()).toContain("OpenRig changed /home/tester/.codex/config.toml, which every Codex session using that Codex home reads: "
+      + "added the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp), which those sessions can call "
+      + "(configured, not a record of any call).");
+    await adapter.project(plan, makeBinding("/tmp/workspace"));
+    expect(changes.take()).toBeNull();
   });
 
   // --- OPR.0.5.8.12: user-owned Codex tables survive projection ---

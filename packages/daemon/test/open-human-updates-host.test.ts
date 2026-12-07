@@ -2,20 +2,18 @@ import { expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { once } from "node:events";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import type { LoadResult } from "../src/domain/gateway/human-registry.js";
 import type { HttpHostEntry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { createTestApp } from "./helpers/test-app.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const person = (id: string): LoadResult => ({ ok: true, entities: [{ entityId: id, class: "human", displayName: id,
   address: id + "@external", connectorBindings: [{ kind: "slack", connectorRef: "fixture", secretsRef: "vault://fixture/" + id, role: "primary", handle: "U_FIXTURE" }], prefs: { deliveryClass: "B" } }] });
 
 async function fixture(opts: { hosts?: HttpHostEntry[]; people?: LoadResult; fetchImpl?: typeof fetch } = {}) {
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const queue = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => opts.people ?? { ok: true, entities: [] } });
   const built = createTestApp(db, { appDeps: { queueRepo: queue } });
   const requests: Array<{ url: string; authorization: string | null }> = [];

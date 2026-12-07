@@ -1,14 +1,11 @@
 # Custom Claude status line
 
-OpenRig installs a silent context collector as `statusLine.command` in the seat
-working directory's `.claude/settings.local.json`. Claude's project-local setting
-overrides your user-level status line, so a renderer configured only in
-`~/.claude/settings.json` can disappear in that directory. Other Claude sessions
-using the same directory also read that setting.
-
-Since 0.6.5, OpenRig preserves a custom, nonempty project-local status line command,
-including a wrapper or a command composed with shell operators. It still refreshes
-its own collector script. If your command does not run the collector, context and
+OpenRig supplies its silent context collector in a managed Claude session's launch
+settings when your settings have no custom status line. When adopting an already-running
+session, OpenRig checks only the project's `.claude/settings.local.json` for a status line.
+If that file has none, OpenRig configures its collector there. To keep your own renderer
+and collect telemetry in an adopted session, configure the wrapper below in that file.
+If your command does not run the collector, context and
 provider usage stop updating, and Claude resume-token capture at adoption or
 handover loses its current session evidence. An earlier sidecar can remain and
 contain an older session ID; without one, context and capture report
@@ -32,20 +29,14 @@ printf '%s' "$input" |
 printf '%s' "$input" | my-statusline
 ```
 
-Derive the collector path and both directory arguments from the selected instance home (`OPENRIG_HOME`), not
-from that seat's `.claude/settings.local.json`: once a wrapper is installed, that file holds the wrapper command,
-so the generated paths are no longer in it. The collector is
-`<home>/state/claude-context-collector/context-collector.cjs`, the context directory
-`<home>/state/context-usage`, and the provider directory `<home>/state/provider-usage`. The leading `exec` on the
-generated command only lets the generated single command replace its shell, and a wrapper doesn't need it. Keep
-paths quoted, including paths with spaces. Each command needs the same status line JSON on stdin: simply running
-the collector and renderer in sequence against a single stdin lets the first
-consume the input.
+Use the selected instance's `OPENRIG_HOME` for the collector script and both directories, as in the example.
+Keep paths quoted. Save the status line input before running either command, since both need the same JSON.
 
-If you already have a wrapper, change its collector path to `<OpenRig home>/state/claude-context-collector/context-collector.cjs`.
-The old call fails quietly, so the context reading stops updating and goes stale.
+If you already have a wrapper, update its collector path to `<OpenRig home>/state/claude-context-collector/context-collector.cjs`.
+The old call fails quietly, so the context reading goes stale.
 
-In that same settings file, merge this field while preserving your other settings:
+For a managed launch, add this field in the Claude settings file that owns your renderer.
+For an adopted session, add it in the project's `.claude/settings.local.json`. Keep your other settings.
 
 ```json
 {
@@ -63,10 +54,17 @@ native Windows support.
 
 ## A throttled seat
 
-A seat with `statusline_throttle` (see the rig spec reference) keeps its throttled status line in its own launch
-settings, not in `.claude/settings.local.json`, so the generated command in that file is the same as for any other seat.
-A status line command of your own there, such as the wrapper above, wins over the throttle: the launch skips the
-throttle and says so.
+A seat with `statusline_throttle` (see the rig spec reference) applies the throttle to its launch's collector command.
+A status line command of your own, such as the wrapper above, keeps control of that status line.
+
+## Earlier project-local installations
+
+Earlier releases wrote the collector and relay hooks into `.claude/settings.local.json`. Updating the daemon leaves
+those entries in place until a managed launch or `rig down` cleans them up. A managed launch preserves the project
+collector and relay hooks while an adopted session or an older managed session in the same folder may still rely on them.
+Cleanup preserves unrelated settings and leaves malformed files
+for the owner. Until cleanup, an ordinary Claude session can read those project-local entries, and the old collector
+can take precedence over a status line configured at the user scope.
 
 ## Check after an upgrade or instance change
 
@@ -77,39 +75,96 @@ them after an upgrade, a seat-directory move or an `OPENRIG_HOME` change.
 After Claude next updates its status line, inspect context usage in `rig ps` or
 `rig whoami --full` from the seat. Unknown or stale context is a reason to check
 the wrapper; it does not prove the collector is running. For a direct check,
-inspect the current session's JSON under the configured `state/context-usage`
-directory: its timestamp should advance and its `session_id` should match the
-current Claude session. A visible custom status line alone does not verify
+inspect the seat's JSON under the configured `state/context-usage` directory
+(since 0.7.31 it's named for the seat, `<seat>.json`, with any character outside
+`A-Za-z0-9@._-` written as `_`; a Claude session started without `OPENRIG_SESSION_NAME` is
+named for Claude's own session name or id instead. A file from before the upgrade stops updating): its timestamp should advance and its `session_id` should
+match the current Claude session. A visible custom status line alone does not verify
 collection or end-to-end adoption/handover recovery. The wrapper above suppresses
 collector errors; remove its stderr redirection temporarily when diagnosing it.
 
-## Raw context and configured budget
+## Context percentage, Claude's compaction figure and configured budget
 
-Claude's raw percentage measures input tokens against the full model context
-window. `rig ps --nodes` also shows a configured-budget percentage when the
+OpenRig's context percentage for a Claude seat (`contextUsage.usedPercentage`,
+called raw usage here) measures input tokens against the full model context
+window, on every Claude Code version:
+
+- Before Claude Code 2.1.336, the status line's `used_percentage` is that
+  measure, and OpenRig takes it as sent. It does the same when the version is
+  missing or unreadable.
+- From 2.1.336, Claude's
+  [`used_percentage` counts against the auto-compact window](https://code.claude.com/docs/en/statusline),
+  or against the full window when auto-compact is off. OpenRig computes raw usage
+  from `total_input_tokens / context_window_size` as a whole percentage, and keeps
+  Claude's figure beside it as `contextUsage.compactionUsedPercentage`. If either
+  token field is missing, raw usage reads as unknown and Claude's figure is kept.
+
+Claude has already applied its own settings to that figure, so a window set
+through `autoCompactWindow` shows in it. `rig ps --nodes`, the graph badge and its
+context ring show it beside raw usage (`18% / 69% compaction`); `rig ps` and the
+badge leave it out when the two are equal. Seat context details and
+`rig whoami --full` show it whenever it is reported. Claude reports a percentage
+only, not the window's token count. Before 2.1.336 a window set only through
+`autoCompactWindow`, `/autocompact` or `--autocompact` remains unknown.
+
+`rig ps --nodes` also shows a configured-budget percentage when the
 collector sees `CLAUDE_CODE_AUTO_COMPACT_WINDOW` as a plain integer from 100,000
 to 1,000,000 tokens. The graph badge, its context ring, and seat context details
 show the same sampled budget. For example, 150,000 input tokens in a 1M window
-with a 200,000-token budget reads as 15% raw and 75% budget.
+with a 200,000-token budget reads as 15% raw and 75% budget. Where Claude's
+compaction figure differs from raw usage, `rig ps` and the graph badge show it in
+place of the budget percentage.
 
 The budget is capped at the reported model window. It is a configured limit,
 not an observed compaction trigger or countdown; OpenRig subtracts no fixed
-reserve. OpenRig deliberately leaves other native settings, defaults, suffix
-values such as `200k`, and out-of-range values unknown. Suffix support depends on
-the Claude version; settings can change during a session. OpenRig does not
-inspect native settings files to guess a limit. In particular, a budget set only
-through `autoCompactWindow`, `/autocompact` or `--autocompact` remains unknown.
-The CLI omits a budget footer when no budget is known; JSON and seat context
-details retain the unknown state. See Claude's
+reserve. The configured budget deliberately leaves other native settings,
+defaults, suffix values such as `200k`, and out-of-range values unknown. Suffix
+support depends on the Claude version; settings can change during a session.
+OpenRig does not inspect native settings files to guess a limit. The CLI omits the
+footer when there is neither a budget nor a differing compaction figure; JSON and
+seat context details retain the unknown budget. See Claude's
 [auto-compaction settings](https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction).
 
 The ratio uses current input, cache-read and cache-creation tokens, excluding
 output. Missing, invalid or all-zero current usage leaves the ratio unknown,
 including immediately after compaction. Budget data shares the raw sample's
-freshness and session/occupant checks. Existing watchdog thresholds, filters,
-health colors and compaction automation continue to use the raw percentage.
-JSON exposes the additional value as `contextUsage.configuredBudget`, with
-`tokens`, `usedPercentage` and `source`; older samples have no known budget.
+freshness and session/occupant checks. JSON exposes the additional value as
+`contextUsage.configuredBudget`, with `tokens`, `usedPercentage` and `source`;
+older samples have no known budget.
+
+Managed compaction, automatic or requested, reads Claude's compaction figure when
+a sample has one and raw usage otherwise, including when it compares usage with
+its threshold. The `warning` and `critical` context states follow the same figure:
+the `contextUsage.state` filter, the health summary counts, and the context colors
+in the graph and topology views. The main percentage shown stays raw usage, and so
+do the `contextUsage.percent` filter, the `context-usage-threshold` watchdog policy
+and context-pressure health findings. The configured budget drives none of these.
+
+### Where to set the managed compaction threshold
+
+On Claude Code 2.1.336 and later, `policies.claude_compaction.threshold_percent`
+is a percent of Claude's auto-compact window (of the full window when Claude's
+auto-compact is off), because managed compaction compares it with Claude's
+compaction figure. Claude compacts on its own about 33K tokens below that window.
+Claude Code's documentation gives about 367K tokens for a 400K window and about
+967K for 1M, which is about 92% and 97%.
+
+OpenRig's preparation turn, which writes the restore map before `/compact`, adds
+tokens of its own, so keep the threshold at least about 40K tokens below Claude's
+point. That margin is OpenRig's estimate, not a Claude figure. The default 80
+suits windows of 400K and larger: 80% of 400K is 320K, about 47K below Claude's
+point. `rig compact-plan` shows this room for each Claude seat (`thresholdRoom` in `--json`) and names
+the seats where it may be too small. On a 200K window, use about 60 or lower (120K, about 47K below). That
+figure is inferred: Claude's documentation doesn't give the 200K point, and the
+same 33K buffer would put it near 167K, about 83%. To compact later, raise Claude's `autoCompactWindow`
+rather than the threshold. When that window is already the model's full window,
+Claude caps it there, so raise the threshold instead, as long as it still leaves
+the room above (about 40K, OpenRig's estimate): on a 1M window, 90 moves the trigger
+from 800K to 900K, about 67K below the documented 967K point.
+
+Before 2.1.336, Claude's figure measured the full context window, so a threshold
+chosen then fires earlier on 2.1.336 and later whenever the auto-compact window is
+smaller than the full window.
 
 ## Claude usage-limit detection
 
