@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { getNodeInventory, getNodeInventoryForAllRigs, getNodeDetail, getNodeInventoryWithContext, getNodeDetailWithContext } from "../src/domain/node-inventory.js";
 import { setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
@@ -694,10 +695,14 @@ describe("Node Inventory Projection", () => {
       expect(state()).toBe("detached"); // nothing recorded yet: nothing to resume
       db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'reported-after-the-snapshot' WHERE id = 'sess-late'").run();
       expect(state()).toBe("recoverable");
-      // Another session's id never counts: a different row of this node with an id, while the occupant has none.
+      // Another session's id never counts: an earlier row of this node with an id, while the occupant has none.
       db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE id = 'sess-late'").run();
-      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-other", status: "exited", resumeType: "claude_id", resumeToken: "other-session" });
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-earlier", status: "exited", resumeType: "claude_id", resumeToken: "other-session" });
       expect(state()).toBe("detached");
+      // A later row is the seat's current session: an explicit relaunch resumes it from its own
+      // record, so it reads recoverable. That is a selection, not a completion of the occupant's id.
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-later", status: "exited", resumeType: "claude_id", resumeToken: "later-session" });
+      expect(state()).toBe("recoverable");
     });
 
     it("a stored snapshot whose occupant token isn't text is skipped without throwing, and other rigs still read (#4467 R3-C-F1)", () => {
@@ -724,6 +729,51 @@ describe("Node Inventory Projection", () => {
         const all = getNodeInventoryForAllRigs(db);
         expect(all.get("rig-1")?.find((e) => e.logicalId === "dev.impl")?.lifecycleState).toBe("detached");
         expect(all.get("rig-2")?.find((e) => e.logicalId === "dev.ok")?.lifecycleState).toBe("recoverable");
+      }
+    });
+
+    it("a rig's stopped seats share one launch snapshot selection per inventory build", () => {
+      seedPodAwareRig(db);
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd, pod_id) VALUES ('node-3', 'rig-1', 'dev.qa', 'claude-code', '/project', 'pod-1')").run();
+      seedSession(db, "node-1", "dev-impl@test-rig", { status: "exited" });
+      seedSession(db, "node-3", "dev-qa@test-rig", { status: "exited" });
+      // No snapshot names a running occupant, so each stopped seat falls back to the launch's own selection.
+      const select = vi.spyOn(SnapshotRepository.prototype, "findLatestRestoreUsable");
+      try {
+        getNodeInventory(db, "rig-1");
+        expect(select).toHaveBeenCalledTimes(1);
+        getNodeInventoryForAllRigs(db);
+        expect(select).toHaveBeenCalledTimes(2);
+      } finally {
+        select.mockRestore();
+      }
+    });
+
+    it("stopped seats sharing one non-null launch snapshot each keep their own forecast", () => {
+      seedPodAwareRig(db);
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd, pod_id) VALUES ('node-3', 'rig-1', 'dev.qa', 'claude-code', '/project', 'pod-1')").run();
+      // A periodic capture taken while every seat was down: restore-usable, but it names no running occupant, so each seat
+      // reads the launch's own selection, and that selection is the same snapshot for both.
+      const data = {
+        rig: { id: "rig-1", name: "test-rig", createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
+        nodes: [{ id: "node-1", logicalId: "dev.impl", runtime: "claude-code" }, { id: "node-3", logicalId: "dev.qa", runtime: "claude-code" }],
+        edges: [], sessions: [], checkpoints: {},
+        activeOccupantsByNode: { "node-1": { kind: "absent" }, "node-3": { kind: "absent" } },
+      };
+      db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES ('snap-down', 'rig-1', 'auto-periodic', 'complete', ?)").run(JSON.stringify(data));
+      // dev.impl's current session holds a conversation id, so its relaunch follows it; dev.qa's never recorded one.
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-impl", status: "exited", resumeType: "claude_id", resumeToken: "impl-conversation" });
+      seedSession(db, "node-3", "dev-qa@test-rig", { id: "sess-qa", status: "exited" });
+      const select = vi.spyOn(SnapshotRepository.prototype, "findLatestRestoreUsable");
+      try {
+        for (const entries of [getNodeInventory(db, "rig-1"), getNodeInventoryForAllRigs(db).get("rig-1") ?? []]) {
+          expect(entries.find((e) => e.logicalId === "dev.impl")?.lifecycleState).toBe("recoverable");
+          expect(entries.find((e) => e.logicalId === "dev.qa")?.lifecycleState).toBe("detached");
+        }
+        expect(select).toHaveBeenCalledTimes(2); // one selection per build, shared by both seats
+        expect(select.mock.results.every((r) => (r.value as { id?: string } | null)?.id === "snap-down")).toBe(true);
+      } finally {
+        select.mockRestore();
       }
     });
 

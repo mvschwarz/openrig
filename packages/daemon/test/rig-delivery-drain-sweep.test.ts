@@ -1,15 +1,13 @@
 import { describe, it, expect, vi } from "vitest";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_YIELD_EVERY_ROWS, findingDedupTag, unclaimedBacklogTag } from "../src/domain/queue-stuck-sweep.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function fixture() {
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const rigs = new RigRepository(db);
   const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   const jobs = new WatchdogJobsRepository(db);

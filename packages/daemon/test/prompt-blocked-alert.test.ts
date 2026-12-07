@@ -3,8 +3,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, REFUSED_PREFIX, RESERVE_PREFIX } from "../src/domain/policies/parked-owner-consumer.js";
@@ -28,6 +26,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { NO_HUMAN_CONFIGURED, resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const seat = "worker@fixture";
 const registry = { ok: true as const, entities: [{
@@ -55,7 +54,7 @@ describe("prompt-blocked outstanding work reaches the configured route", () => {
   const wires: ReturnType<typeof buildSlackGatewayWire>[] = [];
   beforeEach(() => {
     state = "blocked"; episodeRows = []; acceptedAtSink.length = 0;
-    db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     home = mkdtempSync(join(tmpdir(), "prompt-alert-"));
   });

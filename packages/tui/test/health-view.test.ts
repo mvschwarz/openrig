@@ -75,11 +75,12 @@ describe("fleet/system health TUI", () => {
     const base = { ...snap.health!.records[0]!, status: "indeterminate" as const };
     snap.health!.records = [
       { ...base, id: "c-earlier", lastObservedAt: "2026-09-04T12:00:00Z" },
+      { ...base, id: "a-unknown", lastObservedAt: "unavailable" },
       { ...base, id: "b-unknown", lastObservedAt: null },
       { ...base, id: "z-latest", lastObservedAt: "2026-09-05T12:00:00Z" },
     ];
     expect(healthRecordsForScope(snap, { kind: "instance", local: true }).map(row => row.id))
-      .toEqual(["z-latest", "c-earlier", "b-unknown"]);
+      .toEqual(["z-latest", "c-earlier", "a-unknown", "b-unknown"]);
   });
 
   it.each([129, 89, 58])("makes active severity, type counts, and indeterminate totals self-defining at content width %i", (width) => {

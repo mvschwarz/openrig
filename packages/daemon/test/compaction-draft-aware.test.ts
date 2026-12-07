@@ -2,7 +2,6 @@
 // whatever the timing. Every delivery there reserves a held outbox row first; a busy seat used to leave one
 // per poll, filling the seat's held quota. Real SessionTransport, real draft-aware delivery and outbox on an
 // in-memory database; the tmux adapter records commands instead of running them.
-import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { inputReadDiagnostic } from "../src/domain/input-read-diagnostic.js";
 import { compactionRoutes } from "../src/routes/compaction.js";
@@ -12,14 +11,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { ClaudeCompactionEnforcer, COMPACTION_RECORD_FILE } from "../src/domain/claude-compaction-enforcer.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const seat = "worker@test", input = { sessionName: seat, runtime: "claude-code", usedPercentage: 90 };
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -31,8 +29,7 @@ function frame(body: string): ComposerSnapshot {
 }
 
 async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware" | "queue-only" | "urgent-only" | "hold"; footer?: boolean; refuseDraft?: boolean; suggestion?: "faint" | "plain" } = { pane: "%1" }) {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','claude-code');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test',${opts.pane === null ? "NULL" : `'${opts.pane}'`});

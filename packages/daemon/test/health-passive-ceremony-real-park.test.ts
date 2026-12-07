@@ -3,14 +3,12 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { HealthPolicyStore } from "../src/domain/health-policy.js";
 import { PassiveCeremonySource } from "../src/domain/health-passive-ceremony.js";
 import { HealthProjectionService } from "../src/domain/health-detectors.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => cleanup.splice(0).reverse().forEach((f) => f()));
@@ -24,7 +22,7 @@ async function afterRealWake(ack: Record<string, unknown>, legacyPark = false, f
   const workspace = join(home, "workspace");
   mkdirSync(workspace);
   writeFileSync(join(workspace, "project.yaml"), "kind: project\nmetadata: {id: fixture}\n");
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const queue = new QueueRepository(db, new EventBus(db));
   await queue.create({ qitemId: "root", sourceSession: "builder@rig", destinationSession: "owner@rig", body: "Build product", tags: ["mission:fixture"], nudge: false });
   for (let i = 0; i < 18; i++) queue.update({ qitemId: "root", actorSession: "builder@rig", transitionNote: `progress ${i}` });

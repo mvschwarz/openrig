@@ -28,14 +28,8 @@ import { ReviewGatherer } from "../src/domain/review/gather.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { reviewRoutes } from "../src/routes/review.js";
-import {
-  makeFixtureWorkspace,
-  writeFixtureSlice,
-  writeFullGateSet,
-  writeProofArtifact,
-  type FixtureWorkspace,
-} from "./review-fixtures.js";
-
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { makeFixtureWorkspace, writeFixtureSlice, writeFullGateSet, writeProofArtifact, type FixtureWorkspace } from "./review-fixtures.js";
 const NOW = "2026-07-04T12:00:00.000Z";
 
 function git(cwd: string, args: string[]): string {
@@ -452,8 +446,7 @@ describe("GET /api/review/rig (OPR.0.4.4.22)", () => {
 
   it("keeps asks to and parks on a person in NEEDS YOU, and never a shared channel's row", async () => {
     // The production wiring: the queue's own person and shared-channel facts.
-    const queueDb = createDb();
-    migrate(queueDb, ALL_MIGRATIONS);
+    const queueDb = createAllMigrationsTestDb();
     const sarah = { entityId: "sarah", class: "human" as const, displayName: "Sarah", address: "sarah@external",
       connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary" as const, handle: "USARAH" }],
       prefs: { deliveryClass: "A" as const } };

@@ -14,9 +14,6 @@ import { rigPreflight } from "../src/domain/rigspec-preflight.js";
 import path from "node:path";
 import os from "node:os";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { BootstrapOrchestrator } from "../src/domain/bootstrap-orchestrator.js";
 import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { RuntimeVerifier } from "../src/domain/runtime-verifier.js";
@@ -37,6 +34,7 @@ import { ContextPackLibraryService } from "../src/domain/context-packs/context-p
 import type { ExecFn } from "../src/adapters/tmux.js";
 import type { FsOps } from "../src/domain/package-resolver.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const RIG_YAML = `
 version: "0.2"
@@ -145,8 +143,7 @@ describe("bundle contents are routed before any seat launches", () => {
   let serviceRepo: RigRepository | undefined;
 
   beforeEach(async () => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     workDir = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-prelaunch-"));
     contextRoot = path.join(workDir, "context");
     savedContextRoot = process.env["OPENRIG_CONTEXT_ROOT"];

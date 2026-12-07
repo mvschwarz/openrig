@@ -3,7 +3,6 @@ import type Database from "better-sqlite3";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -21,22 +20,13 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { nodeExecutorConfirmedStopped } from "../src/domain/node-inventory.js";
-import {
-  makeSeatPoolExecutor,
-  readSeatPoolState,
-  seatPoolQueueEffects,
-  type SeatPoolExecutorDeps,
-} from "../src/domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, readSeatPoolState, seatPoolQueueEffects, type SeatPoolExecutorDeps } from "../src/domain/seat-pool-executor.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
-import {
-  reconcileSeatPoolNode,
-  reconcileSeatPoolsAtStartup,
-  resolveSeatPoolModel,
-  type SeatPoolReconcileResult,
-} from "../src/domain/seat-pool-registration.js";
+import { reconcileSeatPoolNode, reconcileSeatPoolsAtStartup, resolveSeatPoolModel, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
 import type { AgentResolverFsOps } from "../src/domain/agent-resolver.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #3395 (Piece 1): the seat-pool job, one per model member, registered by the registration module. These tests call the
 // module themselves and evaluate the job with an engine of their own that has the seat-pool policy, composed with the
@@ -58,8 +48,7 @@ type Model = { rigId: string; nodeId: string; logicalId: string; podId: string |
  *  registration's deps. */
 /** Every migration: the executor reads the outbox's held messages and the engine writes its history. */
 function fullDb(): Database.Database {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   return db;
 }
 

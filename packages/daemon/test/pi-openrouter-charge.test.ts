@@ -17,6 +17,7 @@ import { judgeChargeProvenance, parsePiModelsJson, piCredentialEvidence, piCrede
 import { OpenRouterChargeLookup, openRouterGenerationFetcher, OPENROUTER_CHARGE_MAX_ATTEMPTS, type GenerationReply } from "../src/adapters/pi-openrouter-charge.js";
 import { openRouterChargeTarget, parseOpenRouterGeneration } from "../src/domain/openrouter-charge.js";
 import { PiUsageEntriesStore, validPiProviderCharge } from "../src/domain/pi-usage-entries-store.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const TOKEN = "hook-token";
 const SESSION = "devpi-a@rig";
@@ -60,7 +61,7 @@ function pipeline(opts: {
   openRouterCharge?: boolean;
   header?: string;
 } = {}) {
-  const d = opts.db ?? (() => { const fresh = createDb(); migrate(fresh, ALL_MIGRATIONS); dbs.push(fresh); return fresh; })();
+  const d = opts.db ?? (() => { const fresh = createAllMigrationsTestDb(); dbs.push(fresh); return fresh; })();
   const hono = new Hono();
   hono.use("*", async (c, next) => {
     c.set("agentActivityStore" as never, { resolveSession: () => ({ sessionId: "sid", rigId: "r", nodeId: "node-1", sessionName: SESSION, runtime: "pi" }) } as never);
@@ -673,7 +674,7 @@ describe("contract pieces", () => {
     expect(validPiProviderCharge({ entryId: "a", generationId: "gen-1", status: "charged", credentialSource: "X" })).toBeNull();
     expect(validPiProviderCharge({ entryId: "a", generationId: "gen-1", status: "unavailable", credentialSource: "X", reason: "r", totalCostUsd: 5 })).toMatchObject({ totalCostUsd: null });
     expect(validPiProviderCharge([])).toBeNull();
-    const store = new PiUsageEntriesStore((() => { const d = createDb(); migrate(d, ALL_MIGRATIONS); dbs.push(d); return d; })());
+    const store = new PiUsageEntriesStore((() => { const d = createAllMigrationsTestDb(); dbs.push(d); return d; })());
     expect(store.chargedEntryIds("s", [])).toEqual([]);
   });
 });

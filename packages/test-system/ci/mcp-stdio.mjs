@@ -36,7 +36,7 @@ export function verifyMcpStdio(proof) {
 }
 
 /** The server's instructions, one marker per line, in order. */
-export const INSTRUCTION_MARKERS = ['OPENRIG_SESSION_NAME', 'rig_queue_create', 'not idle', 'reserved for a person', 'rig_queue_claim'];
+export const INSTRUCTION_MARKERS = ['OPENRIG_SESSION_NAME', 'rig_queue_create', 'not idle', 'rig_queue_wait', 'reserved for a person', 'rig_queue_claim'];
 
 export function verifyInstructions(instructions) {
   const lines = instructions.split('\n');

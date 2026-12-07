@@ -1820,4 +1820,64 @@ describe("seat request deadlines (#260)", () => {
     expect(output).toHaveProperty("error");
     expect((output as { error: Error }).error.message).toContain("timed out after 5000ms");
   });
+  it.each([false, true])("tells the operator where to read the expected occupant generation (nested=%s)", nested => {
+    const program = makeCommand(makeDeps({ status: 200, data: {} }, []));
+    const parent = nested ? program.commands.find(command => command.name() === "seat") : program;
+    const command = parent?.commands.find(command => command.name() === "handover");
+    if (!command) throw new Error("The handover command was not registered");
+    expect(command.helpInformation().replace(/\s+/g, " ")).toContain("rig seat runtime-home <seat> --json");
+  });
+
+  it.each([false, true])("#4265 checked request keeps unknown timeout outcome (recover=%s)", async recover => {
+    vi.useFakeTimers();
+    const { deps, fetchImpl } = slowClient(null, () => Response.json({}));
+    const result = captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "dev-impl@seat-rig",
+      "--reason", "conditional", "--expect-occupant", "18e2bc3c-4498-49f1-bcdc-174ea8ea624c", ...(recover ? ["--recover"] : []), "--json"]).then(() => undefined));
+    await vi.advanceTimersByTimeAsync(recover ? 60_000 : 120_000);
+    const output = await result;
+    expect(JSON.parse(output.logs.join("\n"))).toMatchObject({ code: "handover_outcome_unknown", status: "unknown" });
+    expect(output.logs.join(" ")).not.toContain("noEffect");
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+});
+
+
+describe("#4265 checked handover", () => {
+  const generation = "18e2bc3c-4498-49f1-bcdc-174ea8ea624c";
+  afterEach(() => { vi.restoreAllMocks(); process.exitCode = 0; });
+  it.each([false, true])("both command verbs use only the checked route (top-level=%s)", async top => {
+    const paths: string[] = [], bodies: unknown[] = [];
+    const output = vi.spyOn(console, "log").mockImplementation(() => {});
+    const deps = makeDeps({ status: 409, data: { ok: false, code: "occupant_changed", noEffect: true } }, paths, bodies);
+    await makeCommand(deps).parseAsync(["node", "rig", ...(top ? [] : ["seat"]), "handover", "dev-impl@seat-rig",
+      "--reason", "conditional recovery", "--source", "fork:dev-impl@seat-rig", "--expect-occupant", generation, "--json"]);
+    expect(paths).toEqual(["/api/seat/handover/dev-impl%40seat-rig/checked"]);
+    expect(bodies[0]).toMatchObject({ expectOccupant: generation, source: "fork:dev-impl@seat-rig" });
+    expect(output.mock.calls.flat().join(" ")).toContain('"noEffect": true');
+    expect(process.exitCode).toBe(1);
+  });
+  it.each([false, true])("an older daemon's plain-text 404 is a no-effect refusal without fallback (recover=%s)", async recover => {
+    const paths: string[] = [];
+    const output = vi.spyOn(console, "log").mockImplementation(() => {});
+    const deps: StatusDeps = { lifecycleDeps: mockLifecycleDeps(), clientFactory: url => new DaemonClient(url, {
+      fetchImpl: async url => { paths.push(String(url)); return new Response("404 Not Found", { status: 404 }); },
+    }) };
+    await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "dev-impl@seat-rig", "--reason", "conditional",
+      "--expect-occupant", generation, ...(recover ? ["--recover"] : []), "--json"]);
+    expect(paths).toHaveLength(1);
+    expect(paths[0]).toContain(`/checked${recover ? "/recover" : ""}`);
+    expect(output.mock.calls.flat().join(" ")).toContain('"code": "occupant_check_unavailable"');
+    expect(output.mock.calls.flat().join(" ")).toContain('"noEffect": true');
+    expect(process.exitCode).toBe(1);
+  });
+  it("recovery carries its expectation on the checked recovery request", async () => {
+    const paths: string[] = [], bodies: unknown[] = [];
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const deps = makeDeps({ status: 409, data: { ok: false, code: "occupant_changed", noEffect: true } }, paths, bodies);
+    await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "dev-impl@seat-rig", "--reason", "conditional",
+      "--expect-occupant", generation, "--recover", "--json"]);
+    expect(paths).toEqual(["/api/seat/handover/dev-impl%40seat-rig/checked/recover"]);
+    expect(bodies).toEqual([{ reason: "conditional", expectOccupant: generation }]);
+  });
 });

@@ -11,7 +11,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { QueueDeps } from "../src/commands/queue.js";
 import type { CrossHostResult } from "../src/cross-host-executor.js";
 import type { HostEntry } from "../src/host-registry.js";
-import { QUEUE_PULL_PROTOCOL, type PullCursorStore } from "../src/queue-pull.js";
+import { QUEUE_PULL_PROTOCOL, type PullCursor, type PullCursorStore } from "../src/queue-pull.js";
 import { createProgram } from "../src/index.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
@@ -61,8 +61,8 @@ const listing = (senderHostId: string, items: Array<{ qitemId: string; digest: s
 });
 /** A cursor store in memory, so no pull here reads or writes this home's queue-pull-cursors.json. */
 const memoryCursors = (): PullCursorStore => {
-  const saved = new Map<string, string>();
-  return { get: (entry) => saved.get(entry), set: (entry, _receiver, after) => { if (after === undefined) saved.delete(entry); else saved.set(entry, after); } };
+  const saved = new Map<string, PullCursor>();
+  return { get: (entry) => saved.get(entry), set: (entry, _receiver, cursor) => { if (cursor === undefined) saved.delete(entry); else saved.set(entry, cursor); } };
 };
 const acked = (ids: string[]): CrossHostResult => ({
   ok: true, failedStep: "none", remoteExitCode: 0, stderr: "",
@@ -367,9 +367,11 @@ describe("rig queue create answered with a staged row", () => {
 
     await rig(deps, ["create", "--source", "orch@rig-a", "--destination", "dev@rig-b", "--host", "laptop", "--body", "do it", "--json"]);
 
-    const line = stderr.find((l) => l.startsWith("Staged for pull:"));
-    expect(line).toBe("Staged for pull: qitem-staged-1 waits on this host, awaiting laptop. It is not delivered until that host runs 'rig queue pull' " +
-      "and accepts it; 'rig queue staged' lists what is waiting.");
+    expect(stderr.filter((line) => line.startsWith("Queue create request ID:") || line.startsWith("Staged for pull:"))).toEqual([
+      expect.stringMatching(/^Queue create request ID: \S+ \(not proof of persistence\)\. Check the result before retrying with this ID\.$/),
+      "Staged for pull: qitem-staged-1 waits on this host, awaiting laptop. It is not delivered until that host runs 'rig queue pull' " +
+        "and accepts it; 'rig queue staged' lists what is waiting.",
+    ]);
     expect(process.exitCode).toBeUndefined();
   });
 
@@ -410,14 +412,34 @@ describe("rig queue create answered with a staged row", () => {
       "For destination host 'laptop', replace <destination-daemon-url> with its registered daemon URL and run: " +
       "OPENRIG_URL='<destination-daemon-url>' rig queue show 'qitem-req-1' --full --json."],
   ])("the request-ID recovery hint, when this CLI's registry %s", async (_label, hostRegistryLoader, reconcile) => {
-    const { deps } = makeDeps({ post: (path) => (path === "/api/queue/create" ? { status: 202, data: { ...staged, qitemId: "qitem-req-1" } } : { status: 404, data: {} }) },
-      { hostRegistryLoader });
+    const { deps, calls } = makeDeps({
+      post: () => ({ status: 502, data: { error: "destination_unconfirmed", outcome: "indeterminate" } }),
+    }, { hostRegistryLoader });
 
     await rig(deps, ["create", "--id", "qitem-req-1", "--source", "orch@rig-a", "--destination", "dev@rig-b", "--host", "laptop", "--body", "do it", "--json"]);
 
-    const line = stderr.find((l) => l.startsWith("Queue create request ID: qitem-req-1"));
-    expect(line).toBe(`Queue create request ID: qitem-req-1 (not proof of persistence). ${reconcile} If retrying, repeat the same create with ` +
-      "--id 'qitem-req-1' and unchanged source, destination, body and options. A missing row does not rule out a pending commit; retrying without this ID creates new work.");
+    expect(JSON.parse(stdout.join("\n"))).toMatchObject({
+      qitemId: "qitem-req-1",
+      outcome: "indeterminate",
+      recovery: `${reconcile} The receiving daemon may not be able to match a retry to this create, so a retry may deliver it again: ` +
+        "check that host first, then retry with the same --id 'qitem-req-1' only if it isn't there. Keep the source, destination, body and options unchanged. " +
+        "A missing row does not rule out a pending commit; retrying without this ID creates new work.",
+    });
+    expect(calls.filter((call) => call.path === "/api/queue/create")).toHaveLength(1);
+    expect(process.exitCode).toBe(2);
+  });
+
+  it("shows recovery instructions for an unclassified server error and preserves its JSON", async () => {
+    const error = { error: "internal_error" };
+    const { deps, calls } = makeDeps({ post: () => ({ status: 500, data: error }) });
+
+    await rig(deps, ["create", "--id", "qitem-req-1", "--source", "orch@rig-a", "--destination", "dev@rig-b", "--body", "do it", "--json"]);
+
+    expect(stdout).toEqual([JSON.stringify(error)]);
+    expect(stderr.join("\n")).toContain("At the same endpoint and OPENRIG_HOME, run: rig queue show 'qitem-req-1' --full --json.");
+    expect(stderr.join("\n")).toContain("repeat the same create with --id 'qitem-req-1' and unchanged source, destination, body and options");
+    expect(calls.filter((call) => call.path === "/api/queue/create")).toHaveLength(1);
+    expect(process.exitCode).toBe(2);
   });
 });
 

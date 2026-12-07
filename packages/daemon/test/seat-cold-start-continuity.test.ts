@@ -39,6 +39,7 @@ import { QueueTransferStaging } from "../src/domain/queue-transfer-staging.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { readStandbyStop } from "../src/domain/seat-standby.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const RIG = "pi-continuity";
 const SEAT_SESSION = "dev-impl@pi-continuity";
@@ -90,8 +91,7 @@ describe("cold start continuity on the Pi path (#2829 slice 1)", () => {
   let deliveryGuard: SeatDeliveryGuard;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     eventBus = new EventBus(db);

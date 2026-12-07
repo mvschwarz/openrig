@@ -20,8 +20,6 @@ import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { describe, it, expect, vi } from "vitest";
 import Database from "better-sqlite3";
@@ -31,6 +29,7 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function fixture() {
   const db = new Database(":memory:");
@@ -259,7 +258,7 @@ describe("real adapter/transport guard boundaries with no external effects", () 
 });
 
 function queueFixture() {
-  const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id) VALUES ('a','rig','worker'),('b','rig','sibling');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test','%1'),('bb','b','sibling@test','%2');

@@ -67,8 +67,8 @@ interface RigQueueRow {
 // windowed read below and a database without that index give the same rows.
 const RIG_QUEUE_SQL = `SELECT destination_session, state, ts_updated, blocked_on
            FROM queue_items
-          WHERE destination_session LIKE ?
-            OR source_session LIKE ?
+          WHERE destination_session LIKE ? ESCAPE '\\'
+            OR source_session LIKE ? ESCAPE '\\'
           ORDER BY ts_updated DESC, rowid DESC LIMIT 100`;
 // The same rows one rowid window at a time, for readRowsCooperatively: each window's own latest 100, which together hold
 // the latest 100 overall. NOT INDEXED keeps each window on its rowid range: with idx_queue_items_ts_updated present, the
@@ -76,7 +76,7 @@ const RIG_QUEUE_SQL = `SELECT destination_session, state, ts_updated, blocked_on
 const RIG_QUEUE_WINDOW_SQL = `SELECT rowid AS rid, destination_session, state, ts_updated, blocked_on
            FROM queue_items NOT INDEXED
           WHERE queue_items.rowid > ? AND queue_items.rowid <= ?
-            AND (destination_session LIKE ? OR source_session LIKE ?)
+            AND (destination_session LIKE ? ESCAPE '\\' OR source_session LIKE ? ESCAPE '\\')
           ORDER BY ts_updated DESC, rowid DESC LIMIT 100`;
 
 /**
@@ -208,7 +208,7 @@ export class MissionControlFleetCliCapability {
     attentionReason: string | null;
     lastUpdate: string;
   }> {
-    const ownedSessions = await this.readRigQueueRows(`%@${rigName}`);
+    const ownedSessions = await this.readRigQueueRows(`%@${rigName.replace(/[\\%_]/g, "\\$&")}`);
 
     if (ownedSessions.length === 0) {
       return {

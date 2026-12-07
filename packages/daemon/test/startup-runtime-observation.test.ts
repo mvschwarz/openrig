@@ -82,7 +82,8 @@ describe("startup completion observes its runtime instead of inheriting cached i
 
     expect(result).toMatchObject({ ok: true, startupStatus: "ready",
       submission: { reasons: expect.arrayContaining([expect.stringContaining("Startup runtime observation is unavailable")]) } });
-    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "mismatch", reason: "tmux_unavailable" });
+    // An unreadable observation is unavailable, for Codex as for Claude: nothing observed contradicts the seat.
+    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
     expect(getLatestStartupFailedEvent(db, f.node.id, f.session.id)).toBeNull();
   });
 
@@ -104,7 +105,7 @@ describe("startup completion observes its runtime instead of inheriting cached i
         const result = await f.start(isRestore);
         expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
         expect(result.submission?.reasons).toEqual(expect.arrayContaining([expect.stringContaining("fixture observation unavailable")]));
-        expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: runtime === "codex" ? "mismatch" : "tmux_unavailable", reason: "tmux_unavailable" });
+        expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
         expect(getLatestStartupFailedEvent(db, f.node.id, f.session.id)).toBeNull();
         expect(db.prepare("SELECT seq FROM events WHERE type = 'node.startup_ready' AND node_id = ?").all(f.node.id)).toHaveLength(1);
       });
@@ -116,7 +117,7 @@ describe("startup completion observes its runtime instead of inheriting cached i
         expect(result).toMatchObject({ ok: true, startupStatus: "ready",
           submission: { reasons: expect.arrayContaining([expect.stringContaining("Startup runtime observation is unavailable")]) } });
         expect(f.store.getForNode(f.node.id)).toMatchObject({
-          verdict: runtime === "codex" ? "mismatch" : "tmux_unavailable", reason: "tmux_unavailable",
+          verdict: "tmux_unavailable", reason: "tmux_unavailable",
         });
         expect(getLatestStartupFailedEvent(db, f.node.id, f.session.id)).toBeNull();
       });

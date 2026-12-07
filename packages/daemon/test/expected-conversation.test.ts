@@ -5,10 +5,6 @@ import { Hono } from "hono";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
@@ -24,6 +20,7 @@ import { readProcessTable } from "../src/domain/process-table.js";
 import { sessionAdminRoutes } from "../src/routes/sessions.js";
 import { transportRoutes } from "../src/routes/transport.js";
 import { restoreProc, serveFakeProc } from "./helpers/fake-proc.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222";
 function lstart(d: Date): string {
@@ -36,7 +33,7 @@ const cleanup: Array<() => unknown> = [];
 afterEach(() => { restoreProc(); vi.restoreAllMocks(); syncBuiltinESMExports(); for (const close of cleanup.splice(0).reverse()) close(); });
 function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = false) {
   const root = mkdtempSync(join(tmpdir(), "expected-conversation-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const repo = new RigRepository(db), rig = repo.createRig("expected"), node = repo.addNode(rig.id, "team.worker", { runtime });
   const registry = new SessionRegistry(db), sessionName = "team-worker@expected";
   const session = registry.registerSession(node.id, sessionName); registry.updateStatus(session.id, "running");

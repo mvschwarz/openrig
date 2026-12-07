@@ -350,7 +350,9 @@ describe("rig stream CLI", () => {
       process.exitCode = undefined;
     };
 
-    await runWatch(vi.fn(async () => new Response(null, { status: 503 })));
+    const cancel = vi.fn();
+    await runWatch(vi.fn(async () => new Response(new ReadableStream({ cancel }), { status: 503 })));
+    expect(cancel).toHaveBeenCalledOnce();
     await runWatch(vi.fn(async () => new Response(null, { status: 200 })));
     await runWatch(vi.fn(async () => { throw new Error("socket closed"); }));
 

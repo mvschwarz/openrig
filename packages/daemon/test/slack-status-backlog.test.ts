@@ -9,13 +9,12 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, appendFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { buildSlackGatewayWire } from "../src/domain/gateway/slack/slack-subsystem.js";
 import { DeadLetterStore } from "../src/domain/gateway/slack/state-store.js";
 import { DEFAULT_CONFIG, saveConfig } from "../src/domain/gateway/slack/config.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 type WireStatus = Record<string, unknown> & { deadLetterBacklog?: number | null; deadLetterBacklogState?: string; deadLetterBacklogReason?: string };
 
@@ -24,7 +23,7 @@ describe("slack status: durable inbound dead-letter backlog", () => {
   let db: ReturnType<typeof createDb>;
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "slack-status-backlog-"));
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
   });
   afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
 

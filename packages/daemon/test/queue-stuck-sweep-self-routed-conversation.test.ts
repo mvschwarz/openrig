@@ -9,13 +9,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG, unclaimedBacklogTag } from "../src/domain/queue-stuck-sweep.js";
 import { selfRoutedConversationTeaching } from "../src/domain/gateway/destination-resolver.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SEAT = "dev-build@client3";
 const CONVERSATION = "desktop@client3";
@@ -36,8 +35,7 @@ describe("stuck sweep: a front-door conversation under the name its person gave 
   let typed: string[];
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     typed = [];
@@ -153,8 +151,7 @@ describe("stuck sweep: a front-door conversation under the name its person gave 
 
 describe("stuck sweep: a stopped seat that once named itself as a route", () => {
   it("is still a stopped seat: its waiting work keeps its recovery", async () => {
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     const bus = new EventBus(db);
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig', 'team')").run();
     for (const [node, session, status, stopped] of [["sender", "sender@team", "running", 0], ["worker", "worker@team", "exited", 1]] as const) {
@@ -192,8 +189,7 @@ describe("stuck sweep: a hosted member or an attached seat that once named itsel
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     const bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }),
       isHostedMember: (d) => d === HOSTED, hostedWake: () => null, hostedMembers: () => [] });

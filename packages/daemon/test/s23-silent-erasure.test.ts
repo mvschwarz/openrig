@@ -19,12 +19,10 @@ import type Database from "better-sqlite3";
 import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
 import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
 import type { RigSpec, RigSpecPodMember, RigServicesSpec, SessionSourceSpec } from "../src/domain/types.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { agentImagesRoutes } from "../src/routes/agent-images.js";
 import type { PodRigInstantiator } from "../src/domain/pod-rigspec-instantiator.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function rigWith(member: Partial<RigSpecPodMember> & { id: string }): RigSpec {
   return {
@@ -146,8 +144,7 @@ describe("OPR.0.5.6.23 member (b) — fork-ingress memberFragment forwards every
     tmp = mkdtempSync(join(tmpdir(), "s23-fork-"));
     specRoot = join(tmp, "specs");
     mkdirSync(specRoot, { recursive: true });
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
   });
 

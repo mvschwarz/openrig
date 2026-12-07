@@ -8,8 +8,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
@@ -21,6 +19,7 @@ import { makeEnsureStuckExceptionItem } from "../src/domain/workflow-exception-e
 import { WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS } from "../src/domain/workflow-deadline.js";
 import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG, findingDedupTag, BACKLOG_FOLDED_TAG } from "../src/domain/queue-stuck-sweep.js";
 import { recoveryId, recoveryTag } from "../src/domain/queue-recovery.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const spec = (orch: string) => `workflow:
   id: wf-fold
@@ -53,8 +52,7 @@ describe("workflow exception for a packet whose per-row finding was folded (#298
   let bus: EventBus;
   let seq = 0;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     bus = new EventBus(db);
     queue = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });

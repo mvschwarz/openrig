@@ -14,9 +14,6 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
@@ -27,6 +24,7 @@ import { resolveSlackHandle, validateHumanFragment } from "../src/domain/gateway
 import { WatchdogJobsRepository, PHASE_D_POLICIES } from "../src/domain/watchdog-jobs-repository.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
+import { cloneAllMigrationsTestDb, createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The engine is imported dynamically so each section carries its own RED
 // receipt ("engine module absent") instead of one collection-time failure.
@@ -287,8 +285,7 @@ describe("OPR.0.5.6.1 §3 — the gateway consults the engine before dispatch", 
   let home: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     ensureFinalColumns(db);
     bus = new EventBus(db);
     // Classify the park at write time against the same private human identity
@@ -420,8 +417,7 @@ describe("OPR.0.5.6.1 §4 — the C/D digest flush (v3: transport truth first, r
   let home: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     ensureFinalColumns(db);
     repo = new QueueRepository(db, new EventBus(db), {
       validateRig: () => true,
@@ -714,8 +710,7 @@ describe("OPR.0.5.6.1 §5 — the 30-minute away deferral on the watchdog substr
   let jobs: WatchdogJobsRepository;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     ensureFinalColumns(db);
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     jobs = new WatchdogJobsRepository(db);
@@ -778,8 +773,7 @@ describe("OPR.0.5.6.1 §6 — the operator rung dispatches through the engine", 
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     ensureFinalColumns(db);
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
   });
@@ -925,8 +919,7 @@ describe("OPR.0.5.6.1 §8 — the production composition is live (R2 B-1/B-2/B-3
   let home: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     ensureFinalColumns(db);
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     home = mkdtempSync(join(tmpdir(), "s01-prod-"));

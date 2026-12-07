@@ -17,8 +17,14 @@
 // current head, the matrix holds one placeholder entry whose check name is not a required context. A manual run tests
 // the suites under names that aren't required either, so only an approval of the current head reports the required ones.
 //
-// Eligible reviews queue by PR and head without replacing pending runs. The live planner discards stale events,
-// reuses a completed pair of real suites, and cancels only older review runs for this PR's obsolete heads.
+// Every review run queues by PR and head without replacing pending runs. The live planner discards stale events and
+// cancels only older review runs for this PR's obsolete heads.
+//
+// GitHub's required checks read only the latest check suite of each workflow on a commit, and every workflow run has its
+// own suite. So any later run of this workflow on a head (a comment review, requested changes, a repeat approval) would
+// erase the required pair an approval run passed if it reported only the placeholder. Such a run therefore tests the head
+// itself whenever a maintainer's approval of that head stands, read live as a pull_request run reads it, and never reuses
+// an earlier run's pass; with no such approval there is no required result for its placeholder to replace.
 
 import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
 
@@ -97,10 +103,14 @@ export function reviewRunWindow(reviews, approved) {
 // Kept in this workflow's planner: GitHub's native per-head queue owns ordering, not another scheduler.
 export async function reconcileMacosPackageTests(eventName, event, runId, api, log = console.log) {
   let plan = planMacosPackageTests(eventName, event);
-  const pullRequestRun = eventName === "pull_request" && PULL_REQUEST_ACTIONS.has(event?.action)
-    && SHA.test(String(event?.pull_request?.head?.sha ?? "")) && Number.isSafeInteger(event?.pull_request?.number);
-  // Comments, non-counting approvals, other pull request activity and manual runs make no API calls.
-  if (!plan.eligible && !pullRequestRun) return plan;
+  const prShape = SHA.test(String(event?.pull_request?.head?.sha ?? "")) && Number.isSafeInteger(event?.pull_request?.number);
+  const pullRequestRun = eventName === "pull_request" && PULL_REQUEST_ACTIONS.has(event?.action) && prShape;
+  // Any other submitted review (a comment, requested changes, a non-counting or stale approval) reads the head's
+  // approvals live, as a pull_request run does: its run is the workflow's newest on the head.
+  const reviewRun = eventName === "pull_request_review" && event?.action === "submitted" && !plan.eligible && prShape;
+  const readsApprovals = pullRequestRun || reviewRun;
+  // Other pull request activity and manual runs make no API calls.
+  if (!plan.eligible && !readsApprovals) return plan;
   const head = plan.eligible ? plan.head : event.pull_request.head.sha;
   const number = event.pull_request.number;
   const current = await api(`/actions/runs/${runId}`);
@@ -132,7 +142,7 @@ export async function reconcileMacosPackageTests(eventName, event, runId, api, l
   }
   const runsOf = async query => (await Promise.all(RUN_EVENTS.map(runEvent =>
     list(`/actions/workflows/${current.workflow_id}/runs?event=${runEvent}&${query}`, "workflow_runs")))).flat();
-  if (pullRequestRun) {
+  if (readsApprovals) {
     const reviews = await list(`/pulls/${number}/reviews`);
     const approvals = approvalsOfHead(reviews, head);
     if (!approvals.length) return placeholder(`no maintainer approval of ${head} is on record; approve the head, then approve or re-run this run`);
@@ -218,24 +228,8 @@ export async function reconcileMacosPackageTests(eventName, event, runId, api, l
       }
     }
   }
-  // Native queue:max keeps repeat approvals waiting behind the useful run. Only its actual two passing jobs permit
-  // a repeat to use a non-required placeholder. Explicit retries still execute both suites on the current head.
-  if (Number(current.run_attempt) === 1) {
-    const completed = (await runsOf(`status=completed&head_sha=${plan.head}`))
-      .filter(run => isThisPR(run) && run.head_sha === plan.head && run.id !== current.id);
-    // A later failed attempt must not be hidden by an earlier pass. Unknown ordering means run the suites again.
-    if (completed.every(run => Number.isFinite(Date.parse(run.updated_at)))) {
-      completed.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || b.id - a.id);
-      for (const run of completed) {
-        const jobs = await list(`/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?filter=latest`, "jobs");
-        if (!jobs.some(job => MACOS_ENTRIES.some(entry => entry.check === job.name))) continue;
-        if (run.conclusion === "success" && MACOS_ENTRIES.every(entry => jobs.some(job => job.name === entry.check && job.status === "completed" && job.conclusion === "success"))) {
-          return placeholder(`both required macOS suites already passed on this head in run ${run.id}, attempt ${run.run_attempt}`);
-        }
-        break; // The latest real suite run failed, was canceled, or was incomplete: this approval must cover it.
-      }
-    }
-  }
+  // No pass is reused: this run's suite is now the head's latest, so a placeholder here would erase an earlier pass.
+  // Native queue:max keeps it waiting behind the run before it on this head.
   if (!isCurrent(await live())) return placeholder("the PR head moved before its suites were admitted");
   return plan;
 }
@@ -256,13 +250,14 @@ if (process.argv[1] && existsSync(process.argv[1]) && import.meta.filename === r
   const event = process.env.GITHUB_EVENT_PATH ? JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")) : {};
   const initial = planMacosPackageTests(eventName, event);
   let plan = initial;
-  if (initial.eligible || eventName === "pull_request") {
+  if (initial.eligible || eventName === "pull_request" || eventName === "pull_request_review") {
     try {
       plan = await reconcileMacosPackageTests(eventName, event, process.env.GITHUB_RUN_ID,
         githubApi(process.env.GITHUB_REPOSITORY, process.env.GITHUB_TOKEN, process.env.GITHUB_API_URL));
     } catch (error) {
       // For an approval event, reconciliation saves runner time, so a failed read must not remove its suite coverage.
-      // A pull_request run tests only on an approval it read, so a failed read leaves the head untested.
+      // A pull_request run, or any other review's run, tests only on an approval it read, so a failed read leaves the head
+      // untested: a maintainer's next approval of the head runs the suites again.
       console.warn(`::warning::macOS reconciliation stopped; ${initial.eligible ? "using the plain suite plan"
         : "no approval was read, so the required suites don't run"}: ${error.message}`);
     }

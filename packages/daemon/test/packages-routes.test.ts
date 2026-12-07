@@ -4,10 +4,9 @@ import path from "node:path";
 import os from "node:os";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { createTestApp } from "./helpers/test-app.js";
 import type { PersistedEvent } from "../src/domain/types.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 const VALID_MANIFEST_YAML = `
@@ -82,8 +81,7 @@ describe("Package API routes", () => {
   let targetDir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
 
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pkg-routes-"));
     pkgDir = path.join(tmpDir, "pkg");
@@ -1253,8 +1251,7 @@ describe("AgentSpec validation route", () => {
   let app: ReturnType<typeof createTestApp>["app"];
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const setup = createTestApp(db);
     app = setup.app;
   });

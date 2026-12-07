@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { createDaemon } from "../src/startup.js";
 import type { CmuxTransportFactory } from "../src/adapters/cmux.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // S10 (OPR.0.5.5.10) proof item 1 — ACTIVATION, RED-FIRST. The M1 gateway components shipped
 // with no boot-time caller (GATEWAY-M1-RECONCILIATION item 3: landed-not-activated). Under the
@@ -96,8 +97,7 @@ describe("S10 gateway subsystem activation (RED at tip: no boot-time subsystem c
     const { writeFileSync } = await import("node:fs");
 
     const home = mkdtempSync(join(tmpdir(), "s10-relay-only-"));
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const secretsFile = join(home, "relay.env");
     writeFileSync(
       secretsFile,

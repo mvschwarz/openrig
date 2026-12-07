@@ -11,6 +11,7 @@ import Database from "better-sqlite3";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { SliceDetailProjector } from "../src/domain/slices/slice-detail-projector.js";
@@ -996,6 +997,78 @@ describe("one item across push and pull: identity is the sending daemon and its 
       expect(json.advisories?.map((a) => a.code)).toContain(code);
       return json.qitemId;
     };
+
+    function beforeNextCreate(change: () => Promise<void>): void {
+      const create = QueueRepository.prototype.create;
+      vi.spyOn(laptop.repo, "create").mockImplementationOnce(async (...args) => {
+        // The route has chosen an ID. Commit the competing request before this write starts its transaction.
+        await change();
+        setSelfHostId("host-laptop");
+        return create.apply(laptop.repo, args);
+      });
+    }
+
+    it("rechecks a push decision if another sender takes the ID before the write", async () => {
+      const id = "qitem-push-decision-once";
+      beforeNextCreate(async () => {
+        const other = await push(id, { body: "competing work" }, "host-elsewhere");
+        expect(other.status).toBe(201);
+        expect(await other.json()).toMatchObject({ qitemId: id });
+      });
+
+      const localId = await arrivedBeside(await push(id), id, "qitem_id_reassigned");
+      expect(laptop.repo.getById(id)).toMatchObject({ body: "competing work" });
+      expect(laptop.repo.getById(localId)).toMatchObject({ body: BASE.body });
+      expect(rows()).toBe(2);
+      expect(laptop.db.prepare("SELECT local_qitem_id, remote_qitem_id, sender_host_id FROM queue_pull_receipts").all())
+        .toEqual([{ local_qitem_id: localId, remote_qitem_id: id, sender_host_id: "host-sender" }]);
+    });
+
+    it("refuses a second push decision change without a partial write", async () => {
+      const id = "qitem-push-decision-twice";
+      const snapshot = () => ({
+        rows: laptop.db.prepare("SELECT * FROM queue_items ORDER BY qitem_id").all(),
+        origins: laptop.db.prepare("SELECT * FROM queue_item_origins ORDER BY qitem_id").all(),
+        receipts: laptop.db.prepare("SELECT * FROM queue_pull_receipts ORDER BY local_qitem_id").all(),
+        transitions: laptop.db.prepare("SELECT * FROM queue_transitions ORDER BY transition_id").all(),
+        outbox: laptop.db.prepare("SELECT * FROM outbox_entries ORDER BY outbox_id").all(),
+        events: laptop.db.prepare("SELECT * FROM events ORDER BY seq").all(),
+      });
+      type Snapshot = ReturnType<typeof snapshot>;
+      let firstAttempt: { before: Snapshot; after: Snapshot } | undefined;
+      let committed: Snapshot | undefined;
+      laptop.repo.attachOutbox(new OutboxHandler(laptop.db));
+      beforeNextCreate(async () => {
+        const other = await push(id, { body: "competing work" }, "host-elsewhere");
+        expect(other.status).toBe(201);
+        const beforeFirstAttempt = snapshot();
+        beforeNextCreate(async () => {
+          firstAttempt = { before: beforeFirstAttempt, after: snapshot() };
+          const accepted = await acceptFrom("dell", id, { ...PUSHED, qitemId: id, nudge: true }, "host-sender");
+          expect(accepted.status).toBe(200);
+          expect(await outcome(accepted)).toMatchObject({ outcome: "accepted" });
+          committed = snapshot();
+        });
+      });
+
+      const refused = await push(id, { nudge: true });
+      expect(refused.status).toBe(409);
+      expect(refused.headers.get("X-OpenRig-Queue-Created")).toBeNull();
+      expect(await refused.json()).toMatchObject({ error: "qitem_id_held", message: expect.stringContaining("changed hands") });
+      expect(firstAttempt).toBeDefined();
+      expect(firstAttempt?.after).toEqual(firstAttempt?.before);
+      expect(committed).toMatchObject({
+        rows: expect.arrayContaining([expect.objectContaining({ qitem_id: id })]),
+        receipts: [expect.objectContaining({ remote_qitem_id: id, sender_host_id: "host-sender" })],
+      });
+      const { events, ...saved } = snapshot();
+      expect({ ...saved, events: events.slice(0, -1) }).toEqual(committed);
+      expect(events.at(-1)).toMatchObject({
+        type: "queue.create_refused",
+        payload: expect.stringContaining('"reason":"qitem_id_held"'),
+      });
+    });
+
     it.each([
       ["with equal content", {}],
       ["with other endpoints", { destinationSession: "qa@rig-b" }],

@@ -12,14 +12,14 @@ In your project folder, add OpenRig's `rigs` skill to the agent you use:
 
 ```sh
 # Claude Code
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.28/skills/rigs --skill rigs --agent claude-code
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs --skill rigs --agent claude-code
 # Codex
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.28/skills/rigs --skill rigs --agent codex
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.28/skills/rigs --skill rigs --agent pi
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.28` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.30` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
@@ -120,10 +120,13 @@ changing the setup choice does not replace them. An `OPENRIG_PROVIDER_SELECTED` 
 takes precedence over the saved choice.
 
 **What starting OpenRig changes, for the coding agents you use** (paths are the usual defaults):
-- **For Codex:** hooks and trust in `~/.codex/config.toml`, when OpenRig or a Codex agent starts.
-- **For Claude Code:** workspace trust in `~/.claude.json`, and activity hooks in the project's
-  `.claude/settings.local.json`, plus a status line unless you already have your own. `rig down` takes the hooks and
-  status line back out once no Claude seat uses that directory.
+- **For Codex:** trust in `~/.codex/config.toml`, and hooks there too, or in `~/.codex/hooks.json` when that file exists
+  and your own hooks aren't only in `config.toml`, when OpenRig or a Codex agent starts.
+- **For Claude Code:** workspace trust in `~/.claude.json`, plus activity hooks and context collection in each managed
+  launch's own settings, not your project's files; your own status line takes precedence. A Claude session that's
+  already running and joins a team inside tmux (with `rig attach --self`, for example) gets OpenRig's status line in
+  the project's `.claude/settings.local.json` instead, unless that file already sets your own. `rig down` takes
+  OpenRig's entries back out of that file once no Claude seat uses that directory.
 - **For both:** small discovery skills in `~/.claude/skills` and `~/.agents/skills`.
 - **Kernel access:** by default the kernel gets broader permissions than a project team gets by default. On Codex
   that's full access with no approval prompts. On Claude Code, its file tools, web fetches and operational commands,

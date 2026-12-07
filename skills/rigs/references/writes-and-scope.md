@@ -8,11 +8,13 @@ Tell the person what you're about to run and why before you run it. Don't instal
 machine without a yes, and don't start a team, including `rig up`, without their yes to what it will start; a yes they
 already gave for that same launch counts, so don't ask twice. Starting OpenRig and a team writes files: Codex hooks and settings in
 `~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
-`~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, activity hooks in
-`.claude/settings.local.json` and a status line there unless the project already has its own, plus the team's skills
-and plugins; for Codex seats, the shared Codex config changes below. Unless a permission policy, a per-seat choice or
-(for Codex) a named profile applies, the kernel's own
-seats run with an operational default: Codex with `-s danger-full-access -a never`, and Claude Code with its file
+`~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, plus the team's skills
+and plugins; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
+activity hooks and OpenRig's status line in its own launch settings, not the repository, and a status line the person
+already has takes precedence; a Claude session that's already running and joins inside tmux gets OpenRig's status
+line in `.claude/settings.local.json` unless that file already sets another one. Unless a permission policy, a
+per-seat choice or (for Codex) a named profile applies, the kernel's own seats run with an operational default:
+Codex with `-s danger-full-access -a never`, and Claude Code with its file
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
 before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)).
 
@@ -38,6 +40,27 @@ park included) says what it actually changed there: tell them; a handover's repl
 No such line isn't evidence that nothing changed: the record is held in the running daemon until the first queue write
 from a conversation takes it (a task it creates, or any update, a note or park included), and a daemon restart before
 then loses it.
+
+**When you are Codex, name the optional openrig plugin in that same message.** It's a separate choice, not one of the
+team's writes. Say:
+- what it adds: the team's questions and its result come into this conversation. With a Codex whose `codex queue` has
+  `--resume` (0.171.0 does), they come in by themselves; an older Codex, such as 0.162.1, still holds them until
+  their next message here, so offer the upgrade with it. Without the plugin, nothing wakes you between turns, so a
+  question the team sends while they're away waits until they next write;
+- what it writes, in the same file: the `openrig-app` marketplace and the `openrig@openrig-app` entry (`enabled = true`),
+  plus a copy of the plugin under `plugins/cache` in that Codex home. When Codex next starts this conversation, it asks
+  them to trust the plugin's two hooks. It isn't the team's `openrig-core@openrig`;
+- that it works here only after one more step: they exit Codex and resume this same conversation
+  ([install-and-plugin.md](install-and-plugin.md)).
+
+Ask it as its own question after what the launch asks, for example "Separately: do you also want the openrig plugin for
+this conversation?" A yes to the launch, to the team's writes or to `openrig-core` isn't a yes to it. A reply that
+clearly answers it ("yes to both", "and the plugin too") counts, with no second confirmation. A bare "yes", or one that
+answers only the launch, doesn't: go on with the launch they approved, and ask about the plugin once more, alone, in
+your next message. Keep a no or a condition as they said it. If the config already has `[plugins."openrig@openrig-app"]`
+with `enabled = false`, it's off by their own choice: say so, and don't run the install unless they now ask for it.
+Before you run it then, say that `codex plugin add` turns that entry back on. Never add it without their answer, on a team or headless launch included. This placement is for Codex only:
+in Claude Code, the offer stays at its point in SKILL.md step 2.
 
 **Asked first, or kept inside: two different answers.** "Ask before you touch anything outside my project" is an
 approval rule: ask for each write outside it, the user-prefix install included ([install-and-plugin.md](install-and-plugin.md)),
@@ -75,7 +98,8 @@ again. Write only the settings their purpose needs.
 
 **The optional conversation plugin after a setup they limited:** a limited setup they approved (a Codex config diff with
 no plugin or hook entries, say) is neither a yes to the optional openrig plugin for this conversation nor a no to hearing
-about it. At the offer's point (SKILL.md step 2), make it once, as its own choice, and say:
+about it. At the offer's point (in Codex, with the writes you name before Codex seats start, above; otherwise SKILL.md
+step 2), make it once, as its own choice, and say:
 - when the team's questions reach them without it: while your wait runs, or when you read the queue in a turn. In Codex
   nothing wakes you between turns, so a question the team sends while they're away waits until they next write;
 - what it would write, in the actual file. In Codex, `CODEX_HOME/config.toml` (default `~/.codex/config.toml`) gains the

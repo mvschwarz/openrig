@@ -1,7 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
@@ -12,11 +9,11 @@ import { diagnoseSeatParked } from "../src/domain/parked-query.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor } from "../src/domain/policies/parked-owner-consumer.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const seat = "worker@team";
 function fixture(delivery = false) {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   const send = vi.fn().mockResolvedValue({ ok: true, verified: true });
   if (delivery) { repo.attachTransport({ send }); repo.attachOutbox(new OutboxHandler(db)); }

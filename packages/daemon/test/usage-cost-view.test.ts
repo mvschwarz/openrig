@@ -19,6 +19,7 @@ import { UsageSamplesStore } from "../src/domain/usage-samples-store.js";
 import { computeCostView, CODEX_NO_COST_NOTE, queryUsageSeries } from "../src/domain/usage-series.js";
 import { telemetryRoutes } from "../src/routes/telemetry.js";
 import type { ReadinessResult } from "../src/domain/runtime-adapter.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -172,8 +173,7 @@ describe("computeCostView", () => {
 
 describe("the poll tick carries the estimate into the series", () => {
   it("a Claude sidecar's cost lands on the context row with its native session", async () => {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const rig = new RigRepository(db).createRig("t-rig");
     const node = new RigRepository(db).addNode(rig.id, "dev.qa", { runtime: "claude-code" });
     const session = new SessionRegistry(db).registerSession(node.id, "dev-qa@t-rig");

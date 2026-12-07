@@ -5,9 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { stringify as stringifyYaml } from "yaml";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -22,10 +20,7 @@ import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { makeSeatPoolPolicy, seatPoolRoom } from "../src/domain/policies/seat-pool.js";
 import { reconcileSeatPoolNode, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
-import {
-  makeSeatPoolExecutor, readSeatPoolAgents, seatPoolQueueEffects,
-  type SeatPoolAddDeps, type SeatPoolExecutor, type SeatPoolExecutorDeps, type SeatPoolSeatStop,
-} from "../src/domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, readSeatPoolAgents, seatPoolQueueEffects, type SeatPoolAddDeps, type SeatPoolExecutor, type SeatPoolExecutorDeps, type SeatPoolSeatStop } from "../src/domain/seat-pool-executor.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
@@ -38,6 +33,7 @@ import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #3395 (Piece 1): the seat pool's add while `max` drops, and an add across a daemon restart. Just before the issue the
 // cycle re-checks the block, the job, the holds and the surplus, and cancels a reservation they reach; an add with a node
@@ -61,8 +57,7 @@ function deferred<T = void>() {
 }
 
 function fullDb(): Database.Database {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   return db;
 }
 

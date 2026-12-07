@@ -4,8 +4,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { buildSlackGatewayWire, makeHumanReplyResolver } from "../src/domain/gateway/slack/slack-subsystem.js";
@@ -14,6 +12,7 @@ import { MissionControlActionLog } from "../src/domain/mission-control/mission-c
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { DEFAULT_CONFIG, saveConfig } from "../src/domain/gateway/slack/config.js";
 import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const human = "person@external";
 const registry = { ok: true as const, entities: [{ entityId: "person", class: "human" as const,
@@ -75,7 +74,7 @@ describe("posted asks follow settlement outside Slack", () => {
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "slack-settled-"));
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { loadHumanRegistry: () => registry });
     const secrets = join(home, "fake.env");

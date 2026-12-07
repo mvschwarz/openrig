@@ -1,7 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -18,18 +16,14 @@ import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { makeSeatPoolPolicy, seatPoolRoom, type SeatPoolAgentFacts } from "../src/domain/policies/seat-pool.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { reconcileSeatPoolNode } from "../src/domain/seat-pool-registration.js";
-import {
-  makeSeatPoolExecutor,
-  seatPoolQueueEffects,
-  type SeatPoolExecutorDeps,
-  type SeatPoolSeatStop,
-} from "../src/domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, seatPoolQueueEffects, type SeatPoolExecutorDeps, type SeatPoolSeatStop } from "../src/domain/seat-pool-executor.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #3395 (Piece 1): the seat pool drains a free agent idle past `idle_grace_s`. Under the agent's lifecycle lease it
 // reads the agent again, captures an `auto-rehydrate` snapshot while the agent still runs, and stops it with the
@@ -58,8 +52,7 @@ type Model = { rigId: string; nodeId: string; logicalId: string; podId: string; 
 type Agent = { nodeId: string; session: string };
 
 function drainWorld() {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const bus = new EventBus(db);
   const rigRepo = new RigRepository(db);
   const podRepo = new PodRepository(db);

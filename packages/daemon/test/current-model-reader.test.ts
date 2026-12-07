@@ -258,6 +258,18 @@ it("serves the same observation through the actual inventory route with configur
   expect(node).toHaveProperty("hostSelfId");
 });
 
+it("skips the model observation on ?model=false, for a reader that discards it (CodeRabbit on #4394)", async () => {
+  const f = fixture(); const observe = vi.spyOn(f.reader, "observeInventory");
+  const { app } = createTestApp(f.db, { appDeps: { currentModelReader: f.reader } });
+  const response = await app.request(`/api/rigs/${f.rig.id}/nodes?model=false`);
+  expect(response.status).toBe(200);
+  const [node] = await response.json();
+  expect(observe).not.toHaveBeenCalled();
+  expect(node.modelObservation).toMatchObject({ status: "unknown", reason: "not-requested" });
+  expect(node.model).toBe("configured-model");
+  expect(node).toHaveProperty("hostSelfId");
+});
+
 it("reads an OMP RPC response only from the verified OMP runner and its own file", async () => {
   const f = fixture("omp");
   expect(await f.reader.observeInventory([f.input])).toMatchObject([{ model: "example/response-model", source: "omp-assistant-response" }]);

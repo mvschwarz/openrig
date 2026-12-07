@@ -380,6 +380,13 @@ stopped/unbound/external seats become `absent`.
 Repeated bulk opens through the tmux fallback create another viewer session per
 non-empty rig. That path does not confirm or reuse an earlier viewer's current plan.
 
+A bulk Herdr open waits up to 240 seconds for the daemon. With no answer by then, its result is
+unconfirmed: with `--json`, `--provider herdr` reports `bulk_open_outcome_unknown`, and an open through
+`--window`, or one naming no provider, reports `terminal_window_failed` with the same message. The
+daemon may still be opening views. Look at
+the existing Herdr views before retrying, because a retry reuses only a view confirmed live, so a rig
+still opening can get another workspace.
+
 Bulk open uses each rig's ID. Names are display text. The views response keeps
 its existing name list and adds `rigIdentities` for clients that need stable IDs.
 The bulk tmux window client requires that identity list. Individual named views

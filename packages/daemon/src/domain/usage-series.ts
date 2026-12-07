@@ -206,12 +206,12 @@ export function computeTopBurn(db: Database, q: TopBurnQuery): TopBurnResult {
       }
       previousByHistory.set(history, cur);
     }
-    if (pairs === 0) {
+    const spanHours = hoursBetween(ctx[0]!.capturedAt, ctx[ctx.length - 1]!.capturedAt);
+    if (pairs === 0 || !(spanHours > 0)) {
       unknown.push({ seatSession: seat, reason: "insufficient_samples" });
       continue;
     }
-    const spanHours = hoursBetween(ctx[0]!.capturedAt, ctx[ctx.length - 1]!.capturedAt);
-    const tokensPerHour = spanHours > 0 ? tokensDelta / spanHours : 0;
+    const tokensPerHour = tokensDelta / spanHours;
 
     const windows: WindowVelocity[] = [];
     const providerRows = readUsageSeries(db, { seatSession: seat, lane: "provider_window", sinceIso, untilIso }, true);

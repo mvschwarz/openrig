@@ -4,9 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RunnerCore, writePiRunnerSidecar } from "../src/adapters/pi-runner.js";
 import { parsePiRunnerState } from "../src/adapters/pi-runner-protocol.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { PiCompactionService } from "../src/domain/pi-compaction-service.js";
@@ -14,6 +11,7 @@ import { PiCompactionRequestStore } from "../src/domain/pi-compaction-request-st
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { piCompactionTerminal } from "./helpers/pi-compaction-terminal.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 afterEach(() => vi.useRealTimers());
 
@@ -73,8 +71,7 @@ describe("Pi runner -> requested compaction status", () => {
       vi.setSystemTime(new Date("2026-11-11T12:00:00Z"));
       const dir = mkdtempSync(join(tmpdir(), "pi-compaction-seam-"));
       const sidecar = join(dir, "runner-state.json");
-      const db = createDb();
-      migrate(db, ALL_MIGRATIONS);
+      const db = createAllMigrationsTestDb();
       const rigs = new RigRepository(db);
       const rig = rigs.createRig("seam");
       const node = rigs.addNode(rig.id, "builder", { runtime: "pi" });

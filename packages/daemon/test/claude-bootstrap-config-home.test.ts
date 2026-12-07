@@ -186,7 +186,7 @@ describe.skipIf(process.platform === "win32")("Claude managed bootstrap selects 
       updateStartupStatus: (_id: string, state: string) => statuses.push(state),
       getSessionsForRig: () => [{ id: "session", nodeId: "node", status: "running" }],
       getBindingForNode: () => f.binding, updateBinding: () => f.binding,
-      updateResumeToken: () => {} } as unknown as SessionRegistry;
+      updateResumeToken: () => {}, setContinuity: () => {}, setRecap: () => {} } as unknown as SessionRegistry;
     const eventBus = { db: f.db, emit: () => {} } as unknown as EventBus;
     f.adapter.checkReady = async () => ({ ready: true });
     f.tmux.listPanes = async () => [{ id: "%1", index: 0, cwd: f.cwd, width: 80, height: 24, active: true }];

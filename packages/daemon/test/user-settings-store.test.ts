@@ -279,9 +279,10 @@ describe("SettingsStore (User Settings v0)", () => {
       "stream.intake",
       "retention.batch_size",
       "queue.pickup_stall_threshold_minutes",
-      // S02 — standing-stuck-sweep cadence + unclaimed-obligation age.
+      // S02 — standing-stuck-sweep cadence + unclaimed-obligation age + pass row cap.
       "queue.stuck_sweep_interval_seconds",
       "queue.stuck_sweep_unclaimed_age_minutes",
+      "queue.stuck_sweep_max_rows_per_pass",
       // S01 — wake-or-escalate ladder knobs.
       "queue.wake_retry_interval_seconds",
       "queue.wake_retry_cap",
@@ -518,6 +519,12 @@ describe("SettingsStore (User Settings v0)", () => {
           .toThrow(/positive integer/i);
       }
     }
+    for (const raw of ["3junk", "60.5", "-1"]) {
+      expect(() => store.set("queue.stuck_sweep_max_rows_per_pass", raw), `queue.stuck_sweep_max_rows_per_pass must reject ${raw}`)
+        .toThrow(/non-negative integer/i);
+    }
+    expect(() => store.set("queue.stuck_sweep_max_rows_per_pass", "0")).not.toThrow();
+    expect(store.resolveOne("queue.stuck_sweep_max_rows_per_pass")).toMatchObject({ value: 0, source: "file" });
   });
 
   it("W2c idle-gate-qitem cadence resolves env over file", () => {

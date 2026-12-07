@@ -52,6 +52,13 @@ export function neverStarted(db: Database.Database, nodeId: string): boolean {
   return !db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND status NOT IN ('superseded', 'exited') LIMIT 1").get(nodeId);
 }
 
+/** Whether one of the seat's sessions ever reached a ready startup (migration 207's record, kept whatever the session
+ *  reads now). A database without that record reads true, so a caller keeps its path for a seat that started. */
+export function seatEverStarted(db: Database.Database, nodeId: string): boolean {
+  if (!tableExists(db, "seats_started")) return true;
+  return !!db.prepare("SELECT 1 FROM seats_started WHERE node_id = ?").get(nodeId);
+}
+
 /** Record the stop for a seat that has never started, under the caller's lifecycle lease. A stop already recorded is
  *  kept as it was. Null when this database has no place for it. */
 export function recordStopBeforeStart(db: Database.Database, nodeId: string, reason: string, operator: string | null):

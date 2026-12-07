@@ -16,10 +16,8 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createTestApp } from "./helpers/test-app.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const RIG_NAME = "drift-export-rig";
 
@@ -29,8 +27,7 @@ describe("bundle create — refuses a spec that disagrees with the live rig", ()
   let tmpDir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-drift-refusal-"));
     app = createTestApp(db).app;
   });

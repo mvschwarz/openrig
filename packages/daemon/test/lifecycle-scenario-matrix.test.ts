@@ -931,7 +931,8 @@ describe("Lifecycle reboot/recovery scenario matrix (Tier 1)", () => {
       const result = await ctx.orchestrator.reconcileNodeRuntimeTruth(ctx.rig.id, ctx.nodeId);
       expect(result.ok).toBe(false);
       if (!result.ok) expect(result.code).toBe("process_lineage_mismatch");
-      expect(ctx.db.prepare("SELECT verdict FROM seat_identity_verdicts WHERE node_id = ?").get(ctx.nodeId)).toEqual({ verdict: "mismatch" });
+      // A shell with no native child is missing proof, not another process: unconfirmed, and the upgrade is still refused.
+      expect(ctx.db.prepare("SELECT verdict FROM seat_identity_verdicts WHERE node_id = ?").get(ctx.nodeId)).toEqual({ verdict: "unconfirmed" });
       expect(ctx.db.prepare("SELECT payload FROM events WHERE type = 'restore.completed'").all()).toEqual(original);
       expect(ctx.db.prepare("SELECT * FROM events WHERE type = 'restore.outcome_reconciled'").all()).toEqual([]);
       ctx.db.close();

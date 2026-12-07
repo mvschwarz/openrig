@@ -2,17 +2,16 @@
 // watchdog job, so a stuck-sweep pass filing N findings re-read every wait N times. Same waits, same wakes.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("a queue event refreshes only the waits blocked on its row", () => {
   let db: Database.Database, queue: QueueRepository, jobs: WatchdogJobsRepository, stop: () => void;
   beforeEach(() => {
-    db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     queue.attachOutbox(new OutboxHandler(db));
     jobs = new WatchdogJobsRepository(db); queue.attachWatchdogJobsRepository(jobs);

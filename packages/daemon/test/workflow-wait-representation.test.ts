@@ -3,15 +3,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { parseWatchdogSpec } from "../src/domain/watchdog-policy-engine.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const AUTHORED_WAIT_SPEC = readFileSync(
   new URL("./fixtures/workflow-authored-wait.yaml", import.meta.url),
@@ -30,8 +28,7 @@ describe("workflow authored waiting re-presentation", () => {
   let specPath: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const bus = new EventBus(db);
     db.prepare(`INSERT INTO rigs (id, name) VALUES ('r-1', 'rig')`).run();
     queueRepo = new QueueRepository(db, bus, { validateRig: () => true });

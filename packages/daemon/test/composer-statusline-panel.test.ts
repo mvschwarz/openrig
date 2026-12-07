@@ -1,15 +1,13 @@
 import { readFileSync } from "node:fs";
-import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport, classifyPaneActivity, inspectComposerInput } from "../src/domain/session-transport.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #2700: Claude draws two things outside its input box that the draft-aware guard did not recognize, so every idle read
 // was unknown and each wake was held as draft_input_unknown:
@@ -270,8 +268,7 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 
 /** The draft-aware delivery path for one Claude seat whose composer reads come from `snapshot(body)`. */
 function delivery(snapshot: (body: string) => ComposerSnapshot) {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','claude-code');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test','%1');

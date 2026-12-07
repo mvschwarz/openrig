@@ -5,8 +5,6 @@ import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createTestApp } from "./helpers/test-app.js";
 import { PodBundleSourceResolver, materializePodBundle } from "../src/domain/bundle-source-resolver.js";
 import { resolveAgentRef } from "../src/domain/agent-resolver.js";
@@ -24,6 +22,7 @@ import { PiRuntimeAdapter } from "../src/adapters/pi-runtime-adapter.js";
 import { piSeatPaths } from "../src/adapters/pi-runner-protocol.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const skill = (id: string) => `---\nname: ${id}\ndescription: A portable test skill\n---\n\nRead references/example.md and run scripts/helper.sh.\n`;
 const rigYaml = `version: "0.2"
@@ -62,8 +61,7 @@ describe("bundle-local skills", () => {
   let app: ReturnType<typeof createTestApp>["app"];
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-local-skills-"));
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     app = createTestApp(db).app;
   });
   afterEach(() => { db.close(); fs.rmSync(root, { recursive: true, force: true }); });

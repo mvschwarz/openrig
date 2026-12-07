@@ -6,15 +6,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { addHumanFragment } from "../src/domain/gateway/human-registry.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("Steering resolves a registered person's park without changing its owner", () => {
   let db: Database.Database;
@@ -33,8 +31,7 @@ describe("Steering resolves a registered person's park without changing its owne
         prefs: { deliveryClass: "D" },
       }, home)).toMatchObject({ ok: true });
     }
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const bus = new EventBus(db);
     nudges = [];
     repo = new QueueRepository(db, bus, { validateRig: () => true, transport: {

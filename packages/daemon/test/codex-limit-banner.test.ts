@@ -189,6 +189,172 @@ describe("detectCodexLimitBanner", () => {
     expect(detectCodexLimitBanner(pane)).toMatchObject({ resetText: "4:14 AM" });
   });
 
+  it("matches a 3-line wrapped banner whose reset date breaks across lines 2 and 3", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Visit https://chatgpt.com/",
+      "settings/usage to purchase more credits or try again at Dec",
+      "10th, 2026 9:14 AM.",
+      "",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+  });
+
+  it("matches a wrapped banner where 'try again' and 'at ...' split across a newline", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Visit",
+      "https://chatgpt.com/settings/usage to purchase more credits or try again",
+      "at Dec 10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+  });
+
+  it("does not take newer output as the continuation of an unterminated reset", () => {
+    // The reset sentence lacks its period, so the next row might wrap it, but that row is a reply, not a date.
+    const pane = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      "Done, I continued and finished the remaining work.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toBeNull();
+  });
+
+  it("still joins a wrapped time continuation after an unterminated reset row", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at Dec",
+      "10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({ resetText: "Dec 10th, 2026 9:14 AM" });
+  });
+
+  it("rejects short uppercase replies and pathological token runs after an unterminated reset", () => {
+    const okReply = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      "OK.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(okReply)).toBeNull();
+
+    // Must stay linear-time (no regex backtracking) on repeated meridiem tokens with an invalid suffix.
+    const started = performance.now();
+    const pathological = [
+      "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
+      `${"AM ".repeat(30)}?`,
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pathological)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+
+  it("matches a wrapped banner where 'try' and 'again' split across a newline", () => {
+    const pane = [
+      "■ You’ve hit your usage limit. Visit",
+      "https://chatgpt.com/settings/usage to purchase more credits or try",
+      "again at Dec 10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+
+    const fourLine = [
+      "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage",
+      "to purchase more credits or try",
+      "again at Dec",
+      "10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(fourLine)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+
+    const afterAt = [
+      "■ You’ve hit your usage limit. Visit",
+      "https://chatgpt.com/settings/usage to purchase more credits or try again at",
+      "Dec 10th, 2026 9:14 AM.",
+      "",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(afterAt)).toMatchObject({
+      resetText: "Dec 10th, 2026 9:14 AM",
+    });
+  });
+
+  it("does not consume unrelated pre-reset reply lines before a later 'try again'", () => {
+    const pane = [
+      "■ You've hit your usage limit.",
+      "Some reply",
+      "try again",
+      "at 5 PM.",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toBeNull();
+
+    const proseAfterTry = [
+      "■ You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try",
+      "again I finished the remaining work.",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(proseAfterTry)).toBeNull();
+  });
+
+  it.each([
+    "May.",
+    "Monday.",
+    "2026.",
+    "May",
+    "Dec 10th, 2026.",
+    "10th.",
+    "AM.",
+    "UTC.",
+    "May. 9:14 AM.",
+  ])("leaves incomplete reset continuation %j available to isMostRecent", (incomplete) => {
+    const pane = [
+      "■ You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at",
+      incomplete,
+      "› Ask Codex to do anything",
+    ].join("\n");
+    expect(detectCodexLimitBanner(pane)).toBeNull();
+  });
+
+  it("matches every 2-line and 3-line word wrap of a real usage-limit banner", () => {
+    const full = "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 9:14 AM.";
+    const words = full.split(" ");
+    const minSplit = words.findIndex((w) => w.startsWith("limit")) + 1;
+    for (let s1 = minSplit; s1 < words.length; s1++) {
+      const twoLine = [words.slice(0, s1).join(" "), words.slice(s1).join(" "), "", "› Ask Codex to do anything"].join("\n");
+      expect(detectCodexLimitBanner(twoLine), `2-line split@${s1}`).toMatchObject({
+        resetText: "Dec 10th, 2026 9:14 AM",
+      });
+      for (let s2 = s1 + 1; s2 < words.length; s2++) {
+        const threeLine = [
+          words.slice(0, s1).join(" "),
+          words.slice(s1, s2).join(" "),
+          words.slice(s2).join(" "),
+          "",
+          "› Ask Codex to do anything",
+        ].join("\n");
+        expect(detectCodexLimitBanner(threeLine), `3-line split@${s1},${s2}`).toMatchObject({
+          resetText: "Dec 10th, 2026 9:14 AM",
+        });
+      }
+    }
+  });
+
   it("ignores a one-line banner whose next line is newer output", () => {
     // The banner line already carries its reset text, so the next line is
     // newer output, not a wrapped continuation.

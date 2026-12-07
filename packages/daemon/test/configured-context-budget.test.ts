@@ -3,16 +3,13 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("Claude configured budget telemetry", () => {
   let dir: string;
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   afterAll(() => { db.close(); });
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "configured-context-")); });
   afterEach(() => { rmSync(dir, { recursive: true, force: true }); });

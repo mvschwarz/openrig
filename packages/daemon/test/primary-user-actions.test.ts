@@ -10,9 +10,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
@@ -21,6 +18,7 @@ import { MissionControlActionLog } from "../src/domain/mission-control/mission-c
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { addHumanFragment } from "../src/domain/gateway/human-registry.js";
 import { setDefaultPerson, setSharedChannel } from "../src/domain/gateway/participants.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const ASKER = "writer@rig";
 
@@ -33,8 +31,7 @@ describe("the primary user acts on anyone's ask, unattributed, on that person's 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "primary-user-actions-"));
     vi.stubEnv("OPENRIG_HOME", home);
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true });
     const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });

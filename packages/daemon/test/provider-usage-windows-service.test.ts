@@ -12,6 +12,7 @@ import { CodexUsageWindows } from "../src/domain/provider/codex-usage-windows.js
 import { codexUsageReader } from "../src/domain/provider/codex-usage-reader.js";
 import { providerRoutes } from "../src/routes/provider.js";
 import { ACCOUNT_ANSWER, makeFakeCodex, rateLimitsAnswer } from "./helpers/fake-codex-usage.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const ASOF = "2026-10-12T20:00:00.000Z";
 
@@ -133,8 +134,7 @@ describe("usage windows with the Claude reader alongside Codex", () => {
     const { createDb } = await import("../src/db/connection.js");
     const { migrate } = await import("../src/db/migrate.js");
     const { ALL_MIGRATIONS } = await import("../src/db/all-migrations.js");
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     if (withSamples) {
       // A Claude seat's status-line windows, as the context monitor records them (lane provider_window).
       const insert = db.prepare(`INSERT INTO usage_samples (lane, seat_session, source, sampled_at, captured_at, window, window_used_percent, resets_at)

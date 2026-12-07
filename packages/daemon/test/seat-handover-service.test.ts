@@ -19,6 +19,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { WatchdogAutoRegistration } from "../src/domain/watchdog-auto-registration.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
@@ -212,6 +213,209 @@ describe("SeatHandoverService", () => {
     // #3409: it records the folder it was launched in (the seat's saved folder), so rig down doesn't name it as unrecorded.
     expect(db.prepare("SELECT origin, launched_cwd FROM sessions WHERE node_id = ? AND status = 'running'").get(node.id))
       .toEqual({ origin: "launched", launched_cwd: "/project" });
+  });
+
+  describe("#4265 expected occupant", () => {
+    function checkedService() {
+      listPanes.mockResolvedValue([{ id: "%0", index: 0, cwd: "/project", width: 80, height: 24, active: true }]);
+      db.exec(outboxEntriesSchema.sql);
+      db.exec(seatDeliveryGuardSchema.sql);
+      const adapter = tmux();
+      adapter.deliveryGuard = new SeatDeliveryGuard(db, ref => resolveGuardTarget(db, ref));
+      return { service: newService(adapter), guard: adapter.deliveryGuard };
+    }
+    function noEffects(before: string) {
+      expect(durableRows()).toBe(before);
+      for (const effect of [respawnPane, launchHarness, sendText, sendKeys, signalPaneProcess, invalidateRetiringOccupant]) {
+        expect(effect).not.toHaveBeenCalled();
+      }
+    }
+    const reason = "replace only the observed occupant";
+    const seatRef = "dev-impl@seat-rig";
+    it.each(["fresh", "rebuild", "fork:dev-impl@seat-rig", "discovered:prepared"])("refuses an already replaced occupant before %s effects", async source => {
+      const { node } = seedSeat();
+      const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      sessionRegistry.mintOccupantTenure(node.id, "fresh");
+      const before = durableRows();
+      const result = await checkedService().service.handover({ seatRef, reason, source, expectOccupant: expected });
+      expect(result).toMatchObject({ ok: false, code: "occupant_changed", noEffect: true });
+      noEffects(before);
+    });
+    it.each(["fresh", "rebuild", "fork:dev-impl@seat-rig"])("keeps matching %s behavior", async source => {
+      const { node, sessionId } = seedSeat();
+      sessionRegistry.updateResumeToken(sessionId!, "codex_id", "codex-thread-1", "hook");
+      const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      const result = await checkedService().service.handover({ seatRef, reason, source, expectOccupant: expected });
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true, result: { mutated: true, source: { mode: source.split(":")[0] } } });
+      expect(launchHarness).toHaveBeenCalledOnce();
+      if (source.startsWith("fork:")) expect(launchHarness.mock.calls[0]![1]).toMatchObject({ forkSource: { kind: "native_id", value: "codex-thread-1" } });
+    });
+    it("catches replacement while waiting for the existing lifecycle lease", async () => {
+      const { node } = seedSeat();
+      const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      const { service: checked, guard } = checkedService();
+      let release!: () => void;
+      let acquired!: () => void;
+      const ready = new Promise<void>(resolve => { acquired = resolve; });
+      const holding = guard.lifecycle([node.id], async () => {
+        acquired();
+        await new Promise<void>(resolve => { release = resolve; });
+        sessionRegistry.mintOccupantTenure(node.id, "fresh");
+      });
+      await ready;
+      const waiting = checked.handover({ seatRef, reason, source: `fork:${seatRef}`, expectOccupant: expected });
+      release();
+      await holding;
+      const before = durableRows();
+      expect(await waiting).toMatchObject({ ok: false, code: "occupant_changed", noEffect: true });
+      noEffects(before);
+    });
+    it.each(["", "short-generation", " 123 "])("rejects malformed generation %j", async expectOccupant => {
+      seedSeat();
+      const before = durableRows();
+      expect(await checkedService().service.handover({ seatRef, reason, expectOccupant })).toMatchObject({ ok: false, code: "invalid_expect_occupant", noEffect: true });
+      noEffects(before);
+    });
+    it.each(["missing tenure", "broken ledger", "missing lease"])("refuses an unverifiable comparison: %s", async missing => {
+      const { node } = seedSeat();
+      const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      if (missing === "missing tenure") db.prepare("DELETE FROM occupant_tenures WHERE node_id = ?").run(node.id);
+      if (missing === "broken ledger") vi.spyOn(sessionRegistry, "currentOccupantTenure").mockImplementation(() => { throw new Error("ledger unavailable"); });
+      const before = durableRows();
+      const checked = missing === "missing lease" ? service : checkedService().service;
+      expect(await checked.handover({ seatRef, reason, expectOccupant: expected })).toMatchObject({ ok: false, code: "occupant_check_unavailable", noEffect: true });
+      noEffects(before);
+    });
+    const registrationSecond = "2026-04-24 18:30:00";
+    it.each((["handover", "dry-run", "recover"] as const).flatMap(mode =>
+      (["later", "same-second"] as const).map(timing => ({ mode, timing }))))(
+      "refuses the previous generation after a $timing replacement's tenure write fails ($mode)", async ({ mode, timing }) => {
+        const { node, sessionId } = seedSeat();
+        const tenure = sessionRegistry.currentOccupantTenure(node.id)!;
+        const expected = tenure.generationUuid;
+        db.prepare("UPDATE occupant_tenures SET boot_at = ? WHERE id = ?").run(registrationSecond, tenure.id);
+        db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(registrationSecond, sessionId);
+        db.exec(`CREATE TRIGGER fail_replacement_tenure BEFORE INSERT ON occupant_tenures
+          BEGIN SELECT RAISE(ABORT, 'occupant tenure write failed'); END`);
+        const replacement = sessionRegistry.registerClaimedSession(node.id, seatRef, "handover");
+        const replacementTime = timing === "same-second" ? registrationSecond : "2026-04-24 18:30:01";
+        db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(replacementTime, replacement.id);
+        expect(sessionRegistry.currentOccupantTenure(node.id)).toMatchObject({ generationUuid: expected, bootAt: registrationSecond });
+        const checked = checkedService().service;
+        const before = durableRows();
+        const input = { seatRef, reason, expectOccupant: expected };
+        const result = mode === "recover" ? await checked.recover(input)
+          : await checked.handover({ ...input, dryRun: mode === "dry-run" });
+        expect(result).toMatchObject({ ok: false, code: "occupant_check_unavailable", noEffect: true });
+        noEffects(before);
+      },
+    );
+    it("proceeds when a same-second registration and its own tenure match", async () => {
+      const { node, sessionId } = seedSeat();
+      const tenure = sessionRegistry.currentOccupantTenure(node.id)!;
+      db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(registrationSecond, sessionId);
+      db.prepare("UPDATE occupant_tenures SET boot_at = ? WHERE id = ?").run(registrationSecond, tenure.id);
+      const result = await checkedService().service.handover({
+        seatRef, reason, source: "fresh", expectOccupant: tenure.generationUuid,
+      });
+      expect(result).toMatchObject({ ok: true, result: { mutated: true, source: { mode: "fresh" } } });
+      expect(launchHarness).toHaveBeenCalledOnce();
+    });
+    it("refuses when the lifecycle lease cannot be acquired", async () => {
+      const { node } = seedSeat();
+      const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      const { service: checked, guard } = checkedService();
+      vi.spyOn(guard, "lifecycle").mockRejectedValue(new Error("lease unavailable"));
+      const before = durableRows();
+      expect(await checked.handover({ seatRef, reason, expectOccupant: expected }))
+        .toMatchObject({ ok: false, code: "occupant_check_unavailable", noEffect: true });
+      noEffects(before);
+    });
+    it.each([false, true])("dry run only reports the comparison (changed=%s)", async changed => {
+      const { node } = seedSeat();
+      const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      if (changed) sessionRegistry.mintOccupantTenure(node.id, "fresh");
+      const current = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      const before = durableRows();
+      expect(await service.handover({ seatRef, reason, expectOccupant: expected, dryRun: true })).toMatchObject({
+        ok: true, plan: { occupantExpectation: { expected, current, matches: !changed }, willMutate: false },
+      });
+      noEffects(before);
+    });
+    it("matching discovered source adopts the prepared successor", async () => {
+      const { node } = seedSeat();
+      const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      const discovered = seedDiscovery();
+      expect(await checkedService().service.handover({ seatRef, reason, source: `discovered:${discovered.id}`, expectOccupant: expected }))
+        .toMatchObject({ ok: true, result: { mutated: true, currentOccupant: "successor-session" } });
+      expect(launchHarness).not.toHaveBeenCalled();
+    });
+    it.each([false, true])("plain route accepts the bare logical ref checked (recover=%s)", async recover => {
+      const setup = createTestApp(db, { tmux: tmux() });
+      const rig = setup.rigRepo.createRig("logical-rig");
+      const node = setup.rigRepo.addNode(rig.id, "checked", { runtime: "codex" });
+      setup.sessionRegistry.registerSession(node.id, "checked@logical-rig");
+      const response = await setup.app.request(`/api/seat/handover/checked${recover ? "/recover" : ""}`, { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason, ...(recover ? {} : { dryRun: true }) }) });
+      expect(response.status).toBe(recover ? 404 : 200);
+      expect(await response.json()).toMatchObject(recover ? { code: "no_handover_to_recover" } : { dryRun: true, willMutate: false });
+    });
+    it.each(["/checked", "/checked/recover"])("checked route refuses a missing or malformed condition: %s", async suffix => {
+      const setup = createTestApp(db, { tmux: tmux() });
+      for (const body of [null, [], 3, "bad"]) {
+        const response = await setup.app.request(`/api/seat/handover/absent${suffix}`, { method: "POST",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ code: "invalid_expect_occupant", noEffect: true });
+      }
+      for (const expectOccupant of [undefined, null, 3, "bad"]) {
+        const response = await setup.app.request(`/api/seat/handover/absent${suffix}`, { method: "POST",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason, expectOccupant }) });
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ code: "invalid_expect_occupant", noEffect: true });
+      }
+    });
+    it.each(["", "/recover"])("legacy route rejects a misplaced condition: %s", async suffix => {
+      const setup = createTestApp(db, { tmux: tmux() });
+      const response = await setup.app.request(`/api/seat/handover/absent${suffix}`, { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason, expectOccupant: "bad" }) });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "occupant_check_unavailable", noEffect: true });
+    });
+    it.each(["/checked", "/checked/recover"])("checked route enforces generation: %s", async suffix => {
+      const adapter = tmux();
+      db.exec(outboxEntriesSchema.sql); db.exec(seatDeliveryGuardSchema.sql);
+      adapter.deliveryGuard = new SeatDeliveryGuard(db, ref => resolveGuardTarget(db, ref));
+      const setup = createTestApp(db, { tmux: adapter });
+      const rig = setup.rigRepo.createRig("seat-rig");
+      const node = setup.rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex" });
+      setup.sessionRegistry.registerSession(node.id, seatRef);
+      const expected = setup.sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      setup.sessionRegistry.mintOccupantTenure(node.id, "fresh");
+      const before = durableRows();
+      const response = await setup.app.request(`/api/seat/handover/dev-impl%40seat-rig${suffix}`, { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason, expectOccupant: expected }) });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "occupant_changed", noEffect: true });
+      noEffects(before);
+    });
+    it("does not call a post-launch failure a no-effect refusal", async () => {
+      const { node } = seedSeat();
+      const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      launchHarness.mockResolvedValue({ ok: false, error: "synthetic launch failure after respawn" });
+      const result = await checkedService().service.handover({ seatRef, reason, expectOccupant: expected });
+      expect(respawnPane).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ ok: false, code: "successor_create_failed" });
+      expect(result).not.toHaveProperty("noEffect");
+    });
+    it("checks recovery before closing or adopting any attempt", async () => {
+      const { node } = seedSeat();
+      const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      sessionRegistry.mintOccupantTenure(node.id, "fresh");
+      const before = durableRows();
+      expect(await checkedService().service.recover({ seatRef, reason, expectOccupant: expected })).toMatchObject({ ok: false, code: "occupant_changed", noEffect: true });
+      noEffects(before);
+    });
   });
 
   // #875: a Codex seat whose launch carried its guidance as developer instructions left none in the repository AGENTS.md,

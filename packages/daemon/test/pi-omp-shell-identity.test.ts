@@ -81,9 +81,9 @@ describe("controls", () => {
     }
   });
 
-  it("Claude and Codex at a shell are unchanged: a mismatch", async () => {
+  it("an empty census cannot prove that Claude or Codex left only an idle shell", async () => {
     for (const runtime of ["claude-code", "codex"]) {
-      expect((await seat(runtime, { pid: 4242, command: "bash" }).poll())?.verdict).toBe("mismatch");
+      expect((await seat(runtime, { pid: 4242, command: "bash" }).poll())?.verdict).toBe("unconfirmed");
     }
   });
 

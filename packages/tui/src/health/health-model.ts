@@ -1,4 +1,4 @@
-import { DEFAULT_TIME_ZONE, displayTime } from "../time.js";
+import { DEFAULT_TIME_ZONE, displayTime, timestampMs } from "../time.js";
 import { sectionRule, wrapDetailLines, type ContentLine } from "../detail.js";
 import { columnIndex, columns } from "../visual-layout.js";
 import type { Action, FleetSnapshot, HealthCoverage, HealthEvidenceReference, HealthRecord } from "../types.js";
@@ -25,13 +25,17 @@ export function healthRecordsForScope(snap: FleetSnapshot, scope: HealthDisplayS
   return [...(snap.health?.records ?? [])].filter((record) => scopeMatches(record, scope)).sort(compareHealthRecords);
 }
 
+function observationTime(record: HealthRecord): number {
+  const ms = timestampMs(record.lastObservedAt);
+  return Number.isNaN(ms) ? -Infinity : ms;
+}
+
 function compareHealthRecords(a: HealthRecord, b: HealthRecord): number {
   const status = { active: 0, indeterminate: 1, cleared: 2 } as const;
   const severity = { critical: 0, warning: 1, info: 2 } as const;
   return status[a.status] - status[b.status]
     || severity[a.severity] - severity[b.severity]
-    || (b.lastObservedAt === null ? -Infinity : Date.parse(b.lastObservedAt))
-      - (a.lastObservedAt === null ? -Infinity : Date.parse(a.lastObservedAt))
+    || observationTime(b) - observationTime(a)
     || a.id.localeCompare(b.id, "en-US");
 }
 

@@ -343,6 +343,8 @@ import { ProjectionManifestStore } from "./projection-manifest-store.js";
 import { StartupOrchestrator } from "./startup-orchestrator.js";
 import { NativePermissionStore } from "./native-permission-store.js";
 import { PodRepository } from "./pod-repository.js";
+import { ProviderAccountAssignmentsRepository } from "./provider/provider-account-assignments.js";
+import { ProviderAccountRefsRepository, type AccountRef } from "./provider/provider-account-refs.js";
 import type { RigSpec as PodRigSpec, RigSpecPod, RigSpecPodMember, SkillResource, StartupAction, StartupFile } from "./types.js";
 import type { RuntimeAdapter, NodeBinding, ResolvedStartupFile } from "./runtime-adapter.js";
 import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
@@ -356,7 +358,7 @@ import type {
   ContinuityPolicyMaterializer,
 } from "./continuity-policy-materializer.js";
 import { isKeptPluginSkill, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime } from "./skill-catalog.js";
-import { claudeSeatSkillsNote, ensureSeatSkillPlugin, seatCatalogKeptNote, migrateLegacyProjectSkills, refusedSeatSkillsRootForNode, seatSkillLocation, seatSkillPaths, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, packagedSeatSkills } from "./seat-skill-storage.js";
+import { claudeSeatSkillsNote, ensureSeatSkillPlugin, seatCatalogKeptNote, seatSkillRejectionNotes, migrateLegacyProjectSkills, refusedSeatSkillsRootForNode, seatSkillLocation, seatSkillPaths, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, packagedSeatSkills } from "./seat-skill-storage.js";
 import { carrySeatLaunchAdditions, prepareSeatLaunchAdditions, type SeatLaunchAdditionsCarry } from "./seat-launch-additions.js";
 import type { SystemWorldResolution } from "./system-world.js";
 import type { SeatEnv } from "./seat-env.js";
@@ -622,7 +624,7 @@ export class PodRigInstantiator {
     // persistence CORE (createPod + create-node + edges + events, in one tx)
     // takes the already-parsed+validated spec so `expand` and the `add_member`
     // converge op compose it WITHOUT fabricating a synthetic rig spec.
-    return this.materializeValidatedSpec(rigSpec, rigRoot, preflight.warnings, opts);
+    return this.materializeValidatedSpec(rigSpec, rigRoot, preflight.warnings, { ...opts, materializeOnly: true });
   }
 
   /**
@@ -682,6 +684,34 @@ export class PodRigInstantiator {
     return this.materializeValidatedSpec(rigSpec, rigRoot, warnings, opts);
   }
 
+  /** A Claude seat added to a rig with a Claude account assignment starts on that account, not the default login: its
+   * first launch may already be handing it work. A token the member names itself wins, and so does a config dir its own
+   * `env:` names (an absolute CLAUDE_CONFIG_DIR is its own account, which the plan keeps as a seat override). Sets the
+   * token on each such member and returns the account it took, for recordStartedOnAccount. */
+  private takeRigClaudeAccount(rigId: string, rigSpec: PodRigSpec): Map<RigSpecPodMember, AccountRef> {
+    const taken = new Map<RigSpecPodMember, AccountRef>();
+    const members = rigSpec.pods.flatMap((pod) => pod.members).filter((member) => member.runtime === "claude-code" && member.claudeTokenRef === undefined
+      && !(member.env?.CLAUDE_CONFIG_DIR && nodePath.isAbsolute(member.env.CLAUDE_CONFIG_DIR)));
+    if (members.length === 0) return taken;
+    const assigned = new ProviderAccountAssignmentsRepository(this.db).intent(rigId, "claude");
+    const account = assigned ? new ProviderAccountRefsRepository(this.db).get("claude", assigned.label) : null;
+    if (!account?.file) return taken;
+    for (const member of members) {
+      member.claudeTokenRef = { label: account.label, tokenFile: account.file, ...(account.kind === "claude_api_key_file" ? { kind: "api-key" as const } : {}) };
+      taken.set(member, account);
+    }
+    return taken;
+  }
+
+  /** A seat that took its token from the rig's assignment is recorded as an apply records a seat it put on the account:
+   * the plan then reads it as following the assignment, and a later assignment to another account moves it too. */
+  private recordStartedOnAccount(rigId: string, nodeId: string, seat: string, account: AccountRef): void {
+    new ProviderAccountAssignmentsRepository(this.db).saveResult({ rigId, provider: "claude", nodeId, seat, label: account.label, kind: "unchanged",
+      detail: `started on ${account.label}`, recovery: null, activity: "unknown", at: new Date().toISOString(),
+      applied: { file: account.file, fileKind: account.kind === "claude_api_key_file" ? "api-key" : "token", codexHome: null, codexLogin: null,
+        account: { kind: account.kind, file: account.file, codexHome: null, login: null } } });
+  }
+
   /**
    * materialize CORE (OPR.0.3.3.24): the persistence body of materialize, taking
    * an already-parsed + validated + preflighted PodRigSpec. Creates pods +
@@ -703,6 +733,8 @@ export class PodRigInstantiator {
       /** S9: ordinary member growth targets this already-persisted pod. */
       existingPodNamespace?: string;
       recordCreated?: RecordCreated;
+      /** No session follows (`rig adopt` binds sessions already running on their own login). */
+      materializeOnly?: boolean;
     },
   ): Promise<MaterializeOutcome> {
     const persistedEvents: Array<ReturnType<EventBus["persistWithinTransaction"]>> = [];
@@ -718,6 +750,10 @@ export class PodRigInstantiator {
       }, rigSpec.name);
       if (!nameGuard.ok) return nameGuard;
     }
+
+    // Seats added to an existing rig (rig add, expand, grow) start on the rig's Claude account assignment. A
+    // materialize-only add (rig adopt) binds a process already running on whatever login it has, so it takes none.
+    const assignedAccounts = opts?.targetRigId && !opts.materializeOnly ? this.takeRigClaudeAccount(opts.targetRigId, rigSpec) : new Map<RigSpecPodMember, AccountRef>();
 
     try {
       let materializedRigId = opts?.targetRigId ?? "";
@@ -824,6 +860,8 @@ export class PodRigInstantiator {
             });
             opts?.recordCreated?.(materializedRigId, node.id);
             logicalIdToNodeId.set(qualifiedId, node.id);
+            const assignedAccount = assignedAccounts.get(member);
+            if (assignedAccount) this.recordStartedOnAccount(materializedRigId, node.id, deriveCanonicalSessionName(pod.id, member.id, currentRig.rig.name), assignedAccount);
             // Seam B R2: restart-stable provenance persists AT MATERIALIZE (a
             // materialized-but-never-launched seat must still restore its posture).
             // R2 HIGH-1: expansion into an EXISTING rig materializes through a SYNTHETIC
@@ -2373,7 +2411,7 @@ export class PodRigInstantiator {
     /** The selected retained terminal name, paired with keepPane. */
     sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string;
-    warnings?: string[]; retryable?: boolean; processLimits?: LaunchLimits }> {
+    warnings?: string[]; retryable?: boolean; processLimits?: LaunchLimits; seatCatalogScanned?: true }> {
     return input.member.agentRef === "builtin:terminal"
       ? this.launchExistingTerminalMember(input)
       : this.launchExistingAgentMember(input);
@@ -2405,7 +2443,7 @@ export class PodRigInstantiator {
     sessionName?: string;
     },
   ): Promise<{ status: "launched" | "failed" | "attention_required"; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
-    processLimits?: SeatProcessLimitsNotice }> {
+    processLimits?: SeatProcessLimitsNotice; seatCatalogScanned?: true }> {
     const rig = this.deps.rigRepo.getRig(rigId);
     const node = rig?.nodes.find((candidate) => candidate.id === nodeId);
     if (!rig || !node) {
@@ -2764,7 +2802,7 @@ export class PodRigInstantiator {
     /** The selected retained terminal name, paired with keepPane. */
     sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
-    retryable?: boolean; processLimits?: LaunchLimits }> {
+    retryable?: boolean; processLimits?: LaunchLimits; seatCatalogScanned?: true }> {
     const guard = this.deps.tmuxAdapter?.deliveryGuard;
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingAgentMember(input));
@@ -2824,6 +2862,7 @@ export class PodRigInstantiator {
     const canonicalSessionName = input.keepPane && input.sessionName
       ? input.sessionName : deriveCanonicalSessionName(input.pod.id, input.member.id, input.rigSpec.name);
     const keptSkillWarnings: string[] = [];
+    const earlyRejections: string[] = [];
     // OPR.0.7.0.13 — a team seat's skills go to storage OpenRig owns for this rig and logical seat, not into the
     // person's project: for Claude, reached through the seat's own plugin; for Codex, through the catalog its per-seat
     // startup text delivers. Made for every Claude and Codex seat, so profile skills land there even with no loadout.
@@ -2857,6 +2896,9 @@ export class PodRigInstantiator {
       try {
         const catalog = writeSeatSkillCatalog(seatSkills);
         if (catalog.kept) keptSkillWarnings.push(seatCatalogKeptNote(catalog));
+        // A file the scan can't index is named here, for a launch that ends before startup's own catalog write. When
+        // that write runs, its notes replace these (#4475 r2), so each file is named once.
+        earlyRejections.push(...seatSkillRejectionNotes(catalog));
       } catch (error) {
         keptSkillWarnings.push(`seat_catalog_not_written: ${seatSkills.catalogPath}: ${(error as Error).message}`);
       }
@@ -2999,7 +3041,7 @@ export class PodRigInstantiator {
     // P17: a divergent target is never SILENT again — each conflict rides the
     // instantiate warnings surface with the file, reason, and consequence.
     (launchResult.warnings ??= []).push(
-      ...[...(configResult.config.skillWarnings ?? []), ...keptSkillWarnings].map(warning => `${canonicalSessionName}: ${warning}`),
+      ...[...(configResult.config.skillWarnings ?? []), ...keptSkillWarnings, ...earlyRejections].map(warning => `${canonicalSessionName}: ${warning}`),
       ...projectionConflictWarnings(planResult.plan),
     );
 
@@ -3210,6 +3252,14 @@ export class PodRigInstantiator {
       ...(rebuildArtifactsOpt ?? {}),
       ...(input.beforeNativeDispatch ? { beforeNativeLaunch: input.beforeNativeDispatch } : {}),
     });
+    // #4475 r2: the early catalog scan's rejection notes stand only when startup's own final scan didn't run (an early
+    // startup failure). When it ran, its notes name each file once, so the early ones go.
+    if (startupResult.seatCatalogScanned && earlyRejections.length && launchResult.warnings) {
+      const early = new Set(earlyRejections.map((warning) => `${canonicalSessionName}: ${warning}`));
+      launchResult.warnings = launchResult.warnings.filter((warning) => !early.has(warning));
+    }
+    // #4475: said to the caller too, so a restore's delegated fresh launch drops its own early notes on the same rule.
+    const scanned = startupResult.seatCatalogScanned ? { seatCatalogScanned: true as const } : {};
 
     // Bump fork_count only on launch success. lastUsedAt already
     // updated optimistically in the agent_image dispatch branch above.
@@ -3247,7 +3297,7 @@ export class PodRigInstantiator {
     if (startupResult.ok) {
       return {
         status: "launched",
-        sessionName: canonicalSessionName, ...limitsNotice,
+        sessionName: canonicalSessionName, ...limitsNotice, ...scanned,
         warnings: startupResult.warnings?.length ? [...(launchResult.warnings ?? []), ...startupResult.warnings] : launchResult.warnings,
       };
     }
@@ -3255,7 +3305,7 @@ export class PodRigInstantiator {
       status: startupResult.startupStatus === "attention_required" ? "attention_required" : "failed",
       error: startupResult.errors.join("; "),
       evidence: startupResult.evidence,
-      sessionName: canonicalSessionName, ...limitsNotice,
+      sessionName: canonicalSessionName, ...limitsNotice, ...scanned,
       warnings: startupResult.warnings?.length ? [...(launchResult.warnings ?? []), ...startupResult.warnings] : launchResult.warnings,
     };
   }

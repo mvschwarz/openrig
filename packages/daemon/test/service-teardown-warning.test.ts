@@ -1,8 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -13,10 +10,11 @@ import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { ComposeServicesAdapter } from "../src/adapters/compose-services-adapter.js";
 import { ServiceOrchestrator } from "../src/domain/service-orchestrator.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("service teardown receipts", () => {
   let db: Database.Database;
-  beforeEach(() => { db = createDb(); migrate(db, ALL_MIGRATIONS); });
+  beforeEach(() => { db = createAllMigrationsTestDb(); });
   afterEach(() => db.close());
 
   async function teardown(status: "running" | "exited", failure: boolean) {

@@ -54,7 +54,7 @@ const LIFECYCLE_READ_FLAGS = {
   "bundle install": { read: "--plan", flags: ["--non-interruptive", "--no-non-interruptive", "--yes", "--skip-version-check", "--force", "--json"] },
   "handover": { read: "--dry-run", flags: ["--recover", "--json"] },
   "seat handover": { read: "--dry-run", flags: ["--recover", "--json"] },
-  "seat launch": { read: "--plan", flags: ["--fresh", "--stop", "--json"] },
+  "seat launch": { read: "--plan", flags: ["--fresh", "--stop", "--recap", "--json"] },
   "seat restart": { read: "--plan", flags: ["--keep-conversation", "--verify", "--restart-anyway", "--json"] },
   "setup": { read: "--dry-run", flags: ["--json", "--full", "--no-herdr", "--ghostty", "--no-ghostty"] },
   "compact": { read: "--state", flags: ["--json", "--skip-map", "--cancel"] },

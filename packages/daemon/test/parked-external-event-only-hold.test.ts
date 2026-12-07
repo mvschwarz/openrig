@@ -7,10 +7,9 @@ import { diagnoseSeatParked, PARKED_OBLIGATION_LIMIT, type ObligationRow, type P
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, type ParkedOwnerConsumerDeps } from "../src/domain/policies/parked-owner-consumer.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SEAT = { seatNodeId: "node-1", sessionName: "owner@park-rig" };
 
@@ -102,8 +101,7 @@ describe("#1933 through the real queue: rig queue block --on external:<name> wit
   let db: Database.Database;
   let queue: QueueRepository;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     queue = new QueueRepository(db, new EventBus(db));
   });
   afterEach(() => db.close());

@@ -4,9 +4,6 @@
 // GET /api/rigs/:rigId/nodes (intentionallyStopped, recorded by `rig down` since #1254).
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -16,6 +13,7 @@ import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { deriveRigLifecycleState } from "../src/domain/ps-projection.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { SnapshotCapture } from "../src/domain/snapshot-capture.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // Every tmux session is gone: what a `rig down` kill and lost tmux sessions both leave behind.
 function goneTmux(): TmuxAdapter {
@@ -33,8 +31,7 @@ describe("rig down leaves seats exited; when tmux is lost, the boot reconciler m
   let eventBus: EventBus;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     eventBus = new EventBus(db);

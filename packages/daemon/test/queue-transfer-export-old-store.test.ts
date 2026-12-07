@@ -8,6 +8,7 @@ import { migrate } from "../src/db/migrate.js";
 import { QUEUE_TRANSFER_COLUMNS } from "../src/domain/queue-transfer-export.js";
 import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
 import { exportLocalQueue } from "../src/queue-transfer-export-surface.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 function store(old: boolean | number, change: (db: Database.Database) => void, check: (file: string, home: string, migration: string) => void) {
   const home = mkdtempSync(join(tmpdir(), "queue-export-old-"));
@@ -42,7 +43,7 @@ function store(old: boolean | number, change: (db: Database.Database) => void, c
     const before = readFileSync(file);
     check(file, home, migration);
     // The actual local export opens this file readonly: no migrations or data writes.
-    expect(readFileSync(file)).toEqual(before);
+    expectSameBytes(readFileSync(file), before);
   } finally {
     if (db.open) db.close();
     rmSync(home, { recursive: true, force: true });

@@ -5,14 +5,12 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { activityRoutes } from "../src/routes/activity.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const relay = createRequire(import.meta.url)(path.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs")) as {
   buildSessionIdentityPayload(p: unknown, env: Record<string, string>): Record<string, unknown> | null;
@@ -22,8 +20,7 @@ const incoming = "01a136b4-b45d-75d0-8986-5c27cb403397";
 const name = "dev-impl@rig-a";
 
 function seat() {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const rigRepo = new RigRepository(db), registry = new SessionRegistry(db), eventBus = new EventBus(db);
   const rig = rigRepo.createRig("rig-a");
   const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex", cwd: "/work/repo" });

@@ -53,6 +53,6 @@ describe("startup interval recording", () => {
   it("keeps both ordinary and guest bind observations inside the production listening callbacks", () => {
     const source = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
     expect(source).toMatch(/const endBind = beginStartupPhase\("bind",[\s\S]*?const srv = serve\([^;]*?\(info\) => \{\s*recordStartupPhase\(deps.slowOpRecorder, endBind\(\)\)/);
-    expect(source).toMatch(/const endGuestBind = beginStartupPhase\("bind", "guest"\)[\s\S]*?const guestServer = serve\([^;]*?\(\) => \{\s*recordStartupPhase\(deps.slowOpRecorder, endGuestBind\(\)\)/);
+    expect(source).toMatch(/const endGuestBind = beginStartupPhase\("bind", "guest"\)[\s\S]*?const guestServer = serve\([^;]*?\(info\) => \{\s*recordStartupPhase\(deps.slowOpRecorder, endGuestBind\(\)\)/);
   });
 });

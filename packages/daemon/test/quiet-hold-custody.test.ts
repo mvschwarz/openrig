@@ -8,9 +8,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
@@ -24,6 +21,7 @@ import { confirmReleaseAtPost, QUIET_RELEASE_POLICY, runQuietRelease } from "../
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
 import { quietCustodyBackstop, quietHoldCustody } from "../src/domain/quiet-hold-custody.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 const LATER = () => new Date(Date.now() + 2 * 3_600_000); // past every age and window threshold below
@@ -48,8 +46,7 @@ describe("custody of asks held for quiet hours", () => {
   }] });
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     prefs = { deliveryClass: "B", availability: "available" };
     useRelayBinding = false;
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: registry as never });

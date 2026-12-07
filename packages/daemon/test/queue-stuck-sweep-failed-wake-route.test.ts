@@ -3,12 +3,11 @@
 // or for a seat that sent itself the work, to the operator agent. A declared route keeps its routing and its fallback.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("stuck sweep: a failed wake at a seat with no declared route", () => {
   let db: Database.Database;
@@ -16,8 +15,7 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
   let queue: QueueRepository;
   let seq: number;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     seq = 0;
@@ -45,6 +43,38 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
   const findingsFor = (row: QueueItem): QueueItem[] => queue.list({ limit: 500 })
     .filter((item) => (item.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG) && (item.tags ?? []).includes(`stuck-sweep:undelivered-wake:${row.qitemId}`))
     .map((item) => queue.getById(item.qitemId)!);
+
+  it("a seat that's listening for its work gets no couldn't-wake finding; once it stops, it does", async () => {
+    seat("front", "door.root", "root@front");
+    const row = await failedWake("root@front");
+    const now = new Date();
+    // It read its own queue just now (a wait records that): it can hear the row, though no wake reached it.
+    queue.recordInboxCheckIn("root@front", now);
+    await sweep({ now });
+    expect(findingsFor(row)).toHaveLength(0);
+    // Past the listening grace with no further read, the failed wake is a finding again.
+    await sweep({ now: new Date(now.getTime() + 3 * 60_000) });
+    expect(findingsFor(row)).toHaveLength(1);
+  });
+
+  it("a listening seat's failed-wake row still gets the age finding once it's unclaimed past the threshold", async () => {
+    seat("front", "door.root", "root@front");
+    const fresh = await failedWake("root@front");
+    const old = await failedWake("root@front");
+    db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(new Date(Date.now() - 2 * 3_600_000).toISOString(), old.qitemId);
+    const now = new Date();
+    queue.recordInboxCheckIn("root@front", now);
+    await sweep({ now });
+    // Listening isn't a pickup: no couldn't-wake finding, but the row unclaimed past 60 min is reported by its age, in the
+    // seat's standing unclaimed-work notice (a seat with no delegation parent gets one notice for its rows).
+    expect(findingsFor(old)).toHaveLength(0);
+    expect(findingsFor(fresh)).toHaveLength(0);
+    const notices = queue.list({ limit: 500 }).filter((item) => (item.tags ?? []).includes("stuck-sweep:unclaimed-backlog:root@front"))
+      .map((item) => queue.getById(item.qitemId)!);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.body).toContain(old.qitemId);
+    expect(notices[0]!.body).not.toContain(fresh.qitemId);
+  });
 
   it("sends the finding to the row's creator, and says why", async () => {
     seat("front", "door.root", "root@front");

@@ -2,10 +2,7 @@
 // revision runs only on that decision. Real SQLite (all migrations), the real queue, the Mission Control route and write
 // contract, and the queue's single-row read; the route-wiring cells stub the contract and the remote fetch. Nothing native.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
@@ -13,6 +10,7 @@ import { MissionControlActionLog } from "../src/domain/mission-control/mission-c
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = "human-test@external", OTHER = "human-other@external", ASKER = "requester@test-rig";
 const person = (entityId: string, address: string) => ({ entityId, class: "human" as const, displayName: entityId, address,
@@ -30,7 +28,7 @@ const closes: Array<() => void> = [];
 afterEach(() => { for (const close of closes.splice(0)) close(); });
 
 function fixture() {
-  const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
+  const db = cloneAllMigrationsTestDb(); const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry,
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
   const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });

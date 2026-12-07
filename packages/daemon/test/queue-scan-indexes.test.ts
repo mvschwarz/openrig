@@ -4,12 +4,10 @@
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const planner = deriveCanonicalSessionName("dev", "planner", "rig");
 const worker = deriveCanonicalSessionName("dev", "worker", "rig");
@@ -18,8 +16,7 @@ describe("the delegated-decision account reads only rows with a delegated decisi
   let db: Database.Database;
   let repo: QueueRepository;
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db));
   });
   afterEach(() => db.close());

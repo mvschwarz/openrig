@@ -6,9 +6,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
@@ -16,6 +13,7 @@ import { loadHumanRegistry } from "../src/domain/gateway/human-registry.js";
 import { HumanQuietStore } from "../src/domain/gateway/human-quiet-windows.js";
 import { makeDeliveryDigestFlushPolicy, runDeliveryDigestFlush } from "../src/domain/policies/delivery-digest-flush.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const person = (id: string) => ({
   entityId: id, class: "human" as const, displayName: id, address: `${id}@external`,
@@ -38,8 +36,7 @@ describe("delivery digest skip reasons (#800)", () => {
   };
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     people = ["human-founder"];
     registryOk = true;
     dispatchOk = true;

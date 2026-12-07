@@ -4,13 +4,12 @@
 // names gives a distinct pull-receiver-missing notice. No registry verdict leaves an open notice as it is.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { ackStagedPulls, getStagedPull, stagePull } from "../src/domain/queue-pull.js";
 import { createStuckSweepStatus, findingDedupTag, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let db: Database.Database;
 let repo: QueueRepository;
@@ -20,8 +19,7 @@ const WAIT_TAG = findingDedupTag("pull-wait", KEY);
 const MISSING_TAG = findingDedupTag("pull-receiver-missing", KEY);
 
 beforeEach(() => {
-  db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
   repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   repo.attachTransport({ send: async () => ({ ok: true, verified: true, sent: true, inputPhase: "written" }) });
   setSelfHostId("host-sender");

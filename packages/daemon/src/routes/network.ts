@@ -3,7 +3,7 @@ import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
 import { networkClosedElsewhere } from "../domain/network/network-connector.js";
-import { NetworkInstallationStore, type AccountFetch } from "../domain/network/network-installations.js";
+import { NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, originateNetworkRequest } from "../domain/network/network-requests.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
@@ -29,6 +29,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   router.use("/bindings/:id", async (c, next) => (c.req.method === "GET" ? next() : requireAuth(c, next)));
   router.use("/installations", requireAuth);
   router.use("/installations/:id/unenroll", requireAuth);
+  router.use("/installations/:id/sharing", requireAuth);
 
   const home = opts?.home ?? OPENRIG_HOME;
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
@@ -47,14 +48,16 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     try { return await c.req.json(); } catch { return null; }
   };
 
-  // The connector's own view (next pass, backoff, last pass) when it runs in this daemon; null otherwise.
+  // The connector's own view (next pass, backoff, last pass) when it runs in this daemon; null otherwise. The same for
+  // the fleet inventory export: what each enrolled account last answered, and when it's sent next.
   router.get("/bindings", (c) => {
     const connector = c.get("networkConnector" as never) as { snapshot(): unknown } | undefined;
+    const inventory = c.get("fleetInventory" as never) as { status(): unknown } | undefined;
     // Hub items someone else closed before a binding's result reached them: a conflict the person sees.
     const enrolled = installations(c);
     const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
       network: enrolled.networkOf(b) }));
-    return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null });
+    return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null, inventory: inventory?.status() ?? null });
   });
 
   // With a hub URL and token, bind to that hub directly; with only a participant name, through an enrolled account
@@ -91,7 +94,27 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     const body = await json(c);
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
-      return c.json(await installations(c).enroll(store(c), { code: body.code, site: body.site, allowHttp: body.allowHttp, replace: body.replace }), 201);
+      const result = await installations(c).enroll(store(c), { code: body.code, site: body.site, allowHttp: body.allowHttp, replace: body.replace,
+        shareInventory: body.shareInventory });
+      // A new or replaced enrollment gets the fleet inventory soon, not at the next refresh.
+      (c.get("fleetInventory" as never) as { kick(installation: string): void } | undefined)?.kick(result.id);
+      return c.json(result, 201);
+    } catch (error) {
+      // A replace whose code renewed another enrollment kept that one's new key, so its export resumes with it.
+      if (error instanceof RenewedElsewhere) (c.get("fleetInventory" as never) as { kick(installation: string): void } | undefined)?.kick(error.renewed);
+      return refused(c, error);
+    }
+  });
+
+  // The person's choice about sharing this machine's fleet inventory with one network: on, off, or auto (only on a network
+  // they own). The export starts that enrollment over, so the choice reaches the account at once.
+  router.post("/installations/:id/sharing", async (c) => {
+    const body = await json(c);
+    if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
+    try {
+      const result = installations(c).setInventorySharing(c.req.param("id"), body.sharing);
+      (c.get("fleetInventory" as never) as { kick(installation: string, opts?: { fresh?: boolean }): void } | undefined)?.kick(result.id, { fresh: true });
+      return c.json(result);
     } catch (error) { return refused(c, error); }
   });
 

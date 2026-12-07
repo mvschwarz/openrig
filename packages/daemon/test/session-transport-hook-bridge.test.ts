@@ -5,9 +5,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
@@ -20,6 +17,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // A send bound to an original conversation: the native record check is the expected-identity suite's; here it passes,
 // so the only question is whether the bridge takes the send.
@@ -34,7 +32,7 @@ afterEach(() => { vi.restoreAllMocks(); for (const close of cleanup.splice(0).re
 /** `withEvents`: wired with an event bus, as startup wires the transport, so its delivery-evidence observer runs. */
 async function seat({ withEvents = false }: { withEvents?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "hook-bridge-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const repo = new RigRepository(db), rig = repo.createRig("team"), node = repo.addNode(rig.id, "dev.impl", { runtime: "claude-code" });
   const registry = new SessionRegistry(db), sessionName = "dev-impl@team";
   const session = registry.registerSession(node.id, sessionName); registry.updateStatus(session.id, "running");

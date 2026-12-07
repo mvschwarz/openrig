@@ -4,9 +4,9 @@ import { readProcessTableCensus } from "./process-table.js";
 import { recordedProcessStillRunning } from "./reconciler.js";
 import { nodeSessionConfirmedMissing } from "./node-inventory.js";
 import { ActivityGrantStore, hasActivityGrantsTable } from "./activity-grants.js";
-import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
+import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
 import { isShellForeground, isWindowsShellHost } from "./shell-classifier.js";
-import { claudeResumeRotation } from "./session-registry.js";
+import { claudeResumeRotation, codexResumeRotation } from "./session-registry.js";
 import { SessionRegistry } from "./session-registry.js";
 import { BackgroundProcessEvidence, type BackgroundProcess } from "./background-process-evidence.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
@@ -176,7 +176,7 @@ export function tmuxUnavailableIdentity(input: {
   if (stopped?.sessionName === input.sessionName && stopped.evidence.registeredPane === input.registeredPane) {
     return { ...stopped, reason: "session_missing_tmux_unavailable", observedAt: input.observedAt };
   }
-  return { nodeId: input.nodeId, verdict: input.runtime === "codex" ? "mismatch" : "tmux_unavailable",
+  return { nodeId: input.nodeId, verdict: "tmux_unavailable",
     evidenceSource: null, reason: "tmux_unavailable", sessionName: input.sessionName, observedAt: input.observedAt,
     evidence: { registeredPane: input.registeredPane, observedPid: null, observedCommand: null, matchedLayer: null } };
 }
@@ -273,8 +273,10 @@ export class SeatIdentityReconciler {
     });
   }
 
-  /** Awaited pane reads cannot publish a verdict for a superseded selection. */
+  /** Awaited pane reads cannot publish a verdict for a superseded selection. A Codex verdict also rests on the stored
+   *  conversation and its rotation (a /clear during the sweep changes them), so those must still be what it read. */
   private selectionIsCurrent(seat: RunningSeatRow): boolean {
+    const codexEvidence = seat.runtime === "codex";
     return Boolean(this.db.prepare(`
       SELECT 1 FROM nodes n JOIN sessions s ON s.node_id = n.id
       LEFT JOIN bindings b ON b.node_id = n.id
@@ -282,7 +284,9 @@ export class SeatIdentityReconciler {
         AND s.id = (SELECT id FROM sessions WHERE node_id = n.id ORDER BY id DESC LIMIT 1)
         AND n.runtime IS ? AND b.tmux_session IS ? AND b.tmux_pane IS ?
         AND COALESCE(b.attachment_type, 'tmux') = 'tmux'
-    `).get(seat.node_id, seat.session_id, seat.session_name, seat.runtime, seat.binding_session, seat.tmux_pane));
+        AND (? = 0 OR (s.resume_token IS ? AND s.resume_rotated_from IS ? AND s.resume_rotated_process IS ?))
+    `).get(seat.node_id, seat.session_id, seat.session_name, seat.runtime, seat.binding_session, seat.tmux_pane,
+      codexEvidence ? 1 : 0, seat.resume_token ?? null, seat.resume_rotated_from ?? null, seat.resume_rotated_process ?? null));
   }
 
   /** Nodes whose latest session `rig unclaim` released (detached, origin claimed). Unclaim leaves the process running,
@@ -438,18 +442,30 @@ export class SeatIdentityReconciler {
       let snapshot: ReturnType<NativeProcessLister> | undefined;
       // Two fresh process snapshots, each paired with its own pane observation.
       // The first uses the selection batch; the second starts after it settles.
+      const panePids = new Map<string, number | null>();
       const tmux = Object.assign(Object.create(this.tmux) as typeof this.tmux, {
         getPanePid: async (target: string) => {
           const observed = observations.get(target);
-          return observed ? observed.pid : this.tmux.getPanePid(target);
+          const pid = observed ? observed.pid : await this.tmux.getPanePid(target);
+          panePids.set(target, pid);
+          return pid;
         },
       });
-      return Promise.all(nativeSeats.map((seat) => (seat.runtime === "codex" ? observeCodexPaneProcess
-        : seat.resume_token !== null && seat.resume_token !== undefined ? observeClaudePaneProcess : observeClaudePaneRuntime)({
-        target: seat.tmux_pane!, tmux, expectedToken: seat.resume_token, rotation: claudeResumeRotation(seat),
-        ...(seat.runtime === "codex" ? { requireArgv: true } : {}),
-        listProcesses: () => snapshot ??= this.listProcesses(),
-      }).then(proof => proof && { ...proof, observedAt: this.now().toISOString() })));
+      return Promise.all(nativeSeats.map(async (seat) => {
+        const proof = await (seat.runtime === "codex" ? observeCodexPaneProcess
+          : seat.resume_token !== null && seat.resume_token !== undefined ? observeClaudePaneProcess : observeClaudePaneRuntime)({
+          target: seat.tmux_pane!, tmux, expectedToken: seat.resume_token,
+          rotation: seat.runtime === "codex" ? codexResumeRotation(seat) : claudeResumeRotation(seat),
+          ...(seat.runtime === "codex" ? { requireArgv: true } : {}),
+          listProcesses: () => snapshot ??= this.listProcesses(),
+        });
+        const rows = snapshot ? await Promise.resolve(snapshot).catch(() => null) : null;
+        const pid = panePids.get(seat.tmux_pane!) ?? null;
+        const contradicted = !proof && pid !== null && rows !== null
+          && nativeProcessContradicts(rows, pid, seat.runtime === "codex" ? "codex" : "claude-code",
+            seat.resume_token, seat.runtime === "codex" ? codexResumeRotation(seat) : claudeResumeRotation(seat));
+        return { proof: proof && { ...proof, observedAt: this.now().toISOString() }, contradicted, rows, panePid: pid };
+      }));
     };
     const firstPanes = panes;
     // Only sample live work when this pass already needs the two native process observations.
@@ -466,8 +482,19 @@ export class SeatIdentityReconciler {
     const second = nativeSeats.length > 0 ? await sample(secondPanes) : [];
     const secondCensus = secondCensusPromise ? await secondCensusPromise : null;
     if (generation !== this.generation) return;
-    const nativeProofs = new Map(nativeSeats.map((seat, index) => [seat.node_id,
-      first[index] && first[index]?.fingerprint === second[index]?.fingerprint ? second[index]! : null]));
+    const nativeProofs = new Map<string, TimedNativeProof | null>();
+    const contradictedNative = new Set<string>();
+    nativeSeats.forEach((seat, index) => {
+      const earlier = first[index]?.proof;
+      const later = second[index]?.proof;
+      nativeProofs.set(seat.node_id, earlier && later && earlier.fingerprint === later.fingerprint ? later : null);
+      // A changed process or pane is contrary evidence; a changed label or unread sample is only unproved.
+      const rejectedChange = earlier && !later && second[index]?.rows && second[index]?.panePid !== null
+        && nativeProcessIdentityChanged(earlier, second[index]!.rows!, second[index]!.panePid!, seat.runtime === "codex" ? "codex" : "claude-code");
+      if (rejectedChange || (first[index]?.contradicted && second[index]?.contradicted) || (earlier && later && (earlier.panePid !== later.panePid
+        || earlier.paneStartedAt !== later.paneStartedAt || earlier.process.pid !== later.process.pid
+        || earlier.process.startedAt !== later.process.startedAt))) contradictedNative.add(seat.node_id);
+    });
     if (nativeSeats.length > 0 || trackBackground) {
       // Native proof crossed awaits: final verdicts must not reuse the initial
       // command/PID (including a direct seat that became a shell meanwhile).
@@ -478,7 +505,7 @@ export class SeatIdentityReconciler {
     const readRunnerProcesses = () => runnerProcesses ??= Promise.resolve().then(() => this.readRunnerCensus());
     for (const seat of seats) {
       try {
-        const verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses);
+        const verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
         if (generation !== this.generation) return;
         if (!this.selectionIsCurrent(seat)) continue;
         if (!this.store.upsert(verdict)) continue;
@@ -593,6 +620,8 @@ export class SeatIdentityReconciler {
     native: TimedNativeProof | null,
     panes: Map<string, PaneObservation> | null = null,
     readRunnerProcesses: () => Promise<RunnerProcessCensus>,
+    nativeContradicted = false,
+    nativeSelected = false,
   ): Promise<SeatIdentityVerdict> {
     const base = {
       nodeId: seat.node_id,
@@ -602,7 +631,7 @@ export class SeatIdentityReconciler {
 
     // A null binding pane has two distinct causes. When the target session is
     // absent, that is a down-ranking missing-session fact. When it is live,
-    // only the binding is absent: named, and non-green for Codex.
+    // only the binding is absent; neither fact invents a process contradiction.
     if (!seat.tmux_pane) {
       if (!liveSessions.has(seat.session_name)) {
         return {
@@ -615,7 +644,7 @@ export class SeatIdentityReconciler {
       }
       return {
         ...base,
-        verdict: seat.runtime === "codex" ? "mismatch" : "binding_absent",
+        verdict: "binding_absent",
         evidenceSource: "tmux_session",
         reason: "binding_pane_missing",
         evidence: { registeredPane: null, observedPid: null, observedCommand: null, matchedLayer: null },
@@ -675,7 +704,7 @@ export class SeatIdentityReconciler {
       return this.tmuxUnavailableVerdict(seat, base.observedAt, !liveSessions.has(seat.session_name));
     }
     if (seat.runtime === "codex" || (seat.runtime === "claude-code" && (windowsShellHost(command)
-      || ((seat.resume_token != null || native !== null) && claudeHostNeedsNativeProof(command))))) {
+      || ((nativeSelected || seat.resume_token != null || native !== null) && claudeHostNeedsNativeProof(command))))) {
       let verified = native?.panePid === pid;
       if (verified && seat.runtime === "claude-code" && seat.resume_token == null) {
         // Runtime-only proof must still refer to the sole bound pane after the
@@ -684,10 +713,12 @@ export class SeatIdentityReconciler {
         const currentPid = await this.tmux.getPanePid(seat.tmux_pane).catch(() => null);
         verified = currentPanes?.length === 1 && currentPanes[0]?.id === seat.tmux_pane && currentPid === pid;
       }
+      const contradicted = nativeContradicted || (native !== null && native.panePid !== pid)
+        || (!isShellForeground(command?.trim().toLowerCase() ?? "") && classifyPaneRuntimeMatch(command, seat.runtime) === "mismatch");
       return {
-        ...base, verdict: verified ? "verified" : "mismatch",
+        ...base, verdict: verified ? "verified" : contradicted ? "mismatch" : "unconfirmed",
         observedAt: seat.runtime === "codex" && verified && native ? native.observedAt : base.observedAt,
-        evidenceSource: "pane_process", reason: verified ? null : "process_identity_ambiguous",
+        evidenceSource: "pane_process", reason: verified ? null : contradicted ? "process_identity_mismatch" : "process_identity_ambiguous",
         evidence: {
           registeredPane: seat.tmux_pane, observedPanePid: pid, observedPid: native?.process.pid ?? pid,
           ...(verified && native?.process.startedAt ? { observedPidStartedAt: native.process.startedAt } : {}),

@@ -8,6 +8,224 @@ deprecations, and behavioral changes. Breaking changes are called out explicitly
 
 ---
 
+## [0.7.30]
+
+OpenRig 0.7.30 is a patch for people who run a team of coding agents. `rig launch <rig> <seat>` for one seat in a pod now follows the conversation the seat is in now. A fresh launch and a handover also take a restore snapshot, so when that snapshot is taken, a seat in a pod stopped and launched again soon after comes back in its latest conversation; a whole-rig restore or a launch with `--snapshot-id` can still resume the older one (see Known issues). Stopping the daemon with a terminal view open now finishes cleanly, and a daemon start interrupted before a reboot no longer blocks the next one. You can also enroll one OpenRig in several of an account's networks, and a program connected to this daemon can reach a seat's terminal on a paired machine. Known issues says what can still fall short. Behaviour that changed and Known issues matter most to an agent on an install that was just upgraded to 0.7.30.
+
+### Before you upgrade
+
+Upgrading stops the daemon, backs up its database, installs the patch and starts the daemon again. The daemon's own stop command leaves your agents running. If systemd or launchd manages it, first check the settings below that keep the manager from stopping the seats too. Don't use `rig down` for the upgrade. The exact commands are under "For the agent doing the upgrade" below. The first start applies two database migrations: one adds a column for Claude Code's own compaction figure, and one lets an OpenRig hold enrollments in several networks. Going back to 0.7.29 on a migrated database isn't established, so keep the backup. Once this OpenRig has had a second enrollment, even one since removed, a 0.7.29 daemon treats every enrollment as active and refuses `rig network connect` by name (`installation_ambiguous`); connecting with `--hub` still works. ([#4395](https://github.com/mvschwarz/openrig/pull/4395))
+
+OpenRig now sends this machine's name to an account site when it enrolls, and shows it in Slack sender lines. The name is `host.name` if you've set it, otherwise the machine's hostname, or failing that the one rig it runs. If you'd rather not share the hostname, set `host.name` first. ([#4462](https://github.com/mvschwarz/openrig/pull/4462))
+
+### What gets better
+
+**Relaunching into the right conversation.** A fresh launch and a handover now each take a restore snapshot, so when that snapshot is taken, a seat in a pod stopped and launched again before the next periodic snapshot comes back in its latest conversation. A snapshot taken before Codex reported the new conversation's id still resumes that conversation. For a seat in a pod, an explicit `rig launch <rig> <seat>` now resumes the seat's current conversation even when the snapshot it uses names an older one. Its result says which conversation it followed, and warns when the snapshot was older. If the current conversation has no recorded id, the launch stops for a decision, as before, instead of resuming the older one. ([#4467](https://github.com/mvschwarz/openrig/pull/4467), [#4484](https://github.com/mvschwarz/openrig/pull/4484))
+
+**Questions to people.** A question to a person who is registered with no Slack or other connection waits for them where they're asked, and no "couldn't be woken" card about it reaches them an hour later. When an agent relays a person's answer to a pairing request that another agent receives, the receiving agent now makes the decision with `rig host approve` or `rig host deny`, instead of the request being refused. A reply line from another machine that names a command this machine has no route for is replaced with one that says so and names the setup that adds the route. ([#4476](https://github.com/mvschwarz/openrig/pull/4476), [#4485](https://github.com/mvschwarz/openrig/pull/4485), [#4469](https://github.com/mvschwarz/openrig/pull/4469))
+
+**Machines and networks.**
+- One OpenRig can be enrolled in several of an account's networks. Each network's code adds its own enrollment, and removing one leaves the others working. With more than one, `rig network connect --network <network>` picks the network; without it, a seat goes back through the network it last connected through, or is shown the choices. Enrollment choices print in a stable order. ([#4395](https://github.com/mvschwarz/openrig/pull/4395), [#4461](https://github.com/mvschwarz/openrig/pull/4461))
+- Each machine paired over HTTP reports its own name in `GET /api/hosts`, and Slack sender lines use it. An enroll sends this machine's name to the account site, which can show it. A machine paired over SSH has no name. ([#4462](https://github.com/mvschwarz/openrig/pull/4462))
+- A program connected to this daemon can open, watch and type into a seat's terminal on a machine it's paired with over HTTP, through the daemon (`/api/terminal/<session>?host=<id>`). OpenRig's TUI and `rig terminal` don't open these yet. ([#4437](https://github.com/mvschwarz/openrig/pull/4437))
+- `rig ps --resources` reports CPU, memory and free space on the disks OpenRig uses. A paired machine's figures are read through the daemon's route, `GET /api/ps/resources?host=<id>`. ([#4433](https://github.com/mvschwarz/openrig/pull/4433))
+- `rig daemon status` shows the addresses the daemon listens on and whether bearer checks are configured, and warns when a listener outside loopback and the tailnet has no operator or terminal bearer check. Loopback and tailnet listeners, including any address in 100.64.0.0/10 whether or not Tailscale assigned it, get no such warning. `rig doctor` and `rig daemon status` also warn when a listener is on a public address, and give the fix. ([#4455](https://github.com/mvschwarz/openrig/pull/4455), [#4486](https://github.com/mvschwarz/openrig/pull/4486))
+- `/healthz` describes the event loop over the last ten minutes, so a stall that has already ended still shows. ([#4468](https://github.com/mvschwarz/openrig/pull/4468))
+
+**Claude Code.** From Claude Code 2.1.336, the context figure is a share of the model's full window again, with Claude's own compaction figure beside it, for example `18% / 69% compaction (Claude)`. `rig compact-plan` shows how much room the managed compaction threshold leaves before Claude compacts on its own, and the reference says where to set it: on a 200K window, the default 80% leaves about 7,000 tokens, too little for OpenRig's preparation turn. A managed launch that keeps your custom status line now says why OpenRig's context collector wasn't added. `rig seat set-runtime --dry-run` checks that the installed Claude Code offers the selected permission mode. ([#4446](https://github.com/mvschwarz/openrig/pull/4446), [#4471](https://github.com/mvschwarz/openrig/pull/4471), [#4470](https://github.com/mvschwarz/openrig/pull/4470), [#4463](https://github.com/mvschwarz/openrig/pull/4463), [#4436](https://github.com/mvschwarz/openrig/pull/4436))
+
+After `rig provider switch` on a stopped Claude Code seat, the launch it prints brings back the conversation it names. For a seat in a pod, that's now the conversation the seat was in, not an older one from its last snapshot. For a seat in no pod whose snapshot can resume its conversation, it prints a `--snapshot-id` launch naming that snapshot; when only the periodic carry holds the conversation, it now saves the new login for the seat's next Claude start and prints no launch, instead of one that was refused. ([#4520](https://github.com/mvschwarz/openrig/pull/4520))
+
+**Codex.** OpenRig's activity hooks now stay in the file that holds your own Codex hooks, `config.toml` or `hooks.json`, and carry your disables and trust when they move. The profile check before a Codex seat launches fresh runs in the seat's working directory; a resume's check still runs in the daemon's directory when no Codex home is selected. When a resumed Codex seat is running but OpenRig couldn't prove it reopened the requested conversation, `rig ps --nodes` shows "conversation unverified" and `rig seat status` "Conversation: unverified since …". ([#4450](https://github.com/mvschwarz/openrig/pull/4450), [#4466](https://github.com/mvschwarz/openrig/pull/4466), [#4451](https://github.com/mvschwarz/openrig/pull/4451))
+
+**Seats, the daemon and terminals.**
+- `rig health` reports when a Claude Code or Codex seat runs a model or effort other than the one saved for it. ([#4430](https://github.com/mvschwarz/openrig/pull/4430))
+- Stopping the daemon with a terminal view open closes those views and finishes its cleanup, instead of running out of time. ([#4464](https://github.com/mvschwarz/openrig/pull/4464))
+- A daemon start interrupted before a reboot no longer blocks `rig daemon start` afterwards. ([#4457](https://github.com/mvschwarz/openrig/pull/4457))
+- On Homebrew, the commands OpenRig writes for seats and hooks keep working after Node is upgraded. Seats already running keep the commands they were given until they're launched again. ([#4454](https://github.com/mvschwarz/openrig/pull/4454))
+- A terminal viewer that's still connecting stays connected when the last other viewer leaves, and overlapping terminal previews share one capture. `rig terminal open --all` with Herdr waits up to 240 seconds, and says when it couldn't confirm the result, since a retry can open another workspace. ([#4440](https://github.com/mvschwarz/openrig/pull/4440), [#4447](https://github.com/mvschwarz/openrig/pull/4447), [#3482](https://github.com/mvschwarz/openrig/pull/3482))
+
+**Also.** `-ojson` reports errors as JSON, as `-o json` does, and TUI completion no longer cuts an emoji or other character in half. When `rig host edit` ends pull delivery, it says how many tasks still wait and how to restore it, and a transfer export keeps a reply's link note. There's a new reference for requests through OpenRig's MCP tools, and the network connector, telemetry and queue-delivery docs, and 0.7.28's corrected docs and help text, are brought up to date. ([#4445](https://github.com/mvschwarz/openrig/pull/4445), [#4448](https://github.com/mvschwarz/openrig/pull/4448), [#4431](https://github.com/mvschwarz/openrig/pull/4431), [#4438](https://github.com/mvschwarz/openrig/pull/4438), [#3330](https://github.com/mvschwarz/openrig/pull/3330), [#4458](https://github.com/mvschwarz/openrig/pull/4458), [#3708](https://github.com/mvschwarz/openrig/pull/3708), [#4439](https://github.com/mvschwarz/openrig/pull/4439), [#4444](https://github.com/mvschwarz/openrig/pull/4444))
+
+Every pull request in this release is listed in the [comparison with 0.7.29](https://github.com/mvschwarz/openrig/compare/v0.7.29...v0.7.30).
+
+### Behaviour that changed
+
+- **Context figures on Claude Code 2.1.336 and later:** the percentage OpenRig shows, the `contextUsage.percent` filter and the `context-usage-threshold` watchdog policy now use the full window, so when Claude's auto-compact window is smaller than the model's window, they read lower and fire later than in 0.7.29. Managed compaction and the warning and critical context states use Claude's own figure. ([#4446](https://github.com/mvschwarz/openrig/pull/4446))
+- **More about this machine on the daemon's read routes:**
+  - `/api/info` returns its name;
+  - `/healthz` lists the addresses the daemon listens on;
+  - `/api/ps/resources` adds CPU, memory and storage, including the paths it measures.
+
+  `GET /api/hosts` now checks each machine paired over HTTP for its terminal and name, presenting the credential this daemon holds for that machine; the credential isn't returned to the caller. These routes answer without a bearer token, as the daemon's other read routes do, so keep the daemon on loopback or a private network. ([#4462](https://github.com/mvschwarz/openrig/pull/4462), [#4455](https://github.com/mvschwarz/openrig/pull/4455), [#4433](https://github.com/mvschwarz/openrig/pull/4433), [#4437](https://github.com/mvschwarz/openrig/pull/4437))
+- **Paired terminals:** on a daemon with no terminal bearer configured, the default on loopback, any program that can reach it can open terminals on the machines it's paired with over HTTP, using the credential it holds for them. ([#4437](https://github.com/mvschwarz/openrig/pull/4437))
+- **A second enrollment at the same account site** now uses the code and adds an enrollment, for a network this OpenRig isn't already enrolled in; 0.7.29 refused it. A code for a network it already has is refused and isn't spent. ([#4395](https://github.com/mvschwarz/openrig/pull/4395))
+- **The OpenRig block in each seat's `CLAUDE.md` or `AGENTS.md`** is rewritten to the shorter version when OpenRig next writes that seat's startup files, unless it keeps the existing block, for example one you've edited; the launch then names it in its warnings. ([#3778](https://github.com/mvschwarz/openrig/pull/3778))
+- **Codex hooks:** when the daemon starts with a Codex seat, or a Codex seat launches, OpenRig's activity hooks can move between `config.toml` and `hooks.json`. ([#4450](https://github.com/mvschwarz/openrig/pull/4450))
+- **Homebrew:** Claude Code settings and OpenRig's activity endpoint file now name Node by its Homebrew `opt` link, `<prefix>/opt/<formula>/bin/node` (for example `opt/node@22/bin/node`), when that link points at the same Node. ([#4454](https://github.com/mvschwarz/openrig/pull/4454))
+- **Checks that run on their own:**
+  - the daemon compares each seat's running model and effort with its saved settings about once a minute, and a deliberate live model switch raises the finding until the saved value is updated ([#4430](https://github.com/mvschwarz/openrig/pull/4430));
+  - `rig seat set-runtime --dry-run` runs `claude --help` to read the permission modes, and the real switch checks again before it launches ([#4436](https://github.com/mvschwarz/openrig/pull/4436)).
+- **Daemon stop:** a stop whose terminal cleanup fails now reports `failed` instead of a clean stop. Later shutdown steps still run, but the clean mark isn't written, so the upgrade commands below stop before the backup. ([#4464](https://github.com/mvschwarz/openrig/pull/4464))
+- **MCP tool titles:** `rig_queue_claim` is now titled "Claim a request" and `rig_queue_update` "Mark a request done". Their names and behaviour are unchanged. Text that said a request was "handed on" now says "handed off". ([#4483](https://github.com/mvschwarz/openrig/pull/4483))
+
+### Known issues
+
+- **Relaunching into the right conversation:** these changes cover a seat relaunched right after a fresh launch or a handover, and an explicit `rig launch` for one seat. We tested a relaunch after a fresh launch, and after an upgrade from 0.7.29, with Codex and Claude Code seats on Linux. A relaunch after a handover, and macOS, weren't tested.
+  - `rig ps` still reads its own newest snapshot, so what it forecasts can differ from what a launch does.
+  - `rig launch --plan` for one seat doesn't name a conversation.
+  - A seat in no pod, such as a Claude Code session adopted with `rig bind`, isn't resumed by a plain `rig launch <rig> <seat>`; only `rig launch <rig> <seat> --snapshot-id <id>`, naming a snapshot that can resume that conversation, brings it back.
+  - If a fresh launch's snapshot can't be taken, the fresh launch's result says so. Until the next snapshot, a whole-rig restore or a launch with `--snapshot-id` can still resume the replaced conversation; for a seat in a pod, `rig launch <rig> <seat>` follows the current one.
+  - After `/clear` in a Claude Code seat in a pod, if the seat stops before an automatic snapshot saves its new conversation, `rig launch <rig> <seat>` can resume the older conversation without warning. A newer manual snapshot made with `rig snapshot` does not override an older automatic one on a plain launch. To use a manual snapshot that recorded the new conversation, name it with `rig launch <rig> <seat> --snapshot-id <id>`. `rig down` attempts an automatic snapshot before stopping the rig, but still stops it if the snapshot fails.
+
+  After a relaunch, read the result's warning and the conversation it followed.
+- **Codex hook trust:** 0.7.30 keeps 0.7.29's single Codex trust entry per OpenRig activity hook, keyed by the config file's resolved path, or its plain path when it can't be resolved.
+  - With the Codex home and folder layout unchanged, upgrading adds no trust entries for other spellings of that path. Other parts of the upgrade, such as moving the hooks between `config.toml` and `hooks.json`, can still write to Codex's config.
+  - A hook you turned off under another spelling of its path stays in your file, but OpenRig doesn't use it and doesn't move it with the hooks, and Codex may ask you to review the hooks again.
+  - If your Codex config file is reached through a link and your Codex version spells its path another way, Codex may ask you to review OpenRig's hooks again.
+  - Turning off individual OpenRig activity hooks in a Codex home (`enabled = false`) doesn't stop OpenRig from trusting its team plugin's own hooks when it installs, upgrades or starts that plugin. To keep OpenRig from adding that trust, run `rig config set runtime.codex.hooks_enabled false`; that doesn't remove trust already given.
+- **A daemon that stops answering:** a report of a Linux daemon that stops answering `/healthz` about ten minutes after each start, on a host where `lsof` is slow, is open and its cause isn't known. This release doesn't claim to fix it. If you see it, add what you see to [#4489](https://github.com/mvschwarz/openrig/issues/4489).
+- **Large-store performance:** in a generated test store with many stopped seats, saved snapshots and 2,357 malformed watchdog jobs, the rig summary took a few hundred milliseconds longer than in 0.7.29 when CPU was limited. With another slow request running, `rig ps` took about 150–230 milliseconds longer. Both versions repeatedly retried those invalid jobs. The size of these differences with valid watchdog jobs has not been measured.
+- **Context pressure:** on Claude Code 2.1.336 and later with a smaller auto-compact window, the context-pressure health finding may not reach 95% before Claude compacts on its own.
+- **Permission-mode preview:** if `rig seat set-runtime --dry-run` says it can't verify a Claude Code permission mode, the real switch still checks it before launching.
+- **Carried from 0.7.29:** the other known issues listed for 0.7.29 still apply, such as when your agent offers the chat plugin, kept-down seats after a restore, sending to another machine and `rig seat set-launch-wrapper`. This release changes two of them: relaunching after a fresh launch (above), and hosts that pull their tasks, where `rig host edit` and a `rig queue create` that lost its answer now say what to check. See the [0.7.29 notes](https://github.com/mvschwarz/openrig/blob/v0.7.29/docs/reference/whats-new.md).
+
+### For the agent doing the upgrade
+
+Run the upgrade in the environment that owns the daemon, keeping the same `OPENRIG_HOME` (legacy `RIGGED_HOME`) if it's set. If the daemon was started with `--db`, or with `OPENRIG_DB` (legacy `RIGGED_DB`) set differently from this shell, replace the `DB=` line below with that database path. Then pass the same `--db "$DB"` to every `rig daemon start`, including recovery: `rig config get db.path` reads this shell's configuration, not the running daemon's.
+
+```sh
+DB="$(rig config get db.path)" &&
+STOP="$(rig daemon stop)" && printf '%s\n' "$STOP" &&
+{ printf '%s\n' "$STOP" | grep -qx 'Daemon stopped' || { echo "The stop wasn't confirmed clean; see below before continuing." >&2; false; }; } &&
+BACKUP="$DB.before-0.7.30-$(date -u +%Y%m%dT%H%M%SZ)" &&
+{ [ ! -e "$BACKUP" ] || { echo "$BACKUP already exists; keep it and run again." >&2; false; }; } &&
+cp "$DB" "$BACKUP" &&
+{ [ ! -e "$DB-wal" ] || cp "$DB-wal" "$BACKUP-wal"; } &&
+npm install -g @openrig/cli@0.7.30 &&
+rig daemon start --db "$DB"
+```
+
+A failure stops the commands after it, so fix it before continuing. Back up and install only after `rig daemon stop` prints `Daemon stopped`. If it reports no recorded target or doesn't confirm the stop, make sure the daemon is running on its original home and database, then run the whole block again. `daemon-shutdown.json`, `daemon.log` and `rig context get help` explain an unconfirmed stop.
+
+If systemd or launchd runs the daemon, stop and start it through that manager instead, so a `Restart=always` or `KeepAlive` setting doesn't start the old daemon again, and don't run `rig daemon start` beside it.
+1. First check that stopping the unit keeps the seats running: systemd `KillMode=process`, or launchd `AbandonProcessGroup` set to true. Without that, stopping it ends every seat.
+2. Stop the unit and confirm its daemon has exited, then back up the database it opens and its `-wal` file if there is one. Check the unit's start command, service account, working directory and environment, not your interactive shell. For `rig daemon start`, use its `--db` path if supplied; otherwise use the path reported by `rig config get db.path` under those same settings. If the unit starts the daemon directly, use its non-empty `OPENRIG_DB`, then legacy `RIGGED_DB`; if neither names a path, use `openrig.sqlite` in that daemon's OpenRig home. Resolve any relative path from the unit's working directory.
+3. Run `npm install -g @openrig/cli@0.7.30`, and start the unit again.
+
+A daemon from 0.7.26 or earlier that a manager runs doesn't record itself, so `rig daemon stop` may refuse with `Daemon state is missing`. The `openrig-upgrade` skill walks these steps. The bundled `openrig` plugin is 0.7.30, and `openrig-core` is 0.1.47.
+
+### Credits
+
+Thanks to ANIRUDDHA ADAK (aniruddhaadak80), Claudius (cmgramse), Danny Keane, Devulapalli Naga Sri Vaishnavi, Hyein Cho (hyein-cbio), James B. Shields (Aummadour), Kevin (kevinb361), Leon.C (zichen0116), Mike Schwarz and Roberto Campos. Thanks also to Edward Bowie (Kayhusk), Thomas Mustard (tjmustard) and TlME, whose reports led to changes here.
+
+## [0.7.29]
+
+OpenRig 0.7.29 is a patch for people who run a team of coding agents. It keeps working on three things 0.7.28 left unfinished: a first useful result in the conversation you're working in, a daemon that answers while your team works, and stalled work reaching someone who can move it. In the change's own comparison, without a CPU limit, a busy daemon answered quick reads sooner while it archived old queue history. A parked task's timer can also be cleared without ending its wait, and a seat that should stay down after a restore says so, with its reason. None of the three is finished: Known issues says what can still fall short. Behaviour that changed and Known issues matter most to an agent on an install that was just upgraded to 0.7.29.
+
+### Before you upgrade
+
+Upgrading stops the daemon, backs up its database, installs the patch and starts the daemon again. Your agents keep running, so don't use `rig down` for it. The exact commands are under "For the agent doing the upgrade" below. The first start applies eight database migrations. They add tables, rebuild an existing table while preserving its rows, and mark every seat that has already had a session as started, so existing seats behave as before. Going back to 0.7.28 on a migrated database isn't established, so keep the backup. If you move a host's whole queue to another machine, upgrade the destination first: an archive that holds a live task and a record that a task with the same id was deleted now uses a format an older importer refuses. ([#4363](https://github.com/mvschwarz/openrig/pull/4363))
+
+### What gets better
+
+**A daemon that answers while your team works.** The queue's retention archive now works in short steps with a pause between them, so a daemon draining a large backlog of old queue history answers quick reads sooner. In the change's own comparison, on a daemon started over a large test history, the median health-check wait while archiving ran fell from about 35 ms to about 8 ms, and the median `rig ps` wait from about 155 ms to about 95 ms. Under a tight CPU limit there was no clear gain. Our test comparing 0.7.29 with 0.7.28 under load couldn't tell whether this release is faster or slower, because the background load differed between the runs. ([#4413](https://github.com/mvschwarz/openrig/pull/4413))
+
+**Stalled work reaching someone who can move it.** `rig queue clear-timer <task>` clears a parked task's own wake timer while the task stays parked, so a task waiting days on an outside event stops waking its owner without losing its blocker or history. Work that comes from a connected OpenRig through `rig network` now keeps waiting on its first question when a second question to its requester is refused, and goes back as it was when a question is refused outright. It also tells the seat which id the requester knows it by, and closes with a note instead of reading "Not picked up yet". `rig network peers` shows why a peer is unavailable. In Slack, a question that comes back to you unanswered after a timer becomes a short reminder in the original thread (see Behaviour that changed). ([#4353](https://github.com/mvschwarz/openrig/pull/4353), [#4376](https://github.com/mvschwarz/openrig/pull/4376), [#4392](https://github.com/mvschwarz/openrig/pull/4392), [#4396](https://github.com/mvschwarz/openrig/pull/4396), [#4388](https://github.com/mvschwarz/openrig/pull/4388), [#4411](https://github.com/mvschwarz/openrig/pull/4411))
+
+**A first useful result in the conversation you're working in.** The `rigs` skill now tells your agent to offer the openrig plugin, which brings your team's replies into the conversation you're working in, at one defined point (after your other setup questions, in a message of its own), and after you say yes, to keep the install within reach until it's done. Known issues says how that went in our tests. Setup and the skill name each change OpenRig makes to Codex's shared config before Codex seats first start. On a Codex seat, when OpenRig's own earlier message is left unsent in the input box, OpenRig now submits it on its own before typing the next one, as it already did on Claude Code seats, so the two arrive as separate turns. A launch whose typed command the pane's shell never ran now says so and quotes the pane's last lines. ([#4298](https://github.com/mvschwarz/openrig/pull/4298), [#4348](https://github.com/mvschwarz/openrig/pull/4348), [#4354](https://github.com/mvschwarz/openrig/pull/4354), [#4350](https://github.com/mvschwarz/openrig/pull/4350))
+
+**Restore and launch.** You can stop a seat before it ever starts. Restore, `rig up`, `rig start` and `keep_alive` then leave it down until you start it with `rig launch <rig> <seat>`. After a restore, a seat that stays down is shown as kept down, with its reason, by restore's check, preview and status, by `rig start`'s summary and in the TUI's rig and host views. That covers a seat-pool agent the pool drained, and a seat stopped before its first start. A managed restore can read the context packs and project file its own guidance names without stopping at a Read prompt. A detached community-harness seat restarts with its saved harness, and a launch with no runtime adapter rolls back instead of leaving a bare shell. ([#4334](https://github.com/mvschwarz/openrig/pull/4334), [#4333](https://github.com/mvschwarz/openrig/pull/4333), [#4425](https://github.com/mvschwarz/openrig/pull/4425), [#4374](https://github.com/mvschwarz/openrig/pull/4374), [#4391](https://github.com/mvschwarz/openrig/pull/4391), [#4408](https://github.com/mvschwarz/openrig/pull/4408))
+
+**Also new.**
+- `rig seat restart <seat> --keep-conversation` now restarts a Claude Code seat in place, on the version its installation selects, keeping its conversation. `--plan` shows what it would do.
+- `rig exec history` lists a rig's `rig exec` runs, and `rig exec run <task> --from-run <runId>` takes another turn in a finished run's recorded session.
+- `rig seat set-launch-wrapper <seat> --argv-file <path> --reason <text>` sets an existing seat's launch wrapper for its next launch, and `--clear` removes it.
+- `rig resource link` keeps a rig's catalog of outside links against a task or workflow.
+- `rig queue list --updated-since <time>` filters by update time.
+- `rig seat status` shows the compactions reported for each agent that has held the seat, the current one first.
+- Programs that use the daemon's HTTP API can send to a seat on another registered machine, read its reply, and read that machine's queue. This works only with a host registered over HTTP. It adds no screen and no interactive terminal, and changes no default.
+
+([#4258](https://github.com/mvschwarz/openrig/pull/4258), [#4351](https://github.com/mvschwarz/openrig/pull/4351), [#3851](https://github.com/mvschwarz/openrig/pull/3851), [#4297](https://github.com/mvschwarz/openrig/pull/4297), [#4311](https://github.com/mvschwarz/openrig/pull/4311), [#4230](https://github.com/mvschwarz/openrig/pull/4230), [#4397](https://github.com/mvschwarz/openrig/pull/4397), [#4389](https://github.com/mvschwarz/openrig/pull/4389))
+
+There are also fixes across the TUI, `rig walk`, `rig exec`, `rig resource list`, workflow traces, remote `rig auth`, usage readings, plugin lookups and transcript reads, and clearer docs. Every pull request in this release is listed in the [comparison with 0.7.28](https://github.com/mvschwarz/openrig/compare/v0.7.28...v0.7.29).
+
+### Behaviour that changed
+
+- `rig seat restart --keep-conversation` now restarts Claude Code seats, which 0.7.28 refused. Under the default team permission policy, `rig seat restart --plan` counts as a read. ([#4258](https://github.com/mvschwarz/openrig/pull/4258))
+- `rig seat stop` on a seat that has never started now records the stop instead of returning `no_session`, and the seat stays down until you launch it. ([#4334](https://github.com/mvschwarz/openrig/pull/4334))
+- Every managed Claude Code launch can now read these without a prompt:
+  - the Markdown in OpenRig's shipped context packs, your context root and the workspace's `.openrig/context-packs`;
+  - the workspace's `project.yaml` files.
+
+  Your own deny and ask rules still take precedence. A seat that's already running gets this at its next launch. ([#4374](https://github.com/mvschwarz/openrig/pull/4374))
+- When OpenRig's own earlier message is still unsent in a Claude Code or Codex seat's input box, and pressing Enter again doesn't submit it, the next send isn't typed onto it. Instead it returns `target_needs_input` with `sent: false`. ([#4354](https://github.com/mvschwarz/openrig/pull/4354))
+- On a Codex seat where you turned off one of OpenRig's activity hooks, the matching relay in the openrig-core plugin is now turned off too, starting at the upgrade. ([#4355](https://github.com/mvschwarz/openrig/pull/4355))
+- Slack ([#4411](https://github.com/mvschwarz/openrig/pull/4411)):
+  - When a timer brings the same unanswered question back to the same person, Slack gets a short reminder in the original thread, and the earlier message reads "Asked again".
+  - The first repeat of a question posted before the upgrade still comes in full.
+  - At the upgrade, older messages with that history are edited once, without a notification.
+  - If an agent closes an eligible question or update before Slack posts it, Slack can still show a closed notice. It names who closed it, shows the recorded resolution, and says no answer is needed. This covers closes from the last hour, and a notice already answered or delivered isn't posted again.
+  - A settled message can show its recorded resolution.
+- Draining old queue history takes longer, and a large backlog can continue on later daily sweeps. ([#4413](https://github.com/mvschwarz/openrig/pull/4413))
+- A transcript's tail and search results are redacted like the full transcript: text shaped like a credential comes back as `[REDACTED]`. ([#4373](https://github.com/mvschwarz/openrig/pull/4373))
+- The daemon no longer requests a plugin download when it starts. Local plugin copies and skill installs are unchanged. ([#4348](https://github.com/mvschwarz/openrig/pull/4348))
+- Model checks ([#4010](https://github.com/mvschwarz/openrig/pull/4010)):
+  - A Claude Code seat pinned to `default` or `opusplan` shows its model as unchecked instead of diverged.
+  - A seat pinned to `best` is checked like one pinned to `opus`.
+- A seat's tmux session keeps its latest launch's `OPENRIG_SEAT_LAUNCH_DIR`, `OPENRIG_SEAT_PROJECT_DIR` and `OPENRIG_NODE`, so new panes stop inheriting an earlier launch's folder. ([#4274](https://github.com/mvschwarz/openrig/pull/4274))
+- Under the default team permission policy, a team's Claude Code seats can run `rig seat set-launch-wrapper` without asking you, as they can other `rig` commands. A wrapper runs at that seat's next launch. ([#3851](https://github.com/mvschwarz/openrig/pull/3851))
+- The daemon's own entry point answers `--help` and `--version` without starting, and warns about other arguments. ([#4338](https://github.com/mvschwarz/openrig/pull/4338))
+
+### Known issues
+
+- **The chat plugin:** across five test conversations with a Claude agent (mostly Claude Haiku) and a simulated person, the agent offered the plugin in three, and never at the defined point in a message of its own: once late, in its end-of-work summary, once alongside another setup question, and once ahead of its point. In the other two, the person declined before any offer, or no offer was made. The plugin was installed in two conversations, and in one of them the team's questions then arrived through it. With Codex as the agent, the offer wasn't made in any of three test conversations; once the plugin was installed, a separate test showed it bringing the team's question and result into a Codex conversation. Each conversation ran once. If the plugin isn't active, your agent needs to check for the team's replies. In a Codex conversation without an active plugin, the team's questions reach you only while your agent is working on a turn, so a later question waits for your next message.
+- **Codex hook trust:** 0.7.29 keeps 0.7.28's single Codex trust entry per OpenRig activity hook, keyed by the config file's resolved path, or its plain path when it can't be resolved.
+  - Upgrading from 0.7.28 with the same paths and folder layout adds no other spellings of that entry. Other parts of the upgrade can still write to Codex's config.
+  - If you turned an OpenRig hook off under a different spelling of its path, that setting stays in your file but OpenRig doesn't use it when it writes that trust entry, and Codex may ask you to review the hooks again.
+  - Turning off OpenRig's activity hooks doesn't stop OpenRig from trusting its team plugin's hooks when it installs, upgrades or starts that plugin. To prevent that, run `rig config set runtime.codex.hooks_enabled false`, which doesn't remove trust already given.
+- **Kept-down seats after a restore:** this was checked on one test team for each case, including a rig whose pool agents were all drained. We did not exercise the start action of `rig start`, a cold start, or `keep_alive` for these cases. The TUI's local-host table and the web view's restore button haven't been checked. A pool agent that isn't drained can still need a decision about resuming its conversation or starting fresh. Read the reason shown before choosing how to start it.
+- **Sending to another machine** uses the credential registered for that host. A machine whose terminal needs a different credential can't be sent to or captured this way, though its saved transcript tail can still be read. The tail comes from the saved transcript, so it may not show the newest output, and searching it stays local. In our tests the agents on the other machine were stand-ins, not real models.
+- **Relaunching a seat after a fresh launch:** a seat that was started fresh, then stopped and launched again, can come back in the conversation the fresh launch replaced, while reporting that it resumed. Your latest exchange is then missing from what the seat continues with. We measured this with a Codex seat, once on 0.7.29 and once on 0.7.28, so it isn't new in this release. In that test the newer conversation's record remained.
+- **`rig seat set-launch-wrapper`** hasn't been run with a real wrapper at launch in our tests, so try it on a test seat first.
+- **Hosts that pull their tasks:**
+  - When `rig host edit` ends pull delivery to a host, it doesn't say how many tasks still wait for it or how to restore delivery.
+  - When a `rig queue create` to another host loses its answer, check that host before you retry, because a retry may not be recognized as the same task.
+- **Carried from 0.7.28:** the other known issues listed for 0.7.28, such as Codex config files that are symbolic links and hosts running a mix of versions (upgrade the host the others report to first), still apply. This release changes two of them. Keep their workarounds:
+  - A message to a seat can sit unsent in its input box. OpenRig now submits its own earlier message before typing the next one on Codex seats too, and when Enter still doesn't submit it, the next send returns `target_needs_input` instead of typing onto it. Our tests confirmed this on Codex seats, with a stand-in agent and one run per case: OpenRig's earlier message and the next one arrived as separate inputs, and when Enter didn't submit, the next send returned `target_needs_input` and left a draft in the box untouched. On Claude Code seats our tests measured the same results as on 0.7.28. If a send says it's unconfirmed, look with `rig capture <seat>` and press Enter in that pane.
+  - A managed restore can stop at a Read prompt when the seat opens a file its restore grants don't cover. The grants now include the context packs and project file the restore's own guidance names, from a seat's next launch. Our tests of 0.7.29 haven't confirmed this change yet. If a restore still stops at a Read prompt, answer it.
+
+  See the [0.7.28 notes](https://github.com/mvschwarz/openrig/blob/v0.7.28/docs/reference/whats-new.md).
+
+### For the agent doing the upgrade
+
+Run the upgrade in the environment that owns the daemon, keeping the same `OPENRIG_HOME` (legacy `RIGGED_HOME`) if it's set. If the daemon was started with `--db`, or with `OPENRIG_DB` (legacy `RIGGED_DB`) set differently from this shell, replace the `DB=` line below with that database path. Then pass the same `--db "$DB"` to every `rig daemon start`, including recovery: `rig config get db.path` reads this shell's configuration, not the running daemon's.
+
+```sh
+DB="$(rig config get db.path)" &&
+STOP="$(rig daemon stop)" && printf '%s\n' "$STOP" &&
+{ printf '%s\n' "$STOP" | grep -qx 'Daemon stopped' || { echo "The stop wasn't confirmed clean; see below before continuing." >&2; false; }; } &&
+BACKUP="$DB.before-0.7.29-$(date -u +%Y%m%dT%H%M%SZ)" &&
+{ [ ! -e "$BACKUP" ] || { echo "$BACKUP already exists; keep it and run again." >&2; false; }; } &&
+cp "$DB" "$BACKUP" &&
+{ [ ! -e "$DB-wal" ] || cp "$DB-wal" "$BACKUP-wal"; } &&
+npm install -g @openrig/cli@0.7.29 &&
+rig daemon start --db "$DB"
+```
+
+A failure stops the commands after it, so fix it before continuing. Back up and install only after `rig daemon stop` prints `Daemon stopped`. If it reports no recorded target or doesn't confirm the stop, make sure the daemon is running on its original home and database, then run the whole block again. `daemon-shutdown.json`, `daemon.log` and `rig context get help` explain an unconfirmed stop.
+
+If systemd or launchd runs the daemon, stop and start it through that manager instead, so a `Restart=always` or `KeepAlive` setting doesn't start the old daemon again, and don't run `rig daemon start` beside it.
+1. First check that stopping the unit keeps the seats running: systemd `KillMode=process`, or launchd `AbandonProcessGroup` set to true. Without that, stopping it ends every seat.
+2. Back up the database its environment names (`OPENRIG_DB`, default `$OPENRIG_HOME/openrig.sqlite`), and its `-wal` file if there is one.
+3. Run `npm install -g @openrig/cli@0.7.29`, and start the unit again.
+
+A daemon from 0.7.26 or earlier that a manager runs doesn't record itself, so `rig daemon stop` may refuse with `Daemon state is missing`. The `openrig-upgrade` skill walks these steps. The bundled `openrig` plugin is 0.7.29, and `openrig-core` is 0.1.47.
+
+### Credits
+
+Thanks to Danny Keane, Dery Ferdika, Devulapalli Naga Sri Vaishnavi, Edward Bowie (Kayhusk), James B. Shields (Aummadour), JUSHUANGHUI LI, Kevin (kevinb361), Leon.C (zichen0116), Mike Schwarz, Paul Eipper (lkraider), phoenixai (deveryman), PohpeDJH, Roberto Campos, TheoCui (TheoCui-Saulcy), Zach Rodgers and ziadeh. Thanks also to Mark Thompson (sh4i-yurei) and Matthew Tapper, whose reports led to fixes here.
+
 ## [0.7.28]
 
 OpenRig 0.7.28 is a patch for people who run a team of coding agents. When you hand work to a team from the conversation you're working in, OpenRig now tells you when that work has no way back to you, and how to give it one. The CLI now sends a request again when its connection failed before the request could reach the daemon, such as a connection refused while the daemon restarts, and more stalled work reaches a seat that can act on it. None of this is finished: Known issues says what can still fall short. Behaviour that changed and Known issues matter most to an agent on an install that was just upgraded to 0.7.28.

@@ -9,9 +9,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
@@ -22,6 +19,7 @@ import { addHumanFragment, humansDir, loadHumanRegistry, writeProjection } from 
 import { resolveHumanDeliveryReadiness } from "../src/domain/gateway/human-readiness.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { makeHumanReplyResolver } from "../src/domain/gateway/slack/slack-subsystem.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const ASKER = "writer@rig";
 
@@ -35,8 +33,7 @@ describe("shared-workspace people", () => {
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "shared-workspace-humans-"));
     vi.stubEnv("OPENRIG_HOME", home);
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true });
     contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });

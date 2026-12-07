@@ -32,6 +32,7 @@ import type { QueueNudgeTransport } from "../src/domain/queue-repository.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rmSync } from "node:fs";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 interface SendCall {
   session: string;
@@ -74,8 +75,7 @@ function makeMockTransport(): {
 }
 
 function makeHarness(opts?: { deferTransport?: boolean; resolveOccupantGeneration?: () => string | null }) {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const bus = new EventBus(db);
   const outbox = new OutboxHandler(db);
   const { transport, calls, outcome } = makeMockTransport();
@@ -101,8 +101,7 @@ function makeHarness(opts?: { deferTransport?: boolean; resolveOccupantGeneratio
 // guarantee, so it must fail closed rather than silently close without an intent.
 describe("W1 MF2 — the atomic seam is mandatory and single-DB", () => {
   it("attachOutbox REJECTS an outbox backed by a different DB connection (split-DB)", () => {
-    const db1 = createDb();
-    migrate(db1, ALL_MIGRATIONS);
+    const db1 = createAllMigrationsTestDb();
     const db2 = createDb();
     migrate(db2, [outboxEntriesSchema]);
     const repo = new QueueRepository(db1, new EventBus(db1), { validateRig: () => true });
@@ -113,8 +112,7 @@ describe("W1 MF2 — the atomic seam is mandatory and single-DB", () => {
   });
 
   it("a nudge-intended terminal handoff with NO outbox attached FAILS CLOSED (no silent close-without-intent)", async () => {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const { transport } = makeMockTransport();
     const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     repo.attachTransport(transport);
@@ -131,8 +129,7 @@ describe("W1 MF2 — the atomic seam is mandatory and single-DB", () => {
   });
 
   it("a nudge:false terminal handoff with NO outbox is allowed (no wake intended ⇒ no store needed)", async () => {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     const source = await repo.create({ nudge: false,
       sourceSession: "planner@rig", destinationSession: "driver@rig", body: "x",
@@ -488,8 +485,7 @@ describe("W1 MF3 — overlapping drains send the external wake exactly once", ()
 // stage time) and delivery replays it verbatim.
 describe("W1 MF4 — the intent freezes its emitting generation/envelope", () => {
   it("freeze: the staged intent carries the SOURCE generation resolved at STAGE time", async () => {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const { transport } = makeMockTransport();
     const repo = new QueueRepository(db, new EventBus(db), {
       validateRig: () => true,
@@ -509,8 +505,7 @@ describe("W1 MF4 — the intent freezes its emitting generation/envelope", () =>
   });
 
   it("no relabel: recovery delivers the FROZEN envelope verbatim after a tenure swap", async () => {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const { transport, calls, outcome } = makeMockTransport();
     // A resolver that would relabel to the CURRENT occupant if delivery re-resolved.
     const repo = new QueueRepository(db, new EventBus(db), {

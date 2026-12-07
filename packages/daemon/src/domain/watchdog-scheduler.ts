@@ -145,6 +145,9 @@ export class WatchdogScheduler {
     for (const job of active) {
       if (this.shuttingDown) return;
       if (!isDue(job, nowMs)) continue;
+      // A job whose unchanged stored spec is already known to be unusable would fail the same way again: the pass leaves it
+      // out (still counted, and still shown in list and status) until its spec changes.
+      if (this.policyEngine.passesOverInvalidSpec(job)) continue;
       // Let the event loop take a turn between jobs (the #2649 pattern): an evaluate that does its work without real I/O
       // resolves at once, and awaiting it only runs microtasks, so without this one pass over every due job held the
       // loop, and no request was answered until it ended. A job stopped meanwhile isn't evaluated; order is unchanged.
@@ -157,8 +160,9 @@ export class WatchdogScheduler {
       try {
         await this.policyEngine.evaluate(job, passStartedAt.toISOString(), pass);
       } catch (err) {
-        // A stored spec the daemon can't read or use fails the same way on every pass. It's reported once for that spec
-        // and shown in `rig watchdog list` and `status`; the job is retried as before, and the other jobs keep running.
+        // A stored spec the daemon can't read or use would fail the same way on every pass. It's reported once for that
+        // spec and shown in `rig watchdog list` and `status`, later passes leave the job out until its spec changes, and
+        // the other jobs keep running. Any other error is logged and retried on each pass.
         const noted = this.policyEngine.noteInvalidSpec(job, err);
         if (noted !== "known") this.onTickError(noted === "new" ? invalidSpecReport(job, err) : err);
       }

@@ -167,7 +167,8 @@ export function seatPoolNotArmedText(arming: Extract<SeatPoolArming, { armed: fa
   return `seat pool not armed: ${arming.missing.join(" and ")} missing`;
 }
 
-function specContext(specYaml: string): Record<string, unknown> {
+/** The `context:` block of a job's stored spec, or an empty one when the spec has none or can't be read. */
+export function specContext(specYaml: string): Record<string, unknown> {
   try {
     const parsed = parseYaml(specYaml) as unknown;
     const context = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>)["context"] : undefined;

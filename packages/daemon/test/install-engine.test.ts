@@ -21,7 +21,7 @@ import { InstallEngine, type EngineFsOps } from "../src/domain/install-engine.js
 import type { InstallPlanEntry } from "../src/domain/install-planner.js";
 import type { RefinedInstallPlan } from "../src/domain/conflict-detector.js";
 import type { PolicyResult } from "../src/domain/install-policy.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 function realFs(tmpDir: string): EngineFsOps {
@@ -73,8 +73,7 @@ describe("InstallEngine", () => {
   let pkgRoot: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     pkgRepo = new PackageRepository(db);
     installRepo = new InstallRepository(db);
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rigged-test-"));

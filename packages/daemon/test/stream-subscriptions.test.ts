@@ -21,6 +21,7 @@ import { READ_PAGE_BYTES, listSubscriptions, readPage, subscribe } from "../src/
 import { pruneStreamItems, runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import { streamRoutes } from "../src/routes/stream.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const EARLIER = "2020-01-01T00:00:00.000Z";
 
@@ -139,8 +140,7 @@ describe("stream hub readers (slice 22 outcome 9)", () => {
     // The count cap doesn't touch it either.
     expect(pruneStreamItems(upgraded, { nowIso: new Date().toISOString(), streamMaxItems: 1 })).toEqual({ deletedRows: 0 });
     upgraded.close();
-    const fresh = createDb();
-    migrate(fresh, ALL_MIGRATIONS);
+    const fresh = createAllMigrationsTestDb();
     const freshStream = new StreamStore(fresh, new EventBus(fresh));
     freshStream.emit({ streamItemId: "F1", sourceSession: "poster@rig", body: "a fresh install's item" });
     expect(pruneStreamItems(fresh, { nowIso: later })).toEqual({ deletedRows: 1 });
@@ -149,8 +149,7 @@ describe("stream hub readers (slice 22 outcome 9)", () => {
   });
 
   it("the daemon's retention sweep runs the stream pass", async () => {
-    const full = createDb();
-    migrate(full, ALL_MIGRATIONS);
+    const full = createAllMigrationsTestDb();
     const fullStream = new StreamStore(full, new EventBus(full));
     fullStream.emit({ streamItemId: "OLD", sourceSession: "poster@rig", body: "old" });
     expect(await runQueueRetentionSweep(full, { nowIso: new Date(Date.now() + 40 * 86_400_000).toISOString() }))

@@ -26,6 +26,7 @@ resets that seat's idle clock.
 | Empty inbox | no `queue_items` in `pending`, `blocked` or `in-progress` addressed to the seat | skip this seat, decision `pending-work` |
 | Not a claimed session | the latest session's `origin` is `launched` | skip (adopted sessions are never stopped by the reaper) |
 | Not restore-pending | `startup_status` is `ready`; `restoreOutcome` is not `awaiting-decision` | skip |
+| Resumes its conversation | the seat's `restore_policy` (else its latest session's) is `resume_if_possible`, the default | skip (a `relaunch_fresh` or `checkpoint_only` seat is never stopped by the reaper) |
 | Running agent seat | node kind `agent`, runtime not `terminal`, lifecycle state `running` | skip permanently |
 | Rig opted in, not protected | `opt_in_rigs` includes the rig; `protected_rigs` does not; `coordination` is always protected | skip permanently |
 | Clean workspace | for every repo in the rig's workspace block (plus each seat's working directory): `git status --porcelain` empty **and** no commits ahead of the upstream | skip the **whole rig** this pass, decision `dirty-workspace`; a probe failure is `defer-probe-failed` |

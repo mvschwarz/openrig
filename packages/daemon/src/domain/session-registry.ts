@@ -10,6 +10,7 @@ import { formatWatchdogRegistrationError } from "./watchdog-auto-registration.js
 import type { ClaudeLaunchedProcess, ClaudeResumeRotation } from "./native-process-lineage.js";
 import { parseClaudeLaunchRecord, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { reusedStatement } from "../db/reused-statement.js";
+import type { SessionContinuity, SessionRecap } from "./native-session-history.js";
 
 // GHOST-STAGE atom-B (P12 3548d8eb) — the occupant-generation tenure.
 export type OccupantKind = "initial" | "handover" | "adopt" | "fresh";
@@ -78,6 +79,38 @@ export function claudeResumeRotation(row: {
   const launch = launchedProcess(row.resume_launch_process);
   if (!hooked || !launch || launch.token !== from || launch.pid !== hooked.pid || launch.startedAt !== hooked.startedAt) return null;
   return { token: from, process: { pid: hooked.pid, startedAt: hooked.startedAt } };
+}
+
+/** #3484: the rotation a Codex identity proof may accept besides the stored token: the conversation the seat's Codex
+ *  process was started to resume, when a hook sent by that same process (read from the process table by the daemon)
+ *  then reported the stored token (a `/clear` in the same process). Only that process's argv may name the earlier
+ *  conversation. Null unless the stored token is still that hook's own record. Callers pass it as `rotation`. */
+export function codexResumeRotation(row: {
+  resume_token?: string | null;
+  resume_provenance?: string | null;
+  resume_rotated_from?: string | null;
+  resume_rotated_process?: string | null;
+} | null | undefined): ClaudeResumeRotation | null {
+  if (!row || row.resume_provenance !== "hook") return null;
+  const from = row.resume_rotated_from?.trim();
+  if (!from || from === row.resume_token?.trim()) return null;
+  const hooked = launchedProcess(row.resume_rotated_process);
+  return hooked ? { token: from, process: { pid: hooked.pid, startedAt: hooked.startedAt } } : null;
+}
+
+/** #3484: the process the daemon's own resume launch proved on the stored conversation (a hook never records it). It is
+ *  kept in the rotation columns with the stored token as `resume_rotated_from`, which is no rotation
+ *  (see `codexResumeRotation`). Only a rotation of that same process (pid and start time) may later be recorded. */
+export function codexResumeAnchor(row: {
+  resume_token?: string | null;
+  resume_rotated_from?: string | null;
+  resume_rotated_process?: string | null;
+} | null | undefined): ClaudeLaunchedProcess | null {
+  if (!row) return null;
+  const token = row.resume_token?.trim();
+  if (!token || row.resume_rotated_from?.trim() !== token) return null;
+  const hooked = launchedProcess(row.resume_rotated_process);
+  return hooked ? { pid: hooked.pid, startedAt: hooked.startedAt } : null;
 }
 
 /** #3766: a Claude seat's launch fence, when it applies (set for the seat's current occupant generation). `process` is
@@ -368,6 +401,18 @@ export class SessionRegistry {
     try { this.db.prepare("UPDATE sessions SET launched_cwd = ? WHERE id = ?").run(cwd, sessionId); } catch { /* no column */ }
   }
 
+  /** What started this session, recorded by the start path that made the row (migration 210). Each path writes it once it
+   *  knows: a restore writes 'resumed' only once startup resumed the native conversation, and 'fresh' when it fell back.
+   *  A database without the column records none. */
+  setContinuity(sessionId: string, continuity: SessionContinuity): void {
+    try { this.db.prepare("UPDATE sessions SET continuity = ? WHERE id = ?").run(continuity, sessionId); } catch { /* no column */ }
+  }
+
+  /** What was seen of a predecessor recap sent as this session's first input (handover's evidence terms), or 'none'. */
+  setRecap(sessionId: string, recap: SessionRecap): void {
+    try { this.db.prepare("UPDATE sessions SET recap = ? WHERE id = ?").run(recap, sessionId); } catch { /* no column */ }
+  }
+
   /** Register a claimed session — skips naming validation, sets origin='claimed', startup_status='ready'. */
   registerClaimedSession(
     nodeId: string,
@@ -382,6 +427,9 @@ export class SessionRegistry {
         "INSERT INTO sessions (id, node_id, session_name, status, origin, startup_status, restore_policy) VALUES (?, ?, ?, 'running', 'claimed', 'ready', COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible'))"
       )
       .run(id, nodeId, sessionName, nodeId);
+    // An adopted process wasn't started by OpenRig: that's what started this session. A handover's or runtime switch's
+    // successor (kind "handover") is recorded by that path, which knows its source.
+    if (kind === "adopt") this.setContinuity(id, "adopted");
     this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
     try { new ActivityGrantStore(this.db).reconcileBinding(nodeId); }
@@ -750,6 +798,53 @@ export class SessionRegistry {
       }
       return written;
     })();
+  }
+
+  /** Record a Codex SessionStart hook's conversation id (#3484). The write follows `updateResumeToken`'s hook rank.
+   *  `from` is set when the daemon read the hook's own process as the one running the conversation the row stored (`storedToken`)
+   *  then: that process and the earlier conversation its argv names. The rotation is recorded only when, at the write, the
+   *  row still stores that conversation (the one the launch proved) and still records that same process; otherwise the
+   *  token is written as for any hook and no rotation is recorded, so the send guard keeps refusing. */
+  recordCodexHookSessionIdentity(
+    sessionId: string,
+    type: string,
+    token: string,
+    from?: { token: string; process: ClaudeLaunchedProcess; storedToken: string } | null,
+  ): boolean {
+    return this.db.transaction(() => {
+      const current = this.db.prepare("SELECT resume_token, resume_provenance, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?").get(sessionId) as
+        Parameters<typeof codexResumeRotation>[0];
+      // Only the first move away from the conversation the launch proved: two reports of later `/clear` can reach the
+      // route in either order, and nothing here can tell which is the newer (see the route).
+      const recorded = codexResumeAnchor(current);
+      const stands = !!from && !!recorded && from.token === from.storedToken && current?.resume_token?.trim() === from.storedToken
+        && recorded.pid === from.process.pid && recorded.startedAt === from.process.startedAt;
+      const written = this.updateResumeToken(sessionId, type, token, "hook");
+      if (written && stands) {
+        // A rotation when the conversation moved; when it is back on the one the process started on, the same record is
+        // that conversation's anchor again.
+        this.db.prepare("UPDATE sessions SET resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ?")
+          .run(from!.token, JSON.stringify({ pid: from!.process.pid, startedAt: from!.process.startedAt }), sessionId);
+      }
+      return written;
+    })();
+  }
+
+  /** The process a Codex resume launch proved on `token` (#3484), kept as the anchor a later rotation must match.
+   *  Recorded only while the row's stored conversation is that token. */
+  recordCodexResumeLaunchAnchor(sessionId: string, token: string, process: ClaudeLaunchedProcess): boolean {
+    const wanted = token.trim();
+    if (!wanted) return false;
+    return this.db.prepare("UPDATE sessions SET resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ? AND trim(resume_token) = ?")
+      .run(wanted, JSON.stringify({ pid: process.pid, startedAt: process.startedAt }), sessionId, wanted).changes > 0;
+  }
+
+  /** The conversation a Codex row records, the rotation recorded with it and the anchor (#3484). */
+  codexResumeState(sessionId: string): { token: string | null; rotation: ClaudeResumeRotation | null; anchor: ClaudeLaunchedProcess | null } {
+    const row = this.db.prepare(
+      "SELECT resume_token, resume_provenance, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?",
+    ).get(sessionId) as Parameters<typeof codexResumeRotation>[0];
+    return { token: row?.resume_token?.trim() || null, rotation: codexResumeRotation(row), anchor: codexResumeAnchor(row) };
   }
 
   /** The resume launch armed for this row and not yet consumed by a hook, if any. */

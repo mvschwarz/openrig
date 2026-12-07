@@ -481,6 +481,25 @@ describe("SnapshotRepository", () => {
       expect(result).toBeNull();
     });
 
+    it("reads a snapshot it found not restore-usable only once, and still finds a usable one saved later", () => {
+      insertRaw("s-no-rig", "rig-1", "manual", JSON.stringify({ nodes: [], edges: [], sessions: [], checkpoints: {} }), "2026-04-28 11:00:00");
+      insertRaw("s-broken", "rig-1", "manual", "{ not json", "2026-04-28 12:00:00");
+      const prepare = vi.spyOn(db, "prepare");
+      const rowReads = () => prepare.mock.calls.filter(([sql]) => sql === "SELECT * FROM snapshots WHERE id = ?").length;
+      try {
+        expect(repo.findLatestRestoreUsable("rig-1")).toBeNull();
+        expect(rowReads()).toBe(2);
+        expect(new SnapshotRepository(db).findLatestRestoreUsable("rig-1")).toBeNull(); // per database, not per repository
+        expect(rowReads()).toBe(2);
+        insertRaw("s-good", "rig-1", "manual", JSON.stringify(dataWithSession()), "2026-04-28 13:00:00");
+        expect(repo.findLatestRestoreUsable("rig-1")?.id).toBe("s-good");
+        expect(repo.findLatestRestoreUsable("rig-1")?.id).toBe("s-good"); // a usable snapshot is read again on every call
+        expect(rowReads()).toBe(4);
+      } finally {
+        prepare.mockRestore();
+      }
+    });
+
     it("accepts a snapshot with empty sessions array (matches validatePreRestore)", () => {
       // RestoreOrchestrator.validatePreRestore allows an empty sessions array
       // (only missing/non-array is rejected). The helper must match.

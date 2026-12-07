@@ -1,13 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { lastMeaningfulTransition } from "../src/domain/queue-waiting.js";
 import { LADDER_ATTEMPT_PREFIX } from "../src/domain/queue-stuck-sweep.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // A queue wake that reached a seat at its usage limit keeps its receipt word (`verified`, `delivered-ack-pending`), which
 // every reader knows, and the row gains one note saying the seat was at its limit and when it resets. The transport's
@@ -22,8 +20,7 @@ describe("a queue wake at a seat's usage limit", () => {
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     reply = { ok: true, verified: true };
     repo = new QueueRepository(db, new EventBus(db), { transport: { send: async () => reply as never } });
     repo.attachOutbox(new OutboxHandler(db));

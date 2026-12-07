@@ -28,6 +28,12 @@ const codexWorldState = (model: string) =>
   JSON.stringify({ timestamp: "t", ordinal: 4, type: "world_state", payload: { full: true, state: { collaboration_mode: { mode: "default", model } } } });
 
 describe("readClaudeEffectiveModel", () => {
+  it("reads a model record that starts exactly at the tail boundary", () => {
+    const record = claudeLine("boundary-model") + "\n";
+    const tail = record + " ".repeat(512 * 1024 - Buffer.byteLength(record));
+    expect(readClaudeEffectiveModel(tmp("t.jsonl", "{}\n" + tail))).toBe("boundary-model");
+  });
+
   it("returns the NEWEST assistant turn's model (the API response names what actually answered)", () => {
     const p = tmp("t.jsonl", [
       claudeLine("claude-opus-5"),

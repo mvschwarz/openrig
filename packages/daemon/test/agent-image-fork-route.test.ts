@@ -15,17 +15,15 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { ulid } from "ulid";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { AgentImageLibraryService } from "../src/domain/agent-images/agent-image-library-service.js";
 import { evaluateProtection } from "../src/domain/agent-images/evidence-guard.js";
 import { agentImagesRoutes } from "../src/routes/agent-images.js";
 import type { SnapshotCapturer } from "../src/domain/agent-images/snapshot-capturer.js";
 import type { PodRigInstantiator, AddMemberOutcome } from "../src/domain/rigspec-instantiator.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { prepareSeatLaunchAdditions, seatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
 import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 const NATIVE_SECRET = "NATIVE-RESUME-ID-MUST-STAY-DAEMON-LOCAL";
@@ -49,8 +47,7 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
     specRoot = join(tmp, "specs");
     mkdirSync(libRoot, { recursive: true });
     mkdirSync(specRoot, { recursive: true });
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
   });
 

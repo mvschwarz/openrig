@@ -1,8 +1,7 @@
 import { mockShellCommand } from "./shell-command-mock.js";
 import { vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../../src/db/connection.js";
-import { migrate } from "../../src/db/migrate.js";
+import { createMigratedTestDb } from "./test-db-template.js";
 import { ALL_MIGRATIONS } from "../../src/db/all-migrations.js";
 // PL-019: GET /api/rigs/:id/graph + GET /api/rigs/:rigId/nodes/:logicalId
 // now perform a read-side join over queue_items (in-progress qitem
@@ -146,9 +145,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
 export const migrationsForFullTestDb = ALL_MIGRATIONS.filter((migration) => !(migration.name in migrationsForFullTestDbExclusions));
 
 export function createFullTestDb(): Database.Database {
-  const db = createDb();
-  migrate(db, migrationsForFullTestDb);
-  return db;
+  return createMigratedTestDb(migrationsForFullTestDb);
 }
 
 export function mockTmuxAdapter(): TmuxAdapter {

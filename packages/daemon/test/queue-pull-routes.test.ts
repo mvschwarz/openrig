@@ -5,14 +5,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes, CROSS_HOST_TAG } from "../src/routes/queue.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { pullPayloadDigest, QUEUE_PULL_PROTOCOL, type StagedPullPayload } from "../src/domain/queue-pull.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
 
@@ -34,8 +33,7 @@ const LAPTOP_REGISTRY: HostRegistry = {
 interface Side { db: Database.Database; repo: QueueRepository; app: Hono; fetchSpy: ReturnType<typeof vi.fn> }
 
 function makeSide(registry: HostRegistry): Side {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ qitemId: "qitem-remote", state: "pending" }), {

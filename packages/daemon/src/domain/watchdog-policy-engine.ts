@@ -10,6 +10,7 @@ import { contextUsageThresholdPolicy } from "./policies/context-usage-threshold.
 import { PARK_WAKE_GUIDANCE, parkContinuationPreview, withContinuationPreview } from "./park-wake-text.js";
 import { isRefusedInteractive } from "./policies/parked-owner-consumer.js";
 import {
+  isGeneratedContinuityWatch,
   WatchdogJobsError,
   type WatchdogJob,
   type WatchdogJobsRepository,
@@ -381,7 +382,8 @@ export class WatchdogPolicyEngine {
   }
 
   /** Note that this job's stored spec failed to parse or evaluate. "new" the first time for this spec (the caller reports
-   *  it), "known" after that, and null when the error isn't a spec problem. Nothing is stopped or changed: it's retried. */
+   *  it), "known" after that, and null when the error isn't a spec problem. Nothing is stopped or changed: the scheduler
+   *  passes over the job until its spec changes (passesOverInvalidSpec). */
   noteInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">, err: unknown): "new" | "known" | null {
     const problem = watchdogSpecProblem(err);
     if (!problem) return null;
@@ -396,9 +398,25 @@ export class WatchdogPolicyEngine {
 
   /** The job's spec problem, while its stored spec is still the one it was found in. */
   invalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">): WatchdogInvalidSpec | null {
-    const known = this.invalidSpecs.get(job.jobId);
-    if (!known || known.specYaml !== job.specYaml) return null;
+    const known = this.knownInvalidSpec(job);
+    if (!known) return null;
     return { code: known.code, field: known.field, message: known.message, since: known.since, count: known.count };
+  }
+
+  /** Whether a scheduler pass can leave this job out: its stored spec is unchanged since it was found unusable, so an
+   *  evaluation would fail the same way again. The pass still counts as one that found the problem, so list and status
+   *  read as before. A missing `target.session` isn't settled by the spec alone (the job's own target can supply it), so
+   *  that job is evaluated again on each pass, as is any job whose last failure wasn't a spec problem. */
+  passesOverInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">): boolean {
+    const known = this.knownInvalidSpec(job);
+    if (!known || known.field === "target.session") return false;
+    known.count += 1;
+    return true;
+  }
+
+  private knownInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">) {
+    const known = this.invalidSpecs.get(job.jobId);
+    return known && known.specYaml === job.specYaml ? known : null;
   }
 
   private countQuiet(jobId: string, reason: string): void {
@@ -485,14 +503,17 @@ export class WatchdogPolicyEngine {
     const namedWatchedFile = typeof parsed.context.watched_file === "string" && parsed.context.watched_file !== ""
       ? parsed.context.watched_file
       : null;
+    const followsContinuityTranscript = isContextUsageThreshold && byteGated && !namedWatchedFile && isGeneratedContinuityWatch(job);
+    const bindingChanged = namedWatchedFile ? watchedFilePath !== namedWatchedFile : job.watchedFileGeneration !== occupantGeneration;
     if (
       isContextUsageThreshold &&
       byteGated &&
       occupantGeneration &&
-      (namedWatchedFile ? watchedFilePath !== namedWatchedFile : job.watchedFileGeneration !== occupantGeneration)
+      (bindingChanged || (followsContinuityTranscript && job.lastFiredGeneration !== occupantGeneration))
     ) {
-      watchedFilePath = namedWatchedFile ?? this.jobsRepo.findTranscriptPath(job.targetSession, occupantGeneration);
-      if (watchedFilePath) {
+      const sampledPath = namedWatchedFile ?? this.jobsRepo.findTranscriptPath(job.targetSession, occupantGeneration);
+      if (sampledPath && (bindingChanged || sampledPath !== watchedFilePath)) {
+        watchedFilePath = sampledPath;
         this.jobsRepo.recordWatchedFileBinding(job.jobId, watchedFilePath, occupantGeneration);
         this.historyLog.record({
           jobId: job.jobId,
@@ -505,7 +526,8 @@ export class WatchdogPolicyEngine {
             watchedFilePath,
           },
         });
-      } else {
+      } else if (!sampledPath && (bindingChanged || !watchedFilePath)) {
+        watchedFilePath = null;
         currentGenerationTranscriptPending = true;
       }
     }
@@ -557,6 +579,7 @@ export class WatchdogPolicyEngine {
       lastFiredCondition: job.lastFiredCondition,
       occupantGeneration,
       currentGenerationTranscriptPending,
+      followsContinuityTranscript,
       occupantGenerationAmbiguous: isContextUsageThreshold && !occupantGeneration
         && (this.targetNameCarried?.(job.targetSession) ?? false),
       requiredReceiptSatisfied,
@@ -1080,7 +1103,8 @@ export function watchdogJobTarget(
 }
 
 /** A stored job the daemon can't use: `spec_invalid` when its spec doesn't parse, `policy_spec_invalid` when its policy
- *  refuses it. `since` is when this daemon first found it in the current spec; `count` is the evaluations that found it. */
+ *  refuses it. `since` is when this daemon first found it in the current spec; `count` is the passes that found it: the
+ *  evaluation that did, and each pass since that left the unchanged spec out. */
 export interface WatchdogInvalidSpec {
   code: "spec_invalid" | "policy_spec_invalid";
   field: string | null;

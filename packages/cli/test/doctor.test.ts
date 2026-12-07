@@ -7,6 +7,7 @@ import { doctorCommand, runDoctorChecks, readLiveLogicalIds, type DoctorDeps } f
 import { DaemonClient } from "../src/client.js";
 import { resolveCmuxSettingsPath } from "../src/cmux-config.js";
 import { allowFetchTarget } from "./fetch-guard.js";
+import type { NetworkInterfaceInfo } from "node:os";
 
 const CMUX_SETTINGS_PATH = resolveCmuxSettingsPath();
 
@@ -586,6 +587,59 @@ describe("runDoctorChecks", () => {
     });
     expect(fetch.mock.calls.filter(([url]) => url.endsWith("/healthz"))).toHaveLength(1);
     expect(json).toHaveBeenCalledTimes(1);
+  });
+
+  describe("daemon_exposure: a public listener, from the health response the port check already read", () => {
+    const nic = (address: string, internal = false) =>
+      ({ address, family: "IPv4", internal, netmask: "", mac: "00:00:00:00:00:00", cidr: null }) as NetworkInterfaceInfo;
+    const interfaces = { lo0: [nic("127.0.0.1", true)], en0: [nic("192.168.1.20")], eth1: [nic("203.0.113.7")] };
+    const listeners = (...addresses: string[]) => ({ listeners: addresses.map(address => ({ address, port: 7433 })) });
+
+    async function exposureCheck(body: Record<string, unknown>, overrides: Partial<DoctorDeps> = {}) {
+      const fetch = vi.fn(async (url: string) => ({ ok: url.endsWith("/healthz"), json: async () => ({ pid: 4242, euid: 1001, ...body }) }));
+      const deps = makeDeps({ callerUid: 1001, checkPort: async () => false, fetch, networkInterfaces: () => interfaces, exec: cmd => {
+        if (cmd.startsWith("cmux ")) throw new Error("unavailable in fixture");
+        return cmd === "tmux -V" ? "tmux 3.4" : "";
+      }, ...overrides });
+      const checks = await Promise.all(runDoctorChecks(deps).asyncChecks);
+      expect(fetch.mock.calls.filter(([url]) => url.endsWith("/healthz"))).toHaveLength(1);
+      return checks.find(check => check.name === "daemon_exposure");
+    }
+
+    it("passes for loopback only, and the pass says forwarding is unknown", async () => {
+      const check = await exposureCheck(listeners("127.0.0.1"));
+      expect(check).toMatchObject({ status: "pass", message: expect.stringContaining("No public listener: 127.0.0.1:7433.") });
+      expect(check?.message).toContain("forwarded traffic arrives from loopback and looks local");
+    });
+
+    it("passes for loopback and tailnet", async () => {
+      expect(await exposureCheck(listeners("127.0.0.1", "100.101.102.103"))).toMatchObject({ status: "pass" });
+    });
+
+    it("warns for an explicit public listener, naming it and the fix", async () => {
+      const check = await exposureCheck(listeners("203.0.113.7"));
+      expect(check).toMatchObject({ status: "warn", message: expect.stringContaining("The daemon is listening on 203.0.113.7:7433, a public address.") });
+      expect(check?.fix).toContain("rig config reset daemon.host");
+    });
+
+    it("warns for 0.0.0.0 that opens a public interface on this machine, listing the interfaces", async () => {
+      const check = await exposureCheck(listeners("0.0.0.0"));
+      expect(check).toMatchObject({ status: "warn" });
+      expect(check?.message).toContain("on this machine that includes 192.168.1.20 (local network), 203.0.113.7 (public)");
+    });
+
+    it("is skipped when /healthz reports no listeners", async () => {
+      expect(await exposureCheck({ bind: { mode: "default", hosts: ["127.0.0.1"], tailscaleDetected: false } }))
+        .toMatchObject({ status: "skipped", message: expect.stringContaining("Exposure unknown") });
+    });
+
+    it("doesn't read this machine's interfaces as another machine's: a remote wildcard says it can't tell", async () => {
+      const remote = { ...defaultConfig, daemon: { port: 7433, host: "198.51.100.9" } };
+      const check = await exposureCheck(listeners("0.0.0.0"), { configStore: { resolve: () => remote } as DoctorDeps["configStore"] });
+      expect(check).toMatchObject({ status: "warn" });
+      expect(check?.message).toContain("every interface of the daemon's machine (which addresses that opens can't be read from here");
+      expect(check?.message).not.toContain("203.0.113.7");
+    });
   });
 
   it("port in use by your own OpenRig daemon -> pass, naming the endpoint, the home and its pid", async () => {

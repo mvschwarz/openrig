@@ -11,7 +11,7 @@ import { CLAUDE_ACTIVITY_RUNG_INVENTORY } from "../src/domain/activity-taxonomy.
 import { SeatActivityService } from "../src/domain/seat-activity-service.js";
 import { makePromptStateReader } from "../src/domain/queue-wake-ladder.js";
 import { evidenceFromHookActivity } from "../src/routes/activity.js";
-import { SeatAttentionReconciler } from "../src/domain/seat-attention-reconciler.js";
+import { SeatAttentionReconciler, rebindAndVerifyPaneIdentity } from "../src/domain/seat-attention-reconciler.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { getNodeInventory, seatNeedsAttention } from "../src/domain/node-inventory.js";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -258,6 +258,99 @@ describe("SeatAttentionReconciler", () => {
       await service.pollSeat(seat);
       expect(service.getSeatState(node.id)!.needsInput.count).toBe(0);
     });
+  });
+
+  it.each(["ambiguous", "other-runtime", "idle", "direct-other", "other-conversation"])("R1 clear-attention stores truthful %s proof and keeps its gate closed", async mode => {
+    const rig = rigRepo.createRig("r-native-proof");
+    const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "codex" });
+    const session = sessionRegistry.registerSession(node.id, "worker@r-native-proof");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateStartupStatus(session.id, "ready");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: session.sessionName, tmuxPane: "%1" });
+    new SeatIdentityStore(db).upsert({ nodeId: node.id, verdict: "mismatch", evidenceSource: "pane_process",
+      reason: "process_identity_ambiguous", evidence: { registeredPane: "%1", observedPid: 10,
+        observedCommand: "sh", matchedLayer: null }, sessionName: session.sessionName,
+      observedAt: new Date(Math.max(Date.now(), decodeTime(session.id)) + 1).toISOString() });
+    db.prepare("UPDATE sessions SET resume_token = 'saved-token' WHERE id = ?").run(session.id);
+    const contradicted = ["other-runtime", "direct-other", "other-conversation"].includes(mode);
+    const listProcesses = vi.fn(async () => mode === "direct-other" ? [] : [
+      { pid: 10, ppid: 1, pgid: 10, tpgid: mode === "idle" ? 10 : 11,
+        executableName: "sh", command: "sh", startedAt: "start" },
+      ...(mode === "idle" ? [] : [{ pid: 11, ppid: 10, pgid: 11, tpgid: 11,
+        executableName: mode === "other-runtime" ? "claude" : "codex",
+        command: mode === "other-runtime" ? "claude --resume other-token" : "codex resume other-token",
+        argv: mode === "other-conversation" ? ["codex", "resume", "other-token"] : null, startedAt: "start" }]),
+    ]);
+    const checked = new SeatAttentionReconciler({ sessionRegistry, eventBus, agentActivityStore: activityStore, db,
+      listProcesses, tmux: {
+        listPanes: vi.fn(async () => [{ id: "%1", index: 0, cwd: "/", width: 80, height: 24, active: true }]),
+        getPanePid: vi.fn(async () => 10), getPaneCommand: vi.fn(async () => mode === "direct-other" ? "claude" : "sh"),
+      } });
+    while (Date.now() <= decodeTime(session.id) + 2) await new Promise(resolve => setTimeout(resolve, 1));
+    const result = await checked.clearAttention(session.sessionName, { reason: "Check native identity" });
+    expect(result).toMatchObject({ ok: false, code: "not_demonstrably_responsive" });
+    expect(new SeatIdentityStore(db).getForNode(node.id)).toMatchObject({
+      verdict: contradicted ? "mismatch" : "unconfirmed",
+      reason: contradicted ? "process_identity_mismatch" : "process_identity_ambiguous",
+    });
+    expect(db.prepare("SELECT startup_status FROM sessions WHERE id = ?").get(session.id)).toEqual({ startup_status: "ready" });
+  });
+
+  it.each(["steady", "pid", "start", "unreadable", "idle"])("R2 completion retains a rotated Claude's %s identity evidence", async mode => {
+    const rig = rigRepo.createRig("r-rotation");
+    const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
+    const session = sessionRegistry.registerSession(node.id, "worker@r-rotation");
+    const rows = () => [
+      { pid: 10, ppid: 1, pgid: 10, tpgid: 11, executableName: "sh", command: "sh", startedAt: "start" },
+      { pid: 11, ppid: 10, pgid: 11, tpgid: 11, executableName: "claude", command: "claude --resume saved-token", startedAt: "start" },
+    ];
+    let reads = 0;
+    const listProcesses = vi.fn(async () => {
+      if (++reads !== 2 || mode === "steady") return rows();
+      if (mode === "unreadable") return rows().map(row => row.pid === 11 ? { ...row, startedAt: "", command: "" } : row);
+      if (mode === "idle") return [{ ...rows()[0]!, pgid: 10, tpgid: 10 }];
+      return rows().map(row => row.pid === 11 ? { ...row,
+        ...(mode === "pid" ? { pid: 12 } : { startedAt: "replacement-start" }) } : row);
+    });
+    const result = await rebindAndVerifyPaneIdentity({ db, sessionRegistry, nodeId: node.id, sessionName: session.sessionName,
+      runtime: "claude-code", expectedResumeToken: "rotated-token", requireExactResumeLineage: true,
+      resumeRotation: { token: "saved-token", process: { pid: 11, startedAt: "start" } }, listProcesses, explainFailure: false,
+      tmux: { listPanes: vi.fn(async () => [{ id: "%1" }] as never), getPanePid: vi.fn(async () => 10), getPaneCommand: vi.fn(async () => "sh") } });
+    expect(result.ok).toBe(mode === "steady");
+    expect(new SeatIdentityStore(db).getForNode(node.id)?.verdict).toBe(mode === "steady" ? "verified"
+      : mode === "pid" || mode === "start" ? "mismatch" : "unconfirmed");
+    expect(listProcesses).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])("R2 repeated subset clear keeps native identity proof (reason=%s)", async withReason => {
+    const rig = rigRepo.createRig("r-subset-native");
+    const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "codex" });
+    const session = sessionRegistry.registerSession(node.id, "worker@r-subset-native");
+    sessionRegistry.updateStartupStatus(session.id, "ready");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: session.sessionName, tmuxPane: "%1" });
+    eventBus.emit({ type: "restore.subset_completed", rigId: rig.id, snapshotId: "snap-subset", result: {
+      snapshotId: "snap-subset", preRestoreSnapshotId: null, rigResult: "partially_restored",
+      nodes: [{ nodeId: node.id, logicalId: "worker", status: "attention_required" }], warnings: [],
+    } } as any);
+    emitActivity(rig.id, node.id, session.sessionName, "running");
+    new SeatIdentityStore(db).upsert({ nodeId: node.id, verdict: "mismatch", reason: "process_identity_ambiguous",
+      evidenceSource: "pane_process", evidence: { registeredPane: "%1", observedPid: 10, observedCommand: "sh", matchedLayer: null },
+      sessionName: session.sessionName, observedAt: new Date(Math.max(Date.now(), decodeTime(session.id)) + 1).toISOString() });
+    const listProcesses = vi.fn(async () => []);
+    const sendVerify = vi.fn(async () => { throw new Error("must not replace identity proof with a liveness probe"); });
+    const checked = new SeatAttentionReconciler({ db, sessionRegistry, eventBus, agentActivityStore: activityStore, listProcesses, sendVerify,
+      tmux: { listPanes: vi.fn(async () => [{ id: "%1" }] as never), getPanePid: vi.fn(async () => 10), getPaneCommand: vi.fn(async () => "sh") } });
+    while (Date.now() <= decodeTime(session.id) + 3) await new Promise(resolve => setTimeout(resolve, 1));
+    const opts = withReason ? { reason: "Check the restored seat" } : undefined;
+    expect((await checked.clearAttention(session.sessionName, opts)).ok).toBe(false);
+    expect(new SeatIdentityStore(db).getForNode(node.id)?.verdict).toBe("unconfirmed");
+    const firstReads = listProcesses.mock.calls.length;
+    expect((await checked.clearAttention(session.sessionName, opts)).ok).toBe(false);
+    expect(listProcesses.mock.calls.length).toBeGreaterThan(firstReads);
+    expect(sendVerify).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT startup_status FROM sessions WHERE id = ?").get(session.id)).toEqual({ startup_status: "ready" });
+    expect(db.prepare("SELECT count(*) n FROM events WHERE type = 'restore.outcome_reconciled'").get()).toEqual({ n: 0 });
   });
 
   it("rebinds a healthy replacement pane and clears the pane-identity attention class", async () => {

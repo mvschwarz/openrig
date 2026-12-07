@@ -14,6 +14,7 @@ import { createRestoreCheckService } from "../src/routes/restore-check.js";
 import {
   RestoreCheckService,
 } from "../src/domain/restore-check-service.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 const VALID_HOST_INFRA_DECLARATION = JSON.stringify({
   schemaVersion: 1,
@@ -161,7 +162,7 @@ profiles:
       expect(hook.evidence).toContain(kind === "hookless" ? "not selected" : kind === "hooks" ? "stale selection" : "unknown");
       expect(hook.remediation).toBe("");
     }
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     if (kind !== "missing") expect(fs.readFileSync(path.join(source, "agent.yaml"), "utf8")).toBe(agent);
   });
 

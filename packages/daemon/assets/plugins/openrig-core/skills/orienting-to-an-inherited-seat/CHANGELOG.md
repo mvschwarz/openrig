@@ -3,6 +3,14 @@
 The skill carries the current practice. This changelog retains portable change
 rationale, not local session outcomes or current runtime acceptance evidence.
 
+## 2026-12-04 — a handover stops the predecessor's watchdog jobs for this seat
+
+Rule 2 told a successor to re-check its queue but not that a handover also stops the armed watchdog jobs its
+predecessor registered to wake this seat, so such a recurring reminder does not carry over. It now says so, tells the
+successor to check its active jobs before it registers any again, and points to the keeping-a-watch page for which jobs
+stop, how to choose among the stopped ones, and how to register again a job that requires another
+(a stopped prerequisite never fires, so its dependents must name the new one).
+
 ## 2026-12-03 — claimed rows come back pending after a handover
 
 Rule 2 told a successor to re-check its queue rather than trust the packet's snapshot, without naming the most common

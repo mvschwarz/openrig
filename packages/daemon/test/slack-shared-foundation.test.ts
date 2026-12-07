@@ -4,9 +4,6 @@
 // the receiving route takes a relayed envelope; and every post names the machine it comes from.
 import { describe, it, expect, vi } from "vitest";
 import { Hono } from "hono";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { resolveRigRepresentative } from "../src/domain/queue-owner.js";
 import { resolveInboundChannelDestination, setChannelMapEntry, validateChannelMap } from "../src/domain/gateway/slack/channel-map.js";
 import { makeThreadRouteResolver } from "../src/domain/gateway/slack/thread-routing.js";
@@ -17,6 +14,7 @@ import { DEFAULT_CONFIG, staticReadiness } from "../src/domain/gateway/slack/con
 import { buildOutboundMessage } from "../src/domain/gateway/slack/message.js";
 import { attributionFromSession } from "../src/domain/gateway/slack/message.js";
 import { gatewayRoutes } from "../src/routes/gateway.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function memFs(): StateFsOps {
   const files = new Map<string, string>();
@@ -32,8 +30,7 @@ const clock = () => new Date("2026-10-18T08:00:00Z");
 
 describe("a rig's representative", () => {
   function topology() {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-w', 'workshop')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('n-lead', 'rig-w', 'orch.lead')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('n-build', 'rig-w', 'dev.build')").run();

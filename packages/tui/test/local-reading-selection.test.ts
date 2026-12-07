@@ -18,6 +18,12 @@ function fixture() {
   return { root, requests, controller };
 }
 describe("local reader listing selection", () => {
+  it("renders a line-dense file within the local read byte limit", async () => {
+    const controller = new LocalReadingController(async () => ({ content: "x\n".repeat(160_000) + "last row" }), () => {});
+    await controller.load({ op: "read", root: "fixture", path: "rows.txt" });
+    expect(localLines(controller.state).at(-1)?.text).toBe("last row");
+  });
+
   it("keeps a visible, usable selection when disk refresh removes the selected last entry", async () => {
     const { root, requests, controller } = fixture();
     for (const name of ["a.md", "b.md", "c.md"]) writeFileSync(join(root, name), name);

@@ -10,6 +10,8 @@ const { execFileMock, connectMock } = vi.hoisted(() => ({
   execFileMock: vi.fn(),
   connectMock: vi.fn(),
 }));
+const fetchMock = vi.fn(async (url: string | URL | Request) =>
+  String(url).endsWith("/api/info") ? Response.json({ name: "Team machine" }) : new Response(null));
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -80,6 +82,8 @@ beforeEach(() => {
   process.env["OPENRIG_HOME"] = home;
   trace = { execFileCalls: [], connects: [], sockets: [] };
   socketEvent = "connect";
+  fetchMock.mockClear();
+  vi.stubGlobal("fetch", fetchMock);
 
   execFileMock.mockReset();
   execFileMock.mockImplementation((
@@ -107,12 +111,34 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   rmSync(home, { recursive: true, force: true });
   if (savedHome === undefined) delete process.env["OPENRIG_HOME"];
   else process.env["OPENRIG_HOME"] = savedHome;
 });
 
 describe("GET /api/hosts status probes at inert external boundaries", () => {
+  it("lists pull receiver configuration separately from transport hosts and probes only the HTTP entry", async () => {
+    const receiver = { id: "laptop", hostId: "host-laptop", queue_delivery: "pull", notes: "Travel laptop" };
+    const host = { id: "team", transport: "http", url: "http://example.test:7433", queue_delivery: "pull" };
+    writeRegistry([receiver, host]);
+
+    const response = await app().request("/api/hosts");
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      ownName: "localhost", selected: "local",
+      hosts: [{ ...host, name: "Team machine", selected: false, status: "reachable", terminal: true }],
+      pullReceivers: [receiver],
+    });
+    expect(trace.execFileCalls).toEqual([]);
+    expect(trace.connects).toEqual([{ host: "example.test", port: 7433, timeout: 1500 }]);
+    expect(fetchMock.mock.calls.map(([url]) => String(url)).sort()).toEqual([
+      "http://example.test:7433/api/info",
+      "http://example.test:7433/api/terminal/openrig-terminal-check",
+    ]);
+  });
+
   it("reports SSH entries unknown without invoking a process or opening a TCP socket", async () => {
     writeRegistry([
       { id: "devbox", transport: "ssh", target: "devbox", user: "ops" },

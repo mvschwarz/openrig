@@ -107,7 +107,7 @@ async function routed(client: Get, streamItemId: string) {
   if (["handed_to_intake", "target_missing", "target_closed"].includes(outcome))
     return { stage: "with_intake", summary: `Accepted as ${d.disposition}, but applying it ended ${outcome.replace(/_/g, " ")}; intake has it.`, accepted, application: d.applied, classification, work: rows };
   const row = rows[0];
-  const moved = row?.handedOnFrom ? `, handed on to ${row.qitemId}` : "";
+  const moved = row?.handedOnFrom ? `, handed off to ${row.qitemId}` : "";
   if (!row || row.unknown) {
     const why = `${(row?.unknown ?? "no_linked_row").replace(/_/g, " ")}${row?.closedToward ? `; closed toward ${row.closedToward}` : ""}`;
     return { stage: "work_unknown", summary: `${d.disposition === "join" ? "Joined to" : "Opened"} ${linked}${moved}; its current state is unknown (${why}).`,
@@ -146,7 +146,7 @@ export async function streamOutcome(client: Get, streamItemId: string) {
   // Nothing automatic linked work: the newest reader-linked work is what the poster follows.
   const by = acted[0]!;
   const row = followed.get(by.workQitemId!)!;
-  const moved = row.handedOnFrom ? `, handed on to ${row.qitemId}` : "";
+  const moved = row.handedOnFrom ? `, handed off to ${row.qitemId}` : "";
   const why = `${(row.unknown ?? "").replace(/_/g, " ")}${row.closedToward ? `; closed toward ${row.closedToward}` : ""}`;
   return { ...base, readers, ...parallel, work: [row],
     stage: row.unknown ? "work_unknown" : OPEN.includes(row.state) ? "work_open" : "work_closed",

@@ -7,8 +7,6 @@ import Database from "better-sqlite3";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, QueueRepositoryError } from "../src/domain/queue-repository.js";
@@ -22,6 +20,7 @@ import { NetworkConnectorService, networkClosedElsewhere, networkLocalItemId, ru
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { deriveWorkCandidates } from "../src/domain/current-work.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PARTICIPANT = "alex@team";
 /** Another seat in the participant's hub rig, which the participant may send to. */
@@ -191,8 +190,7 @@ describe("network connector", () => {
   /** Each seat's current occupant generation, as the session registry gives it to the queue. */
   let occupants: Map<string, string>;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     const rigs = new RigRepository(db);
     const node = rigs.addNode(rigs.createRig("lab").id, "impl", { runtime: "claude-code" });
     db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s1', ?, 'dev-impl@lab', 'running')").run(node.id);
@@ -524,7 +522,7 @@ describe("network connector", () => {
     expect(hub.items.get("hub-h2")).toMatchObject({ state: "failed", closureReason: null, resolution: "The build broke." });
     expect(hub.items.get("hub-h3")).toMatchObject({ state: "done", closureReason: "denied", resolution: "Not mine to do." });
     expect(hub.items.get("hub-h4")).toMatchObject({ state: "in-progress" });
-    expect(hub.items.get("hub-h4")!.notes.at(-1)).toBe("This item was handed on here without one successor, so its outcome is unknown. It won't be run again.");
+    expect(hub.items.get("hub-h4")!.notes.at(-1)).toBe("This item was handed off here without one successor, so its outcome is unknown. It won't be run again.");
   });
 
   it("a disconnect while a hub answer is pending starts no local work, and work already queued stays", async () => {
@@ -2059,7 +2057,7 @@ describe("network connector", () => {
       await pass(b.id);
       await pass(b.id);
       expect(repo.getById("req-5")!.state).toBe("blocked");
-      expect(repo.listTransitions("req-5").filter((t) => t.transitionNote?.startsWith("The hub item was handed on to an item this connection can't read"))).toHaveLength(1);
+      expect(repo.listTransitions("req-5").filter((t) => t.transitionNote?.startsWith("The hub item was handed off to an item this connection can't read"))).toHaveLength(1);
       const next = PEER.replace(/^sam/, "lee");
       hub.add("hub-next", "Review the release notes", next);
       answer("hub-next", { state: "done", closureReason: "no-follow-on", resolution: "Done by the next seat." });
@@ -2092,7 +2090,7 @@ describe("network connector", () => {
       answer(hubId, { state: "done", closureReason: "handed_off_to", resolution: "Passed to the next seat.", successor: null });
       await pass(b.id);
       expect(repo.getById("req-8")!.state).toBe("blocked");
-      expect(repo.listTransitions("req-8").filter((t) => t.transitionNote?.startsWith("The hub item was handed on to an item this connection can't read"))).toHaveLength(1);
+      expect(repo.listTransitions("req-8").filter((t) => t.transitionNote?.startsWith("The hub item was handed off to an item this connection can't read"))).toHaveLength(1);
       const next = PEER.replace(/^sam/, "lee");
       hub.add("hub-next-2", "Review the release notes", next);
       answer("hub-next-2", { state: "done", closureReason: "no-follow-on", resolution: "Reviewed by the next seat." });

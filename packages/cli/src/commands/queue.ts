@@ -9,9 +9,9 @@ import { realDeps } from "./daemon.js";
 import { enumArg, positiveIntArg } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
-import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote, shellWord } from "../cross-host-executor.js";
 import { filePullCursorStore, formatQueuePullReport, runQueuePull, type PullCursorStore, type QueuePullDeps } from "../queue-pull.js";
-import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolvePullReceiver, resolveRemoteBearer } from "../host-registry.js";
+import { hostRequestHeaders, loadHostRegistry, resolveHost, resolvePullReceiver } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { omittedReadField, readView } from "../read-view.js";
@@ -20,6 +20,7 @@ import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, tr
 import { queueRecoveryCommand, quoteQueueRecoveryValue } from "../queue-recovery-command.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
 import { resolveSenderSession } from "../sender-identity.js";
+import { readStdinText, resolveProseInput, type ProseFlags } from "../prose-input.js";
 import { queueExportCommand } from "./queue-export.js";
 import { queueImportCommand, queueStagingCommand } from "./queue-import.js";
 import { queueTransferCommand } from "./queue-transfer.js";
@@ -512,15 +513,18 @@ const PRE_WRITE_CREATE_REFUSALS = new Set([
 
 /** #1642: why a create provably wrote nothing, for the refusals that come before any write: the
  *  selected daemon refused the forward before contacting another host (its registry was unreadable,
- *  the host unknown or SSH-declared), refused a local create to a rig it doesn't have, or refused the
- *  new row's fields while validating it. Any other failure, including a timeout or a remote's error,
- *  may follow a commit, so it returns null. */
+ *  the host unknown or SSH-declared), the receiving daemon refused ID reuse, or the local daemon
+ *  refused the destination rig or the row's fields. Other failures may follow a commit. */
 function provenCreateRefusal(status: number, body: unknown): string | null {
   if (!body || typeof body !== "object") return null;
-  const { error, failureClass, hostId } = body as { error?: unknown; failureClass?: unknown; hostId?: unknown };
-  if (status === 502 && error === "remote_queue_write_failed"
-    && (failureClass === "unknown-host" || failureClass === "unsupported-transport" || failureClass === "registry")) {
-    return `the daemon refused to forward it to host '${String(hostId)}' (${failureClass}) before contacting that host.`;
+  const { error, failureClass, hostId, remoteStatus, detail } = body as Record<string, unknown>;
+  if (status === 502 && error === "remote_queue_write_failed") {
+    if (failureClass === "unknown-host" || failureClass === "unsupported-transport" || failureClass === "registry") {
+      return `the daemon refused to forward it to host '${String(hostId)}' (${failureClass}) before contacting that host.`;
+    }
+    if (failureClass === "remote-error" && remoteStatus === 409 && detail === "qitem_id_reuse") {
+      return `host '${String(hostId)}' refused to reuse the item ID.`;
+    }
   }
   if (status === 400 && error === "unknown_destination_rig") {
     return "the daemon refused it because the destination's rig doesn't exist on that daemon.";
@@ -762,10 +766,11 @@ async function queueReadTarget(deps: QueueDeps, client: DaemonClient, hostId: st
       const why = match?.ok ? "its entry in this CLI's host registry is SSH, not a daemon URL" : "it isn't in this CLI's host registry";
       return { error: `from host '${remote}' (${why})` };
     }
-    const bearer = resolveRemoteBearer(match.host);
+    const bearer = hostRequestHeaders(match.host);
     if (!bearer.ok) return { error: `from host '${remote}' (${bearer.error})` };
     reader = deps.clientFactory(match.host.url);
-    if (bearer.token) options = { ...options, headers: { Authorization: `Bearer ${bearer.token}` } };
+    // With the host's extra headers, a redirect isn't followed: it would carry them to another address.
+    if (Object.keys(bearer.headers).length > 0) options = { ...options, headers: bearer.headers, ...(bearer.extra ? { redirect: "manual" as const } : {}) };
   }
   return { reader, options, remote, remoteConfirmed, selfHostId };
 }
@@ -812,13 +817,14 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
     return { error: "unknown_host", message: `--host ${remote}: no such host in this CLI's host registry (see rig host list).${unused ? ` ${unused}` : ""}` };
   }
   if (match.host.transport !== "http") return { error: "host_not_http", message: `--host ${remote}: its registry entry is SSH, not a daemon URL; queue verbs need an http host.` };
-  const bearer = resolveRemoteBearer(match.host);
+  const bearer = hostRequestHeaders(match.host);
   if (!bearer.ok) return { error: "host_bearer_unavailable", message: `--host ${remote}: ${bearer.error}` };
   const client = remoteDaemonClient(deps.clientFactory, match.host.url, await resolveOriginSelfHostId(deps.lifecycleDeps));
-  const headers = bearerAuthHeaders(bearer.token);
+  const headers = bearer.headers;
   return {
     client,
-    options: { ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(write ? { timeoutMs: CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS } : {}) },
+    options: { ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(bearer.extra ? { redirect: "manual" as const } : {}),
+      ...(write ? { timeoutMs: CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS } : {}) },
     remote,
     entry: match.host.id,
     // #3269: a by-id request names its sender, so the remote finds this sender's item when it holds it under another id.
@@ -854,6 +860,24 @@ function hostFlag(target: QueueHostTarget): string {
   return target.remote ? ` --host ${shellQuote(target.remote)}` : "";
 }
 
+/** A row read or written with `--host` carries its notes' `transitionsCommand` from the remote daemon, and that command is
+ *  local to the daemon the CLI called. It gets the same `--host` as the row's other follow-up commands. #3269: when this
+ *  sender's own item under the id is another row there, `transitions --host` reads that item, not the row, so no command
+ *  is given for this row's history. */
+function withHostTransitionsCommand<T>(item: T, qitemId: string, target: QueueHostTarget): T {
+  if (!target.remote || !isRecordWithStringBody(item)) return item;
+  const notes = item.notesSinceClaim;
+  if (!notes || typeof notes !== "object" || !("transitionsCommand" in notes)) return item;
+  const { transitionsCommand: _forThisRow, ...rest } = notes as Record<string, unknown>;
+  const senderItemElsewhere = "senderLocalQitemId" in item || "senderLocalQitemIds" in item;
+  return {
+    ...item,
+    notesSinceClaim: senderItemElsewhere ? rest : {
+      ...notes, transitionsCommand: `rig queue transitions ${shellQuote(qitemId)}${hostFlag(target)} --full`,
+    },
+  } as T;
+}
+
 /** A successful forward isn't a delivery receipt. Never accept a different remote row as this create's receipt. */
 function createReceiptReader(deps: QueueDeps, client: DaemonClient, hostId: string | undefined, qitemId: string, sent: SentCreate): Pick<DaemonClient, "get"> {
   if (!remoteHostOf(hostId)) return client;
@@ -874,17 +898,27 @@ function createReceiptReader(deps: QueueDeps, client: DaemonClient, hostId: stri
   };
 }
 
+type UnconfirmedCreate = { row: null; note: string; mayDeliverAgain: boolean };
+type CreateReadBack = UnconfirmedCreate | { row: Record<string, unknown>; note: string; remoteConfirmed?: boolean };
+
+function checkFirstCreateRetry(qitemId: string): string {
+  return `The receiving daemon may not be able to match a retry to this create, so a retry may deliver it again: check that host first, then retry with the same --id ${shellQuote(qitemId)} only if it isn't there.`;
+}
+
 /** A create whose answer didn't arrive, or arrived unreadable, may still have committed. It is read back once, and is
  *  reported as committed only on positive proof for this exact write (#3269): the daemon that holds it names it as the
  *  item of the sender it recorded for this write, and every create field it stores unchanged equals what this create
  *  sent. Anything else leaves the outcome unknown, with the retry by the same id; this never sends the create again. */
-async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: string | undefined, qitemId: string, sent: SentCreate): Promise<{ row: Record<string, unknown> | null; note: string; remoteConfirmed?: boolean }> {
+async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: string | undefined, qitemId: string, sent: SentCreate): Promise<CreateReadBack> {
   const remote = remoteHostOf(hostId);
   const where = remote ? ` on host '${remote}'` : "";
   let mayDeliverAgain = false;
-  const unknown = (why: string) => ({ row: null, note: `${why} The outcome is still unknown. ${mayDeliverAgain
-    ? `The receiving daemon may not be able to match a retry to this create, so a retry may deliver it again: check that host first, then retry with the same --id ${shellQuote(qitemId)} only if it isn't there.`
-    : `Retry with the same --id ${shellQuote(qitemId)}.`}` });
+  const unconfirmed = (note: string, includePlainRetry = false): UnconfirmedCreate => {
+    const advice = mayDeliverAgain ? checkFirstCreateRetry(qitemId)
+      : includePlainRetry ? `Retry with the same --id ${shellQuote(qitemId)}.` : "";
+    return { row: null, mayDeliverAgain, note: advice ? `${note} ${advice}` : note };
+  };
+  const unknown = (why: string) => unconfirmed(`${why} The outcome is still unknown.`, true);
   const target = await queueReadTarget(deps, client, hostId);
   if ("error" in target) {
     // No read-back, so nothing shows whether a retry would be matched there: the advice follows what's known about the sender
@@ -929,7 +963,10 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
       if (!(err instanceof DaemonResponseError)) throw err;
       // Only the plain-text 404 a daemon from before the route answers says the route is missing. An unreadable answer
       // (a lost or damaged body) says nothing.
-      if (err.status === 404 && /^\s*404 Not Found\s*$/.test(err.bodySnippet)) return legacyReadBack(target, qitemId, where, sent, client, unknown);
+      if (err.status === 404 && /^\s*404 Not Found\s*$/.test(err.bodySnippet)) {
+        const legacy = await legacyReadBack(target, qitemId, where, sent, client);
+        return legacy.mismatch ? unconfirmed(legacy.note) : unknown(legacy.note);
+      }
       return unknown(`Reading this sender's row for ${qitemId}${where} back gave an unreadable answer (HTTP ${err.status}).`);
     }
     const answer = own.data as { error?: unknown; rowUnderId?: unknown; localQitemId?: unknown; qitemId?: unknown; senderQitemId?: unknown } | undefined;
@@ -953,7 +990,7 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
       const differs = notThisCreate(row, sent, await storedSourceOf(client, sent), true) ?? differingField(row, sent);
       if (differs === "unread") return unknown(`This sender's row for ${qitemId}${where} is ${localId}, but this CLI couldn't read this daemon's host id to tell whether its source is this create's.`);
       if (differs) {
-        return { row: null, note: `This sender's row for ${qitemId}${where} is ${localId}, but it isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.` };
+        return unconfirmed(`This sender's row for ${qitemId}${where} is ${localId}, but it isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.`);
       }
       // As a create's own answer: the sender's id is named only when the item is under another id there.
       const { senderQitemId: _sentAs, ...unmoved } = row;
@@ -961,7 +998,7 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
         remoteConfirmed: target.remoteConfirmed };
     }
     if (typeof answer?.localQitemId === "string") {
-      return { row: null, note: `This sender's item ${qitemId} arrived${where} as ${answer.localQitemId}, which is no longer there (erased or moved); nothing was made again. Don't retry it as new work.` };
+      return unconfirmed(`This sender's item ${qitemId} arrived${where} as ${answer.localQitemId}, which is no longer there (erased or moved); nothing was made again. Don't retry it as new work.`);
     }
     const heldBy = answer?.rowUnderId;
     // The receiver says the row under this id has no recorded sender (a request relayed by a proxy, for one): a retry isn't
@@ -979,17 +1016,17 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
 /** A daemon from before the by-sender route (#3269): its read by id can't show which sender a row is from, so it never
  *  confirms the create. A row that matches is named, for a person to check; the outcome stays unknown. */
 async function legacyReadBack(target: { reader: Pick<DaemonClient, "get">; options: { timeoutMs: number; headers?: Record<string, string> } },
-  qitemId: string, where: string, sent: SentCreate, client: DaemonClient, unknown: (why: string) => { row: null; note: string }): Promise<{ row: null; note: string }> {
+  qitemId: string, where: string, sent: SentCreate, client: DaemonClient): Promise<{ note: string; mismatch?: true }> {
   const res = await target.reader.get<Record<string, unknown>>(`/api/queue/${encodeURIComponent(qitemId)}`, target.options);
   const prefix = `The daemon${where} is from before this version, so a row can't be read back as this sender's.`;
   if (res.status === 200 && res.data?.qitemId === qitemId) {
     const differs = notThisCreate(res.data, sent, await storedSourceOf(client, sent));
-    if (differs === "unread") return unknown(`${prefix} Row ${qitemId} exists; this CLI couldn't read this daemon's host id to compare its source.`);
-    if (differs) return { row: null, note: `${prefix} Row ${qitemId} exists but isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.` };
-    return unknown(`${prefix} Row ${qitemId} there matches this create's destination, source and body; check it before retrying.`);
+    if (differs === "unread") return { note: `${prefix} Row ${qitemId} exists; this CLI couldn't read this daemon's host id to compare its source.` };
+    if (differs) return { note: `${prefix} Row ${qitemId} exists but isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.`, mismatch: true };
+    return { note: `${prefix} Row ${qitemId} there matches this create's destination, source and body; check it before retrying.` };
   }
-  if (res.status === 404) return unknown(`${prefix} No row ${qitemId} yet (read back once by its ID); it may still commit.`);
-  return unknown(`${prefix} Reading row ${qitemId} back answered ${res.status}.`);
+  if (res.status === 404) return { note: `${prefix} No row ${qitemId} yet (read back once by its ID); it may still commit.` };
+  return { note: `${prefix} Reading row ${qitemId} back answered ${res.status}.` };
 }
 
 /** The first create field this write sent that the daemon stores unchanged and that differs on the row (#3269), or null.
@@ -1197,10 +1234,12 @@ async function readBackQueueUpdate(
   floorUnknown?: string,
   /** Who the daemon records as this write's actor (updateActors). */
   actors: string[] = [],
+  /** The write's `?sender=` (senderQuery), so the row's answer says when this sender's item is another row here. */
+  sender = "",
 ): Promise<{ ok: true; row: Record<string, unknown> } | { ok: false; detail: string; noteUnproven?: true }> {
   let response: DaemonResponse<Record<string, unknown>>;
   try {
-    response = await client.get<Record<string, unknown>>(`/api/queue/${encodeURIComponent(qitemId)}`, options);
+    response = await client.get<Record<string, unknown>>(`/api/queue/${encodeURIComponent(qitemId)}${sender}`, options);
   } catch (error) {
     return { ok: false, detail: `canonical read-back did not answer: ${(error as Error).message}` };
   }
@@ -1421,17 +1460,36 @@ export interface ResolveBodyOpts {
 }
 
 export async function defaultStdinReader(): Promise<string> {
-  // Adding a data listener on a terminal keeps the process alive.
-  if (process.stdin.isTTY) return "";
-
-  return new Promise<string>((resolve, reject) => {
-    let data = "";
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", (chunk: string) => { data += chunk; });
-    process.stdin.on("end", () => resolve(data));
-    process.stdin.on("error", reject);
-  });
+  return readStdinText();
 }
+
+/** What a queue command's refused input leaves undone. */
+const QUEUE_NOT_RUN = "The queue command did not run; the daemon was not contacted.";
+
+const PROSE_FAILED = Symbol("prose input failed");
+/** A prose flag's text, inline or from its file or stdin form; a refused input is reported here and nothing is sent. */
+async function proseInput(source: { inline?: string; file?: string }, flags: ProseFlags, json: boolean | undefined): Promise<string | undefined | typeof PROSE_FAILED> {
+  try {
+    return await resolveProseInput(source, { consequence: QUEUE_NOT_RUN, ...flags }, defaultStdinReader);
+  } catch (err) {
+    emitBodyResolveError(err as Error & { fact?: string; consequence?: string; action?: string }, json ?? false);
+    return PROSE_FAILED;
+  }
+}
+const NOTE_FLAGS: ProseFlags = { inline: "--note", file: "--note-file", noun: "note" };
+const REASON_FLAGS: ProseFlags = { inline: "--reason", file: "--reason-file", noun: "reason" };
+const TEXT_FLAGS: ProseFlags = { inline: "--text", file: "--text-file", noun: "text" };
+/** `--body -` or `--body-file -` beside `--note-file -` would read stdin twice; refuse before reading either. */
+function refuseDoubleStdin(opts: { body?: string; bodyFile?: string; noteFile?: string; json?: boolean }): boolean {
+  if (opts.noteFile !== "-" || (opts.body !== "-" && opts.bodyFile !== "-")) return false;
+  emitBodyResolveError(Object.assign(new Error("The body and the note both read stdin."), {
+    fact: "Both the new body and --note-file read stdin (-), and stdin can be read only once.",
+    consequence: QUEUE_NOT_RUN,
+    action: "Read the body or the note from a file path instead of stdin.",
+  }), opts.json ?? false);
+  return true;
+}
+const NOTE_FILE_HELP = "Read the transition note from a file path (use - for stdin; mutually exclusive with --note). The file's text is never parsed by a shell";
 
 export async function resolveQueueBody(
   opts: ResolveBodyOpts,
@@ -1494,95 +1552,13 @@ export interface ResolveNoteOpts {
   noteFile?: string;
 }
 
-function makeQueueNoteError(
-  message: string,
-  fact: string,
-  action: string,
-): Error & { fact: string; consequence: string; action: string } {
-  return Object.assign(new Error(message), {
-    fact,
-    consequence: "The queue command did not run; the daemon was not contacted.",
-    action,
-  });
-}
-
+/** `rig queue update --note` / `--note-file` (#3903, #3908), through the shared prose helper. */
 export async function resolveQueueNote(
   opts: ResolveNoteOpts,
   stdinReader: () => Promise<string> = defaultStdinReader,
 ): Promise<string | undefined> {
-  const hasInline = opts.note !== undefined;
-  const hasFile = opts.noteFile !== undefined;
-  if (hasInline && hasFile) {
-    throw makeQueueNoteError(
-      "--note and --note-file are mutually exclusive.",
-      "Both --note and --note-file were passed; the note source is ambiguous.",
-      "Pass at most one of --note or --note-file.",
-    );
-  }
-  if (!hasInline && !hasFile) return undefined;
-  if (hasInline) return opts.note;
-
-  const filePath = opts.noteFile!;
-  if (filePath === "") {
-    throw makeQueueNoteError(
-      "--note-file path is empty.",
-      "--note-file path is empty.",
-      "Pass a path to a readable file, or use --note-file - to read from stdin.",
-    );
-  }
-  if (filePath === "-") {
-    let text: string;
-    try {
-      text = await stdinReader();
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      throw makeQueueNoteError(
-        `--note-file - could not be read from stdin: ${detail}`,
-        `--note-file - could not be read from stdin: ${detail}`,
-        "Pipe readable UTF-8 text to stdin, or pass a file path with --note-file <path>.",
-      );
-    }
-    return text;
-  }
-
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(filePath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      throw makeQueueNoteError(
-        `--note-file path does not exist: ${filePath}`,
-        `--note-file path does not exist: ${filePath}`,
-        "Check the path or use --note-file - to read from stdin.",
-      );
-    }
-    const detail = err instanceof Error ? err.message : String(err);
-    throw makeQueueNoteError(
-      `--note-file could not be read: ${filePath} (${detail})`,
-      `--note-file could not be read: ${filePath} (${detail})`,
-      "Check file permissions and path, or use --note-file - to read from stdin.",
-    );
-  }
-  if (!stat.isFile()) {
-    throw makeQueueNoteError(
-      `--note-file path is not a regular file: ${filePath}`,
-      `--note-file path is not a regular file: ${filePath}`,
-      "Pass a path to a readable file (not a directory, symlink-to-directory, or block device). Use --note-file - to read from stdin.",
-    );
-  }
-
-  let content: string;
-  try {
-    content = fs.readFileSync(filePath, "utf8");
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw makeQueueNoteError(
-      `--note-file could not be read: ${filePath} (${detail})`,
-      `--note-file could not be read: ${filePath} (${detail})`,
-      "Check file permissions and readability, or use --note-file - to read from stdin.",
-    );
-  }
-  return content;
+  return resolveProseInput({ inline: opts.note, file: opts.noteFile },
+    { inline: "--note", file: "--note-file", noun: "note", consequence: QUEUE_NOT_RUN }, stdinReader);
 }
 
 /** The states that close a row; `rig queue update --resolution` needs one of them. */
@@ -2002,11 +1978,15 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         // #3269: a receiving daemon that can't identify this create's sender can't match a retry to it, and delivers each
         // one as its own item.
         const unknownSender = typeof client.senderIdentity === "function" && (await client.senderIdentity().catch(() => ({ originUnknown: false }))).originUnknown;
-        const recovery = `${reconcile} If retrying, repeat the same create with --id ${quoteQueueRecoveryValue(qitemId)} and unchanged source, destination, body and options. A missing row does not rule out a pending commit; retrying without this ID creates new work.` +
-          (unknownSender ? " This create's sender is marked unknown, so the receiving daemon can't match a retry to it and may deliver it again: check before you retry." : "");
-        // stderr survives an interrupted wait without adding a second JSON
-        // document to stdout. This is a request identity, NOT a commit receipt.
-        console.error(`Queue create request ID: ${qitemId} (not proof of persistence). ${recovery}`);
+        const recovery = (mayDeliverAgain = unknownSender) => {
+          const retry = mayDeliverAgain
+            ? `${checkFirstCreateRetry(qitemId)} Keep the source, destination, body and options unchanged.`
+            : `If retrying, repeat the same create with --id ${quoteQueueRecoveryValue(qitemId)} and unchanged source, destination, body and options.`;
+          return `${reconcile} ${retry} A missing row does not rule out a pending commit; retrying without this ID creates new work.`;
+        };
+        // Keep the ID available if the caller interrupts the wait. Save the
+        // detailed recovery directions for an outcome that is still unknown.
+        console.error(`Queue create request ID: ${qitemId} (not proof of persistence). Check the result before retrying with this ID.`);
         // A blocked create sends no immediate wake: its blocker or timer owns the next one.
         const parkRequested = opts.blockedOn !== undefined || opts.wakeAfter !== undefined;
         const requestNudge = parkRequested ? false : opts.nudge;
@@ -2053,6 +2033,9 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
               case "unmatched_destination_seat":
               case "destination_status":
                 console.error(`Destination status: ${advisory.message}`);
+                break;
+              case "destination_reachability":
+                console.error(`Reachability: ${advisory.message}`);
                 break;
               case "scope_check_skipped":
                 console.error(`Note: ${advisory.message}`);
@@ -2195,18 +2178,16 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           if (res instanceof DaemonConnectionError) res.writeOutcome = "unknown";
           // No answer in time, a lost connection, or a response lost or unreadable after its headers: the create may have
           // committed, so read it back once by its ID.
-          if (res instanceof DaemonTimeoutError || res instanceof DaemonConnectionError || res instanceof DaemonResponseError) {
+          if (res instanceof DaemonConnectionError || res instanceof DaemonResponseError) {
             const late = await readBackCreate(deps, client, hostResolved.hostId, qitemId, sent);
             console.error(late.note);
             if (late.row) {
               await finish(late.row, 200, late.remoteConfirmed ? "remote" : "neutral");
               return;
             }
-          }
-          if (res instanceof DaemonConnectionError || res instanceof DaemonResponseError) {
             // Keep the shared typed error/exit path, including --json, while
             // supplying the identity missing from an unreadable/late response.
-            res.message += ` ${recovery}`;
+            res.message += ` ${recovery(late.mayDeliverAgain)}`;
           }
           throw res;
         }
@@ -2220,11 +2201,12 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             return;
           }
           // Preserve that failure and expose the same recovery ID.
-          printResult(opts.json ?? false, { ...res.data, qitemId, recovery }, res.status);
+          printResult(opts.json ?? false, { ...res.data, qitemId, recovery: recovery(late.mayDeliverAgain) }, res.status);
           return;
         }
         const refusal = res.status >= 400 ? provenCreateRefusal(res.status, res.data) : null;
         if (refusal) console.error(`No row was created: ${refusal}`);
+        else if (res.status >= 500) console.error(`Queue create outcome is unknown. ${recovery()}`);
         const hint = hostSubstitutionHint(res.status, res.data, opts.destination, opts.host, hostResolved, `, keeping --id ${shellQuote(qitemId)}`);
         if (hint) console.error(hint);
         await finish(res.data, res.status);
@@ -2253,17 +2235,20 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .command("unclaim <qitemId>")
     .description("Release a claimed qitem (in-progress → pending)")
     .option("--destination <session>", "(deprecated, ignored) the releaser is derived from the seat env (X-OpenRig-Session); the unclaim route derives it from the transport header")
-    .option("--reason <text>", "Reason for unclaim", "manual")
+    .option("--reason <text>", "Reason for unclaim (default: manual; mutually exclusive with --reason-file)")
+    .option("--reason-file <path>", "Read the reason from a file path (use - for stdin; mutually exclusive with --reason)")
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
-    .action(async (qitemId: string, opts: { destination?: string; reason: string; json?: boolean; full?: boolean }) => {
+    .action(async (qitemId: string, opts: { destination?: string; reason?: string; reasonFile?: string; json?: boolean; full?: boolean }) => {
       // P21 I3 reconcile: the releaser is DERIVED from the seat env — --destination deprecated + ignored,
       // no body claim. Verify the env or the daemon returns 400 actor_required (no seat identity to record; P18 retired the 401 refusal).
       if (!requireSeatSession("destination")) return;
+      const reason = await proseInput({ inline: opts.reason, file: opts.reasonFile }, REASON_FLAGS, opts.json);
+      if (reason === PROSE_FAILED) return;
       const deps = getDeps();
       await withClient(deps, async (client) => {
         const res = await client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/unclaim`, {
-          reason: opts.reason,
+          reason: reason ?? "manual",
         });
         await printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status, writeReceipt(opts.full, { verb: "unclaim" }));
       });
@@ -2398,7 +2383,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           const configNotice = Array.isArray(advisories) ? advisories.find(isConfigChangeNotice) : undefined;
           const after = [configNotice, cue].filter((advisory): advisory is { code: string; message: string } => advisory !== undefined);
           const actors = await updateActors(target.client, requested.actorSession);
-          const verified = await readBackQueueUpdate(target.client, writtenId, requested, target.options, transitionFloor, floorUnknown, actors);
+          const verified = await readBackQueueUpdate(target.client, writtenId, requested, target.options, transitionFloor, floorUnknown, actors, senderQuery(target));
           if (!verified.ok) {
             // The update is unverified (exit 1), but the notices are this write's and nothing will repeat them.
             emitQueueUpdateReadBackFailure(writtenId, verified.detail, opts.json ?? false, verified.noteUnproven);
@@ -2410,7 +2395,8 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // update did (a learned self-id routes queue verbs only; send reads the registry alone).
           const kept = after.length > 0 && !opts.json ? (advisories as unknown[]).filter((advisory) => !after.includes(advisory as never)) : advisories;
           const sentAs = writtenId !== qitemId ? { senderQitemId: qitemId } : {};
-          const row = Array.isArray(kept) ? noteAdvisoriesForHost({ ...verified.row, ...sentAs, advisories: kept }, target.entry ?? target.remote) : { ...verified.row, ...sentAs };
+          const hostRow = withHostTransitionsCommand(verified.row, writtenId, target);
+          const row = Array.isArray(kept) ? noteAdvisoriesForHost({ ...hostRow, ...sentAs, advisories: kept }, target.entry ?? target.remote) : { ...hostRow, ...sentAs };
           await printQueueItemResult(target.client, writtenId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
           await printAfterReceipt(after.map((advisory) => advisory.message));
           return;
@@ -2424,14 +2410,24 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
     .description("Record a person's verbatim answer given elsewhere, on an ask addressed to that person, and return it when the ask is fully answered (an ordinary question addressed to the person's own conversation is closed there with rig queue update --resolution instead; a seat's permission ask there is decided with rig seat decide-permission)")
     .requiredOption("--attributed-to <person>", "The person who actually answered (a human seat or @external address), e.g. reader@external")
     .requiredOption("--channel <channel>", "Where the person gave the answer")
-    .requiredOption("--text <text>", "The person's verbatim words")
+    .option("--text <text>", "The person's verbatim words (this or --text-file is required)")
+    .option("--text-file <path>", "Read the person's verbatim words from a file path (use - for stdin; mutually exclusive with --text)")
     .option("--question-id <id>", "Exact question ID (required for a structured ask)")
     .option("--option-id <id>", "Exact option ID, when they chose an option")
     .option("--answered-at <iso>", "When the person answered, only if known")
     .option("--json", "JSON output for agents")
-    .action(async (qitemId: string, opts: { attributedTo: string; channel: string; text: string; questionId?: string; optionId?: string; answeredAt?: string; json?: boolean }) => {
+    .action(async (qitemId: string, opts: { attributedTo: string; channel: string; text?: string; textFile?: string; questionId?: string; optionId?: string; answeredAt?: string; json?: boolean }) => {
       if (!requireSeatSession("actor", true)) return;
-      const { json, ...submission } = opts;
+      const text = await proseInput({ inline: opts.text, file: opts.textFile }, TEXT_FLAGS, opts.json);
+      if (text === PROSE_FAILED) return;
+      if (text === undefined) {
+        emitBodyResolveError(Object.assign(new Error("--text or --text-file is required."), {
+          fact: "Neither --text nor --text-file was passed, so there are no words to record.", consequence: QUEUE_NOT_RUN,
+          action: "Pass the person's words with --text <text> or --text-file <path|->." }), opts.json ?? false);
+        return;
+      }
+      const json = opts.json;
+      const submission = { attributedTo: opts.attributedTo, channel: opts.channel, text, questionId: opts.questionId, optionId: opts.optionId, answeredAt: opts.answeredAt };
       await withClient(getDeps(), async (client) => {
         const res = await client.post<{ replyQitemId: string | null; unanswered: string[] }>(`/api/queue/${encodeURIComponent(qitemId)}/relayed-answer`, submission);
         if (res.status >= 400 || !res.data) return printQueueItemResult(client, qitemId, json ?? false, res.data, res.status);
@@ -2523,7 +2519,8 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
     .option("--actor <session>", "(deprecated, ignored) the actor is derived from the seat env (X-OpenRig-Session); the park writes via the same P21 I3 header-deriving update route")
     .option("--summary <text>", "Plain-language summary of the decision owed (required for human-seat parks unless already on the item)")
     .option("--evidence-ref <path>", "Durable artifact the human judges (required for human-seat parks unless already on the item)")
-    .option("--note <text>", "Transition note for the audit log")
+    .option("--note <text>", "Transition note for the audit log (mutually exclusive with --note-file)")
+    .option("--note-file <path>", NOTE_FILE_HELP)
     .option("--continuation <text>", "What resumes. Workspace deferred/not-imminent work belongs in a mission/slice")
     .option("--wake-watchdog <jobId>", "Attach an existing live watchdog id targeting the parked owner")
     .option("--wake-after <duration>", "Atomically arm a timer with the park (for example 90s, 15m, 2h)", wakeDurationSeconds)
@@ -2544,6 +2541,7 @@ reminder fires, and rig queue resolve <qitemId> --decision "..." ends it.
 HELD is only for a row that must stay on the queue while waiting. Work with a
 workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .action(async (qitemId: string, opts: {
+      noteFile?: string;
       on: string;
       actor?: string;
       summary?: string;
@@ -2559,14 +2557,16 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       // P21 I3 reconcile: actor DERIVED from the seat env (X-OpenRig-Session) — --actor deprecated +
       // ignored, no body actorSession. Verify the env, else the daemon returns 400 actor_required (no seat identity to record). Matches `resolve`.
       if (!requireSeatSession("actor")) return;
+      const note = await proseInput({ inline: opts.note, file: opts.noteFile }, NOTE_FLAGS, opts.json);
+      if (note === PROSE_FAILED) return;
       const deps = getDeps();
       await withClient(deps, async (local) => {
         const target = await queueHostTarget(deps, local, opts.host, true);
         if ("error" in target) return emitHostResolutionError(target, opts.json ?? false);
         // Wake/refocus readers require the continuation prefix at the start of the park note.
         const transitionNote = opts.continuation?.trim()
-          ? [`continuation: ${opts.continuation}`, opts.note].filter(Boolean).join("\n\n")
-          : (opts.note ?? `parked on ${opts.on}`);
+          ? [`continuation: ${opts.continuation}`, note].filter(Boolean).join("\n\n")
+          : (note ?? `parked on ${opts.on}`);
         const res = await target.client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/update${senderQuery(target)}`, {
           state: "blocked",
           blockedOn: opts.on,
@@ -2641,7 +2641,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .requiredOption("--to <session>", "Destination seat receiving the new qitem")
     .option("--body <text>", "New qitem body inline (use - to read from stdin; mutually exclusive with --body-file). Omit both to keep the source body.")
     .option("--body-file <path>", "Read the new qitem body from a file path (use - for stdin; mutually exclusive with --body). Kills the backtick-shell-corruption class.")
-    .option("--note <text>", "Transition note")
+    .option("--note <text>", "Transition note (mutually exclusive with --note-file)")
+    .option("--note-file <path>", NOTE_FILE_HELP)
     .option("--priority <priority>", "Override priority for the new qitem: routine | urgent | critical", queuePriorityArg)
     .option("--tier <tier>", "Override tier for the new qitem")
     .option("--tags <tags>", "Comma-separated tags for the new qitem")
@@ -2655,6 +2656,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
     .action(async (qitemId: string, opts: {
+      noteFile?: string;
       from?: string;
       to: string;
       body?: string;
@@ -2676,6 +2678,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       // P21 I3 reconcile: the handing-off seat is DERIVED from the seat env (X-OpenRig-Session) —
       // --from deprecated + ignored, no body fromSession. Verify the env or the daemon returns 400 actor_required (no seat identity to record; P18 retired the 401 refusal).
       if (!requireSeatSession("from")) return;
+      if (refuseDoubleStdin(opts)) return;
       // slice-08 OPR.0.4.7.8 — body-input parity. Resolve through the shipped
       // resolveQueueBody ONLY when a body source is supplied; neither preserves
       // today's source-body default (POST body undefined). Both/invalid reject
@@ -2703,6 +2706,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           "warning: rig queue handoff called without --summary. Pass --summary <text> to set the new qitem's short human-readable summary; without it, the Story node falls back to a bounded body preview. The summary is the row's subject in RECENT, the story and the needs-you view. A good summary is 1-2 plain sentences a human skims — what the work is and why it needs this seat, not the agent-speak --body. Proceeding.\n"
         );
       }
+      const note = await proseInput({ inline: opts.note, file: opts.noteFile }, NOTE_FLAGS, opts.json);
+      if (note === PROSE_FAILED) return;
       const deps = getDeps();
       // OPR.0.4.3.16 — --gate <role> stamps a gate:<role> tag (composes with
       // --tags, de-duplicated). Guard code-review + spec-review handoffs use
@@ -2721,7 +2726,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           summary: opts.summary,
           evidenceRef: opts.evidenceRef,
           ...(opts.alert ? { humanAlert: true } : {}),
-          transitionNote: opts.note,
+          transitionNote: note,
           priority: opts.priority,
           tier: opts.tier,
           tags,
@@ -2749,7 +2754,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .requiredOption("--to <session>", "Destination seat receiving the new qitem")
     .option("--body <text>", "New qitem body inline (use - to read from stdin; mutually exclusive with --body-file). Omit both to keep the source body.")
     .option("--body-file <path>", "Read the new qitem body from a file path (use - for stdin; mutually exclusive with --body). Kills the backtick-shell-corruption class.")
-    .option("--note <text>", "Transition note on the source row for the audit log")
+    .option("--note <text>", "Transition note on the source row for the audit log (mutually exclusive with --note-file)")
+    .option("--note-file <path>", NOTE_FILE_HELP)
     .option("--resolution <text>", "The outcome stored on the closed source row and shown by rig queue show (requires source daemon support)")
     .option("--priority <priority>", "Override priority for the new qitem: routine | urgent | critical", queuePriorityArg)
     .option("--tier <tier>", "Override tier for the new qitem")
@@ -2764,6 +2770,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
     .action(async (qitemId: string, opts: {
+      noteFile?: string;
       from?: string;
       to: string;
       body?: string;
@@ -2786,6 +2793,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       // P21 I3 reconcile: the handing-off seat is DERIVED from the seat env (X-OpenRig-Session) —
       // --from deprecated + ignored, no body fromSession. Verify the env or the daemon returns 400 actor_required (no seat identity to record; P18 retired the 401 refusal).
       if (!requireSeatSession("from")) return;
+      if (refuseDoubleStdin(opts)) return;
       // slice-08 OPR.0.4.7.8 — body-input parity (same contract as handoff):
       // resolve only when a body source is supplied; neither keeps the
       // source-body default; both/invalid reject before daemon contact.
@@ -2811,6 +2819,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           "warning: rig queue handoff called without --summary. Pass --summary <text> to set the new qitem's short human-readable summary; without it, the Story node falls back to a bounded body preview. The summary is the row's subject in RECENT, the story and the needs-you view. A good summary is 1-2 plain sentences a human skims — what the work is and why it needs this seat, not the agent-speak --body. Proceeding.\n"
         );
       }
+      const note = await proseInput({ inline: opts.note, file: opts.noteFile }, NOTE_FLAGS, opts.json);
+      if (note === PROSE_FAILED) return;
       const deps = getDeps();
       // OPR.0.4.3.16 — --gate <role> stamps a gate:<role> tag (composes with
       // --tags, de-duplicated). Guard code-review + spec-review handoffs use
@@ -2829,7 +2839,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           summary: opts.summary,
           evidenceRef: opts.evidenceRef,
           ...(opts.alert ? { humanAlert: true } : {}),
-          transitionNote: opts.note,
+          transitionNote: note,
           resolution: opts.resolution,
           priority: opts.priority,
           tier: opts.tier,
@@ -2875,17 +2885,86 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     });
 
   cmd
+    .command("wait")
+    .description("Wait for new work addressed to this seat, print it, and exit (in Claude Code, a background wait's exit wakes the conversation)")
+    .option("--seat <session>", "Seat whose new work to wait for (defaults to OPENRIG_SESSION_NAME)")
+    .option("--since <cursor>", "The cursor an earlier wait printed: only rows that changed after it count as new")
+    .option("--timeout <seconds>", "Stop after this many seconds and say nothing new arrived (default: wait until work arrives)")
+    .option("--json", "JSON output for agents")
+    .addHelpText("after", `
+New work is a pending row addressed to the seat. With no --since, work already waiting is printed at once.
+The wait only listens: it claims nothing. Claim what you take with rig queue claim <qitemId>.
+Run it again with the printed cursor (--since) to wait for the next work, so a row is printed again only if it has changed since and is pending.
+An answer to a request you sent comes back the same way: block your own row on it (rig queue update <your row>
+--state blocked --blocked-on <request id>), and when the request closes your row is pending again and the wait prints it.
+Run as a background task, an open wait is a running command: Claude Desktop asks before quitting while one runs, and
+Cancel is its default. Give --timeout so a wait nobody needs any more ends by itself.
+Examples:
+  rig queue wait                          # wait until work for this seat arrives
+  rig queue wait --since 568700 --timeout 600 --json`)
+    .action(async (opts: { seat?: string; since?: string; timeout?: string; json?: boolean }) => {
+      const seat = resolveCurrentSession(opts.seat, "seat");
+      if (!seat) return;
+      let since: number | null = null;
+      if (opts.since !== undefined) {
+        since = Number(opts.since);
+        if (!Number.isSafeInteger(since) || since < 0) { console.error("--since takes the cursor an earlier wait printed (a whole number)"); process.exitCode = 1; return; }
+      }
+      let timeoutMs = Infinity;
+      if (opts.timeout !== undefined) {
+        const seconds = Number(opts.timeout);
+        if (!Number.isFinite(seconds) || seconds < 0) { console.error("--timeout takes a number of seconds, 0 or more"); process.exitCode = 1; return; }
+        timeoutMs = seconds * 1000;
+      }
+      const deadline = Date.now() + timeoutMs;
+      const deps = getDeps();
+      await withClient(deps, async (client) => {
+        // One daemon wait is at most 45 seconds; the cursor carries across calls, so nothing is missed or printed twice.
+        for (;;) {
+          const left = deadline - Date.now();
+          const waitSeconds = Math.max(0, Math.min(45, Math.ceil(left / 1000)));
+          const params = new URLSearchParams({ seat, waitSeconds: String(waitSeconds), ...(since !== null ? { since: String(since) } : {}) });
+          const res = await client.get<{ items?: Array<{ qitemId: string; sourceSession: string; summary: string | null }>; cursor?: number; error?: string; message?: string }>(
+            `/api/queue/wait?${params.toString()}`, { timeoutMs: (waitSeconds + 15) * 1000 });
+          if (res.status >= 400 || !res.data || typeof res.data.cursor !== "number") {
+            printResult(opts.json ?? false, res.data, res.status);
+            if (res.status < 400) process.exitCode = 1;
+            return;
+          }
+          const { items = [], cursor } = res.data;
+          since = cursor;
+          if (items.length > 0 || Date.now() >= deadline) {
+            // A seat named with --seat is named again, so the next wait watches the same seat whatever the environment says.
+            const next = `rig queue wait${opts.seat !== undefined ? ` --seat ${shellWord(seat)}` : ""} --since ${cursor}`;
+            // A claim takes its claimant from OPENRIG_SESSION_NAME, so a seat named with --seat is named there.
+            const claim = `${opts.seat !== undefined ? `OPENRIG_SESSION_NAME=${shellWord(seat)} ` : ""}rig queue claim <qitemId>`;
+            if (opts.json) console.log(JSON.stringify({ seat, items, cursor, outcome: items.length ? "work" : "timeout" }, null, 2));
+            else if (items.length) {
+              console.log(`New work for ${seat}:`);
+              for (const item of items) console.log(`  ${item.qitemId}  from ${item.sourceSession}${item.summary ? `  ${item.summary}` : ""}`);
+              console.log(`Claim what you take: ${claim}. Next wait: ${next}`);
+            } else console.log(`Nothing new for ${seat}. Next wait: ${next}`);
+            return;
+          }
+        }
+      });
+    });
+
+  cmd
     .command("fallback <qitemId>")
     .description("Reroute a qitem to a fallback destination (e.g. unreachable seat)")
     .requiredOption("--destination <session>", "Fallback destination seat")
-    .option("--reason <text>", "Reason for fallback", "manual")
+    .option("--reason <text>", "Reason for fallback (default: manual; mutually exclusive with --reason-file)")
+    .option("--reason-file <path>", "Read the reason from a file path (use - for stdin; mutually exclusive with --reason)")
     .option("--json", "JSON output for agents")
-    .action(async (qitemId: string, opts: { destination: string; reason: string; json?: boolean }) => {
+    .action(async (qitemId: string, opts: { destination: string; reason?: string; reasonFile?: string; json?: boolean }) => {
+      const reason = await proseInput({ inline: opts.reason, file: opts.reasonFile }, REASON_FLAGS, opts.json);
+      if (reason === PROSE_FAILED) return;
       const deps = getDeps();
       await withClient(deps, async (client) => {
         const res = await client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/fallback`, {
           fallbackDestination: opts.destination,
-          reason: opts.reason,
+          reason: reason ?? "manual",
         });
         await printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status);
       });
@@ -2905,23 +2984,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
         const client = target.client;
         const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}${senderQuery(target)}`, target.options);
         const json = opts.json ?? false;
-        let item = res.data;
-        // The daemon's command is local to that daemon. Preserve the host used for this read.
-        if (target.remote && res.status < 400 && isRecordWithStringBody(item)) {
-          const notes = item.notesSinceClaim;
-          if (notes && typeof notes === "object" && "transitionsCommand" in notes) {
-            // #3269: when this sender's own item under the id is another row there, `transitions --host` reads that item,
-            // not the row shown, so no command is given for this row's history.
-            const { transitionsCommand: _forThisRow, ...rest } = notes as Record<string, unknown>;
-            const senderItemElsewhere = "senderLocalQitemId" in item || "senderLocalQitemIds" in item;
-            item = {
-              ...item,
-              notesSinceClaim: senderItemElsewhere ? rest : {
-                ...notes, transitionsCommand: `rig queue transitions ${shellQuote(qitemId)}${hostFlag(target)} --full`,
-              },
-            };
-          }
-        }
+        const item = res.status < 400 ? withHostTransitionsCommand(res.data, qitemId, target) : res.data;
         // --full preserves the complete record, with its host-aware follow-up command.
         // Also passthrough on error responses / non-object payloads, where there is
         // no string body to preview.

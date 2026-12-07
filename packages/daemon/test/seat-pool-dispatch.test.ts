@@ -1,8 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -19,14 +17,13 @@ import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { makeSeatPoolPolicy, planSeatPool } from "../src/domain/policies/seat-pool.js";
 import { reconcileSeatPoolNode, resolveSeatPoolModel, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
-import {
-  makeSeatPoolExecutor,
-  readSeatPoolState,
-  seatPoolQueueEffects,
-  type SeatPoolExecutorDeps,
-} from "../src/domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, readSeatPoolState, seatPoolQueueEffects, type SeatPoolExecutorDeps } from "../src/domain/seat-pool-executor.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { SeatPoolDispatchGuardInput, SeatPoolDispatchGuardVerdict } from "../src/domain/seat-pool-dispatch-guard.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import * as poolExecutor from "../src/domain/seat-pool-executor.js";
+import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME } from "../src/domain/policies/parked-owner-consumer.js";
+import type { PolicyJob } from "../src/domain/policies/types.js";
 
 // #3395 (Piece 1): the seat-pool executor moves rows waiting for the model, or for a drained agent, to free pool agents.
 // The job is unarmed in the daemon, so each test composes the executor and an engine that has the seat-pool policy.
@@ -58,8 +55,7 @@ type Agent = { nodeId: string; session: string; sessionId: string | null };
 
 /** Every migration: the pool reads the outbox's held messages and the engine writes its history. */
 function fullDb(): Database.Database {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   return db;
 }
 
@@ -889,6 +885,385 @@ describe("seat-pool dispatch: a handover's release restarts the waiting clock (#
       w.queue.transitionLog.append({ qitemId: q, state: "in-progress", actorSession: "system", transitionNote: note });
 
       expect(w.read(m).pending).toEqual([{ qitemId: q, destination: m.session, waitingSince: twoHoursAgo, tags: [] }]);
+    } finally {
+      w.db.close();
+    }
+  });
+});
+
+// #4502: the parked-owner reminder and the pool's dispatch window agree about who acts. A pending row the pool will move
+// away from its model seat stays out of the model seat's reminder only while it is inside the active pool's dispatch
+// window (`dispatch_after_s` plus the job's next scheduled evaluation), by the pool's own tag matching. Once that wait
+// has expired, or dispatch can't proceed because the pool is unavailable, draining or full, the row reminds again.
+describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () => {
+  type World = ReturnType<typeof poolWorld>;
+
+  /** The parked-owner consumer as the daemon composes it, the model seat parked holding its open rows, with the pool's
+   *  dispatch window read from this world. */
+  const remind = async (w: World, m: Model) => {
+    const open = () => w.queue.listOpenObligations(m.session, 100);
+    const policy = makeParkedOwnerConsumerPolicy({
+      diagnoseRig: () => ({ seats: [{
+        sessionName: m.session,
+        parked: true,
+        activity: { value: "idle-at-prompt", needsInput: { count: 0, reason: null } },
+        obligations: { items: open().map((r) => ({ qitemId: r.qitemId, state: r.state, summary: null })), held: [] },
+      }] }),
+      history: { listForJob: () => [], countForJob: () => 0 },
+      rows: {
+        listTransitions: (qitemId) => w.queue.listTransitions(qitemId).map((t) => ({
+          ts: t.ts, transitionNote: t.transitionNote ?? null, actorSession: t.actorSession, state: t.state, transitionId: t.transitionId,
+        })),
+        appendNote: (qitemId, note) => {
+          w.queue.update({ qitemId, actorSession: "watchdog@system", transitionNote: note });
+          return { ok: true };
+        },
+        recordNudgeResult: () => {},
+        listOpenIds: () => open().map((r) => r.qitemId),
+        inPoolDispatchWindow: (sessionName, qitemIds) =>
+          poolExecutor.readSeatPoolDispatchWindow({ ...w.deps, jobsRepo: w.jobsRepo }, sessionName, qitemIds),
+      },
+      occupantGeneration: () => "gen-1",
+      now: () => w.clock.now.getTime(),
+    } as Parameters<typeof makeParkedOwnerConsumerPolicy>[0]);
+    const job = {
+      jobId: "job-parked-owner", policy: PARKED_OWNER_POLICY_NAME, target: { session: makeRigAnchor(m.rigName) }, intervalSeconds: 120,
+      activeWakeIntervalSeconds: null, scanIntervalSeconds: null, context: {}, lastEvaluationAt: null, lastFireAt: null,
+      registeredBySession: "daemon@kernel", registeredAt: "2026-11-18T09:00:00.000Z",
+    } as PolicyJob;
+    const result = await policy.evaluate(job);
+    return {
+      action: result.action,
+      named: result.action === "send" ? (result.notes as { obligations?: string[] }).obligations : undefined,
+      skipped: (result as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats,
+    };
+  };
+  const LEFT_OUT = (m: Model) => ({ action: "skip", named: undefined, skipped: [{ seat: m.session, why: "pool-dispatch-window" }] });
+  /** The world's clock `seconds` after the row was created. */
+  const at = (w: World, qitemId: string, seconds: number) => {
+    w.clock.now = new Date(Date.parse(w.queue.getById(qitemId)!.tsCreated) + seconds * 1000);
+  };
+
+  it("Normal dispatch: inside the window the row is left out of the model seat's reminder, and the pool's next evaluation moves it to a free agent.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      const s1 = w.agent(m, 1, "live");
+      w.idle(s1);
+      const job = w.jobFor(m);
+      const q = await w.row(m.session);
+
+      at(w, q, 10);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+      // past dispatch_after_s, before the next evaluation: still the pool's
+      at(w, q, SPEC.dispatchAfterSeconds + 30);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+      await w.evaluate(job.jobId);
+      expect(w.destinationOf(q)).toBe(s1.session);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A row still waiting once dispatch_after_s and the job's next scheduled evaluation have passed reminds the model seat again.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      w.idle(w.agent(m, 1, "live"));
+      const job = w.jobFor(m);
+      const q = await w.row(m.session);
+
+      at(w, q, SPEC.dispatchAfterSeconds + job.intervalSeconds - 1);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+      at(w, q, SPEC.dispatchAfterSeconds + job.intervalSeconds);
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A stalled pool whose job is stopped keeps the row visible.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      w.idle(w.agent(m, 1, "live"));
+      const job = w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+
+      w.jobsRepo.stop(job.jobId);
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A stalled pool held by `rig.stopped` keeps the row visible.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      w.idle(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+
+      w.bus.emit({ type: "rig.stopped", rigId: m.rigId });
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A draining pool keeps the row visible.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      w.idle(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+
+      w.rigRepo.setNodePool(m.nodeId, { spec: { ...SPEC, drain: true } });
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A full pool keeps the row visible: no free agent and no room under max.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 1 });
+      const s1 = w.agent(m, 1, "live");
+      w.idle(s1);
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+
+      w.working(s1);
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("With room for one row, the oldest is left out and the next one reminds.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 1 });
+      w.idle(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      const older = await w.row(m.session);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const newer = await w.row(m.session);
+      at(w, older, 10);
+
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [newer] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("Scale-up: with no free agent but room under max, the row is left out inside the window while the pool adds an agent.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 2 });
+      w.working(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("With max reached by an agent still being added, the row is left out inside the window: that agent will take it.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 1 });
+      w.agent(m, 1, "adding", null);
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("An agent being added above a lowered max won't take the row: with no free agent, the row reminds.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 1 });
+      w.working(w.agent(m, 1, "live"));
+      w.agent(m, 2, "adding", null);
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("Scale-up the model member refuses (an `accountHome`): room under max adds no agent, so the row reminds.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 2 });
+      w.working(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      w.db.prepare("UPDATE nodes SET account_home = '/accounts/second' WHERE id = ?").run(m.nodeId);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("Scale-up held by a failed add (settled `not_running`): room under max takes no new number, so the row reminds.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 3 });
+      w.working(w.agent(m, 1, "live"));
+      const failed = w.agent(m, 2, "drained", null);
+      // the outcome and the hold `settleAddNotRunning` writes (seat-pool-add-lifecycle.test.ts takes the real path)
+      w.db.prepare(
+        "UPDATE seat_pool_slots SET attempt_id = 'add-1', attempt_kind = 'add', attempt_state = 'settled', attempt_outcome = ?, reuse_hold = ? WHERE node_id = ?",
+      ).run(
+        JSON.stringify({ status: "not_running", observed: "exited", call: null }),
+        JSON.stringify({ code: "not_running", observed: "exited" }),
+        failed.nodeId,
+      );
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("With `dispatch_tag`, only a tagged row is left out; an untagged row to the model seat still reminds.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, dispatchTag: "pool" });
+      w.idle(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      const tagged = await w.row(m.session, ["pool"]);
+      const untagged = await w.row(m.session);
+      at(w, tagged, 10);
+
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [untagged] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("An agent being added that its own open row or held message occupies won't take the row: with max reached, the row reminds.", async () => {
+    // A comeback stays `adding` with its own row still assigned to it; once it runs, that row keeps it from receiving.
+    for (const occupy of ["own row", "held message"] as const) {
+      const w = poolWorld();
+      try {
+        const m = w.model({ ...SPEC, max: 1 });
+        const s1 = w.agent(m, 1, "adding", null);
+        w.jobFor(m);
+        const q = await w.row(m.session);
+        at(w, q, 10);
+        // empty, the agent being added still takes the row
+        expect(await remind(w, m), occupy).toEqual(LEFT_OUT(m));
+
+        if (occupy === "own row") await w.row(s1.session);
+        else w.holdMessage(s1, "held-for-s1");
+        expect(await remind(w, m), occupy).toMatchObject({ action: "send", named: [q] });
+      } finally {
+        w.db.close();
+      }
+    }
+  });
+
+  it("Room under max counts only when the cooldown lets an add happen before the row's wait ends; a free agent counts during the cooldown.", async () => {
+    // dispatch_after_s 60, the job's 60 s interval and a 600 s cooldown: a row 90 s old waits until it is 120 s old.
+    const cooling = async (drainedAfterRowSeconds: number) => {
+      const w = poolWorld();
+      const m = w.model({ ...SPEC, max: 2, cooldownSeconds: 600 });
+      const s1 = w.agent(m, 1, "drained", null);
+      const s2 = w.agent(m, 2, "live");
+      w.idle(s2);
+      const job = w.jobFor(m);
+      expect(job.scanIntervalSeconds ?? job.intervalSeconds).toBe(60);
+      const q = await w.row(m.session);
+      const drainedAt = new Date(Date.parse(w.queue.getById(q)!.tsCreated) + drainedAfterRowSeconds * 1000).toISOString();
+      w.db.prepare("UPDATE seat_pool_slots SET phase_changed_at = ? WHERE node_id = ?").run(drainedAt, s1.nodeId);
+      at(w, q, 90);
+      return { w, m, s2, q };
+    };
+
+    // the only slot drained 30 s ago: the cooldown ends 570 s from now, long after the row's wait
+    const late = await cooling(60);
+    try {
+      expect(await remind(late.w, late.m)).toEqual(LEFT_OUT(late.m));
+      late.w.working(late.s2);
+      expect(await remind(late.w, late.m)).toMatchObject({ action: "send", named: [late.q] });
+    } finally {
+      late.w.db.close();
+    }
+
+    // drained 590 s ago: the cooldown ends 10 s from now, before the row's wait does, so the room counts
+    const early = await cooling(-500);
+    try {
+      early.w.working(early.s2);
+      expect(await remind(early.w, early.m)).toEqual(LEFT_OUT(early.m));
+    } finally {
+      early.w.db.close();
+    }
+  });
+
+  it.each(["own row", "held message"] as const)("Room under max counts only the agents the plan adds before the row's wait ends: an agent being added that its %s occupies counts toward the size the plan wants, so with max 2 the plan adds none and the older row reminds.", async (occupy) => {
+    const w = poolWorld();
+    try {
+      const spec = { ...SPEC, max: 2 };
+      const m = w.model(spec);
+      const s1 = w.agent(m, 1, "adding", null);
+      const job = w.jobFor(m);
+      const older = await w.row(m.session);
+      if (occupy === "own row") await w.row(s1.session);
+      else w.holdMessage(s1, "held-for-s1");
+      const olderAt = Date.parse(w.queue.getById(older)!.tsCreated);
+      const windowEnd = olderAt + (SPEC.dispatchAfterSeconds + (job.scanIntervalSeconds ?? job.intervalSeconds)) * 1000;
+      /** The add the planner makes at `ms`, as the cycle reads the pool (no drain step on record, so no cooldown). */
+      const added = (ms = w.clock.now.getTime()) => planSeatPool(spec, w.read(m), ms).intents.filter((i) => i.kind === "add");
+      const named = async () => {
+        const result = await remind(w, m);
+        return { action: result.action, named: [...(result.named ?? [])].sort() };
+      };
+
+      // past dispatch_after_s, inside the window: the planner adds no agent, so the row reminds
+      at(w, older, SPEC.dispatchAfterSeconds + 10);
+      expect(added()).toEqual([]);
+      expect(await named()).toEqual({ action: "send", named: [older] });
+
+      // a row that can't move before the older row's window ends: until then the planner adds none, and both remind
+      const late = await w.row(m.session);
+      w.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(new Date(olderAt + 70_000).toISOString(), late);
+      expect(added(windowEnd - 1)).toEqual([]);
+      expect(await named()).toEqual({ action: "send", named: [older, late].sort() });
+
+      // a second row that can move: the planner adds one agent, which takes only the older row
+      const newer = await w.row(m.session);
+      w.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(new Date(olderAt + 1_000).toISOString(), newer);
+      expect(added()).toEqual([{ kind: "add", count: 1 }]);
+      expect(await named()).toEqual({ action: "send", named: [newer, late].sort() });
     } finally {
       w.db.close();
     }

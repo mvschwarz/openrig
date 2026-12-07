@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { fixture } from "./seat-reaper-fixture.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 it("leaves a fresh disabled database byte-identical and does not probe", async () => {
   // Given the default disabled posture.
@@ -9,7 +10,7 @@ it("leaves a fresh disabled database byte-identical and does not probe", async (
   // When a scheduled tick runs.
   await f.tick();
   // Then no state or terminal effects are introduced.
-  expect(f.db.serialize()).toEqual(before); expect(f.stops).toEqual([]);
+  expectSameBytes(f.db.serialize(), before); expect(f.stops).toEqual([]);
 });
 
 it("observes a mature eligible seat without capture or stop", async () => {

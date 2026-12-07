@@ -10,13 +10,11 @@ import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { DEFAULT_CONFIG, saveConfig } from "../src/domain/gateway/slack/config.js";
 import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import type { OutboundDecision } from "../src/domain/gateway/protocol.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const request = { humanAlert: true, sourceSession: "author@rig", destinationSession: "human-founder@external", summary: "Approve the change?", body: "Please review the evidence.", nudge: false };
@@ -215,7 +213,7 @@ describe("Slack invalid_blocks is a permanent rejection (#47)", () => {
   });
 
   it.each([false, true])("records the rejection and tells the source once despite an older notice, across wire restarts (partial=%s)", async (multipart) => {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const repo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => registry });
     const secrets = join(home, "fake.env"); writeFileSync(secrets, "SLACK_BOT_TOKEN=xoxb-EXAMPLE-fake\n");
     saveConfig({ ...DEFAULT_CONFIG, enabled: true, channel: "C-TEST", secretsEnvFile: secrets }, home);

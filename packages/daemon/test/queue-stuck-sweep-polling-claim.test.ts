@@ -6,8 +6,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { queueRoutes } from "../src/routes/queue.js";
@@ -17,6 +15,7 @@ import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ViewProjector } from "../src/domain/view-projector.js";
 import { buildExecutionView } from "../src/domain/execution-view.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const MEMBER = "alex@hub";
 
@@ -26,8 +25,7 @@ describe("stuck sweep: a claim held by a seat that picks up its work by polling"
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, {
       validateRig: () => true,

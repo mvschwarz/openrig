@@ -33,6 +33,8 @@ const SHARED_FIXTURES: Array<{ label: string; parsed: unknown; ok: boolean }> = 
     ok: true,
   },
   { label: "valid: http with bearer_file", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h:7433", bearer_file: "/tmp/tok" }] }, ok: true },
+  { label: "valid: http with headers_file (extra request headers for that host)", parsed: { hosts: [{ id: "h", transport: "http", url: "https://h.example", bearer_file: "/tmp/tok", headers_file: "/tmp/h.headers" }] }, ok: true },
+  { label: "invalid: http with an empty headers_file", parsed: { hosts: [{ id: "x", transport: "http", url: "http://x", headers_file: " " }] }, ok: false },
   { label: "valid: empty hosts array", parsed: { hosts: [] }, ok: true },
   { label: "invalid: not an object", parsed: "nope", ok: false },
   { label: "invalid: hosts not an array", parsed: { hosts: {} }, ok: false },
@@ -176,6 +178,16 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
     expect(daemonUpdateHostEntry("h1", { url: "http://h2:7433" }, pathB).ok).toBe(true);
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
 
+    // A headers file is set and cleared the same way by both writers.
+    expect(cliUpdateHostEntry("h1", { headers_file: "/secrets/h1.headers" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("h1", { headers_file: "/secrets/h1.headers" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathA, "utf8")).toContain("headers_file: /secrets/h1.headers");
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+    expect(cliUpdateHostEntry("h1", { headers_file: "" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("h1", { headers_file: "" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathA, "utf8")).not.toContain("headers_file");
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
     expect(cliRemoveHostEntry("vm-a", pathA).ok).toBe(true);
     expect(daemonRemoveHostEntry("vm-a", pathB).ok).toBe(true);
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
@@ -192,6 +204,8 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
       ["ssh queue_pull", (p) => cliUpdateHostEntry("vm-a", { queue_pull: true, queue_pull_as: "me" }, p), (p) => daemonUpdateHostEntry("vm-a", { queue_pull: true, queue_pull_as: "me" }, p)],
       ["http queue_delivery", (p) => cliUpdateHostEntry("h1", { queue_delivery: "pull" }, p), (p) => daemonUpdateHostEntry("h1", { queue_delivery: "pull" }, p)],
       ["receiver notes", (p) => cliUpdateHostEntry("laptop", { notes: "home" }, p), (p) => daemonUpdateHostEntry("laptop", { notes: "home" }, p)],
+      ["receiver hostId", (p) => cliUpdateHostEntry("laptop", { hostId: "host-laptop" }, p), (p) => daemonUpdateHostEntry("laptop", { hostId: "host-laptop" }, p)],
+      ["clear receiver hostId", (p) => cliUpdateHostEntry("laptop", { hostId: "" }, p), (p) => daemonUpdateHostEntry("laptop", { hostId: "" }, p)],
       ["unrelated remove", (p) => cliRemoveHostEntry("vm-c", p), (p) => daemonRemoveHostEntry("vm-c", p)],
     ];
     for (const [label, cli, daemon] of steps) {
@@ -221,7 +235,7 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
       ["unknown field", () => cliUpdateHostEntry("vm-a", { targets: "x" }, pathA), () => daemonUpdateHostEntry("vm-a", { targets: "x" }, pathB)],
       ["no changes", () => cliUpdateHostEntry("vm-a", {}, pathA), () => daemonUpdateHostEntry("vm-a", {}, pathB)],
       ["remove unknown", () => cliRemoveHostEntry("nope", pathA), () => daemonRemoveHostEntry("nope", pathB)],
-      // #3269: a pull receiver edits its notes only, and queue_pull stays on ssh entries.
+      // #3269: queue_pull stays on ssh entries.
       ["add pull receiver", () => cliAddHostEntry({ id: "vm-a", queue_delivery: "pull" }, pathA), () => daemonAddHostEntry({ id: "vm-a", queue_delivery: "pull" }, pathB)],
       ["queue_pull on http", () => cliUpdateHostEntry("h1", { queue_pull: true }, pathA), () => daemonUpdateHostEntry("h1", { queue_pull: true }, pathB)],
       ["queue_pull_as alone", () => cliUpdateHostEntry("vm-a", { queue_pull_as: "me" }, pathA), () => daemonUpdateHostEntry("vm-a", { queue_pull_as: "me" }, pathB)],
@@ -241,6 +255,7 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
     expect(cliAddHostEntry({ id: "laptop", queue_delivery: "pull" }, pathA).ok).toBe(true);
     expect(daemonAddHostEntry({ id: "laptop", queue_delivery: "pull" }, pathB).ok).toBe(true);
     const RECEIVER_PAIRS: Array<[string, () => { ok: boolean; error?: string }, () => { ok: boolean; error?: string }]> = [
+      ["reserved receiver hostId", () => cliUpdateHostEntry("laptop", { hostId: "local" }, pathA), () => daemonUpdateHostEntry("laptop", { hostId: "local" }, pathB)],
       ["clear queue_delivery", () => cliUpdateHostEntry("laptop", { queue_delivery: "" }, pathA), () => daemonUpdateHostEntry("laptop", { queue_delivery: "" }, pathB)],
       ["fixed transport", () => cliUpdateHostEntry("laptop", { transport: "ssh" }, pathA), () => daemonUpdateHostEntry("laptop", { transport: "ssh" }, pathB)],
     ];

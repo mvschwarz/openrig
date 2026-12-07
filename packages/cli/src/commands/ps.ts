@@ -9,7 +9,7 @@ import { DaemonClient, remoteDaemonClient, type DaemonResponse } from "../client
 import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleDeps, type DaemonStatus, daemonStatusGuard, terminalsDegradedLine } from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
-import { loadHostRegistry, resolveHost, hostDisplayTarget, resolveRemoteBearer, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
+import { loadHostRegistry, resolveHost, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
@@ -1438,13 +1438,13 @@ Exit codes:
  *  does an HTTP host's node view; an SSH host runs its own `rig ps`. An HTTP host's rig view and the multi-host fan-out
  *  leave it out. Nothing when there are none. A list that can't be read isn't an empty one, so it gets one line saying
  *  check-in is unavailable, and the view's exit status stays as it was. */
-async function printConnectedAssistants(client: DaemonClient, rig?: string, requestHeaders?: Record<string, string>): Promise<void> {
+async function printConnectedAssistants(client: DaemonClient, rig?: string, requestOptions?: Parameters<DaemonClient["get"]>[1]): Promise<void> {
   let members: Array<Record<string, unknown>>;
   let unavailable: string | null = null;
   try {
-    const res = await client.get<{ members?: unknown }>("/api/queue/hosted-members", requestHeaders ? { headers: requestHeaders } : undefined);
+    const res = await client.get<{ members?: unknown }>("/api/queue/hosted-members", requestOptions);
     if (res.status === 404) unavailable = "this daemon doesn't serve it";
-    else if (res.status >= 400) unavailable = `the read failed: HTTP ${res.status}`;
+    else if (classifyHttpFailedStep(res.status) !== "none") unavailable = `the read failed: HTTP ${res.status}`;
     else if (!Array.isArray(res.data?.members)) unavailable = "the daemon's answer couldn't be read";
     members = unavailable ? [] : (res.data.members as unknown[]).filter((m): m is Record<string, unknown> => !!m && typeof m === "object" && typeof (m as Record<string, unknown>).seat === "string");
   } catch (err) {
@@ -1470,12 +1470,12 @@ async function handleNodes(
   limit: number | null,
   fields: string[] | null,
   useEnvelope: boolean,
-  requestHeaders?: Record<string, string>,
+  requestOptions?: Parameters<DaemonClient["get"]>[1],
   scopedToSessionRig?: boolean,
   backgroundWork?: DaemonStatus["backgroundWork"],
 ): Promise<void> {
-  const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestHeaders ? { headers: requestHeaders } : undefined);
-  if (rigRes.status >= 400) {
+  const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestOptions);
+  if (classifyHttpFailedStep(rigRes.status) !== "none") {
     const reason = (rigRes.data as unknown as { error?: unknown } | null)?.error;
     if (typeof reason === "string" && reason) console.error(reason);
     console.error(`Failed to fetch rig list from daemon (HTTP ${rigRes.status}). Check daemon status with: rig status`);
@@ -1499,7 +1499,7 @@ async function handleNodes(
   for (const rig of effectiveRigs) {
     let nodesRes: DaemonResponse<NodeEntry[]>;
     try {
-      nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, requestHeaders ? { headers: requestHeaders } : undefined);
+      nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, requestOptions);
     } catch (err) {
       // A read that throws (a timeout, a lost connection, an unreadable body) is skipped the same way, so the seats
       // already read are kept and the later rigs are still asked.
@@ -1508,7 +1508,7 @@ async function handleNodes(
       skippedRigs.push({ rigId: rig.rigId, rigName: rig.rigName ?? rig.name, error: reason });
       continue;
     }
-    if (nodesRes.status >= 400) {
+    if (classifyHttpFailedStep(nodesRes.status) !== "none") {
       console.error(`Warning: failed to fetch nodes for rig "${rig.rigName ?? rig.name}" (HTTP ${nodesRes.status}). List rigs with: rig ps`);
       skippedRigs.push({ rigId: rig.rigId, rigName: rig.rigName ?? rig.name, error: `HTTP ${nodesRes.status}` });
       continue;
@@ -1533,9 +1533,9 @@ async function handleNodes(
     // the same --include-archived pointer as the rig view.
     let archived = false;
     if (!opts.includeArchived) {
-      const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", requestHeaders ? { headers: requestHeaders } : undefined);
+      const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", requestOptions);
       // A failed lookup hasn't shown the rig is missing: report it as the first rig-list read does.
-      if (withArchived.status >= 400) {
+      if (classifyHttpFailedStep(withArchived.status) !== "none") {
         console.error(`Failed to fetch rig list from daemon (HTTP ${withArchived.status}). Check daemon status with: rig status`);
         process.exitCode = 2;
         return;
@@ -1619,7 +1619,7 @@ async function handleNodes(
       console.log("No nodes");
     }
     // A rig with no terminal seats can still have connected assistants.
-    await printConnectedAssistants(client, opts.rig, requestHeaders);
+    await printConnectedAssistants(client, opts.rig, requestOptions);
     return;
   }
 
@@ -1708,7 +1708,7 @@ async function handleNodes(
   for (const n of humanList as NodeEntry[]) {
     if (n.communityHarness) console.log(formatCommunityHarnessLine(n.canonicalSessionName ?? n.logicalId, n.communityHarness));
   }
-  await printConnectedAssistants(client, opts.rig, requestHeaders);
+  await printConnectedAssistants(client, opts.rig, requestOptions);
   for (const n of humanList as NodeEntry[]) {
     if (livenessUnconfirmed(n)) console.log(livenessLine(n.canonicalSessionName ?? n.logicalId, n));
     if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n));
@@ -1897,16 +1897,12 @@ async function runCrossHostPs(
   emitCrossHostFailure(host.id, hostDisplayTarget(host), result, false);
 }
 
-function buildRemoteHeaders(token: string | undefined): Record<string, string> {
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
-
 async function runHttpPs(
   host: HttpHostEntry,
   opts: PsCliOptions,
   deps: PsDeps,
 ): Promise<void> {
-  const bearerResult = resolveRemoteBearer(host);
+  const bearerResult = hostRequestHeaders(host);
   if (!bearerResult.ok) {
     emitCrossHostError(host.id, bearerResult.failedStep, bearerResult.error, opts.json);
     process.exitCode = 1;
@@ -1925,19 +1921,20 @@ async function runHttpPs(
   // A4: stamp the origin triple on this remote read (fail-open to 2-part when unavailable).
   const originSelfHostId = await resolveOriginSelfHostId(deps.lifecycleDeps);
   const client = remoteDaemonClient(deps.clientFactory, host.url, originSelfHostId);
-  const headers = buildRemoteHeaders(bearerResult.token);
+  const headers = bearerResult.headers;
+  const redirect = bearerResult.extra ? "manual" as const : undefined; // extra headers: never carried to another address
 
   try {
     if (opts.resources) {
-      await handleResources(client, opts.json, headers, host.id);
+      await handleResources(client, opts.json, headers, host.id, redirect);
       return;
     }
     if (opts.nodes) {
-      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, headers);
+      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, { headers, redirect });
       return;
     }
 
-    const res = await client.get<PsEntry[]>(psApiPath(opts), { headers });
+    const res = await client.get<PsEntry[]>(psApiPath(opts), { headers, redirect });
     const failedStep = classifyHttpFailedStep(res.status);
     if (failedStep !== "none") {
       emitCrossHostError(host.id, failedStep, `HTTP ${res.status}`, opts.json);
@@ -1954,7 +1951,7 @@ async function runHttpPs(
     if (!opts.json && opts.rig && rigScoped.length === 0) {
       let archived = false;
       if (!opts.includeArchived) {
-        const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", { headers });
+        const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", { headers, redirect });
         // A failed lookup hasn't shown the rig is missing: report it as the first remote read does.
         const lookupStep = classifyHttpFailedStep(withArchived.status);
         if (lookupStep !== "none") {
@@ -2077,15 +2074,16 @@ async function runFanOutPs(
         return { host: id, ok: false, failedStep: "unsupported-transport", error: `host ${id} uses transport ${host.transport}; HTTP fan-out requires transport: http` };
       }
       const httpHost = host as HttpHostEntry;
-      const bearerResult = resolveRemoteBearer(httpHost);
+      const bearerResult = hostRequestHeaders(httpHost);
       if (!bearerResult.ok) {
         return { host: id, ok: false, failedStep: bearerResult.failedStep, error: bearerResult.error };
       }
       const client = remoteDaemonClient(deps.clientFactory, httpHost.url, originSelfHostId);
-      const headers = buildRemoteHeaders(bearerResult.token);
+      const headers = bearerResult.headers;
+      const redirect = bearerResult.extra ? "manual" as const : undefined; // extra headers: never carried to another address
       try {
         const psQuery = opts.includeArchived ? "?includeArchived=true" : "";
-        const res = await client.get<unknown>(`/api/ps${psQuery}`, { headers });
+        const res = await client.get<unknown>(`/api/ps${psQuery}`, { headers, redirect });
         const failedStep = classifyHttpFailedStep(res.status);
         if (failedStep !== "none") {
           return { host: id, ok: false, failedStep, error: `HTTP ${res.status}` };
@@ -2099,8 +2097,8 @@ async function runFanOutPs(
         const rigs = Array.isArray(res.data) ? (res.data as PsEntry[]) : [];
         const nodes: NodeEntry[] = [];
         for (const rig of rigs) {
-          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes`, { headers });
-          if (nodesRes.status >= 400) {
+          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes`, { headers, redirect });
+          if (classifyHttpFailedStep(nodesRes.status) !== "none") {
             return { host: id, ok: false, failedStep: classifyHttpFailedStep(nodesRes.status), error: `HTTP ${nodesRes.status} fetching nodes for rig ${rig.rigName ?? rig.name}` };
           }
           const parentRigName = rig.rigName ?? rig.name;
@@ -2218,8 +2216,8 @@ function hostFigureLines(data: HostResources): string[] {
   return lines;
 }
 
-async function handleResources(client: DaemonClient, json?: boolean, headers?: Record<string, string>, hostId?: string): Promise<void> {
-  const response = await client.get<HostResources>("/api/ps/resources", headers ? { headers } : undefined);
+async function handleResources(client: DaemonClient, json?: boolean, headers?: Record<string, string>, hostId?: string, redirect?: "manual"): Promise<void> {
+  const response = await client.get<HostResources>("/api/ps/resources", headers ? { headers, ...(redirect ? { redirect } : {}) } : undefined);
   if (response.status >= 400) {
     if (hostId && response.status !== 404) {
       emitCrossHostError(hostId, classifyHttpFailedStep(response.status), `HTTP ${response.status}`, json);

@@ -3,14 +3,13 @@ import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { addHumanFragment } from "../src/domain/gateway/human-registry.js";
 import { setDefaultPerson } from "../src/domain/gateway/participants.js";
 import { makeOperatorDeliveryEngine } from "../src/domain/gateway/operator-delivery-engine.js";
 import { MissionControlReadLayer } from "../src/domain/mission-control/mission-control-read-layer.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // With several people registered, anything that needs a person without naming one goes to the default person, never
 // to whoever's fragment sorts first; with none chosen, it says so. One person stays the default without any choice.
@@ -28,7 +27,7 @@ describe("the default person, for escalations and Mission Control's my-queue", (
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "default-consumers-"));
     vi.stubEnv("OPENRIG_HOME", home);
-    db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
   });
   afterEach(() => { vi.unstubAllEnvs(); db.close(); rmSync(home, { recursive: true, force: true }); });

@@ -652,7 +652,7 @@ export class SeatRuntimeSwitchService {
     let committed: { event: PersistedEvent; notifications: PersistedEvent[]; claimsMoved: number; afterCommit: Array<() => void> };
     try {
       committed = this.commit({ ...ctx, id, successorGeneration, successorPane: successorPane!, appliedLaunch: launch.appliedLaunch,
-        launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null });
+        launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null, packetHasRecap: !!recap && "recap" in recap });
     } catch (error) {
       if (activityGrantId) new ActivityGrantStore(db).revoke({ grantId: activityGrantId }, "cutover_failed");
       const back = nativeIdentity
@@ -696,6 +696,8 @@ export class SeatRuntimeSwitchService {
     selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
     appliedLaunch?: Parameters<AppliedLaunchObservationStore["recordGeneration"]>[1]; launchResume: { type?: string; token: string } | null;
+    /** The handover packet carried an earlier-session recap. */
+    packetHasRecap?: boolean;
   }) {
     const { db, rigRepo, sessionRegistry, eventBus } = this.deps;
     const { node, materials, target } = ctx;
@@ -734,6 +736,10 @@ export class SeatRuntimeSwitchService {
       const successor = sessionRegistry.registerClaimedSession(node.id, ctx.sessionName, "handover", ctx.successorGeneration);
       if (sessionRegistry.currentOccupantTenure(node.id)?.generationUuid !== ctx.successorGeneration) throw new Error("the successor's generation couldn't be recorded");
       db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);
+      // A new runtime is a fresh native session (migration 210). A commit comes only after the successor confirmed the
+      // handover packet it was asked to read, so a recap in that packet was consumed.
+      sessionRegistry.setContinuity(successor.id, "fresh");
+      sessionRegistry.setRecap(successor.id, ctx.packetHasRecap ? "consumed" : "none");
       // A successor on a community harness keeps that fact on its session, as a fresh launch and a restore both record it:
       // without it a relaunch or restore can't resolve the harness, and switching back is refused.
       if (isCommunityHarnessRuntime(target)) {

@@ -1,4 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -15,7 +19,11 @@ import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { KeepAliveSupervisor, keepAliveIncidentAdopts, type KeepAliveSupervisorDeps } from "../src/domain/keep-alive-supervisor.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { restoreExistingRigUnattended, automaticRestoreInProgress } from "../src/domain/existing-rig-restore.js";
-import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { execArgvCommand, execCommand } from "../src/adapters/tmux-exec.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
+import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import type { ProcessTableRow } from "../src/domain/process-table.js";
 import { createFullTestDb, createTestApp, mockNativeRuntime } from "./helpers/test-app.js";
 import type { RigSpec } from "../src/domain/types.js";
@@ -26,6 +34,11 @@ import type { RigSpec } from "../src/domain/types.js";
 const T0 = Date.parse("2026-11-17T08:00:00.000Z");
 const BACKOFF = 30_000;
 const STABLE = 10 * 60_000;
+const CODEX_TIMEOUT = "Error: account/read failed: account/read failed: workspace routing discovery timed out (code -32603)";
+const nativeTmux = process.platform === "linux" && (() => {
+  try { execFileSync("tmux", ["-V"], { stdio: "ignore" }); return true; }
+  catch { return false; }
+})();
 /** A process start time as the process table gives it (`ps -o lstart`, local time). */
 const lstart = (d: Date) => `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()]} `
   + `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]} `
@@ -911,7 +924,7 @@ describe("KeepAliveSupervisor (#2940)", () => {
   /** The real one-seat launch for the seat: in a pod, with a snapshot that starts it fresh (from its saved startup
    *  context, or with none, through the recipe's fresh launch), over a tmux whose session stop the test decides. */
   function realOrchestrator(killSession: (name: string) => Promise<unknown>,
-    opts: { startupContext?: boolean; onCreateSession?: () => void } = {}) {
+    opts: { startupContext?: boolean; onCreateSession?: () => void; listProcesses?: RestoreOrchestratorDeps["listProcesses"]; tmux?: TmuxAdapter } = {}) {
     db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES (?, ?, ?, ?)").run("pod-1", rigId, "dev", "Dev");
     db.prepare("UPDATE nodes SET pod_id = 'pod-1' WHERE id = ?").run(nodeId);
     const snapshotRepo = new SnapshotRepository(db);
@@ -930,13 +943,14 @@ describe("KeepAliveSupervisor (#2940)", () => {
       waitForReady: vi.fn(async () => true), listSessions: vi.fn(async () => []), startPipePane: vi.fn(async () => true),
       killSession: vi.fn(killSession),
     };
+    const adapter = opts.tmux ?? (fakeTmux as never);
     const checkpointStore = new CheckpointStore(db);
     const orchestrator = new RestoreOrchestrator({
       db, rigRepo, sessionRegistry, eventBus, snapshotRepo,
       snapshotCapture: new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore }),
-      checkpointStore, nodeLauncher: new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: fakeTmux as never }),
-      tmuxAdapter: fakeTmux as never, claudeResume: new ClaudeResumeAdapter(fakeTmux as never), codexResume: new CodexResumeAdapter(fakeTmux as never),
-      listProcesses: async () => [],
+      checkpointStore, nodeLauncher: new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: adapter }),
+      tmuxAdapter: adapter, claudeResume: new ClaudeResumeAdapter(adapter), codexResume: new CodexResumeAdapter(adapter),
+      listProcesses: opts.listProcesses ?? (opts.tmux ? undefined : async () => []),
     });
     const launch = vi.fn((id: string, logicalId: string, launchOpts?: Parameters<RestoreOrchestrator["launchSingleNode"]>[2]) =>
       orchestrator.launchSingleNode(id, logicalId, launchOpts));
@@ -948,6 +962,142 @@ describe("KeepAliveSupervisor (#2940)", () => {
     checkReady: vi.fn(async () => ({ ready: true })),
   });
   const ownShells = () => sessionRegistry.getSessionsForRig(rigId).filter((s) => s.nodeId === nodeId && s.id !== fallenId);
+
+  it.each(["timeout", "earlier timeout", "unrelated output", "another job", "job starts before stop", "stop requested"] as const)(
+    "after a Codex startup failure, keep-alive only retries the current proven empty shell (%s)", async (kind) => {
+      const name = "dev-driver@r01";
+      const command = "/bin/sh '/scratch/staged-launch'";
+      const error = CODEX_TIMEOUT;
+      const expectedRetry = kind === "timeout";
+      const jobStartsBeforeStop = kind === "job starts before stop";
+      let hasChildProcess = kind === "another job";
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(nodeId);
+      const shell = { pid: 20, ppid: 1, pgid: 20, tpgid: 20, command: "bash", executableName: "bash", startedAt: lstart(new Date(T0)) };
+      const { orchestrator, fakeTmux } = realOrchestrator(async () => ({ ok: true }), {
+        listProcesses: async () => hasChildProcess ? [shell, { ...shell, pid: 21, ppid: 20, pgid: 21 }] : [shell],
+      });
+      const refusal = vi.fn<(error: unknown) => void>();
+      const stopSession = vi.fn(() => probes.set(name, "absent"));
+      const kill = vi.fn(async (_target: string, beforeEffect: () => Promise<void>) => {
+        if (jobStartsBeforeStop) hasChildProcess = true;
+        try {
+          await beforeEffect();
+        } catch (error) {
+          refusal(error);
+          return { ok: false };
+        }
+        stopSession();
+        return { ok: true };
+      });
+      Object.assign(fakeTmux, {
+        deliveryGuard: { ownsLifecycle: () => true, rebindLifecycle: () => {} },
+        listPanes: async () => [{ id: "%5" }],
+        getPanePid: async () => 20,
+        stagedLaunchTypedLine: () => command,
+        stagedLaunchUnread: () => false,
+        capturePaneContent: async () => {
+          if (kind === "earlier timeout") return `${error}\n${command}\n`;
+          const output = kind === "unrelated output" ? "Sign in to continue" : error;
+          return `${command}\n${output}\n$ `;
+        },
+        killSession: kill,
+      });
+      const recovered = relaunches();
+      const launch = relaunches();
+      launch.mockImplementationOnce(async () => {
+        const result = await recovered();
+        const attempt = ownShells().at(-1)!;
+        sessionRegistry.updateStartupStatus(attempt.id, "attention_required");
+        sessionRegistry.updateBinding(nodeId, { attachmentType: "tmux", tmuxSession: name, tmuxPane: "%5" });
+        eventBus.emit({ type: "node.startup_failed", rigId, nodeId, sessionId: attempt.id, stage: "harness_launch", error });
+        if (kind === "stop requested") sessionRegistry.markIntentionallyStopped(attempt.id);
+        return { ...result, launched: [{ nodeId, logicalId: "dev.driver", status: "attention_required", error }] };
+      });
+      const retire = vi.fn((...args: Parameters<RestoreOrchestrator["retireFailedCodexStartup"]>) =>
+        orchestrator.retireFailedCodexStartup(...args));
+      const keep = supervisor(launch, { restoreOrchestrator: { launchSingleNode: launch, retireFailedCodexStartup: retire } });
+      await keep.runTickNow();
+      expect(kill).not.toHaveBeenCalled();
+      nowMs += BACKOFF - 1;
+      await keep.runTickNow();
+      expect(kill).toHaveBeenCalledTimes(expectedRetry || jobStartsBeforeStop ? 1 : 0);
+      expect(stopSession).toHaveBeenCalledTimes(expectedRetry ? 1 : 0);
+      if (jobStartsBeforeStop) {
+        expect(refusal).toHaveBeenCalledExactlyOnceWith(new Error("Codex startup shell changed before keep-alive could retire it"));
+        expect(retire).toHaveResolvedWith(false);
+      }
+      expect(launch).toHaveBeenCalledOnce();
+      nowMs += 1;
+      await keep.runTickNow();
+      expect(launch).toHaveBeenCalledTimes(expectedRetry ? 2 : 1);
+      expect(events("seat.keep_alive.attempted")).toHaveLength(expectedRetry ? 2 : 1);
+      expect(events("seat.keep_alive.recovered")).toHaveLength(expectedRetry ? 1 : 0);
+    },
+  );
+
+  it.skipIf(!nativeTmux).each(["single window", "second window", "second window before stop", "second window at kill", "split pane at kill"] as const)(
+    "retires a staged Codex bootstrap timeout only when no other tmux window has a pane (%s)", async (kind) => {
+    db.exec(outboxEntriesSchema.sql);
+    db.exec(seatDeliveryGuardSchema.sql);
+    const root = mkdtempSync(join(tmpdir(), "ka-"));
+    const socket = join(root, "tmux");
+    const name = "dev-driver@r01";
+    const native = (...args: string[]) => execFileSync("tmux", ["-S", socket, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    let beforeKill: (() => Promise<void>) | undefined;
+    const tmux = new TmuxAdapter(execCommand, undefined, async argv => {
+      if (argv.some(arg => arg.startsWith("kill-session -t "))) await beforeKill?.();
+      return execArgvCommand(argv);
+    }, ["-S", socket]);
+    tmux.deliveryGuard = new SeatDeliveryGuard(db, target => resolveGuardTarget(db, target));
+    try {
+      native("-f", "/dev/null", "new-session", "-d", "-x", "50", "-y", "16", "-s", name, "-c", root,
+        "-e", `OPENRIG_NODE_ID=${nodeId}`, "/bin/bash --noprofile --norc");
+      const [pane] = await tmux.listPanes(name);
+      expect(pane?.id).toBeTruthy();
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(nodeId);
+      sessionRegistry.updateBinding(nodeId, { attachmentType: "tmux", tmuxSession: name, tmuxPane: pane!.id });
+      const guard = tmux.deliveryGuard;
+      expect(await guard.lifecycle([nodeId], () => tmux.sendShellCommand(name, `printf '%s\\n' '${CODEX_TIMEOUT}'`))).toMatchObject({ ok: true });
+      await vi.waitFor(async () => {
+        expect(await tmux.capturePaneContent(pane!.id, 20, { joinWrappedLines: true })).toContain(CODEX_TIMEOUT);
+      });
+      sessionRegistry.updateStartupStatus(fallenId, "attention_required");
+      eventBus.emit({ type: "node.startup_failed", rigId, nodeId, sessionId: fallenId, stage: "harness_launch", error: "Resume was unproven" });
+      const { orchestrator } = realOrchestrator(async () => ({ ok: false }), { tmux });
+      let neighbour: { pane: string; process: string } | undefined;
+      const addNeighbour = async () => {
+        const command = kind === "split pane at kill" ? "split-window" : "new-window";
+        const pane = native(command, "-d", "-P", "-F", "#{pane_id}", "-t", `${name}:`, "exec /bin/sleep 60").trim();
+        const readProcess = () => native("display-message", "-p", "-t", pane, "#{pane_pid}:#{pane_current_command}").trim();
+        await vi.waitFor(() => expect(readProcess()).toMatch(/^\d+:sleep$/));
+        neighbour = { pane, process: readProcess() };
+      };
+      if (kind === "second window") await addNeighbour();
+      if (kind === "second window before stop") {
+        const stop = tmux.killSession.bind(tmux);
+        vi.spyOn(tmux, "killSession").mockImplementation(async (target, beforeEffect, options) => {
+          await addNeighbour();
+          return stop(target, beforeEffect, options);
+        });
+      }
+      if (kind === "second window at kill" || kind === "split pane at kill") beforeKill = addNeighbour;
+      const retired = await orchestrator.retireFailedCodexStartup(rigId, nodeId, fallenId, () => true);
+      if (kind === "single window") {
+        expect(retired).toBe(true);
+        expect(await tmux.hasSession(name)).toBe(false);
+        expect(latestStatus()).toBe("detached");
+      } else {
+        expect(retired).toBe(false);
+        if (!neighbour) throw new Error("The fixture did not start the neighbouring job");
+        expect(native("display-message", "-p", "-t", neighbour.pane, "#{pane_pid}:#{pane_current_command}").trim())
+          .toBe(neighbour.process);
+        expect(latestStatus()).toBe("running");
+      }
+    } finally {
+      try { native("kill-server"); } catch { /* The sole fixture pane may already be gone. */ }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   // A shutdown that begins after the relaunch's shell exists: the real launch rolls the shell back, and only a stop
   // tmux confirmed is a rollback. An unconfirmed stop leaves the shell's session and binding as they are, reported, and

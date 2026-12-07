@@ -3,12 +3,11 @@
 // its own (deliveryOutcomeFor, the batch of one that show and the sweeps read), byte for byte.
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import type { HumanFragment, LoadResult } from "../src/domain/gateway/human-registry.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const FOUNDER = { entityId: "human-founder", class: "human", displayName: "F", address: "human-founder@external",
   connectorBindings: [{ connector: "slack", ref: "U0F", primary: true }], prefs: {} } as unknown as HumanFragment;
@@ -18,8 +17,7 @@ type Outcome = "posted" | "transport-failed" | "never-posted" | null;
 describe("queue list: delivery ledgers", () => {
   let db: ReturnType<typeof createDb>, repo: QueueRepository, loadRegistry: ReturnType<typeof vi.fn<() => LoadResult>>;
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     loadRegistry = vi.fn(() => ({ ok: true as const, entities: [FOUNDER] }));
     repo = new QueueRepository(db, new EventBus(db), { transport: { send: async () => ({ ok: true, verified: true }) }, loadHumanRegistry: loadRegistry });
     repo.attachOutbox(new OutboxHandler(db));

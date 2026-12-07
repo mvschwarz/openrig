@@ -11,6 +11,7 @@ import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { LiveContextHealthSource } from "../src/domain/health-detectors.js";
 import { ContextSampleMemo } from "../src/domain/health-context-samples.js";
 import { queryUsageSeries } from "../src/domain/usage-series.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const H = 3_600_000;
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -21,8 +22,7 @@ interface Seat { rigId: string; nodeId: string; sessionName: string; sessionId: 
 /** A database with the real schema and stub seats, rigs and usage, read by a long-lived source (the memo) and compared
  *  with a fresh source's first read (the original read). `fullReads` counts the original read's statement. */
 function harness(seats: Seat[], start = Date.parse("2026-11-25T12:00:00.000Z")) {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const state = { clock: start, fullReads: 0 };
   const prepare = db.prepare.bind(db);
   vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
@@ -164,8 +164,7 @@ describe("a live seat's context samples kept between health reads", () => {
   });
 
   it("puts a newly added row that was captured before kept rows into captured_at order", () => {
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     const memo = new ContextSampleMemo(db);
     const start = "2026-11-25T00:00:00.000Z";
     const insert = (captured: string, percent: number) => db.prepare(`INSERT INTO usage_samples (lane, seat_session, node_id,
@@ -181,8 +180,7 @@ describe("a live seat's context samples kept between health reads", () => {
   });
 
   it("takes the original read when its own count fails, and never answers from the memo when the original read fails", () => {
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     const memo = new ContextSampleMemo(db);
     const start = "2026-11-25T00:00:00.000Z";
     db.prepare(`INSERT INTO usage_samples (lane, seat_session, node_id, captured_at, sampled_at, used_percentage)
@@ -250,7 +248,7 @@ describe("memo reads outside committed named-seat windows", () => {
   const project = (rows: ReturnType<ContextSampleMemo["read"]>) => rows.map(({ id, nodeId, sampledAt, capturedAt, usedPercentage }) =>
     ({ id, nodeId, sampledAt, capturedAt, usedPercentage }));
   const fixture = () => {
-    const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     const memo = new ContextSampleMemo(db), start = "2026-11-25T00:00:00.000Z", at = "2026-11-25T01:00:00.000Z";
     const insert = (percent: number) => db.prepare(`INSERT INTO usage_samples (lane, seat_session, node_id, captured_at, sampled_at, used_percentage)
       VALUES ('context', 'seat@rig', 'node', ?, ?, ?)`).run(at, at, percent).lastInsertRowid;
@@ -285,7 +283,7 @@ describe("memo reads outside committed named-seat windows", () => {
 
 describe("memo fallback and lifetime boundaries", () => {
   it.each([10_000, 10_001])("matches the original page at %i samples", (n) => {
-    const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     try {
       const insert = db.prepare(`INSERT INTO usage_samples (lane, seat_session, node_id, captured_at, used_percentage)
         VALUES ('context', 'seat@rig', 'node', '2026-11-25T01:00:00.000Z', ?)`);

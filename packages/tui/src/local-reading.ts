@@ -99,7 +99,10 @@ export function localLines(s: LocalReadingState): Array<{ text: string; action?:
     lines.push({ text: `Modified ${r.mtime} · ${r.totalBytes} bytes` }, { text: `SHA-256 ${r.contentHash}` },
       { text: r.truncated ? `TRUNCATED at ${r.truncatedAtBytes} of ${r.totalBytes} bytes.` : "Complete disk read. May change after this read; not daemon state." });
     if (r.binary) lines.push({ text: "Binary / non-UTF-8 file; text is not displayed." });
-    else lines.push({ text: "" }, ...(r.content ?? "").split(/\r\n|\r|\n/).map((text) => ({ text })));
+    else {
+      lines.push({ text: "" });
+      for (const text of (r.content ?? "").split(/\r\n|\r|\n/)) lines.push({ text });
+    }
   }
   return lines;
 }

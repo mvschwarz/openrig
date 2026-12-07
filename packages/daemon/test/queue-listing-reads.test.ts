@@ -4,12 +4,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { lastMeaningfulTransition, lastMeaningfulTransitionMany } from "../src/domain/queue-waiting.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let db: Database.Database;
 const at = (s: number) => new Date(Date.UTC(2026, 10, 7, 9, 0, s)).toISOString();
@@ -35,7 +35,7 @@ function both(ids: string[]) {
 }
 
 describe("lastMeaningfulTransitionMany answers what lastMeaningfulTransition answers", () => {
-  beforeEach(() => { db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); });
+  beforeEach(() => { db = cloneAllMigrationsTestDb(); });
   afterEach(() => db.close());
 
   it("covers a row without transitions, system actors repeating a state, a state change by a system actor, and an author note", () => {
@@ -130,8 +130,7 @@ describe("a listing projects the same items with its shared reads as with per-ro
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-07T09:30:00.000Z"));
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) } as never);
   });
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); db.close(); });
@@ -184,8 +183,7 @@ describe("a listing projects the same items with its shared reads as with per-ro
 describe("a listing prepares the waiting view's statements once, not once per row", () => {
   let repo: QueueRepository;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) } as never);
   });
   afterEach(() => { vi.restoreAllMocks(); db.close(); });
@@ -234,8 +232,7 @@ describe("a listing reads each owner's activity once", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-07T09:30:00.000Z"));
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) } as never);
   });
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); db.close(); });
@@ -274,8 +271,7 @@ describe("a listed row's waiting view reads the row in hand instead of reading i
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-07T09:30:00.000Z"));
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) } as never);
   });
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); db.close(); });
@@ -324,8 +320,7 @@ describe("show (getById) is the listing projection of one row", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-07T09:30:00.000Z"));
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) } as never);
   });
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); db.close(); });

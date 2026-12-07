@@ -338,7 +338,7 @@ export class DaemonClient {
   rigsSummary(host?: string) {
     return this.get(host ? `/api/rigs/summary?host=${encodeURIComponent(host)}` : `/api/rigs/summary`, this.fetchImpl, TOPOLOGY_READ_WAIT_MS);
   }
-  /** The registered hosts (`rig host list`), each with a quick reachability probe. */
+  /** Transport entries with status, and the registry's pull receivers. */
   hosts() {
     return this.get(`/api/hosts`, this.fetchImpl, TOPOLOGY_READ_WAIT_MS);
   }

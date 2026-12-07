@@ -1,10 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
@@ -13,6 +10,7 @@ import { UsageSamplesStore } from "../src/domain/usage-samples-store.js";
 import { ContextMonitor } from "../src/domain/context-monitor.js";
 import { computeTopBurn } from "../src/domain/usage-series.js";
 import type { Database } from "better-sqlite3";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 /** A Pi seat posts its spend as persisted usage entries; no sidecar or token_count file exists to poll.
  *  The context monitor reads those entries on its normal tick, so the context-usage threshold and the
@@ -30,8 +28,7 @@ describe("ContextMonitor — Pi usage entries (context lane + burn series)", () 
   const nodeIdRef: { value: string } = { value: "" };
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     tmpDir = join(tmpdir(), `context-monitor-pi-${Date.now()}`);
@@ -53,6 +50,7 @@ describe("ContextMonitor — Pi usage entries (context lane + burn series)", () 
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     monitor.stop();
     db.close();
     rmSync(tmpDir, { recursive: true, force: true });
@@ -138,8 +136,10 @@ describe("ContextMonitor — Pi usage entries (context lane + burn series)", () 
   });
 
   it("puts the Pi seat in the ranked burn view once two turns land", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     entry({ entryId: "e1", entryTimestamp: "2026-11-14T09:00:00.000Z", inputTokens: 1_000, outputTokens: 100, cacheReadTokens: 40_000 });
     await monitor.pollOnce();
+    vi.setSystemTime(Date.now() + 1_000);
     entry({ entryId: "e2", entryTimestamp: "2026-11-14T09:05:00.000Z", inputTokens: 500, outputTokens: 50, cacheReadTokens: 20_000 });
     await monitor.pollOnce();
 

@@ -4,13 +4,11 @@ import * as fs from "node:fs";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { eraseQueue, type EraseAction } from "../src/domain/queue-erasure.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The ledger's own writes go through node:fs, so a test can make one of them fail.
 vi.mock("node:fs", async (importOriginal) => {
@@ -33,8 +31,7 @@ function open(handle: Database.Database) {
   repo.attachOutbox(new OutboxHandler(db));
 }
 beforeEach(() => {
-  const handle = createDb();
-  migrate(handle, ALL_MIGRATIONS);
+  const handle = createAllMigrationsTestDb();
   open(handle);
 });
 afterEach(() => {
