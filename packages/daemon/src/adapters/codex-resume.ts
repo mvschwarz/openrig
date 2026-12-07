@@ -119,7 +119,7 @@ export class CodexResumeAdapter {
     if (codexConfigProfile?.trim()) {
       const { verifyCodexProfileLoads } = await import("../domain/codex-profile-preflight.js");
       const execFn = this.options.exec ?? ((cmd: string) => execRuntimeProbe("codex.resume.profile_preflight", cmd,
-        { cwd, env: { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}), ...(this.options.launchPath !== undefined ? { PATH: this.options.launchPath } : {}) } }));
+        codexHome ? { cwd, env: { ...process.env, CODEX_HOME: codexHome, ...(this.options.launchPath ? { PATH: this.options.launchPath } : {}) } } : {}));
       const probeResult = await verifyCodexProfileLoads(codexConfigProfile, execFn, undefined, codexHome);
       if (!probeResult.ok) {
         return {

@@ -7,6 +7,7 @@ import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
+import { shellQuote } from "../src/adapters/shell-quote.js";
 import { fixtureCommand } from "./helpers/node-command-fixture.js";
 
 const asset = fileURLToPath(new URL("../assets/claude-team-permissions.cjs", import.meta.url));
@@ -53,7 +54,8 @@ describe("Claude kernel inspection permissions", () => {
     const settings = JSON.parse(operationalLaunchArgs("claude-code", kind === "kernel"
       ? { kernelAuthority: true } : { teamPermissionDefault: true })[1]);
     const hook = settings.hooks.PreToolUse[0].hooks[0];
-    expect(hook.command).toBe(managedClaudeNodeCommand(process.execPath, asset, kind));
+    expect(hook.command).toBe(process.platform === "win32" ? managedClaudeNodeCommand(process.execPath, asset, kind)
+      : [process.execPath, asset, kind].map(shellQuote).join(" "));
     const legacy = Buffer.from(JSON.stringify(kind === "kernel"
       ? { allow: ["Bash(rig:*)"], ask: [] } : { allow: ["Bash(rig:*)"], ask: ["Bash(rig down:*)"] })).toString("base64");
     for (const [command, expected] of [["rig down demo", kind === "kernel" ? "allow" : "ask"],
