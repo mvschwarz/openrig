@@ -497,6 +497,10 @@ request, or `unattributed (no seat identity)` when the request carries no seat i
   close time. Direct sends, explicit notifications, rows from a registered person (their answers through Mission
   Control or the gateway, or a `rig queue create` with a person as the source), OpenRig's own rows and notices (and any
   row its own components create or hand on), watchdog reminders and permission prompts never wait.
+- One specific exception lets a waiting row go early: when a completed task unblocks another task, the immediate wake
+  that resumes the waiting task also carries the returned result, even if the result's own wake is waiting in a window
+  (whether it opened that window or joined it), so the seat gets one wake instead of two. It covers only that returned
+  result and its resume; any other row for the seat still waits for its window.
 - When the window closes, its rows go through the usual queue delivery as one combined wake (the same one a returned
   result and its resume share): typed, or through the hook bridge, with the typing guard's levels and the draft-aware
   check unchanged. A row claimed, closed or moved while it waited is left out. A row the seat's level holds differently
@@ -504,7 +508,9 @@ request, or `unattributed (no seat identity)` when the request carries no seat i
 - Each row records its own wake result, as before: an uncertain or unconfirmed wake is recorded as uncertain, never as
   delivered, and keeps its existing recovery. The window itself lives only in the daemon's memory: if the daemon stops
   with a window open, its rows are woken at the next start, like any wake not yet delivered; a recovery pass while the
-  daemon runs leaves a waiting row to its window.
+  daemon runs leaves a waiting row to its window. When the daemon stops, a window whose wake is already being sent
+  finishes it first (including any of its rows that go in separate sends), within the usual shutdown time limit. Once
+  stopping has begun, no new window opens: a row that would have opened one keeps its wake for the next start.
 
 ## Input evidence and outcomes
 

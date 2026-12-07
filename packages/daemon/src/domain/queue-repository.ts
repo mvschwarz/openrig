@@ -2066,6 +2066,10 @@ export class QueueRepository {
    *  timer hasn't fired, including a full one a newer window replaced in `wakeWindows`. */
   private readonly wakeWindows = new Map<string, WakeWindow>();
   private readonly liveWakeWindows = new Set<WakeWindow>();
+  /** The sends of windows whose timer fired, until each settles: the daemon's stop waits for them. */
+  private readonly activeWakeWindowSends = new Set<Promise<void>>();
+  /** Set once the daemon starts stopping: no new window opens after that. */
+  private wakeWindowsStopping = false;
 
   /** Whether this routine wake waits in its seat's wake window instead of going now. It joins a window already open for
    *  its seat, without extending it, when the seat's window is still set and the open one has room. Otherwise it opens one
@@ -2102,6 +2106,8 @@ export class QueueRepository {
     // and closes on its own timer.
     const activity = this.ownerActivity(seat);
     if (activity?.activity !== "idle-at-prompt" || activity.needsInput.count > 0) return false;
+    // The daemon is stopping: no window opens, and the wake stays pending for the next start's recovery.
+    if (this.wakeWindowsStopping) return true;
     const window: WakeWindow = { members: [outboxId] };
     this.wakeWindows.set(nodeId, window);
     this.liveWakeWindows.add(window);
@@ -2110,7 +2116,10 @@ export class QueueRepository {
     window.timer = setTimeout(() => this.humanRegistryMemo.exit(() => {
       this.liveWakeWindows.delete(window);
       if (this.wakeWindows.get(nodeId) === window) this.wakeWindows.delete(nodeId);
-      void this.deliverWakeWindow(window.members).catch((err) => console.error(`Queue wake window delivery failed for ${seat}:`, err));
+      const send = this.deliverWakeWindow(window.members)
+        .catch((err) => console.error(`Queue wake window delivery failed for ${seat}:`, err))
+        .finally(() => this.activeWakeWindowSends.delete(send));
+      this.activeWakeWindowSends.add(send);
     }), windowMs);
     window.timer.unref?.();
     return true;
@@ -2136,11 +2145,14 @@ export class QueueRepository {
   }
 
   /** The daemon is stopping: the open windows' timers are cancelled before the transport goes, so no window sends into a
-   *  closing daemon. Their members stay `pending`, and the next start's recovery wakes them like any pending wake. */
-  stopWakeWindows(): void {
+   *  closing daemon, and no new window opens. Their members, and the wakes that would have opened one, stay `pending`,
+   *  and the next start's recovery wakes them like any pending wake. A window's send already under way is awaited. */
+  async stopWakeWindows(): Promise<void> {
+    this.wakeWindowsStopping = true;
     for (const window of this.liveWakeWindows) if (window.timer) clearTimeout(window.timer);
     this.liveWakeWindows.clear();
     this.wakeWindows.clear();
+    await Promise.all([...this.activeWakeWindowSends]);
   }
 
   /** A closed window's members share one wake through the existing delivery: the first still-current member leads and the
@@ -2325,6 +2337,8 @@ export class QueueRepository {
           ORDER BY outbox_id`).all(first.destinationSession, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, correlation) as Array<{ outbox_id: string }>;
         for (const peer of peers) {
           const entry = this.outbox!.getById(peer.outbox_id)!;
+          // Only a wake for the same recipient, as with a window's members below.
+          if (JSON.stringify(entry.guardBinding ?? null) !== JSON.stringify(first.guardBinding ?? null)) continue;
           if (outcome(entry) !== firstOutcome) continue;
           if (actionable(entry) && claim(entry)) intents.push(entry);
         }

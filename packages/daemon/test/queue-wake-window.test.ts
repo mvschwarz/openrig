@@ -37,6 +37,8 @@ describe("a seat's queue wake window", () => {
   let live: GuardTarget | null;
   // What the person registry reads as (people registered, by default).
   let humans: unknown;
+  // When a test sets it, each send waits on it before answering: a send still in flight.
+  let inFlight: Promise<void> | null;
 
   const build = () => {
     const r = new QueueRepository(db, new EventBus(db), {
@@ -44,6 +46,7 @@ describe("a seat's queue wake window", () => {
       transport: {
         send: async (session: string, text: string, opts?: { committedOutboxIds?: string[] }) => {
           sends.push({ session, text, outboxIds: [...(opts?.committedOutboxIds ?? [])] });
+          if (inFlight) await inFlight;
           for (const id of opts?.committedOutboxIds ?? []) {
             const recorded = outbox.getById(id)?.guardBinding;
             if (live && recorded && JSON.stringify(recorded) !== JSON.stringify(live)) {
@@ -80,6 +83,7 @@ describe("a seat's queue wake window", () => {
     waitingOnInput = 0;
     live = null;
     humans = people;
+    inFlight = null;
     repo = build();
   });
   afterEach(() => {
@@ -344,6 +348,24 @@ describe("a seat's queue wake window", () => {
     expect(wakeOf(a).state).toBe("failed");
   });
 
+  it("a returned result correlated with an earlier row for the seat's old occupant: each occupant's wake goes in its own send", async () => {
+    windowSeconds(3);
+    const nodeId = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'writer'").get() as { id: string }).id;
+    live = { nodeId, session: SEAT, occupant: "occupant-1", pane: "%1" };
+    const a = await row("a");
+    live = { nodeId, session: SEAT, occupant: "occupant-2", pane: "%1" };
+    const b = await row("b");
+    // Both wakes carry the same returned-result correlation, as a handed-back result and its resume do.
+    for (const id of [a, b]) {
+      db.prepare("UPDATE outbox_entries SET tags = ? WHERE outbox_id = ?").run(JSON.stringify(["queue:return:common"]), `wake-intent-${id}`);
+    }
+    await advance(3000);
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`], [`wake-intent-${b}`]]);
+    expect(repo.getById(b)!.lastNudgeResult).toBe("verified");
+    expect(wakeOf(b).state).toBe("delivered");
+    expect(wakeOf(a).state).toBe("failed");
+  });
+
   it("a recovery pass while a window is open leaves its rows to the window's one wake", async () => {
     windowSeconds(3);
     const a = await row("a");
@@ -392,6 +414,37 @@ describe("a seat's queue wake window", () => {
     expect(wakeOf(a).state).toBe("pending");
     const restarted = build();
     expect(restarted.reconcileAbandonedWakeIntents()).toBe(0);
+    await restarted.drainPendingWakeIntents();
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`]]);
+    expect(restarted.getById(a)!.lastNudgeResult).toBe("verified");
+  });
+
+  it("a daemon stopping waits for a window's send already in flight before it returns", async () => {
+    windowSeconds(3);
+    let finish!: () => void;
+    inFlight = new Promise<void>((resolve) => { finish = resolve; });
+    const a = await row("a");
+    await advance(3000);
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`]]);
+    expect(wakeOf(a).state).toBe("sending");
+    let stopped = false;
+    const stopping = Promise.resolve(repo.stopWakeWindows()).then(() => { stopped = true; });
+    await settle();
+    expect(stopped).toBe(false);
+    finish();
+    await stopping;
+    expect(wakeOf(a).state).toBe("delivered");
+    expect(repo.getById(a)!.lastNudgeResult).toBe("verified");
+  });
+
+  it("once the daemon is stopping, a new row opens no window: its wake stays pending for the next start", async () => {
+    windowSeconds(3);
+    await repo.stopWakeWindows();
+    const a = await row("a");
+    await advance(3000);
+    expect(sends).toEqual([]);
+    expect(wakeOf(a).state).toBe("pending");
+    const restarted = build();
     await restarted.drainPendingWakeIntents();
     expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`]]);
     expect(restarted.getById(a)!.lastNudgeResult).toBe("verified");
