@@ -500,8 +500,9 @@ async function homeAnswer(opts: ReverseDialerOptions): Promise<"refused" | "door
       // elsewhere) would carry the door's pass to another address. A redirect isn't the home refusing this machine's grant.
       redirect: "manual" });
     // A sign-in door's own refusal (its x-openrig-front-door answer: no pass, or one it no longer takes) isn't the home refusing this
-    // machine's grant: the dial waits and tries again with the file read anew, rather than saying the home forgot this machine.
-    if (r.status === 401) return r.headers.get("x-openrig-front-door") ? "door" : "refused";
+    // machine's grant: the dial waits and tries again with the file read anew, rather than saying the home forgot this machine. The
+    // header's presence is the door's mark, whatever its value: an empty one is still the door's.
+    if (r.status === 401) return r.headers.has("x-openrig-front-door") ? "door" : "refused";
     return r.status >= 300 && r.status < 400 ? "redirect" : "none";
   } catch { return "none"; }
 }

@@ -85,6 +85,17 @@ describe("dial-home through a home's sign-in door", () => {
     expect(events[0]).toMatchObject({ kind: "closed", refused: false, reason: "redirect" });
   });
 
+  it("a door's 401 with an empty door header is still the door's, never this machine's grant refused", async () => {
+    const home = await homeDoor(() => ({ status: 401, headers: { "x-openrig-front-door": "" } }));
+    const ac = new AbortController(), events: DialerEvent[] = [];
+    const run = runReverseChannelDialer({ homeUrl: home.url, hostId: "office", token: TOKEN, localUrl: "http://127.0.0.1:1", signal: ac.signal, random: () => 0,
+      headers: () => ({ "Openrig-Door-Pass": "pass-1" }), onEvent: (e) => events.push(e) });
+    await until(() => home.gets.length >= 1 && events.length >= 1);
+    ac.abort(); await run;
+    expect(home.gets[0]?.["openrig-door-pass"]).toBe("pass-1");
+    expect(events[0]).toMatchObject({ kind: "closed", refused: false, reason: "door" });
+  });
+
   it("a 401 from the home itself (no door header) is still this machine's grant refused", async () => {
     const home = await homeDoor(() => ({ status: 401 }));
     const ac = new AbortController(), events: DialerEvent[] = [];
