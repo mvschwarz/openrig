@@ -88,10 +88,24 @@ interface EventPayloadRow {
 
 /** How many of a node's newest hook records a restart-restore orders by the emitter's own sequence. */
 const SOURCE_ORDER_WINDOW = 200;
+const MAX_READ_CACHE_ENTRIES = 2048;
+
+type CachedActivityRecord = { seq: number; payload: ReturnType<typeof parseActivityPayload> } | null;
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V): void {
+  if (!cache.has(key) && cache.size >= MAX_READ_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
 
 export class AgentActivityStore {
   private readonly permissionStops: PermissionStopObservations;
   private readonly elicitations: PermissionStopObservations;
+  private readonly sourceOrderCache = new Map<string, { maxSeq: number | null; record: CachedActivityRecord }>();
+  private readonly arrivalCache = new Map<string, { maxSeq: number | null; record: CachedActivityRecord }>();
+  private readonly providerFailureCache = new Map<string, { maxSeq: number | null; activity: AgentActivity | null }>();
   readonly db: Database.Database;
   private readonly eventBus: EventBus;
   private readonly now: () => Date;
@@ -268,6 +282,7 @@ export class AgentActivityStore {
       runtime: activity.runtime ?? session.runtime,
       activity,
     });
+    this.invalidateNodeReadCache(session.node_id);
 
     // #4219: the readings around a compaction the seat's session reported (the event is the record; the count is derived).
     // A report from a session known to be another seat's is not this seat's compaction.
@@ -469,12 +484,7 @@ export class AgentActivityStore {
     const nodeId = input.nodeId ?? (input.sessionName ? this._resolveSession({ sessionName: input.sessionName })?.node_id : null);
     if (!nodeId) return null;
 
-    const record = input.order === "source" ? this.latestBySourceOrder(nodeId, input.sessionName ?? null) : (() => {
-      const row = this.db.prepare(
-        "SELECT payload, seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1"
-      ).get(nodeId) as (EventPayloadRow & { seq: number }) | undefined;
-      return row ? { seq: row.seq, payload: parseActivityPayload(row.payload) } : null;
-    })();
+    const record = input.order === "source" ? this.latestBySourceOrder(nodeId, input.sessionName ?? null) : this.latestByArrival(nodeId);
     if (!record?.payload?.activity) return null;
     const payload = record.payload;
     const activity = { ...record.payload.activity, eventSeq: record.seq };
@@ -626,6 +636,36 @@ export class AgentActivityStore {
     }
   }
 
+  private latestActivitySeq(nodeId: string): number | null {
+    const row = this.db.prepare(
+      "SELECT seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1",
+    ).get(nodeId) as { seq: number } | undefined;
+    return row?.seq ?? null;
+  }
+
+  private invalidateNodeReadCache(nodeId: string): void {
+    this.arrivalCache.delete(nodeId);
+    const prefix = `${nodeId}\0`;
+    for (const key of this.sourceOrderCache.keys()) {
+      if (key.startsWith(prefix)) this.sourceOrderCache.delete(key);
+    }
+    for (const key of this.providerFailureCache.keys()) {
+      if (key.startsWith(prefix)) this.providerFailureCache.delete(key);
+    }
+  }
+
+  private latestByArrival(nodeId: string): CachedActivityRecord {
+    const maxSeq = this.latestActivitySeq(nodeId);
+    const cached = this.arrivalCache.get(nodeId);
+    if (cached && cached.maxSeq === maxSeq) return cached.record;
+    const row = maxSeq === null ? undefined : this.db.prepare(
+      "SELECT payload, seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1",
+    ).get(nodeId) as (EventPayloadRow & { seq: number }) | undefined;
+    const record: CachedActivityRecord = row ? { seq: row.seq, payload: parseActivityPayload(row.payload) } : null;
+    setBoundedCache(this.arrivalCache, nodeId, { maxSeq, record });
+    return record;
+  }
+
   /** The newest of a node's hook records by the emitter's order (time, then its sequence), for one session when named.
    *  Not by arrival: a runner's posts aren't awaited, so older ones can land after a newer one. Only the node's newest
    *  SOURCE_ORDER_WINDOW records to arrive are ordered, and the session is chosen from those: a runner's heartbeat grows
@@ -634,6 +674,28 @@ export class AgentActivityStore {
   private latestBySourceOrder(nodeId: string, sessionName: string | null,
     accept?: (payload: ReturnType<typeof parseActivityPayload>) => boolean): { seq: number; payload: ReturnType<typeof parseActivityPayload> } | null {
     try {
+      if (!accept) {
+        const maxSeq = this.latestActivitySeq(nodeId);
+        const cacheKey = `${nodeId}\0${sessionName ?? ""}`;
+        const cached = this.sourceOrderCache.get(cacheKey);
+        if (cached && cached.maxSeq === maxSeq) return cached.record;
+        if (maxSeq === null) {
+          setBoundedCache(this.sourceOrderCache, cacheKey, { maxSeq, record: null });
+          return null;
+        }
+        const row = this.db.prepare(`
+          SELECT payload, seq FROM (
+            SELECT payload, seq FROM events
+            WHERE node_id = ? AND type = 'agent.activity'
+            ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
+          WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
+          ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
+            COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC
+          LIMIT 1`).get(nodeId, sessionName, sessionName) as (EventPayloadRow & { seq: number }) | undefined;
+        const record: CachedActivityRecord = row ? { seq: row.seq, payload: parseActivityPayload(row.payload) } : null;
+        setBoundedCache(this.sourceOrderCache, cacheKey, { maxSeq, record });
+        return record;
+      }
       const rows = this.db.prepare(`
         SELECT payload, seq FROM (
           SELECT payload, seq FROM events
@@ -641,11 +703,10 @@ export class AgentActivityStore {
           ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
         WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
         ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-          COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC
-        ${accept ? "" : "LIMIT 1"}`).iterate(nodeId, sessionName, sessionName) as IterableIterator<EventPayloadRow & { seq: number }>;
+          COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`).iterate(nodeId, sessionName, sessionName) as IterableIterator<EventPayloadRow & { seq: number }>;
       for (const row of rows) {
         const payload = parseActivityPayload(row.payload);
-        if (!accept || accept(payload)) return { seq: row.seq, payload };
+        if (accept(payload)) return { seq: row.seq, payload };
       }
       return null;
     } catch { return null; } // An unreadable window cannot prove which activity is current.
@@ -713,29 +774,43 @@ export class AgentActivityStore {
     const sessionName = physicalSessionName(this.db, input.sessionName);
     const nodeId = input.nodeId ?? this._resolveSession({ sessionName })?.node_id;
     if (!nodeId) return null;
-    const rows = this.db.prepare(`
-      SELECT payload FROM (
-        SELECT payload, seq FROM events
-        WHERE node_id = ? AND type = 'agent.activity'
-        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-      WHERE json_extract(payload, '$.sessionName') = ?
-      ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`).iterate(nodeId, sessionName) as IterableIterator<EventPayloadRow>;
-    for (const row of rows) {
-      const activity = parseActivityPayload(row.payload)?.activity;
-      if (!activity) continue;
-      if (activity.state === "running" || activity.state === "needs_input"
-        || activity.rawEvent === "Stop" || activity.rawEvent === "PostToolBatch") return null;
-      if (activity.rawEvent !== "StopFailure") continue;
-      const reason = claudeProviderFailureReason(activity.runtime, activity.rawEvent, activity.rawSubtype);
-      if ((reason !== "provider_auth_error" && reason !== "provider_billing_error") || activity.reason !== reason) return null;
-      const referenceTime = input.now ?? this.now();
-      const verdict = this.occupantVerdict(nodeId, activity, referenceTime);
-      if ("demoted" in verdict) return null;
-      return { ...activity, sampledAt: referenceTime.toISOString(), fallback: false, stale: false,
-        generationProvenance: verdict.provenance };
+    const maxSeq = this.latestActivitySeq(nodeId);
+    const cacheKey = `${nodeId}\0${sessionName}`;
+    const cached = this.providerFailureCache.get(cacheKey);
+    let candidate: AgentActivity | null;
+    if (cached && cached.maxSeq === maxSeq) {
+      candidate = cached.activity;
+    } else {
+      candidate = null;
+      if (maxSeq !== null) {
+        const rows = this.db.prepare(`
+          SELECT payload FROM (
+            SELECT payload, seq FROM events
+            WHERE node_id = ? AND type = 'agent.activity'
+            ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
+          WHERE json_extract(payload, '$.sessionName') = ?
+          ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
+            COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`).iterate(nodeId, sessionName) as IterableIterator<EventPayloadRow>;
+        for (const row of rows) {
+          const activity = parseActivityPayload(row.payload)?.activity;
+          if (!activity) continue;
+          if (activity.state === "running" || activity.state === "needs_input"
+            || activity.rawEvent === "Stop" || activity.rawEvent === "PostToolBatch") break;
+          if (activity.rawEvent !== "StopFailure") continue;
+          const reason = claudeProviderFailureReason(activity.runtime, activity.rawEvent, activity.rawSubtype);
+          if ((reason !== "provider_auth_error" && reason !== "provider_billing_error") || activity.reason !== reason) break;
+          candidate = activity;
+          break;
+        }
+      }
+      setBoundedCache(this.providerFailureCache, cacheKey, { maxSeq, activity: candidate });
     }
-    return null;
+    if (!candidate) return null;
+    const referenceTime = input.now ?? this.now();
+    const verdict = this.occupantVerdict(nodeId, candidate, referenceTime);
+    if ("demoted" in verdict) return null;
+    return { ...candidate, sampledAt: referenceTime.toISOString(), fallback: false, stale: false,
+      generationProvenance: verdict.provenance };
   }
 
   /** W2a-1 — the dead-tenure verdict: the claim's occupant generation is REGISTERED FOR THIS NODE and

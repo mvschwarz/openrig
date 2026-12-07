@@ -965,24 +965,45 @@ export function getNodeInventory(db: Database.Database, rigId: string): NodeInve
  * The latest-session subquery (`s2.node_id = n.id ORDER BY id DESC LIMIT 1`)
  * rides the W1.1 index (051, idx_sessions_node_created_id).
  */
+interface InventorySchemaCacheEntry {
+  schemaVersion: number;
+  nodeColumns: Set<string>;
+  rigColumns: Set<string>;
+  keepAliveBudget: boolean;
+  hasSessionStopAttempt: boolean;
+}
+
+const inventorySchemaCache = new WeakMap<Database.Database, InventorySchemaCacheEntry>();
+
+function getInventorySchemaFlags(db: Database.Database): InventorySchemaCacheEntry {
+  const schemaVersion = Number(db.pragma("schema_version", { simple: true }) ?? 0);
+  const cached = inventorySchemaCache.get(db);
+  if (cached && cached.schemaVersion === schemaVersion) return cached;
+  const nodeColumns = new Set(db.prepare("PRAGMA table_info(nodes)").all()
+    .map((row) => (row as { name?: string }).name)
+    .filter((name): name is string => typeof name === "string"));
+  const rigColumns = new Set(db.prepare("PRAGMA table_info(rigs)").all()
+    .map((row) => (row as { name?: string }).name)
+    .filter((name): name is string => typeof name === "string"));
+  const keepAliveBudget = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'node_keep_alive_budget'").get();
+  const hasSessionStopAttempt = (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>)
+    .some((column) => column.name === "stop_attempt");
+  const entry = { schemaVersion, nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt };
+  inventorySchemaCache.set(db, entry);
+  return entry;
+}
+
 function runInventoryRowQuery(db: Database.Database, whereClause: string, orderClause: string, params: readonly string[]): InventoryRow[] {
   // Join nodes with newest session (max ULID = max session.id string comparison)
   // and the rig name
   // Older databases predate some node columns. Select NULL for a missing one so
   // the projection keeps its pre-column behaviour instead of failing the read.
-  const nodeColumns = new Set(db.prepare("PRAGMA table_info(nodes)").all()
-    .map((row) => (row as { name?: string }).name));
+  const { nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt } = getInventorySchemaFlags(db);
   const nodeColumnOrNull = (name: string) => nodeColumns.has(name) ? `n.${name}` : "NULL";
-  const rigColumns = new Set(db.prepare("PRAGMA table_info(rigs)").all()
-    .map((row) => (row as { name?: string }).name));
   const rigColumnOrNull = (name: string) => rigColumns.has(name) ? `r.${name}` : "NULL";
   const codexConfigProfileSelect = nodeColumnOrNull("codex_config_profile");
-  // #2940: a keep_alive seat's recovery incident, on a database that has the budget table.
-  const keepAliveBudget = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'node_keep_alive_budget'").get();
   const keepAliveColumn = (name: string) => keepAliveBudget ? `kb.${name}` : "NULL";
-  // #2940: the attempt that recorded a session's stop request, on a database that has it.
-  const sessionStopAttemptSelect = (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>)
-    .some((column) => column.name === "stop_attempt") ? "s.stop_attempt" : "NULL";
+  const sessionStopAttemptSelect = hasSessionStopAttempt ? "s.stop_attempt" : "NULL";
   const stmt = db.prepare(`
     SELECT
       n.id as node_id,
