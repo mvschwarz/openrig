@@ -534,6 +534,8 @@ describe("rig seat restart --keep-conversation, Claude: plan and fingerprint", (
     const w = world();
     const result = await w.service.restartInPlace({ seatRef: SEAT, reason: "x" });
     expect(result).toMatchObject({ ok: false, code: "plan_required", plan: { runtime: "claude-code", fingerprint: expect.any(String) } });
+    // #4632: the guidance names a command the CLI accepts (it refuses --keep-conversation without --reason).
+    expect((result as { guidance?: string }).guidance).toContain("rig seat restart <seat> --keep-conversation --reason <text>");
     expect(effects(w.calls)).toEqual([]);
     expect(w.events()).toEqual([]);
   });
