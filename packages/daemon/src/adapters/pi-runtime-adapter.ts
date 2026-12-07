@@ -426,7 +426,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
       // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
       // keeps the pane's own lookup, as before.
     const runnerCommand = this.platform === "win32" ? `${shellQuote(process.execPath)} ${cmd.slice("node ".length)}` : cmd;
-    const bareCommand = this.platform === "win32" ? renderWindowsLaunch(runnerCommand, {}) : cmd;
+    const bareCommand = this.platform === "win32" ? renderWindowsLaunch(runnerCommand, {}) : buildPiRunnerCommand(runnerOpts);
     const beforeInput = () => {
       if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) throw new Error("Selected history changed before runner input");
       // Read the latest cursor and publish pending only at the actual write
