@@ -297,6 +297,7 @@ export type StartupResult = {
   // `attentionEvidence` on the RestoreNodeResult. Internal type only;
   // not persisted on the failure event.
   | { ok: false; startupStatus: "attention_required" | "failed"; errors: string[]; evidence?: string; recovery?: string; missingConversation?: true;
+    claudeForkUnavailable?: true;
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence });
 
 interface StartupOrchestratorDeps {
@@ -476,8 +477,11 @@ export class StartupOrchestrator {
     const forkGeneration = fork ? this.sessionRegistry.currentOccupantTenure(input.nodeId)?.generationUuid : undefined;
     let forkReadyProcess: ClaudeLaunchedProcess | undefined;
     if (fork && forkReopenResult(fork) === "unavailable") {
-      return this.fail(input, "failed", [forkUnavailableMessage(this.db, fork)], undefined, false,
-        undefined, true, "harness_launch", false);
+      return {
+        ...this.fail(input, "failed", [forkUnavailableMessage(this.db, fork)], undefined, false,
+          undefined, true, "harness_launch", false),
+        claudeForkUnavailable: true,
+      };
     }
     if (!input.isRestore && !input.continueFreshStartup && !input.skipHarnessLaunch && !input.snapshotStartupActions && input.startupActions.length) {
       const actions = applyStartupTextOverrides(this.db, input.nodeId, input.startupActions, warnings, input.startupActionsSource);
@@ -866,8 +870,11 @@ export class StartupOrchestrator {
             const rejected = !launchResult.ok && launchResult.claudeReopenRejected === true;
             recordForkReopen(this.db, fork, input.sessionId, forkGeneration, rejected ? "unavailable" : "unknown");
             if (rejected) {
-              return this.fail(input, "failed", [forkUnavailableMessage(this.db, fork)], undefined, false,
-                undefined, true, "harness_launch", false, launchResult.probe);
+              return {
+                ...this.fail(input, "failed", [forkUnavailableMessage(this.db, fork)], undefined, false,
+                  undefined, true, "harness_launch", false, launchResult.probe),
+                claudeForkUnavailable: true,
+              };
             }
             if (launchResult.ok && launchResult.claudeReopenReady
               && launchResult.resumeType === "claude_id" && launchResult.resumeToken === fork.resume_token) {
@@ -1452,7 +1459,7 @@ export class StartupOrchestrator {
     hasPendingWork?: boolean,
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence,
     readinessCode?: string,
-  ): StartupResult {
+  ): Extract<StartupResult, { ok: false }> {
     if (input.inputDeliveryFailure) {
       // An OMP paste or submission may already be in the native composer. Keep the occupant visible for
       // inspection, and never make the whole startup replayable after an uncertain delivery.

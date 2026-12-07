@@ -4623,6 +4623,42 @@ describe("RestoreOrchestrator", () => {
     return { node, snap, adapter };
   }
 
+  it("pod-aware restore reports only the recovery choice for a rejected Claude fork", async () => {
+    const nativeId = "11111111-1111-4111-8111-111111111111";
+    const { node, snap, adapter } = seatWithoutStartupContext("claude-code", nativeId, true);
+    const fork = snap.data.sessions[0]!;
+    sessionRegistry.setContinuity(fork.id, "forked");
+    const launchHarness = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValue({
+      ok: false,
+      error: "Claude rejected the fork ID",
+      claudeReopenRejected: true,
+    });
+    const orch = createOrchestrator();
+    const restoreFork = () => orch.launchSingleNode(snap.rigId, node.logicalId, {
+      snapshotId: snap.id,
+      adapters: { "claude-code": { ...adapter, launchHarness } },
+    });
+
+    const first = await restoreFork();
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(db.prepare("SELECT resume_token, fork_reopen_result FROM sessions WHERE id = ?").get(fork.id))
+      .toEqual({ resume_token: nativeId, fork_reopen_result: "unavailable" });
+    expect(launchHarness).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ resumeToken: nativeId }));
+
+    const retry = await restoreFork();
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+    expect(launchHarness).toHaveBeenCalledTimes(1);
+    const outcome = {
+      status: "awaiting-decision",
+      stage: "resume_rolled_back",
+      error: "Claude reported that it could not reopen this fork. Choose an earlier saved conversation in Claude if one is available. OpenRig awaits your choice before starting another conversation.",
+    };
+    expect(first.launched?.[0]).toMatchObject(outcome);
+    expect(retry.launched?.[0]).toMatchObject(outcome);
+  });
+
   it.each(["claude-code", "codex"] as const)("a pod-aware %s seat with a resume token and no saved startup context resumes with an empty plan and a named gap", async (runtime) => {
     const token = runtime === "codex" ? "019a0000-0000-7000-8000-00000000c0de" : "00000000-0000-4000-8000-0000000c1a0d";
     const { node, snap, adapter } = seatWithoutStartupContext(runtime, token);
