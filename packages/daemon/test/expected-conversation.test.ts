@@ -349,14 +349,16 @@ describe("the opt-in Claude StopFailure recovery recipe", () => {
     let stopped = false;
     let loseCreateReply = false;
     let loseSendReply = false;
-    let failSeatRead = false;
+    let seatReadFailure: "always" | "after-create" | null = null;
     let failNote = false;
     let paneReading = false;
     let missingHook = false;
     const request = async (path: string, body?: unknown) => {
       requests.push(path);
       const detail = path.startsWith(`/api/rigs/${f.rigId}/nodes/`);
-      if (detail && failSeatRead) return { ok: false, status: 500, body: { error: "temporary read failure" } };
+      if (detail && (seatReadFailure === "always" || seatReadFailure === "after-create" && requests.includes("/api/queue/create"))) {
+        return { ok: false, status: 500, body: { error: "temporary read failure" } };
+      }
       if (failNote && path.endsWith("/update")) return { ok: false, status: 500, body: { error: "temporary note failure" } };
       if (path === "/api/transport/capture") return { ok: true, status: 200, body: { inputBox: { status: "empty", confidence: "high" } } };
       if (path.startsWith("/api/seat/status/")) return { ok: true, status: 200, body: { inputRoute: "typed", typingGuard: { effectiveMode: "draft-aware", pending: false } } };
@@ -382,7 +384,8 @@ describe("the opt-in Claude StopFailure recovery recipe", () => {
     const id = (event: PersistedEvent) => recoveryId(config.eventLogId, event);
     return { f, requests, handle, read, failure, id, checkpoint, request,
       stop: () => { stopped = true; }, loseCreateReply: () => { loseCreateReply = true; },
-      loseSendReply: () => { loseSendReply = true; }, failSeatRead: (fail: boolean) => { failSeatRead = fail; },
+      loseSendReply: () => { loseSendReply = true; },
+      failSeatRead: (failure: typeof seatReadFailure) => { seatReadFailure = failure; },
       failNote: (fail: boolean) => { failNote = fail; }, usePaneReading: () => { paneReading = true; },
       hideLatestHook: () => { missingHook = true; },
       resume: () => Object.assign(checkpoint, structuredClone(saved)) };
@@ -442,14 +445,43 @@ describe("the opt-in Claude StopFailure recovery recipe", () => {
   it("can replay an eligible failure after a transient node detail error", async () => {
     const t = lab();
     const event = await t.failure(1);
-    t.failSeatRead(true);
+    t.failSeatRead("always");
     await expect(t.handle()(event)).rejects.toThrow("HTTP 500");
     t.resume();
     expect(t.checkpoint.cursor).toBe(0);
-    t.failSeatRead(false);
+    t.failSeatRead(null);
     await t.handle()(event);
     expect(t.f.queue!.getById(t.id(event))?.qitemId).toBe(t.id(event));
     expect(t.f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
+  });
+
+  it("checkpoints a failure whose enrolled seat was removed, without creating a row or sending input", async () => {
+    const t = lab();
+    const event = await t.failure(1);
+    new RigRepository(t.f.db).deleteNode(t.f.node.id);
+    await t.handle()(event);
+    t.resume();
+    expect(t.checkpoint.cursor).toBe(event.seq);
+    expect(t.f.queue!.getById(t.id(event))).toBeNull();
+    expect(t.requests).not.toContain("/api/transport/send-expected");
+    expect(t.f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(0);
+  });
+
+  it("leaves the existing recovery row for the owner if the second seat read fails", async () => {
+    const t = lab();
+    const event = await t.failure(1);
+    t.failSeatRead("after-create");
+    await expect(t.handle()(event)).rejects.toThrow("HTTP 500");
+    t.resume();
+    expect(t.checkpoint.cursor).toBe(0);
+    t.failSeatRead(null);
+    await t.handle()(event);
+    expect(t.checkpoint.cursor).toBe(event.seq);
+    expect(t.f.queue!.getById(t.id(event))?.destinationSession).toBe(t.f.recoveryOwner);
+    expect(t.requests.filter(path => path === "/api/queue/create")).toHaveLength(1);
+    expect(t.requests).not.toContain(`/api/queue/${t.id(event)}/update`);
+    expect(t.requests).not.toContain("/api/transport/send-expected");
+    expect(t.f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(0);
   });
 
   it.each(["pane", "motion"])("finds the current failed hook beneath the %s activity projection", async signal => {

@@ -21,7 +21,9 @@ After a disconnected stream, run the same command with the same checkpoint. The 
 
 Each eligible failure has an exact queue ID derived from the log, rig, node, occupant and event sequence. The recipe reads that row and its transitions before accepting a replay. It uses the same ID for the terminal receipt. A queue create whose reply was lost is reconciled by that ID, and the client leaves the wake for inspection. A newer known event that arrives before the paste makes that wake obsolete. A newer failure has its own row. After any possible input, subsequent failures in that occupant generation go to the recovery owner without another automatic wake.
 
-If node detail fails, the checkpoint leaves that event available for replay. If the send reply is lost, the recipe keeps the wake unconfirmed and leaves the input receipt for the recovery owner to read. It releases the wake for a newer failure only when the send reply confirms supersession before any input.
+When the daemon confirms the seat is missing, the recipe advances the checkpoint without sending input. A transient or malformed node-detail reply leaves the event available for replay. If the second node-detail read fails after the queue row was created, replay finds the row and skips the wake. The row was created without a nudge, and no note records that skipped wake. Inspect the row and notify its recovery owner. Restarting the listener only resumes event processing.
+
+If the send reply is lost, the recipe keeps the wake unconfirmed and leaves the input receipt for the recovery owner to read. It releases the wake for a newer failure only when the send reply confirms supersession before any input.
 
 - A reported prompt submission shows Claude took the wake. A later accepted `Stop` can be recorded on the row. Verify the original artifact, check, or other promised outcome before closing it.
 - A held send or a paste with unconfirmed submission stays available for inspection. Read the exact receipt with `rig seat held-messages <seat> --id <queue-id> --json` and inspect the current composer before deciding what to do. A missing receipt leaves the outcome unconfirmed.

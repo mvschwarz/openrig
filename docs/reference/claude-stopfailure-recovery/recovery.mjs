@@ -30,6 +30,7 @@ export function recoverFailure(config, checkpoint, { request, save, report = con
   const rowPath = id => `/api/queue/${segment(id)}`;
   const readSeat = async (seat, event) => {
     const { ok, status, body } = await request(`/api/rigs/${segment(config.rigId)}/nodes/${segment(seat.logicalId)}`);
+    if (status === 404 && body?.error === `Node "${seat.logicalId}" not found in rig "${config.rigId}". Check node IDs with: rig ps --nodes`) return null;
     if (!ok) throw new Error(`Seat detail for ${seat.logicalId} returned HTTP ${status}`);
     if (typeof body?.nodeId !== "string") throw new Error(`Seat detail for ${seat.logicalId} has no node identity`);
     return body.nodeId === event.nodeId && body.canonicalSessionName === event.sessionName ? body : null;
