@@ -470,7 +470,9 @@ export class PsmuxAdapter extends TmuxAdapter {
       const enter = beforeInput
         ? await this.guardedInput(target, pane => { beforeInput(); return this.sendKeysUnchecked(pane, ["Enter"]); })
         : await this.sendKeys(target, ["Enter"]);
-      if (enter.ok) created = false;
+      if (!enter.ok) return enter;
+      created = false;
+      this.stagedLaunches.set(target, { path: script, typed: invocation, read: false });
       return enter;
     } catch (error) {
       return classifyWriteError(error);

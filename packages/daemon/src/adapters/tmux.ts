@@ -2577,7 +2577,7 @@ export class TmuxAdapter {
 
   /** The script sendShellCommand last staged a launch in, per target, with the line it typed to run it, kept after its
    *  shell reads it until the next launch sent to that target replaces it (or goes inline and removes it). */
-  private readonly stagedLaunches = new Map<string, { path: string; typed: string; read: boolean }>();
+  protected readonly stagedLaunches = new Map<string, { path: string; typed: string; read: boolean }>();
 
   /** Whether the shell in `target` has yet to read the launch sendShellCommand last staged there. The script removes
    *  itself as its first step, so while it is still there the shell hasn't started the launch: a new pane's shell can
