@@ -779,6 +779,8 @@ export type AgentActivityEvidenceSource =
   | "session_registry";
 
 export interface AgentActivity {
+  /** The accepted event's sequence in the daemon event log, when read from stored hook activity. */
+  eventSeq?: number;
   turnId?: string | null;
   /** Native Claude hook actor: null is the main session; absent means an older or unrecognized relay. */
   hookAgentId?: string | null;

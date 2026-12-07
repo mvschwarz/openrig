@@ -1,6 +1,6 @@
 import { syncBuiltinESMExports } from "node:module";
 import fs from "node:fs";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { EventBus } from "../src/domain/event-bus.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { ProcessCensus } from "../src/domain/process-census.js";
 import { CodexThreadIdResolver } from "../src/domain/codex-thread-id.js";
@@ -72,7 +74,12 @@ function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = fal
   vi.spyOn(store, "readSidecar").mockImplementation(() => ({ ok: true, data: { session_id: current, session_name: sessionName,
     occupant_generation: registry.currentOccupantTenure(node.id)!.generationUuid, sampled_at: new Date().toISOString(), transcript_path: records.get(current), context_window: { used_percentage: 10 } } }));
   vi.spyOn(store, "readCodexTranscriptPath").mockImplementation(id => records.get(id) ?? null);
-  const transport = new SessionTransport({ db, rigRepo: repo, sessionRegistry: registry, tmuxAdapter: tmux, contextUsageStore: store, listProcesses: async () => rows(), sleep: async () => {} } as never);
+  const activityStore = () => new AgentActivityStore({ db, eventBus: new EventBus(db),
+    resolveOccupantGeneration: id => registry.currentOccupantTenure(id)?.generationUuid ?? null });
+  let activities = activityStore();
+  const createTransport = () => new SessionTransport({ db, rigRepo: repo, sessionRegistry: registry, tmuxAdapter: tmux,
+    contextUsageStore: store, agentActivityStore: activities, listProcesses: async () => rows(), sleep: async () => {} } as never);
+  let transport = createTransport();
   const app = new Hono(); app.use("*", async (c, next) => {
     for (const [key, value] of Object.entries({ db, rigRepo: repo, sessionRegistry: registry, tmuxAdapter: tmux, contextUsageStore: store, sessionTransport: transport })) c.set(key as never, value as never);
     await next();
@@ -80,6 +87,14 @@ function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = fal
   const expected = { nodeId: node.id, sessionName, runtime, nativeId: A };
   const readUrl = () => `/api/sessions/${sessionName}/generation-record-expected?` + new URLSearchParams({ expectedNodeId: node.id, expectedRuntime: runtime, expectedNativeId: A, sinceBytes: "0" });
   return { root, db, registry, node, tmux, guard, transport, app, expected, commands, store, records, readUrl, processes: rows, before, observedAt,
+    restartTransport: () => { activities = activityStore(); transport = createTransport(); },
+    report: (hookEvent: string, sourceSequence: number, subtype?: string) => {
+      const occupantGeneration = registry.currentOccupantTenure(node.id)!.generationUuid;
+      const recorded = activities.recordHookEvent({ sessionName, nodeId: node.id, generation: occupantGeneration, runtime,
+        hookEvent, sourceSequence, occurredAt: new Date(Date.parse(observedAt) + sourceSequence).toISOString(), subtype });
+      if (!recorded.ok) throw new Error(recorded.error);
+      return { eventSeq: recorded.event.seq, occupantGeneration };
+    },
     replace: () => { current = B; }, onLoad: (fn: () => void) => { afterLoad = fn; }, beforeKeys: (fn: () => void) => { beforeKeys = fn; } };
 }
 
@@ -142,6 +157,121 @@ it("conditional send carries the checked original identity receipt", async () =>
   const f = fixture(); const result = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected } as never);
   expect(result.ok, JSON.stringify(result)).toBe(true); expect((result as any).checkedIdentity).toEqual(f.expected);
   expect(f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
+});
+
+describe("an expected activity on conditional input", () => {
+  function post(f: ReturnType<typeof fixture>, expectedActivity?: ReturnType<ReturnType<typeof fixture>["report"]>, deliveryId = "activity-wake") {
+    return f.app.request("/api/transport/send-expected", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: f.expected.sessionName, expectedIdentity: f.expected, expectedActivity, deliveryId, text: "Continue the lab task." }) });
+  }
+  const pastes = (f: ReturnType<typeof fixture>) => f.commands.filter(command => command.includes("paste-buffer"));
+  const enters = (f: ReturnType<typeof fixture>) => f.commands.filter(command => command.includes("send-keys") && command.includes("Enter"));
+
+  it.each([false, true])("stops a wake when a newer turn is accepted during buffer preparation, with guard %s", async guarded => {
+    const f = fixture("claude-code", guarded);
+    const original = f.report("StopFailure", 1, "server_error");
+    f.onLoad(() => { f.report("UserPromptSubmit", 2); f.report("Stop", 3); });
+    const response = await post(f, original);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ reason: "expected_activity_superseded", inputPhase: "not_reached", sent: false });
+    expect(pastes(f)).toHaveLength(0);
+    expect(enters(f)).toHaveLength(0);
+  });
+
+  it("withholds Enter when a newer failure is accepted after the paste, and keeps the newer failure usable", async () => {
+    const f = fixture("claude-code", true);
+    const original = f.report("StopFailure", 1, "server_error");
+    let newer: typeof original | undefined;
+    f.beforeKeys(() => { newer ??= f.report("StopFailure", 2, "server_error"); });
+    const response = await post(f, original);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ reason: "expected_activity_superseded", inputPhase: "written", sent: true });
+    expect(pastes(f)).toHaveLength(1);
+    expect(enters(f)).toHaveLength(0);
+    expect(f.commands.some(command => command.includes("send-keys"))).toBe(false);
+    // Same ID cannot be replayed even if the caller omits the condition.
+    await post(f);
+    expect(pastes(f)).toHaveLength(1);
+    expect(enters(f)).toHaveLength(0);
+    expect(newer).toBeDefined();
+    expect(f.db.prepare("SELECT seq FROM events WHERE seq=? AND type='agent.activity'").get(newer!.eventSeq)).toEqual({ seq: newer!.eventSeq });
+  });
+
+  it.each([false, true])("uses the existing conditional send when prior activity is missing (restart: %s)", async restarted => {
+    const f = fixture();
+    const original = f.report("StopFailure", 1, "server_error");
+    f.db.prepare("DELETE FROM events WHERE seq=?").run(original.eventSeq);
+    if (restarted) f.restartTransport();
+    const response = await post(f, original);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ activityCondition: "unchecked", warning: expect.stringMatching(/activity condition could not be checked/i) });
+    expect(pastes(f)).toHaveLength(1);
+    expect(enters(f)).toHaveLength(1);
+  });
+
+  it("checks a surviving event after restart and accepts a current failure", async () => {
+    const f = fixture();
+    const original = f.report("StopFailure", 1, "server_error");
+    f.restartTransport();
+    const response = await post(f, original);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ activityCondition: "matched" });
+    expect(pastes(f)).toHaveLength(1);
+    expect(enters(f)).toHaveLength(1);
+  });
+
+  it("treats an ambiguous source-order tie as unchecked", async () => {
+    const f = fixture();
+    const original = f.report("StopFailure", 1, "server_error");
+    f.report("Stop", 1);
+    const response = await post(f, original);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ activityCondition: "unchecked" });
+    expect(pastes(f)).toHaveLength(1);
+    expect(enters(f)).toHaveLength(1);
+  });
+
+  it("keeps the condition across a retained send and a restart", async () => {
+    const f = fixture("claude-code", true);
+    const original = f.report("StopFailure", 1, "server_error");
+    await f.guard!.set(f.node.id, true, "test", "hold activity wake");
+    expect(await (await post(f, original)).json()).toMatchObject({ outcome: "retained" });
+    expect(pastes(f)).toHaveLength(0);
+    await f.guard!.set(f.node.id, false, "test", "release input");
+    f.report("Stop", 2);
+    f.restartTransport();
+    const response = await post(f);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ reason: "expected_activity_superseded", inputPhase: "not_reached" });
+    expect(pastes(f)).toHaveLength(0);
+    expect(enters(f)).toHaveLength(0);
+  });
+
+  it("reports an unknown paste effect and doesn't replay the same ID, even without the typing guard", async () => {
+    const f = fixture();
+    const original = f.report("StopFailure", 1, "server_error");
+    const sendText = vi.spyOn(f.tmux, "sendText").mockResolvedValueOnce({ ok: false, code: "unknown", message: "paste reply lost" });
+    const response = await post(f, original);
+    expect(await response.json()).toMatchObject({ inputPhase: "attempted", error: expect.stringContaining("paste outcome") });
+    expect(enters(f)).toHaveLength(0);
+    f.restartTransport();
+    const retry = await post(f);
+    expect(retry.status).toBe(409);
+    expect(await retry.json()).toMatchObject({ reason: "delivery_already_attempted" });
+    expect(sendText).toHaveBeenCalledTimes(1);
+    expect(enters(f)).toHaveLength(0);
+  });
+
+  it("keeps the original behavior and response when the activity field is omitted", async () => {
+    const f = fixture();
+    f.report("StopFailure", 1, "server_error");
+    f.onLoad(() => { f.report("Stop", 2); });
+    const response = await post(f);
+    expect(response.status).toBe(200);
+    expect(await response.json()).not.toHaveProperty("activityCondition");
+    expect(pastes(f)).toHaveLength(1);
+    expect(enters(f)).toHaveLength(1);
+  });
 });
 
 it.each([false, true])("keeps an unconfirmed conditional send indeterminate in its durable receipt (guard installed: %s)", async guarded => {

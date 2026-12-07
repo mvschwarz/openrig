@@ -29,6 +29,7 @@ export interface GuardedDeliverySummary {
 
 /** Historical attempts contain outcomes, never executable options or callbacks. */
 interface Receipt { inputRoute?: "typed"; ids: string[]; result?: SendResult; expectedIdentity?: import("./expected-conversation.js").ExpectedConversation;
+  expectedActivity?: unknown;
   watchdog?: { nextAction?: string } }
 type Deliver = (session: string, text: string, opts: SendOpts) => Promise<SendResult>;
 /** Applicability needs the intended queue row and recipient, not a saved delivery receipt. */
@@ -68,7 +69,8 @@ export class DraftAwareDelivery {
   /** The existing per-seat lease serializes requests. Each current request gets an attempt, not an old result. */
   async send(session: string, text: string, opts: SendOpts, ids: string[]): Promise<SendResult> {
     if (!ids.length || new Set(ids).size !== ids.length) throw new DeliveryGuardError("invalid_delivery_ids", "Distinct delivery IDs are required.");
-    const pending = this.attempt(session, text, opts, { ids, inputRoute: "typed", ...(opts.expectedIdentity ? { expectedIdentity: opts.expectedIdentity } : {}) });
+    const pending = this.attempt(session, text, opts, { ids, inputRoute: "typed", ...(opts.expectedIdentity ? { expectedIdentity: opts.expectedIdentity } : {}),
+      ...(opts.expectedActivity !== undefined ? { expectedActivity: opts.expectedActivity } : {}) });
     this.sends.add(pending);
     try { return await pending; }
     finally { this.sends.delete(pending); }
@@ -111,7 +113,8 @@ export class DraftAwareDelivery {
       }
       // A paste the guard left unsubmitted (#2429) is recognized here, to be submitted ahead of this delivery, unless the
       // delivery needs an idle seat: submitting it starts a turn, so that delivery is held as before.
-      await this.guard.beforeInput(session, false, undefined, opts.waitForIdleMs === undefined && !opts.preserveInput ? "recognize" : undefined);
+      await this.guard.beforeInput(session, false, undefined,
+        opts.waitForIdleMs === undefined && !opts.preserveInput && opts.expectedActivity === undefined ? "recognize" : undefined);
       result = await this.deliver(session, text, { ...opts,
         onInputEffect: (phase, written) => { inputWritten = true; opts.onInputEffect?.(phase, written); },
         beforeWrite: () => {
@@ -147,7 +150,7 @@ export class DraftAwareDelivery {
     // asks the sender to send it differently: typing it later would only meet the same refusal, so it's held as before.
     // A refusal of this message's own paste: it can't be typed as it is, so a held one stops being owed to the draft.
     const ownPasteRefused = noWrite && !!result.inputReadFailure?.reason.startsWith("paste_");
-    const draftHeld = noWrite && plainMessage(opts) && DRAFT_HELD_REASONS.has(result.reason ?? "")
+    const draftHeld = noWrite && opts.expectedActivity === undefined && plainMessage(opts) && DRAFT_HELD_REASONS.has(result.reason ?? "")
       && !result.inputReadFailure?.reason.startsWith("paste_")
       && !!target.nodeId && this.outbox.fitsWithoutCoalescing(target.nodeId, text);
     if (noWrite) result = { ...result, ok: true, sent: false, verified: false, outcome: "retained",
@@ -165,7 +168,7 @@ export class DraftAwareDelivery {
     // Whatever became of this delivery's own text, its record says it submitted OpenRig's earlier paste.
     if (this.guard.submittedOwnLeftover(session)) result = { ...result, ownPasteSubmitted: true,
       warning: [result.warning, "OpenRig first submitted its own earlier paste, left unsubmitted in this seat's input."].filter(Boolean).join(" ") };
-    if (opts.deliveryId && !opts.committedOutboxIds) result = { ...result,
+    if (opts.deliveryId && !opts.committedOutboxIds && opts.expectedActivity === undefined) result = { ...result,
       warning: [result.warning, "Delivery IDs do not deduplicate requests; this is a new input attempt."].filter(Boolean).join(" ") };
     const state = noWrite ? "retained" : result.sent === false ? "failed" : result.ok && (result.verified || !opts.verify) ? "delivered" : "indeterminate";
     const superseded: string[] = [];

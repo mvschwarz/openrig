@@ -162,6 +162,29 @@ When a machine's daemon sits behind something that needs its own headers, such a
 - **Redirects:** with these headers, a redirect isn't followed, because fetch would carry them to the new address. A JSON request reports `redirected (HTTP <n>); not followed`, and a raw read passes the redirect response through as the machine sent it.
 - **Permissions:** keep the file `0600`. `rig host doctor <id>` warns when other users can read it; nothing refuses it.
 
+## Conditional terminal input
+
+`POST /api/transport/send-expected` accepts `session`, `text`, `expectedIdentity` and an optional `expectedActivity`.
+Use the event's `seq` and `activity.generation` from the daemon's event stream as `expectedActivity.eventSeq` and
+`expectedActivity.occupantGeneration`. The node detail exposes the latest stored hook's identity as
+`agentActivity.eventSeq` when it can read that hook.
+
+The daemon checks the accepted activity at the last tmux checks before the paste and Enter. A known newer event
+returns HTTP 409 with `reason: "expected_activity_superseded"`. `inputPhase: "not_reached"` means nothing was
+pasted. `inputPhase: "written"` means the paste went in and the daemon withheld Enter. If the paste's outcome
+is unknown, `inputPhase: "attempted"` records that uncertainty. Inspect the composer before acting in either
+case where the paste may be present. Activity-bound sends do not automatically paste again or press Enter again.
+
+A matched condition appears as `activityCondition: "matched"`. If the event is missing, too old, unreadable,
+or ambiguous, the ordinary conversation, occupant and input checks still apply. The result then includes
+`activityCondition: "unchecked"` and a warning. The native input channel cannot perform this tmux timing check
+and reports it as unchecked. A confirmed event for a former occupant fails the existing identity check. Omitting
+`expectedActivity` keeps the ordinary conditional send. An activity-bound delivery ID retains its condition even
+if a later request leaves it out. A held activity-bound send stays available for explicit inspection, and an ID
+that may already have written input cannot start a second attempt.
+
+The check covers activity the daemon accepted by that point. A hook can still arrive after the final check.
+
 ## Event streams
 
 All of them are server-sent events (`text/event-stream`):

@@ -2393,7 +2393,9 @@ export class TmuxAdapter {
    * buffer leaks. Unique temp + buffer names per call keep parallel `rig up`
    * seats from colliding.
    */
-  async sendText(target: string, text: string, beforeInput?: () => void, options?: { bracketed?: boolean; beforePaste?: (pane: string) => Promise<void> }): Promise<TmuxResult> {
+  async sendText(target: string, text: string, beforeInput?: () => void, options?: {
+    bracketed?: boolean; beforePaste?: (pane: string) => Promise<void>; noAutomaticResubmit?: boolean;
+  }): Promise<TmuxResult> {
     return this.guardedInput(target, (pane, beforeWrite) => {
       const guard = this.deliveryGuard;
       const identity = this.freshManaged.get(target)?.nodeId ?? target;
@@ -2411,7 +2413,7 @@ export class TmuxAdapter {
           const enter = async () => { beforeWrite(); beforeInput?.(); return (await this.sendKeysUnchecked(pane, ["Enter"])).ok; };
           if (checkDraft) await guard!.beforeInput(identity, false, text, { checks, enter });
         },
-        afterPaste: async () => { if (checkDraft) await guard!.notePasted(identity, text); },
+        afterPaste: async () => { if (checkDraft) await guard!.notePasted(identity, text, options?.noAutomaticResubmit); },
       } : undefined;
       return this.sendTextUnchecked(pane, text, () => { beforeWrite(); beforeInput?.(); }, options?.bracketed, policy);
     }, false, "text");

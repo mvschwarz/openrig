@@ -1,7 +1,8 @@
 import { isIssuedConversationAddress } from "./return-route.js";
 import { inputReadDiagnostic, type InputReadDiagnostic } from "./input-read-diagnostic.js";
 import { RunnerChannel, RunnerChannelError } from "./runner-channel.js";
-import { expectedConversation, sameConversation, resolveExpectedConversation, type ExpectedConversation } from "./expected-conversation.js";
+import { expectedActivity, expectedConversation, sameConversation, sameExpectedActivity, resolveExpectedConversation,
+  EXPECTED_ACTIVITY_SUPERSEDED, type ActivityCondition, type ExpectedActivity, type ExpectedConversation } from "./expected-conversation.js";
 import type { ContextUsageStore } from "./context-usage-store.js";
 import { physicalSessionName } from "./session-registry.js";
 import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
@@ -99,10 +100,11 @@ type GuardedEnter = (staged: string, stillOwn: () => Promise<Ownership>, cancell
   Promise<{ ok: true } | { ok: false; changed?: true; unreadable?: true; detail: string }>;
 
 /** What a typed message's confirmation adds to its result's warning (#14): nothing when Claude took it at once. */
-function typedSubmissionNote(sessionName: string, submission: TypedSubmission): string | undefined {
+function typedSubmissionNote(sessionName: string, submission: TypedSubmission, resubmit = true): string | undefined {
   if (submission.state === "unconfirmed") {
     return `OpenRig couldn't confirm '${sessionName}' took this message: ${submission.reason}.${submission.staged
-      ? " The next message OpenRig types to this seat submits it first; or press Enter in that pane." : ""} See it with: rig capture ${sessionName}.`;
+      ? resubmit ? " The next message OpenRig types to this seat submits it first; or press Enter in that pane."
+        : " The paste was left for inspection." : ""} See it with: rig capture ${sessionName}.`;
   }
   if (submission.retries === 0) return undefined;
   return submission.state === "reported"
@@ -232,7 +234,8 @@ function wireFingerprint(wire: { text: string; at: string } | null): { wireSha25
 }
 
 function enterWithheld(reason: string | undefined): boolean {
-  return typeof reason === "string" && (reason.startsWith("expected_identity_") || reason.startsWith("draft_") || reason === "managed_compaction_pending");
+  return typeof reason === "string" && (reason.startsWith("expected_identity_") || reason === EXPECTED_ACTIVITY_SUPERSEDED
+    || reason.startsWith("draft_") || reason === "managed_compaction_pending");
 }
 
 /** What a send's own result shows reached the seat's input. A send that succeeded without being retained issued the text
@@ -2142,6 +2145,9 @@ export interface SendOpts {
   /** Internal dedicated native wake, never accepted by the transport HTTP route. */
   nativeWake?: true;
   expectedIdentity?: ExpectedConversation;
+  /** Null means a retained activity condition exists but could not be read. */
+  expectedActivity?: ExpectedActivity | null;
+  checkExpectedActivity?: (generation: string) => void;
   /** Internal: a message the seat's hook bridge couldn't deliver, typed under its own outbox id (sent as its committed
    *  id) with the admission it was queued with, taken back from the bridge under the seat's lease. Never accepted from the
    *  public transport route. */
@@ -2404,6 +2410,7 @@ export interface SendResult {
    *  `attempted` — the text write was issued and reported a failure (it may still have landed);
    *  `written` — the text was written and the send stopped before or at Enter (it may sit in the input box). */
   inputPhase?: "not_reached" | "attempted" | "written";
+  activityCondition?: ActivityCondition;
   /** Typed refusal caught before any attempted/written input; never inferred from error text. */
   noInputCode?: "retained_quota_full" | "terminal_seat";
   /** A `preserveInput: "typed"` send went ahead over an input box it couldn't read as empty: this was the reading. */
@@ -3078,14 +3085,32 @@ export class SessionTransport {
     const outbox = new OutboxHandler(this.db);
     let ids = opts?.committedOutboxIds ?? (opts?.deliveryId ? [opts.deliveryId] : []);
     let admitted = false;
+    let activity = opts?.expectedActivity;
+    let activityCondition: ActivityCondition | undefined;
+    const withActivity = (result: SendResult): SendResult => {
+      if (!activityCondition) return result;
+      if (activityCondition !== "unchecked") return { ...result, activityCondition };
+      const warning = "The activity condition could not be checked. The ordinary conditional-send checks still apply.";
+      return { ...result, activityCondition, warning: [result.warning, warning].filter(Boolean).join(" ") };
+    };
     try {
       let expected = opts?.expectedIdentity ? expectedConversation(opts.expectedIdentity) : undefined;
       for (const id of ids) {
-        const saved = outbox.expectedIdentity(id);
-        if (!saved) continue;
-        const bound = expectedConversation(saved);
-        if (expected && !sameConversation(expected, bound)) throw new DeliveryGuardError("delivery_identity_conflict", "This input ID is bound to another original conversation.");
-        expected = bound;
+        const saved = outbox.expectedInput(id);
+        if (saved?.expectedIdentity) {
+          const bound = expectedConversation(saved.expectedIdentity);
+          if (expected && !sameConversation(expected, bound)) throw new DeliveryGuardError("delivery_identity_conflict", "This input ID is bound to another original conversation.");
+          expected = bound;
+        }
+        if (saved?.expectedActivity !== undefined) {
+          let bound: ExpectedActivity | null;
+          try { bound = expectedActivity(saved.expectedActivity); } catch { bound = null; }
+          if (activity && bound && !sameExpectedActivity(activity, bound))
+            throw new DeliveryGuardError("delivery_identity_conflict", "This input ID is bound to another activity event.");
+          activity = activity === null ? null : bound;
+        } else if (activity !== undefined && saved?.expectedIdentity) {
+          throw new DeliveryGuardError("delivery_identity_conflict", "This input ID was admitted without an activity condition.");
+        }
       }
       if (!expected) return this.sendClassifiedInput(sessionName, text, opts);
       if (sessionName !== expected.sessionName) throw new DeliveryGuardError("expected_identity_mismatch", "The destination must be the expected canonical session.");
@@ -3097,13 +3122,30 @@ export class SessionTransport {
           outbox.bindExpectedIdentity(prior ? { ...prior, outboxId: id, tags: prior.tags ?? undefined, auditPointer: prior.auditPointer ?? undefined } : {
             outboxId: id, senderSession: opts?.actorSession ?? "unknown", destinationSession: sessionName, body: text,
             identityProvenance: opts?.identityProvenance, identityPrincipal: opts?.identityPrincipal,
-          }, expected!);
+          }, expected!, activity ?? undefined);
+          if (activity !== undefined && !opts?.committedOutboxIds && !outbox.claimExpectedActivityDelivery(id))
+            throw new DeliveryGuardError("delivery_already_attempted", "This activity-bound input may already have been written. Inspect its receipt and the seat before taking further action.");
         }
       })();
       admitted = true;
       await resolveExpectedConversation(expected, this.sessionRegistry, this.tmuxAdapter, this.contextUsageStore);
-      const result = await this.sendClassifiedInput(sessionName, text, { ...opts, expectedIdentity: expected,
+      const checkExpectedActivity = activity === undefined ? undefined : (generation: string) => {
+        let check: ActivityCondition | "occupant_changed" = "unchecked";
+        try {
+          if (activity && this.agentActivityStore) check = this.agentActivityStore.compareExpectedActivity(expected!, generation, activity, this.now());
+        } catch { /* Missing or unreadable activity leaves the original checks in charge. */ }
+        if (check === "occupant_changed")
+          throw new DeliveryGuardError("expected_identity_mismatch", "The recorded activity belongs to a different occupant. No further input was written.");
+        if (check === "superseded") {
+          activityCondition = check;
+          throw new DeliveryGuardError(EXPECTED_ACTIVITY_SUPERSEDED, "A newer activity event was accepted for this occupant. This wake is obsolete.");
+        }
+        if (activityCondition !== "unchecked") activityCondition = check;
+      };
+      const result = await this.sendClassifiedInput(sessionName, text, { ...opts, expectedIdentity: expected, expectedActivity: activity, checkExpectedActivity,
         ...(opts?.committedOutboxIds ? {} : { deliveryId: ids[0] }) });
+      // A native-channel admission is asynchronous. There is no last tmux input check on that route.
+      if (activity !== undefined && result.runnerReceipt) activityCondition = "unchecked";
       if (result.outcome !== "retained" && result.outcome !== "bridged") {
         try {
           for (const id of ids) {
@@ -3116,7 +3158,7 @@ export class SessionTransport {
           }
         } catch { result.warning = [result.warning, "Conditional input receipt could not be finalized; inspect before retrying."].filter(Boolean).join(" "); }
       }
-      return { ...result, identityContract: 1, outboxIds: result.outboxIds ?? ids };
+      return withActivity({ ...result, identityContract: 1, outboxIds: result.outboxIds ?? ids });
     } catch (error) {
       // Before-input conditional failures never fall back to an ordinary send.
       const written = (error as { inputWritten?: boolean }).inputWritten;
@@ -3130,12 +3172,12 @@ export class SessionTransport {
           }
         } catch { receiptUnconfirmed = true; }
       }
-      return { ok: false, sessionName, identityContract: 1, outboxIds: ids,
+      return withActivity({ ok: false, sessionName, identityContract: 1, outboxIds: ids,
         sent: written ? true : attempted ? undefined : false,
         inputPhase: written ? "written" : attempted ? "attempted" : "not_reached",
         reason: (error as { code?: string }).code ?? "expected_identity_unavailable", error: (error as Error).message,
         ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}),
-        ...(receiptUnconfirmed ? { warning: "Conditional input receipt could not be finalized; inspect before retrying." } : {}) };
+        ...(receiptUnconfirmed ? { warning: "Conditional input receipt could not be finalized; inspect before retrying." } : {}) });
     }
   }
 
@@ -3702,7 +3744,11 @@ export class SessionTransport {
       originalCheck = await resolveExpectedConversation(opts.expectedIdentity!, this.sessionRegistry, this.tmuxAdapter, this.contextUsageStore);
       checkedIdentity = originalCheck.identity;
     } : undefined;
-    const beforeOriginalInput = () => { originalCheck?.assertCurrent(); opts?.beforeWrite?.(); };
+    const beforeOriginalInput = () => {
+      originalCheck?.assertCurrent();
+      opts?.beforeWrite?.();
+      if (originalCheck) opts?.checkExpectedActivity?.(originalCheck.generation);
+    };
     const runtime = sessionMeta.runtime;
     const readTarget = sessionMeta.pane ?? sessionName;
     let runtimeAdvisory: string | undefined;
@@ -3831,6 +3877,7 @@ export class SessionTransport {
     let ownLeftoverStillStaged = false;
     const submitOwnLeftover = async (): Promise<boolean> => {
       ownLeftoverStillStaged = false;
+      if (opts?.expectedActivity !== undefined) return false;
       const nodeId = sessionMeta.nodeId;
       const left = (runtime === "claude-code" || runtime === "codex") && nodeId ? this.ownLeftovers.get(nodeId) : undefined;
       const cancel = callerSignal(opts);
@@ -4046,7 +4093,7 @@ export class SessionTransport {
       }
       if (!submitResult.ok && !enterIssued && submitResult.code === CALLER_CANCELLED && cancel?.aborted) return callerCancelled(sessionName);
       if (!submitResult.ok) {
-        return { ok: false, sessionName, ...(submitResult.inputReadFailure ? { inputReadFailure: submitResult.inputReadFailure } : {}), inputPhase: enterIssued ? "attempted" : "not_reached", ...(!enterIssued ? { sent: false } : {}), reason: submitResult.code?.startsWith("expected_identity_") ? submitResult.code : "submit_failed", outcome: "failed", error: enterIssued
+        return { ok: false, sessionName, ...(submitResult.inputReadFailure ? { inputReadFailure: submitResult.inputReadFailure } : {}), inputPhase: enterIssued ? "attempted" : "not_reached", ...(!enterIssued ? { sent: false } : {}), reason: submitResult.code?.startsWith("expected_identity_") || submitResult.code === EXPECTED_ACTIVITY_SUPERSEDED ? submitResult.code : "submit_failed", outcome: "failed", error: enterIssued
           ? `submitOnly: Enter reported a failure for '${sessionName}'; submission is unconfirmed: ${submitResult.message}`
           : `submitOnly: Enter was not sent to '${sessionName}': ${submitResult.message}` };
       }
@@ -4468,7 +4515,8 @@ export class SessionTransport {
           beforePaste?.();
         }, { beforeKeys: async () => { await checkOriginal?.(); await preserveInput?.(); } });
         if (checkOriginal) return this.tmuxAdapter.sendText(sessionName, text, () => { beforeOriginalInput(); beforePaste?.(); }, {
-          ...(promptOverride ? { bracketed: false } : {}), beforePaste: async () => { await overrideBeforePaste?.(); await checkOriginal(); if (preserveInput) await preserveInput(); },
+          ...(promptOverride ? { bracketed: false } : {}), ...(opts?.expectedActivity !== undefined ? { noAutomaticResubmit: true } : {}),
+          beforePaste: async () => { await overrideBeforePaste?.(); await checkOriginal(); if (preserveInput) await preserveInput(); },
         });
         if (promptOverride) return this.tmuxAdapter.sendText(sessionName, text, beforePaste, { bracketed: false,
           beforePaste: preserveInput ? async () => { await overrideBeforePaste?.(); await preserveInput(); } : overrideBeforePaste });
@@ -4484,7 +4532,7 @@ export class SessionTransport {
     if (!textResult.ok && textResult.code === "recipient_binding_changed") return observe({ ...changedRecipient(), ...(waitMode ? waitEvidence : {}) });
     if (!textResult.ok) {
       // A draft refusal is the guard holding the write before any input; it is not an attempted write.
-      const policyRefusal = typeof textResult.code === "string" && (textResult.code.startsWith("expected_identity_") || textResult.code.startsWith("draft_") || textResult.code.startsWith("override_input_") || textResult.code === "managed_compaction_pending"
+      const policyRefusal = typeof textResult.code === "string" && (enterWithheld(textResult.code) || textResult.code.startsWith("override_input_")
         || textResult.code === HELD_RETRY_NOT_ADMITTED);
       return observe({
         ok: false,
@@ -4495,8 +4543,11 @@ export class SessionTransport {
         // The adapter's draft checks run before the paste (only file/buffer preparation precedes them), and its
         // after-paste observation cannot fail the write, so a draft_* receipt proves the target input was never reached.
         inputPhase: policyRefusal ? "not_reached" as const : "attempted" as const,
-        error: `Failed to send ${arrowKey ?? "text"} to '${sessionName}': ${textResult.message}`,
-        ...(waitMode || policyRefusal ? { sent: false, ...waitEvidence } : {}),
+        error: !policyRefusal && opts?.expectedActivity !== undefined
+          ? `The paste outcome for '${sessionName}' is unconfirmed. Enter was not sent. Inspect the input before taking further action.`
+          : `Failed to send ${arrowKey ?? "text"} to '${sessionName}': ${textResult.message}`,
+        ...(waitMode ? waitEvidence : {}),
+        ...(policyRefusal || (waitMode && opts?.expectedActivity === undefined) ? { sent: false } : {}),
       });
     }
     if (arrowKey) return observe({ ok: true, sessionName, sent: true, verified: false,
@@ -4581,7 +4632,7 @@ export class SessionTransport {
       if (!submitResult.ok) {
         promptSubmit?.stop();
         if (submitResult.code === "recipient_binding_changed") return observe(changedRecipient(true));
-        const policyRefusal = typeof submitResult.code === "string" && (submitResult.code.startsWith("expected_identity_") || submitResult.code.startsWith("draft_") || submitResult.code === "managed_compaction_pending");
+        const policyRefusal = enterWithheld(submitResult.code);
         return observe({
           ok: false,
           sessionName,
@@ -4609,14 +4660,15 @@ export class SessionTransport {
     let submission: TypedSubmission | undefined;
     if (promptSubmit) {
       try {
-        submission = await this.confirmTypedSubmission({ sessionName, readTarget, runtime: runtime === "codex" ? "codex" : "claude-code", text, pastedAt, watch: promptSubmit, enter: guardedEnter });
+        submission = await this.confirmTypedSubmission({ sessionName, readTarget, runtime: runtime === "codex" ? "codex" : "claude-code", text, pastedAt, watch: promptSubmit,
+          ...(opts?.expectedActivity === undefined ? { enter: guardedEnter } : {}) });
       } catch (error) {
         submission = { state: "unconfirmed", retries: 0, staged: false, reason: `OpenRig couldn't observe it (${error instanceof Error ? error.message : String(error)})` };
       } finally {
         promptSubmit.stop();
       }
-      this.noteOwnLeftover(sessionMeta.nodeId!, text, pastedAt, submission, runtime === "codex" ? "codex" : "claude-code");
-      const note = typedSubmissionNote(sessionName, { ...submission, harness: runtime === "codex" ? "Codex" : "Claude" });
+      if (opts?.expectedActivity === undefined) this.noteOwnLeftover(sessionMeta.nodeId!, text, pastedAt, submission, runtime === "codex" ? "codex" : "claude-code");
+      const note = typedSubmissionNote(sessionName, { ...submission, harness: runtime === "codex" ? "Codex" : "Claude" }, opts?.expectedActivity === undefined);
       if (note) sendAdvisory = [sendAdvisory, note].filter(Boolean).join(" ");
     }
     if (ownLeftoverSubmitted) sendAdvisory = ["OpenRig first submitted its own earlier message, which was still in the seat's input box; this one went after it.", sendAdvisory].filter(Boolean).join(" ");
@@ -4690,7 +4742,7 @@ export class SessionTransport {
    *  whose hooks don't report, is confirmed from its input box. Without a report, the input box is looked at: an empty box waits for the report (a paste drawn late, its Enter lost, #4096), and OpenRig's own text
    *  still there gets the guarded Enter again, at most STARTUP_SUBMIT_RETRIES times. Nothing is ever typed again. */
   private async confirmTypedSubmission(input: { sessionName: string; readTarget: string; runtime: "claude-code" | "codex"; text: string;
-    pastedAt: number; watch: PromptSubmitWatch; enter: GuardedEnter }): Promise<TypedSubmission> {
+    pastedAt: number; watch: PromptSubmitWatch; enter?: GuardedEnter }): Promise<TypedSubmission> {
     const { sessionName, readTarget, runtime, text, pastedAt, watch } = input;
     const harness = runtime === "codex" ? "Codex" : "Claude";
     const result = (r: TypedSubmission): TypedSubmission => ({ ...r, harness });
@@ -4734,6 +4786,7 @@ export class SessionTransport {
           : "its input box shows something other than this message") };
       }
       // OpenRig's own text is still in the box: Claude never got that Enter.
+      if (!input.enter) return result({ state: "unconfirmed", retries, staged: true, reason: "the message is still in its input box after the single Enter" });
       if (retries >= STARTUP_SUBMIT_RETRIES) {
         return { state: "unconfirmed", retries, staged: true, reason: `the message is still in its input box, unsent, after OpenRig pressed Enter on it ${retries + 1} times` };
       }
