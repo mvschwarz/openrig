@@ -210,9 +210,11 @@ function poolRows(spec: Pick<SeatPoolPlanSpec, "dispatchTag">, state: Pick<SeatP
  * #4502: the rows to the model the pool is about to move, inside its dispatch window: the pool's by its tag matching,
  * waiting less than `dispatch_after_s` plus `evaluationSeconds` (the job's next scheduled evaluation), and within what
  * the pool can take, the oldest of its rows first: its free agents, the agents being added under `max` with no open row
- * or held message of their own, and its room under `max` while it can add (`canAdd`). That room takes a row only when
- * the cooldown after `lastStepAt` ends before the row's wait does: free agents and agents being added count during the
- * cooldown. Under `drain` none is. Pure, as the plan; the caller reads the pool only while it can dispatch at all.
+ * or held message of their own, and, while it can add (`canAdd`), the agents planSeatPool itself adds by the last moment
+ * of the row's window, with the pool as read now: the rows that can move by then, the cooldown after `lastStepAt` as it
+ * stands then, and an agent being added that the plan counts toward the size it wants. Free agents and agents being
+ * added count during the cooldown. Under `drain` none is. Pure, as the plan; the caller reads the pool only while it
+ * can dispatch at all.
  */
 export function seatPoolDispatchWindow(
   spec: SeatPoolPlanSpec,
@@ -227,15 +229,16 @@ export function seatPoolDispatchWindow(
   const ready = state.agents.filter((agent) => canReceive(spec, aboveMax, agent)).length
     + state.agents.filter((agent) => agent.phase === "adding" && agent.openRows === 0 && agent.heldCount === 0
       && !aboveMax.has(agent.slotNumber)).length;
-  const capacity = ready + (canAdd ? seatPoolRoom(spec, state.agents) : 0);
-  // As the plan reads it: the cooldown runs from the latest step, and an unreadable time starts none.
-  const lastStepMs = state.lastStepAt === null ? Number.NaN : Date.parse(state.lastStepAt);
-  const addFromMs = Number.isFinite(lastStepMs) ? lastStepMs + spec.cooldownSeconds * 1000 : Number.NEGATIVE_INFINITY;
-  for (const [index, row] of poolRows(spec, state).slice(0, capacity).entries()) {
+  // The plan never adds past the room under `max`, so no row beyond it is looked at.
+  const room = canAdd ? seatPoolRoom(spec, state.agents) : 0;
+  /** The agents planSeatPool adds at `atMs`. */
+  const adds = (atMs: number) => planSeatPool(spec, state, atMs).intents
+    .reduce((count, intent) => count + (intent.kind === "add" ? intent.count : 0), 0);
+  for (const [index, row] of poolRows(spec, state).slice(0, ready + room).entries()) {
     const waitingSinceMs = Date.parse(row.waitingSince);
     if (row.destination !== state.modelSession || !Number.isFinite(waitingSinceMs)) continue;
     const windowEndMs = waitingSinceMs + (spec.dispatchAfterSeconds + evaluationSeconds) * 1000;
-    if (nowMs < windowEndMs && (index < ready || addFromMs < windowEndMs)) window.add(row.qitemId);
+    if (nowMs < windowEndMs && (index < ready || index - ready < adds(windowEndMs - 1))) window.add(row.qitemId);
   }
   return window;
 }

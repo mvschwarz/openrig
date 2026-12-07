@@ -1228,4 +1228,44 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
       early.w.db.close();
     }
   });
+
+  it.each(["own row", "held message"] as const)("Room under max counts only the agents the plan adds before the row's wait ends: an agent being added that its %s occupies counts toward the size the plan wants, so with max 2 the plan adds none and the older row reminds.", async (occupy) => {
+    const w = poolWorld();
+    try {
+      const spec = { ...SPEC, max: 2 };
+      const m = w.model(spec);
+      const s1 = w.agent(m, 1, "adding", null);
+      const job = w.jobFor(m);
+      const older = await w.row(m.session);
+      if (occupy === "own row") await w.row(s1.session);
+      else w.holdMessage(s1, "held-for-s1");
+      const olderAt = Date.parse(w.queue.getById(older)!.tsCreated);
+      const windowEnd = olderAt + (SPEC.dispatchAfterSeconds + (job.scanIntervalSeconds ?? job.intervalSeconds)) * 1000;
+      /** The add the planner makes at `ms`, as the cycle reads the pool (no drain step on record, so no cooldown). */
+      const added = (ms = w.clock.now.getTime()) => planSeatPool(spec, w.read(m), ms).intents.filter((i) => i.kind === "add");
+      const named = async () => {
+        const result = await remind(w, m);
+        return { action: result.action, named: [...(result.named ?? [])].sort() };
+      };
+
+      // past dispatch_after_s, inside the window: the planner adds no agent, so the row reminds
+      at(w, older, SPEC.dispatchAfterSeconds + 10);
+      expect(added()).toEqual([]);
+      expect(await named()).toEqual({ action: "send", named: [older] });
+
+      // a row that can't move before the older row's window ends: until then the planner adds none, and both remind
+      const late = await w.row(m.session);
+      w.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(new Date(olderAt + 70_000).toISOString(), late);
+      expect(added(windowEnd - 1)).toEqual([]);
+      expect(await named()).toEqual({ action: "send", named: [older, late].sort() });
+
+      // a second row that can move: the planner adds one agent, which takes only the older row
+      const newer = await w.row(m.session);
+      w.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(new Date(olderAt + 1_000).toISOString(), newer);
+      expect(added()).toEqual([{ kind: "add", count: 1 }]);
+      expect(await named()).toEqual({ action: "send", named: [newer, late].sort() });
+    } finally {
+      w.db.close();
+    }
+  });
 });
