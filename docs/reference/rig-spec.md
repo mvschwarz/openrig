@@ -892,11 +892,19 @@ Use `env:` for settings only. Credentials belong in the provider's own login or 
 `rig provider switch` resumes a running seat in its existing home and pane. A stopped Claude Code
 seat isn't relaunched: the switch saves the new reference for its next launch, but only when the
 launch it predicts resumes the seat's conversation. That prediction covers the snapshot that
-launch would use and restore's automatic periodic carry. It then prints the launch that resumes:
-`rig launch <rig> <seat> --snapshot-id <id>` for a saved conversation, or a plain
-`rig launch <rig> <seat>` when the resume comes through the periodic carry, which naming a
-snapshot would turn off. Otherwise it refuses and changes nothing. `rig provider precheck` gives
-the same answer.
+launch would use, restore's automatic periodic carry, and a current conversation newer than that
+snapshot, which a plain launch follows. It then prints the launch that resumes:
+`rig launch <rig> <seat> --snapshot-id <id>` when it resumes that snapshot's own conversation, or a
+plain `rig launch <rig> <seat>` when it resumes through the periodic carry or follows the current
+conversation, because naming a snapshot turns both off. A seat that belongs to no pod is the exception: its plain launch
+restores nothing, so only `--snapshot-id` resumes it, and that launch neither follows a newer conversation nor uses the
+periodic carry. For such a seat the switch predicts what naming the selected snapshot resumes, and prints that
+`--snapshot-id` launch. When only the periodic carry would have resumed it, the switch saves the reference for the seat's
+next Claude start and says only that, with no launch. Otherwise it refuses and changes nothing. `rig provider precheck` gives the same answer.
+After `/clear` in a Claude Code seat in a pod, if the seat stops before an automatic snapshot saves its new conversation, a
+plain `rig launch <rig> <seat>` can resume the older conversation without warning. A newer manual snapshot made with
+`rig snapshot` does not override an older automatic one on a plain launch: to use a manual snapshot that recorded the new
+conversation, name it with `--snapshot-id <id>`.
 A materialized Claude Code seat that has never launched has no conversation to resume: the switch
 saves its reference for its first launch, in the same write that checks the seat still has no
 session, records who asked (`node.claude_token_ref_changed`), and prints `rig launch <rig> <seat>`.
@@ -1076,7 +1084,10 @@ the login a running session uses.
 
 **What it doesn't do.**
 - It doesn't sign in, or create or copy credentials. Signing in on another machine is tracked in #3628.
-- It doesn't assign seats added to the rig later: run the assignment again.
+- It doesn't assign Codex seats added to the rig later: run the assignment again. Since 0.7.31 a Claude seat added later
+  with `rig add`, `rig expand` or `rig grow` starts on the rig's assigned Claude account (if that account hasn't been
+  removed with `rig provider account remove`), unless the member names its own
+  `claude_token` or an absolute `CLAUDE_CONFIG_DIR`.
 - A Codex seat moves in place only on Linux and macOS.
 
 ### Restarting a Claude Code seat in place
@@ -1714,6 +1725,11 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
   daemon was down is recovered on the daemon's first checks after it starts, once its startup reconcile has run; a rig
   being restored is left to its restore. Once a daemon shutdown begins, a relaunch still waiting for the seat's lease,
   or still preparing its launch, starts nothing, and its attempt isn't counted.
+- **Codex startup timeouts.** A Codex launch can time out during account workspace routing and leave its tmux pane at a
+  shell. Keep-alive can retire the session after it confirms the timeout came from this launch and the managed shell has
+  no child processes. It does so only when that empty shell is the sole pane across all windows in the session, leaving
+  other windows and their jobs alone. It checks again at the stop and then uses the same attempt budget and backoff. A running
+  agent, another shell job, a login prompt, or an unreadable pane stays in place.
 - **Not covered:** a seat attached from outside, joined as an external CLI or through a tmux session OpenRig claimed
   rather than started (`rig attach`), is its owner's, and the daemon never relaunches it. Seats of an archived rig
   aren't watched.

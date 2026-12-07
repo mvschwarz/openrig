@@ -80,23 +80,23 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 //
 // Boundary pinned here: an edit keeps the host's id and transport FIXED;
 // unknown fields fail loud with the allowed set; an empty string clears an
-// OPTIONAL field (user, notes, and the #3269 queue_delivery / queue_pull /
+// OPTIONAL field (user, notes, hostId, and the #3269 queue_delivery / queue_pull /
 // queue_pull_as) while required fields (target, url) keep the validator's
 // non-empty rule; remove deletes ONLY the registry entry. A pull receiver
-// (#3269) edits its notes only, and every rewrite keeps the pull receivers.
+// (#3269) edits its hostId and notes, and every rewrite keeps the pull receivers.
 // ---------------------------------------------------------------------------
 
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
 const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly string[]> = {
   ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
   http: ["url", "notes", "queue_delivery", "headers_file"],
-  pull: ["notes"],
+  pull: ["hostId", "notes"],
   // A machine that dials in: its notes only; its credential changes by pairing again.
   reverse: ["notes"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }

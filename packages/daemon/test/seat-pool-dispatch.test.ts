@@ -1,8 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -19,14 +17,10 @@ import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { makeSeatPoolPolicy, planSeatPool } from "../src/domain/policies/seat-pool.js";
 import { reconcileSeatPoolNode, resolveSeatPoolModel, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
-import {
-  makeSeatPoolExecutor,
-  readSeatPoolState,
-  seatPoolQueueEffects,
-  type SeatPoolExecutorDeps,
-} from "../src/domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, readSeatPoolState, seatPoolQueueEffects, type SeatPoolExecutorDeps } from "../src/domain/seat-pool-executor.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { SeatPoolDispatchGuardInput, SeatPoolDispatchGuardVerdict } from "../src/domain/seat-pool-dispatch-guard.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #3395 (Piece 1): the seat-pool executor moves rows waiting for the model, or for a drained agent, to free pool agents.
 // The job is unarmed in the daemon, so each test composes the executor and an engine that has the seat-pool policy.
@@ -58,8 +52,7 @@ type Agent = { nodeId: string; session: string; sessionId: string | null };
 
 /** Every migration: the pool reads the outbox's held messages and the engine writes its history. */
 function fullDb(): Database.Database {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   return db;
 }
 

@@ -16,7 +16,6 @@ import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -28,14 +27,10 @@ import type { NodeBinding, ResolvedStartupFile, RuntimeAdapter } from "../src/do
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
-import {
-  cleanSeatSkills, claudeSeatSkillsNote, ensureSeatSkillPlugin, insideSeatStorage, recordSeatSkillWrite, rehydrateSeatSkills, seatSkillLocation,
-  seatSkillPaths, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillPaths,
-} from "../src/domain/seat-skill-storage.js";
-import {
-  applySeatSkills, inspectSeatSkills, recoverSeatSkillAttempts, type SeatRef, type SeatSkillSender,
-} from "../src/domain/seat-skill-apply.js";
+import { cleanSeatSkills, claudeSeatSkillsNote, ensureSeatSkillPlugin, insideSeatStorage, recordSeatSkillWrite, rehydrateSeatSkills, seatSkillLocation, seatSkillPaths, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { applySeatSkills, inspectSeatSkills, recoverSeatSkillAttempts, type SeatRef, type SeatSkillSender } from "../src/domain/seat-skill-apply.js";
 import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-catalog.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const roots: string[] = [];
 const scratch = (name: string) => { const dir = mkdtempSync(join(tmpdir(), name)); roots.push(dir); return dir; };
@@ -557,7 +552,7 @@ describe("F6: a Codex seat's first catalog lists every skill written before laun
 describe("F7: `--apply` reserves its attempt before it sends, and an interrupted or overlapping attempt is never sent again blindly", () => {
   let db: Database.Database;
   // The daemon's own schema, outbox included.
-  beforeEach(() => { db = createDb(); migrate(db, ALL_MIGRATIONS); });
+  beforeEach(() => { db = createAllMigrationsTestDb(); });
   afterEach(() => { db.close(); });
 
   function codexSeat() {
@@ -682,7 +677,7 @@ describe("F8: OpenRig's generated plugin manifest and catalog are changed or rem
 
 describe("F9: an unreadable stored selection is reported as such, and nothing is sent from it", () => {
   let db: Database.Database;
-  beforeEach(() => { db = createDb(); migrate(db, ALL_MIGRATIONS); });
+  beforeEach(() => { db = createAllMigrationsTestDb(); });
   afterEach(() => { db.close(); });
 
   const seat = (): { seat: SeatRef; paths: SeatSkillPaths } => {
@@ -796,7 +791,7 @@ describe("F1, round 3: no cleanup, repair or projection through a linked anchor,
 
 describe("F1, round 4: the skill-loadout reconciler changes nothing in a seat's storage that is linked outside the anchor", () => {
   let db: Database.Database;
-  beforeEach(() => { db = createDb(); migrate(db, ALL_MIGRATIONS); });
+  beforeEach(() => { db = createAllMigrationsTestDb(); });
   afterEach(() => { db.close(); });
 
   function tree(dir: string): string[] {

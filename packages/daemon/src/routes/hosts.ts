@@ -386,7 +386,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     const ownName = (store?.resolveOne("host.name").value as string | undefined) ?? "localhost";
     const registryPath = defaultHostRegistryPath();
     if (!existsSync(registryPath)) {
-      return c.json({ ownName, selected, hosts: [] });
+      return c.json({ ownName, selected, hosts: [], pullReceivers: [] });
     }
     const loaded = loadHostRegistry(registryPath);
     if (!loaded.ok) {
@@ -418,6 +418,8 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
         const terminal = terminals[i]!;
         return { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }) };
       }), ...reverse],
+      // Address-less configuration has no transport or reachability status.
+      pullReceivers: loaded.registry.pullReceivers ?? [],
     });
   });
 

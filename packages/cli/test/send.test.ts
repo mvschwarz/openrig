@@ -1366,7 +1366,8 @@ describe("Send CLI", () => {
         "--host", "vm-test", "--dangerously-interact", "--reason", "explicit key"]);
     });
     expect(result.exitCode).toBeFalsy();
-    expect(captured.slice(0, 4)).toEqual(["rig", "send", "dev-impl@my-rig", answer]);
+    expect(captured.slice(0, 2)).toEqual(["rig", "send"]);
+    expect(captured.slice(-3)).toEqual(["--", "dev-impl@my-rig", answer]);
     expect(captured).toContain("--dangerously-interact");
     expect(captured[captured.indexOf("--reason") + 1]).toBe("explicit key");
   });

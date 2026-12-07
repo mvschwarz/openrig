@@ -11,7 +11,6 @@ import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
 import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
@@ -33,6 +32,7 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { setSelfHostId, getSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { expectLimitParsing } from "./helpers/limit-query-cases.js";
 import { noticeRosterReady } from "../src/domain/roster-ready-notice.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function buildApp(opts: {
   eventBus: EventBus;
@@ -3636,8 +3636,7 @@ describe("queue routes", () => {
       const catalog = path.join(temporaryWorkspace, "workspace.yaml");
       for (const project of ["alpha", "beta"]) fs.mkdirSync(path.join(temporaryWorkspace, project, "src"), { recursive: true });
       fs.writeFileSync(catalog, "projects:\n  - id: alpha\n    root: alpha\n  - id: beta\n    root: beta\n");
-      const seats = createDb();
-      migrate(seats, ALL_MIGRATIONS);
+      const seats = createAllMigrationsTestDb();
       seats.prepare("INSERT INTO rigs (id, name) VALUES ('rig-1', 'r')").run();
       seats.prepare("INSERT INTO nodes (id, rig_id, logical_id, cwd) VALUES ('node-1', 'rig-1', 'bob', ?)")
         .run(path.join(temporaryWorkspace, "beta", "src"));

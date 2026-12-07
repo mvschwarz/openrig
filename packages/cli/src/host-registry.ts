@@ -624,7 +624,7 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 // (target, url) keep the validator's non-empty rule; remove deletes ONLY the
 // registry entry (no credential files, no learned identity, no selection).
 // #3269: queue_delivery, queue_pull and queue_pull_as clear the same way; a
-// pull receiver edits its notes only; every rewrite keeps the pull receivers
+// pull receiver edits its hostId and notes; every rewrite keeps the pull receivers
 // (written after the transport entries).
 //
 // The daemon twin (packages/daemon/src/domain/hosts/hosts-registry-writer.ts)
@@ -636,13 +636,13 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly string[]> = {
   ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
   http: ["url", "notes", "queue_delivery", "headers_file"],
-  pull: ["notes"],
+  pull: ["hostId", "notes"],
   // A machine that dials in: its notes only; its credential changes by pairing again.
   reverse: ["notes"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }

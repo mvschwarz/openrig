@@ -6,15 +6,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { claudeAuthReaderEnv, claudeAuthStatusReader, type ClaudeAuthAnswer } from "../src/domain/provider/claude-auth-status-reader.js";
 import { ClaudeUsageWindows, latestClaudeWindowSamples, type ClaudeWindowSample } from "../src/domain/provider/claude-usage-windows.js";
 import { CodexUsageWindows } from "../src/domain/provider/codex-usage-windows.js";
 import type { UsageReadOutcome } from "../src/domain/provider/usage-windows.js";
 import { CLAUDE_AUTH, CLAUDE_LOGGED_OUT, makeFakeClaude } from "./helpers/fake-claude-usage.js";
 import { ACCOUNT_ANSWER, rateLimitsAnswer } from "./helpers/fake-codex-usage.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const NOW = "2026-10-12T12:00:00.000Z";
 const at = (minutes: number) => new Date(Date.parse(NOW) + minutes * 60_000).toISOString();
@@ -81,8 +79,7 @@ describe("Claude windows: the seats' status-line samples", () => {
   });
 
   it("reads each seat's latest provider-window sample per window from usage_samples", () => {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const insert = db.prepare(`INSERT INTO usage_samples (lane, seat_session, source, sampled_at, captured_at, window, window_used_percent, resets_at)
       VALUES (?, ?, 'claude_statusline_json', ?, ?, ?, ?, ?)`);
     insert.run("provider_window", "a@rig", at(-10), at(-10), "weekly", 30, at(2000));

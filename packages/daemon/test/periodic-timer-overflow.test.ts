@@ -2,9 +2,6 @@ import { expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -13,10 +10,11 @@ import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { PeriodicSnapshotScheduler } from "../src/domain/periodic-snapshot-scheduler.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 it("does not snapshot a monthly schedule immediately through native timer overflow", async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "monthly-snapshot-"));
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
   const snapshotRepo = new SnapshotRepository(db);
   const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus: new EventBus(db), snapshotRepo, checkpointStore: new CheckpointStore(db) });
@@ -41,7 +39,7 @@ it("does not snapshot a monthly schedule immediately through native timer overfl
 
 
 it("honors complete timer chunks, remainders, restart and ordinary cadence", async () => {
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
   const snapshotRepo = new SnapshotRepository(db);
   const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus: new EventBus(db), snapshotRepo, checkpointStore: new CheckpointStore(db) });
