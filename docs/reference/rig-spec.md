@@ -901,6 +901,10 @@ restores nothing, so only `--snapshot-id` resumes it, and that launch neither fo
 periodic carry. For such a seat the switch predicts what naming the selected snapshot resumes, and prints that
 `--snapshot-id` launch. When only the periodic carry would have resumed it, the switch saves the reference for the seat's
 next Claude start and says only that, with no launch. Otherwise it refuses and changes nothing. `rig provider precheck` gives the same answer.
+After `/clear` in a Claude Code seat in a pod, if the seat stops before an automatic snapshot saves its new conversation, a
+plain `rig launch <rig> <seat>` can resume the older conversation without warning. A newer manual snapshot made with
+`rig snapshot` does not override an older automatic one on a plain launch: to use a manual snapshot that recorded the new
+conversation, name it with `--snapshot-id <id>`.
 A materialized Claude Code seat that has never launched has no conversation to resume: the switch
 saves its reference for its first launch, in the same write that checks the seat still has no
 session, records who asked (`node.claude_token_ref_changed`), and prints `rig launch <rig> <seat>`.
@@ -1080,7 +1084,10 @@ the login a running session uses.
 
 **What it doesn't do.**
 - It doesn't sign in, or create or copy credentials. Signing in on another machine is tracked in #3628.
-- It doesn't assign seats added to the rig later: run the assignment again.
+- It doesn't assign Codex seats added to the rig later: run the assignment again. Since 0.7.31 a Claude seat added later
+  with `rig add`, `rig expand` or `rig grow` starts on the rig's assigned Claude account (if that account hasn't been
+  removed with `rig provider account remove`), unless the member names its own
+  `claude_token` or an absolute `CLAUDE_CONFIG_DIR`.
 - A Codex seat moves in place only on Linux and macOS.
 
 ### Restarting a Claude Code seat in place

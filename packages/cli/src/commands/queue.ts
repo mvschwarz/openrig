@@ -2870,7 +2870,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
 
   cmd
     .command("wait")
-    .description("Wait for new work addressed to this seat, print it, and exit (a background task's exit wakes its session)")
+    .description("Wait for new work addressed to this seat, print it, and exit (in Claude Code, a background wait's exit wakes the conversation)")
     .option("--seat <session>", "Seat whose new work to wait for (defaults to OPENRIG_SESSION_NAME)")
     .option("--since <cursor>", "The cursor an earlier wait printed: only rows that changed after it count as new")
     .option("--timeout <seconds>", "Stop after this many seconds and say nothing new arrived (default: wait until work arrives)")
@@ -2878,7 +2878,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .addHelpText("after", `
 New work is a pending row addressed to the seat. With no --since, work already waiting is printed at once.
 The wait only listens: it claims nothing. Claim what you take with rig queue claim <qitemId>.
-Run it again with the printed cursor (--since) to wait for the next work, so a row is never printed twice.
+Run it again with the printed cursor (--since) to wait for the next work, so a row is printed again only if it has changed since and is pending.
 An answer to a request you sent comes back the same way: block your own row on it (rig queue update <your row>
 --state blocked --blocked-on <request id>), and when the request closes your row is pending again and the wait prints it.
 Run as a background task, an open wait is a running command: Claude Desktop asks before quitting while one runs, and

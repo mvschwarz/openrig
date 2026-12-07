@@ -139,7 +139,7 @@ Keys:
   snapshots.periodic.*   enabled, interval_seconds, retention_keep
   queue.*                pickup_stall_threshold_minutes (S04 pickup-receipt stall threshold),
                          stuck_sweep_interval_seconds, stuck_sweep_unclaimed_age_minutes,
-                         stuck_sweep_max_rows_per_pass (S02 standing stuck sweep; 0 = unlimited),
+                         stuck_sweep_max_rows_per_pass (S02 standing stuck sweep; default 200, 0 = unlimited),
                          wake_retry_interval_seconds, wake_retry_cap, wake_unconfirmed_window_minutes,
                          wake_swap_grace_seconds (S01 wake-or-escalate ladder),
                          wake_human_rung (always | explicit-only — post agent-to-agent escalations to a person;
