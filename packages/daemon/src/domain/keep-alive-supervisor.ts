@@ -356,7 +356,13 @@ export class KeepAliveSupervisor {
     // runs on in its owner's tmux, and it would hold the seat back forever.
     const claimed = this.claimedSessions(seat.nodeId);
     const unsettled = (entries?: ReadonlyArray<{ sessionId: string }>) => !!entries?.some((entry) => !claimed.has(entry.sessionId));
-    if (unsettled(reconciled?.undetermined) || unsettled(reconciled?.unseen) || unsettled(reconciled?.errors)
+    // #888: an in-place relaunch keeps the seat's tmux session, so the seat's earlier rows (superseded, say) name the very
+    // terminal this session's agent was just proven to have exited in. The reconcile probes each session name once, so such a
+    // row reads present there, as this one does: it's that terminal's history, not another occupant, and doesn't hold the
+    // relaunch back. A row in any other session still does, and so does every recorded process still running and every error.
+    const undetermined = exitedToShell
+      ? reconciled?.undetermined?.filter((entry) => entry.sessionName !== current.session_name) : reconciled?.undetermined;
+    if (unsettled(undetermined) || unsettled(reconciled?.unseen) || unsettled(reconciled?.errors)
       || (!exitedToShell && !reconciled?.provenAbsent?.includes(current.id))) return;
 
     if (budget && budget.attempts >= this.attempts) {

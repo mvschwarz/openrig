@@ -1251,6 +1251,42 @@ describe("KeepAliveSupervisor (#2940)", () => {
       await supervisor(launch, paneShows(() => [shell])).runTickNow();
       expect(launch).not.toHaveBeenCalled();
     });
+
+    // An in-place relaunch keeps the seat's tmux session and pane: its earlier row is superseded and its successor runs under the
+    // same session name. When the successor's agent exits too, that earlier row reads present in the same terminal, which is
+    // that terminal's history, so the seat is relaunched again.
+    const inPlace = () => vi.fn(async (): Promise<NarrowLaunchResult> => {
+      for (const row of sessionRegistry.getSessionsForRig(rigId)) {
+        if (row.nodeId === nodeId && row.status === "running") sessionRegistry.updateStatus(row.id, "superseded");
+      }
+      const session = sessionRegistry.registerSession(nodeId, "dev-driver@r01");
+      sessionRegistry.updateStatus(session.id, "running");
+      sessionRegistry.updateStartupStatus(session.id, "ready");
+      sessionRegistry.updateBinding(nodeId, { attachmentType: "tmux", tmuxSession: "dev-driver@r01", tmuxPane: "%1" });
+      return { ok: true, launched: [{ nodeId, logicalId: "dev.driver", status: "resumed" } as never], alreadyRunning: [] };
+    });
+
+    it("is relaunched again when its successor's agent exits too, in the same terminal", async () => {
+      const launch = inPlace();
+      const keep = supervisor(launch, paneShows(() => [shell]));
+      await keep.runTickNow();
+      expect(launch).toHaveBeenCalledTimes(1);
+      // The successor's agent exits into the same shell. Past the first attempt's backoff, the next tick relaunches it again.
+      nowMs += BACKOFF;
+      await keep.runTickNow();
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(launch).toHaveBeenLastCalledWith(rigId, "dev.driver", { keepAlive: anyShouldContinue, keepPane: true, emptyShellPane: "%1" });
+    });
+
+    it("is still held back by an earlier row present in another tmux session", async () => {
+      const other = sessionRegistry.registerSession(nodeId, "dev-driver-old@r01");
+      sessionRegistry.updateStatus(other.id, "superseded");
+      db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", other.id);
+      probes.set("dev-driver-old@r01", "present");
+      const launch = relaunches();
+      await supervisor(launch, paneShows(() => [shell])).runTickNow();
+      expect(launch).not.toHaveBeenCalled();
+    });
   });
 });
 
