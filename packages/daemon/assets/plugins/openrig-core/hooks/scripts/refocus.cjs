@@ -727,7 +727,7 @@ function runsForThisSeatsProject(env = process.env) {
   });
   // Reserve the existing completion guard before emitting. Acquiring it only in
   // the stdout callback can leave a delivered revision pending when it is busy.
-  const finish = claimed ? openRefocusState(stateFile) : null;
+  const finish = claimed ? await openCoordinatedRefocusState(stateFile) : null;
   if (finish && !finish.exclusive) {
     process.stderr.write("refocus: completion state is busy; the refocus remains pending\n");
     return;
