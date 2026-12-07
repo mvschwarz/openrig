@@ -767,8 +767,8 @@ export const PLAIN_WORDING: Readonly<Record<string, { title: string; replaces: s
  *  bind, add seats, validate or inspect local files by path, the event log) and are offered only to an owner grant for now.
  *  A local caller (stdio, or HTTP with no auth configured) is the owner. Person tools act for the person a grant explicitly
  *  names (the team's questions to them): an external grant's person, or a token-file grant bound to one with
- *  `rig mcp token add --person`. No other caller, the owner included, has a person to act for. */
-export type McpAccessClass = "work" | "workspace" | "owner" | "person";
+ *  `rig mcp token add --person`. Grant-only tools require an explicitly enabled scoped object and action. */
+export type McpAccessClass = "work" | "workspace" | "owner" | "person" | "grant";
 
 /** An authenticated HTTP caller: the seat it acts as comes with it (the DaemonClient built for it); this is what it may
  *  reach. A session is in scope when it is the caller's seat or a seat of one of its rigs; an item, when its source or
@@ -798,6 +798,7 @@ const EXTERNAL_TOOLS: Readonly<Record<string, Readonly<Record<string, string>>>>
   team: { list: "rig_team" },
   artifact: { read: "rig_artifact_read" },
   question: { read: "rig_question_list", answer: "rig_question_answer" },
+  startup_proof: { submit: "rig_startup_proof_submit" },
 };
 
 export function toolForGrantOperation(object: string, action: string): string | undefined {
@@ -856,6 +857,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_queue_claim", routes: ["POST /api/queue/:qitemId/claim"], effect: "destructive", access: "work" },
   { tool: "rig_queue_update", routes: ["POST /api/queue/:qitemId/update"], effect: "destructive", access: "work" },
   { tool: "rig_environment_export", routes: ["GET /api/queue/:qitemId", "POST /api/environments/:bindingId/export"], effect: "additive", access: "work" },
+  { tool: "rig_startup_proof_submit", routes: ["POST /api/activity/hooks"], effect: "additive", access: "grant" },
   { tool: "rig_telemetry_events", routes: ["GET /api/telemetry/v1/events"], effect: "read", access: "owner" },
   { tool: "rig_whoami", routes: ["GET /api/whoami"], effect: "read", access: "work" },
   { tool: "rig_team", routes: ["GET /api/rigs/:rigId", "GET /api/rigs/:rigId/nodes", "GET /healthz", "GET /api/queue/hosted-members"], effect: "read", access: "work" },
@@ -1009,6 +1011,7 @@ function offeredTools(access: McpAccess | undefined): (tool: string) => boolean 
     const operation = operations.get(tool);
     if (access?.readOnly && operation?.effect !== "read") return false;
     if (external) return external.has(tool);
+    if (operation?.access === "grant") return false;
     if (operation?.access === "person") return Boolean(access?.person);
     if (!access || access.owner) return true;
     return operation?.access === "work" || (operation?.access === "workspace" && access.workspace);
@@ -1202,6 +1205,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   hostBindingsLoader?: () => HostBindingsFile;
   /** For an external grant that names a person: a client acting as that person, used only to record their answers. */
   personClient?: DaemonClient;
+  /** Submit proof for the primary seat of an authenticated HTTP grant. The seat is fixed by the HTTP handler. */
+  submitStartupProof?: (proof: { challengeId: string; answer: string }) => Promise<DaemonResponse>;
   /** rig mcp serve --wait-ceiling: the longest one rig_queue_wait call may wait, in seconds (default 45). For clients that
    *  allow longer tool calls, such as one with a raised tool timeout or one that honours progress notifications. */
   queueWaitCeilingSeconds?: number;
@@ -1381,7 +1386,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     const asField = z.string().optional().describe(`Which of this connection's seats this call acts as: the handle rig_join returned for it. Pass the same handle on every call in this conversation. Without it, the call acts as ${own ?? "no seat"}.`);
     const register = server.registerTool.bind(server) as unknown as (name: string, config: Record<string, unknown>, handler: (...args: unknown[]) => unknown) => unknown;
     (server as unknown as { registerTool: typeof register }).registerTool = (name, config, handler) => {
-      if (name === "rig_join") return register(name, config, handler);
+      if (name === "rig_join" || name === "rig_startup_proof_submit") return register(name, config, handler);
       const schema = config.inputSchema instanceof z.ZodObject ? config.inputSchema.extend({ as: asField }) : config.inputSchema;
       return register(name, { ...config, inputSchema: schema }, async (args: unknown, ctx: unknown) => {
         const { as, ...rest } = (args ?? {}) as Record<string, unknown>;
@@ -2628,6 +2633,23 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         // An external caller's updated item goes through the same projection as show and list.
         const view = externalView(scope);
         return mapResult(view && routed.status < 400 ? { ...routed, data: projectForExternal(routed.data, view) } : routed, undefined, { structured: true });
+      } catch (err) {
+        return caught(err);
+      }
+    },
+  );
+
+  const submitStartupProof = options.submitStartupProof;
+  if (submitStartupProof && offered("rig_startup_proof_submit")) server.registerTool(
+    "rig_startup_proof_submit",
+    {
+      description: "Submit the challenge ID and answer from this seat's startup text after reading it. Applies only to the seat named directly by your grant. Records orientation proof through the daemon's startup checks.",
+      inputSchema: z.object({ challengeId: z.string(), answer: z.string() }).strict(),
+      annotations: ADDITIVE,
+    },
+    async (proof) => {
+      try {
+        return mapResult(await submitStartupProof(proof), data => data.oriented !== "verified", { structured: true });
       } catch (err) {
         return caught(err);
       }
