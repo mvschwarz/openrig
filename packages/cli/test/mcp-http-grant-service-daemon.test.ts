@@ -1605,8 +1605,12 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     expect(parked.structured).not.toHaveProperty("parkWake");
     expect(repo.getById(own.qitemId)).toMatchObject({ state: "blocked", blockedOn: "external:release-notes" });
     const wake = repo.getParkWakeStatus(own.qitemId);
-    if (wakeAfterSeconds === undefined) expect(wake).toBeNull();
-    else {
+    if (wakeAfterSeconds === undefined) {
+      expect(wake).toBeNull();
+      for (const reply of [parked.text, JSON.stringify(parked.structured)]) {
+        expect(reply).not.toMatch(/--wake-after|--wake-watchdog|rig queue resolve/);
+      }
+    } else {
       expect(wake).toMatchObject({ kind: "timer" });
       expect(parked.text).not.toContain(wake!.ref);
     }

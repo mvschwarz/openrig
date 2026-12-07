@@ -2615,7 +2615,14 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const routed = target.remote && res.status < 400 ? { ...res, data: noteAdvisoriesForHost(res.data, target.name) } : res;
         // An external caller's updated item goes through the same projection as show and list.
         const view = externalView(scope);
-        return mapResult(view && routed.status < 400 ? { ...routed, data: projectForExternal(routed.data, view) } : routed, undefined, { structured: true });
+        if (!view || routed.status >= 400) return mapResult(routed, undefined, { structured: true });
+        const data = projectForExternal(routed.data, view);
+        const receipt = structured(data);
+        if (namedExternalGate && Array.isArray(receipt.advisories)) {
+          // The daemon's no-timer advisory names CLI commands. The MCP receipt already reports parkTimerRecorded.
+          receipt.advisories = receipt.advisories.filter((advisory: unknown) => structured(advisory).code !== "park_without_wake");
+        }
+        return mapResult({ ...routed, data }, undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }
