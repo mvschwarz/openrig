@@ -3717,7 +3717,8 @@ describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", 
   let sessions: SessionRegistry;
   afterEach(() => { db.close(); });
 
-  async function launchFresh(opts: { fenced: boolean; rows: () => Array<Record<string, unknown>> }) {
+  async function launchFresh(opts: { fenced: boolean; rows: () => Array<Record<string, unknown>>; token?: string;
+    onReady?: (sessionId: string) => void }) {
     db = createFullTestDb();
     sessions = new SessionRegistry(db);
     const rigs = new RigRepository(db);
@@ -3733,8 +3734,11 @@ describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", 
     const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: mockTmux(),
       readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
       sleep: async () => {}, listProcesses: async () => opts.rows() as never });
+    // A fresh Claude launch reports the conversation it named with --session-id.
+    const adapter = opts.token ? mockAdapter({ launchHarness: vi.fn(async () => ({ ok: true, resumeToken: opts.token, resumeType: "claude_id" })),
+      ...(opts.onReady ? { checkReady: vi.fn(async () => { opts.onReady!(session.id); return { ready: true }; }) } : {}) }) : mockAdapter();
     const result = await orchestrator.startNode({ rigId: node.rigId, nodeId: node.id, sessionId: session.id, binding: makeBinding(),
-      adapter: mockAdapter(), plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false });
+      adapter, plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false });
     expect(result.ok).toBe(true);
     const row = db.prepare("SELECT resume_launch_token, resume_launch_process FROM sessions WHERE id = ?").get(session.id) as Record<string, string | null>;
     return { fence: sessions.launchFence(node.id), row };
@@ -3758,6 +3762,55 @@ describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", 
     const { fence, row } = await launchFresh({ fenced: false, rows: freshClaude });
     expect(fence).toBeNull();
     expect(row.resume_launch_process).toBeNull();
+  });
+
+  // The foreground Claude names the launch's own --session-id: the launch records the process it started on that token,
+  // fenced or not, as a resume launch does, so a later /clear in that process can be told from a replacement.
+  const TOKEN = "00000000-0000-4000-8000-000000004242";
+  const namedClaude = () => [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "claude",
+    command: `/opt/bin/claude --session-id ${TOKEN}`, startedAt: FRESH }];
+  it.each([false, true])("fenced %s: a Claude naming the launch's --session-id is recorded with that token", async fenced => {
+    const { fence, row } = await launchFresh({ fenced, rows: namedClaude, token: TOKEN });
+    expect(JSON.parse(row.resume_launch_process!)).toEqual({ token: TOKEN, pid: 4242, startedAt: FRESH });
+    expect(row.resume_launch_token).toBeNull();
+    if (fenced) expect(fence).toMatchObject({ state: "required", process: { pid: 4242, startedAt: FRESH } });
+    else expect(fence).toBeNull();
+  });
+
+  it("a Claude naming another conversation is not recorded on an unfenced seat", async () => {
+    const { row } = await launchFresh({ fenced: false, rows: () => namedClaude().map(r => ({ ...r, command: "/opt/bin/claude --session-id 00000000-0000-4000-8000-000000000001" })), token: TOKEN });
+    expect(row.resume_launch_process).toBeNull();
+  });
+
+  // The launch is recorded right after it's sent; the pane can still show only its shell then. Readiness sees Claude, and
+  // the record is taken again with the launch's token: the fence's process (fenced) and the conversation.
+  it.each([false, true])("fenced %s: a Claude first seen at readiness is recorded with the launch's token", async fenced => {
+    let ready = false;
+    const { fence, row } = await launchFresh({ fenced, rows: () => ready ? namedClaude() : [], token: TOKEN, onReady: () => { ready = true; } });
+    expect(JSON.parse(row.resume_launch_process!)).toEqual({ token: TOKEN, pid: 4242, startedAt: FRESH });
+    expect(row.resume_launch_token).toBeNull();
+    if (fenced) expect(fence).toMatchObject({ state: "required", process: { pid: 4242, startedAt: FRESH } });
+    else expect(fence).toBeNull();
+  });
+
+  // A hook can store another conversation before readiness (here, as a /clear would): the record still names the token the
+  // launch gave its process, the one its argv names.
+  it("the record taken at readiness names the launch's token, not one a hook stored meanwhile", async () => {
+    let ready = false;
+    const { row } = await launchFresh({ fenced: false, rows: () => ready ? namedClaude() : [], token: TOKEN, onReady: (id) => {
+      sessions.updateResumeToken(id, "claude_id", "00000000-0000-4000-8000-000000000002", "hook");
+      ready = true;
+    } });
+    expect(JSON.parse(row.resume_launch_process!)).toEqual({ token: TOKEN, pid: 4242, startedAt: FRESH });
+  });
+
+  it("a launch recorded before readiness isn't observed again after it", async () => {
+    let ready = false;
+    let readsAfterReady = 0;
+    const { row } = await launchFresh({ fenced: false, rows: () => { if (ready) readsAfterReady++; return namedClaude(); }, token: TOKEN,
+      onReady: () => { ready = true; } });
+    expect(JSON.parse(row.resume_launch_process!)).toEqual({ token: TOKEN, pid: 4242, startedAt: FRESH });
+    expect(readsAfterReady).toBe(0);
   });
 });
 
