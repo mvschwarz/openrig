@@ -2070,6 +2070,10 @@ export class QueueRepository {
   private readonly activeWakeWindowSends = new Set<Promise<void>>();
   /** Set once the daemon starts stopping: no new window opens after that. */
   private wakeWindowsStopping = false;
+  /** The wakes kept for the next start once stopping began: those that would have opened a window then, and the members
+   *  of the windows the stop cancelled. A recovery pass leaves them, as it leaves an open window's members, so none goes
+   *  out while the daemon stops. The next start's recovery wakes them. */
+  private readonly wakeWindowsDeferred = new Set<string>();
 
   /** Whether this routine wake waits in its seat's wake window instead of going now. It joins a window already open for
    *  its seat, without extending it, when the seat's window is still set and the open one has room. Otherwise it opens one
@@ -2107,7 +2111,10 @@ export class QueueRepository {
     const activity = this.ownerActivity(seat);
     if (activity?.activity !== "idle-at-prompt" || activity.needsInput.count > 0) return false;
     // The daemon is stopping: no window opens, and the wake stays pending for the next start's recovery.
-    if (this.wakeWindowsStopping) return true;
+    if (this.wakeWindowsStopping) {
+      this.wakeWindowsDeferred.add(outboxId);
+      return true;
+    }
     const window: WakeWindow = { members: [outboxId] };
     this.wakeWindows.set(nodeId, window);
     this.liveWakeWindows.add(window);
@@ -2138,8 +2145,10 @@ export class QueueRepository {
     }
   }
 
-  /** Whether this wake intent waits in an open wake window: a recovery pass leaves it to the window's own send. */
+  /** Whether this wake intent waits in an open wake window, or was kept for the next start because the daemon is stopping:
+   *  a recovery pass leaves it to the window's own send or to that start. */
   private heldInWakeWindow(outboxId: string): boolean {
+    if (this.wakeWindowsDeferred.has(outboxId)) return true;
     for (const window of this.liveWakeWindows) if (window.members.includes(outboxId)) return true;
     return false;
   }
@@ -2152,10 +2161,14 @@ export class QueueRepository {
 
   /** The daemon is stopping: the open windows' timers are cancelled before the transport goes, so no window sends into a
    *  closing daemon, and no new window opens. Their members, and the wakes that would have opened one, stay `pending`,
-   *  and the next start's recovery wakes them like any pending wake. A window's send already under way is awaited. */
+   *  a recovery pass during the stop leaves them, and the next start's recovery wakes them like any pending wake. A
+   *  window's send already under way is awaited. */
   async stopWakeWindows(): Promise<void> {
     this.beginStoppingWakeWindows();
-    for (const window of this.liveWakeWindows) if (window.timer) clearTimeout(window.timer);
+    for (const window of this.liveWakeWindows) {
+      if (window.timer) clearTimeout(window.timer);
+      for (const member of window.members) this.wakeWindowsDeferred.add(member);
+    }
     this.liveWakeWindows.clear();
     this.wakeWindows.clear();
     await Promise.all([...this.activeWakeWindowSends]);

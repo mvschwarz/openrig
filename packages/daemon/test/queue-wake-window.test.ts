@@ -419,6 +419,21 @@ describe("a seat's queue wake window", () => {
     expect(restarted.getById(a)!.lastNudgeResult).toBe("verified");
   });
 
+  it("after the windows stop, a recovery pass during the stop leaves a cancelled window's rows for the next start", async () => {
+    windowSeconds(3);
+    const a = await row("a");
+    await repo.stopWakeWindows();
+    // A drain that doesn't watch the stop, like the one a rig delivery drain starts.
+    await repo.drainPendingWakeIntents({ eligible: (entry) => entry.deliveryState === "pending" });
+    await settle();
+    expect(sends).toEqual([]);
+    expect(wakeOf(a).state).toBe("pending");
+    const restarted = build();
+    await restarted.drainPendingWakeIntents();
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`]]);
+    expect(restarted.getById(a)!.lastNudgeResult).toBe("verified");
+  });
+
   it("a daemon stopping waits for a window's send already in flight before it returns", async () => {
     windowSeconds(3);
     let finish!: () => void;
@@ -455,6 +470,22 @@ describe("a seat's queue wake window", () => {
     repo.beginStoppingWakeWindows();
     const a = await row("a");
     await advance(3000);
+    expect(sends).toEqual([]);
+    expect(wakeOf(a).state).toBe("pending");
+    await repo.stopWakeWindows();
+    const restarted = build();
+    await restarted.drainPendingWakeIntents();
+    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`]]);
+    expect(restarted.getById(a)!.lastNudgeResult).toBe("verified");
+  });
+
+  it("once shutdown has begun, a recovery pass leaves a row kept for the next start: it isn't woken during the stop", async () => {
+    windowSeconds(3);
+    repo.beginStoppingWakeWindows();
+    const a = await row("a");
+    // A drain that doesn't watch the stop, like the one a rig delivery drain starts.
+    await repo.drainPendingWakeIntents({ eligible: (entry) => entry.deliveryState === "pending" });
+    await settle();
     expect(sends).toEqual([]);
     expect(wakeOf(a).state).toBe("pending");
     await repo.stopWakeWindows();
