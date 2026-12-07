@@ -315,7 +315,10 @@ export interface SeatMoveMember {
   check?: string;
   action:
     | { kind: "move"; wake: "pending_wake" | "reconcile_note" | "none" | "blocker_follows" | "repeating_wait_follows" | "rearm_one_shot" | "one_shot_used" | "one_shot_uncertain";
-        deadline?: string; retireOccurrences?: string[] }
+        deadline?: string; retireOccurrences?: string[];
+        /** A re-armed one-shot: a digest of the timer's stored spec, so an edit after the preview (its reminder text, say) is
+         *  a change. A plan or manifest from before this has none. */
+        specDigest?: string }
     | { kind: "skip"; reason: string };
 }
 
@@ -327,6 +330,10 @@ export interface SeatMoveNotice {
   /** That row was erased since; it isn't made again. */
   erased?: boolean;
 }
+
+/** #4479 round 3: the source's queue addresses that another seat (archived, or an earlier one that ran) also derives,
+ *  each with those seats; rows there are taken only when their claim generation is the source node's. */
+export interface SeatMoveSharedAddresses { nodeId: string; addresses: Array<{ address: string; with: string[] }> }
 
 /** #4420: what a seat move did to one member. */
 export interface SeatMoveOutcome {
@@ -359,7 +366,11 @@ export function seatMoveMemberChange(planned: SeatMoveMember, now: SeatMoveMembe
     || (now.wake?.deliveryStatus ?? null) !== (planned.wake?.deliveryStatus ?? null) || (now.wake?.live ?? null) !== (planned.wake?.live ?? null)) {
     return "wake changed";
   }
-  if (canonicalJson(now.action) !== canonicalJson(planned.action)) return "planned action changed";
+  // A plan or accepted manifest from before the action carried the timer's spec digest has none: compared as it was, so
+  // its retry still works; the spec isn't checked for it.
+  const nowAction = now.action.kind === "move" && planned.action.kind === "move" && planned.action.specDigest === undefined
+    ? (({ specDigest: _omit, ...rest }) => rest)(now.action) : now.action;
+  if (canonicalJson(nowAction) !== canonicalJson(planned.action)) return "planned action changed";
   return null;
 }
 
@@ -439,13 +450,15 @@ function sameValue(a: unknown, b: unknown, seen = new Map<object, object>()): bo
     && keys.every((key) => sameValue((a as Record<PropertyKey, unknown>)[key], (b as Record<PropertyKey, unknown>)[key], seen));
 }
 
-/** Sets `key` of `map` to the string `value`, as a plain string with no tag (a `!!null` tag would read it as null). A
- *  scalar it replaces gives the new one its anchor, so an alias of it stays resolved. */
+/** Sets `key` of `map` to the string `value`, as a plain string with no tag or anchor (a `!!null` tag would read it as
+ *  null). An alias of the node it replaces gets a copy of that node's value instead, so whatever read the old value
+ *  through an alias reads the same. */
 function setString(doc: Document, map: Document | YAMLMap, key: string, value: string): void {
   const old = map.get(key, true);
-  const node = doc.createNode(value);
-  if (isScalar(old) && old.anchor) node.anchor = old.anchor;
-  map.set(key, node);
+  if (isNode(old) && old.anchor) {
+    visit(doc, { Alias(_key, alias) { return alias.resolve(doc) === old ? withoutAnchors(old.clone() as YamlNode) : undefined; } });
+  }
+  map.set(key, doc.createNode(value));
 }
 
 /** A park timer's reminder text where the periodic-reminder policy reads it: the top-level message, else
@@ -457,11 +470,31 @@ function reminderMessageOf(specYaml: string): unknown {
 }
 
 /** A park timer's spec with its top-level message, which the policy reads before `context.message`, set to `message`.
- *  The rest, `context` with any YAML alias or anchor, stays as written, and an anchor on the old message stays. */
+ *  The rest, `context` with any YAML alias or anchor, stays as written; an alias of the old message keeps its value. */
 function withReminderMessage(specYaml: string, message: string): string {
   const doc = parseDocument(specYaml);
   setString(doc, doc, "message", message);
   return String(doc);
+}
+
+/** The spec of a shared one-shot left at the source, its reminder set to `message`, or null when the rewrite would change
+ *  anything else (#4479 round 3, case 2). As for the destination (sameReminderApartFromTarget): it parses and passes the
+ *  reminder policy's spec check, the watchdog still reads the same target (the spec's own, else the job's), it reads
+ *  `message` as the reminder, and every other value is the same, of the same type. */
+function renamedReminderSpec(specYaml: string, message: string, targetSession: string): string | null {
+  try {
+    const next = withReminderMessage(specYaml, message);
+    const job = { policy: "periodic-reminder", targetSession };
+    const parsed = parseWatchdogSpec(next);
+    if (periodicReminderSpecProblem(parsed)) return null;
+    if (watchdogJobTarget(job, parsed.target).session !== watchdogJobTarget(job, parseWatchdogSpec(specYaml).target).session) return null;
+    if (reminderMessageOf(next) !== message) return null;
+    const { message: _old, ...before } = (parseYaml(specYaml) ?? {}) as Record<string, unknown>;
+    const { message: _new, ...after } = (parseYaml(next) ?? {}) as Record<string, unknown>;
+    return sameValue(before, after) ? next : null;
+  } catch {
+    return null;
+  }
 }
 
 type QueueNote = { actorSession: string; ts: string; transitionNote: string };
@@ -8492,9 +8525,14 @@ export class QueueRepository {
    * timer is re-armed for the destination with the same deadline; a delivered one stays used; a held one (fired, retained)
    * or an attached watchdog job makes the move skip the row, with the reason.
    */
-  planSeatMove(sourceSession: string, sourceAddresses?: readonly string[]): { members: SeatMoveMember[]; omitted: Array<{ qitemId: string; state: string; reason: string }> } {
+  planSeatMove(sourceSession: string, sourceAddresses?: readonly string[], shared?: SeatMoveSharedAddresses):
+    { members: SeatMoveMember[]; omitted: Array<{ qitemId: string; state: string; reason: string }> } {
     const addresses = sourceAddresses ? [...sourceAddresses] : this.sessionAddressesOf(sourceSession);
-    const selected = this.listOpenObligations(sourceSession, -1, addresses);
+    const open = this.listOpenObligations(sourceSession, -1, addresses);
+    // #4479 round 3: an address another seat (archived or earlier) also derives doesn't show whose a row is. A row there is
+    // the source's only when its claim generation is the source node's; any other is left out, with the reason.
+    const unproven = new Set(shared ? open.filter((row) => this.sharedAddressUnproven(row.qitemId, shared) !== null).map((row) => row.qitemId) : []);
+    const selected = open.filter((row) => !unproven.has(row.qitemId));
     const selectedIds = new Set(selected.map((row) => row.qitemId));
     const slots = addresses.map(() => "?").join(",");
     const omitted = (this.db.prepare(
@@ -8505,7 +8543,8 @@ export class QueueRepository {
       .map((row) => ({
         qitemId: row.qitem_id,
         state: row.state,
-        reason: this.isFenced(row.qitem_id) ? "transfer_fenced"
+        reason: unproven.has(row.qitem_id) ? this.sharedAddressUnproven(row.qitem_id, shared!)!
+          : this.isFenced(row.qitem_id) ? "transfer_fenced"
           : isRosterReadyNotice(row) ? "roster_ready_notice" : "own_prompt_escalation",
       }));
     const members = selected.map((row) => this.seatMoveMemberFacts(row.qitemId)).filter((m): m is SeatMoveMember => m !== null);
@@ -8577,9 +8616,14 @@ export class QueueRepository {
       if (rearmedSpec(job.specYaml, SEAT_MOVE_PROBE_SESSION) === null) {
         return { ...base, wake, action: { kind: "skip", reason: `its wake ${job.jobId} can't be set again for another seat without changing its spec; move the row with rig queue fallback and park it again there` } };
       }
+      // Other rows still wait on the timer at the source: its reminder, renamed for them, must change nothing else.
+      if (this.sharedReminderRename(job, qitemId) === null) {
+        return { ...base, wake, action: { kind: "skip", reason: `its wake ${job.jobId} also wakes rows that stay here, and naming them in its reminder would change what else the timer reads; move the row with rig queue fallback and park it again there` } };
+      }
       const shared = this.wakeRepo.findBlockedQitemsByWatchdog(job.jobId, true).some((r) => r.qitemId !== qitemId);
       return { ...base, wake, action: { kind: "move", wake: "rearm_one_shot", deadline,
-        ...(failed.length > 0 && !shared ? { retireOccurrences: failed.map((o) => o.outbox_id) } : {}) } };
+        ...(failed.length > 0 && !shared ? { retireOccurrences: failed.map((o) => o.outbox_id) } : {}),
+        specDigest: createHash("sha256").update(job.specYaml).digest("hex").slice(0, 32) } };
     }
     // A fired one-shot whose delivery isn't known to have reached the seat is reported as uncertain; nothing replaces it.
     if (status.phase === "fired") {
@@ -8612,6 +8656,8 @@ export class QueueRepository {
     members: SeatMoveMember[];
     /** Any accepted member that changed since the accept moves nothing at all. */
     strict?: boolean;
+    /** The source's derived address when another seat also derives it (seat-move-work.ts SeatMoveSeatView). */
+    shared?: SeatMoveSharedAddresses;
   }): { outcomes: SeatMoveOutcome[]; notice?: SeatMoveNotice } | { refused: Array<{ qitemId: string; change: string }> } {
     const ts = new Date().toISOString();
     const sourceAddresses = new Set(input.sourceAddresses ?? this.sessionAddressesOf(input.sourceSession));
@@ -8627,7 +8673,7 @@ export class QueueRepository {
         // The whole batch is checked before its first write: a strict move is all of the accepted rows or none.
         // Every accepted member counts, the ones the plan skips included: strict means the previewed plan still holds.
         const refused = input.members.filter((m) => !recorded.get(input.moveId, m.qitemId))
-          .flatMap((m) => { const change = this.seatMoveEligibilityChange(m, sourceAddresses, selectable); return change ? [{ qitemId: m.qitemId, change }] : []; });
+          .flatMap((m) => { const change = this.seatMoveEligibilityChange(m, sourceAddresses, selectable, input.shared); return change ? [{ qitemId: m.qitemId, change }] : []; });
         if (refused.length > 0) return { refused };
       }
       const outcomes: SeatMoveOutcome[] = [];
@@ -8718,7 +8764,7 @@ export class QueueRepository {
   }
 
   private moveOneSeatMember(
-    input: { moveId: string; sourceSession: string; destinationSession: string; reason: string },
+    input: { moveId: string; sourceSession: string; destinationSession: string; reason: string; shared?: SeatMoveSharedAddresses },
     member: SeatMoveMember,
     sourceAddresses: Set<string>,
     selectable: Set<string>,
@@ -8728,7 +8774,7 @@ export class QueueRepository {
   ): SeatMoveOutcome {
     const skipped = (reason: string): SeatMoveOutcome => ({ qitemId: member.qitemId, outcome: "skipped", reason });
     if (member.action.kind === "skip") return skipped(member.action.reason);
-    const change = this.seatMoveEligibilityChange(member, sourceAddresses, selectable);
+    const change = this.seatMoveEligibilityChange(member, sourceAddresses, selectable, input.shared);
     if (change) return skipped(`changed since the move was accepted: ${change}`);
     const now = this.seatMoveMemberFacts(member.qitemId)!;
     if (now.action.kind === "skip") return skipped(now.action.reason);
@@ -8742,6 +8788,11 @@ export class QueueRepository {
     const rearmSpec = priorJob ? rearmedSpec(priorJob.specYaml, input.destinationSession) : null;
     if (priorJob && rearmSpec === null) {
       return skipped(`its wake ${priorJob.jobId} can't be set again for ${input.destinationSession} without changing its spec; the row stays here`);
+    }
+    // And for the timer left at the source for other rows, before anything is written.
+    const sourceSpec = priorJob ? this.sharedReminderRename(priorJob, member.qitemId) : undefined;
+    if (priorJob && sourceSpec === null) {
+      return skipped(`its wake ${priorJob.jobId} also wakes rows that stay here, and naming them in its reminder would change what else the timer reads; the row stays here`);
     }
     let core: ReturnType<QueueRepository["fallbackInTransaction"]>;
     try {
@@ -8783,33 +8834,51 @@ export class QueueRepository {
       outcome.wake = "one_shot_rearmed";
       outcome.rearmedJobId = job.jobId;
       outcome.replacedJobId = priorJob.jobId;
-      this.renameSharedParkReminder(jobs, priorJob.jobId, member.qitemId);
+      if (sourceSpec) jobs.updateSchedule(priorJob.jobId, sourceSpec, priorJob.intervalSeconds, priorJob.lastEvaluationAt);
     }
     return outcome;
   }
 
   /** A one-shot that other blocked rows still wait on stays at the source for them. Its default reminder named the
-   *  moved row, so it now names the rows it still wakes. A reminder's own text is the caller's, and stays. */
-  private renameSharedParkReminder(jobs: WatchdogJobsRepository, jobId: string, movedQitemId: string): void {
-    const job = jobs.getById(jobId);
-    if (!job || job.state !== "active") return;
-    if (reminderMessageOf(job.specYaml) !== defaultParkWakeMessage(movedQitemId)) return;
-    const remaining = this.wakeRepo.findBlockedQitemsByWatchdog(jobId, true).map((r) => r.qitemId).filter((id) => id !== movedQitemId);
-    if (remaining.length === 0) return;
+   *  moved row, so it is to name the rows it still wakes: the spec for that, or undefined when nothing changes (a
+   *  reminder's own text is the caller's, and stays; no other row waits; the job ended), or null when the rewrite would
+   *  change anything else (renamedReminderSpec), and the row then doesn't move. */
+  private sharedReminderRename(job: NonNullable<ReturnType<WatchdogJobsRepository["getById"]>>, movedQitemId: string): string | null | undefined {
+    if (job.state !== "active" || reminderMessageOf(job.specYaml) !== defaultParkWakeMessage(movedQitemId)) return undefined;
+    const remaining = this.wakeRepo.findBlockedQitemsByWatchdog(job.jobId, true).map((r) => r.qitemId).filter((id) => id !== movedQitemId);
+    if (remaining.length === 0) return undefined;
     const message = remaining.length === 1 ? defaultParkWakeMessage(remaining[0]!)
       : `Wake timer fired for parked qitems ${remaining.join(", ")}. Resume each row's recorded continuation and update it.`;
-    jobs.updateSchedule(jobId, withReminderMessage(job.specYaml, message), job.intervalSeconds, job.lastEvaluationAt);
+    return renamedReminderSpec(job.specYaml, message, job.targetSession);
   }
 
   /** Why an accepted member can't move now, or null: it is gone or closed, it is no longer addressed to the source, it is
    *  fenced by a queue transfer, or a fact the move depends on changed (seatMoveMemberChange). */
-  private seatMoveEligibilityChange(member: SeatMoveMember, sourceAddresses: Set<string>, selectable: Set<string>): string | null {
+  private seatMoveEligibilityChange(member: SeatMoveMember, sourceAddresses: Set<string>, selectable: Set<string>,
+    shared?: SeatMoveSharedAddresses): string | null {
     const now = this.seatMoveMemberFacts(member.qitemId);
     if (!now) return "the row is gone or no longer open";
     if (!sourceAddresses.has(now.destinationSession)) return `the row is now addressed to ${now.destinationSession}, not the source`;
+    // The write point holds the same gate as the planner, read now: a member accepted before (an older selection, or a
+    // claim that changed since) is never moved from an address another seat also derives unless its claim is the source's.
+    const unproven = shared ? this.sharedAddressUnproven(member.qitemId, shared) : null;
+    if (unproven) return unproven;
     if (this.isFenced(member.qitemId)) return "the row is fenced by a queue transfer";
     if (!selectable.has(member.qitemId)) return "the row is no longer one of the source's open obligations";
     return seatMoveMemberChange(member, now);
+  }
+
+  /** #4479 round 3: why a row can't be taken from an address another seat (archived or earlier) also derives, or null:
+   *  it isn't addressed to one of those, or its claim generation is the source node's (occupant_tenures), read now. */
+  private sharedAddressUnproven(qitemId: string, shared: SeatMoveSharedAddresses): string | null {
+    const row = this.db.prepare(`SELECT destination_session${this.hasClaimedGenColumn ? ", claimed_by_generation_uuid" : ""} FROM queue_items WHERE qitem_id = ?`)
+      .get(qitemId) as { destination_session: string; claimed_by_generation_uuid?: string | null } | undefined;
+    const entry = row ? shared.addresses.find((a) => a.address === row.destination_session) : undefined;
+    if (!row || !entry) return null;
+    const claimNode = row.claimed_by_generation_uuid ? (this.db.prepare("SELECT node_id FROM occupant_tenures WHERE generation_uuid = ?")
+      .get(row.claimed_by_generation_uuid) as { node_id: string } | undefined)?.node_id : undefined;
+    if (claimNode === shared.nodeId) return null;
+    return `addressed to ${entry.address}, which ${entry.with.join(", ")} also derives; it can't be shown to be this seat's. Once its owner is known, move it by id with rig queue fallback`;
   }
 
   private getByIdOrThrow(qitemId: string): QueueItem {

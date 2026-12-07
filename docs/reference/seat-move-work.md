@@ -16,8 +16,11 @@ as a destination it takes the moved rows and any re-armed timer under that addre
 ## What moves
 
 The source's open obligations move: pending, in-progress and blocked rows addressed to it. Rows it sent elsewhere and
-closed rows stay. Three kinds of open row are left out and listed: a row fenced by a queue transfer, OpenRig's
-roster-ready notice, and an unheld wake escalation about the seat's own prompt.
+closed rows stay. Four kinds of open row are left out and listed: a row fenced by a queue transfer, OpenRig's
+roster-ready notice, an unheld wake escalation about the seat's own prompt, and a row at any of the source's addresses
+(its derived address or a physical name it runs under) that an archived seat, or an earlier seat that ran, also
+derives, unless the row's claim identifies the selected source seat. The last is checked again when each row is
+written, so a retry never takes one either.
 
 Each row moves through the same writer as `rig queue fallback`. It keeps its id, state, claim, blocker, continuation and
 history, and the move is one added transition (`fallback-routed: <source> → <destination> (move <id>: <reason>)`). Past
@@ -77,7 +80,9 @@ erase removes it with the row.
 - Once every accepted row has its result, a retry with the move id reads the recorded result by the seats the move
   recorded, also when a seat's name no longer resolves (its rig was archived or removed, or the name now matches
   more than one seat), if the retry names that seat as the move did. A name that now resolves to another seat is
-  refused. While a row is unfinished, both seats must resolve.
+  refused. While a row is unfinished, both seats must resolve. This needs a move recorded with both seats' views and
+  the names it was asked with; a move recorded by an earlier draft of this command didn't save them, and its retry
+  still needs both seats to resolve.
 
 Each row's result is moved or skipped, with the reason. A plan is bound to both seats: a plan made for other seats is
 refused. Each plan row must have every field a dry run gives, of its type. Each row in a dry run's JSON also carries a
@@ -89,7 +94,8 @@ and of the plan, so erasing a row leaves no copy of its content there.
 
 Limits in this version: watchdog jobs don't move. A pending row's wake, and the wake of the row that lists the moved
 in-progress rows, are staged in the same commit as the move and delivered after it. If the daemon stops between the
-two, the next start delivers a wake the move saved for later delivery. A wake that wasn't saved (the destination's
-held-message quota was full, or staging it failed) isn't restored at the next start: the moved rows stay at the
-destination and need checking there. The move's result reports each moved pending row's wake as staged or not
-retained.
+two, the next start tries again a wake the move saved for later delivery. Trying isn't delivering: a wake the
+destination's typing guard holds stays held, and a retry that finds no receiver can stay unconfirmed. A wake that
+wasn't saved (the destination's held-message quota was full, or staging it failed) isn't restored at the next start:
+the moved rows stay at the destination and need checking there. The move's result reports each moved pending row's
+wake as staged or not retained.

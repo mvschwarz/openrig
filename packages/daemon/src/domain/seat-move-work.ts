@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { canonicalJson, seatMoveMemberChange, type QueueRepository, type SeatMoveMember, type SeatMoveNotice, type SeatMoveOutcome } from "./queue-repository.js";
-import { hasOtherSeatHistory, SessionAddressConflict } from "./session-registry.js";
+import { hasOtherSeatHistory, isStoppedSeatPredecessor, SessionAddressConflict } from "./session-registry.js";
 
 // #4420: `rig seat move-work <source> --to <destination>` moves a seat's open queue rows to a differently named seat on
 // this daemon. Both seats are named and resolved to their nodes; the source isn't stopped and its address isn't
@@ -45,7 +45,10 @@ export type SeatMoveResult =
 /** A move of a seat to itself: a no-op that lists nothing and records nothing. */
 export interface SeatMoveNothingToMove { message: string }
 
-export interface SeatMoveSeatView { nodeId: string; session: string; addresses: string[] }
+/** `sharedAddresses`: the source's addresses (its derived address, or its physical name) that another seat, an archived
+ *  or earlier one (`with`), also derives, so rows addressed to them are taken only when their claim shows they are this
+ *  seat's (queue-repository planSeatMove and the member writer). */
+export interface SeatMoveSeatView { nodeId: string; session: string; addresses: string[]; sharedAddresses?: Array<{ address: string; with: string[] }> }
 
 /** A dry run's plan, as an apply takes it back: bound to both seats by node id. */
 export interface SeatMovePlan { sourceNodeId: string; destinationNodeId: string; members: SeatMoveMember[] }
@@ -84,7 +87,7 @@ export class SeatMoveWorkService {
       return { ok: true, dryRun: true, source: source.view, destination: destination.view, members: [], omitted: [], nothingToMove: sameSeat };
     }
     if (request.dryRun) {
-      const plan = this.deps.queueRepo.planSeatMove(source.view.session, source.view.addresses);
+      const plan = this.deps.queueRepo.planSeatMove(source.view.session, source.view.addresses, sharedOf(source.view));
       return { ok: true, dryRun: true, source: source.view, destination: destination.view,
         members: plan.members.map((m) => ({ ...m, check: memberCheck(m as unknown as Record<string, unknown>) })), omitted: plan.omitted };
     }
@@ -101,6 +104,12 @@ export class SeatMoveWorkService {
     if (!prior && request.plan && !request.plan.members.every(matchesCheck)) {
       return { ok: false, code: "invalid_plan", message: "every plan member must be unchanged from its dry run, with its check; make a new dry run" };
     }
+    // A dry run from before plans carried a re-armed timer's spec digest can't show the reminder is still the one
+    // previewed, so a first apply refuses it (#4479 round 3, case 3). A retry of a move already accepted with such a plan
+    // keeps comparing as it did when it was accepted.
+    if (!prior && request.plan && request.plan.members.some((m) => m.action.kind === "move" && m.action.wake === "rearm_one_shot" && m.action.specDigest === undefined)) {
+      return { ok: false, code: "invalid_plan", message: "the plan is from a dry run that didn't record the timers it re-arms; make a new dry run" };
+    }
     if (prior && !sameRequest(prior.request_json, source.view.nodeId, destination.view.nodeId, request)) {
       return { ok: false, code: "move_id_reused", message: `move ${request.moveId} was accepted for a different request; use a new move id` };
     }
@@ -111,8 +120,10 @@ export class SeatMoveWorkService {
     }
     if (prior) {
       const accepted = JSON.parse(prior.manifest_json) as AcceptedManifest;
+      // Members a move recorded before may carry other fields; the retry reads the move's facts only.
       const moved = this.deps.queueRepo.moveSeatWorkMembers({ moveId: request.moveId, sourceSession: source.view.session, sourceAddresses: source.view.addresses,
-        destinationSession: destination.view.session, reason: request.reason, members: accepted.members, strict: Boolean(request.strict) });
+        destinationSession: destination.view.session, reason: request.reason, members: accepted.members.map(asRecorded) as SeatMoveMember[], strict: Boolean(request.strict),
+        shared: sharedOf(source.view) });
       if ("refused" in moved) {
         return { ok: false, code: "plan_changed", message: `${moved.refused.length} accepted row(s) changed before they moved; nothing was moved`, drift: moved.refused };
       }
@@ -120,7 +131,7 @@ export class SeatMoveWorkService {
         ...moved, drift: accepted.drift, notIncluded: accepted.notIncluded, omitted: accepted.omitted };
     }
 
-    const current = this.deps.queueRepo.planSeatMove(source.view.session, source.view.addresses);
+    const current = this.deps.queueRepo.planSeatMove(source.view.session, source.view.addresses, sharedOf(source.view));
     let members = current.members;
     let drift: SeatMoveDrift[] = [];
     let notIncluded: string[] = [];
@@ -153,7 +164,8 @@ export class SeatMoveWorkService {
         sourceRef: request.source, destinationRef: request.destination }),
       request.actor, new Date().toISOString());
     const moved = this.deps.queueRepo.moveSeatWorkMembers({ moveId: request.moveId, sourceSession: source.view.session, sourceAddresses: source.view.addresses,
-      destinationSession: destination.view.session, reason: request.reason, members: members.map(recordable), strict: Boolean(request.strict) });
+      destinationSession: destination.view.session, reason: request.reason, members: members.map(recordable), strict: Boolean(request.strict),
+      shared: sharedOf(source.view) });
     if ("refused" in moved) {
       return { ok: false, code: "plan_changed", message: `${moved.refused.length} accepted row(s) changed before they moved; nothing was moved`, drift: moved.refused };
     }
@@ -185,7 +197,12 @@ export class SeatMoveWorkService {
     if (side === "destination" && !session.includes("@")) session = logical;
     // Both of the seat's own addresses are its alone, and the registry expands a name only to the same seat.
     const addresses = [...new Set([...this.deps.queueRepo.sessionAddressesOf(session), logical])];
-    return { ok: true, view: { nodeId, session, addresses } };
+    // An archived or earlier seat that derives one of the source's addresses (its derived address, or a physical name the
+    // source runs under; a seat that saved only its physical name, so the checks above don't see it) may own rows
+    // addressed to it: the source's move takes those only by their claim.
+    const shared = side === "source" ? addresses.map((address) => ({ address, with: otherSeatsDeriving(this.deps.db, address, nodeId, resolved.seat) }))
+      .filter((entry) => entry.with.length > 0) : [];
+    return { ok: true, view: { nodeId, session, addresses, ...(shared.length > 0 ? { sharedAddresses: shared } : {}) } };
   }
 
   /** A retry of a move whose every accepted row has its outcome recorded, answered from the records by the node ids the
@@ -233,6 +250,23 @@ export class SeatMoveWorkService {
   }
 }
 
+/** The other seats that derive `address` and may own rows addressed to it: a node of an archived rig, or one that has
+ *  started (any saved session). A node that never started in an active rig had nothing run under the address, and the
+ *  selected seat's own earlier generation (same rig name and logical id, archived or stopped) is its own history, as the
+ *  registry reads it. */
+function otherSeatsDeriving(db: Database.Database, address: string, nodeId: string, seat: { rigName: string; logicalId: string }): string[] {
+  const rows = db.prepare(`SELECT n.logical_id AS logicalId, r.name AS rigName, r.archived_at AS archivedAt,
+      (SELECT status FROM sessions WHERE node_id = n.id ORDER BY id DESC LIMIT 1) AS latestStatus,
+      EXISTS (SELECT 1 FROM sessions WHERE node_id = n.id) AS started
+    FROM nodes n JOIN rigs r ON r.id = n.rig_id
+    WHERE n.id <> ? AND replace(n.logical_id, '.', '-') || '@' || r.name = ?`)
+    .all(nodeId, address) as Array<{ logicalId: string; rigName: string; archivedAt: string | null; latestStatus: string | null; started: number }>;
+  return rows.filter((row) => (row.archivedAt !== null || row.started === 1) && !isStoppedSeatPredecessor(row, seat))
+    .map((row) => `${row.logicalId}@${row.rigName}${row.archivedAt !== null ? " (archived rig)" : ""}`);
+}
+
+const sharedOf = (view: SeatMoveSeatView) => view.sharedAddresses ? { nodeId: view.nodeId, addresses: view.sharedAddresses } : undefined;
+
 /** The accepted member list and what the move reported with it. The seats' views are absent from a move accepted before
  *  they were kept. */
 interface AcceptedManifest {
@@ -257,11 +291,13 @@ function requestRecordOf(sourceNodeId: string, destinationNodeId: string, reques
 }
 
 /** Whether a recorded request is this one. A request recorded before reasons and plans were kept as digests kept its
- *  plan as written and lost its reason in migration 213, so it is compared without the reason. */
+ *  plan as written and lost its reason in migration 213, so it is compared without the reason, and both plans are read
+ *  through the same fields (asRecorded): an older plan's other fields don't make the same retry another request. */
 function sameRequest(stored: string, sourceNodeId: string, destinationNodeId: string, request: SeatMoveRequest): boolean {
   const prior = JSON.parse(stored) as Record<string, unknown>;
   if ("reasonDigest" in prior) return stored === requestRecordOf(sourceNodeId, destinationNodeId, request);
-  return canonicalJson(prior) === canonicalJson({ sourceNodeId, destinationNodeId, strict: Boolean(request.strict),
+  const priorPlan = Array.isArray(prior.plan) ? prior.plan.map(asRecorded) : prior.plan;
+  return canonicalJson({ ...prior, plan: priorPlan }) === canonicalJson({ sourceNodeId, destinationNodeId, strict: Boolean(request.strict),
     plan: request.plan ? request.plan.members.map(recordable) : null });
 }
 
@@ -274,7 +310,15 @@ function recordable(member: SeatMoveMember): SeatMoveMember {
     wake: wake && { kind: wake.kind, ref: wake.ref, phase: wake.phase, live: wake.live, deliveryStatus: wake.deliveryStatus },
     action: action.kind === "skip" ? { kind: "skip", reason: action.reason }
       : { kind: "move", wake: action.wake, ...(action.deadline !== undefined ? { deadline: action.deadline } : {}),
-        ...(action.retireOccurrences !== undefined ? { retireOccurrences: action.retireOccurrences } : {}) } };
+        ...(action.retireOccurrences !== undefined ? { retireOccurrences: action.retireOccurrences } : {}),
+        ...(action.specDigest !== undefined ? { specDigest: action.specDigest } : {}) } };
+}
+
+/** A member a move recorded, read back as the move records members now: a record written before (by the public draft)
+ *  may carry other fields a plan gave, which aren't the move's facts. A value that isn't a member is left as it is, so it
+ *  still doesn't compare equal to one. */
+function asRecorded(member: unknown): unknown {
+  return isRecord(member) && isRecord(member.action) ? recordable(member as unknown as SeatMoveMember) : member;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -303,7 +347,8 @@ function isWellTyped(value: unknown): value is SeatMoveMember {
       && typeof wake.live === "boolean" && isStringOrNull(wake.deliveryStatus)))
     && isRecord(action) && (action.kind === "skip" ? typeof action.reason === "string"
       : action.kind === "move" && MOVE_WAKES.includes(action.wake as string) && (action.deadline === undefined || typeof action.deadline === "string")
-        && (action.retireOccurrences === undefined || (Array.isArray(action.retireOccurrences) && action.retireOccurrences.every((id) => typeof id === "string"))));
+        && (action.retireOccurrences === undefined || (Array.isArray(action.retireOccurrences) && action.retireOccurrences.every((id) => typeof id === "string")))
+        && (action.specDigest === undefined || typeof action.specDigest === "string"));
 }
 
 /** A plan member as its dry run gave it: its facts still give its check. Checked on a first apply before anything is

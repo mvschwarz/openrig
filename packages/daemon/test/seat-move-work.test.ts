@@ -8,7 +8,7 @@
 // Real queue, outbox, watchdog and session repositories and the real occupant invalidator, on the full schema.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { Document, parse as parseYaml } from "yaml";
+import { Document, parse as parseYaml, parseDocument } from "yaml";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
@@ -193,6 +193,150 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     expect(row(peer).destination_session).toBe(SOURCE);
   });
 
+  // The maintainer's round 3, case 3: an owed one-shot whose reminder was edited after the preview (the job keeps its id,
+  // interval and last evaluation) is a changed fact; the move doesn't re-arm the edited text.
+  describe("a timer spec edited after the preview", () => {
+    const parkedWithPlan = async () => {
+      const parked = await create(); park(parked, { wakeAfterSeconds: 1800 });
+      const ref = (queue.getParkWakeStatus(parked) as { ref: string }).ref;
+      const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
+      if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+      expect(preview.members[0]!.action).toMatchObject({ kind: "move", wake: "rearm_one_shot" });
+      const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+      const before = jobs.getById(ref)!;
+      db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?")
+        .run(before.specYaml.replace(/message: .*/, 'message: "edited after the preview"'), ref);
+      expect(jobs.getById(ref)!.specYaml).not.toBe(before.specYaml);
+      expect(jobs.getById(ref)).toMatchObject({ intervalSeconds: before.intervalSeconds, lastEvaluationAt: before.lastEvaluationAt });
+      return { parked, ref, plan };
+    };
+
+    it("strict: the apply reports the changed action and moves nothing", async () => {
+      const { parked, ref, plan } = await parkedWithPlan();
+      const jobsBefore = count("watchdog_jobs");
+      expect(apply("move-spec-edited-strict", { plan, strict: true }))
+        .toMatchObject({ ok: false, code: "plan_changed", drift: [{ qitemId: parked, change: "planned action changed" }] });
+      expect(row(parked).destination_session).toBe(SOURCE);
+      expect(jobs.getById(ref)).toMatchObject({ state: "active", targetSession: SOURCE });
+      expect(count("watchdog_jobs")).toBe(jobsBefore);
+    });
+
+    it("without strict: the row is skipped as changed, and no edited reminder is re-armed", async () => {
+      const { parked, ref, plan } = await parkedWithPlan();
+      const jobsBefore = count("watchdog_jobs");
+      const result = apply("move-spec-edited", { plan });
+      if (!result.ok || result.dryRun) throw new Error("move refused");
+      expect(result.outcomes.find((o) => o.qitemId === parked)).toMatchObject({ outcome: "skipped" });
+      expect(result.outcomes.find((o) => o.qitemId === parked)!.reason).toContain("planned action changed");
+      expect(row(parked).destination_session).toBe(SOURCE);
+      expect(jobs.getById(ref)).toMatchObject({ state: "active", targetSession: SOURCE });
+      expect(count("watchdog_jobs")).toBe(jobsBefore);
+    });
+
+    it("a strict retry compares the spec the move accepted: an edit between the failed apply and the retry moves nothing", async () => {
+      const parked = await create(); park(parked, { wakeAfterSeconds: 1800 });
+      const ref = (queue.getParkWakeStatus(parked) as { ref: string }).ref;
+      const peer = await create();
+      db.exec(`CREATE TRIGGER fail_peer_spec BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id = '${peer}'
+        BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+      const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
+      if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+      const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+      expect(() => apply("move-spec-retry", { plan, strict: true })).toThrow("injected failure");
+      db.exec("DROP TRIGGER fail_peer_spec");
+      db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?")
+        .run(jobs.getById(ref)!.specYaml.replace(/message: .*/, 'message: "edited after the accept"'), ref);
+
+      expect(apply("move-spec-retry", { plan, strict: true }))
+        .toMatchObject({ ok: false, code: "plan_changed", drift: [{ qitemId: parked, change: "planned action changed" }] });
+      expect([parked, peer].map((id) => row(id).destination_session)).toEqual([SOURCE, SOURCE]);
+    });
+
+    // Owner option 1 (attempt 7): a dry run from before the digest is refused on a first apply; an accepted move's retry
+    // keeps the comparison it was accepted with.
+    const withoutDigest = (member: SeatMovePlan["members"][number]) => {
+      if (member.action.kind !== "move") return member;
+      const { specDigest: _digest, ...action } = member.action;
+      const { check: _check, blockedOn: _blockedOn, ...facts } = { ...member, action };
+      const { qitemId, state, destinationSession, claimedAt, claimGeneration, blockedOnDigest, wake } = facts;
+      return { ...facts, check: createHash("sha256").update(canonicalJson({ qitemId, state, destinationSession, claimedAt, claimGeneration, blockedOnDigest, wake, action }))
+        .digest("hex").slice(0, 32) };
+    };
+
+    it.each([true, false])("a dry run from before the spec digest is refused on a first apply (strict %s): make a new dry run", async (strict) => {
+      const parked = await create(); park(parked, { wakeAfterSeconds: 1800 });
+      const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
+      if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+      const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members.map(withoutDigest) };
+      expect(apply(`move-old-preview-${strict}`, { plan, strict }))
+        .toMatchObject({ ok: false, code: "invalid_plan", message: expect.stringContaining("make a new dry run") });
+      expect(row(parked).destination_session).toBe(SOURCE);
+      expect(count("seat_move_attempts")).toBe(0);
+    });
+
+    it("a move accepted before the spec digest: its retry keeps the comparison it was accepted with, and moves", async () => {
+      const parked = await create(); park(parked, { wakeAfterSeconds: 1800 });
+      const peer = await create();
+      const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
+      if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+      const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+      db.exec(`CREATE TRIGGER fail_peer_old BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id = '${peer}'
+        BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+      expect(() => apply("move-accepted-old", { plan })).toThrow("injected failure");
+      db.exec("DROP TRIGGER fail_peer_old");
+      // As a build before the digest recorded the accepted members.
+      const stored = JSON.parse((db.prepare("SELECT manifest_json FROM seat_move_attempts WHERE move_id = 'move-accepted-old'").get() as { manifest_json: string }).manifest_json);
+      stored.members = stored.members.map((m: { action: Record<string, unknown> }) => { const { specDigest: _d, ...action } = m.action; return { ...m, action }; });
+      db.prepare("UPDATE seat_move_attempts SET manifest_json = ? WHERE move_id = 'move-accepted-old'").run(JSON.stringify(stored));
+
+      const result = apply("move-accepted-old", { plan });
+
+      if (!result.ok || result.dryRun) throw new Error("move refused");
+      expect(result.outcomes.find((o) => o.qitemId === parked)).toMatchObject({ outcome: "moved", wake: "one_shot_rearmed" });
+    });
+
+    it("a move an older build accepted from a dry run without the digest: the same retry with that plan is read and moves", async () => {
+      const parked = await create(); park(parked, { wakeAfterSeconds: 1800 });
+      const peer = await create();
+      const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
+      if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+      const current: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+      db.exec(`CREATE TRIGGER fail_peer_legacy BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id = '${peer}'
+        BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+      expect(() => apply("move-legacy-request", { plan: current })).toThrow("injected failure");
+      db.exec("DROP TRIGGER fail_peer_legacy");
+      // As the older build recorded it: the plan as its dry run gave it (no digest), in the request's plan digest and in
+      // the manifest's members.
+      const legacy: SeatMovePlan = { ...current, members: current.members.map(withoutDigest) };
+      const recorded = legacy.members.map(({ check: _check, blockedOn: _blockedOn, ...m }) => m);
+      const attempt = db.prepare("SELECT request_json, manifest_json FROM seat_move_attempts WHERE move_id = 'move-legacy-request'").get() as { request_json: string; manifest_json: string };
+      const request = JSON.parse(attempt.request_json);
+      request.planDigest = createHash("sha256").update(canonicalJson(recorded)).digest("hex").slice(0, 32);
+      const manifest = JSON.parse(attempt.manifest_json);
+      manifest.members = recorded;
+      db.prepare("UPDATE seat_move_attempts SET request_json = ?, manifest_json = ? WHERE move_id = 'move-legacy-request'").run(canonicalJson(request), JSON.stringify(manifest));
+
+      const result = apply("move-legacy-request", { plan: legacy });
+
+      if (!result.ok || result.dryRun) throw new Error("move refused");
+      expect(result.retry).toBe(true);
+      expect(result.outcomes.find((o) => o.qitemId === parked)).toMatchObject({ outcome: "moved", wake: "one_shot_rearmed" });
+    });
+
+    it("a plan or manifest from before the spec digest compares as before; one with it compares the digest", async () => {
+      const parked = await create(); park(parked, { wakeAfterSeconds: 1800 });
+      const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
+      if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+      const now = preview.members[0]!;
+      if (now.action.kind !== "move") throw new Error("not a move");
+      expect(now.action.specDigest).toMatch(/^[0-9a-f]{32}$/);
+      const { specDigest: _digest, ...older } = now.action;
+      expect(seatMoveMemberChange({ ...now, action: older }, now)).toBeNull();
+      expect(seatMoveMemberChange(now, now)).toBeNull();
+      expect(seatMoveMemberChange({ ...now, action: { ...now.action, specDigest: "0".repeat(32) } }, now)).toBe("planned action changed");
+    });
+  });
+
   // Delivered counts too: the watchdog finalizes the occurrence before the queue records the fire, and in that gap the
   // one-shot is still armed although its wake has reached the source.
   it.each(["pending", "delivered"])("an owed one-shot whose occurrence is %s to the source skips the row, so no second wake is armed", async (deliveryState) => {
@@ -287,7 +431,7 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     { name: "a default reminder under context.message is overridden by a top-level message; context stays", attachedRows: 1, wakeMessage: undefined, layout: "context" },
     { name: "a context written as a YAML alias stays as written", attachedRows: 1, wakeMessage: undefined, layout: "alias" },
     { name: "a context that defines an anchor used elsewhere stays as written", attachedRows: 1, wakeMessage: undefined, layout: "anchor" },
-    { name: "a top-level message with an anchor keeps it", attachedRows: 1, wakeMessage: undefined, layout: "message-anchor" },
+    { name: "a top-level message with an anchor: an alias of it keeps the old text", attachedRows: 1, wakeMessage: undefined, layout: "message-anchor" },
     { name: "a top-level message tagged as null is replaced by the text", attachedRows: 1, wakeMessage: undefined, layout: "null-message" },
     { name: "a reminder's own text stays as written", attachedRows: 1, wakeMessage: "check the release branch", layout: "message" },
   ])("a shared one-shot left at the source: $name", async ({ attachedRows, wakeMessage, layout }) => {
@@ -329,9 +473,90 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
       expect(parseWatchdogSpec(left.specYaml).context).toEqual(parseWatchdogSpec(specs[layout]!).context);
     }
     if (layout === "anchor") expect(left.specYaml).toContain("context: &ctx");
-    if (layout === "message-anchor") expect(left.specYaml).toContain("message: &msg");
+    // Round 3, case 2: the new message has no inherited anchor; an alias of the old one keeps the old text.
+    if (layout === "message-anchor") {
+      expect(left.specYaml).not.toContain("&msg");
+      expect((parseYaml(left.specYaml) as { note: string }).note).toBe(defaultParkWakeMessage(owner));
+    }
     expect(await reminder(jobs.getById(result.outcomes.find((o) => o.qitemId === owner)!.rearmedJobId!)!.specYaml))
       .toBe(wakeMessage ?? defaultParkWakeMessage(owner));
+  });
+
+  // The maintainer's round 3, case 2 (round 2 case 3, source side; owner option 1): the timer left at the source for the
+  // other rows gets their reminder and changes nothing else, whatever anchors and aliases its spec has.
+  describe("the shared timer left at the source reads the same apart from its reminder", () => {
+    const sharedSetup = async (form: (text: string) => string) => {
+      const owner = await create();
+      queue.update({ qitemId: owner, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x", wakeAfterSeconds: 1800 } as never);
+      const ref = (queue.getParkWakeStatus(owner) as { ref: string }).ref;
+      const spec = `policy: periodic-reminder\n${form(JSON.stringify(defaultParkWakeMessage(owner)))}`;
+      db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?").run(spec, ref);
+      const attached = await create();
+      queue.update({ qitemId: attached, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: y", wakeWatchdogId: ref } as never);
+      return { owner, ref, spec, attached };
+    };
+    const effectiveTarget = (job: { policy: string; targetSession: string; specYaml: string }) => watchdogJobTarget(job, parseWatchdogSpec(job.specYaml).target).session;
+    const reminder = async (job: { jobId: string; policy: string; targetSession: string; specYaml: string }) => {
+      const parsed = parseWatchdogSpec(job.specYaml);
+      return ((await periodicReminderPolicy.evaluate({ jobId: job.jobId, policy: "periodic-reminder", intervalSeconds: 1800,
+        activeWakeIntervalSeconds: null, scanIntervalSeconds: null, ...parsed, target: watchdogJobTarget(job, parsed.target) } as never)) as { message: string }).message;
+    };
+    const withoutMessage = (specYaml: string) => { const { message: _m, ...rest } = parseYaml(specYaml) as Record<string, unknown>; return rest; };
+
+    it.each([
+      { row: "G, a plain generated timer", form: (t: string) => `target:\n  session: "${SOURCE}"\nmessage: ${t}\n` },
+      { row: "CR, a target that aliases a null message", form: (t: string) => `message: &msg null\ntarget: *msg\ncontext:\n  message: ${t}\n` },
+      { row: "R12, a target mapping anchor the context uses", form: (t: string) => `target: &t\n  session: "${SOURCE}"\nmessage: ${t}\ncontext:\n  where: *t\n` },
+      { row: "R14, an anchored scalar target the context uses", form: (t: string) => `target: &t "${SOURCE}"\nmessage: ${t}\ncontext:\n  at: *t\n` },
+      { row: "R15, an anchored message other fields alias", form: (t: string) => `target:\n  session: "${SOURCE}"\nmessage: &msg ${t}\nnote: *msg\ncontext:\n  message: *msg\n` },
+      { row: "R16, sets, timestamps, dates, binary and a recursive alias", form: (t: string) =>
+        `target:\n  session: "${SOURCE}"\nmessage: ${t}\nextra:\n  set: !!set {a, b}\n  when: 2026-12-07T01:02:03Z\n  day: 2026-12-07\n  blob: !!binary aGVsbG8=\n  loop: &l [1, *l]\n` },
+      { row: "R17, a key alias that names message", form: (t: string) => `target:\n  session: "${SOURCE}"\nlabel: &k message\n*k : ${t}\n` },
+    ])("$row: the source keeps its target and every other value; the reminder names the row that stays", async ({ form }) => {
+      const { owner, ref, spec, attached } = await sharedSetup(form);
+      const before = jobs.getById(ref)!;
+      expect(effectiveTarget(before)).toBe(SOURCE);
+
+      const result = apply("move-shared-forms");
+
+      if (!result.ok || result.dryRun) throw new Error("move refused");
+      expect(result.outcomes.find((o) => o.qitemId === owner)).toMatchObject({ outcome: "moved", wake: "one_shot_rearmed" });
+      const left = jobs.getById(ref)!;
+      expect(left).toMatchObject({ state: "active", targetSession: SOURCE });
+      expect(effectiveTarget(left)).toBe(SOURCE);
+      expect(await reminder(left)).toBe(defaultParkWakeMessage(attached));
+      expect(withoutMessage(left.specYaml)).toEqual(withoutMessage(spec));
+    });
+
+    it.each([
+      { breaks: "the target", change: (out: string) => out.replace(`session: "${SOURCE}"`, 'session: "elsewhere@rig-z"') },
+      { breaks: "the reminder text", change: (out: string, write: (doc: Document) => string) => {
+        const doc = parseDocument(out); doc.set("message", "another reminder"); return write(doc);
+      } },
+      { breaks: "another value", change: (out: string) => `${out}note: "added by the writer"\n` },
+    ])("X: a source rewrite that would change $breaks: preview and apply keep the row here, and nothing is written", async ({ change }) => {
+      const { owner, ref, spec, attached } = await sharedSetup((t) => `target:\n  session: "${SOURCE}"\nmessage: ${t}\n`);
+      const write = Document.prototype.toString;
+      // Break the writer for the source rewrite only (the text that names the row that stays).
+      const broken = vi.spyOn(Document.prototype, "toString").mockImplementation(function (this: Document, ...args: never[]) {
+        const out = write.apply(this, args);
+        return out.includes(`parked qitem ${attached}.`) ? change(out, (doc) => write.apply(doc, [])) : out;
+      });
+      try {
+        const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
+        if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+        expect(preview.members.find((m) => m.qitemId === owner)!.action).toMatchObject({ kind: "skip", reason: expect.stringContaining("also wakes rows that stay here") });
+        const jobsBefore = count("watchdog_jobs");
+        const result = apply("move-shared-broken");
+        if (!result.ok || result.dryRun) throw new Error("move refused");
+        expect(result.outcomes.find((o) => o.qitemId === owner)).toMatchObject({ outcome: "skipped", reason: expect.stringContaining("also wakes rows that stay here") });
+        expect(jobs.getById(ref)!.specYaml).toBe(spec);
+        expect(count("watchdog_jobs")).toBe(jobsBefore);
+        expect(row(owner).destination_session).toBe(SOURCE);
+      } finally {
+        broken.mockRestore();
+      }
+    });
   });
 
   it.each([
@@ -1192,6 +1417,48 @@ describe("#4420 upgrade from the public draft: a database that ran its migration
     expect(draftRetry).toMatchObject({ ok: true, retry: true, outcomes: [expect.objectContaining({ qitemId: planned, alreadyRecorded: true })] });
     db.close();
   });
+
+  // The maintainer's round 3, case 4: the public draft kept a plan member's other fields (a note, say) in the request and
+  // the manifest. After migration 213, the same retry with the same plan file is the same request, and it moves the row.
+  it("a plan the public draft recorded with an annotation: the same retry is the same request and moves the accepted row", async () => {
+    const db = new Database(":memory:");
+    migrate(db, ALL_MIGRATIONS.filter((m) => m.name !== seatMoveRequestReasonSchema.name));
+    const rigs = new RigRepository(db);
+    const sessions = new SessionRegistry(db);
+    const nodeOf = new Map<string, string>();
+    for (const [rigName, logicalId, session] of [["rig-a", "dev.impl", SOURCE], ["rig-b", "ops.lead", DEST]] as const) {
+      const rig = rigs.findRigsByName(rigName)[0] ?? rigs.createRig(rigName);
+      const node = rigs.addNode(rig.id, logicalId, { runtime: "codex" });
+      sessions.updateStatus(sessions.registerSession(node.id, session).id, "running");
+      nodeOf.set(session, node.id);
+    }
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const service = new SeatMoveWorkService({ db, queueRepo: queue, resolveSeat: (ref) =>
+      ({ ok: true, seat: { nodeId: nodeOf.get(ref)!, rigName: ref.split("@")[1]!, logicalId: ref.split("@")[0]!, canonicalSessionName: ref } }) });
+    const planned = (await queue.create({ sourceSession: SENDER, destinationSession: SOURCE, body: "work", nudge: false } as never)).qitemId;
+    const reason = "role moved";
+    const preview = service.run({ source: SOURCE, destination: DEST, reason, actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    // The plan file a person annotated, and the request and manifest the draft recorded from it: accepted, not yet moved.
+    const annotated = preview.members.map(({ check: _check, blockedOn: _blockedOn, ...m }) => ({ ...m, note: "reviewed" }));
+    const sourceNodeId = nodeOf.get(SOURCE)!;
+    const destinationNodeId = nodeOf.get(DEST)!;
+    db.prepare(`INSERT INTO seat_move_attempts (move_id, source_node_id, destination_node_id, request_json, manifest_json, actor_session, accepted_at)
+      VALUES ('move-annotated', ?, ?, ?, ?, 'operator@rig-a', ?)`).run(sourceNodeId, destinationNodeId,
+      canonicalJson({ sourceNodeId, destinationNodeId, strict: false, plan: annotated, reason }),
+      JSON.stringify({ members: annotated, drift: [], notIncluded: [], omitted: [] }), new Date().toISOString());
+
+    migrate(db, ALL_MIGRATIONS);
+
+    const plan = { sourceNodeId, destinationNodeId, members: annotated as never };
+    expect(service.run({ source: SOURCE, destination: DEST, reason, actor: "operator@rig-a", moveId: "move-annotated", plan }))
+      .toMatchObject({ ok: true, retry: true, outcomes: [expect.objectContaining({ qitemId: planned, outcome: "moved" })] });
+    expect(queue.getById(planned)?.destinationSession).toBe(DEST);
+    // Another plan is still another request.
+    expect(service.run({ source: SOURCE, destination: DEST, reason, actor: "operator@rig-a", moveId: "move-annotated", plan: { ...plan, members: [] } }))
+      .toMatchObject({ ok: false, code: "move_id_reused" });
+    db.close();
+  });
 });
 
 describe("#4420 POST /api/seat/move-work: seats resolve through the seat inventory", () => {
@@ -1332,6 +1599,147 @@ describe("#4420 POST /api/seat/move-work: each side's queue addresses belong to 
       expect({ status: res.status, body: await res.json() }).toMatchObject({ status: 409, body: { ok: false, code: "seat_address_conflict" } });
     }
     expect(queueRepo.getById(older)?.destinationSession).toBe("p-a-b@team");
+  });
+
+  // The maintainer's round 3, case 1 (L9): an archived seat that saved only its physical name derives the same address as a
+  // later seat. Rows at that address are taken only by a claim that names the later seat; the rest are left out, with
+  // the reason, in the preview and the apply alike.
+  describe("an archived or earlier seat that derives the same address", () => {
+    type Moved = { ok: boolean; members?: Array<{ qitemId: string }>; omitted: Array<{ qitemId: string; reason: string }>; outcomes?: Array<{ qitemId: string; outcome: string }> };
+    const tenure = (nodeId: string, generation: string) => db.prepare(
+      `INSERT INTO occupant_tenures (id, node_id, generation_ordinal, generation_uuid, kind)
+       VALUES (?, ?, (SELECT COALESCE(MAX(generation_ordinal), 0) + 1 FROM occupant_tenures WHERE node_id = ?), ?, 'boot')`).run(`t-${generation}`, nodeId, nodeId, generation);
+    const claimedBy = (qitemId: string, generation: string) => db.prepare(
+      "UPDATE queue_items SET state = 'in-progress', claimed_at = '2026-12-07T00:00:00.000Z', claimed_by_generation_uuid = ? WHERE qitem_id = ?").run(generation, qitemId);
+    // `earlier`: the archived node, with its logical id and saved physical name (none: it never started).
+    const later = async (earlier: { logicalId: string; physical?: string }, laterSession = "p-a-b@team") => {
+      const oldRig = rigs.createRig("team");
+      const old = rigs.addNode(oldRig.id, earlier.logicalId, { runtime: "codex" });
+      if (earlier.physical) registry.updateStatus(registry.registerClaimedSession(old.id, earlier.physical, "adopt").id, "exited");
+      const oldRow = await work("p-a-b@team");
+      rigs.archiveRig(oldRig.id);
+      const node = rigs.addNode(rigs.createRig("team").id, "p-a.b", { runtime: "codex" });
+      const registered = laterSession.includes("@") ? registry.registerSession(node.id, laterSession) : registry.registerClaimedSession(node.id, laterSession, "adopt");
+      registry.updateStatus(registered.id, "running");
+      seat("rig-b", "ops.lead", "ops-lead@rig-b");
+      return { old: old.id, node: node.id, oldRow };
+    };
+    const both = async (moveId: string) => {
+      const preview = (await (await post({ source: "p-a.b@team", destination: "ops-lead@rig-b", dryRun: true })).json()) as Moved;
+      const applied = (await (await post({ source: "p-a.b@team", destination: "ops-lead@rig-b", moveId })).json()) as Moved;
+      return { preview, applied };
+    };
+
+    it("N1: the archived adopted seat's row at the shared address is left out with the reason, in preview and apply alike", async () => {
+      const { oldRow } = await later({ logicalId: "p.a-b", physical: "local-pab" });
+      const { preview, applied } = await both("move-l9");
+      for (const out of [preview, applied]) {
+        expect(out.ok).toBe(true);
+        expect(out.omitted).toEqual([expect.objectContaining({ qitemId: oldRow, reason: expect.stringContaining("p.a-b@team (archived rig) also derives") })]);
+      }
+      expect(preview.members).toEqual([]);
+      expect(applied.outcomes).toEqual([]);
+      expect(queueRepo.getById(oldRow)).toMatchObject({ destinationSession: "p-a-b@team", state: "pending" });
+    });
+
+    // QA1 at e27413fb: a move accepted under the earlier selection (by address alone), unfinished; its retry must not take
+    // the archived seat's row: the member writer holds the same gate, read at write time.
+    it.each([false, true])("N6: a retry of an unfinished move accepted before the gate keeps the archived seat's row (strict %s)", async (strict) => {
+      const { oldRow } = await later({ logicalId: "p.a-b", physical: "local-pab" });
+      const move = { source: "p-a.b@team", destination: "ops-lead@rig-b", moveId: `move-accepted-before-${strict}`, strict };
+      // The earlier head: planned and written by address alone.
+      const plan = queueRepo.planSeatMove.bind(queueRepo);
+      const write = queueRepo.moveSeatWorkMembers.bind(queueRepo);
+      const planner = vi.spyOn(queueRepo, "planSeatMove").mockImplementation((session, addresses) => plan(session, addresses));
+      const writer = vi.spyOn(queueRepo, "moveSeatWorkMembers").mockImplementation((input) => write({ ...input, shared: undefined }));
+      const before = (await (await post({ source: move.source, destination: move.destination, dryRun: true })).json()) as {
+        source: { nodeId: string }; destination: { nodeId: string }; members: Array<{ qitemId: string }> };
+      expect(before.members.map((m) => m.qitemId)).toEqual([oldRow]);
+      const request = { ...move, ...(strict ? { plan: { sourceNodeId: before.source.nodeId, destinationNodeId: before.destination.nodeId, members: before.members } } : {}) };
+      db.exec(`CREATE TRIGGER interrupt_accepted BEFORE UPDATE OF destination_session ON queue_items BEGIN SELECT RAISE(ABORT, 'interrupted after accept'); END`);
+      try {
+        expect((await post(request)).status).toBe(500);
+        expect(db.prepare("SELECT 1 FROM seat_move_attempts WHERE move_id = ?").get(move.moveId)).toBeDefined();
+      } finally {
+        planner.mockRestore();
+        writer.mockRestore();
+        db.exec("DROP TRIGGER interrupt_accepted");
+      }
+
+      const retried = (await (await post(request)).json()) as Moved & { code?: string; drift?: Array<{ qitemId: string; change: string }> };
+
+      if (strict) {
+        expect(retried).toMatchObject({ ok: false, code: "plan_changed", drift: [{ qitemId: oldRow, change: expect.stringContaining("p.a-b@team (archived rig) also derives") }] });
+      } else {
+        expect(retried.outcomes).toEqual([expect.objectContaining({ qitemId: oldRow, outcome: "skipped", reason: expect.stringContaining("p.a-b@team (archived rig) also derives") })]);
+      }
+      expect(queueRepo.getById(oldRow)).toMatchObject({ destinationSession: "p-a-b@team", state: "pending" });
+    });
+
+    // Neon at e27413fb: the collision can come through a physical name too. An active seat that runs under the physical
+    // name p-a-b@team (which the archived seat derives) doesn't take the archived seat's row there.
+    it("N7: a source whose physical name an archived seat derives leaves that seat's row out, in preview and apply alike", async () => {
+      const oldRig = rigs.createRig("team");
+      const old = rigs.addNode(oldRig.id, "p.a-b", { runtime: "codex" });
+      registry.updateStatus(registry.registerClaimedSession(old.id, "local-pab", "adopt").id, "exited");
+      const oldRow = await work("p-a-b@team");
+      rigs.archiveRig(oldRig.id);
+      const worker = rigs.addNode(rigs.createRig("other").id, "worker", { runtime: "codex" });
+      registry.updateStatus(registry.registerClaimedSession(worker.id, "p-a-b@team", "adopt").id, "running");
+      registry.updateBinding(worker.id, { attachmentType: "tmux", tmuxSession: "p-a-b@team", tmuxPane: "%1" });
+      seat("rig-b", "ops.lead", "ops-lead@rig-b");
+      const own = await work("worker@other");
+      const preview = (await (await post({ source: "worker@other", destination: "ops-lead@rig-b", dryRun: true })).json()) as Moved;
+      const applied = (await (await post({ source: "worker@other", destination: "ops-lead@rig-b", moveId: "move-physical-collision" })).json()) as Moved;
+      expect(preview.ok).toBe(true);
+      expect(preview.members!.map((m) => m.qitemId)).toEqual([own]);
+      for (const out of [preview, applied]) {
+        expect(out.omitted).toEqual([expect.objectContaining({ qitemId: oldRow, reason: expect.stringContaining("p.a-b@team (archived rig) also derives") })]);
+      }
+      expect(applied.outcomes).toEqual([expect.objectContaining({ qitemId: own, outcome: "moved" })]);
+      expect(queueRepo.getById(oldRow)).toMatchObject({ destinationSession: "p-a-b@team", state: "pending" });
+    });
+
+    it("N2: a row claimed by the later seat's own generation moves; one claimed by the archived seat's is left out", async () => {
+      const { old, node, oldRow } = await later({ logicalId: "p.a-b", physical: "local-pab" });
+      tenure(old, "gen-old"); tenure(node, "gen-new");
+      claimedBy(oldRow, "gen-old");
+      const mine = await work("p-a-b@team");
+      claimedBy(mine, "gen-new");
+      const { preview, applied } = await both("move-l9-claims");
+      expect(preview.members!.map((m) => m.qitemId)).toEqual([mine]);
+      expect(preview.omitted.map((o) => o.qitemId)).toEqual([oldRow]);
+      expect(applied.outcomes).toEqual([expect.objectContaining({ qitemId: mine, outcome: "moved" })]);
+      expect(applied.omitted.map((o) => o.qitemId)).toEqual([oldRow]);
+      expect(queueRepo.getById(mine)?.destinationSession).toBe("ops-lead@rig-b");
+      expect(queueRepo.getById(oldRow)?.destinationSession).toBe("p-a-b@team");
+    });
+
+    it("N3: a later seat adopted under its own physical name: rows there move; rows at the shared address are left out", async () => {
+      const { oldRow } = await later({ logicalId: "p.a-b", physical: "local-pab" }, "new-pab");
+      const own = await work("new-pab");
+      const { preview, applied } = await both("move-l9-adopted");
+      expect(preview.members!.map((m) => m.qitemId)).toEqual([own]);
+      expect(preview.omitted.map((o) => o.qitemId)).toEqual([oldRow]);
+      expect(applied.outcomes).toEqual([expect.objectContaining({ qitemId: own, outcome: "moved" })]);
+      expect(queueRepo.getById(oldRow)?.destinationSession).toBe("p-a-b@team");
+    });
+
+    it("N4: the seat's own archived generation (same rig name and logical id) is its own history: its row moves", async () => {
+      const { oldRow } = await later({ logicalId: "p-a.b", physical: "local-pab" });
+      const { preview, applied } = await both("move-own-history");
+      expect(preview.members!.map((m) => m.qitemId)).toEqual([oldRow]);
+      expect(preview.omitted).toEqual([]);
+      expect(applied.outcomes).toEqual([expect.objectContaining({ qitemId: oldRow, outcome: "moved" })]);
+    });
+
+    it("N5: an archived seat that never started still counts: its row at the shared address is left out", async () => {
+      const { oldRow } = await later({ logicalId: "p.a-b" });
+      const { preview, applied } = await both("move-l9-unstarted");
+      expect(preview.omitted.map((o) => o.qitemId)).toEqual([oldRow]);
+      expect(applied.omitted.map((o) => o.qitemId)).toEqual([oldRow]);
+      expect(queueRepo.getById(oldRow)?.destinationSession).toBe("p-a-b@team");
+    });
   });
 
   it("a running successor of a stopped seat is a destination, with an owed timer: the predecessor is the seat's own history", async () => {
