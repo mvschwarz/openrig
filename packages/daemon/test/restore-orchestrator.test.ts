@@ -1353,6 +1353,39 @@ describe("RestoreOrchestrator", () => {
       expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining([resumes]));
     });
 
+    it.each([
+      { rotatedFrom: "before-clear", resumes: "after-clear" },
+      { rotatedFrom: null, resumes: "before-clear" },
+    ])("follows the same Codex session's recorded first-/clear rotation, and only that (rotated from $rotatedFrom) (#3484)", async ({ rotatedFrom, resumes }) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "codex" }],
+        edges: [], resumeType: "codex_id", resumeToken: "before-clear" });
+      snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const row = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(original.data.nodes[0]!.id) as { id: string };
+      sessionRegistry.updateResumeToken(row.id, "codex_id", "after-clear");
+      db.prepare("UPDATE sessions SET resume_rotated_from = ? WHERE id = ?").run(rotatedFrom, row.id);
+      sessionRegistry.markIntentionallyStopped(row.id);
+      const codex = mockCodexResume();
+      await createOrchestrator({ tmux: mockTmux(), codex, listProcesses: nativeLineage("codex", resumes) })
+        .launchSingleNode(original.rigId, "worker");
+      expect(vi.mocked(codex.resume).mock.calls[0]).toEqual(expect.arrayContaining([resumes]));
+    });
+
+    it("restores an explicitly selected historical snapshot's Codex conversation, not the one after a /clear (#3484)", async () => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "codex" }],
+        edges: [], resumeType: "codex_id", resumeToken: "before-clear" });
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const row = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(original.data.nodes[0]!.id) as { id: string };
+      sessionRegistry.updateResumeToken(row.id, "codex_id", "after-clear");
+      db.prepare("UPDATE sessions SET resume_rotated_from = ? WHERE id = ?").run("before-clear", row.id);
+      sessionRegistry.markIntentionallyStopped(row.id);
+      const codex = mockCodexResume();
+      await createOrchestrator({ tmux: mockTmux(), codex, listProcesses: nativeLineage("codex", "before-clear") })
+        .launchSingleNode(original.rigId, "worker", { snapshotId: periodic.id });
+      expect(vi.mocked(codex.resume).mock.calls).toHaveLength(1);
+      expect(vi.mocked(codex.resume).mock.calls[0]).toEqual(expect.arrayContaining(["before-clear"]));
+      expect(vi.mocked(codex.resume).mock.calls.flat()).not.toContain("after-clear");
+    });
+
     it.each(["fresh", "handover"] as const)("follows a %s successor whose own snapshot wasn't taken", async (kind) => {
       const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
         edges: [], resumeType: "claude_id", resumeToken: "predecessor" });
@@ -7411,6 +7444,27 @@ describe("RestoreOrchestrator", () => {
       ];
       return { tmux, listProcesses };
     };
+
+    it.each(["tok-abc-123", "another-token"])("clears full-restore Daybreak attention only for the saved token (%s)", async token => {
+      const seeded = seedFailedAttempt({ runtime: "codex", restoreOutcome: "attention_required", withResumeToken: true });
+      const session = sessionRegistry.getSessionsForRig(seeded.rig.id)[0]!;
+      sessionRegistry.updateStartupStatus(session.id, "attention_required");
+      const { tmux, listProcesses } = resumedCodexPane(token);
+      vi.mocked(tmux.capturePaneContent).mockResolvedValue("› Continue\n  Daybreak Blue high · /project");
+      const restore = createOrchestrator({ tmux, listProcesses });
+      const reconciler = new SeatAttentionReconciler({ db, sessionRegistry, eventBus,
+        agentActivityStore: new AgentActivityStore({ db, eventBus }),
+        reconcileRestoreOutcome: (rigId, nodeId) => restore.reconcileNodeRuntimeTruth(rigId, nodeId),
+      });
+      const result = await reconciler.clearAttention(seeded.sessionName);
+      const matched = token === "tok-abc-123";
+      expect(result.ok).toBe(matched);
+      expect(sessionRegistry.getSessionsForRig(seeded.rig.id)[0]?.startupStatus).toBe(matched ? "ready" : "attention_required");
+      const receipts = db.prepare("SELECT json_extract(payload, '$.to') AS outcome FROM events WHERE type = 'restore.outcome_reconciled'").all();
+      expect(receipts).toEqual(matched ? [{ outcome: "operator_recovered" }] : []);
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+    });
 
     it.each(["attention_required", "failed"] as const)("reconciles a subset-launched Codex seat (%s) from the same exact lineage, keeping its outcome and appending the recovery", async (outcome) => {
       const seeded = seedSubsetAttempt(outcome);

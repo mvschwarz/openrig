@@ -82,6 +82,38 @@ export function claudeResumeRotation(row: {
   return { token: from, process: { pid: hooked.pid, startedAt: hooked.startedAt } };
 }
 
+/** #3484: the rotation a Codex identity proof may accept besides the stored token: the conversation the seat's Codex
+ *  process was started to resume, when a hook sent by that same process (read from the process table by the daemon)
+ *  then reported the stored token (a `/clear` in the same process). Only that process's argv may name the earlier
+ *  conversation. Null unless the stored token is still that hook's own record. Callers pass it as `rotation`. */
+export function codexResumeRotation(row: {
+  resume_token?: string | null;
+  resume_provenance?: string | null;
+  resume_rotated_from?: string | null;
+  resume_rotated_process?: string | null;
+} | null | undefined): ClaudeResumeRotation | null {
+  if (!row || row.resume_provenance !== "hook") return null;
+  const from = row.resume_rotated_from?.trim();
+  if (!from || from === row.resume_token?.trim()) return null;
+  const hooked = launchedProcess(row.resume_rotated_process);
+  return hooked ? { token: from, process: { pid: hooked.pid, startedAt: hooked.startedAt } } : null;
+}
+
+/** #3484: the process the daemon's own resume launch proved on the stored conversation (a hook never records it). It is
+ *  kept in the rotation columns with the stored token as `resume_rotated_from`, which is no rotation
+ *  (see `codexResumeRotation`). Only a rotation of that same process (pid and start time) may later be recorded. */
+export function codexResumeAnchor(row: {
+  resume_token?: string | null;
+  resume_rotated_from?: string | null;
+  resume_rotated_process?: string | null;
+} | null | undefined): ClaudeLaunchedProcess | null {
+  if (!row) return null;
+  const token = row.resume_token?.trim();
+  if (!token || row.resume_rotated_from?.trim() !== token) return null;
+  const hooked = launchedProcess(row.resume_rotated_process);
+  return hooked ? { pid: hooked.pid, startedAt: hooked.startedAt } : null;
+}
+
 /** #3766: a Claude seat's launch fence, when it applies (set for the seat's current occupant generation). `process` is
  *  the canonical process: the one the seat's latest launch path observed and published (`sessions.resume_launch_process`
  *  of the node's latest session row), or null while none is published. */
@@ -788,6 +820,53 @@ export class SessionRegistry {
       { resume_launch_process: string | null } | undefined;
     const token = launchedProcess(row?.resume_launch_process)?.token;
     return typeof token === "string" && token.trim() ? token.trim() : null;
+  }
+
+  /** Record a Codex SessionStart hook's conversation id (#3484). The write follows `updateResumeToken`'s hook rank.
+   *  `from` is set when the daemon read the hook's own process as the one running the conversation the row stored (`storedToken`)
+   *  then: that process and the earlier conversation its argv names. The rotation is recorded only when, at the write, the
+   *  row still stores that conversation (the one the launch proved) and still records that same process; otherwise the
+   *  token is written as for any hook and no rotation is recorded, so the send guard keeps refusing. */
+  recordCodexHookSessionIdentity(
+    sessionId: string,
+    type: string,
+    token: string,
+    from?: { token: string; process: ClaudeLaunchedProcess; storedToken: string } | null,
+  ): boolean {
+    return this.db.transaction(() => {
+      const current = this.db.prepare("SELECT resume_token, resume_provenance, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?").get(sessionId) as
+        Parameters<typeof codexResumeRotation>[0];
+      // Only the first move away from the conversation the launch proved: two reports of later `/clear` can reach the
+      // route in either order, and nothing here can tell which is the newer (see the route).
+      const recorded = codexResumeAnchor(current);
+      const stands = !!from && !!recorded && from.token === from.storedToken && current?.resume_token?.trim() === from.storedToken
+        && recorded.pid === from.process.pid && recorded.startedAt === from.process.startedAt;
+      const written = this.updateResumeToken(sessionId, type, token, "hook");
+      if (written && stands) {
+        // A rotation when the conversation moved; when it is back on the one the process started on, the same record is
+        // that conversation's anchor again.
+        this.db.prepare("UPDATE sessions SET resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ?")
+          .run(from!.token, JSON.stringify({ pid: from!.process.pid, startedAt: from!.process.startedAt }), sessionId);
+      }
+      return written;
+    })();
+  }
+
+  /** The process a Codex resume launch proved on `token` (#3484), kept as the anchor a later rotation must match.
+   *  Recorded only while the row's stored conversation is that token. */
+  recordCodexResumeLaunchAnchor(sessionId: string, token: string, process: ClaudeLaunchedProcess): boolean {
+    const wanted = token.trim();
+    if (!wanted) return false;
+    return this.db.prepare("UPDATE sessions SET resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ? AND trim(resume_token) = ?")
+      .run(wanted, JSON.stringify({ pid: process.pid, startedAt: process.startedAt }), sessionId, wanted).changes > 0;
+  }
+
+  /** The conversation a Codex row records, the rotation recorded with it and the anchor (#3484). */
+  codexResumeState(sessionId: string): { token: string | null; rotation: ClaudeResumeRotation | null; anchor: ClaudeLaunchedProcess | null } {
+    const row = this.db.prepare(
+      "SELECT resume_token, resume_provenance, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?",
+    ).get(sessionId) as Parameters<typeof codexResumeRotation>[0];
+    return { token: row?.resume_token?.trim() || null, rotation: codexResumeRotation(row), anchor: codexResumeAnchor(row) };
   }
 
   /** The resume launch armed for this row and not yet consumed by a hook, if any. */

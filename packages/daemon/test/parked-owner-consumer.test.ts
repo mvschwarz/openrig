@@ -1794,3 +1794,48 @@ describe("parked-owner evaluate yields to the event loop between seats", () => {
     expect(order).toEqual(["a@r", "event loop", "b@r"]);
   });
 });
+
+// #4502: a pending row a seat pool is about to move away from its model seat is the pool's to act on, not the model
+// seat's, while it is inside the active pool's dispatch window. The window itself (the pool's state, its tag matching,
+// the expired wait, an unavailable, draining or full pool) is read by the seat pool (seat-pool-dispatch.test.ts); here
+// the consumer leaves out of the reminder exactly the rows that reader returns.
+describe("parked-owner reminder and a seat pool's dispatch window (#4502)", () => {
+  const POOLED = ROW_IDS[0]!;
+  const withWindow = (store: RowStore, window: (sessionName: string, qitemIds: string[]) => ReadonlySet<string>) => {
+    const deps = makeDeps([parkedSeat()], store);
+    return { ...deps, rows: { ...deps.rows, inPoolDispatchWindow: window } } as ParkedOwnerConsumerDeps;
+  };
+
+  it("a row inside the pool's dispatch window is left out of the reminder; the seat's other rows are still named", async () => {
+    const asked: Array<{ sessionName: string; qitemIds: string[] }> = [];
+    const result = await makeParkedOwnerConsumerPolicy(withWindow(new RowStore(), (sessionName, qitemIds) => {
+      asked.push({ sessionName, qitemIds: [...qitemIds] });
+      return new Set([POOLED]);
+    })).evaluate(makeJob());
+    expect(asked).toEqual([{ sessionName: SEAT, qitemIds: [...ROW_IDS].sort() }]);
+    expect(result.action).toBe("send");
+    if (result.action !== "send") return;
+    expect((result.notes as { obligations?: string[] }).obligations).toEqual(ROW_IDS.filter((id) => id !== POOLED).sort());
+    expect(result.message).not.toContain(POOLED);
+  });
+
+  it("a seat whose only open rows are inside the window gets no reminder, and nothing is reserved", async () => {
+    const store = new RowStore();
+    const result = await makeParkedOwnerConsumerPolicy(withWindow(store, (_s, qitemIds) => new Set(qitemIds))).evaluate(makeJob());
+    expect(result.action).toBe("skip");
+    expect((result as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats).toEqual([{ seat: SEAT, why: "pool-dispatch-window" }]);
+    expect(store.appended).toEqual([]);
+  });
+
+  it("a window that can't be read leaves every row in the reminder", async () => {
+    let calls = 0;
+    const result = await makeParkedOwnerConsumerPolicy(withWindow(new RowStore(), () => {
+      calls += 1;
+      throw new Error("pool state unreadable");
+    })).evaluate(makeJob());
+    expect(calls).toBe(1);
+    expect(result.action).toBe("send");
+    if (result.action !== "send") return;
+    expect((result.notes as { obligations?: string[] }).obligations).toEqual([...ROW_IDS].sort());
+  });
+});
