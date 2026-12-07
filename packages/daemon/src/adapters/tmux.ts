@@ -4013,7 +4013,7 @@ export class TmuxAdapter {
       }
       if (output.trim() === `-${key}`) return undefined;
       if (!output.startsWith(`${key}=`)) throw new Error("Unexpected session environment response.");
-      return output.slice(key.length + 1).replace(/\r?\n$/, "");
+      return output.slice(key.length + 1).replace(/\n$/, "");
     } catch (error) {
       if (error instanceof Error && error.message.includes(`unknown variable: ${key}`)) return undefined;
       throw new Error("Cannot read the session's launch environment.");
