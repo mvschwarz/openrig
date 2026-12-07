@@ -339,6 +339,36 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       expect(freshOf(restore)).toBeUndefined();
     });
 
+    // Absent in today's home isn't absent everywhere: the conversation is in another home, which this check doesn't read.
+    it.each([
+      ["a launch wrapper (it can set another home)", (nodeId: string, other: string) =>
+        db.prepare("UPDATE nodes SET launch_wrapper = ? WHERE id = ?").run(JSON.stringify(["env", `CLAUDE_CONFIG_DIR=${other}`]), nodeId)],
+      ["an account-home slot moved to a new home (a runtime switch writes one without a record)", (nodeId: string, other: string) => {
+        // The conversation stays in the home the seat launched with (the stubbed one); the slot now names an empty one.
+        fs.cpSync(path.join(other, "projects"), path.join(home, "projects"), { recursive: true });
+        db.prepare("UPDATE nodes SET account_home = ? WHERE id = ?").run(path.join(other, "new-slot"), nodeId);
+      }],
+      ["a runtime home recorded since its launch", (nodeId: string, other: string) =>
+        db.prepare(`INSERT INTO seat_runtime_home_records (operation_id, node_id, runtime, revision, home, slot, previous_home,
+          previous_source, request_hash, reason, created_at) VALUES ('op-1', ?, 'claude-code', 1, ?, 'member_env', ?, 'native_default', 'h', 'moved', ?)`)
+          .run(nodeId, home, other, new Date().toISOString())],
+    ] as const)("keeps the resume for a seat with %s, whose conversation is in that other home", async (_case, arrange) => {
+      const { rigId, nodeIds, restore } = seedSeat({});
+      const other = fs.mkdtempSync(path.join(os.tmpdir(), "launch-4527-other-"));
+      try {
+        fs.mkdirSync(path.join(other, "projects", "-work"), { recursive: true });
+        fs.writeFileSync(path.join(other, "projects", "-work", "assigned-id.jsonl"), "{}\n");
+        arrange(nodeIds[0]!, other);
+        const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
+        expect(freshOf(restore)).toBeUndefined();
+        expect(result.warnings ?? []).not.toContain(note);
+        // Kept by the rule, not by a read that failed.
+        expect((result.warnings ?? []).filter(w => w.includes("couldn't read whether it ever started"))).toEqual([]);
+      } finally {
+        fs.rmSync(other, { recursive: true, force: true });
+      }
+    });
+
     it.each([
       ["no id is recorded", { assignedId: null }],
       ["it started once", { started: true }],

@@ -30,7 +30,7 @@ import { NO_TERMINAL_LAUNCH_CODES, NOTHING_STOPPED_LAUNCH_CODES, type NodeLaunch
 import { noticeLine, type TmuxAdapter } from "../adapters/tmux.js";
 import type { ClaudeResumeAdapter } from "../adapters/claude-resume.js";
 import type { CodexResumeAdapter } from "../adapters/codex-resume.js";
-import { seatRuntimeHome } from "./seat-runtime-home.js";
+import { seatAccountHome, seatRuntimeHome } from "./seat-runtime-home.js";
 import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
 import type { PiResumeAdapter } from "../adapters/pi-resume.js";
 import type { OmpTuiResumeAdapter } from "../adapters/omp-tui-resume.js";
@@ -133,6 +133,7 @@ import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { readRestorePoolState } from "./seat-pool-slots.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
 import { runtimeOfRow, seatNativeRecord } from "./native-session-history.js";
+import { latestRuntimeHomeRecord } from "./seat-runtime-home-record.js";
 export { resolveActiveSnapshotSession } from "./active-occupant.js";
 export type { ActiveSnapshotSessionResolution } from "./active-occupant.js";
 
@@ -2409,24 +2410,33 @@ export class RestoreOrchestrator {
     return { ok: true };
   }
 
-  /** #4527: whether a seat has nothing to resume because it never started. All of these must hold: none of its sessions
-   *  ever reached a ready startup (migration 207), a stop before its first start is in force (migration 206), and it has
-   *  recorded at least one native id, every one of which (on its own session rows and the snapshot's) is a Claude or Codex
-   *  id whose record the seat's runtime home says is absent. A startup can create a conversation before ready (a native
-   *  hook records its id), so a record that's there, or one that can't be read, keeps the resume. Throws when the
-   *  records can't be read. */
+  /** #4527: whether a seat has nothing to resume because it never started. All of these must hold:
+   *  - none of its sessions ever reached a ready startup (migration 207);
+   *  - a stop before its first start is in force (migration 206);
+   *  - the home its records are read in is the one its sessions ran with. No session records its home, so this holds only
+   *    when nothing can have moved it: no launch wrapper (it can set any home), no account-home slot (a runtime switch
+   *    writes one without a record), and no runtime home ever recorded for the seat. Left uncovered: an edit to the
+   *    seat's declared env, or the daemon's own home variable, between its launch and now;
+   *  - it recorded at least one native id, and every one (on its own session rows and the snapshot's) is a Claude or
+   *    Codex id whose record that home says is absent.
+   *  A startup can create a conversation before ready (a native hook records its id), so a record that's there, or one
+   *  that can't be read, keeps the resume. Throws when the records can't be read. */
   private neverStartedWithoutConversation(nodeId: string, snapshotSessions: Session[]): boolean {
     if (seatEverStarted(this.db, nodeId) || stopBeforeStart(this.db, nodeId) === null) return false;
+    if (readSeatLaunchWrapper(this.db, nodeId)?.length || latestRuntimeHomeRecord(this.db, nodeId)) return false;
     const rows = this.db.prepare("SELECT resume_type, resume_token, agent_app FROM sessions WHERE node_id = ?")
       .all(nodeId) as Array<{ resume_type: string | null; resume_token: string | null; agent_app: string | null }>;
-    const ids = [
+    const ids = new Map<string, { runtime: string | null; token: string }>();
+    for (const id of [
       ...rows.map(row => ({ type: row.resume_type, token: row.resume_token?.trim(), app: row.agent_app })),
       ...snapshotSessions.filter(row => row.nodeId === nodeId).map(row => ({ type: row.resumeType, token: row.resumeToken?.trim(), app: null })),
-    ].filter(id => !!id.token);
-    return ids.length > 0 && ids.every(id => {
+    ]) {
       const runtime = runtimeOfRow(id.type, id.app);
-      return (runtime === "claude-code" || runtime === "codex") && seatNativeRecord(this.db, nodeId, runtime, id.token!) === "absent";
-    });
+      if (id.token) ids.set(`${runtime}\0${id.token}`, { runtime, token: id.token });
+    }
+    return ids.size > 0 && [...ids.values()].every(({ runtime, token }) =>
+      (runtime === "claude-code" || runtime === "codex") && !seatAccountHome(this.db, nodeId, runtime)
+        && seatNativeRecord(this.db, nodeId, runtime, token) === "absent");
   }
 
   /** The one-seat command a restore reason names for a seat left awaiting a decision. */
