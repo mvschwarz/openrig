@@ -297,6 +297,10 @@ recipient alone doesn't make the command fail. The reasons are:
 one with a reused `deliveryId`; the result warns older callers that this field no
 longer deduplicates input. The CLI does not generate a deduplication key.
 
+An [activity-bound conditional send](daemon-http-clients.md#conditional-terminal-input) keeps its condition
+with the delivery ID. If a draft blocks that send, it stays for inspection. After input may have been written,
+the ID cannot start a second attempt.
+
 The last recorded managed-compaction input refusal appears as `inputReadFailure` in the attempt
 record and `rig compact --state`: the preparation or compact stage, `composer`
 (the explicit composer hold) or `draft-aware` check, reader status, confidence,

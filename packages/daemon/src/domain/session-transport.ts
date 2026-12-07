@@ -3087,6 +3087,12 @@ export class SessionTransport {
     let admitted = false;
     let activity = opts?.expectedActivity;
     let activityCondition: ActivityCondition | undefined;
+    const finishInput = (id: string, state: "delivered" | "indeterminate" | "failed") => {
+      if (activity !== undefined) outbox.finalizeDelivery(id, state);
+      else if (state === "delivered") outbox.markDelivered(id);
+      else if (state === "indeterminate") outbox.markIndeterminate(id);
+      else outbox.markFailed(id);
+    };
     const withActivity = (result: SendResult): SendResult => {
       if (!activityCondition) return result;
       if (activityCondition !== "unchecked") return { ...result, activityCondition };
@@ -3146,15 +3152,13 @@ export class SessionTransport {
         ...(opts?.committedOutboxIds ? {} : { deliveryId: ids[0] }) });
       // A native-channel admission is asynchronous. There is no last tmux input check on that route.
       if (activity !== undefined && result.runnerReceipt) activityCondition = "unchecked";
-      if (result.outcome !== "retained" && result.outcome !== "bridged") {
+      if (result.outcome !== "retained" && result.outcome !== "bridged" && !(activity !== undefined && result.runnerReceipt)) {
         try {
           for (const id of ids) {
             if (result.ok) {
-              if (result.outcome === "rendered-unconfirmed" || (opts?.verify && result.verified !== true)) outbox.markIndeterminate(id);
-              else outbox.markDelivered(id);
-            } else if (result.inputPhase === "attempted" || result.inputPhase === "written") outbox.markIndeterminate(id);
-            else if (result.sent === false || result.inputPhase === "not_reached") outbox.markFailed(id);
-            else outbox.markIndeterminate(id);
+              finishInput(id, result.outcome === "rendered-unconfirmed" || (opts?.verify && result.verified !== true) ? "indeterminate" : "delivered");
+            } else if (result.inputPhase === "attempted" || result.inputPhase === "written") finishInput(id, "indeterminate");
+            else finishInput(id, result.sent === false || result.inputPhase === "not_reached" ? "failed" : "indeterminate");
           }
         } catch { result.warning = [result.warning, "Conditional input receipt could not be finalized; inspect before retrying."].filter(Boolean).join(" "); }
       }
@@ -3166,10 +3170,7 @@ export class SessionTransport {
       let receiptUnconfirmed = false;
       if (admitted) for (const id of ids) {
         try {
-          if (outbox.getById(id)) {
-            if (written || attempted) outbox.markIndeterminate(id);
-            else outbox.markFailed(id);
-          }
+          if (outbox.getById(id)) finishInput(id, written || attempted ? "indeterminate" : "failed");
         } catch { receiptUnconfirmed = true; }
       }
       return withActivity({ ok: false, sessionName, identityContract: 1, outboxIds: ids,

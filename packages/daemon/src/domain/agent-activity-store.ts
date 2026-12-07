@@ -627,16 +627,18 @@ export class AgentActivityStore {
    *  the history without bound, and a late post can't be behind more than the few still in flight. Filtering the session
    *  before the window would make SQLite walk a new session's whole earlier history. Read once per seat on a restart. */
   private latestBySourceOrder(nodeId: string, sessionName: string | null): { seq: number; payload: ReturnType<typeof parseActivityPayload> } | null {
-    const row = this.db.prepare(`
-      SELECT payload, seq FROM (
-        SELECT payload, seq FROM events
-        WHERE node_id = ? AND type = 'agent.activity'
-        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-      WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
-      ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC
-      LIMIT 1`).get(nodeId, sessionName, sessionName) as (EventPayloadRow & { seq: number }) | undefined;
-    return row ? { seq: row.seq, payload: parseActivityPayload(row.payload) } : null;
+    try {
+      const row = this.db.prepare(`
+        SELECT payload, seq FROM (
+          SELECT payload, seq FROM events
+          WHERE node_id = ? AND type = 'agent.activity'
+          ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
+        WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
+        ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
+          COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC
+        LIMIT 1`).get(nodeId, sessionName, sessionName) as (EventPayloadRow & { seq: number }) | undefined;
+      return row ? { seq: row.seq, payload: parseActivityPayload(row.payload) } : null;
+    } catch { return null; } // An unreadable window cannot prove which activity is current.
   }
 
   /** The occupant verdict getLatestForNode gives a record (W2a-1, above): a demoted row when the record isn't the

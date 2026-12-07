@@ -184,6 +184,7 @@ if a later request leaves it out. A held activity-bound send stays available for
 that may already have written input cannot start a second attempt.
 
 The check covers activity the daemon accepted by that point. A hook can still arrive after the final check.
+See the [Claude server error recovery recipe](claude-stopfailure-recovery/README.md) for an opt-in client.
 
 ## Event streams
 

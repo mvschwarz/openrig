@@ -10,6 +10,8 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { ProcessCensus } from "../src/domain/process-census.js";
 import { CodexThreadIdResolver } from "../src/domain/codex-thread-id.js";
@@ -21,7 +23,11 @@ import { resolveExpectedConversation } from "../src/domain/expected-conversation
 import { readProcessTable } from "../src/domain/process-table.js";
 import { sessionAdminRoutes } from "../src/routes/sessions.js";
 import { transportRoutes } from "../src/routes/transport.js";
+import { queueRoutes } from "../src/routes/queue.js";
+import { eventsRoute } from "../src/routes/events.js";
 import { restoreProc, serveFakeProc } from "./helpers/fake-proc.js";
+import { recoverFailure, recoveryId, readEvents } from "../../../docs/reference/claude-stopfailure-recovery/recovery.mjs";
+import type { PersistedEvent } from "../src/domain/types.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222";
@@ -33,7 +39,7 @@ function lstart(d: Date): string {
 }
 const cleanup: Array<() => unknown> = [];
 afterEach(() => { restoreProc(); vi.restoreAllMocks(); syncBuiltinESMExports(); for (const close of cleanup.splice(0).reverse()) close(); });
-function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = false) {
+function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = false, recipe = false) {
   const root = mkdtempSync(join(tmpdir(), "expected-conversation-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const repo = new RigRepository(db), rig = repo.createRig("expected"), node = repo.addNode(rig.id, "team.worker", { runtime });
@@ -47,10 +53,14 @@ function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = fal
     evidence: { registeredPane: "%1", observedPid: 20, observedPanePid: 10, observedPidStartedAt: before, observedPanePidStartedAt: before, observedCommand: runtime, matchedLayer: 1 }, sessionName, observedAt });
   let pasted = false, staged = "", composer = "";
   const frame = () => ({ screen: ["Ready", "────────────────────", `❯ ${composer}`, "────────────────────", "? for shortcuts", ""].join("\n"), cursor: { x: 2 + composer.length, y: 2, width: 240, height: 60 }, inMode: false });
-  let current = A, afterLoad: (() => void) | undefined, beforeKeys: (() => void) | undefined;
+  let current = A, afterLoad: (() => void) | undefined, beforeKeys: (() => void) | undefined, afterEnter: (() => void) | undefined;
   const commands: string[] = [];
   const tmux = new TmuxAdapter(async command => {
-    commands.push(command); if (command.includes("load-buffer")) afterLoad?.(); if (command.includes("paste-buffer")) { pasted = true; composer = staged; } if (command.includes("send-keys") && command.includes("Enter")) composer = ""; return "";
+    commands.push(command);
+    if (command.includes("load-buffer")) afterLoad?.();
+    if (command.includes("paste-buffer")) { pasted = true; composer = staged; }
+    if (command.includes("send-keys") && command.includes("Enter")) { composer = ""; afterEnter?.(); }
+    return "";
   }, { writeFile: async (_path, text) => { staged = text; }, unlink: async () => {}, tmpName: () => join(root, "paste"), bufferName: () => "expected-test" });
   vi.spyOn(tmux, "getPanePid").mockImplementation(async () => { if (pasted) beforeKeys?.(); return 10; });
   vi.spyOn(tmux, "getPaneCommand").mockResolvedValue(runtime === "codex" ? "codex" : "claude");
@@ -74,28 +84,39 @@ function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = fal
   vi.spyOn(store, "readSidecar").mockImplementation(() => ({ ok: true, data: { session_id: current, session_name: sessionName,
     occupant_generation: registry.currentOccupantTenure(node.id)!.generationUuid, sampled_at: new Date().toISOString(), transcript_path: records.get(current), context_window: { used_percentage: 10 } } }));
   vi.spyOn(store, "readCodexTranscriptPath").mockImplementation(id => records.get(id) ?? null);
-  const activityStore = () => new AgentActivityStore({ db, eventBus: new EventBus(db),
+  const eventBus = new EventBus(db);
+  const activityStore = () => new AgentActivityStore({ db, eventBus,
     resolveOccupantGeneration: id => registry.currentOccupantTenure(id)?.generationUuid ?? null });
   let activities = activityStore();
   const createTransport = () => new SessionTransport({ db, rigRepo: repo, sessionRegistry: registry, tmuxAdapter: tmux,
-    contextUsageStore: store, agentActivityStore: activities, listProcesses: async () => rows(), sleep: async () => {} } as never);
+    contextUsageStore: store, agentActivityStore: activities, ...(recipe ? { eventBus } : {}), listProcesses: async () => rows(), sleep: async () => {} } as never);
   let transport = createTransport();
+  const recoveryOwner = "team-owner@expected";
+  const queue = recipe ? new QueueRepository(db, eventBus) : undefined;
+  const outbox = recipe ? new OutboxHandler(db) : undefined;
+  if (recipe) registry.registerSession(repo.addNode(rig.id, "team.owner", { runtime: "terminal" }).id, recoveryOwner);
   const app = new Hono(); app.use("*", async (c, next) => {
     for (const [key, value] of Object.entries({ db, rigRepo: repo, sessionRegistry: registry, tmuxAdapter: tmux, contextUsageStore: store, sessionTransport: transport })) c.set(key as never, value as never);
+    if (recipe) {
+      for (const [key, value] of Object.entries({ eventBus, queueRepo: queue, outboxHandler: outbox })) c.set(key as never, value as never);
+    }
     await next();
   }); app.route("/api/sessions", sessionAdminRoutes); app.route("/api/transport", transportRoutes());
+  if (recipe) { app.route("/api/queue", queueRoutes()); app.route("/api/events", eventsRoute); }
   const expected = { nodeId: node.id, sessionName, runtime, nativeId: A };
   const readUrl = () => `/api/sessions/${sessionName}/generation-record-expected?` + new URLSearchParams({ expectedNodeId: node.id, expectedRuntime: runtime, expectedNativeId: A, sinceBytes: "0" });
   return { root, db, registry, node, tmux, guard, transport, app, expected, commands, store, records, readUrl, processes: rows, before, observedAt,
+    rigId: rig.id, recoveryOwner, outbox, queue, latestActivity: () => activities.getLatestForNode({ nodeId: node.id, sessionName, order: "source" }),
     restartTransport: () => { activities = activityStore(); transport = createTransport(); },
-    report: (hookEvent: string, sourceSequence: number, subtype?: string) => {
+    report: (hookEvent: string, sourceSequence: number, subtype?: string, occurredAt = new Date(Date.parse(observedAt) + sourceSequence).toISOString()) => {
       const occupantGeneration = registry.currentOccupantTenure(node.id)!.generationUuid;
       const recorded = activities.recordHookEvent({ sessionName, nodeId: node.id, generation: occupantGeneration, runtime,
-        hookEvent, sourceSequence, occurredAt: new Date(Date.parse(observedAt) + sourceSequence).toISOString(), subtype });
+        hookEvent, sourceSequence, occurredAt, subtype });
       if (!recorded.ok) throw new Error(recorded.error);
       return { eventSeq: recorded.event.seq, occupantGeneration };
     },
-    replace: () => { current = B; }, onLoad: (fn: () => void) => { afterLoad = fn; }, beforeKeys: (fn: () => void) => { beforeKeys = fn; } };
+    replace: () => { current = B; }, onLoad: (fn: () => void) => { afterLoad = fn; }, beforeKeys: (fn: () => void) => { beforeKeys = fn; },
+    onEnter: (fn: () => void) => { afterEnter = fn; } };
 }
 
 // Observe only the record fd, without counting unrelated module-loader reads.
@@ -231,6 +252,17 @@ describe("an expected activity on conditional input", () => {
     expect(enters(f)).toHaveLength(1);
   });
 
+  it.each(["expired", "unreadable"])("leaves terminal checks in charge when the named activity is %s", async kind => {
+    const f = fixture();
+    const original = f.report("StopFailure", 1, "server_error", kind === "expired" ? "2020-01-01T00:00:00.000Z" : undefined);
+    if (kind === "unreadable") f.db.prepare("UPDATE events SET payload=? WHERE seq=?").run("invalid JSON", original.eventSeq);
+    const response = await post(f, original);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ activityCondition: "unchecked" });
+    expect(pastes(f)).toHaveLength(1);
+    expect(enters(f)).toHaveLength(1);
+  });
+
   it("keeps the condition across a retained send and a restart", async () => {
     const f = fixture("claude-code", true);
     const original = f.report("StopFailure", 1, "server_error");
@@ -271,6 +303,114 @@ describe("an expected activity on conditional input", () => {
     expect(await response.json()).not.toHaveProperty("activityCondition");
     expect(pastes(f)).toHaveLength(1);
     expect(enters(f)).toHaveLength(1);
+  });
+});
+
+describe("the opt-in Claude StopFailure recovery recipe", () => {
+  function lab(wake = true) {
+    const f = fixture("claude-code", true, true);
+    const { nodeId, sessionName } = f.expected;
+    const config = { eventLogId: "test-log", rigId: f.rigId, senderSession: f.recoveryOwner,
+      seats: { [sessionName]: { logicalId: "team.worker", recoveryOwner: f.recoveryOwner } }, wake };
+    const checkpoint = { eventLogId: config.eventLogId, cursor: 0, attempts: {} };
+    const requests: string[] = [];
+    let stopped = false;
+    let loseCreateReply = false;
+    const request = async (path: string, body?: unknown) => {
+      requests.push(path);
+      // Simulate observations of the pane. Events, the queue, receipt custody and terminal send use their real routes.
+      if (path.startsWith(`/api/rigs/${f.rigId}/nodes/`)) return { ok: true, status: 200, body: {
+        nodeId, canonicalSessionName: sessionName, runtime: "claude-code", attachmentType: "tmux", sessionStatus: stopped ? "exited" : "running",
+        lifecycleState: stopped ? "detached" : "running", intentionallyStopped: stopped, agentActivity: f.latestActivity(),
+      } };
+      if (path === "/api/transport/capture") return { ok: true, status: 200, body: { inputBox: { status: "empty", confidence: "high" } } };
+      if (path.startsWith("/api/seat/status/")) return { ok: true, status: 200, body: { inputRoute: "typed", typingGuard: { effectiveMode: "draft-aware", pending: false } } };
+      const response = await f.app.request(path, { headers: { "X-OpenRig-Session": config.senderSession, "Content-Type": "application/json" },
+        ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }) });
+      if (path === "/api/queue/create" && loseCreateReply) throw new Error("lost create receipt");
+      return { ok: response.ok, status: response.status, body: await response.json(), created: response.headers.get("X-OpenRig-Queue-Created") === "1" };
+    };
+    const handle = () => recoverFailure(config, checkpoint, { request, save: async () => {}, report: () => {} });
+    const read = async (sequence: number): Promise<PersistedEvent> => {
+      const response = await f.app.request(`/api/events?rigId=${f.rigId}`, { headers: { "Last-Event-ID": String(sequence - 1) } });
+      for await (const event of readEvents(response)) if (event.seq === sequence) return event;
+      throw new Error(`No accepted event ${sequence}`);
+    };
+    const failure = async (order: number) => await read(f.report("StopFailure", order, "server_error").eventSeq);
+    const id = (event: PersistedEvent) => recoveryId(config.eventLogId, event);
+    return { f, requests, handle, read, failure, id, checkpoint, request,
+      stop: () => { stopped = true; }, loseCreateReply: () => { loseCreateReply = true; } };
+  }
+
+  it("wakes the same conversation once, records a later Stop, and routes a repeat after the first row closed", async () => {
+    const t = lab();
+    const artifact = join(t.f.root, "lab-artifact.txt");
+    const original = await t.failure(1);
+    t.f.onEnter(() => { t.f.report("UserPromptSubmit", 2); writeFileSync(artifact, "resumed original task\n"); });
+    await t.handle()(original);
+    expect(fs.readFileSync(artifact, "utf8")).toBe("resumed original task\n");
+    expect(t.f.outbox!.getById(t.id(original))?.deliveryState).toBe("delivered");
+    const completed = await t.read(t.f.report("Stop", 3).eventSeq);
+    await t.handle()(completed);
+    const trail = await t.request(`/api/queue/${t.id(original)}/transitions`);
+    expect(trail.body).toEqual(expect.arrayContaining([expect.objectContaining({ transitionNote: expect.stringContaining("after the confirmed wake") })]));
+    const closed = await t.request(`/api/queue/${t.id(original)}/update`, { state: "done", closureReason: "no-follow-on", transitionNote: "Verified the lab artifact." });
+    expect(closed.ok).toBe(true);
+    const later = await t.failure(4);
+    await t.handle()(later);
+    expect(t.f.queue!.getById(t.id(later))).toMatchObject({ destinationSession: t.f.recoveryOwner, body: expect.stringContaining("A wake was already spent") });
+    expect(t.f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
+    expect(t.f.commands.filter(command => command.includes("send-keys") && command.includes("Enter"))).toHaveLength(1);
+    expect(t.requests.some(path => path.includes("restart"))).toBe(false);
+  });
+
+  it("reconciles a lost queue receipt by exact ID, then replays the stream without a second create or a wake", async () => {
+    const t = lab();
+    const event = await t.failure(1);
+    t.loseCreateReply();
+    await t.handle()(event);
+    const replay = await t.read(event.seq);
+    t.checkpoint.cursor = 0; // Simulate interruption before the on-disk cursor reached this event.
+    await t.handle()(replay);
+    expect(t.f.queue!.getById(t.id(event))?.qitemId).toBe(t.id(event));
+    expect(t.requests.filter(path => path === "/api/queue/create")).toHaveLength(1);
+    expect(t.requests.filter(path => path === "/api/transport/send-expected")).toHaveLength(0);
+    expect(t.checkpoint.cursor).toBe(event.seq);
+  });
+
+  it("leaves a newer failure eligible when the obsolete wake never pasted", async () => {
+    const t = lab();
+    const old = await t.failure(1);
+    let later: number | undefined;
+    t.f.onLoad(() => { later ??= t.f.report("StopFailure", 2, "server_error").eventSeq; });
+    await t.handle()(old);
+    expect(t.f.outbox!.getById(t.id(old))?.deliveryState).toBe("failed");
+    expect(t.f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(0);
+    t.f.onEnter(() => { t.f.report("UserPromptSubmit", 3); });
+    const newer = await t.read(later!);
+    await t.handle()(newer);
+    expect(t.f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
+    expect(t.f.outbox!.getById(t.id(newer))?.deliveryState).toBe("delivered");
+  });
+
+  it.each(["stopped", "newer activity", "old occupant", "unmapped"])("creates no recovery row or input for %s", async reason => {
+    const t = lab();
+    const event = await t.failure(1) as Extract<PersistedEvent, { type: "agent.activity" }>;
+    if (reason === "stopped") t.stop();
+    if (reason === "newer activity") t.f.report("Stop", 2);
+    const candidate = reason === "unmapped" ? { ...event, sessionName: "other@expected" }
+      : reason === "old occupant" ? { ...event, activity: { ...event.activity, generation: "previous-occupant" } } : event;
+    await t.handle()(candidate);
+    expect(t.requests.filter(path => path === "/api/queue/create" || path === "/api/transport/send-expected")).toEqual([]);
+    expect(t.f.commands.filter(command => command.includes("paste-buffer") || command.includes("send-keys"))).toEqual([]);
+  });
+
+  it("observation mode advances its cursor without a queue or terminal write", async () => {
+    const t = lab(false);
+    const event = await t.failure(1);
+    await t.handle()(event);
+    expect(t.checkpoint.cursor).toBe(event.seq);
+    expect(t.requests.filter(path => path === "/api/queue/create" || path === "/api/transport/send-expected" || path.endsWith("/update"))).toEqual([]);
   });
 });
 
