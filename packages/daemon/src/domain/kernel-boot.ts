@@ -114,6 +114,7 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
   // the builtin path stays out of the way.
   if (kernelAlreadyManaged(deps.rigRepo)) {
     const managed = classifyManagedKernel(deps.rigRepo, deps.sessionRegistry, deps.detachedAtStart);
+    let interruptedDetail: string | undefined;
     if (managed.kind === "lost" && deps.restoreLostKernel) {
       // Startup reconcile found none of its seats running and marked them detached: a reboot or
       // crash took it down, not `rig down` (which marks them exited). Bring it back as it was.
@@ -126,18 +127,30 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
       const rigId = kernels[0]!.id;
       const interrupted = await probeInterruptedKernelRestore(deps.eventBus.db, deps.rigRepo, deps.sessionRegistry,
         rigId, deps.probeKernelSession);
-      if (interrupted) {
+      if (interrupted.kind === "ready") {
         const seats = deps.rigRepo.getRig(rigId)?.nodes.map(node => node.logicalId) ?? [];
-        log("info", `kernel-boot: continuing interrupted automatic restore ${interrupted.attemptId}`);
-        tracker.startBooting(recordedVariant, deps.restoreLostKernel(rigId, interrupted), seats, { existingRestore: true });
+        log("info", `kernel-boot: continuing interrupted automatic restore ${interrupted.attempt.attemptId}`);
+        tracker.startBooting(recordedVariant, deps.restoreLostKernel(rigId, interrupted.attempt), seats, { existingRestore: true });
         return tracker;
       }
+      if (interrupted.kind === "blocked") {
+        const reason = {
+          progress_changed: "the recorded restore progress changed",
+          seats_changed: "the recorded seats or occupants changed",
+          terminal_present: "a recorded tmux session still exists",
+          terminal_unconfirmed: "tmux could not confirm session absence",
+        }[interrupted.reason];
+        const next = interrupted.reason === "terminal_present"
+          ? "To recover one stopped seat while others run, start with: rig launch kernel <logical id> --plan"
+          : "Check the current seats with: rig ps --nodes -A";
+        interruptedDetail = `Interrupted kernel restore ${interrupted.attemptId} could not continue because ${reason}. ${next}`;
+      }
     }
-    log("info", `kernel-boot: kernel rig already managed (${managed.kind}); skipping builtin boot`);
+    log("info", `kernel-boot: ${interruptedDetail ?? `kernel rig already managed (${managed.kind}); skipping builtin boot`}`);
     // A stale kernel stays down on purpose; say why and how to bring it back (`rig start` prints it).
-    tracker.setSkipped(managed.kind === "stale"
+    tracker.setSkipped(interruptedDetail ?? (managed.kind === "stale"
       ? "kernel rig already managed; it was already down before this daemon start, so it was not restored. Bring it back with: rig up kernel --existing"
-      : "kernel rig already managed", recordedVariant);
+      : "kernel rig already managed"), recordedVariant);
     // A kernel whose seats are known (running, stopped with `rig down`, or already down before this start)
     // is reported from those seats once they are up, including after `rig up kernel --existing`. One this
     // start can't classify (`unknown`, such as a restore already launching) keeps the skip as before.

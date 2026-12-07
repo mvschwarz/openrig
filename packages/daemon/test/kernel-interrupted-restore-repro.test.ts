@@ -67,7 +67,7 @@ async function stopWhileTerminalIsUnreadable(saved: SavedKernel): Promise<SavedK
 }
 
 async function observeNextBoot({ image, rigId, snapshotId }: SavedKernel, change?:
-  "stop-request" | "release" | "replacement" | "present" | "unknown" | "legacy" | "interrupt-again") {
+  "stop-request" | "release" | "replacement" | "present" | "unknown" | "invalid-progress" | "legacy" | "interrupt-again") {
   const db = new Database(image);
   const fixture = kernelRuntimeFixture(change === "interrupt-again" ? { at: "create", heldSeat: advisor } : undefined);
   const { tmux, adapter, listProcesses, live } = fixture;
@@ -95,6 +95,10 @@ async function observeNextBoot({ image, rigId, snapshotId }: SavedKernel, change
     }
     if (change === "present") live.add(advisor);
     if (change === "unknown") tmux.probeSession = vi.fn(async () => ({ state: "transport_unavailable", cause: "fixture unavailable" }));
+    if (change === "invalid-progress") {
+      const progress = db.prepare("UPDATE events SET payload = '{}' WHERE type = 'restore.kernel_seat_cleared'").run();
+      expect(progress.changes).toBeGreaterThan(0);
+    }
     if (change === "legacy") db.prepare("UPDATE events SET payload = json_remove(payload, '$.kernelRecovery') WHERE type = 'restore.started'").run();
     const reconcile = await new Reconciler({
       db,
@@ -121,7 +125,7 @@ async function observeNextBoot({ image, rigId, snapshotId }: SavedKernel, change
       probeKernelSession: name => tmux.probeSession(name),
     });
     try {
-      const state = tracker.getStatus().kernelState;
+      const { kernelState: state, detail } = tracker.getStatus();
       let nextInterruption: SavedKernel | undefined;
       if (change === "interrupt-again" && restore.mock.calls.length > 0) {
         await fixture.atGate;
@@ -132,7 +136,7 @@ async function observeNextBoot({ image, rigId, snapshotId }: SavedKernel, change
       const attempts = db.prepare(
         "SELECT type, json_extract(payload, '$.snapshotId') AS snapshotId FROM events WHERE rig_id = ? AND type IN ('restore.started', 'restore.completed') ORDER BY seq",
       ).all(rigId);
-      return { before, attempts, state, restore, outcome, live: [...live], nextInterruption };
+      return { before, attempts, state, detail, restore, outcome, live: [...live], nextInterruption };
     } finally {
       fixture.release();
       tracker.stop();
@@ -185,13 +189,27 @@ describe("a second daemon start after kernel recovery is interrupted", () => {
     expect(result.live.toSorted()).toEqual([advisor, name]);
   });
 
-  it.each(["stop-request", "release", "replacement", "present", "unknown", "legacy"] as const)(
-    "keeps the interrupted restore parked with %s evidence", async change => {
-      const result = await observeNextBoot(await snapshotAtInterruption(), change);
-      expect(result.state).toBe("skipped");
-      expect(result.restore).not.toHaveBeenCalled();
-      expect(result.live).toEqual(change === "present" ? [advisor] : []);
-    });
+  it.each([
+    ["release", "recorded seats or occupants changed", "rig ps --nodes -A"],
+    ["replacement", "recorded seats or occupants changed", "rig ps --nodes -A"],
+    ["present", "a recorded tmux session still exists", "rig launch kernel <logical id> --plan"],
+    ["unknown", "tmux could not confirm session absence", "rig ps --nodes -A"],
+    ["invalid-progress", "recorded restore progress changed", "rig ps --nodes -A"],
+  ] as const)("explains why the interrupted restore remains parked with %s evidence", async (change, reason, nextStep) => {
+    const result = await observeNextBoot(await snapshotAtInterruption(), change);
+    expect(result.state).toBe("skipped");
+    expect(result.detail).toContain("Interrupted kernel restore");
+    expect(result.detail).toContain(reason);
+    expect(result.detail).toContain(nextStep);
+    expect(result.restore).not.toHaveBeenCalled();
+    expect(result.live).toEqual(change === "present" ? [advisor] : []);
+  });
+
+  it.each(["stop-request", "legacy"] as const)("preserves the existing skip for %s", async change => {
+    const result = await observeNextBoot(await snapshotAtInterruption(), change);
+    expect(result).toMatchObject({ state: "skipped", detail: "kernel rig already managed", live: [] });
+    expect(result.restore).not.toHaveBeenCalled();
+  });
 
   it("can retry again when the previous retry was interrupted before launch", async () => {
     const second = await observeNextBoot(await snapshotAtInterruption(), "interrupt-again");

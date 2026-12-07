@@ -547,12 +547,13 @@ export class RestoreOrchestrator {
     // Recheck the interrupted attempt with the seat leases held, before any restore mutation.
     let kernelRecovery: KernelRestoreWitness | undefined;
     if (opts?.interruptedKernelRestore) {
-      const interrupted = await probeInterruptedKernelRestore(this.db, this.rigRepo, this.sessionRegistry, rigId,
+      const probe = await probeInterruptedKernelRestore(this.db, this.rigRepo, this.sessionRegistry, rigId,
         name => this.tmuxAdapter.probeSession(name));
-      if (!opts.automatic || interrupted?.attemptId !== opts.interruptedKernelRestore.attemptId
-        || interrupted.snapshotId !== snapshotId) {
+      if (!opts.automatic || probe.kind !== "ready" || probe.attempt.attemptId !== opts.interruptedKernelRestore.attemptId
+        || probe.attempt.snapshotId !== snapshotId) {
         return { ok: false, code: "rig_not_stopped", message: "The interrupted kernel restore no longer owns the same seats or their terminal absence is unconfirmed." };
       }
+      const interrupted = probe.attempt;
       const sessions = new Map(this.sessionRegistry.getSessionsForRig(rigId).map(session => [session.id, session]));
       if (interrupted.seats.some(seat => {
         const saved = resolveActiveSnapshotSession(snapshot.data, seat.nodeId);

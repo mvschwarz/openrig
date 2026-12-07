@@ -30,6 +30,15 @@ export interface InterruptedKernelRestore {
   seats: KernelRestoreSeat[];
 }
 
+type InterruptedRestoreBlock = "progress_changed" | "seats_changed" | "terminal_present" | "terminal_unconfirmed";
+type InterruptedRestoreProbe = { kind: "none" }
+  | { kind: "blocked"; attemptId: number; reason: InterruptedRestoreBlock }
+  | { kind: "ready"; attempt: InterruptedKernelRestore };
+
+function parsePayload(payload: string): unknown {
+  try { return JSON.parse(payload); } catch { return undefined; }
+}
+
 function matchesSeats(db: Database.Database, sessions: SessionRegistry, seats: KernelRestoreSeat[]): boolean {
   const newest = db.prepare(`SELECT id, session_name, status, intentionally_stopped, origin
     FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`);
@@ -63,54 +72,71 @@ export function captureKernelRestoreWitness(db: Database.Database, sessions: Ses
 }
 
 function readInterruptedKernelRestore(db: Database.Database, rigs: RigRepository, sessions: SessionRegistry,
-  rigId: string): InterruptedKernelRestore | null {
+  rigId: string): InterruptedRestoreProbe {
   const rig = rigs.getRig(rigId);
   const kernels = rigs.findUnarchivedRigsByName("kernel");
-  if (!rig || kernels.length !== 1 || kernels[0]?.id !== rigId) return null;
+  if (!rig || kernels.length !== 1 || kernels[0]?.id !== rigId) return { kind: "none" };
   const latest = db.prepare(`SELECT seq, type, payload FROM events WHERE rig_id = ?
     AND type IN ('restore.started', 'restore.completed', 'restore.subset_completed', 'rig.stopped') ORDER BY seq DESC LIMIT 1`)
     .get(rigId) as { seq: number; type: string; payload: string } | undefined;
-  if (latest?.type !== "restore.started") return null;
-  const started = startedSchema.safeParse(JSON.parse(latest.payload));
-  if (!started.success) return null;
+  if (latest?.type !== "restore.started") return { kind: "none" };
+  const started = startedSchema.safeParse(parsePayload(latest.payload));
+  if (!started.success) return { kind: "none" };
   const { snapshotId, kernelRecovery } = started.data;
+  const invalidProgress = { kind: "blocked", attemptId: latest.seq, reason: "progress_changed" } as const;
   const progressRows = db.prepare(`SELECT payload FROM events WHERE rig_id = ? AND seq > ?
     AND type IN ('restore.kernel_seat_cleared', 'restore.kernel_seat_compensated') ORDER BY seq`)
     .all(rigId, latest.seq) as Array<{ payload: string }>;
   const progress = new Map<string, boolean>();
   for (const row of progressRows) {
-    const event = progressSchema.safeParse(JSON.parse(row.payload));
-    if (!event.success || event.data.rigId !== rigId || event.data.attemptId !== latest.seq) return null;
+    const event = progressSchema.safeParse(parsePayload(row.payload));
+    if (!event.success || event.data.rigId !== rigId || event.data.attemptId !== latest.seq) return invalidProgress;
     const { type, nodeId } = event.data;
     const cleared = type === "restore.kernel_seat_cleared";
     // One clear per seat in an attempt, followed at most by its compensation.
-    if (cleared ? progress.has(nodeId) : progress.get(nodeId) !== true) return null;
+    if (cleared ? progress.has(nodeId) : progress.get(nodeId) !== true) return invalidProgress;
     progress.set(nodeId, cleared);
   }
-  if (kernelRecovery.seats.some(seat => seat.cleared && progress.has(seat.nodeId))) return null;
+  if (kernelRecovery.seats.some(seat => seat.cleared && progress.has(seat.nodeId))) return invalidProgress;
   const seats = kernelRecovery.seats.map(seat => {
     const clearedThisAttempt = progress.get(seat.nodeId);
     progress.delete(seat.nodeId);
     return { ...seat, cleared: clearedThisAttempt ?? seat.cleared };
   });
   const nodeIds = new Set(seats.map(seat => seat.nodeId));
-  if (progress.size || seats.length !== rig.nodes.length || nodeIds.size !== seats.length
-    || rig.nodes.some(node => !nodeIds.has(node.id)) || !matchesSeats(db, sessions, seats)) return null;
-  return { attemptId: latest.seq, snapshotId, seats };
+  if (progress.size) return invalidProgress;
+  if (seats.length !== rig.nodes.length || nodeIds.size !== seats.length
+    || rig.nodes.some(node => !nodeIds.has(node.id)) || !matchesSeats(db, sessions, seats)) {
+    return { kind: "blocked", attemptId: latest.seq, reason: "seats_changed" };
+  }
+  return { kind: "ready", attempt: { attemptId: latest.seq, snapshotId, seats } };
 }
 
 /** Require positive absence on the terminal server. Reread the attempt and seats after the probe. */
 export async function probeInterruptedKernelRestore(db: Database.Database, rigs: RigRepository, sessions: SessionRegistry,
-  rigId: string, probe: (name: string) => Promise<SessionProbe>): Promise<InterruptedKernelRestore | null> {
+  rigId: string, probe: (name: string) => Promise<SessionProbe>): Promise<InterruptedRestoreProbe> {
+  let before: InterruptedRestoreProbe;
   try {
-    const before = readInterruptedKernelRestore(db, rigs, sessions, rigId);
-    if (!before) return null;
-    const terminal = await Promise.all(before.seats.map(seat => probe(seat.sessionName)));
-    if (!terminal.every(result => result.state === "absent")) return null;
+    before = readInterruptedKernelRestore(db, rigs, sessions, rigId);
+  } catch {
+    return { kind: "none" }; // Unreadable evidence cannot establish a usable attempt.
+  }
+  if (before.kind !== "ready") return before;
+  const { attemptId, seats } = before.attempt;
+  try {
+    const terminal = await Promise.all(seats.map(seat => probe(seat.sessionName)));
+    if (terminal.some(result => result.state === "present")) return { kind: "blocked", attemptId, reason: "terminal_present" };
+    if (!terminal.every(result => result.state === "absent")) return { kind: "blocked", attemptId, reason: "terminal_unconfirmed" };
+  } catch {
+    return { kind: "blocked", attemptId, reason: "terminal_unconfirmed" };
+  }
+  try {
     const after = readInterruptedKernelRestore(db, rigs, sessions, rigId);
-    if (after?.attemptId === before.attemptId && after.seats.every((seat, index) => seat.cleared === before.seats[index]?.cleared)) {
+    if (after.kind === "blocked" && after.attemptId === attemptId) return after;
+    if (after.kind === "ready" && after.attempt.attemptId === attemptId
+      && after.attempt.seats.every((seat, index) => seat.cleared === seats[index]?.cleared)) {
       return after;
     }
-  } catch { /* Corrupt or unavailable evidence cannot authorize a second launch. */ }
-  return null;
+  } catch { /* The second read must still prove the same attempt. */ }
+  return { kind: "blocked", attemptId, reason: "progress_changed" };
 }
