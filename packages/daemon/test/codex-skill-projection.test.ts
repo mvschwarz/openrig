@@ -24,7 +24,7 @@ if (start < 0 || end < start) throw new Error("Production projection planning bl
 const buildPlan = new Function(
   "planProjection", "claudeConflictTargetPath", "projectionConflictWarnings", "nodePath",
   "input", "configResult", "resolveResult", "projectionManifest", "launchResult", "canonicalSessionName", "adapter",
-  "keptSkillWarnings", "earlyRejections", "claudeSkillTargetRoot", "codexSkillTargetRoot",
+  "keptSkillWarnings", "earlyRejections", "claudeSkillTargetRoot", "codexSkillTargetRoot", "claudeManagedBlockFile",
   instantiator.slice(start, end) + "\nreturn planResult.plan;",
 );
 
@@ -59,13 +59,14 @@ function fixture(target: "absent" | "identical" | "edited", runtime = "codex", f
   };
   let resolveTargetPath: NonNullable<ProjectionInput["resolveTargetPath"]>;
   const plan: ProjectionPlan = buildPlan.call(
-    { deps: { fsOps, rigRepo: { getRigClaudeManagedBlockFile: () => "CLAUDE.local.md" } } },
+    { deps: { fsOps } },
     (input: ProjectionInput) => { resolveTargetPath = input.resolveTargetPath!; return planProjection(input); },
     claudeConflictTargetPath, projectionConflictWarnings, nodePath,
     { member: { runtime }, rigId: "fixture", force }, { config }, { collisions: [] },
     { lastHash: (path: string) => path === codexFile ? hashContent(sourceText) : null },
     // A seat without its own skill storage (OPR.0.7.0.13): its targets stay in the project, as before.
     { warnings: [] }, "dev-check@fixture", {}, [], [], undefined, undefined,
+    runtime === "claude-code" ? "CLAUDE.local.md" : undefined,
   );
   const adapter = new CodexRuntimeAdapter({
     fsOps,
