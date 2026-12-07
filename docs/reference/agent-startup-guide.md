@@ -781,7 +781,8 @@ A launch that carries developer instructions writes no new blocks to the reposit
 handover or resume left there are refreshed from their sources, by the same rule as every other managed block. That
 matters because the launch text asks Codex to follow `AGENTS.md` where the two differ. A block that file holds as its
 source reads once the startup's refreshes are done isn't sent with the launch as well, so Codex gets it once. The launch
-still carries it when the copy differs (an edit is kept), when the folder has an `AGENTS.override.md`, when a Codex
+still carries it when the copy differs (an edit is kept), when the seat launches through a launch wrapper (which can
+change the Codex home), when the folder has an `AGENTS.override.md`, when a Codex
 config layer OpenRig reads sets `project_doc_max_bytes`, `project_root_markers` or `project_doc_fallback_filenames`, or
 when the block ends past Codex's default 32 KiB of project `AGENTS.md` text, counted from the repository root.
 

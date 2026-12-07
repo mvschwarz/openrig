@@ -1821,10 +1821,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   /** Whether Codex reads `blockId` in the seat's AGENTS.md whole and as `content`: every copy matches it, no marker lost its
    *  pair, no AGENTS.override.md takes the file's place, and the block ends within Codex's default 32 KiB project-document
-   *  budget, counted from the nearest `.git` folder up the tree (the seat's folder alone without one). A config layer setting
-   *  `project_doc_max_bytes`, `project_root_markers` or `project_doc_fallback_filenames`, or anything unreadable, answers no,
-   *  so the launch carries the block. */
+   *  budget, counted from the nearest `.git` folder up the tree (the seat's folder alone without one). A launch wrapper, a
+   *  config layer setting `project_doc_max_bytes`, `project_root_markers` or `project_doc_fallback_filenames`, or anything
+   *  unreadable answers no, so the launch carries the block. */
   private codexReadsCurrentBlock(binding: NodeBinding, targetPath: string, blockId: string, content: string): boolean {
+    // A launch wrapper runs after OpenRig's environment and can change the Codex home (`env CODEX_HOME=…`), so the config
+    // OpenRig reads here may not be the one the launched Codex reads.
+    if (binding.launchWrapper?.length) return false;
     try {
       const cwd = nodePath.dirname(targetPath);
       if (!this.fs.exists(targetPath) || this.fs.exists(nodePath.join(cwd, "AGENTS.override.md"))) return false;

@@ -3309,6 +3309,30 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     expect(text?.includes("Team culture."), text).toBe(carried);
   });
 
+  // #4247: a launch wrapper runs after OpenRig's environment and can select another Codex home, whose config OpenRig doesn't
+  // read, so a launch through one carries the block even when AGENTS.md holds it as its source reads.
+  it("a fresh launch through a launch wrapper carries a block the seat's AGENTS.md holds", async () => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      "/project/AGENTS.md": `# Ours\n\n${cultureBlock("Team culture.")}` }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const seatLaunchEnvironment = { command: vi.fn(async (_session: string, cmd: string, target: { launchWrapper?: readonly string[] }) =>
+      `${(target.launchWrapper ?? []).map((a) => `'${a}'`).join(" ")} ${cmd}`) } as never;
+    const adapter = new CodexRuntimeAdapter({
+      tmux, fsOps: fs, codexHome: HOME, listProcesses: () => [], sleep: async () => {}, seatLaunchEnvironment,
+      resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.164.0" }),
+    });
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true,
+      launchWrapper: ["/usr/bin/env", "CODEX_HOME=/other-home"] } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    expect(sent).toContain("'/usr/bin/env' 'CODEX_HOME=/other-home' ");
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
   // #4247: whether a block still goes with the launch is decided once the startup's refreshes are done. Here culture.md is
   // processed first, and a later #2456 refresh of team.md can grow the file past Codex's 32 KiB.
   const managedBlock = (id: string, body: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: ${id} -->\n${body}\n<!-- END OpenRig MANAGED BLOCK: ${id} -->\n`;
