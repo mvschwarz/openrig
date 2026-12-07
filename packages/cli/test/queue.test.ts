@@ -2808,17 +2808,17 @@ describe("rig queue CLI", () => {
     }
   });
 
-  it("S4b final RED: list --owned without either seat identity refuses before any GET", async () => {
+  it.each(["--owned", "--mine"])("list %s without either seat identity refuses before listing", async (scope) => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "");
     vi.stubEnv("RIGGED_SESSION_NAME", "");
     const { deps, calls } = makeDeps();
     const program = createProgram({ queueDeps: deps });
     program.exitOverride();
 
-    await program.parseAsync(["node", "rig", "queue", "list", "--owned", "--json"]);
+    await program.parseAsync(["node", "rig", "queue", "list", scope, "--json"]);
 
     expect(process.exitCode).toBe(1);
-    expect(errors.join("\n")).toMatch(/--owned.*OPENRIG_SESSION_NAME.*RIGGED_SESSION_NAME/i);
+    expect(errors.join("\n")).toMatch(new RegExp(`${scope}.*OPENRIG_SESSION_NAME.*RIGGED_SESSION_NAME`, "i"));
     expect(calls.some((call) => call.method === "GET" && call.path.startsWith("/api/queue/list"))).toBe(false);
   });
 

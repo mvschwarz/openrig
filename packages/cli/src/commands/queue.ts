@@ -3218,8 +3218,10 @@ Examples:
           emitHostResolutionError({ error: "host_scope_unsupported", message: `--host ${remote} lists another host's rows: --${opts.owned ? "owned" : "mine"} names this host's seat. Use --destination or --source with the address as that host stores it.` }, useJson);
           return null;
         }
-        if (opts.owned && !sessionName) {
-          console.error("Cannot use --owned: checked OPENRIG_SESSION_NAME and RIGGED_SESSION_NAME, but neither caller seat identity is set. Set one to a canonical seat@rig address, or use --destination <session>.");
+        if (!sessionName && (opts.owned || opts.mine)) {
+          const flag = opts.owned ? "--owned" : "--mine";
+          const filter = opts.owned ? "--destination <session>" : "--source <session> or --destination <session>";
+          console.error(`Cannot use ${flag}: checked OPENRIG_SESSION_NAME and RIGGED_SESSION_NAME, but neither caller seat identity is set. Set one to a canonical seat@rig address, or use ${filter}.`);
           process.exitCode = 1;
           return null;
         }
