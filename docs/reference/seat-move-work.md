@@ -5,6 +5,14 @@ daemon. The destination can be in another rig. The source keeps running and keep
 still reach it. To put a new agent in the same seat, use `rig seat handover` instead. When both names resolve to the
 same seat, the command reports that there is nothing to move and changes nothing.
 
+Each side's queue addresses must be that seat's own, as the session registry decides when a seat registers: its
+session name, and its `<pod>-<member>@<rig>` address. When the registry would give one of them to another seat (a
+running seat that holds it, or a seat that saved it as a session name before, also in an archived rig generation),
+the move is refused with `seat_address_conflict` and nothing moves. A stopped or archived earlier generation of the
+same seat doesn't count, and a running seat keeps its address against a seat that hasn't started. A seat that runs
+under another session name (an adopted one) also gives up rows addressed to its `<pod>-<member>@<rig>` address, and
+as a destination it takes the moved rows and any re-armed timer under that address.
+
 ## What moves
 
 The source's open obligations move: pending, in-progress and blocked rows addressed to it. Rows it sent elsewhere and
@@ -25,12 +33,18 @@ transitions keep their actors.
 - **Blocked:** the blocker and continuation stay. The row's wake:
   - a blocker wake and a repeating wait follow the row; a repeating wait keeps running after the source's agent retires;
   - a one-shot `--wake-after` timer that is still owed is set again for the destination, with the same deadline. An
-    earlier send of it that was proved unsent is retired in the same commit, so it can't also reach the source;
+    earlier send of it that was proved unsent is retired in the same commit, so it can't also reach the source. The
+    new timer's spec is the old one with only its target changed, its reminder, tags and comments as written; a field
+    that read the old target through a YAML alias keeps the value it read. If the watchdog wouldn't read the
+    destination as the target, or would read anything else differently, the move skips the row with the reason. The
+    dry run checks this for another seat, and the apply checks it again for the destination, so an apply can still
+    skip a row the dry run planned to move;
   - a one-shot timer already delivered stays used;
   - a one-shot timer whose send is still under way, of unknown outcome, or failed at a queue-only seat makes the
     move skip the row until the watchdog settles it;
   - a one-shot timer another blocked row also waits on keeps its retry for that row, and the moved row's wake is set
-    again for the destination;
+    again for the destination. If the timer carried the moved row's default reminder, its top-level message now names
+    the rows it still wakes, and the rest of its spec stays as written; a reminder's own text stays as written;
   - a one-shot timer that fired but was held back is still owed, so the row is skipped until that delivery is
     delivered or released;
   - a row whose wake is an attached watchdog job (`--wake-watchdog`) is skipped. Moving watchdog jobs comes later.
@@ -55,14 +69,27 @@ erase removes it with the row.
   the preview (its state, claim, blocker or wake) is skipped and reported. A row added since isn't moved, and is listed.
   With `--strict`, any change moves nothing.
 - An apply prints its move id before it sends. The daemon first records the request and the rows it accepted, then
-  moves them, so a failure while moving leaves nothing moved. If the answer is lost, run the same
-  command with `--move-id <id>`: it finishes those rows, reports the ones already moved as they were, and never moves a
-  row that arrived later. The same move id with a different request is refused.
+  moves them, so a failure while moving leaves nothing moved. If the answer is lost, run the same command with
+  `--move-id <id>`. It reports the rows already moved as they were, and never moves a row that arrived later. It checks
+  each accepted row not yet moved again: a row that changed since is skipped and reported, and with `--strict` any
+  change refuses the batch and moves nothing. After a strict refusal, review a new preview and apply it with a new move
+  id. The same move id with a different request is refused.
+- Once every accepted row has its result, a retry with the move id reads the recorded result by the seats the move
+  recorded, also when a seat's name no longer resolves (its rig was archived or removed, or the name now matches
+  more than one seat), if the retry names that seat as the move did. A name that now resolves to another seat is
+  refused. While a row is unfinished, both seats must resolve.
 
-Each row's result is moved or skipped, with the reason. A plan is bound to
-both seats: a plan made for other seats is refused. The move's records keep each row's id and facts, and only a digest of
-its blocker, so erasing a row leaves no copy of its content there.
+Each row's result is moved or skipped, with the reason. A plan is bound to both seats: a plan made for other seats is
+refused. Each plan row must have every field a dry run gives, of its type. Each row in a dry run's JSON also carries a
+check, a digest of the facts the move reads. On a first apply, a plan row whose facts no longer give its check
+(edited, missing a field, or not from a dry run) is refused with the whole plan before anything is recorded; a retry
+with the move id only compares its plan with the one the move recorded. The check finds a mistake in a plan; it isn't
+a signature. The move's records keep each row's id and facts, and only digests of its blocker, of the move's reason
+and of the plan, so erasing a row leaves no copy of its content there.
 
 Limits in this version: watchdog jobs don't move. A pending row's wake, and the wake of the row that lists the moved
-in-progress rows, are staged in the same commit as the move and delivered after it; if the daemon stops between the
-two, the next start's wake recovery delivers it.
+in-progress rows, are staged in the same commit as the move and delivered after it. If the daemon stops between the
+two, the next start delivers a wake the move saved for later delivery. A wake that wasn't saved (the destination's
+held-message quota was full, or staging it failed) isn't restored at the next start: the moved rows stay at the
+destination and need checking there. The move's result reports each moved pending row's wake as staged or not
+retained.
