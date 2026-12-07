@@ -41,22 +41,23 @@ export function readWakeWindowMs(db: Database.Database, nodeId: string): number 
 export function readWakeWindow(db: Database.Database, nodeId: string): WakeWindowSetting {
   const row = hasTable(db)
     ? db.prepare("SELECT window_ms, actor, reason, changed_at FROM seat_wake_window WHERE node_id = ?").get(nodeId) as
-      { window_ms: number; actor: string; reason: string; changed_at: string } | undefined
+      { window_ms: number; actor: string; reason: string | null; changed_at: string } | undefined
     : undefined;
   return row
     ? { windowSeconds: row.window_ms / 1000, actor: row.actor, reason: row.reason, changedAt: row.changed_at }
     : { windowSeconds: 0, actor: null, reason: null, changedAt: null };
 }
 
-/** Sets the seat's window in whole seconds, 1 to WAKE_WINDOW_MAX_SECONDS, or 0 to turn it off. A window already open
- *  for the seat keeps the length it opened with; once the window is turned off, no new row joins it. */
-export function setWakeWindow(db: Database.Database, nodeId: string, seconds: number, actor: string, reason: string, now = new Date()): WakeWindowSetting {
+/** Sets the seat's window in whole seconds, 1 to WAKE_WINDOW_MAX_SECONDS, or 0 to turn it off. The reason is optional
+ *  (none, or only blanks, is recorded as null); the actor and time are always recorded. A window already open for the
+ *  seat keeps the length it opened with; once the window is turned off, no new row joins it. */
+export function setWakeWindow(db: Database.Database, nodeId: string, seconds: number, actor: string, reason: string | null = null, now = new Date()): WakeWindowSetting {
   if (!Number.isInteger(seconds) || seconds < 0 || seconds > WAKE_WINDOW_MAX_SECONDS) {
     throw new WakeWindowError("invalid_wake_window", `seconds must be a whole number from 0 (off) to ${WAKE_WINDOW_MAX_SECONDS}.`);
   }
-  if (!reason.trim()) throw new WakeWindowError("wake_window_reason_required", "A reason is required.");
+  const recordedReason = reason?.trim() ? reason : null;
   db.prepare(`INSERT INTO seat_wake_window (node_id, window_ms, actor, reason, changed_at) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(node_id) DO UPDATE SET window_ms = excluded.window_ms, actor = excluded.actor, reason = excluded.reason,
-      changed_at = excluded.changed_at`).run(nodeId, seconds * 1000, actor, reason, now.toISOString());
+      changed_at = excluded.changed_at`).run(nodeId, seconds * 1000, actor, recordedReason, now.toISOString());
   return readWakeWindow(db, nodeId);
 }

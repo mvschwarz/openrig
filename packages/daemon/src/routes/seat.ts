@@ -163,8 +163,8 @@ seatRoutes.post("/wake-window/:seatRef", async c => {
   if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
   const parsed = await c.req.json<unknown>().catch(() => null);
   const body = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-  if (typeof body.seconds !== "number" || typeof body.reason !== "string") {
-    return c.json({ ok: false, code: "invalid_wake_window", error: "Supply seconds (0 to turn it off) and a reason." }, 400);
+  if (typeof body.seconds !== "number" || (body.reason !== undefined && body.reason !== null && typeof body.reason !== "string")) {
+    return c.json({ ok: false, code: "invalid_wake_window", error: "Supply seconds (0 to turn it off) and, optionally, a reason as text." }, 400);
   }
   const actor = transportSenderSession(c) ?? UNATTRIBUTED_GUARD_ACTOR;
   let target: ReturnType<typeof guard.target>;
@@ -172,7 +172,7 @@ seatRoutes.post("/wake-window/:seatRef", async c => {
     return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
   }
   try {
-    return c.json({ ok: true, session: target.session, ...setWakeWindow(guard.db, target.nodeId, body.seconds, actor, body.reason) });
+    return c.json({ ok: true, session: target.session, ...setWakeWindow(guard.db, target.nodeId, body.seconds, actor, typeof body.reason === "string" ? body.reason : null) });
   } catch (error) {
     if (error instanceof WakeWindowError) return c.json({ ok: false, code: error.code, error: error.message }, 400);
     throw error;

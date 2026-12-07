@@ -8,7 +8,7 @@ import { seatRoutes } from "../src/routes/seat.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #4490: the seat's wake window setting, off by default: read and set through /api/seat/wake-window/:seatRef, with the
-// actor from the transport header (an ordinary terminal is unattributed) and a required reason.
+// actor from the transport header (an ordinary terminal is unattributed), the time, and an optional reason.
 
 describe("a seat's wake window setting", () => {
   let db: Database.Database;
@@ -47,6 +47,27 @@ describe("a seat's wake window setting", () => {
     expect(await off.json()).toMatchObject({ ok: true, windowSeconds: 0, reason: "back to one wake per row" });
   });
 
+  it("is set and turned off without a reason, still recording who and when", async () => {
+    const set = await post({ seconds: 4 }, "writer@demo");
+    expect(set.status).toBe(200);
+    const setBody = await set.json();
+    expect(setBody).toMatchObject({ ok: true, windowSeconds: 4, actor: "writer@demo", reason: null });
+    expect(Number.isNaN(Date.parse(setBody.changedAt))).toBe(false);
+    expect(await get()).toMatchObject({ windowSeconds: 4, actor: "writer@demo", reason: null, changedAt: setBody.changedAt });
+    const off = await post({ seconds: 0 });
+    expect(off.status).toBe(200);
+    const offBody = await off.json();
+    expect(offBody).toMatchObject({ ok: true, windowSeconds: 0, actor: "unattributed (no seat identity)", reason: null });
+    expect(Number.isNaN(Date.parse(offBody.changedAt))).toBe(false);
+    expect(db.prepare("SELECT window_ms, actor, reason FROM seat_wake_window").get())
+      .toEqual({ window_ms: 0, actor: "unattributed (no seat identity)", reason: null });
+  });
+
+  it("records a blank or null reason as no reason", async () => {
+    expect(await (await post({ seconds: 2, reason: " " })).json()).toMatchObject({ ok: true, windowSeconds: 2, reason: null });
+    expect(await (await post({ seconds: 3, reason: null })).json()).toMatchObject({ ok: true, windowSeconds: 3, reason: null });
+  });
+
   it("records the seat named by the transport's identity header as who set it", async () => {
     const set = await post({ seconds: 5, reason: "my bursts" }, "writer@demo");
     expect(await set.json()).toMatchObject({ ok: true, windowSeconds: 5, actor: "writer@demo" });
@@ -57,7 +78,7 @@ describe("a seat's wake window setting", () => {
     [{ seconds: 21, reason: "too long" }, "invalid_wake_window"],
     [{ seconds: 1.5, reason: "not whole" }, "invalid_wake_window"],
     [{ seconds: -1, reason: "negative" }, "invalid_wake_window"],
-    [{ seconds: 3, reason: " " }, "wake_window_reason_required"],
+    [{ seconds: 3, reason: 5 }, "invalid_wake_window"],
     [{ seconds: "3", reason: "a string" }, "invalid_wake_window"],
   ])("refuses %j and leaves the seat off", async (body, code) => {
     const res = await post(body);

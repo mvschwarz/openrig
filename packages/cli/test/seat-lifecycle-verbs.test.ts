@@ -1052,6 +1052,19 @@ it("set-wake-window posts whole seconds and the reason, refuses others locally, 
   expect(calls).toEqual([]);
 });
 
+it("set-wake-window sets and turns off a window without --reason, posting no reason", async () => {
+  const calls: Array<{ path: string; body: unknown }> = [];
+  const deps = makeDeps({ status: 200, data: { ok: true, windowSeconds: 3 } }, calls);
+  const set = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "3", "--json"], { from: "user" }));
+  const off = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "0"], { from: "user" }));
+  expect(set.exitCode).not.toBe(1);
+  expect(off.exitCode).not.toBe(1);
+  expect(calls).toEqual([
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 3 } },
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 0 } },
+  ]);
+});
+
 it("seat cancel posts an immutable explicit native target and request ID without a status re-resolution", async () => {
   const calls: Array<{ path: string; body: unknown }> = [];
   const deps = makeDeps({ status: 202, data: { receipt: { stage: "pending" } } }, calls);

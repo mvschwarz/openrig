@@ -795,7 +795,7 @@ Examples:
     });
   cmd.command("set-wake-window").argument("<seat>")
     .requiredOption("--seconds <n>", "how long the first routine queue wake waits for others to share it, 1 to 20; 0 turns it off")
-    .requiredOption("--reason <text>").option("--json").description("Set or turn off a seat's queue wake window (off by default)")
+    .option("--reason <text>", "optional; who set it and when are always recorded").option("--json").description("Set or turn off a seat's queue wake window (off by default)")
     .addHelpText("after", `
 Off (the default), each queue row's wake goes as the row arrives. On, when a routine queue row that an agent creates or
 hands off (rig queue create, rig queue handoff) arrives for this seat while it is observed idle at its prompt, its wake
@@ -809,20 +809,20 @@ permission prompts never wait. The wake goes through
 the usual queue delivery, typed or through the hook bridge, with the typing and draft guards unchanged; a row claimed,
 closed or moved while it waited is left out of the wake, and a row for a new occupant of the seat (relaunched or handed
 over while the window was open) never shares a wake with the previous occupant's rows. If the daemon stops with a window
-open, its rows are woken at the next start, like any wake not yet delivered. From a terminal with no seat identity, the change is recorded as
-unattributed.
+open, its rows are woken at the next start, like any wake not yet delivered. The reason is optional; who made the change
+and when are always recorded, and from a terminal with no seat identity the change is recorded as unattributed.
 
 Examples:
   rig seat set-wake-window dev-impl@my-rig --seconds 3 --reason "bursts of handoffs"
-  rig seat set-wake-window dev-impl@my-rig --seconds 0 --reason "back to one wake per row"
+  rig seat set-wake-window dev-impl@my-rig --seconds 0
   rig seat wake-window dev-impl@my-rig
 `)
-    .action(async (seat: string, opts: { seconds: string; reason: string; json?: boolean }) => {
+    .action(async (seat: string, opts: { seconds: string; reason?: string; json?: boolean }) => {
       if (!/^\d+$/.test(opts.seconds) || Number(opts.seconds) > 20) { console.error("Choose --seconds from 0 (off) to 20."); process.exitCode = 1; return; }
-      await guardRequest("POST", `/api/seat/wake-window/${encodeURIComponent(seat)}`, { seconds: Number(opts.seconds), reason: opts.reason }, opts.json);
+      await guardRequest("POST", `/api/seat/wake-window/${encodeURIComponent(seat)}`, { seconds: Number(opts.seconds), ...(opts.reason === undefined ? {} : { reason: opts.reason }) }, opts.json);
     });
   cmd.command("wake-window").argument("<seat>").option("--json")
-    .description("Show a seat's queue wake window: its seconds (0 is off), who set it and why")
+    .description("Show a seat's queue wake window: its seconds (0 is off), who set it, when, and the reason if one was given")
     .action(async (seat: string, opts: { json?: boolean }) => {
       await guardRequest("GET", `/api/seat/wake-window/${encodeURIComponent(seat)}`, undefined, opts.json);
     });

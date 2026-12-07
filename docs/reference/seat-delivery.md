@@ -464,20 +464,27 @@ The bridge only replaces how an admitted message reaches the seat. Watchdog remi
 
 ### Queue wake window (opt-in)
 
-A burst of queue rows to an idle seat wakes it once per row: each wake is one model turn. A seat can opt in to a short
-wake window so that a burst shares one wake. It is off by default, and off is the delivery described above.
+A burst of queue rows to an idle seat sends it one wake notification per row. A seat can opt in to a short wake window
+so that a burst shares one wake notification. It is off by default, and off is the delivery described above. Fewer wake
+notifications are what was measured, with a fake transport and simulated wake delay; how many model turns that saves,
+and the wake delay a real seat sees, are not established.
 
 ```bash
 rig seat set-wake-window dev-impl@my-rig --seconds 3 --reason "bursts of handoffs"
 rig seat wake-window dev-impl@my-rig
-rig seat set-wake-window dev-impl@my-rig --seconds 0 --reason "back to one wake per row"
+rig seat set-wake-window dev-impl@my-rig --seconds 0
 ```
 
-- When a routine queue row that an agent creates or hands off (`rig queue create`, `rig queue handoff`) arrives for a
-  seat with a window set, and the seat is observed idle at its prompt, its wake waits for the window (1 to 20 seconds).
-  The routine rows that arrive for the seat in that time join the same wake, up to 20 rows; the next row opens another
-  window. The window is fixed: a row that arrives in it never extends it. A seat that is busy, waiting on input or whose
-  activity can't be read is woken at once, as with the window off.
+The reason is optional; who made the change and when are always recorded.
+
+- The seat's activity decides whether a window opens. When a routine queue row that an agent creates or hands off
+  (`rig queue create`, `rig queue handoff`) arrives for a seat with a window set and no window is open, and the seat is
+  observed idle at its prompt, its wake waits for the window (1 to 20 seconds). If the seat is busy, waiting on input or
+  its activity can't be read, no window opens and the row is woken at once, as with the window off.
+- Once a window is open, the eligible routine rows that arrive for the seat keep joining it until its fixed end or its
+  cap of 20 rows, whatever the seat's activity by then; they share its one wake. The window is fixed: a row that arrives
+  in it never extends it. After the cap, the next row is treated as the first again and opens another window only if
+  the seat is idle.
 - Rows are recorded at once. Only the wake waits; `rig queue` shows a waiting row as pending, with no wake result yet.
   `rig queue create --verify` and `rig queue handoff --verify` wait up to 30 seconds for the wake's receipt, which is
   why the window is at most 20 seconds: a verified row to a seat with a window still reports its wake.
