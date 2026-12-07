@@ -23,6 +23,7 @@ import { NativePermissionStore } from "./native-permission-store.js";
 import { readSeatClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.js";
 import { RigRepository } from "./rig-repository.js";
+import { refreshRigClaudeManagedBlockFile } from "./claude-managed-block-source.js";
 import { SessionTransport, inspectStartupStagedText } from "./session-transport.js";
 import { watchPromptSubmit, type PromptSubmitWatch } from "./prompt-submit-watch.js";
 import { settleOwnStartupPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, STARTUP_UNCONFIRMED_REASON, waitForClaudeInputBox, type StartupSubmissionDiagnostic } from "./startup-submission-evidence.js";
@@ -496,9 +497,19 @@ export class StartupOrchestrator {
     // guidance through here, so the rig's managed-block destination is bound once
     // for the adapter. Handover does not come here: the successor launches directly
     // and reads the file already written in its cwd.
+    // #4547: a fresh Claude launch (`rig seat launch --fresh`, a restore that doesn't resume natively) takes the
+    // destination from the rig's spec as it is now, unless its caller already resolved it (an added member, whose
+    // conflict check used it). A resume keeps the rig's saved destination.
     const rigRepo = new RigRepository(this.db);
     input = { ...input, binding: { ...input.binding, nonInterruptive: rigRepo.getRigNonInterruptive(input.rigId) } };
-    const claudeManagedBlockFile = input.binding.claudeManagedBlockFile ?? rigRepo.getRigClaudeManagedBlockFile(input.rigId);
+    const freshClaudeLaunch = input.adapter.runtime === "claude-code" && !input.resumeToken && !input.forkSource;
+    let claudeManagedBlockFile = input.binding.claudeManagedBlockFile;
+    if (!claudeManagedBlockFile && freshClaudeLaunch) {
+      const refreshed = refreshRigClaudeManagedBlockFile(rigRepo, input.rigId);
+      if (refreshed.warning) warnings.push(`${input.sessionName ?? input.nodeId}: ${refreshed.warning}`);
+      claudeManagedBlockFile = refreshed.file;
+    }
+    claudeManagedBlockFile ??= rigRepo.getRigClaudeManagedBlockFile(input.rigId) ?? undefined;
     if (claudeManagedBlockFile) input = { ...input, binding: { ...input.binding, claudeManagedBlockFile } };
     // OPR.0.7.0.13: a Claude seat whose plugin OpenRig keeps (already on its CLAUDE_CODE_PLUGIN_DIRS) gets every skill
     // there, profile resources and startup skill files too. A seat without one keeps the project, as before, so a
@@ -762,8 +773,9 @@ export class StartupOrchestrator {
         JSON.stringify(input.startupActions),
         input.adapter.runtime,
       );
-      // The chosen guidance file rides with the context it was chosen for; the row above leaves it null otherwise.
-      if (input.binding.guidanceFile) {
+      // The chosen guidance file rides with the context it was chosen for; the row above leaves it null otherwise. A fresh
+      // Claude launch wrote to the rig's current destination, so its context follows the rig setting (null).
+      if (input.binding.guidanceFile && !freshClaudeLaunch) {
         this.db.prepare("UPDATE node_startup_context SET guidance_file = ? WHERE node_id = ?").run(input.binding.guidanceFile, input.nodeId);
       }
     } catch (error) {

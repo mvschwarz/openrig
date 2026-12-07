@@ -31,6 +31,8 @@ import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { isSeatSkillsBootstrapLine } from "../src/domain/startup-orchestrator.js";
 import { managedBlockRecords } from "../src/domain/managed-block-records.js";
+import { refreshRigClaudeManagedBlockFile } from "../src/domain/claude-managed-block-source.js";
+import { recordedGuidanceFile, seatGuidanceFile } from "../src/domain/restore-guidance.js";
 
 // #25 — a rig can send Claude Code's OpenRig-managed blocks to CLAUDE.local.md
 // instead of the (often git-tracked) CLAUDE.md. These drive the real
@@ -160,6 +162,15 @@ function wire(db: ReturnType<typeof createDb>, home: string) {
     adapters: { "claude-code": claude, codex: noopAdapter("codex"), terminal: noopAdapter("terminal") },
   } as never);
   return { rigRepo, podRepo, sessionRegistry, eventBus, tmux, nodeLauncher, startupOrchestrator, claude, inst };
+}
+
+/** Records the rig as brought up from rig.yaml (as `rig up` does) and then edits that file. */
+function bootstrappedFrom(f: ReturnType<typeof fixture>, rigId: string, managedBlocksYaml: string): void {
+  const specPath = nodePath.join(f.rigRoot, "rig.yaml");
+  const bootstraps = new BootstrapRepository(f.db);
+  const run = bootstraps.createRun("rig_spec", specPath);
+  bootstraps.updateRunStatus(run.id, "completed", { rigId });
+  fs.writeFileSync(specPath, rigYaml(managedBlocksYaml, f.cwd));
 }
 
 async function launched(f: ReturnType<typeof fixture>): Promise<string> {
@@ -322,9 +333,10 @@ describe("#25 carriage — the selection holds across the lifecycle", () => {
   // Restore after a daemon restart: reopened DB, real pod-aware RestoreOrchestrator.
   // `withResumeToken: false` forces a fresh-primed relaunch, which replays startup;
   // an exact native resume replays nothing by design (D6a containment).
-  async function restoreAfterRestart(withResumeToken: boolean) {
+  async function restoreAfterRestart(withResumeToken: boolean, editedSpec?: string) {
     const f = fixture(LOCAL, { claudeMd: OLD_BLOCKS_CLAUDE_MD });
     const rigId = await launched(f);
+    if (editedSpec !== undefined) bootstrappedFrom(f, rigId, editedSpec);
     const node = f.rigRepo.getRig(rigId)!.nodes[0]!;
     const session = f.sessionRegistry.getSessionsForRig(rigId).find((s) => s.nodeId === node.id)!;
     f.sessionRegistry.updateStatus(session.id, "running");
@@ -352,7 +364,7 @@ describe("#25 carriage — the selection holds across the lifecycle", () => {
     const restored = await orch.restore(snap.id, { adapters: { "claude-code": s2.claude }, ...(withResumeToken ? {} : { freshLogicalIds: ["dev.impl"] }) } as never);
     expect(restored, JSON.stringify(restored)).toMatchObject({ ok: true });
     db2.close();
-    return { f, restored: restored as { ok: true; result: { nodes: Array<{ status: string }> } } };
+    return { f, rigId, restored: restored as { ok: true; result: { nodes: Array<{ status: string }> } } };
   }
 
   it("restore with a fresh-primed relaunch replays the blocks into CLAUDE.local.md only", { timeout: 30000 }, async () => {
@@ -371,6 +383,47 @@ describe("#25 carriage — the selection holds across the lifecycle", () => {
     expect(restored.result.nodes[0]!.status, JSON.stringify(restored)).not.toBe("failed");
     expect(f.read("CLAUDE.local.md")).toContain(BEGIN);
     expect(f.read("CLAUDE.md")).toBe(OLD_BLOCKS_CLAUDE_MD);
+  });
+
+  it("#4547: a restore that relaunches fresh applies the rig spec as edited since bring-up", { timeout: 30000 }, async () => {
+    const { f, rigId, restored } = await restoreAfterRestart(false, "");
+    expect(restored.result.nodes[0]!.status, JSON.stringify(restored)).not.toBe("failed");
+    expect(f.read("CLAUDE.md")).not.toBe(OLD_BLOCKS_CLAUDE_MD);
+    expect(f.read("CLAUDE.local.md")).toBeNull();
+    const db = createDb(f.dbFile);
+    try {
+      expect(new RigRepository(db).getRigClaudeManagedBlockFile(rigId)).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("#4547: a fresh seat launch (`rig seat launch --fresh`'s startNode inputs) applies the edited rig spec", async () => {
+    const f = fixture(LOCAL, { claudeMd: OLD_BLOCKS_CLAUDE_MD });
+    try {
+      const rigId = await launched(f);
+      bootstrappedFrom(f, rigId, "");
+      fs.rmSync(nodePath.join(f.cwd, "CLAUDE.local.md"));
+      const node = f.rigRepo.getRig(rigId)!.nodes[0]!;
+      const session = f.sessionRegistry.getSessionsForRig(rigId).find((s) => s.nodeId === node.id)!;
+      const ctx = f.db.prepare("SELECT projection_entries_json, resolved_files_json, startup_actions_json FROM node_startup_context WHERE node_id = ?")
+        .get(node.id) as { projection_entries_json: string; resolved_files_json: string; startup_actions_json: string };
+      const result = await f.startupOrchestrator.startNode({
+        rigId, nodeId: node.id, sessionId: session.id,
+        binding: { cwd: f.cwd, tmuxSession: session.sessionName } as NodeBinding,
+        adapter: f.claude,
+        plan: { runtime: "claude-code", cwd: f.cwd, entries: JSON.parse(ctx.projection_entries_json), startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] },
+        resolvedStartupFiles: JSON.parse(ctx.resolved_files_json),
+        startupActions: JSON.parse(ctx.startup_actions_json),
+        isRestore: false, sessionName: session.sessionName,
+      });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(f.rigRepo.getRigClaudeManagedBlockFile(rigId)).toBeNull();
+      expect(f.read("CLAUDE.md")).not.toBe(OLD_BLOCKS_CLAUDE_MD);
+      expect(f.read("CLAUDE.local.md")).toBeNull();
+    } finally {
+      f.db.close();
+    }
   });
 
   it("relaunch/continue replay of the persisted startup context binds the rig's selection even when the caller's binding omits it", async () => {
@@ -438,6 +491,71 @@ describe("#25 carriage — the selection holds across the lifecycle", () => {
       expect(f.rigRepo.getRigClaudeManagedBlockFile(rigId)).toBe(after ? selected : null);
       expect(f.read(selected)).toContain(BEGIN);
       expect(f.read(previous)).toBe(previousContents);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  it("#4547: an earlier Claude seat keeps its destination when a later launch changes the rig's setting", async () => {
+    const f = fixture("");
+    try {
+      const rigId = await launched(f);
+      const node = f.rigRepo.getRig(rigId)!.nodes[0]!;
+      expect(recordedGuidanceFile(f.db, node.id)).toBeNull();
+      bootstrappedFrom(f, rigId, LOCAL);
+
+      // What an added member's fresh launch does before it starts.
+      expect(refreshRigClaudeManagedBlockFile(f.rigRepo, rigId)).toEqual({ file: "CLAUDE.local.md" });
+
+      expect(f.rigRepo.getRigClaudeManagedBlockFile(rigId)).toBe("CLAUDE.local.md");
+      const recorded = recordedGuidanceFile(f.db, node.id);
+      expect(recorded).toBe(nodePath.join(f.cwd, "CLAUDE.md"));
+      // The exact-resume lookup for that seat still names the file it was launched with.
+      expect(seatGuidanceFile("claude-code", f.cwd, f.rigRepo.getRigClaudeManagedBlockFile(rigId), recorded)).toBe(nodePath.join(f.cwd, "CLAUDE.md"));
+
+      // A later fresh launch of that seat (a restore replay carries its recorded file) writes to the rig's file now, and
+      // its context follows the rig setting again.
+      const session = f.sessionRegistry.getSessionsForRig(rigId).find((s) => s.nodeId === node.id)!;
+      const ctx = f.db.prepare("SELECT projection_entries_json, resolved_files_json, startup_actions_json FROM node_startup_context WHERE node_id = ?")
+        .get(node.id) as { projection_entries_json: string; resolved_files_json: string; startup_actions_json: string };
+      const result = await f.startupOrchestrator.startNode({
+        rigId, nodeId: node.id, sessionId: session.id,
+        binding: { cwd: f.cwd, tmuxSession: session.sessionName, guidanceFile: recorded } as NodeBinding,
+        adapter: f.claude,
+        plan: { runtime: "claude-code", cwd: f.cwd, entries: JSON.parse(ctx.projection_entries_json), startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] },
+        resolvedStartupFiles: JSON.parse(ctx.resolved_files_json),
+        startupActions: JSON.parse(ctx.startup_actions_json),
+        isRestore: true, sessionName: session.sessionName,
+      });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(f.read("CLAUDE.local.md")).toContain(BEGIN);
+      expect(recordedGuidanceFile(f.db, node.id)).toBeNull();
+    } finally {
+      f.db.close();
+    }
+  });
+
+  it("#4547: a rig spec that can't be applied keeps the saved destination and the seat starts, with a warning", async () => {
+    const f = fixture(LOCAL);
+    try {
+      const rigId = await launched(f);
+      const { id: nodeId } = f.rigRepo.getRig(rigId)!.nodes[0]!;
+      bootstrappedFrom(f, rigId, LOCAL);
+      const specPath = nodePath.join(f.rigRoot, "rig.yaml");
+      fs.writeFileSync(specPath, rigYaml("managed_blocks:\n  claude-code: README.md", f.cwd));
+      for (const session of f.sessionRegistry.getSessionsForRig(rigId)) {
+        f.sessionRegistry.markDetached(session.id);
+        f.sessionRegistry.clearBinding(session.nodeId);
+      }
+      f.tmux.startServer = vi.fn(async () => {});
+      f.tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+
+      const outcome = await f.inst.launchPersistedFresh(rigId, nodeId);
+
+      expect(outcome, JSON.stringify(outcome)).toMatchObject({ status: "launched" });
+      expect(outcome.warnings?.join("\n")).toContain(`could not apply ${specPath}`);
+      expect(f.rigRepo.getRigClaudeManagedBlockFile(rigId)).toBe("CLAUDE.local.md");
+      expect(f.read("CLAUDE.local.md")).toContain(BEGIN);
     } finally {
       f.db.close();
     }
