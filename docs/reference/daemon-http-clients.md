@@ -51,6 +51,10 @@ in the case named:
 | `terminals` | Whether the daemon reaches its tmux server, from what it last observed (healthz doesn't call tmux). `state` is `ok`, `degraded` (a server doesn't answer) or `unknown` (none observed yet, or a server's last reading couldn't be made); each entry of `servers` has `socket`, `state` (`reachable`, `unreachable`, or `unknown` when the return probe couldn't be read: not held, with the loss it was watching in `lastLoss`), `since` (when that state began), `lastCheckedAt`, `transitions`, and in `cause` the tmux diagnostic while unreachable or why the reading is unknown. `status` stays `"ok"`: the daemon is up even when its terminals can't be reached. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
 
+## Node detail
+
+`GET /api/rigs/<rigId>/nodes/<logicalId>` includes `latestHookActivity` when the runtime hook store is available and the seat has a canonical session. The field keeps the accepted event sequence and occupant provenance independently of the pane and motion projection in `agentActivity`. A missing hook reads `null`. The [browser access boundary](browser-access.md) applies to this read.
+
 ## Bearer tokens
 
 `OPENRIG_AUTH_BEARER_TOKEN` is not a global authentication layer. Only routes that explicitly apply a bearer
@@ -161,6 +165,30 @@ When a machine's daemon sits behind something that needs its own headers, such a
 - **Where the headers go:** to that entry's `url` only, on registered-host HTTP requests: the daemon's reads, writes and forwards, its terminal relay and the socket's handshake, and the CLI's `--host` commands. Pairing from a pasted URL (`rig host pair <url>`) does not read a registered host's headers file.
 - **Redirects:** with these headers, a redirect isn't followed, because fetch would carry them to the new address. A JSON request reports `redirected (HTTP <n>); not followed`, and a raw read passes the redirect response through as the machine sent it.
 - **Permissions:** keep the file `0600`. `rig host doctor <id>` warns when other users can read it; nothing refuses it.
+
+## Conditional terminal input
+
+`POST /api/transport/send-expected` accepts `session`, `text`, `expectedIdentity` and an optional `expectedActivity`.
+Use the event's `seq` and `activity.generation` from the daemon's event stream as `expectedActivity.eventSeq` and
+`expectedActivity.occupantGeneration`. The node detail exposes the latest stored hook's identity as
+`agentActivity.eventSeq` when it can read that hook.
+
+The daemon checks the accepted activity at the last tmux checks before the paste and Enter. A known newer event
+returns HTTP 409 with `reason: "expected_activity_superseded"`. `inputPhase: "not_reached"` means nothing was
+pasted. `inputPhase: "written"` means the paste went in and the daemon withheld Enter. If the paste's outcome
+is unknown, `inputPhase: "attempted"` records that uncertainty. Inspect the composer before acting in either
+case where the paste may be present. Activity-bound sends do not automatically paste again or press Enter again.
+
+A matched condition appears as `activityCondition: "matched"`. If the event is missing, too old, unreadable,
+or ambiguous, the ordinary conversation, occupant and input checks still apply. The result then includes
+`activityCondition: "unchecked"` and a warning. The native input channel cannot perform this tmux timing check
+and reports it as unchecked. A confirmed event for a former occupant fails the existing identity check. Omitting
+`expectedActivity` keeps the ordinary conditional send. An activity-bound delivery ID retains its condition even
+if a later request leaves it out. A held activity-bound send stays available for explicit inspection, and an ID
+that may already have written input cannot start a second attempt.
+
+The check covers activity the daemon accepted by that point. A hook can still arrive after the final check.
+See the [Claude server error recovery recipe](claude-stopfailure-recovery/README.md) for an opt-in client.
 
 ## Event streams
 

@@ -781,6 +781,8 @@ export type AgentActivityEvidenceSource =
   | "session_registry";
 
 export interface AgentActivity {
+  /** The accepted event's sequence in the daemon event log, when read from stored hook activity. */
+  eventSeq?: number;
   turnId?: string | null;
   /** Native Claude hook actor: null is the main session; absent means an older or unrecognized relay. */
   hookAgentId?: string | null;
@@ -1202,6 +1204,8 @@ export interface NodeDetailCompactSpec {
 }
 
 export interface NodeDetailEntry extends NodeInventoryEntry {
+  /** Last recorded runtime hook before pane and motion enrichment. Check its freshness and occupant provenance before use. */
+  latestHookActivity?: AgentActivity | null;
   /** W3 opt-in single-seat diagnostic; never populated on inventory lists. */
   permissionDrift?: import("./permission-drift.js").PermissionDriftDiagnostic | null;
   binding: Binding | null;
