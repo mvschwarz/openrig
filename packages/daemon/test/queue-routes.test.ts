@@ -408,17 +408,61 @@ describe("queue routes", () => {
     }
   });
 
-  it("rejects empty or whitespace blockedOn on /:qitemId/update and leaves the row unparked", async () => {
-    const row = await queueRepo.create({ sourceSession: "orch@rig", destinationSession: "worker@rig", body: "Gated", nudge: false });
-    for (const blockedOn of ["", "   "]) {
-      const response = await app.request(`/api/queue/${row.qitemId}/update`, {
-        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "worker@rig" },
-        body: JSON.stringify({ state: "blocked", blockedOn }),
+  describe("#4541: a park on a blank blocker", () => {
+    const post = async (qitemId: string, body: Record<string, unknown>) => {
+      const response = await app.request(`/api/queue/${qitemId}/update`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "worker@rig" }, body: JSON.stringify(body),
       });
-      expect(response.status).toBe(400);
-      expect(await response.json()).toMatchObject({ error: "invalid_blocked_on", field: "blockedOn" });
-      expect(queueRepo.getById(row.qitemId)!.state).not.toBe("blocked");
+      return { status: response.status, body: await response.json() as Record<string, any> };
+    };
+    const blankAdvisory = (body: Record<string, any>) => (body.advisories ?? []).find((advisory: { code?: string }) => advisory.code === "blank_blocker");
+    const armedTimer = (qitemId: string) => {
+      const wake = db.prepare("SELECT wake_ref FROM queue_transition_wakes WHERE qitem_id = ? AND phase = 'armed' ORDER BY transition_id DESC")
+        .get(qitemId) as { wake_ref: string } | undefined;
+      return wake ? { ref: wake.wake_ref, job: db.prepare("SELECT interval_seconds, state FROM watchdog_jobs WHERE job_id = ?").get(wake.wake_ref) } : undefined;
+    };
+    async function claimed() {
+      const row = await queueRepo.create({ sourceSession: "orch@rig", destinationSession: "worker@rig", body: "Gated", nudge: false });
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "worker@rig" });
+      return row.qitemId;
     }
+
+    it.each([
+      ["", undefined], ["   ", undefined], ["", 600], ["   ", 600],
+    ] as const)("blockedOn %j with wakeAfterSeconds %j parks as sent, registers the timer when asked, and warns", async (blank, wakeAfterSeconds) => {
+      const id = await claimed();
+      const { status, body } = await post(id, { state: "blocked", blockedOn: blank, transitionNote: "parked", ...(wakeAfterSeconds ? { wakeAfterSeconds } : {}) });
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ state: "blocked", blockedOn: blank });
+      expect(queueRepo.getById(id)).toMatchObject({ state: "blocked", blockedOn: blank });
+      const advisory = blankAdvisory(body);
+      expect(advisory).toMatchObject({ qitemId: id, blockedOn: blank, message: expect.stringContaining("parked on a blank blocker") });
+      if (wakeAfterSeconds) {
+        const timer = armedTimer(id);
+        expect(timer?.job).toMatchObject({ interval_seconds: 600, state: "active" });
+        expect(advisory.message).toContain(`Its timed wake (watchdog:${timer!.ref}) is due ${body.waiting.nextBackstop.dueAt}`);
+      } else {
+        expect(armedTimer(id)).toBeUndefined();
+        expect(advisory.message).toContain("No timed wake is set");
+      }
+    });
+
+    it("warns on a blank blocker restored from the park before a claim, and an explicit blocker still replaces it", async () => {
+      const id = await claimed();
+      expect((await post(id, { state: "blocked", blockedOn: "   ", transitionNote: "parked" })).status).toBe(200);
+      queueRepo.claim({ qitemId: id, destinationSession: "worker@rig" });
+      expect(queueRepo.getById(id)).toMatchObject({ state: "in-progress", blockedOn: null });
+
+      const restored = await post(id, { state: "blocked", transitionNote: "parked again" });
+      expect(restored.status).toBe(200);
+      expect(restored.body).toMatchObject({ state: "blocked", blockedOn: "   " });
+      expect(blankAdvisory(restored.body)).toMatchObject({ blockedOn: "   " });
+
+      const replaced = await post(id, { state: "blocked", blockedOn: "external:vendor-fix", transitionNote: "waiting on the vendor" });
+      expect(replaced.status).toBe(200);
+      expect(replaced.body).toMatchObject({ state: "blocked", blockedOn: "external:vendor-fix" });
+      expect(blankAdvisory(replaced.body)).toBeUndefined();
+    });
   });
 
   it("`POST /:qitemId/fallback` keeps today's behaviour: it passes no guard, moves the row as before, and stages no fallback wake.", async () => {
