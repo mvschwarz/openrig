@@ -74,7 +74,10 @@ function claudeCommandSettings(kind: "kernel" | "team"): string[] {
   const permissions = { allow, ...(ask.length ? { ask } : {}) };
   const hook = fileURLToPath(new URL("../../assets/claude-team-permissions.cjs", import.meta.url));
   if (!existsSync(hook)) return ["--settings", JSON.stringify({ permissions })];
-  const command = managedClaudeNodeCommand(durableNodeExecutable(), hook, kind);
+  // The permission hook keeps POSIX's plain `<node> <script> <kind>` form, which continuations recognize as OpenRig's;
+  // Windows needs the PowerShell form.
+  const command = process.platform === "win32" ? managedClaudeNodeCommand(durableNodeExecutable(), hook, kind)
+    : [durableNodeExecutable(), hook, kind].map(shellQuote).join(" ");
   return ["--settings", JSON.stringify({
     permissions: { allow },
     hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command, timeout: 5 }] }] },

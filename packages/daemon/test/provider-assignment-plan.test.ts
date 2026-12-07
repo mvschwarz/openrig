@@ -563,7 +563,8 @@ describe("GET /api/provider/assignment-plan", () => {
   let tmuxCalls: string[] = [];
   const fakeTmux = () => new Proxy({}, { get: (_t, key) => key === "then" || key === "deliveryGuard" ? undefined
     : (..._args: unknown[]) => { tmuxCalls.push(String(key));
-      return Promise.resolve(key === "listPanes" ? [{ id: "%0" }] : key === "listWindows" ? [{ id: "@0" }] : []); } });
+      return Promise.resolve(key === "listPanes" || key === "listSessionPanes" ? [{ id: "%0" }]
+        : key === "listWindows" || key === "listSessionWindows" ? [{ id: "@0" }] : []); } });
 
   function app(opts: { codexAdapter?: boolean } = {}): Hono {
     const a = new Hono();
