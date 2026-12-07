@@ -156,11 +156,11 @@ export async function viewerTerminalEnv(overrides: Partial<ViewerEnvironmentDeps
     const markers = await readClientEnvironment(pid);
     if (!markers || latestClient(await listClients(target)) !== pid) return undefined;
     const selected = terminalMarkerEnvironment(markers, platform);
-    const core = inHerdrApp(env) || inHerdrCoreOnly(env);
+    const core = inHerdrApp(selected) || inHerdrCoreOnly(selected);
     // A herdr-core client's app home comes from its own HOME when it sets neither HERDR_APP_HOME nor XDG_CONFIG_HOME, and
     // HOME isn't a marker: carry the home it resolved, so the open targets this client's app rather than the TUI's.
     return inHerdr(selected) || inRex(selected) || core
-      ? { ...Object.fromEntries(MARKER_KEYS.flatMap(key => selected[key] === undefined ? [] : [[key, selected[key]]])), ...(core ? { HERDR_APP_HOME: herdrAppHome(env) } : {}) }
+      ? { ...Object.fromEntries(MARKER_KEYS.flatMap(key => selected[key] === undefined ? [] : [[key, selected[key]]])), ...(core ? { HERDR_APP_HOME: herdrAppHome(selected) } : {}) }
       : undefined;
   } catch { return undefined; }
 }
