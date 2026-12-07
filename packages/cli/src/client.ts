@@ -228,6 +228,15 @@ interface DaemonClientOptions {
   fileRoots?: readonly string[] | null;
 }
 
+/** This home's own daemon: its recorded endpoint, else the configured one. Never OPENRIG_URL, which names a daemon to talk to and can be
+ *  another home's. For a command that changes state this home's files also hold (the host registry), so both change in one place. */
+export function homeDaemonUrl(): string {
+  const local = localDaemonUrl();
+  if (local) return local;
+  const config = new ConfigStore().resolve();
+  return `http://${formatDaemonHostForUrl(config.daemon.host)}:${config.daemon.port}`;
+}
+
 /** Routing state published by daemon start, not a health check or sibling-home discovery. */
 function localDaemonUrl(): string | undefined {
   try {

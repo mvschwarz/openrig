@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { validateHostRegistry, type HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { addHostEntry } from "../src/domain/hosts/hosts-registry-writer.js";
 import {
-  ReverseChannelHub, peerPath, dialRedialDelayMs, registerReverseChannelRoute, reverseChannelContext, runReverseChannelDialer, reverseHostUrl,
+  ReverseChannelHub, peerPath, dialRedialDelayMs, TERMINAL_CREDIT, registerReverseChannelRoute, reverseChannelContext, runReverseChannelDialer, reverseHostUrl,
   type DialerEvent,
 } from "../src/domain/hosts/reverse-channel.js";
 
@@ -67,6 +67,10 @@ async function peerDaemon(): Promise<number> {
     return c.json({ ok: true, sessionName: body.session, sent: true, verified: false });
   });
   app.post("/api/transport/capture", async (c) => c.json({ ok: true, sessionName: (await c.req.json() as { session: string }).session, content: "peer screen" }));
+  // A terminal that floods: 2 MB in 64 KB frames as soon as it opens (the credit window must let all of it through, in order).
+  app.get("/api/terminal/flood", upgradeWebSocket(() => ({
+    onOpen(_e, ws) { for (let i = 0; i < 32; i++) ws.send(`${String(i).padStart(4, "0")}${"x".repeat(64 * 1024 - 4)}`); },
+  })));
   app.get("/api/terminal/:session", upgradeWebSocket((c) => ({
     onOpen(_e, ws) {
       ws.send(`screen of ${c.req.param("session")}`);
@@ -206,7 +210,7 @@ describe("reverse channel: what rides it", () => {
     const direct = hub.fetchVia(undefined);
     const crafted = await direct("http://reverse-channel.openrig.invalid/mini/api/admin-only");
     expect(crafted.status).toBe(401);
-    // The same path with the pairing token is the machine's to answer, exactly as for a paired http host (today's grant).
+    // The same path with the pairing token is the machine's to answer, exactly as for a paired http host (today's grant, rev 2).
     const granted = await direct("http://reverse-channel.openrig.invalid/mini/api/admin-only", { headers: { authorization: `Bearer ${LINK_TOKEN}` } });
     expect(granted.status).toBe(200);
     // A dot-segment walk out of /api is refused on the machine before its daemon sees anything.
@@ -244,6 +248,18 @@ describe("reverse channel: what rides it", () => {
     expect(got.frames[0]).toBe("screen of dev@lab");
     expect(JSON.parse(new TextDecoder().decode(got.frames[1] as Uint8Array))).toEqual({ type: "geometry", cols: 120, rows: 40 });
     expect(got.frames[2]).toBe(`typed ${JSON.stringify({ type: "text", text: "hi" })}`);
+  });
+});
+
+describe("reverse channel: flow control", () => {
+  it("a terminal flood arrives whole and in order through the credit window (the home acknowledges each frame it relays)", async () => {
+    startDialer();
+    await until(() => hub.isConnected("mini"));
+    const got = await openTerminal("/api/terminal/flood?host=mini", [], (f) => f.length >= 32);
+    expect(got.frames).toHaveLength(32);
+    expect(got.frames.map((f) => String(f).slice(0, 4))).toEqual(Array.from({ length: 32 }, (_, i) => String(i).padStart(4, "0")));
+    expect(got.frames.reduce((n, f) => n + String(f).length, 0)).toBe(32 * 64 * 1024);
+    expect(TERMINAL_CREDIT).toBe(128 * 1024);
   });
 });
 

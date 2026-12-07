@@ -286,3 +286,12 @@ it("settles daemonStopping once a shutdown starts, so a request waiting for a ch
   const settled = await Promise.race([daemonStopping.then(() => "settled"), new Promise((resolve) => setTimeout(() => resolve("waiting"), 1_000))]);
   expect(settled).toBe("settled");
 });
+
+it("stops the home dialer in a shutdown phase, after it was started once the daemon listens", () => {
+  const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+  expect(source).toMatch(/deps\.homeDialer\?\.start\(\);/);
+  expect(source).toContain('["home-dialer", () => deps.homeDialer?.stop()],');
+  // Beside the other outbound connector, before the HTTP and WebSocket connections close.
+  expect(source.indexOf('["home-dialer"')).toBeGreaterThan(source.indexOf('["network-connector"'));
+  expect(source.indexOf('["home-dialer"')).toBeLessThan(source.indexOf('["connections"'));
+});
