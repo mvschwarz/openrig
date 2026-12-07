@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { ulid } from "ulid";
 import { readCompactionCondition, type CompactionCondition } from "./compaction-observations.js";
+import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
 
 /**
  * Watchdog jobs repository (PL-004 Phase C; extended in Phase D).
@@ -499,14 +500,12 @@ export class WatchdogJobsRepository {
    * from the node. Null = the name resolves to no node (the policy treats it as unknown).
    */
   findCompactionConditionForSession(targetSession: string): CompactionCondition | null {
-    const row = this.db
-      .prepare(
-        `SELECT session.node_id AS node_id, node.runtime AS runtime
-           FROM sessions AS session JOIN nodes AS node ON node.id = session.node_id
-          WHERE session.session_name = ? ORDER BY session.id DESC LIMIT 1`,
-      )
-      .get(targetSession) as { node_id: string; runtime: string | null } | undefined;
-    return row ? readCompactionCondition(this.db, row.node_id, row.runtime) : null;
+    // The node the name addresses, as the target generation resolves it (never the newest session row by name: an
+    // archived rig's seat can hold that), else the one external-CLI seat of that name.
+    const nodeId = resolveGuardTarget(this.db, targetSession)?.nodeId ?? resolveExternalCliNode(this.db, targetSession)?.nodeId ?? null;
+    if (!nodeId) return null;
+    const node = this.db.prepare("SELECT runtime FROM nodes WHERE id = ?").get(nodeId) as { runtime: string | null } | undefined;
+    return node ? readCompactionCondition(this.db, nodeId, node.runtime) : null;
   }
 
   /** Transcript path sampled during the requested seat occupant generation. */

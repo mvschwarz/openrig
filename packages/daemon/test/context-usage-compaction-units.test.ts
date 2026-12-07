@@ -99,22 +99,15 @@ describe("count and floor units of context-usage-threshold", () => {
       old.close();
     });
 
-    it("the finder and the launch key use an index, and their statements are in the source verbatim", async () => {
+    it("the launch key uses an index, and its statement is in the source verbatim", async () => {
       const { readFileSync } = await import("node:fs");
       const { join } = await import("node:path");
-      const finder = `SELECT session.node_id AS node_id, node.runtime AS runtime
-           FROM sessions AS session JOIN nodes AS node ON node.id = session.node_id
-          WHERE session.session_name = ? ORDER BY session.id DESC LIMIT 1`;
       const launch = "SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? AND kind <> 'adopt' ORDER BY generation_ordinal DESC LIMIT 1";
       const squash = (t: string) => t.replace(/\s+/g, " ");
-      const sources = [["finder", finder, "../src/domain/watchdog-jobs-repository.ts", ["target@rig"]], ["launch", launch, "../src/domain/session-registry.ts", ["node-1"]]] as const;
-      db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_name_latest_id ON sessions(session_name, id DESC)");
-      for (const [name, sql, file, args] of sources) {
-        expect(squash(readFileSync(join(__dirname, file), "utf8")), `${name} statement drifted from the source`).toContain(squash(sql));
-        const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
-        expect(plan, name).toMatch(/USING (COVERING )?INDEX|USING INTEGER PRIMARY KEY/);
-        expect(plan, name).not.toMatch(/SCAN (sessions|occupant_tenures|nodes)\b/);
-      }
+      expect(squash(readFileSync(join(__dirname, "../src/domain/session-registry.ts"), "utf8")), "launch statement drifted from the source").toContain(squash(launch));
+      const plan = (db.prepare(`EXPLAIN QUERY PLAN ${launch}`).all("node-1") as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
+      expect(plan).toMatch(/USING (COVERING )?INDEX|USING INTEGER PRIMARY KEY/);
+      expect(plan).not.toMatch(/SCAN (sessions|occupant_tenures|nodes)\b/);
     });
   });
 
