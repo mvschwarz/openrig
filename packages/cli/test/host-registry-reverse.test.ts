@@ -31,7 +31,7 @@ describe("the CLI registry twin: reverse entries", () => {
     const bad = [
       { id: "m", transport: "reverse", bearer_env: "T", url: "http://m" },
       { id: "m", transport: "reverse", bearer_env: "T", target: "m" },
-      { id: "m", transport: "reverse", bearer_env: "T", headers_file: "/h/headers/m.json" },   // never called: no extra request headers
+      { id: "m", transport: "reverse", bearer_env: "T", headers_file: " " },   // a headers file is a path (a sign-in door's pass)
       { id: "m", transport: "reverse" },
       { id: "m", transport: "reverse", bearer_env: "T", bearer_file: "/f" },
       { id: "m", transport: "reverse", bearer_env: "" },

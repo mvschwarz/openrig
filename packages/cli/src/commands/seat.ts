@@ -1056,7 +1056,7 @@ identity remains unverified; a version number alone cannot clear it.
   ): Promise<void> => {
     const deps = getDeps();
     const daemon = await getDaemonStatus(deps.lifecycleDeps);
-    if (!daemonStatusGuard(daemon)) return;
+    if (!daemonStatusGuard(daemon, { json: opts.json })) return;
     const client = deps.clientFactory(getDaemonUrl(daemon));
     let res;
     try {

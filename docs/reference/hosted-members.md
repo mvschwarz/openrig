@@ -382,6 +382,15 @@ An unusable `newWorkRetryAfterSeconds` uses the bounded 600-second new-work dela
 existing-work settlement and landed same-ID retries remain usable; the authenticated token does not become
 unavailable. Other grants are unaffected. No service or service-shaped principal id is needed.
 
+### Submit a managed seat's startup proof
+
+Add `startup_proof: ["submit"]` to a scoped HTTP grant's `objects` to offer `rig_startup_proof_submit`.
+After reading the startup text, the seat sends the `challengeId` and `answer` from that text. The proof applies to the
+grant's primary seat. A connection that can choose between seats for other tools still uses its primary seat here.
+The MCP server uses the activity endpoint recorded in its OpenRig home for the same daemon. The hook credential stays
+on the server. A verified submission records orientation for an existing, current challenge. It does not issue a
+challenge, change startup readiness, or grant access to other activity operations.
+
 ## Assistants connected through a grant service
 
 With `rig mcp serve --http --grant-service <url>`, an outside service answers each connection's key with its grant

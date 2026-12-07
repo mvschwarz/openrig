@@ -26,7 +26,7 @@ import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigUrl } from "../openrig-compat.js";
 import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, undoPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
-import { headersFileOpenToOthers, redirectNotFollowed } from "@openrig/daemon/host-headers";
+import { headersFileOpenToOthers, readHostHeaders, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
 import { DaemonClient, RemoteOutcomeUnconfirmedError, homeDaemonUrl, operatorAuthHeaders, unconfirmedAnswer } from "../client.js";
@@ -75,7 +75,7 @@ export interface DoctorDeps {
   /** OPR.0.4.6.MH1 FR-6: bounded JSON POST for the pair handshake.
    *  Optional so existing DoctorDeps fixtures keep compiling; the pair
    *  verb falls back to plain fetch when absent. */
-  httpPost?: (url: string, body: unknown) => Promise<{ status: number; body: string }>;
+  httpPost?: (url: string, body: unknown, headers?: Record<string, string>, redirect?: "manual") => Promise<{ status: number; body: string }>;
   /** TCP connect probe: "open" (connected) | "closed" (refused/filtered/timeout) | "unknown" (probe itself failed). */
   tcpProbe: (target: string, port: number, timeoutMs: number) => Promise<"open" | "closed" | "unknown">;
   /** Slice 14 Source-1: record an observed `/healthz` selfHostId for a registry alias in the learned
@@ -189,11 +189,12 @@ function defaultDoctorDeps(): DoctorDeps {
       }
       return { status: res.status, body };
     },
-    httpPost: async (url, body) => {
+    httpPost: async (url, body, headers, redirect) => {
       const res = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { ...(headers ?? {}), "Content-Type": "application/json" },
         body: JSON.stringify(body),
+        ...(redirect ? { redirect } : {}),
         signal: AbortSignal.timeout(10_000),
       });
       return { status: res.status, body: await res.text() };
@@ -910,8 +911,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--id <id>", "Registry id for the new host (default: derived from the hostname)")
     .option("--timeout <seconds>", "How long to wait for the target-side approval; the request stays open that long on the target (a target older than this CLI keeps it 10 minutes)", "600")
     .option("--human <address>", "Registered @external approval recipient on the target (required when several exist)")
+    .option("--headers-file <path>", "Absolute path of a file of extra request headers for this target, one Name: value per line (a sign-in door's pass): sent on the pairing requests and kept on the new entry")
     .option("--json", "JSON output")
-    .action(async (rawUrl: string, opts: { id?: string; timeout?: string; json?: boolean; human?: string }) => {
+    .action(async (rawUrl: string, opts: { id?: string; timeout?: string; json?: boolean; human?: string; headersFile?: string }) => {
       // OPR.0.4.6.MH1 FR-6 — THE founder-simple add path: one pasted
       // address, one approval ON the target, done. The flag-heavy
       // `rig host add` stays as the unchanged advanced path. B1: the CLI
@@ -937,6 +939,19 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       // pre-existing CREDENTIAL STATE: rejected, never overwritten, and
       // never deleted by this request's cleanup.
       const id = (opts.id ?? "").trim() || target.hostname.toLowerCase().replace(/[^a-z0-9.-]/g, "-").replace(/\./g, "-").replace(/^-+|-+$/g, "") || "paired-host";
+      // A target behind a sign-in door admits only a request with its pass: the headers file is checked before the target is contacted,
+      // read again for each request (a renewer may replace the pass meanwhile), never sent after a redirect, and kept on the entry.
+      const headersFile = opts.headersFile !== undefined ? opts.headersFile.trim() : undefined;
+      if (headersFile !== undefined && (!headersFile || !isAbsolute(headersFile))) {
+        console.error(`--headers-file needs an absolute path (got '${opts.headersFile}')`);
+        process.exitCode = 1;
+        return;
+      }
+      const pairHeaders = () => readHostHeaders({ id, ...(headersFile ? { headers_file: headersFile } : {}) });
+      {
+        const first = pairHeaders();
+        if (!first.ok) { console.error(`cannot pair: ${first.detail}`); process.exitCode = 1; return; }
+      }
       const secretsDir = join(getOpenRigHome(), "secrets");
       const tokenPath = join(secretsDir, `host-${id}.token`);
       {
@@ -953,7 +968,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
           existing = allRegistryEntries(loaded.registry);
         }
         const preflight = validateHostRegistry(
-          { hosts: [...existing, { id, transport: "http", url: targetBase, bearer_file: tokenPath }] },
+          { hosts: [...existing, { id, transport: "http", url: targetBase, bearer_file: tokenPath, ...(headersFile ? { headers_file: headersFile } : {}) }] },
           registryPath,
         );
         if (!preflight.ok) {
@@ -968,11 +983,12 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         }
       }
 
-      const httpPost = deps.httpPost ?? (async (url: string, payload: unknown) => {
+      const httpPost = deps.httpPost ?? (async (url: string, payload: unknown, headers?: Record<string, string>, redirect?: "manual") => {
         const res = await fetch(url, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { ...(headers ?? {}), "Content-Type": "application/json" },
           body: JSON.stringify(payload),
+          ...(redirect ? { redirect } : {}),
           signal: AbortSignal.timeout(10_000),
         });
         return { status: res.status, body: await res.text() };
@@ -989,11 +1005,18 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       let issued: { pairId?: string; code?: string; approvalQitemId?: string; error?: string; message?: string;
         person?: string; owner?: string | null; ownerNote?: string; noReader?: string };
       try {
+        const sent = pairHeaders();
+        if (!sent.ok) { console.error(`cannot pair: ${sent.detail}`); process.exitCode = 1; return; }
         const res = await httpPost(`${targetBase}/api/hosts/pair-request`, {
           requester: `${userInfo().username}@${osHostname()}`,
           ...(opts.human ? { human: opts.human } : {}),
           timeoutMs,
-        });
+        }, sent.headers, headersFile ? "manual" : undefined);
+        if (headersFile && res.status >= 300 && res.status < 400) {
+          console.error(`pairing refused: ${targetBase} ${redirectNotFollowed(res.status)}`);
+          process.exitCode = 1;
+          return;
+        }
         issued = parseJson(res.body) as typeof issued;
         if (res.status !== 200 || !issued.pairId || !issued.code) {
           console.error(issued.message ?? `pairing refused: target responded HTTP ${res.status}${issued.error ? ` (${issued.error})` : ""}`);
@@ -1028,9 +1051,14 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       // as this side waits, so a short --timeout still sees an approval that's already there.
       const deadline = Date.now() + timeoutMs;
       let outcome: { status?: string; token?: string } = {};
+      let headersProblem = "";
       for (;;) {
         try {
-          const res = await deps.httpGet(`${targetBase}/api/hosts/pair-request/${issued.pairId}`);
+          const sent = pairHeaders();
+          // An unreadable headers file isn't a passing failure: stop with the reader's own words, never wait out the timeout.
+          if (!sent.ok) { outcome = { status: "headers" }; headersProblem = sent.detail; break; }
+          const res = await deps.httpGet(`${targetBase}/api/hosts/pair-request/${issued.pairId}`, sent.headers, headersFile ? "manual" : undefined);
+          if (headersFile && res.status >= 300 && res.status < 400) { outcome = { status: "redirected" }; break; }
           outcome = parseJson(res.body) as typeof outcome;
           if (outcome.status && outcome.status !== "pending") break;
         } catch {
@@ -1044,6 +1072,8 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       if (outcome.status !== "approved" || !outcome.token) {
         const why = outcome.status === "denied" ? "the target DENIED the pairing"
           : outcome.status === "expired" ? "the pairing EXPIRED on the target"
+          : outcome.status === "headers" ? `the headers file stopped being usable while waiting (${headersProblem})`
+          : outcome.status === "redirected" ? `${targetBase} redirected its answer; not followed, so the extra headers didn't go to another address`
           : "no approval arrived before the timeout";
         console.error(`pairing failed: ${why}. Nothing was persisted (no registry entry, no token file).`);
         process.exitCode = 1;
@@ -1089,6 +1119,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         transport: "http",
         url: targetBase,
         bearer_file: tokenPath,
+        ...(headersFile ? { headers_file: headersFile } : {}),
         notes: `paired ${new Date().toISOString().slice(0, 10)}`,
       });
       if (!added.ok) {

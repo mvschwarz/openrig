@@ -127,6 +127,8 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       // #3637 — how long a start waits for its child's readiness.
       "daemon.start_readiness_wait_seconds",
       "daemon.queue_wait_max_seconds",
+      // The browser boundary's two allowlists, saved.
+      "daemon.allowed_hosts", "daemon.allowed_origins",
       // OPR.0.4.6.MH1 FR-1/FR-4 — host-selection pointer + own-host name.
       "host.selected",
       "host.name",
@@ -1547,5 +1549,27 @@ describe("transport.retry_enabled normalization (#4169 review)", () => {
     writeFileSync(configPath, JSON.stringify({ transport: { retryEnabled: "true" } }));
     expect(new ConfigStore(configPath).resolveTransport().retryEnabled).toBe(true);
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("daemon.allowed_hosts / daemon.allowed_origins (the browser boundary's saved allowlists)", () => {
+  it("default empty; saved; a value the boundary would drop is refused; the env reads through as the source", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cli-allowed-"));
+    const prev = process.env.OPENRIG_ALLOWED_HOSTS;
+    try {
+      delete process.env.OPENRIG_ALLOWED_HOSTS;
+      const store = new ConfigStore(join(dir, "config.json"));
+      expect(store.resolveWithSource("daemon.allowed_hosts")).toMatchObject({ value: "", source: "default" });
+      store.set("daemon.allowed_hosts", "me.ts.net");
+      expect(store.resolve().daemon.allowedHosts).toBe("me.ts.net");
+      expect(() => store.set("daemon.allowed_hosts", "me.ts.net:8443")).toThrow(/isn't a host name/);
+      store.set("daemon.allowed_origins", "https://me.ts.net");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https://me.ts.net");
+      process.env.OPENRIG_ALLOWED_HOSTS = "env.ts.net";
+      expect(store.resolveWithSource("daemon.allowed_hosts")).toMatchObject({ value: "env.ts.net", source: "env" });
+    } finally {
+      if (prev === undefined) delete process.env.OPENRIG_ALLOWED_HOSTS; else process.env.OPENRIG_ALLOWED_HOSTS = prev;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

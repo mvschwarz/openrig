@@ -26,6 +26,7 @@ import { getOpenRigHome } from "./openrig-compat.js";
 import { MCP_PRESENCE_FILE, presenceRecorder } from "./mcp-presence.js";
 import { resolveRigHandle } from "./rig-handle.js";
 import { localCallerProfile, normalizeCallerResolution, type CallerResolver } from "./mcp-caller-resolver.js";
+import { resolveStartupProofEndpoint } from "./commands/startup-proof.js";
 
 /** One caller's grant. Only the token's sha256 is stored. */
 export type McpGrant = {
@@ -554,12 +555,24 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     if (!caller) throw new Error("a request reached the MCP handler without its caller");
     // A grant that names its person gets a client acting as them, which records only their answers to the team.
     const person = caller.access?.external ? caller.access.external.person : caller.access?.person;
-    return createMcpServer(makeClient(opts.daemonUrl, caller.seat, caller.principal, evidenceRoots(caller.access)), { seat: caller.seat, access: caller.access, principalSource: caller.principal?.source,
+    const client = makeClient(opts.daemonUrl, caller.seat, caller.principal, evidenceRoots(caller.access));
+    const proofSeat = caller.credential && caller.access?.external ? caller.seat : undefined;
+    return createMcpServer(client, { seat: caller.seat, access: caller.access, principalSource: caller.principal?.source,
       requestSignal: caller.signal, instructions: opts.instructions,
       taskDestination: opts.taskDestination, presenceFile: () => presenceFile, frontDoor: opts.frontDoor === true,
       unknownSender, ...(opts.unfilledSeat ? { unfilledSeat: opts.unfilledSeat } : {}),
       ...(opts.queueWaitCeilingSeconds !== undefined ? { queueWaitCeilingSeconds: opts.queueWaitCeilingSeconds } : {}),
       ...(caller.seats ? { seats: caller.seats } : {}), ...(caller.credential ? { handleKey: caller.credential } : {}),
+      ...(proofSeat ? { submitStartupProof: async ({ challengeId, answer }) => {
+        // Use the daemon's private endpoint record, never the incoming grant key or a seat's inherited hook credential.
+        const endpoint = resolveStartupProofEndpoint({ env: { OPENRIG_HOME: getOpenRigHome() } });
+        if (!endpoint || new URL(endpoint.baseUrl).origin !== new URL(client.baseUrl).origin) {
+          return { status: 503, data: { ok: false, code: "startup_proof_unconfigured", error: "This MCP server has no activity endpoint for its daemon." } };
+        }
+        return client.post("/api/activity/hooks", { eventFamily: "startup_proof", sessionName: proofSeat, challengeId, answer }, {
+          headers: { Authorization: `Bearer ${endpoint.token}` }, signal: caller.signal, redirect: "error",
+        });
+      } } : {}),
       ...(person ? { personClient: makeClient(opts.daemonUrl, `${person}@external`, caller.principal, evidenceRoots(caller.access)) } : {}) });
   });
   const serveMcp = toNodeHandler(mcpHandler);
