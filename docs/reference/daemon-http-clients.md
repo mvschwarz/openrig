@@ -185,6 +185,9 @@ alongside `matches` and `truncated`. A reader making a decision from the result 
 That flag means the query returned every match in this local snapshot for the stated scope. Review evidence
 outside that scope can still exist.
 
+Add `host=<id>` to select a registered paired host through the daemon’s read-through. The paired host applies the same
+scope and returns its own snapshot and truncation flag.
+
 The read uses one local database snapshot and includes closed rows and archived transitions. Both row participants
 must belong to the named rig. Both `member@rig` and `member@rig@host` use the segment after the first
 `@` as the rig, regardless of host. A transition match contains the row ID and participants, the transition ID,

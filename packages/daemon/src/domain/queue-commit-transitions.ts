@@ -31,11 +31,13 @@ function participantRig(column: "source_session" | "destination_session"): strin
 /** Read one snapshot. Request text is diagnostic only. A note on any matching
  * row, including an old or terminal row, can carry the newest verdict. */
 export function listCommitTransitions(db: Database.Database, scope: QueueCommitScope, limit: number) {
+  // Join history by item. Check the reviewer in the filter so SQLite cannot use the
+  // actor index to rescan a reviewer's entire archive for each scoped item.
   const matchingHistory = (table: "queue_transitions" | "queue_transitions_archive") => `
     SELECT t.qitem_id, t.transition_id, t.actor_session, t.identity_provenance, t.transition_note
     FROM scoped q JOIN ${table} t ON t.qitem_id = q.qitem_id
-    WHERE t.actor_session = q.destination_session AND t.identity_provenance = 'transport:v1'
-      AND CASE
+    WHERE CASE
+        WHEN t.actor_session IS NOT q.destination_session OR t.identity_provenance IS NOT 'transport:v1' THEN 0
         WHEN instr(t.transition_note, @commit) > 0 THEN 1
         WHEN instr(t.transition_note, char(92) || 'u') = 0 THEN 0
         WHEN json_valid(t.transition_note) THEN EXISTS (

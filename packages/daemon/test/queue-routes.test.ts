@@ -20,6 +20,7 @@ import { queueTransitionsArchiveSchema } from "../src/db/migrations/054_queue_tr
 import { archiveIdentityProvenanceSchema } from "../src/db/migrations/082_archive_identity_provenance.js";
 import { missionControlActionsSchema } from "../src/db/migrations/037_mission_control_actions.js";
 import { queueTransferActivationSchema } from "../src/db/migrations/191_queue_transfer_activation.js";
+import { queueTransitionsArchiveActorIndexSchema } from "../src/db/migrations/201_queue_transitions_archive_actor_index.js";
 import { watchdogJobsSchema } from "../src/db/migrations/031_watchdog_jobs.js";
 import { inboxEntriesSchema } from "../src/db/migrations/026_inbox_entries.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
@@ -89,6 +90,7 @@ describe("queue routes", () => {
       archiveIdentityProvenanceSchema, // the archive carries the same column, which retention requires
       missionControlActionsSchema,
       queueTransferActivationSchema,
+      queueTransitionsArchiveActorIndexSchema,
     ]);
     createWakeContractTable(db);
     bus = new EventBus(db);
@@ -115,19 +117,22 @@ describe("queue routes", () => {
     const live = db.prepare(`INSERT INTO queue_transitions
       (qitem_id, ts, state, transition_note, actor_session, identity_provenance)
       VALUES (?, '2026-12-06', 'done', ?, ?, ?)`);
+    const archived = db.prepare(`INSERT INTO queue_transitions_archive
+      (transition_id, qitem_id, ts, state, transition_note, actor_session, identity_provenance, archived_at)
+      VALUES (?, ?, '2020-01-01', 'done', ?, ?, 'transport:v1', '2026-12-07')`);
+    const unrelated = note("PASS", "b".repeat(40));
     db.transaction(() => {
       for (let i = 0; i < 4_101; i++) {
         const id = `other-${i}`;
         add.run(id, "writer@team", "reviewer@team", '["review"]', "Old unrelated review", "app");
-        live.run(id, note("PASS", "b".repeat(40)), "reviewer@team", "transport:v1");
+        live.run(id, unrelated, "reviewer@team", "transport:v1");
+        archived.run(10_000 + i * 2, id, unrelated, "reviewer@team");
+        archived.run(10_001 + i * 2, id, unrelated, "reviewer@team");
       }
       add.run("review-pass", "writer@team", "reviewer@team", '["review"]', commit, "app");
       live.run("review-pass", note("PASS"), "reviewer@team", "transport:v1");
       add.run("archived-fail", "writer@team", "former@team", '["review"]', "Reused prose row", "app");
-      db.prepare(`INSERT INTO queue_transitions_archive
-        (transition_id, qitem_id, ts, state, transition_note, actor_session, identity_provenance, archived_at)
-        VALUES (9000, 'archived-fail', '2026-12-06', 'done', ?, 'former@team', 'transport:v1', '2026-12-07')`)
-        .run(note("FAIL", "\\u0061" + "a".repeat(39)));
+      archived.run(9000, "archived-fail", note("FAIL", "\\u0061" + "a".repeat(39)), "former@team");
       db.exec(`INSERT INTO queue_transfer_ledger (
         record_id, side, kind, transfer_id, archive_digest, origin_host_id, origin_minted_at,
         destination_host_id, authorization_digest, mapping_digest, actor, recorded_at
