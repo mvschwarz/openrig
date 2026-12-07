@@ -10,12 +10,13 @@ import { createTestApp } from "./helpers/test-app.js";
 
 const advisor = "advisor-agent@kernel";
 
-async function snapshotAtInterruption({ afterLaunchFailure = false } = {}) {
+async function snapshotAtInterruption({ afterLaunchFailure = false, afterAdvisorReady = false } = {}) {
   const first = await heldRestore({ at: "create", sibling: true,
-    ...(afterLaunchFailure ? { heldSeat: name, launchFails: advisor } : { heldSeat: advisor }) });
+    heldSeat: afterLaunchFailure || afterAdvisorReady ? name : advisor,
+    ...(afterLaunchFailure ? { launchFails: advisor } : {}) });
   try {
-    // The restore is held before tmux creates a replacement. Copy only durable state.
-    expect(first.live.size).toBe(0);
+    // The restore is held before tmux creates the selected replacement.
+    expect([...first.live]).toEqual(afterAdvisorReady ? [advisor] : []);
     if (afterLaunchFailure) {
       const restored = first.sessionRegistry.getSessionsForRig(first.rig.id).find(session => session.sessionName === advisor);
       if (!restored) throw new Error("The failed seat no longer has its original session");
@@ -23,7 +24,7 @@ async function snapshotAtInterruption({ afterLaunchFailure = false } = {}) {
       expect(first.sessionRegistry.getBindingForNode(restored.nodeId)?.tmuxSession).toBe(advisor);
       expect(first.restoresCompleted()).toBe(0);
     }
-    return { image: first.db.serialize(), rigId: first.rig.id, snapshotId: first.snapshot.id };
+    return { image: first.db.serialize(), rigId: first.rig.id, snapshotId: first.snapshot.id, terminals: [...first.live] };
   } finally {
     try {
       await first.finish();
@@ -40,7 +41,7 @@ async function snapshotAfterExplicitStop() {
     await first.finish();
     expect((await stop).status).toBe(200);
     expect(first.live.size).toBe(0);
-    return { image: first.db.serialize(), rigId: first.rig.id, snapshotId: first.snapshot.id };
+    return { image: first.db.serialize(), rigId: first.rig.id, snapshotId: first.snapshot.id, terminals: [...first.live] };
   } finally {
     first.close();
   }
@@ -66,12 +67,13 @@ async function stopWhileTerminalIsUnreadable(saved: SavedKernel): Promise<SavedK
   }
 }
 
-async function observeNextBoot({ image, rigId, snapshotId }: SavedKernel, change?:
+async function observeNextBoot({ image, rigId, snapshotId, terminals }: SavedKernel, change?:
   "stop-request" | "release" | "replacement" | "present" | "unknown" | "invalid-progress" | "legacy" | "interrupt-again") {
   const db = new Database(image);
   const fixture = kernelRuntimeFixture(change === "interrupt-again" ? { at: "create", heldSeat: advisor } : undefined);
   const { tmux, adapter, listProcesses, live } = fixture;
   live.clear();
+  for (const terminal of terminals) live.add(terminal);
   (tmux as { deliveryGuard?: SeatDeliveryGuard }).deliveryGuard = new SeatDeliveryGuard(db, target => resolveGuardTarget(db, target));
   const runtimeAdapters = { "claude-code": adapter };
   const app = createTestApp(db, { tmux, listProcesses, adapters: runtimeAdapters });
@@ -111,6 +113,7 @@ async function observeNextBoot({ image, rigId, snapshotId }: SavedKernel, change
       status: session.status,
       binding: app.sessionRegistry.getBindingForNode(session.nodeId)?.tmuxSession ?? null,
     }));
+    const log = vi.fn<NonNullable<KernelBootDeps["log"]>>();
     const tracker = await bootKernelIfNeeded({
       rigRepo: app.rigRepo,
       sessionRegistry: app.sessionRegistry,
@@ -120,7 +123,7 @@ async function observeNextBoot({ image, rigId, snapshotId }: SavedKernel, change
       specsDir: tmpdir(),
       cwdOverride: tmpdir(),
       probeRuntimes: async () => ({ claudeCode: "ok", codex: "ok" }),
-      log: () => {},
+      log,
       restoreLostKernel: restore,
       probeKernelSession: name => tmux.probeSession(name),
     });
@@ -129,14 +132,14 @@ async function observeNextBoot({ image, rigId, snapshotId }: SavedKernel, change
       let nextInterruption: SavedKernel | undefined;
       if (change === "interrupt-again" && restore.mock.calls.length > 0) {
         await fixture.atGate;
-        nextInterruption = { image: db.serialize(), rigId, snapshotId };
+        nextInterruption = { image: db.serialize(), rigId, snapshotId, terminals: [...live] };
         fixture.release();
       }
       const outcome = await restore.mock.results[0]?.value;
       const attempts = db.prepare(
         "SELECT type, json_extract(payload, '$.snapshotId') AS snapshotId FROM events WHERE rig_id = ? AND type IN ('restore.started', 'restore.completed') ORDER BY seq",
       ).all(rigId);
-      return { before, attempts, state, detail, restore, outcome, live: [...live], nextInterruption };
+      return { before, attempts, state, detail, log, restore, outcome, live: [...live], nextInterruption };
     } finally {
       fixture.release();
       tracker.stop();
@@ -203,6 +206,21 @@ describe("a second daemon start after kernel recovery is interrupted", () => {
     expect(result.detail).toContain(nextStep);
     expect(result.restore).not.toHaveBeenCalled();
     expect(result.live).toEqual(change === "present" ? [advisor] : []);
+  });
+
+  it("explains a parked restore after the advisor came back but the operator did not", async () => {
+    const result = await observeNextBoot(await snapshotAtInterruption({ afterAdvisorReady: true }));
+    expect(result.before).toEqual(expect.arrayContaining([
+      { name: advisor, status: "running", binding: advisor },
+      { name, status: "superseded", binding: null },
+    ]));
+    expect(result.live).toEqual([advisor]);
+    expect(result.state).toBe("partial_ready");
+    expect(result.restore).not.toHaveBeenCalled();
+    expect(result.detail).toContain("Interrupted kernel restore");
+    expect(result.detail).toContain("the recorded seats or occupants changed");
+    expect(result.detail).toContain("rig launch kernel <logical id> --plan");
+    expect(result.log).toHaveBeenCalledWith("info", expect.stringContaining(result.detail!));
   });
 
   it.each(["stop-request", "legacy"] as const)("preserves the existing skip for %s", async change => {
