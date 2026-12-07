@@ -26,7 +26,9 @@ async function check(runtime: "claude-code" | "codex", rows: NativeProcessRow[] 
   const repo = new RigRepository(db), registry = new SessionRegistry(db);
   const rig = repo.createRig("lineage"), name = "worker@lineage";
   const node = repo.addNode(rig.id, "worker", { role: "worker", runtime });
-  registry.registerSession(node.id, name);
+  const session = registry.registerSession(node.id, name);
+  // An ordinary Codex check stands on the conversation the seat has stored, so the seat has the one the caller names.
+  if (runtime === "codex" && opts.strict === false && typeof (opts.token === undefined ? STORED : opts.token) === "string") registry.updateResumeToken(session.id, "codex_id", opts.token === undefined ? STORED : opts.token!, "adoption");
   const tmux = {
     listPanes: vi.fn(async () => (opts.splitAfterFirstPaneRead && paneReads++ > 0 ? [{ id: "%1" }, { id: "%2" }] : [{ id: "%1" }]) as never),
     getPanePid: vi.fn(async (): Promise<number | null> => 100),

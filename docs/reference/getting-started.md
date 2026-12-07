@@ -416,6 +416,11 @@ conversation when that snapshot predates it: the result names the one it followe
 conversation has no recorded id, or that it can't resume, is reported as waiting for
 a decision, not as started. `--snapshot-id <id>` picks a snapshot yourself, and the
 launch then resumes that snapshot's conversation, not a newer current one.
+After `/clear` in a Claude Code seat in a pod, if the seat stops before an automatic
+snapshot saves its new conversation, a plain launch can resume the older conversation
+without warning. A newer manual snapshot made with `rig snapshot` does not override an
+older automatic one on a plain launch: to use a manual snapshot that recorded the new
+conversation, name it with `--snapshot-id <id>`.
 `rig seat launch <seat> --fresh --reason "…"` instead starts a new conversation
 with no continuity source: use it only when you want a fresh occupant, since the
 seat's earlier conversation isn't carried.
