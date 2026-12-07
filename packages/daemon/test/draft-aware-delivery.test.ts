@@ -1508,7 +1508,7 @@ describe("supported seat and queue integration", () => {
     const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
     f.hooks.load = () => { f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId); };
     await f.repo.drainPendingWakeIntents();
-    expect(f.guarded.lookup(id)).toMatchObject({ state: "held", reason: "draft_wake_superseded" });
+    expect(f.guarded.lookup(id)).toMatchObject({ state: "failed", reason: "draft_wake_superseded" });
     expect(f.writes).toEqual([]);
   });
 
@@ -1519,12 +1519,13 @@ describe("supported seat and queue integration", () => {
     const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
     f.hooks.load = () => { f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId); };
     await f.repo.drainPendingWakeIntents();
-    expect(f.guarded.lookup(id)).toMatchObject({ state: "held", reason: "draft_wake_superseded" });
+    expect(f.guarded.lookup(id)).toMatchObject({ state: "failed", reason: "draft_wake_superseded" });
     expect(f.outbox.getById("held-earlier")).toMatchObject({ deliveryState: "retained", body: "earlier held request" });
     expect(f.outbox.coalescedInto(id)).toEqual([]);
   });
 
   describe("a queue wake that is no longer applicable when the input is busy or the write is refused", () => {
+    const senderOf = (i: number) => `other${i}@test`;
     /** A handoff's notice to the seat's holder, staged by a repository with no transport so that nothing sends it yet. The row is canceled,
      *  the notice is from orch@test, and an unrelated message from the same sender is held at the seat, older or newer than the notice. */
     const stagedNotice = async (f: ReturnType<typeof fixture>, order: "unrelated-older" | "unrelated-newer") => {
@@ -1570,6 +1571,7 @@ describe("supported seat and queue integration", () => {
       expect(f.submissions[0]).toContain("qitem-successor-1");
       expect(f.submissions[0]).not.toContain("flatseat");
       expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "delivered" });
+      expect(f.outbox.getById(staged.noticeId)!.tags ?? []).not.toContain("queue:wake-superseded");
       expect(f.outbox.getById("held-unrelated")).toMatchObject({ deliveryState: "retained", body: "unrelated request" });
     });
 
@@ -1585,6 +1587,313 @@ describe("supported seat and queue integration", () => {
       expect(f.outbox.coalescedInto(newest)).toEqual([oldest]);
     });
 
+    it("an obsolete wake admitted at a full quota by discounting its sender's earlier message is settled, not kept: the seat stays at 100", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const target = f.guard.target("worker@test");
+      f.outbox.retain({ outboxId: "held-earlier", senderSession: "sender@test", destinationSession: "worker@test", body: "earlier held request" }, target);
+      for (let i = 1; i < 100; i++) f.outbox.retain({ outboxId: `held-${i}`, senderSession: senderOf(i), destinationSession: "worker@test", body: `held ${i}` }, target);
+      expect(f.outbox.heldCount("a")).toBe(100);
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      // The row is closed after the wake was admitted, before the write.
+      f.hooks.load = () => { f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId); };
+      await f.repo.drainPendingWakeIntents();
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.heldCount("a")).toBe(100);
+      expect(f.outbox.getById(id)).toMatchObject({ deliveryState: "failed" });
+      expect(f.outbox.getById(id)!.tags).toContain("queue:wake-superseded");
+      expect(f.outbox.getById("held-earlier")).toMatchObject({ deliveryState: "retained", body: "earlier held request" });
+    });
+
+    const fillTo100 = (f: ReturnType<typeof fixture>) => {
+      const target = f.guard.target("worker@test");
+      f.outbox.retain({ outboxId: "held-earlier", senderSession: "sender@test", destinationSession: "worker@test", body: "earlier held request" }, target);
+      for (let i = 1; i < 100; i++) f.outbox.retain({ outboxId: `held-${i}`, senderSession: senderOf(i), destinationSession: "worker@test", body: `held ${i}` }, target);
+      expect(f.outbox.heldCount("a")).toBe(100);
+    };
+    const closeRow = (f: ReturnType<typeof fixture>, qitemId: string) => { f.hooks.load = () => { f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(qitemId); }; };
+
+    it("the recovery nudge's own entry, held although its row closed before input, is settled too: the seat stays at 100", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      fillTo100(f);
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      closeRow(f, item.qitemId);
+      await f.repo.recoverLostNudge(item.qitemId, "worker@test", "sender@test");
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.heldCount("a")).toBe(100);
+      expect(f.outbox.getById("held-earlier")).toMatchObject({ deliveryState: "retained", body: "earlier held request" });
+      const [nudge] = f.db.prepare("SELECT outbox_id AS id FROM outbox_entries WHERE audit_pointer = ?").all(item.qitemId) as Array<{ id: string }>;
+      expect(f.outbox.getById(nudge!.id)).toMatchObject({ deliveryState: "failed" });
+      expect(f.outbox.getById(nudge!.id)!.tags).toContain("queue:wake-superseded");
+    });
+
+    it("a direct recovery nudge the guard ended as superseded leaves no held-wake result on a row that is open again", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      f.hooks.load = () => { f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId); };
+      const real = f.outbox.getById.bind(f.outbox);
+      let reopened = false;
+      vi.spyOn(f.outbox, "getById").mockImplementation((outboxId: string) => {
+        if (outboxId.startsWith("guard-") && !reopened && real(outboxId)?.deliveryState === "failed") { reopened = true; f.db.prepare("UPDATE queue_items SET state='pending' WHERE qitem_id=?").run(item.qitemId); }
+        return real(outboxId);
+      });
+      await f.repo.recoverLostNudge(item.qitemId, "worker@test", "sender@test");
+      expect(reopened).toBe(true);
+      const row = f.db.prepare("SELECT last_nudge_result AS r FROM queue_items WHERE qitem_id=?").get(item.qitemId) as { r: string | null };
+      expect(row.r ?? "").not.toBe("retained:draft_aware");
+    });
+
+    it("a wake whose row a transfer fenced stays held exactly as it did before, not ended as superseded, and the sender's earlier message is untouched", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      fillTo100(f);
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      f.hooks.load = () => {
+        vi.spyOn(f.repo, "transferFence").mockImplementation(qitemId => qitemId === item.qitemId
+          ? { fenced: true as const, destinationHostId: "host-b", archiveDigest: "a".repeat(64), reconciledAt: null } : undefined);
+      };
+      await f.repo.drainPendingWakeIntents();
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.getById(id)).toMatchObject({ deliveryState: "retained" });
+      expect(f.outbox.getById(id)!.tags ?? []).not.toContain("queue:wake-superseded");
+      expect(f.outbox.getById("held-earlier")).toMatchObject({ deliveryState: "retained", body: "earlier held request" });
+    });
+
+    it("two wakes sent together, one whose row closed: the closed one is settled, the other is held and folds in the sender's earlier message, and the seat stays at 100", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      fillTo100(f);
+      const ids: string[] = []; const rows: string[] = [];
+      for (let i = 0; i < 2; i++) {
+        const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "work " + i, nudge: false });
+        f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+        const id = "wake-intent-" + item.qitemId; ids.push(id); rows.push(item.qitemId);
+        f.db.prepare("UPDATE outbox_entries SET tags=? WHERE outbox_id=?").run(JSON.stringify(["queue:return:common"]), id);
+      }
+      closeRow(f, rows[0]!);
+      await f.repo.drainPendingWakeIntents();
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.getById(ids[0]!)).toMatchObject({ deliveryState: "failed" });
+      expect(f.outbox.getById(ids[0]!)!.tags).toContain("queue:wake-superseded");
+      expect(f.outbox.getById(ids[1]!)).toMatchObject({ deliveryState: "retained" });
+      expect(f.outbox.getById("held-earlier")).toMatchObject({ deliveryState: "retired" });
+      expect(f.outbox.coalescedInto(ids[1]!)).toEqual(["held-earlier"]);
+      expect(f.outbox.heldCount("a")).toBe(100);
+    });
+
+    it.each(["fenced-older", "fenced-newer"])("three wakes sent together, one closed, one fenced, one current (%s): the closed one ends, the fenced one stays held apart, the current one folds only the earlier message", async (order) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      fillTo100(f);
+      const ids: string[] = []; const rows: string[] = [];
+      for (let i = 0; i < 3; i++) {
+        const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "work " + i, nudge: false });
+        f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+        ids.push("wake-intent-" + item.qitemId); rows.push(item.qitemId);
+        f.db.prepare("UPDATE outbox_entries SET tags=? WHERE outbox_id=?").run(JSON.stringify(["queue:return:common"]), "wake-intent-" + item.qitemId);
+      }
+      // [closed, fenced, current] or [closed, current, fenced], by dispatch order
+      const fencedRow = order === "fenced-older" ? rows[1]! : rows[2]!;
+      const currentId = order === "fenced-older" ? ids[2]! : ids[1]!; const fencedId = order === "fenced-older" ? ids[1]! : ids[2]!;
+      f.hooks.load = () => {
+        f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(rows[0]!);
+        vi.spyOn(f.repo, "transferFence").mockImplementation(qitemId => qitemId === fencedRow
+          ? { fenced: true as const, destinationHostId: "host-b", archiveDigest: "a".repeat(64), reconciledAt: null } : undefined);
+      };
+      await f.repo.drainPendingWakeIntents();
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.getById(ids[0]!)).toMatchObject({ deliveryState: "failed" });
+      expect(f.outbox.getById(fencedId)).toMatchObject({ deliveryState: "retained" });
+      expect(f.outbox.getById(currentId)).toMatchObject({ deliveryState: "retained" });
+      expect(f.outbox.getById("held-earlier")).toMatchObject({ deliveryState: "retired" });
+      expect(f.outbox.coalescedInto(currentId)).toEqual(["held-earlier"]);
+      expect(f.outbox.coalescedInto(fencedId)).toEqual([]);
+    });
+
+    it("a wake the guard ended as superseded leaves no held-wake result on its row, even when the row is open again by the time the queue records the send", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      f.hooks.load = () => { f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId); };
+      const real = f.outbox.getById.bind(f.outbox);
+      let reopened = false;
+      vi.spyOn(f.outbox, "getById").mockImplementation((outboxId: string) => {
+        // the first read after the send is the queue's own: the row is open again by then
+        if (outboxId === id && !reopened && real(id)?.deliveryState === "failed") { reopened = true; f.db.prepare("UPDATE queue_items SET state='pending' WHERE qitem_id=?").run(item.qitemId); }
+        return real(outboxId);
+      });
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById(id)).toMatchObject({ deliveryState: "failed" });
+      const row = f.db.prepare("SELECT last_nudge_result AS r FROM queue_items WHERE qitem_id=?").get(item.qitemId) as { r: string | null };
+      expect(row.r ?? "").not.toBe("retained:draft_aware");
+    });
+
+    it("a wake that already carries the superseded mark and ends again is marked once", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      f.db.prepare("UPDATE outbox_entries SET tags=? WHERE outbox_id=?").run(JSON.stringify(["queue:wake-superseded"]), id);
+      f.hooks.load = () => { f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId); };
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById(id)!.tags!.filter((t: string) => t === "queue:wake-superseded")).toHaveLength(1);
+    });
+
+    it("a blocker wake whose row was erased while it waited is settled too, and the settlement is not undone: the seat stays at 100", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      fillTo100(f);
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      f.db.prepare("UPDATE outbox_entries SET tags=? WHERE outbox_id=?").run(JSON.stringify(["queue:auto-unpark:blocker", "queue:auto-unpark:blocker-ref:blocker-1"]), id);
+      f.hooks.load = () => { f.db.pragma("foreign_keys = OFF"); f.db.prepare("DELETE FROM queue_items WHERE qitem_id=?").run(item.qitemId); };
+      await f.repo.drainPendingWakeIntents();
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.getById(id)).toMatchObject({ deliveryState: "failed" });
+      expect(f.outbox.heldCount("a")).toBe(100);
+    });
+
+    it.each(["other-older", "other-newer"] as const)("a scrubbed handoff notice held blank is not folded by another send from its sender, nor does it fold one (%s)", order => {
+      const f = fixture(undefined, { runtime: "claude-code" });
+      const target = f.guard.target("worker@test");
+      const notice = () => f.outbox.retain({ outboxId: "wake-intent-claim-overridden-77", senderSession: "orch@test", destinationSession: "worker@test", body: "" }, target);
+      const other = () => f.outbox.retain({ outboxId: "held-other", senderSession: "orch@test", destinationSession: "worker@test", body: "another request" }, target);
+      if (order === "other-older") { other(); notice(); } else { notice(); other(); }
+      expect(f.outbox.getById("wake-intent-claim-overridden-77")).toMatchObject({ deliveryState: "retained" });
+      expect(f.outbox.getById("held-other")).toMatchObject({ deliveryState: "retained", body: "another request" });
+      expect(f.outbox.coalescedInto("held-other")).toEqual([]);
+      expect(f.outbox.coalescedInto("wake-intent-claim-overridden-77")).toEqual([]);
+    });
+
+    it("a blocker wake the guard ended as superseded leaves no held delivery in the row's transition history", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      fillTo100(f);
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      f.db.prepare("UPDATE outbox_entries SET tags=? WHERE outbox_id=?").run(JSON.stringify(["queue:auto-unpark:blocker", "queue:auto-unpark:blocker-ref:blocker-1"]), id);
+      f.hooks.load = () => { f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId); };
+      const before = (f.db.prepare("SELECT COUNT(*) AS n FROM queue_transitions WHERE qitem_id=?").get(item.qitemId) as { n: number }).n;
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById(id)).toMatchObject({ deliveryState: "failed" });
+      expect((f.db.prepare("SELECT COUNT(*) AS n FROM queue_transitions WHERE qitem_id=? AND transition_note LIKE '%retained:draft_aware%'").get(item.qitemId) as { n: number }).n).toBe(0);
+      expect((f.db.prepare("SELECT COUNT(*) AS n FROM queue_transitions WHERE qitem_id=?").get(item.qitemId) as { n: number }).n).toBe(before);
+    });
+
+    it("an erasure that removed one wake's row and copy mid-send does not strand the other wake of its group in sending", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      fillTo100(f);
+      const ids: string[] = []; const rows: string[] = [];
+      for (let i = 0; i < 2; i++) {
+        const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "work " + i, nudge: false });
+        f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+        const id = "wake-intent-" + item.qitemId; ids.push(id); rows.push(item.qitemId);
+        f.db.prepare("UPDATE outbox_entries SET tags=? WHERE outbox_id=?").run(JSON.stringify(["queue:return:common"]), id);
+      }
+      f.hooks.load = () => {
+        f.db.pragma("foreign_keys = OFF");
+        f.db.prepare("DELETE FROM queue_items WHERE qitem_id=?").run(rows[0]!);
+        f.db.prepare("DELETE FROM outbox_entries WHERE outbox_id=?").run(ids[0]!);
+      };
+      await f.repo.drainPendingWakeIntents();
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.getById(ids[0]!)).toBeNull();
+      // Refused with its group before input: it goes back to be tried again, not left claimed.
+      expect(f.outbox.getById(ids[1]!)).toMatchObject({ deliveryState: "failed" });
+      expect(f.outbox.heldCount("a")).toBe(100);
+    });
+
+    it("a nudge for a closed row meeting a hold-mode seat is not kept, and the sender's other held message is left alone", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" });
+      await f.guard.set("a", { mode: "hold" }, "human@test", "quiet");
+      f.outbox.retain({ outboxId: "held-earlier", senderSession: "sender@test", destinationSession: "worker@test", body: "earlier held request" }, f.guard.target("worker@test"));
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId);
+      await f.repo.maybeNudge(item.qitemId, "worker@test", true, "sender@test");
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.getById("held-earlier")).toMatchObject({ deliveryState: "retained", body: "earlier held request" });
+      expect(f.outbox.heldCount("a")).toBe(1);
+    });
+
+    it("a nudge for a row that still waits meeting a hold-mode seat is held, as before", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" });
+      await f.guard.set("a", { mode: "hold" }, "human@test", "quiet");
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      await f.repo.maybeNudge(item.qitemId, "worker@test", true, "sender@test");
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.heldCount("a")).toBe(1);
+    });
+
+    it("two separate sends from one sender, each for a closed row, at a full quota: each is ended alone and the seat stays at 100", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      fillTo100(f);
+      const rows: string[] = []; const ids: string[] = [];
+      for (let i = 0; i < 2; i++) {
+        const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "work " + i, nudge: false });
+        f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+        rows.push(item.qitemId); ids.push("wake-intent-" + item.qitemId);
+      }
+      f.hooks.load = () => { for (const r of rows) f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(r); };
+      await f.repo.drainPendingWakeIntents();
+      for (const id of ids) expect(f.outbox.getById(id)).toMatchObject({ deliveryState: "failed" });
+      expect(f.outbox.getById("held-earlier")).toMatchObject({ deliveryState: "retained", body: "earlier held request" });
+      expect(f.outbox.heldCount("a")).toBe(100);
+    });
+
+    it("a failed wake whose row a transfer fenced right after it was claimed goes back failed, still proving that nothing was written", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      f.db.prepare("UPDATE outbox_entries SET delivery_state='failed', tags=? WHERE outbox_id=?").run(JSON.stringify(["queue:wake-pre-input-failure"]), id);
+      const claim = f.outbox.claimForDelivery.bind(f.outbox);
+      vi.spyOn(f.outbox, "claimForDelivery").mockImplementation((outboxId: string) => {
+        const claimed = claim(outboxId);
+        vi.spyOn(f.repo, "transferFence").mockImplementation(qitemId => qitemId === item.qitemId
+          ? { fenced: true as const, destinationHostId: "host-b", archiveDigest: "a".repeat(64), reconciledAt: null } : undefined);
+        return claimed;
+      });
+      await f.repo.drainPendingWakeIntents();
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.getById(id)).toMatchObject({ deliveryState: "failed" });
+      expect(f.outbox.getById(id)!.tags).toContain("queue:wake-pre-input-failure");
+    });
+
+    it("the drain reports a wake it settled as superseded as failed, not retained", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      closeRow(f, item.qitemId);
+      const tally = await f.repo.drainPendingWakeIntents();
+      expect(tally).toMatchObject({ failed: 1, retained: 0 });
+    });
+
+    it("an obsolete wake refused at the write below the quota is also settled, and a wake that is still applicable stays held", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const target = f.guard.target("worker@test");
+      for (let i = 1; i < 99; i++) f.outbox.retain({ outboxId: `held-${i}`, senderSession: senderOf(i), destinationSession: "worker@test", body: `held ${i}` }, target);
+      expect(f.outbox.heldCount("a")).toBe(98);
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+      const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      f.hooks.load = () => { f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId); };
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.heldCount("a")).toBe(98);
+      expect(f.outbox.getById(id)).toMatchObject({ deliveryState: "failed" });
+      // A wake whose row still waits, held for the draft, keeps its slot.
+      const live = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "more work", nudge: false });
+      f.repo.stageWakeIntent(live.qitemId, "sender@test", "worker@test", null, true);
+      f.hooks.load = undefined; f.bodies.a = "a draft in progress";
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById("wake-intent-" + live.qitemId)).toMatchObject({ deliveryState: "retained" });
+      expect(f.outbox.heldCount("a")).toBe(99);
+    });
+  });
+
+  it("a wake whose row a transfer fenced while it waited is not settled as superseded: the transfer settles it", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+    const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+    f.hooks.load = () => {
+      vi.spyOn(f.repo, "transferFence").mockImplementation(qitemId => qitemId === item.qitemId
+        ? { fenced: true as const, destinationHostId: "host-b", archiveDigest: "a".repeat(64), reconciledAt: null } : undefined);
+    };
+    await f.repo.drainPendingWakeIntents();
+    expect(f.writes).toEqual([]);
+    expect(f.outbox.getById(id)).toMatchObject({ deliveryState: "retained" });
   });
 
   it.each([false, true])("coalesced wakes preserve every original ID and body (held: %s)", async held => {

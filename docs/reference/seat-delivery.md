@@ -498,7 +498,7 @@ and remain unchanged before Enter. Labels alone do not prove arbitrary content.
 Migration `100_typing_guard_modes` extends the existing guard/audit rows and
 adds receipt metadata to the original outbox rows; it creates no tables, retry
 indexes or executable requests. Combined wakes retain each original ID and body.
-A held queue wake stays on the existing queue recovery path. A row created straight to
+A queue wake that no longer applies when the guard holds it (its row has closed or moved on) is ended in the same step that records the hold: it is not kept, takes no place in the seat's held-message quota, and is not folded into the sender's other held messages. When several wakes were sent together and only some no longer apply, those are ended and the rest are held and folded with the sender's earlier held messages as any held message is. A wake whose row a transfer fenced, and a handoff's notice, are held as they always were, set apart from the folding the others get: the transfer settles the first, and the queue writes the second again from its record when a scrub blanked it (if the daemon stops before the queue continues, the notice can stay held and blank, as it could before). A held queue wake that still applies stays on the existing queue recovery path. A row created straight to
 a `draft-aware` seat, or handed to it with `rig queue handoff`, is tried again when the
 seat next reports idle while it's still in `draft-aware` mode, whichever wake was held (the
 row's own, its unpark's or its reroute's), through the same guarded

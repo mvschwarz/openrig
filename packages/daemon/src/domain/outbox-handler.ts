@@ -624,10 +624,10 @@ export class OutboxHandler {
   }
 
   /** #2430: a draft-aware attempt that settled as held takes its sender's place, as any other held message does. */
-  coalesceSettled(outboxId: string, sameSend: readonly string[] = []): void {
+  coalesceSettled(outboxId: string, sameSend: readonly string[] = [], apart: readonly string[] = []): void {
     const entry = this.getById(outboxId);
     if (entry?.deliveryState !== "retained" || !entry.guardBinding || !coalescibleSender(entry.senderSession)) return;
-    this.coalesceSender(entry.senderSession, entry.guardBinding.nodeId, [outboxId, ...sameSend]);
+    this.coalesceSender(entry.senderSession, entry.guardBinding.nodeId, [outboxId, ...sameSend], apart);
   }
 
   /** #2430: retire the sender's held messages at this seat into the newest one, oldest first by dispatch time, so a
@@ -637,8 +637,9 @@ export class OutboxHandler {
    *  replaced that send. The ones already coalesced are repointed, so the newest names every message it stands for.
    *  An urgent message's marking carries forward to the newest. Links are keyed on the mechanism (retired by
    *  outbox@system, same sender, same seat), so a hand retirement whose reason reads the same is never touched. */
-  private coalesceSender(senderSession: string, nodeId: string, group: readonly string[]): void {
-    const held = this.heldFrom(senderSession, nodeId);
+  private coalesceSender(senderSession: string, nodeId: string, group: readonly string[], apart: readonly string[] = []): void {
+    // `apart`: held messages that take no part in this folding, neither folded nor chosen as the newest (a wake left held for its own settlement).
+    const held = this.heldFrom(senderSession, nodeId).filter(id => !apart.includes(id));
     if (held.length < 2) return;
     const newestId = held[held.length - 1]!;
     const older = group.includes(newestId)
@@ -686,10 +687,12 @@ export class OutboxHandler {
 
   /** The sender's held messages at this seat, oldest first. */
   private heldFrom(senderSession: string, nodeId: string): string[] {
-    // A draft-held message keeps its own outcome: it never takes another's place, and none takes its place.
+    // A draft-held message keeps its own outcome: it never takes another's place, and none takes its place. A handoff's notice that a scrub
+    // blanked is the same: the queue writes it again from its record, so no send folds it or is folded into it (#4419).
     return (this.db.prepare(`SELECT outbox_id FROM outbox_entries
       WHERE delivery_state='retained' AND sender_session=? AND json_extract(guard_binding,'$.nodeId')=?
         AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)
+        AND NOT (outbox_id LIKE 'wake-intent-claim-overridden-%' AND body='')
       ORDER BY ts_dispatched,rowid`)
       .all(senderSession, nodeId, DRAFT_HELD_ELIGIBLE_TAG) as Array<{ outbox_id: string }>).map(row => row.outbox_id);
   }

@@ -586,7 +586,7 @@ export interface QueueNudgeTransport {
     text: string,
     opts?: import("./session-transport.js").SendOpts
   ): Promise<{ ok: boolean; verified?: boolean; sent?: boolean; inputPhase?: "not_reached" | "attempted" | "written"; error?: string; reason?: string; outcome?: string;
-    sessionName?: string; usageLimit?: { asOf: string; resetsAt: string } }>;
+    sessionName?: string; usageLimit?: { asOf: string; resetsAt: string }; outboxIds?: string[] }>;
 }
 
 /** The result of one wake attempt: its classification and its recorded result. */
@@ -601,6 +601,8 @@ type WakeAttemptOutcome = {
   classified: "verified" | "indeterminate" | "failed" | "retained" | "bridged";
   nudgeResult: string;
   preInputFailure?: boolean;
+  /** The outbox entries a held send covers, as the transport reports them. */
+  heldOutboxIds?: string[];
   /** The transport's usage-limit record for a wake whose text reached the seat's input, with the session it was sent to. */
   usageLimit?: { asOf: string; resetsAt: string; sessionName?: string };
 };
@@ -1659,15 +1661,19 @@ export class QueueRepository {
    */
   attachTransport(transport: QueueNudgeTransport): void {
     this.transport = transport;
-    transport.configureGuardedWakes?.(entries => entries.every(entry => {
-      const row = entry.auditPointer ? this.getById(entry.auditPointer) : null;
-      if (!row || this.transferFence(row.qitemId) || row.destinationSession !== entry.destinationSession) return false;
-      return entry.outboxId.startsWith(WAKE_INTENT_PREFIX) ? this.currentWakeIntent(entry) && !this.keptNoticeScrubbedSinceClaim(entry.outboxId)
-        : isBlockerLive(row.state);
-    }), qitemId => !!this.transferFence(qitemId));
+    transport.configureGuardedWakes?.(entries => entries.every(entry => this.wakeStillApplicable(entry)), qitemId => !!this.transferFence(qitemId));
     // A retry the bridge already has was admitted by its pass, so only a drain or a restore holds it now, as the bridge's
     // own waiter would; the pass's own admission (draft-aware mode too) is in deliverDraftHeldMessagesOnIdle.
     transport.configureHeldRetryAdmission?.(sessionName => !this.draftHeldPaused(sessionName));
+  }
+
+  /** The one rule for whether a queue wake still applies: its row is there, at the same seat, not fenced by a transfer, and either (a stored
+   *  wake) still the current intent or (a nudge) still live. The transport asks it before it writes and when it records a hold (#4419). */
+  private wakeStillApplicable(entry: QueueWakeFacts): boolean {
+    const row = entry.auditPointer ? this.getById(entry.auditPointer) : null;
+    if (!row || this.transferFence(row.qitemId) || row.destinationSession !== entry.destinationSession) return false;
+    return entry.outboxId.startsWith(WAKE_INTENT_PREFIX) ? this.currentWakeIntent(entry) && !this.keptNoticeScrubbedSinceClaim(entry.outboxId)
+      : isBlockerLive(row.state);
   }
 
   /** A handoff's notice that a scrub blanked while it waited (the scrub clears every copy's text) is written again before it is sent, from
@@ -1818,7 +1824,7 @@ export class QueueRepository {
     // Held by the seat's hold or interruption level (on purpose; a retry is held again) is the typing guard's; any other
     // retention is the draft-aware delivery's (a draft, an unreadable input, a native prompt), which can clear.
     if (res.outcome === "retained") return { classified: "retained", nudgeResult: res.reason === "typing_guard_enabled"
-      ? "retained:typing_guard" : "retained:draft_aware" };
+      ? "retained:typing_guard" : "retained:draft_aware", ...(res.outboxIds ? { heldOutboxIds: res.outboxIds } : {}) };
     // Queued for the seat's hook bridge: it reaches the seat's context at the next turn boundary, which isn't a claim.
     // The bridge owns the row now (handed to the hook, typed by its fallback, or named uncertain), so it isn't finalized.
     if (res.outcome === "bridged") return { classified: "bridged", nudgeResult: "bridged:queued" };
@@ -2358,8 +2364,12 @@ export class QueueRepository {
     // That is not a refusal to record — only a closed or transferred row ends a wake, never a park that moved.
     if (group.length === 1 && outcome.preInputFailure === true && intent.auditPointer && this.transferFence(intent.auditPointer)) {
       for (const entry of group) {
-        this.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ? AND delivery_state = 'sending'")
-          .run(entry.deliveryState, entry.outboxId);
+        this.db.transaction(() => {
+          const restored = this.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ? AND delivery_state = 'sending'")
+            .run(entry.deliveryState, entry.outboxId);
+          // The claim cleared the earlier failed attempt's proof that nothing was written; this attempt wrote nothing either.
+          if (restored.changes && entry.tags?.includes(WAKE_PRE_INPUT_FAILURE_TAG)) this.setWakePreInputFailure(entry.outboxId, true);
+        })();
       }
       return "skipped";
     }
@@ -2380,6 +2390,8 @@ export class QueueRepository {
       : outcome.classified === "bridged" ? "indeterminate" : outcome.classified;
     for (const intent of group) {
       if (released.includes(intent)) continue;
+      // A member whose copy an erasure removed while the send was in flight has nothing left to settle; the others still do.
+      if (!this.outbox.getById(intent.outboxId)) continue;
       // A no-write retry cannot settle whether an earlier attempt landed.
       const earlierUnknown = intent.deliveryState === "indeterminate" && outcome.classified === "failed";
       const finalState = earlierUnknown ? "indeterminate" : outcome.classified === "verified" ? "delivered" : outcome.classified === "bridged" ? null : outcome.classified;
@@ -2391,8 +2403,13 @@ export class QueueRepository {
             .find((tag) => tag.startsWith(AUTO_UNPARK_BLOCKER_TAG_PREFIX))
             ?.slice(AUTO_UNPARK_BLOCKER_TAG_PREFIX.length)
         : undefined;
+      // A wake the guard ended as superseded was not held, so its row does not report a held wake, whatever the row is by now (#4419).
+      const endedByGuard = outcome.classified === "retained" && (() => {
+        const now = this.outbox!.getById(intent.outboxId);
+        return now?.deliveryState === "failed" && !!now.tags?.includes("queue:wake-superseded");
+      })();
       const wakeEvent = this.db.transaction(() => {
-        if (!this.wakeOutcomeStale(intent)) this.recordNudgeAttempt(qitemId, nudgeResult, outcome.usageLimit);
+        if (!endedByGuard && !this.wakeOutcomeStale(intent)) this.recordNudgeAttempt(qitemId, nudgeResult, outcome.usageLimit);
         if (finalState) this.outbox!.finalizeDelivery(intent.outboxId, finalState);
         // Only a first attempt creates proof: an actual retry consumes it even if it again fails before input.
         if (intent.deliveryState === "pending" && finalState === "failed" && outcome.preInputFailure === true) {
@@ -2404,9 +2421,12 @@ export class QueueRepository {
             WHERE outbox_id = ? AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags, '[]')) WHERE value = ?)`)
             .run(HOSTED_WAKE_ACCEPTED_TAG, intent.outboxId, HOSTED_WAKE_ACCEPTED_TAG);
         }
-        if (!blockerRef) return null;
+        // A blocker wake the guard ended as superseded was not held: it leaves no held delivery in the transition or the park status.
+        if (!blockerRef || endedByGuard) return null;
 
-        const item = this.getByIdOrThrow(qitemId);
+        // A row erased while its wake was sent has nothing left to record the blocker's attempt on.
+        const item = this.getById(qitemId);
+        if (!item) return null;
         const transition = this.transitionLog.append({
           qitemId,
           state: item.state,
@@ -2441,6 +2461,9 @@ export class QueueRepository {
     for (const entry of released) {
       await this.deliverWakeIntent(entry.outboxId, attempted, eligible).catch((err) => console.error(`Queue wake delivery failed for ${entry.outboxId}:`, err));
     }
+    // Every member the transport ended as superseded: the drain counts the wake as failed, not as held.
+    const left = group.filter((m) => !released.includes(m)).map((m) => this.outbox!.getById(m.outboxId)).filter((e): e is NonNullable<typeof e> => !!e);
+    if (outcome.classified === "retained" && left.length > 0 && left.every((e) => e.deliveryState === "failed" && e.tags?.includes("queue:wake-superseded"))) return "failed";
     return released.length === group.length ? "skipped" : reportedState;
   }
 
@@ -2617,6 +2640,9 @@ export class QueueRepository {
     if (!this.transport) return;
     const outcome = await this.performWakeSend(qitemId, destinationSession, sourceSession, bodyOverride, undefined, undefined, trigger, undefined, opts?.explicit === true);
     if (this.transferFence(qitemId)) return;
+    // A nudge the guard ended as superseded was not held, so the row does not report a held wake (#4419).
+    const ended = outcome.classified === "retained" && (outcome.heldOutboxIds ?? []).map((id) => this.outbox?.getById(id)).filter((e) => !!e);
+    if (ended && ended.length > 0 && ended.every((e) => e!.deliveryState === "failed" && e!.tags?.includes("queue:wake-superseded"))) return;
     // #2829 slice 1 — `preInputFailure` is the honest no-receiver shape: the input phase
     // was never reached and nothing was sent, meaning the seat was gone before the wake
     // could be typed. The positive-evidence check itself rides the shared send path
@@ -3151,9 +3177,9 @@ export class QueueRepository {
         } } : {}),
         deliveryId: committedOutboxIds ? undefined : deliveryId, auditPointer: qitemId, queueWake: true,
         ...(trigger === "openrig" ? { openrigNotice: true as const } : {}), ...(admission.urgentBy ? { urgent: { by: admission.urgentBy } } : {}),
-        ...(recheckMembers ? { recheckMembers } : { notificationCurrent: () => !this.transferFence(qitemId)
-          && (intentId === undefined || (this.currentWakeIntent({ outboxId: intentId, auditPointer: qitemId, destinationSession })
-            && !this.keptNoticeScrubbedSinceClaim(intentId))) }),
+        // A nudge, like a stored wake, is checked by the one applicability rule, so a hold-mode seat does not keep an obsolete one and fold the
+        // sender's other held messages into it (#4419).
+        ...(recheckMembers ? { recheckMembers } : { notificationCurrent: () => this.wakeStillApplicable({ outboxId: intentId ?? deliveryId, auditPointer: qitemId, destinationSession }) }),
         ...(explicit ? { drainExempt: true as const } : {}) });
       // OPR.0.3.2.21.FR-4(c) — wording rename: the prior literal
       // "sent-unverified" read as a failure even in the common case
