@@ -212,9 +212,11 @@ describe("terminatePaneInPlace for a pane that holds only its idle shell (#888)"
   // held back, the result is an ordinary failure saying a HUP may have been sent, never "nothing was sent" (pane_not_empty).
   it("a HUP attempted with an unconfirmed outcome, then a KILL held back, isn't reported as nothing sent", async () => {
     const { pane, tmux, onlyIdleShell } = idleShellPane();
-    (tmux.signalPaneProcess as ReturnType<typeof vi.fn>).mockImplementation(async (_t: string, signal: string, check?: (pane: string) => Promise<boolean>) => {
+    (tmux.signalPaneProcess as ReturnType<typeof vi.fn>).mockImplementation(async (_t: string, signal: string, check?: (pane: string) => Promise<boolean>,
+      onAttempt?: () => void) => {
       if (check && await check("%1")) { pane.effects.push(`refused root ${signal}`); return { ok: false, code: "guard_target_changed", message: "held back" }; }
       // The kill was attempted and failed without confirming it, and a program starts in the shell, which is still there.
+      onAttempt?.();
       pane.effects.push(`root ${signal} (unconfirmed)`);
       pane.rows = [init, bash(210), vim];
       return { ok: false, code: "unknown", message: "kill: no answer" };

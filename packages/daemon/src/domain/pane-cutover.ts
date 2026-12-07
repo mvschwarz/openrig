@@ -86,14 +86,15 @@ export async function terminatePaneInPlace(
   // while the pane still holds nothing but that shell.
   const onlyIdleShell = standby ? undefined : occupant?.onlyIdleShell;
   if (onlyIdleShell) {
-    // `attempted`: a signal's check held, so the adapter went on to send it. Its result can still be a failure that may have
-    // reached the shell, so only a hold before any attempt is "nothing was sent" (as signalChecked's onAttempt, runtime-exit.ts).
+    // `attempted`: the adapter got past every check, its last guard included, to send a signal. Its result can still be a
+    // failure that may have reached the shell, so only a signal held back before that is "nothing was sent" (as
+    // signalChecked's onAttempt, runtime-exit.ts).
     let notOnlyShell = false, attempted = false;
     const shellSignal = paneSignal(tmux, inputTarget, pin, async (pane) => {
-      if (await onlyIdleShell(pane)) { attempted = true; return false; }
+      if (await onlyIdleShell(pane)) return false;
       notOnlyShell = true;
       return true;
-    });
+    }, () => { attempted = true; });
     const retired = await retirePane(tmux, paneId, timing, failures, () => !!pin?.changed || notOnlyShell, async (signal) => {
       const held = notOnlyShell;
       const result = await shellSignal(signal);
@@ -166,10 +167,12 @@ async function retirePane(tmux: PaneCutoverTmux, paneId: string, timing: PaneCut
 /** Signal the pane's root process, held back only when the pane is positively seen in another session or on another
  *  server than `pin`'s (#3901). An unreadable terminal isn't that: the signal goes with signalPaneProcess's own checks.
  *  `holdBack` (#888), when given, is also read inside that check, last, for the pane the adapter resolved: true holds
- *  the signal back. */
-function paneSignal(tmux: PaneCutoverTmux, inputTarget: string, pin: TerminalPin | null | undefined, holdBack?: (pane: string) => Promise<boolean>) {
-  return (signal: "TERM" | "HUP" | "KILL") => pin || holdBack
-    ? tmux.signalPaneProcess(inputTarget, signal, async (pane) => (!!pin && await pin.read(pane) === "changed") || (!!holdBack && await holdBack(pane)))
+ *  the signal back. `onAttempt` (#888) is passed to the adapter, which calls it past its last guard, just before the signal. */
+function paneSignal(tmux: PaneCutoverTmux, inputTarget: string, pin: TerminalPin | null | undefined, holdBack?: (pane: string) => Promise<boolean>,
+  onAttempt?: () => void) {
+  const check = pin || holdBack ? async (pane: string) => (!!pin && await pin.read(pane) === "changed") || (!!holdBack && await holdBack(pane)) : undefined;
+  return (signal: "TERM" | "HUP" | "KILL") => check || onAttempt
+    ? tmux.signalPaneProcess(inputTarget, signal, check, onAttempt)
     : tmux.signalPaneProcess(inputTarget, signal);
 }
 
