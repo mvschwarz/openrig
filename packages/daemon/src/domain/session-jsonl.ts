@@ -57,6 +57,15 @@ function withoutCodexContext(content: unknown, metadata: unknown): unknown {
 export function toExchange(obj: unknown): JsonlExchange | null {
   if (!obj || typeof obj !== "object") return null;
   const o = obj as Record<string, unknown>;
+  // Claude Code records a request that arrives while it's busy (a peer's `rig send`, a person typing mid-turn) as a
+  // queued_command attachment; its only other copy is in an api-request-blob line, left out below. A person's prompt
+  // (origin "human") is their turn. Other queued commands, such as task notifications, are the harness's own.
+  const attachment = o.attachment as { type?: unknown; commandMode?: unknown; origin?: { kind?: unknown } | null; prompt?: unknown } | undefined;
+  if (o.type === "attachment" && attachment?.type === "queued_command") {
+    if (attachment.commandMode !== "prompt" || attachment.origin?.kind !== "human") return null;
+    const content = extractText(attachment.prompt);
+    return content.length > 0 ? { role: "user", content } : null;
+  }
   // claude-projects: {type:"user"|"assistant", message:{role, content}}
   const msg = o.message as { role?: unknown; content?: unknown } | undefined;
   if (msg && typeof msg.role === "string") {

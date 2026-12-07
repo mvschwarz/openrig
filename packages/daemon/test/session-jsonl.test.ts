@@ -110,6 +110,31 @@ describe("parseJsonlExchanges — claude-projects role/content shape", () => {
     ]);
   });
 
+  // A request that reached Claude Code while it was busy, as its record carries it: a queue-operation line, the queued_command
+  // attachment, and the copy in the next request it sends (an api-request-blob line).
+  it("reads a person's request queued while Claude Code was busy as their turn, once, and leaves out queued notices", () => {
+    const queued = (prompt: string, commandMode: string, origin?: Record<string, unknown>) =>
+      ({ type: "attachment", attachment: { type: "queued_command", prompt, commandMode, ...(origin ? { origin } : {}) } });
+    const p = fixture([
+      { type: "user", message: { role: "user", content: "start the build" } },
+      { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Building." }] } },
+      { type: "queue-operation", operation: "enqueue", content: "also check the docs" },
+      queued("also check the docs", "prompt", { kind: "human" }),
+      queued("<task-notification>\n<task-id>b1</task-id>\n</task-notification>", "task-notification"),
+      queued("<task-notification>\n<task-id>b2</task-id>\n</task-notification>", "task-notification", { kind: "task-notification" }),
+      queued("[Subagent hand-back] the report", "prompt", { kind: "peer", from: "a1" }),
+      { type: "queue-operation", operation: "remove", content: "also check the docs", reason: "absorbed_mid_turn" },
+      { type: "api-request-blob", message: { role: "user", content: [{ type: "text", text: "also check the docs" }] } },
+      { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Docs checked." }] } },
+    ]);
+    expect(parseJsonlExchanges(p, 10)).toEqual([
+      { role: "user", content: "start the build" },
+      { role: "assistant", content: "Building." },
+      { role: "user", content: "also check the docs" },
+      { role: "assistant", content: "Docs checked." },
+    ]);
+  });
+
   // A Codex rollout message: its blocks, each with the origin label Codex writes beside it (content_item_kinds), or none.
   const AGENTS = "# AGENTS.md instructions for /w\n\n<INSTRUCTIONS>\nOpenRig default culture\n</INSTRUCTIONS>";
   const ENVIRONMENT = "<environment_context>\n  <cwd>/w</cwd>\n</environment_context>";
