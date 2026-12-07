@@ -134,7 +134,7 @@ Count and floor watches (context-usage-threshold; off unless you register one):
     declares one) and is armed again for the next occupant after a handover. Register it from the owner or orchestrator
     seat: a watch registered by the watched seat itself ends at that seat's handover.
     A watch registered after N is already reached fires on its first scan. Registering again makes a new watch with no
-    memory of the old one's notice, and rig watchdog update changes a watch's spec and interval, not its unit.
+    memory of the old one's notice, and rig watchdog update changes a watch's message and interval, not its unit or its spec.
 
 The returned job id can be attached to a deliberate park with: rig queue block <qitemId> --on <blocker> --continuation <what-resumes> --wake-watchdog <jobId>`)
     .action(async (opts: {

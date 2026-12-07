@@ -672,7 +672,7 @@ you that is still running.
   compactions (Codex) is unknown, never 0, and never fires. Register it from the owner's or orchestrator's
   seat: a watch the watched seat registered for itself ends at that seat's handover.
   A watch registered after N is already reached fires on its first scan, registering again makes a new watch
-  with no memory of the old one's notice, and `rig watchdog update` changes a watch's spec and interval, not its unit.
+  with no memory of the old one's notice, and `rig watchdog update` changes a watch's message and interval, not its unit or its spec.
 - **`rig watchdog update <jobId>`** (`--interval-seconds`, `--message`, `--spec`) — retune a live
   job in place. It keeps the job id, so a queue row's attachment still holds; don't stop and
   re-register a job to change it. A stopped or finished job is refused, not restarted. Since 0.7.25
