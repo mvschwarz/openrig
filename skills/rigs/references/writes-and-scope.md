@@ -141,13 +141,18 @@ every `[mcp_servers.exa]` and `[mcp_servers.context7]` table, not only the one n
 a time:
 - **The same table twice** ("duplicate key"): delete OpenRig's copy, the one inside its managed block with only a `url`
   line. If both copies are theirs, keep one.
-- **Neither a `url` nor a `command` line** ("invalid transport"): add the `url` line above.
-- **Both** ("url is not supported for stdio"): delete the `url` line. OpenRig's own tables have no `command`, so the
-  `command` and its `args` are theirs, and a `url` beside `args` is invalid too.
+- **One transport per table, with only that transport's fields** ("invalid transport", or "<field> is not supported
+  for stdio" or "for streamable_http", as Codex 0.171.0 words them):
+  - A table with a `command` is their own server, run as a command (OpenRig's tables have none): keep `command`,
+    `args`, `env`, `env_vars` and `cwd`, and delete `url`, `bearer_token_env_var`, `http_headers`, `env_http_headers`,
+    `http_headers_helper`, `oauth`, `oauth_resource` and `auth`.
+  - Any other table: keep or add the `url` line above, and delete `args`, `env`, `env_vars` and `cwd`.
+  - Delete `bearer_token` from either: Codex accepts it in neither.
 - **A table of theirs inside OpenRig's managed block** (one with `enabled = false` or a `command`): move it, whole,
   below the block's `# END` line, or OpenRig's next Codex seat start replaces it and turns the server back on.
 
-Leave any other table as it is. Or delete their tables to let OpenRig's entries come back. Then they start Codex again.
+Keep `enabled = false` and their other settings. Or delete their tables to let OpenRig's entries come back. Then they
+start Codex again.
 
 **The optional conversation plugin after a setup they limited:** a limited setup they approved (a Codex config diff with
 no plugin or hook entries, say) is neither a yes to the optional openrig plugin for this conversation nor a no to hearing
