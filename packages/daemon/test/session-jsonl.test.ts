@@ -151,19 +151,23 @@ describe("parseJsonlExchanges — claude-projects role/content shape", () => {
     ]);
   });
 
-  // An older rollout carries no labels: only a whole block between Codex's own start and end markers is its context.
-  it("in a rollout without labels, leaves out only whole context blocks", () => {
+  // Only a label shows where a block came from: a person can type or quote Codex's tags. Without labels that line up with the
+  // blocks, or with a label that isn't Codex's context, the text is kept, even when it is wrapped in those tags. An older
+  // record's recap can then keep some of Codex's context; it never loses what a person wrote.
+  it("keeps user text whose origin no label shows, even inside Codex's tags", () => {
+    const BETWEEN = `${ENVIRONMENT}\nPlease compare these two environments before changing the project.\n<environment_context>\n  <cwd>/new</cwd>\n</environment_context>`;
+    const TAGGED = "<environment_context>\nPlease explain why this says the working directory is /work.\n</environment_context>";
+    const withKinds = (text: string, kinds: unknown) => ({ type: "response_item", payload: { type: "message", role: "user",
+      content: [{ type: "input_text", text }], internal_chat_message_metadata_passthrough: { content_item_kinds: kinds } } });
     const p = fixture([
-      codex("user", [[AGENTS], [ENVIRONMENT]], false),
-      codex("user", [["# AGENTS.md instructions for /work\nPlease explain whether this heading is correct."]], false),
-      codex("user", [["<environment_context>\nWhy does this tag appear in my transcript?"]], false),
-      codex("user", [[ENVIRONMENT], ["and the typed part"]], false),
+      codex("user", [[BETWEEN]], false),
+      codex("user", [[TAGGED]], false),
+      withKinds(TAGGED, [null]),
+      withKinds(TAGGED, ["environments.environment_context", "user.text"]),
+      codex("user", [[TAGGED, "user.text"]]),
+      codex("user", [[AGENTS]], false),
     ]);
-    expect(parseJsonlExchanges(p, 6)).toEqual([
-      { role: "user", content: "# AGENTS.md instructions for /work\nPlease explain whether this heading is correct." },
-      { role: "user", content: "<environment_context>\nWhy does this tag appear in my transcript?" },
-      { role: "user", content: "and the typed part" },
-    ]);
+    expect(parseJsonlExchanges(p, 10)).toEqual([BETWEEN, TAGGED, TAGGED, TAGGED, TAGGED, AGENTS].map((content) => ({ role: "user", content })));
   });
 });
 

@@ -37,28 +37,19 @@ function extractText(content: unknown, codex = false): string {
 
 /** The context Codex adds to a user message itself (the AGENTS.md instructions and the environment), not something a person
  *  or agent typed. Codex adds it at the start and again after a compaction, just before the last real user message, so it
- *  would otherwise fill a recap. A rollout labels each content block's origin (`content_item_kinds`, one per block): a block
- *  labelled as this context is left out, and any other label is kept. A record without labels leaves out only a whole block
- *  between Codex's own start and end markers for that context. Typed text that merely starts like one is kept. */
+ *  would otherwise fill a recap. A rollout labels each content block's origin (`content_item_kinds`, one per block): only a
+ *  block labelled as this context is left out. Text whose origin isn't shown that way is kept: a record without labels, with
+ *  a different number of labels than blocks, or with a label that isn't one of these. The text alone can't show where it
+ *  came from (a person can type or quote these tags), so an older record's recap may keep some of Codex's context, and
+ *  never loses what a person wrote. */
 const CODEX_CONTEXT_KINDS = new Set(["agents_md.instructions", "environments.environment_context"]);
-const CODEX_CONTEXT_MARKERS: ReadonlyArray<readonly [string, string]> = [
-  ["# AGENTS.md instructions", "</INSTRUCTIONS>"],
-  ["<environment_context>", "</environment_context>"],
-];
 
-/** A Codex user message's content without the blocks Codex added as context. */
+/** A Codex user message's content without the blocks its labels show Codex added as context. */
 function withoutCodexContext(content: unknown, metadata: unknown): unknown {
   if (!Array.isArray(content)) return content;
   const kinds = (metadata as { content_item_kinds?: unknown } | null | undefined)?.content_item_kinds;
-  const labels = Array.isArray(kinds) && kinds.length === content.length ? kinds : null;
-  return content.filter((block, i) => {
-    const text = block && typeof block === "object" ? (block as { text?: unknown }).text : undefined;
-    if (typeof text !== "string") return true;
-    const label = labels?.[i];
-    if (typeof label === "string") return !CODEX_CONTEXT_KINDS.has(label);
-    const trimmed = text.trim();
-    return !CODEX_CONTEXT_MARKERS.some(([start, end]) => trimmed.startsWith(start) && trimmed.endsWith(end));
-  });
+  if (!Array.isArray(kinds) || kinds.length !== content.length) return content;
+  return content.filter((_, i) => !(typeof kinds[i] === "string" && CODEX_CONTEXT_KINDS.has(kinds[i] as string)));
 }
 
 /** Interpret ONE parsed JSONL object as an exchange, or null if it carries no user-visible message
