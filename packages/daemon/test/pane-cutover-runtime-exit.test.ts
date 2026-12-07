@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { terminatePaneInPlace } from "../src/domain/pane-cutover.js";
+import { verifyPaneEmptyShell, type NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { codexTwoRowComposer } from "./fixtures/codex-two-row-composer.js";
-import { Pane, bash, claude, claudePane, codexPane, codexTwoRowComposerAt, init, timing } from "./fixtures/runtime-exit-pane.js";
+import { Pane, T, bash, claude, claudePane, codexPane, codexTwoRowComposerAt, init, timing } from "./fixtures/runtime-exit-pane.js";
 
 // #3901: an in-place cutover lets the occupant exit through its own shutdown, read from the process table, and only
 // then retires the pane. These cells use only pane-cutover.ts, as it was before #3901 too.
@@ -167,5 +168,43 @@ describe("Codex's own exit: /exit, never over a draft or into a prompt (#3901)",
     const result = await terminatePaneInPlace(tmux, "%1", timing, "Retiree", "%1", { runtime: "codex", listProcesses: pane.list });
     expect(result).toMatchObject({ ok: true, path: "forced", detail: "Codex didn't exit within 0.0 s of /exit and was killed." });
     expect(pane.effects).toEqual(["remain-on-exit", "type /exit (keys)", "keys Enter", "KILL 300", "root HUP"]);
+  });
+});
+
+// #888: keep_alive's takeover of a pane whose agent already exited into its shell. Its condition (nothing but that idle
+// shell) is read inside each signal's own check, just before the kill, so a child started while the pane is being held
+// is never signalled: not as an agent through its own exit, and not through the pane-level stop.
+describe("terminatePaneInPlace for a pane that holds only its idle shell (#888)", () => {
+  const vim: NativeProcessRow = { pid: 210, ppid: 100, pgid: 210, tpgid: 210, command: "vim notes.md", executableName: "vim", startedAt: T("09") };
+  function idleShellPane(startsWhileHeld?: NativeProcessRow[]) {
+    const pane = new Pane([bash(100)]);
+    const tmux = pane.tmux();
+    if (startsWhileHeld) {
+      (tmux.setRemainOnExit as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+        pane.effects.push("remain-on-exit");
+        pane.rows = [init, ...startsWhileHeld];
+        return { ok: true };
+      });
+    }
+    const onlyIdleShell = (target: string) => verifyPaneEmptyShell({ target, tmux, listProcesses: pane.list });
+    return { pane, tmux, onlyIdleShell };
+  }
+
+  it("ends the idle shell with HUP alone, reported graceful", async () => {
+    const { pane, tmux, onlyIdleShell } = idleShellPane();
+    const result = await terminatePaneInPlace(tmux, "%1", timing, "Retiree", "%1", { runtime: "claude-code", listProcesses: pane.list, onlyIdleShell });
+    expect(result).toEqual({ ok: true, path: "graceful", detail: "No agent was running in the pane, only its idle shell, which was ended." });
+    expect(pane.effects).toEqual(["remain-on-exit", "root HUP"]);
+  });
+
+  it.each([
+    ["an agent", [bash(200), claude()]],
+    ["another program", [bash(210), vim]],
+  ])("sends nothing when %s starts in the pane while it's being held, after the last check before that", async (_case, rows) => {
+    const { pane, tmux, onlyIdleShell } = idleShellPane(rows);
+    const result = await terminatePaneInPlace(tmux, "%1", timing, "Retiree", "%1", { runtime: "claude-code", listProcesses: pane.list, onlyIdleShell });
+    expect(result).toEqual({ ok: false, code: "pane_not_empty",
+      message: "Retiree in pane \"%1\" was left alone: the pane no longer holds only its idle shell, so nothing was sent to it." });
+    expect(pane.effects).toEqual(["remain-on-exit", "refused root HUP"]);
   });
 });

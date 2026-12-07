@@ -466,13 +466,15 @@ export class NodeLauncher {
         return { ok: false, code: "pane_not_found", message: "The recorded standby pane is not the same dead pane; nothing was started." };
       }
     } else {
-      // #888: the last read before the stop. A person may have started something in the pane since keep_alive's check.
-      if (emptyShellRecheck && !await verifyPaneEmptyShell({ target: pane, tmux: this.tmuxAdapter,
-        ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) })) {
+      // #888: a person may have started something in the pane since keep_alive's check. Read here, before the pane is held,
+      // and again inside each of the stop's signals, just before its `kill` (terminatePaneInPlace's `onlyIdleShell`).
+      const onlyIdleShell = emptyShellRecheck ? (target: string) => verifyPaneEmptyShell({ target, tmux: this.tmuxAdapter,
+        ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) }) : undefined;
+      if (onlyIdleShell && !await onlyIdleShell(pane)) {
         return { ok: false, code: "pane_not_empty", message: `Pane ${pane} no longer holds only its idle shell, so nothing was stopped.` };
       }
       const ended = await terminatePaneInPlace(this.tmuxAdapter, pane, this.paneExit, "The seat's process", inputTarget,
-        { runtime, ...(terminal !== undefined ? { terminal } : {}) });
+        { runtime, ...(terminal !== undefined ? { terminal } : {}), ...(onlyIdleShell ? { onlyIdleShell } : {}) });
       if (!ended.ok) return { ok: false, code: ended.code ?? "pane_process_not_ended", message: ended.message };
     }
     // #3870: the session's copy of the seat-folder variables follows this launch, as `env` gives them to the pane, so a later
