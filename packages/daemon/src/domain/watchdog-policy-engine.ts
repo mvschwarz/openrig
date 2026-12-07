@@ -51,6 +51,8 @@ export interface DeliveryRequest {
     type: "create-cutover-baton";
     jobId: string;
     occupantGeneration: string;
+    /** Set for count and floor watches: the launch the action belongs to (see ContinuityCutoverAction). */
+    launchKey?: string;
     sourceSession: string;
     destination: string;
     body: string;
@@ -743,6 +745,8 @@ export class WatchdogPolicyEngine {
       parsed.context["continuity_action"],
       job,
       occupantGeneration,
+      // Only a count or floor fire names its launch in its notes.
+      typeof outcome.notes?.["occupantLaunchKey"] === "string" ? outcome.notes["occupantLaunchKey"] : undefined,
     );
 
     const occurrence = [job.jobId, occupantGeneration, outcome.conditionReceipt ?? (job.policy === "periodic-reminder" ? job.lastFireAt : outcome.message)];
@@ -1072,6 +1076,7 @@ function parseContinuityAction(
   raw: unknown,
   job: WatchdogJob,
   occupantGeneration: string | null,
+  launchKey?: string,
 ): DeliveryRequest["continuityAction"] | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const value = raw as Record<string, unknown>;
@@ -1087,6 +1092,7 @@ function parseContinuityAction(
     type: "create-cutover-baton",
     jobId: job.jobId,
     occupantGeneration,
+    ...(launchKey ? { launchKey } : {}),
     sourceSession: job.targetSession,
     destination: value["destination"],
     body: value["body"],
