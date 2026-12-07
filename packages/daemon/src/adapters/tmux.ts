@@ -418,13 +418,16 @@ function tmuxConfigQuote(s: string): string {
 /**
  * An exact tmux target for a session name. tmux resolves a bare name by prefix when no session has that exact name,
  * so a read or pipe for a session that just ended would act on another (`dev-impl@my-rig` on `dev-impl@my-rig2`).
- * Pane, window and session ids (`%3`, `@1`, `$2`) and `session:window.pane` targets pass through unchanged (tmux
- * turns `:` in a session name into `_`, so a `:` always means an explicit target). A pane or window command gets
- * `=name:` (as the batched capture uses); a session command gets `=name`.
+ * Pane, window and session ids (`%3`, `@1`, `$2`) and `session:window.pane` targets pass through unchanged. A pane or
+ * window command gets `=name:` (as the batched capture uses); a session command gets `=name`, or `=name:` when the name
+ * has a `.`. tmux 3.7 and later keep `.` and `:` in a session name (earlier versions write `_`), and tmux splits a
+ * target at its first `:`, then at a `.` (cmd-find.c), so `=a.b` would look up session `a`, and `=a.b:` looks up `a.b`.
+ * Limit: a name with a `:` can't be written as a target at all (only its `$N` id reaches it), so a `:` here is read as
+ * an explicit target.
  */
 function exactTarget(target: string, kind: "pane" | "window" | "session"): string {
   if (/^[%@$]\d+$/.test(target) || target.includes(":")) return target;
-  return kind === "session" ? `=${target}` : `=${target}:`;
+  return kind === "session" && !target.includes(".") ? `=${target}` : `=${target}:`;
 }
 
 /** Elements safe to leave bare in a POSIX shell word list. */
@@ -2676,8 +2679,8 @@ export class TmuxAdapter {
    *  server); otherwise the sentence the refusal adds: the session may still be running, and how to look and stop it.
    *  Without a printed identity nothing is removed, never by name (a same-named session may not be this launch's). */
   private async removeRefusedSession(name: string, made: CreatedIdentity | null): Promise<string | null> {
-    const look = ` Look with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(`=${name}`)}\` and stop it with `
-      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}`)}\` if it is this launch's.`;
+    const look = ` Look with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(exactTarget(name, "session"))}\` and stop it with `
+      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(exactTarget(name, "session"))}\` if it is this launch's.`;
     if (!made) return `Its session "${name}" may still be running: tmux didn't print the session it made, so it was not removed.${look}`;
     const removed = await this.killSessionUnchecked(made.session, undefined, undefined, made.server)
       .catch((err: unknown) => classifyWriteError(err));
@@ -2766,8 +2769,8 @@ export class TmuxAdapter {
     return { ok: false, code: "seat_target_unproven", message: `'${name}' was left running: its tmux session ${sessionId} ${why}, so it can't be shown `
       + "to be this seat's terminal, and nothing was detached or killed. A session OpenRig didn't create, such as an adopted one, has no marker. "
       // On the daemon's own tmux server: a person's plain `tmux` can reach another server, and a namesake there.
-      + `If it is this seat's, look first with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(`=${name}`)}\`, then stop it with `
-      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}`)}\` and run the command again.` };
+      + `If it is this seat's, look first with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(exactTarget(name, "session"))}\`, then stop it with `
+      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(exactTarget(name, "session"))}\` and run the command again.` };
   }
 
   /** A standby witness names the same pane on the same server, not merely a reusable pane id. */

@@ -74,6 +74,23 @@ describe.skipIf(process.platform === "win32")("native tmux session launch enviro
       });
     });
 
+    it(`${mode}: a dotted session name reaches that session, never the one its first part names`, async () => {
+      await withServer(mode, async (adapter, _home, tmux) => {
+        // tmux 3.7 and later keep the "." (an adopted session can carry one); earlier versions create "a_b@c". On every
+        // version, a target written `=a.b@c` is split at the "." and acts on session "a".
+        await tmux(["new-session", "-d", "-s", "a", "sleep 60"]);
+        const created = (await tmux(["new-session", "-d", "-P", "-F", "#{session_name}", "-s", "a.b@c", "sleep 60"])).trim();
+        const write = adapter.setSessionEnv("a.b@c", "OPENRIG_DOT_FIXTURE", "dotted");
+        if (created === "a.b@c") {
+          await write;
+          expect(await adapter.getSessionEnv("a.b@c", "OPENRIG_DOT_FIXTURE")).toBe("dotted");
+        } else {
+          await write.catch(() => {});
+        }
+        expect(await adapter.getSessionEnv("a", "OPENRIG_DOT_FIXTURE")).toBeUndefined();
+      });
+    });
+
     // What a pane started in the session afterwards would have in its environment.
     const nextPaneEnv = async (home: string, tmux: (args: string[]) => Promise<string>, session: string) => {
       const file = path.join(home, `next-${Math.random().toString(36).slice(2)}.env`);

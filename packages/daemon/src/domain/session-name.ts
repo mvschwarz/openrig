@@ -104,15 +104,16 @@ export function validateSessionComponents(
   return errors;
 }
 /**
- * A session name tmux would create under a different name. tmux replaces "." with "_" in a
- * session name, so `dev-impl@demo.v2` runs as `dev-impl@demo_v2` and every later lookup by the
- * recorded name misses it. Launch preflight refuses these; parsing and validation above still
- * accept "." (existing records, attach and restore are unchanged).
- * Returns null when tmux keeps the name, or an error naming the session tmux would create.
+ * A session name some tmux versions create under a different name. tmux before 3.7 replaces "."
+ * with "_" in a session name, so there `dev-impl@demo.v2` runs as `dev-impl@demo_v2` and every
+ * later lookup by the recorded name misses it; 3.7 and later keep the ".". Launch preflight refuses
+ * these on every version; parsing and validation above still accept "." (existing records, attach
+ * and restore are unchanged).
+ * Returns null for a name without ".", or an error naming the session older tmux would create.
  */
 export function tmuxRenamedSessionError(sessionName: string): string | null {
   if (!sessionName.includes(".")) return null;
-  return `session name "${sessionName}" contains "." and tmux would create it as "${sessionName.replace(/\./g, "_")}", so OpenRig could not reach the seat; use a rig name without dots`;
+  return `session name "${sessionName}" contains ".", and tmux before 3.7 creates it as "${sessionName.replace(/\./g, "_")}", so OpenRig could not reach the seat there; use a rig name without dots`;
 }
 
 // Single-letter format aliases tmux 3.6a replaces after "#" (format.c format_upper and format_lower).

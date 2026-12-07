@@ -95,7 +95,7 @@ describe("explicit first-start retry after projection failure", () => {
     const res = await f.request();
     expect(res.status).toBeGreaterThanOrEqual(400);
     const body = JSON.stringify(await res.json());
-    expect(body).toContain("tmux would create it as");
+    expect(body).toContain("tmux before 3.7 creates it as");
     expect(body).toContain("dev-pi@first_start");
     expect(f.adapter.launchHarness).not.toHaveBeenCalled();
   });

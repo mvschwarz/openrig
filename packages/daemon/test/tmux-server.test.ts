@@ -104,6 +104,16 @@ describe("the daemon's tmux server", () => {
     expect(tmuxAttachCommand("dev-build@starter")).toBe("tmux attach -t dev-build@starter");
   });
 
+  it("ends a dotted session's word with `:`, so tmux 3.7 and later don't split it at the `.`", () => {
+    // tmux 3.7+ keeps a `.` in an adopted session's name, and reads `a.b` as session `a`, pane `b`; `a.b:` is session `a.b`.
+    expect(tmuxAttachCommand("dev.impl@my.rig")).toBe("tmux attach -t dev.impl@my.rig:");
+    expect(tmuxAttachCommand("=odd.name")).toBe("tmux attach -t '==odd.name:'");
+    // With the `:` after it, a final `;` no longer ends the word, so it needs no escape.
+    expect(tmuxAttachCommand("report.v2;")).toBe("tmux attach -t 'report.v2;:'");
+    // A name without a `.` is unchanged.
+    expect(tmuxAttachCommand("dev-build@starter")).toBe("tmux attach -t dev-build@starter");
+  });
+
   it("encodes tmux's target markers so the session name survives, and quotes any = for the shell", () => {
     // `=` is tmux's exact-match marker and the rest of the word is the name it looks up, so a
     // session named `=ls` needs `==ls`: sent as `=ls`, tmux looks for `ls`.

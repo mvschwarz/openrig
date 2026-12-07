@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { attachTmux, readTmuxServerArgs } from "../src/tmux-attachment.js";
+import { attachTmux, exactSessionTarget, readTmuxServerArgs } from "../src/tmux-attachment.js";
 
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
 
@@ -39,6 +39,18 @@ describe("tmux attachment", () => {
     const signaled = attachTmux({ session: "seat", serverArgs: [] });
     child.emit("exit", null);
     await expect(signaled).resolves.toBe(1);
+  });
+
+  it("attaches to a dotted session by `=name:`, which tmux 3.7 and later read as that session, not session `a`", async () => {
+    const child = new EventEmitter();
+    vi.mocked(spawn).mockReturnValue(child as ReturnType<typeof spawn>);
+    const result = attachTmux({ session: "a.b@c", serverArgs: [] });
+    const args = vi.mocked(spawn).mock.calls[0]![1]!;
+    expect(args.slice(args.indexOf("-t"), args.indexOf("-t") + 2)).toEqual(["-t", "=a.b@c:"]);
+    child.emit("exit", 0);
+    await expect(result).resolves.toBe(0);
+    expect(exactSessionTarget("a.b@c")).toBe("=a.b@c:");
+    expect(exactSessionTarget("dev-impl@my-rig")).toBe("=dev-impl@my-rig");
   });
 
   it.each([null, ["-S"], ["-S", ""], ["-S", "bad\0socket"], ["-L", 7], ["-S", "socket", "kill-server"]])(

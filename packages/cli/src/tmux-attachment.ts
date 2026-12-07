@@ -11,6 +11,13 @@ export interface TmuxAttachment {
   readOnly?: boolean;
 }
 
+/** An exact tmux target for a session name: `=name`, or `=name:` when the name has a `.`. tmux 3.7 and later keep a `.`
+ *  in a session name and split a target with no `:` at its `.`, so `=a.b` would look up session `a`. A name with a `:`
+ *  can't be written as a target at all; only its `$N` id reaches it. */
+export function exactSessionTarget(session: string): string {
+  return session.includes(".") ? `=${session}:` : `=${session}`;
+}
+
 /** The daemon supplies server options as data; clients never parse a shell command. */
 export function readTmuxServerArgs(value: unknown): string[] {
   if (value === undefined) return []; // Compatibility with a daemon predating server metadata.
@@ -87,7 +94,7 @@ export function attachTmux(target: TmuxAttachment): Promise<number> {
     const env = { ...process.env };
     delete env.TMUX;
     delete env.TMUX_PANE;
-    const command = tmuxServerStartCommand("tmux", [...server, "attach-session", ...(target.readOnly ? ["-r"] : []), "-t", `=${target.session}`]);
+    const command = tmuxServerStartCommand("tmux", [...server, "attach-session", ...(target.readOnly ? ["-r"] : []), "-t", exactSessionTarget(target.session)]);
     const child = spawn(command.file, command.args,
       { stdio: "inherit", env, windowsHide: true });
     child.once("error", reject);

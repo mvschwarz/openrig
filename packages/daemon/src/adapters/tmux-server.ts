@@ -108,10 +108,15 @@ export function tmuxOnDaemonServer(): string {
  *  target, and the words `~` and `{marked}` mean the marked target. One more `=` in front turns
  *  each of those back into a session name, because the marker is consumed and the rest is looked up
  *  as the name. A name starting with `$` is the one that cannot be rescued this way:
- *  `cmd_find_get_session` reads it as a session id before the exact-match flag is consulted. */
+ *  `cmd_find_get_session` reads it as a session id before the exact-match flag is consulted.
+ *
+ *  tmux 3.7 and later keep a `.` in a session name, and a target with no `:` is split at its `.`, so a name with a `.`
+ *  gets a final `:` (`a.b:` is session `a.b`; `a.b` would be session `a`, pane `b`). That word no longer ends in `;`.
+ *  A name with a `:` can't be written as a target at all; only its `$N` id reaches it. */
 function tmuxSessionWord(session: string): string {
   const markedTarget = session === "~" || session === "{marked}";
   let word = /^[=@%]/.test(session) || markedTarget ? `=${session}` : session;
+  if (word.includes(".")) return `${word}:`;
   if (word.endsWith(";")) word = `${word.slice(0, -1)}\\;`;
   return word;
 }
