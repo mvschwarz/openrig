@@ -243,6 +243,17 @@ describe("annotateInputBox: Claude Code", () => {
       expect(annotateInputBox(`${nested.screen}\n${"─".repeat(80)}`, cursorAt(4, nested.row + 2), "claude-code"))
         .toMatchObject({ status: "typed", input: { startRow: nested.row, endRow: nested.row + 2 } });
     });
+
+    // PR #4646 review (CodeRabbit 4832801235): an indented rule below the box can pair with an indented rule in earlier
+    // output at the same indent. That span crosses the box's own frame, a shallower rule, so it isn't a box.
+    it("an indented rule below the box and one in earlier output don't make a box across the real frame", () => {
+      const rule = "─".repeat(8), indented = `  ${"─".repeat(6)}`;
+      const screen = STYLED + [indented, "  ❯ example", rule, "❯ ", rule, indented].join("\n");
+      expect(annotateInputBox(screen, cursorAt(2, 3), "claude-code")).toMatchObject({ status: "empty", confidence: "high", input: null });
+      const draft = STYLED + [indented, "  ❯ example", rule, "❯ unfinished note", rule, indented].join("\n");
+      expect(annotateInputBox(draft, cursorAt(17, 3), "claude-code"))
+        .toMatchObject({ status: "typed", input: { startRow: 3, endRow: 3, text: "unfinished note" } });
+    });
   });
 });
 

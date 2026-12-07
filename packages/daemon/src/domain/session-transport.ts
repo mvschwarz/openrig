@@ -6082,14 +6082,18 @@ function inputBoxRows(lines: string[], runtime: "claude-code" | "codex"): { firs
   // The composer's outer frame (#4630), as the fleet's check reads it: at the indent of its closing rule. Rules are tried
   // from the bottom up, and the first that frames a box is its closing rule: no footer is needed under it (a menu or output
   // can sit below a box), and a rule drawn below the box (a statusLine's, say) frames none. The input row is the one under
-  // the opening rule at that indent; a rule or prompt row nested in a draft is the draft's text.
+  // the opening rule at that indent; a rule or prompt row nested in a draft, deeper in, is the draft's text. A span that
+  // crosses a shallower rule isn't a box: that rule is another frame's, as when an indented rule below the box pairs with
+  // one in earlier output across the box's own frame.
+  const isRule = (line: string) => CLAUDE_FRAME_RULE.test(line.trim());
   for (let close = lines.length - 1; close >= 2; close--) {
-    if (!CLAUDE_FRAME_RULE.test(lines[close]!.trim())) continue;
+    if (!isRule(lines[close]!)) continue;
     const { indent, isFrameRule } = claudeFrameOf(lines[close]!);
+    const shallower = (line: string) => isRule(line) && /^[ \t]*/.exec(line)![0].length < indent.length;
     let open = close - 1;
-    while (open >= 0 && !isFrameRule(lines[open]!)) open--;
+    while (open >= 0 && !isFrameRule(lines[open]!) && !shallower(lines[open]!)) open--;
     const first = open + 1;
-    if (open < 0 || first >= close || !lines[first]!.startsWith(indent)) continue;
+    if (open < 0 || !isFrameRule(lines[open]!) || first >= close || !lines[first]!.startsWith(indent)) continue;
     const input = lines[first]!.slice(indent.length);
     if (/^\s/.test(input) || findComposerInputLineIndex([input], promptClass) !== 0
       || composerNumberedChoicePattern(promptClass).test(input)) continue;
