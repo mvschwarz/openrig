@@ -1239,7 +1239,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat hook-bridge <seat>` | — | `--json` |
 | `rig seat set-wake-window <seat>` | — | `--seconds <n>` **required**<br>`--reason <text>`<br>`--json` |
 | `rig seat wake-window <seat>` | — | `--json` |
-| `rig seat handover <seat>` | — | `--source <source>`<br>`--reason <reason>`<br>`--operator <address>`<br>`--dry-run`<br>`--recover`<br>`--json` |
+| `rig seat handover <seat>` | — | `--source <source>`<br>`--reason <reason>`<br>`--operator <address>`<br>`--expect-occupant <generation>`<br>`--dry-run`<br>`--recover`<br>`--json` |
 | `rig seat switch-client <seat>` | — | `--to-window <n>`<br>`--client <id>`<br>`--json` |
 | `rig seat clear-attention <session>` | — | `--reason <text>`<br>`--json` |
 | `rig seat set-terminal-policy <seat>` | — | `--preset <preset>` **required**<br>`--helper <addresses...>`<br>`--rig-default`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json`<br>`--peer-compaction <decision>`<br>`--peer-model <decision>`<br>`--self-compaction <decision>`<br>`--self-model <decision>`<br>`--openrig-compaction <decision>`<br>`--openrig-model <decision>` |
@@ -1262,6 +1262,20 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat stop <seat>` | — | `--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat clean <seat>` | — | `--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-resume-token <session>` | — | `--token-stdin`<br>`--reason <text>` **required**<br>`--json` |
+
+`rig seat handover` and `rig handover` accept `--expect-occupant <generation>` with a full occupant generation UUID.
+For a Claude Code or Codex seat, read `occupantGeneration` with `rig seat runtime-home <seat> --json`.
+A mutating request compares it under the seat's existing lifecycle lease before any fork, priming, respawn or adoption.
+A replacement before the request or while it waits refuses with `occupant_changed` and `noEffect: true`;
+malformed values return `invalid_expect_occupant`, and missing/unreadable generations or a missing lease return
+`occupant_check_unavailable`. The same refusal applies when the current session registered without its new tenure.
+`--dry-run` only shows expected/current/matches; execution checks again.
+All four sources support the check, as does `--recover` (still incompatible with `--source` or `--dry-run`).
+Checked requests use `/api/seat/handover/:seatRef/checked` and `/checked/recover`; these routes require `expectOccupant`.
+The CLI refuses an older daemon's missing checked route without sending an unchecked request.
+A timeout remains an unknown outcome, and a failure after launch retains its usual partial-failure result.
+Without the option, handover behavior is unchanged.
+
 
 A `rig seat stop` records its stop request before it stops anything, and a
 successful kill confirms that the seat was intentionally stopped. A stop that
@@ -1306,7 +1320,7 @@ off, draft-aware and hold modes, immediate refusal results and held-message insp
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
-| `rig handover <seat>` | — | `--source <source>`<br>`--reason <reason>`<br>`--operator <address>`<br>`--dry-run`<br>`--recover`<br>`--json` |
+| `rig handover <seat>` | — | `--source <source>`<br>`--reason <reason>`<br>`--operator <address>`<br>`--expect-occupant <generation>`<br>`--dry-run`<br>`--recover`<br>`--json` |
 
 A rebuild starts a new native conversation and primes it from durable artifacts. In the JSON result,
 `currentStatus.continuityOutcome` describes the executed source (`rebuilt`, `forked`, `fresh`, or unknown
@@ -1343,10 +1357,11 @@ reports launch intent, not the model actually used by the successor. Older daemo
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig network` | — | — |
-| `rig network enroll [code]` | — | `--site <url>` **required**<br>`--code-file <path>`<br>`--code-stdin`<br>`--allow-http`<br>`--replace`<br>`--network <network>`<br>`--json` |
+| `rig network enroll [code]` | — | `--site <url>` **required**<br>`--code-file <path>`<br>`--code-stdin`<br>`--allow-http`<br>`--replace`<br>`--network <network>`<br>`--share-inventory`<br>`--json` |
 | `rig network connect <seat>` | — | `--as <participant>` **required**<br>`--hub <url>`<br>`--token-file <path>`<br>`--allow-http`<br>`--network <network>`<br>`--json` |
 | `rig network unenroll <network>` | — | `--json` |
 | `rig network status` | — | `--json` |
+| `rig network sharing <network> [choice]` | — | `--json` |
 | `rig network disconnect <binding-or-seat>` | — | `--reason <text>`<br>`--json` |
 | `rig network peers [binding-or-seat]` | — | `--json` |
 | `rig network request [binding-or-seat] <peer>` | — | `--id <request-id>` **required**<br>`--body-file <path>` **required**<br>`--summary <text>`<br>`--json` |

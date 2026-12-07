@@ -512,15 +512,18 @@ const PRE_WRITE_CREATE_REFUSALS = new Set([
 
 /** #1642: why a create provably wrote nothing, for the refusals that come before any write: the
  *  selected daemon refused the forward before contacting another host (its registry was unreadable,
- *  the host unknown or SSH-declared), refused a local create to a rig it doesn't have, or refused the
- *  new row's fields while validating it. Any other failure, including a timeout or a remote's error,
- *  may follow a commit, so it returns null. */
+ *  the host unknown or SSH-declared), the receiving daemon refused ID reuse, or the local daemon
+ *  refused the destination rig or the row's fields. Other failures may follow a commit. */
 function provenCreateRefusal(status: number, body: unknown): string | null {
   if (!body || typeof body !== "object") return null;
-  const { error, failureClass, hostId } = body as { error?: unknown; failureClass?: unknown; hostId?: unknown };
-  if (status === 502 && error === "remote_queue_write_failed"
-    && (failureClass === "unknown-host" || failureClass === "unsupported-transport" || failureClass === "registry")) {
-    return `the daemon refused to forward it to host '${String(hostId)}' (${failureClass}) before contacting that host.`;
+  const { error, failureClass, hostId, remoteStatus, detail } = body as Record<string, unknown>;
+  if (status === 502 && error === "remote_queue_write_failed") {
+    if (failureClass === "unknown-host" || failureClass === "unsupported-transport" || failureClass === "registry") {
+      return `the daemon refused to forward it to host '${String(hostId)}' (${failureClass}) before contacting that host.`;
+    }
+    if (failureClass === "remote-error" && remoteStatus === 409 && detail === "qitem_id_reuse") {
+      return `host '${String(hostId)}' refused to reuse the item ID.`;
+    }
   }
   if (status === 400 && error === "unknown_destination_rig") {
     return "the daemon refused it because the destination's rig doesn't exist on that daemon.";
@@ -854,6 +857,24 @@ function emitByIdWriteNotes(data: unknown): void {
 /** The ` --host <id>` a printed follow-up command needs to reach the same row again. */
 function hostFlag(target: QueueHostTarget): string {
   return target.remote ? ` --host ${shellQuote(target.remote)}` : "";
+}
+
+/** A row read or written with `--host` carries its notes' `transitionsCommand` from the remote daemon, and that command is
+ *  local to the daemon the CLI called. It gets the same `--host` as the row's other follow-up commands. #3269: when this
+ *  sender's own item under the id is another row there, `transitions --host` reads that item, not the row, so no command
+ *  is given for this row's history. */
+function withHostTransitionsCommand<T>(item: T, qitemId: string, target: QueueHostTarget): T {
+  if (!target.remote || !isRecordWithStringBody(item)) return item;
+  const notes = item.notesSinceClaim;
+  if (!notes || typeof notes !== "object" || !("transitionsCommand" in notes)) return item;
+  const { transitionsCommand: _forThisRow, ...rest } = notes as Record<string, unknown>;
+  const senderItemElsewhere = "senderLocalQitemId" in item || "senderLocalQitemIds" in item;
+  return {
+    ...item,
+    notesSinceClaim: senderItemElsewhere ? rest : {
+      ...notes, transitionsCommand: `rig queue transitions ${shellQuote(qitemId)}${hostFlag(target)} --full`,
+    },
+  } as T;
 }
 
 /** A successful forward isn't a delivery receipt. Never accept a different remote row as this create's receipt. */
@@ -1199,10 +1220,12 @@ async function readBackQueueUpdate(
   floorUnknown?: string,
   /** Who the daemon records as this write's actor (updateActors). */
   actors: string[] = [],
+  /** The write's `?sender=` (senderQuery), so the row's answer says when this sender's item is another row here. */
+  sender = "",
 ): Promise<{ ok: true; row: Record<string, unknown> } | { ok: false; detail: string; noteUnproven?: true }> {
   let response: DaemonResponse<Record<string, unknown>>;
   try {
-    response = await client.get<Record<string, unknown>>(`/api/queue/${encodeURIComponent(qitemId)}`, options);
+    response = await client.get<Record<string, unknown>>(`/api/queue/${encodeURIComponent(qitemId)}${sender}`, options);
   } catch (error) {
     return { ok: false, detail: `canonical read-back did not answer: ${(error as Error).message}` };
   }
@@ -1943,9 +1966,9 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         const unknownSender = typeof client.senderIdentity === "function" && (await client.senderIdentity().catch(() => ({ originUnknown: false }))).originUnknown;
         const recovery = `${reconcile} If retrying, repeat the same create with --id ${shellQuote(qitemId)} and unchanged source, destination, body and options. A missing row does not rule out a pending commit; retrying without this ID creates new work.` +
           (unknownSender ? " This create's sender is marked unknown, so the receiving daemon can't match a retry to it and may deliver it again: check before you retry." : "");
-        // stderr survives an interrupted wait without adding a second JSON
-        // document to stdout. This is a request identity, NOT a commit receipt.
-        console.error(`Queue create request ID: ${qitemId} (not proof of persistence). ${recovery}`);
+        // Keep the ID available if the caller interrupts the wait. Save the
+        // detailed recovery directions for an outcome that is still unknown.
+        console.error(`Queue create request ID: ${qitemId} (not proof of persistence). Check the result before retrying with this ID.`);
         // A blocked create sends no immediate wake: its blocker or timer owns the next one.
         const parkRequested = opts.blockedOn !== undefined || opts.wakeAfter !== undefined;
         const requestNudge = parkRequested ? false : opts.nudge;
@@ -2167,6 +2190,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         }
         const refusal = res.status >= 400 ? provenCreateRefusal(res.status, res.data) : null;
         if (refusal) console.error(`No row was created: ${refusal}`);
+        else if (res.status >= 500) console.error(`Queue create outcome is unknown. ${recovery}`);
         const hint = hostSubstitutionHint(res.status, res.data, opts.destination, opts.host, hostResolved, `, keeping --id ${shellQuote(qitemId)}`);
         if (hint) console.error(hint);
         await finish(res.data, res.status);
@@ -2343,7 +2367,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           const configNotice = Array.isArray(advisories) ? advisories.find(isConfigChangeNotice) : undefined;
           const after = [configNotice, cue].filter((advisory): advisory is { code: string; message: string } => advisory !== undefined);
           const actors = await updateActors(target.client, requested.actorSession);
-          const verified = await readBackQueueUpdate(target.client, writtenId, requested, target.options, transitionFloor, floorUnknown, actors);
+          const verified = await readBackQueueUpdate(target.client, writtenId, requested, target.options, transitionFloor, floorUnknown, actors, senderQuery(target));
           if (!verified.ok) {
             // The update is unverified (exit 1), but the notices are this write's and nothing will repeat them.
             emitQueueUpdateReadBackFailure(writtenId, verified.detail, opts.json ?? false, verified.noteUnproven);
@@ -2355,7 +2379,8 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // update did (a learned self-id routes queue verbs only; send reads the registry alone).
           const kept = after.length > 0 && !opts.json ? (advisories as unknown[]).filter((advisory) => !after.includes(advisory as never)) : advisories;
           const sentAs = writtenId !== qitemId ? { senderQitemId: qitemId } : {};
-          const row = Array.isArray(kept) ? noteAdvisoriesForHost({ ...verified.row, ...sentAs, advisories: kept }, target.entry ?? target.remote) : { ...verified.row, ...sentAs };
+          const hostRow = withHostTransitionsCommand(verified.row, writtenId, target);
+          const row = Array.isArray(kept) ? noteAdvisoriesForHost({ ...hostRow, ...sentAs, advisories: kept }, target.entry ?? target.remote) : { ...hostRow, ...sentAs };
           await printQueueItemResult(target.client, writtenId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
           await printAfterReceipt(after.map((advisory) => advisory.message));
           return;
@@ -2943,23 +2968,7 @@ Examples:
         const client = target.client;
         const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}${senderQuery(target)}`, target.options);
         const json = opts.json ?? false;
-        let item = res.data;
-        // The daemon's command is local to that daemon. Preserve the host used for this read.
-        if (target.remote && res.status < 400 && isRecordWithStringBody(item)) {
-          const notes = item.notesSinceClaim;
-          if (notes && typeof notes === "object" && "transitionsCommand" in notes) {
-            // #3269: when this sender's own item under the id is another row there, `transitions --host` reads that item,
-            // not the row shown, so no command is given for this row's history.
-            const { transitionsCommand: _forThisRow, ...rest } = notes as Record<string, unknown>;
-            const senderItemElsewhere = "senderLocalQitemId" in item || "senderLocalQitemIds" in item;
-            item = {
-              ...item,
-              notesSinceClaim: senderItemElsewhere ? rest : {
-                ...notes, transitionsCommand: `rig queue transitions ${shellQuote(qitemId)}${hostFlag(target)} --full`,
-              },
-            };
-          }
-        }
+        const item = res.status < 400 ? withHostTransitionsCommand(res.data, qitemId, target) : res.data;
         // --full preserves the complete record, with its host-aware follow-up command.
         // Also passthrough on error responses / non-object payloads, where there is
         // no string body to preview.
