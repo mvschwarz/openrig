@@ -739,6 +739,40 @@ describe("SessionRegistry — tenure mint failure with the ledger present", () =
     });
   });
 
+  // #4405 round 5: callers must tell an UNKNOWN generation on a seat with tenures from a genuinely unrecorded one.
+  describe("isOccupantGenerationUnknown", () => {
+    it("is true after a failed mint on a seat with tenures, and false once a mint succeeds again", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      expect(registry.isOccupantGenerationUnknown("node-1")).toBe(false);
+      failMints();
+      registry.registerSession("node-1", "r01-dev1-impl");
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+      expect(registry.isOccupantGenerationUnknown("node-1")).toBe(true);
+      db.exec("DROP TRIGGER fail_mint");
+      registry.registerSession("node-1", "r01-dev1-impl");
+      expect(registry.isOccupantGenerationUnknown("node-1")).toBe(false);
+    });
+
+    it("is false on a seat with no tenure at all, even when its newest session is marked", () => {
+      failMints();
+      registry.registerSession("node-1", "r01-dev1-impl"); // marked, and the ledger has nothing for this node
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+      expect(registry.isOccupantGenerationUnknown("node-1")).toBe(false);
+    });
+
+    it("is false on a schema known to lack the mark (pre-209), where nothing can be marked", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      db.exec("ALTER TABLE sessions DROP COLUMN occupant_tenure_unknown");
+      expect(registry.isOccupantGenerationUnknown("node-1")).toBe(false);
+    });
+
+    it("throws on any other ledger fault, so callers keep their resolver-error answer", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      db.exec("DROP TABLE occupant_tenures");
+      expect(() => registry.isOccupantGenerationUnknown("node-1")).toThrow();
+    });
+  });
+
   describe("the newest mark is chosen by insertion order (rowid), not the clock or the id", () => {
     const setCreatedAt = (id: string, at: string) => db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(at, id);
 

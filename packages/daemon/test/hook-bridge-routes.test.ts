@@ -202,6 +202,40 @@ describe("the hook bridge's routes (slice 13, #3270 round 1)", () => {
     expect(await f.post("poll", INSTALL_TOKEN, body)).toMatchObject({ status: 200, body: { action: "deliver" } });
   });
 
+  // #4405 round 5: a waiter with NO generation (OPENRIG_OCCUPANT_GENERATION unset) on a seat whose generation is unknown
+  // after a real failed mint must not arm: null === null is "no generation recorded" only on a seat with no tenure.
+  it("a waiter with no generation can't arm on a seat whose generation is unknown after a failed mint", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const predecessor = f.generation(f.seat.id);
+    expect(await f.post("arm", INSTALL_TOKEN, armBody(f))).toMatchObject({ status: 200 });
+    expect(f.bridge.preference(f.seat.id)?.armedGeneration).toBe(predecessor);
+    f.db.exec("CREATE TRIGGER fail_mint BEFORE INSERT ON occupant_tenures BEGIN SELECT RAISE(ABORT, 'mint refused'); END;");
+    f.replace(); // a new registration whose mint fails: the newest session is marked, the ledger's newest is the predecessor's
+    expect(f.sessions.currentOccupantTenure(f.seat.id)).toBeNull();
+    expect(f.sessions.isOccupantGenerationUnknown(f.seat.id)).toBe(true);
+    const noGeneration = { sessionName: SEAT, generation: null, hookEvent: "Stop" };
+    const refused = await f.post("arm", INSTALL_TOKEN, noGeneration);
+    expect(refused).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(refused.body.stop).toBeUndefined();
+    expect(refused.body.retryAfterMs).toBeUndefined(); // the client's arm loop ends without arming
+    expect(refused.body.armId).toBeUndefined();
+    expect(f.bridge.preference(f.seat.id)?.armedGeneration).toBe(predecessor); // never replaced by a null arm
+    // The same request with a generation key absent altogether is refused the same way.
+    expect(await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, hookEvent: "Stop" })).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+  });
+
+  it("a waiter with no generation still arms on a seat with no tenure at all (no generation recorded), as before", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    f.db.prepare("DELETE FROM occupant_tenures WHERE node_id = ?").run(f.seat.id);
+    expect(f.sessions.currentOccupantTenure(f.seat.id)).toBeNull();
+    expect(f.sessions.isOccupantGenerationUnknown(f.seat.id)).toBe(false);
+    const armed = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: null, hookEvent: "Stop" });
+    expect(armed).toMatchObject({ status: 200 });
+    expect(typeof armed.body.armId).toBe("string");
+  });
+
   it("answers the opt-in route's JSON null body as a refusal, not a server error (optional)", async () => {
     const f = fixture();
     const res = await f.post(`seat/${SEAT}`, null, null);

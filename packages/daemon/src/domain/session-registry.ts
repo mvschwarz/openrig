@@ -409,11 +409,12 @@ export class SessionRegistry {
    *  (a core operation) must NOT die because the additive occupant-generation ledger write failed
    *  (e.g. a db that has not run migration 060). On failure we LOG loudly (once per process — a
    *  missing ledger table in production is a visible defect) and let the register succeed.
-   *  Where the schema has the mark (209) and the ledger (060), the session row was INSERTED with
+   *  Where the schema has the mark (209) and the ledger (060), the session row was normally INSERTED with
    *  occupant_tenure_unknown = 1, so a failed mint needs no further write: the ledger's newest row is
    *  still the PREVIOUS occupant's, and currentOccupantTenure reads the marked newest session as unknown
-   *  (null). A successful mint clears the mark; a failed clear leaves it set (unknown, never the previous
-   *  generation) and never fails the registration. A re-registration whose RESERVED generation is
+   *  (null). When the column probe errored, the row was inserted without the mark, so a failed mint marks it
+   *  here (best effort; see initialTenureMark). A successful mint clears the mark; a failed clear leaves it set
+   *  (unknown, never the previous generation). Neither write ever fails the registration. A re-registration whose RESERVED generation is
    *  already the node's newest tenure (handover recovery: the mint hits generation_uuid UNIQUE) is this
    *  occupant's tenure, so it is cleared too. Direct callers that REQUIRE the tenure use
    *  `mintOccupantTenure` (which throws). */
@@ -458,8 +459,8 @@ export class SessionRegistry {
   /** The mark a new session row is inserted with. The INSERT names the column only once the column probe has
    *  confirmed it: a probe that finds no column (pre-209), or that errors, inserts without it, as before the mark
    *  existed, so a schema that can't be read never stops registration. With the column confirmed, a ledger probe
-   *  that finds no ledger (pre-060) has no tenure to mistake and keeps the default 0; one that errors inserts marked.
-   *  A successful mint makes no second write for the mark. When the column probe errored and the mint then fails, the
+   *  that finds no ledger (pre-060) has no tenure to mistake and keeps the default 0; one that finds it, or errors,
+   *  inserts marked, and a successful mint then clears the mark. When the column probe errored and the mint then fails, the
    *  row is marked after the fact (best effort; see mintOccupantTenureBestEffort), so a migrated schema still reads the
    *  generation as unknown rather than the previous occupant's. */
   private initialTenureMark(): { column: string; value: string; marked: boolean; probeErrored: boolean } {
@@ -617,6 +618,23 @@ export class SessionRegistry {
     if (!row) return null;
     if (row.newest_session_mark === 1) return null;
     return this.rowToTenure(row);
+  }
+
+  /** True when this node HAS recorded occupant tenures but its current generation can't be named: the newest
+   *  registration is marked (its mint failed), so currentOccupantTenure reads null although the ledger isn't empty.
+   *  False when the current generation is known, and when the node has no tenure at all (a genuinely unrecorded
+   *  generation), including on a schema known to lack the mark (pre-209), where nothing can be marked. Throws on other
+   *  ledger faults, like isOccupantGenerationRegistered, so callers keep their resolver-error answer. */
+  isOccupantGenerationUnknown(nodeId: string): boolean {
+    try {
+      return Boolean(this.db.prepare(
+        `SELECT 1 FROM occupant_tenures t WHERE t.node_id = ? AND (SELECT s.occupant_tenure_unknown FROM sessions s
+           WHERE s.node_id = t.node_id ORDER BY s.rowid DESC LIMIT 1) = 1 LIMIT 1`,
+      ).get(nodeId));
+    } catch (e) {
+      if (this.sessionMarkColumnKnownAbsent()) return false;
+      throw e;
+    }
   }
 
   /** True only when the schema was read and sessions has no occupant_tenure_unknown column. */
