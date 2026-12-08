@@ -117,6 +117,12 @@ describe.skipIf(process.platform === "win32")("a legacy Codex resume whose launc
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).not.toContain(marker);
     expect(warnings[0]).toContain("the pane's shell is an unsupported or unreadable one");
+    // A pane command that names an object's own property is no label either.
+    const g = fixture("constructor");
+    const named: string[] = [];
+    await g.launch.command("seat@rig", "codex --version", { nodeId: "node", runtime: "codex", accountHome: g.home, codexCwd: g.root,
+      startOnFailedCorrection: (warning: string) => named.push(warning) });
+    expect(named[0]).toContain("the pane's shell is an unsupported or unreadable one");
   });
 
   it("never starts on another credential: the selected home wins over the daemon's and the pane's CODEX_HOME", async () => {
