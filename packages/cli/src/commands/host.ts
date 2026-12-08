@@ -809,9 +809,10 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--no-queue-pull", "Stop pulling from that host (clears queue_pull; clear --queue-pull-as with it)")
     .option("--queue-pull-as <name>", "Receiver name to pull as on that host (ssh transport, with queue_pull; empty string clears the value)")
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
+    .option("--typing-off <seats>", "Seats on that machine (member@rig, comma-separated) whose input this machine's daemon doesn't relay: watching, capture and queue work still pass; the daemon reads it for each frame and send, so no restart — http or reverse transport (empty string clears the value)")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action(async (id: string, opts: { hostId?: string; target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
+    .action(async (id: string, opts: { hostId?: string; target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; typingOff?: string; json?: boolean }) => {
       const changes: Record<string, unknown> = {};
       if (opts.hostId !== undefined) changes["hostId"] = opts.hostId;
       if (opts.target !== undefined) changes["target"] = opts.target;
@@ -823,6 +824,8 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       if (opts.queuePull !== undefined) changes["queue_pull"] = opts.queuePull ? true : "";
       if (opts.queuePullAs !== undefined) changes["queue_pull_as"] = opts.queuePullAs;
       if (opts.notes !== undefined) changes["notes"] = opts.notes;
+      // STAGE: a list in the registry; an empty string clears it, as for the text fields.
+      if (opts.typingOff !== undefined) changes["typing_off"] = opts.typingOff.trim() === "" ? "" : opts.typingOff.split(",").map((s) => s.trim()).filter(Boolean);
 
       const res = updateHostEntry(id.trim(), changes);
       if (!res.ok) {
