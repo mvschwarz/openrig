@@ -957,11 +957,14 @@ export function getNodeInventory(db: Database.Database, rigId: string): NodeInve
  * FS-1 W1.2 — the shared inventory-row query. Extracted verbatim from the prior
  * inline `getNodeInventory` SELECT so the single-rig and all-rigs paths run the
  * IDENTICAL query.
- *   - `rigId` given → one rig (`WHERE n.rig_id = ?`, `ORDER BY n.created_at`) —
- *     byte-identical to the prior per-rig read.
+ *   - `rigId` given → one rig (`WHERE n.rig_id = ?`, `ORDER BY n.created_at,
+ *     n.rowid`).
  *   - `rigId` omitted → ALL rigs in one pass (no WHERE; `ORDER BY n.rig_id,
- *     n.created_at` so JS grouping preserves each rig's `created_at` order,
+ *     n.created_at, n.rowid` so JS grouping preserves each rig's creation order,
  *     matching the per-rig ordering exactly).
+ * `created_at` has one-second resolution and node ids are not monotonic, so
+ * `rowid` (insertion order) breaks ties: seats created in one `rig up` list in
+ * the order the spec declares them.
  * The latest-session subquery (`s2.node_id = n.id ORDER BY id DESC LIMIT 1`)
  * rides the W1.1 index (051, idx_sessions_node_created_id).
  */
@@ -1063,13 +1066,12 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
   return stmt.all(...params) as InventoryRow[];
 }
 
-// Single-rig (WHERE n.rig_id=?) or ALL-rigs (no WHERE). Byte-identical SQL/order to
-// the prior inline read; existing single-rig callers are unchanged.
+// Single-rig (WHERE n.rig_id=?) or ALL-rigs (no WHERE), in creation order.
 function queryInventoryRows(db: Database.Database, rigId?: string): InventoryRow[] {
   return runInventoryRowQuery(
     db,
     rigId ? "WHERE n.rig_id = ?" : "",
-    rigId ? "n.created_at" : "n.rig_id, n.created_at",
+    rigId ? "n.created_at, n.rowid" : "n.rig_id, n.created_at, n.rowid",
     rigId ? [rigId] : [],
   );
 }
@@ -1079,7 +1081,7 @@ function queryInventoryRows(db: Database.Database, rigId?: string): InventoryRow
 // non-empty list (empty set → getNodeInventoryForRigs returns early, no query run).
 function queryInventoryRowsForRigs(db: Database.Database, rigIds: readonly string[]): InventoryRow[] {
   const placeholders = rigIds.map(() => "?").join(", ");
-  return runInventoryRowQuery(db, `WHERE n.rig_id IN (${placeholders})`, "n.rig_id, n.created_at", rigIds);
+  return runInventoryRowQuery(db, `WHERE n.rig_id IN (${placeholders})`, "n.rig_id, n.created_at, n.rowid", rigIds);
 }
 
 /** Per-rig setup context an inventory row is built against. FS-1 W1.2: the

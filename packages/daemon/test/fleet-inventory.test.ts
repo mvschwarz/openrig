@@ -16,6 +16,7 @@ import {
 import type { HostRegistryLoadResult } from "../src/domain/hosts/hosts-registry-reader.js";
 import { Hono } from "hono";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { PodRepository } from "../src/domain/pod-repository.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 
@@ -39,7 +40,7 @@ afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); db.close(); rmSync(h
 /** A seat row as `/api/rigs/:rigId/nodes` serves it, with the fields the account never gets beside the ones it does. */
 function nodeRow(rig: string, i: number, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    nodeId: `${rig}-node-${i}`, rigId: rig, logicalId: `dev.impl${i}`, canonicalSessionName: `dev-impl${i}@${rig}`, runtime: "claude-code",
+    nodeId: `${rig}-node-${i}`, rigId: rig, logicalId: `dev.impl${i}`, podId: `${rig}-pod-dev`, podNamespace: "dev", canonicalSessionName: `dev-impl${i}@${rig}`, runtime: "claude-code",
     nodeKind: "agent", sessionStatus: "running", activityState: { activity: "idle", display: "idle", needsInput: false },
     lastActivityAt: "2026-12-03T18:58:00.000Z", hostSelfId: null, cwd: "/home/person/work", tmuxAttachCommand: `tmux attach -t dev-impl${i}@${rig}`,
     latestError: "spawn failed at /home/person/secret", ...extra,
@@ -158,8 +159,8 @@ it("sends one whole snapshot: this daemon and an http host read whole, an ssh ho
     [null, "laptop", "pull", "unsupported-transport", false, "no_read_route"],
   ]);
   expect(body.origins[0]!.rigs).toEqual([{ rig: "rig-a", name: "lab", seats: [
-    { node: "rig-a-node-1", seat: "dev-impl1@rig-a", logicalId: "dev.impl1", kind: "agent", runtime: "claude-code", state: "running", activity: "idle", lastActivityAt: "2026-12-03T18:58:00.000Z" },
-    { node: "rig-a-node-2", seat: "dev-impl2@rig-a", logicalId: "dev.impl2", kind: "service", runtime: "terminal", state: "running", activity: "idle", lastActivityAt: "2026-12-03T18:58:00.000Z" },
+    { node: "rig-a-node-1", seat: "dev-impl1@rig-a", logicalId: "dev.impl1", pod: "dev", kind: "agent", runtime: "claude-code", state: "running", activity: "idle", lastActivityAt: "2026-12-03T18:58:00.000Z" },
+    { node: "rig-a-node-2", seat: "dev-impl2@rig-a", logicalId: "dev.impl2", pod: "dev", kind: "service", runtime: "terminal", state: "running", activity: "idle", lastActivityAt: "2026-12-03T18:58:00.000Z" },
   ] }]);
   expect(body.origins[2]).not.toHaveProperty("rigs");
   const wire = JSON.stringify(body);
@@ -380,13 +381,66 @@ it("with no enrollment it makes no call at all", async () => {
   expect(exp.status()).toEqual({ running: false, lastRound: null, installations: [] });
 });
 
+it("each seat carries its pod from the daemon's record, and a rig's seats come in its declared order", async () => {
+  const pod = (id: string, i: number, podNamespace: string | null, logicalId: string) =>
+    nodeRow("rig-a", i, { nodeId: id, podNamespace, logicalId, canonicalSessionName: `${logicalId.replace(".", "-")}@lab` });
+  // As the daemon lists them, in creation order: the spec declares "zeta" before "alpha"; "zeta.late" was added to zeta
+  // after both pods existed; "helper" is in no pod; "alpha.x.y" is a member id with a dot.
+  const nodes = [pod("n1", 1, "zeta", "zeta.lead"), pod("n2", 2, "zeta", "zeta.impl"), pod("n3", 3, "alpha", "alpha.qa"),
+    pod("n4", 4, null, "helper"), pod("n5", 5, "alpha", "alpha.x.y"), pod("n6", 6, "zeta", "zeta.late")];
+  const built = await buildFleetInventory(readDeps({ readLocal: routes([{ id: "rig-a", name: "lab", nodes }]) }));
+  if (!built.ok) throw new Error("not built");
+  const seats = built.snapshot.origins[0]!.rigs![0]!.seats;
+  expect(seats.map((s) => [s.node, s.pod, s.logicalId])).toEqual([
+    ["n1", "zeta", "zeta.lead"], ["n2", "zeta", "zeta.impl"], ["n6", "zeta", "zeta.late"],
+    ["n3", "alpha", "alpha.qa"], ["n5", "alpha", "alpha.x.y"], ["n4", null, "helper"]]);
+  expect(seats[0]).not.toHaveProperty("member");
+  // Names never decide: a logical id that only looks like a pod's isn't read as one.
+  const lookalike = await buildFleetInventory(readDeps({ readLocal: routes([{ id: "rig-a", name: "lab",
+    nodes: [pod("n7", 7, null, "dev.impl"), pod("n8", 8, "other", "dev.qa")] }]) }));
+  if (!lookalike.ok) throw new Error("not built");
+  expect(lookalike.snapshot.origins[0]!.rigs![0]!.seats.map((s) => [s.pod, s.logicalId])).toEqual([["other", "dev.qa"], [null, "dev.impl"]]);
+});
+
+it("an older daemon's seat rows without a pod still read whole, each seat in no pod", async () => {
+  const old = nodeRow("rig-b", 1, { logicalId: "dev.impl1" });
+  delete old.podNamespace;
+  const built = await buildFleetInventory(readDeps({ readLocal: routes([{ id: "rig-b", name: "b", nodes: [old] }]) }));
+  if (!built.ok) throw new Error("not built");
+  const origin = built.snapshot.origins[0]!;
+  expect(origin).toMatchObject({ complete: true, why: null });
+  expect(origin.rigs![0]!.seats[0]).toMatchObject({ logicalId: "dev.impl1", pod: null });
+});
+
+it("the real daemon lists seats created in the same second in the order they were created, pods as declared", async () => {
+  const full = createFullTestDb();
+  try {
+    const { app, rigRepo } = createTestApp(full);
+    const pods = new PodRepository(full);
+    const rig = rigRepo.createRig("lab");
+    const zeta = pods.createPod(rig.id, "zeta", "Zeta");
+    const alpha = pods.createPod(rig.id, "alpha", "Alpha");
+    for (const [podId, ns, member] of [[zeta.id, "zeta", "worker"], [zeta.id, "zeta", "lead"], [alpha.id, "alpha", "qa"], [alpha.id, "alpha", "impl"]] as const) {
+      rigRepo.addNode(rig.id, `${ns}.${member}`, { runtime: "claude-code", podId });
+    }
+    // One second for every seat, as one `rig up` usually gives them: creation order is all that's left to go by.
+    full.prepare("UPDATE nodes SET created_at = '2026-12-08 12:00:00' WHERE rig_id = ?").run(rig.id);
+    const built = await buildFleetInventory(readDeps({
+      readLocal: async (path) => { const res = await app.request(path); return { status: res.status, body: await res.json() }; },
+    }));
+    if (!built.ok) throw new Error("not built");
+    const seats = built.snapshot.origins[0]!.rigs!.find((r) => r.rig === rig.id)!.seats;
+    expect(seats.map((s) => [s.pod, s.logicalId])).toEqual([["zeta", "zeta.worker"], ["zeta", "zeta.lead"], ["alpha", "alpha.qa"], ["alpha", "alpha.impl"]]);
+  } finally { full.close(); }
+});
+
 it("measures the snapshot on a realistic fleet: 48 and 1,000 seats", async () => {
   const fleet = (seats: number) => {
     const rigs: Rigs = [];
     for (let r = 0; r * 12 < seats; r++) {
       rigs.push({ id: `01M3E3V511X3WG2A8D9GXEJT${String(r).padStart(2, "0")}`, name: `rig-${r}`,
         nodes: Array.from({ length: Math.min(12, seats - r * 12) }, (_, i) => nodeRow(`01M3E3V511X3WG2A8D9GXEJT${String(r).padStart(2, "0")}`, i, {
-          nodeId: `01M3E3V513RN8Z45GBB0MT${String(r).padStart(2, "0")}${String(i).padStart(2, "0")}`, logicalId: `dev${r}.impl${i}`,
+          nodeId: `01M3E3V513RN8Z45GBB0MT${String(r).padStart(2, "0")}${String(i).padStart(2, "0")}`, logicalId: `dev${r}.impl${i}`, podNamespace: `dev${r}`,
           canonicalSessionName: `dev${r}-impl${i}@example-project` })) });
     }
     return rigs;
