@@ -229,18 +229,35 @@ describe("count and floor units of context-usage-threshold", () => {
   });
 
   describe("unknown readings", () => {
-    it.each([
-      ["codex_signal_not_confirmed", "Codex's compactions are not observed yet"],
-      ["runtime_not_integrated", "does not report compactions"],
-      ["pi_usage_facts_not_reported", "reports no usage facts"],
-      ["record_unavailable", "can't be read"],
-      ["no_live_occupant", "no live occupant"],
-    ])("%s: one notice, never a fire, never repeated for this occupant", async (reason, words) => {
-      reading = { status: "unknown", reason, launchKey: "launch-1" };
-      const job = register({ thresholdCompactions: 1 });
+    // The promise a notice makes follows from whether a new reading can recover the reason: "next" = it can (so the notice says
+    // it acts on the next reading), "ifever" = nothing in sight brings one (so it says it acts only if a usable reading ever exists), "when" = mixed (a missing table is an upgrade matter, a transient failure recovers), so it says only that it acts when a usable reading exists.
+    const UNKNOWN_REASONS: Array<[string, string, "next" | "ifever" | "when"]> = [
+      ["codex_signal_not_confirmed", "Codex's compactions are not observed yet", "ifever"],
+      ["runtime_not_integrated", "does not report compactions", "ifever"],
+      ["pi_usage_facts_not_reported", "reports no usage facts", "next"],
+      ["record_unavailable", "can't be read", "when"],
+      ["no_live_occupant", "no live occupant", "next"],
+      ["compaction_record_unavailable", "no compaction reading was available", "next"],
+    ];
+    const UNITS: Array<[string, { thresholdCompactions?: number; thresholdFloorTokens?: number }]> = [
+      ["count", { thresholdCompactions: 1 }], ["floor", { thresholdFloorTokens: 1000 }],
+    ];
+    it.each(UNKNOWN_REASONS.flatMap(([reason, words, promise]) => UNITS.map(([unit, spec]) => [reason, words, promise, unit, spec] as const)))(
+      "%s (%s, promise %s), %s watch: one notice, never a fire, never repeated for this occupant", async (reason, words, promise, _unit, spec) => {
+      reading = reason === "compaction_record_unavailable" ? null : { status: "unknown", reason, launchKey: "launch-1" };
+      const job = register(spec);
       const first = await run(job.jobId);
       expect(first.outcome).toMatchObject({ action: "send", notice: true, notes: { unreadable: reason } });
       expect(deliveries).toHaveLength(1);
+      if (promise === "next") {
+        expect(deliveries[0]!.message).toContain("It acts on the next reading.");
+      } else if (promise === "when") {
+        expect(deliveries[0]!.message).toContain("It acts when a usable compaction reading exists.");
+        expect(deliveries[0]!.message).not.toMatch(/acts on the next/);
+      } else {
+        expect(deliveries[0]!.message).toContain("It acts only if a usable compaction reading ever exists for this seat.");
+        expect(deliveries[0]!.message).not.toMatch(/acts on the next/);
+      }
       expect(deliveries[0]!.message).toContain("can't read");
       expect(deliveries[0]!.message).toContain(words);
       expect(deliveries[0]!.message).toContain("This watch won't repeat this notice for this occupant.");

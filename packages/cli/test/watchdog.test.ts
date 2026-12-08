@@ -411,6 +411,10 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     register?.outputHelp();
     expect(text).toMatch(/Register it from the owner or orchestrator\s+seat/);
     expect(text).toMatch(/once per occupant/);
+    // The continuity action and the notice are both: the action runs first, then the notice is sent (not one or the other).
+    expect(text).toMatch(/sends a notice and, if the spec\s+declares a continuity_action, runs that first/);
+    expect(text).not.toMatch(/notice \(or the spec/);
+    expect(text).toMatch(/adopted or attached without a recorded OpenRig launch/);
   });
 
   it.each([
