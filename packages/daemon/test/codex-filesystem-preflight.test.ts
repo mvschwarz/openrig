@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import os from "node:os";
 import type { CodexFilesystemPermissions } from "../src/domain/codex-member-permissions.js";
 import { decideCodexFilesystemPolicy, verifyCodexFilesystemPolicy } from "../src/domain/codex-filesystem-preflight.js";
+import type { CodexGuidanceObservation } from "../src/domain/codex-guidance-budget.js";
 import { readCodexConfiguration } from "../src/domain/codex-network-default.js";
 
 vi.mock("../src/domain/codex-network-default.js", () => ({ readCodexConfiguration: vi.fn() }));
@@ -220,8 +221,10 @@ describe("Codex seat filesystem verifier reader boundary", () => {
   });
 
   it("uses the seat home and candidate invocation policy, never sandbox or per-command selection overrides", async () => {
+    const guidance: CodexGuidanceObservation = {};
     vi.mocked(readCodexConfiguration).mockResolvedValueOnce({ ok: true, configRead: config(), requirementsRead: { requirements: null } });
-    expect(await verifyCodexFilesystemPolicy({ permissions, cwd: "/work", codexHome: "/account", launchPath: "/bin" })).toEqual({ ok: true, verified: true });
+    expect(await verifyCodexFilesystemPolicy({ permissions, cwd: "/work", codexHome: "/account", launchPath: "/bin", guidance })).toEqual({ ok: true, verified: true });
+    expect(guidance.configuration).toEqual({ settings: { limit: 32 * 1024, fallbacks: [], rootMarkers: [".git"] } });
     expect(readCodexConfiguration).toHaveBeenLastCalledWith({ cwd: "/work", codexHome: "/account", launchPath: "/bin", args: [
       "-c", 'approval_policy="never"', "-c", 'default_permissions="openrig-seat"', "-c",
       'permissions={"openrig-seat"={filesystem={":minimal"="read","/work"="write","/work/hidden"="deny"},network={enabled=false}}}',

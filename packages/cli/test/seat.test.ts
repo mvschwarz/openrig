@@ -273,6 +273,20 @@ describe("seat typing guard commands", () => {
     expect(result.logs.join("\n")).not.toContain("the native default");
   });
 
+  it("#4546: shows a wrapped seat's configured runtime home and notes that launch_wrapper may override it", async () => {
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtime_home: {
+      variable: "CLAUDE_CONFIG_DIR",
+      home: "/Users/op/.claude-evonomics",
+      source: "daemon",
+      launchWrapper: ["/path/to/claude-profile", "--flag"],
+      effectiveHome: "unverified",
+    } } }, []);
+    const result = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(result.logs).toContain(
+      'Runtime home (CLAUDE_CONFIG_DIR) for launches: /Users/op/.claude-evonomics (the daemon\'s; configured; launch_wrapper ["/path/to/claude-profile","--flag"] may override CLAUDE_CONFIG_DIR; actual home and running login unverified)',
+    );
+  });
+
   it("#3253: prints where the seat's process limits stand, from the readback", async () => {
     const applied = { state: "applied", requested: { tasksMax: 512 }, pidsMax: "512", pidsCurrent: 37, limitHits: 2,
       scope: "openrig-seat-worker_test-1a2b3c4d.scope" };

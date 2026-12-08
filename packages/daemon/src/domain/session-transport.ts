@@ -216,6 +216,12 @@ const PROMPT_SCAN_LINES = 12;
 // bundle also draws "Tab/Arrow keys to navigate" for several questions and adds chords such as "ctrl+g to edit in <editor>",
 // always from "Enter to select" to "Esc to cancel".
 const CLAUDE_QUESTION_FOOTER = /^Enter to select · .+ · Esc to cancel$/;
+// Claude Code 2.1.339 leads the same footer with its navigation hint ("↑/↓ to navigate · Enter to select · Esc to cancel")
+// and draws the whole question two columns in.
+const CLAUDE_QUESTION_FOOTER_NAVIGATION_FIRST = /^↑\/↓ to navigate · Enter to select · (?:.+ · )?Esc to cancel$/;
+// The plan approval (ExitPlanMode) draws its numbered choices as a question does, above "ctrl+g to edit in <editor> · <plan
+// file>": one column in on Claude Code 2.1.330, three on 2.1.339, which clips the file name and ends "· Esc to cancel".
+const CLAUDE_PLAN_APPROVAL_FOOTER = /^ctrl\+g to edit in \S[^·]* · \S/;
 
 export interface PaneActivityClassification {
   state: "agent_active" | "agent_idle" | "attention" | "unknown";
@@ -302,18 +308,6 @@ function findPatternEvidence(lines: string[], patterns: RegExp[]): string | null
   return null;
 }
 
-/** A numbered choice, with or without the selector a platform draws before it (`❯`, `›`, or ASCII `>` on Windows). */
-const PROMPT_CHOICE_LINE = /^(?:[❯›>]\s*)?\d+\.\s+\S/;
-
-/** The last permission question with a numbered choice after it, as every native menu draws one. */
-function findPermissionQuestionWithChoices(lines: string[]): string | null {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (PERMISSION_PROMPT_PATTERNS.some((pattern) => pattern.test(lines[i]!))
-        && lines.slice(i + 1).some((line) => PROMPT_CHOICE_LINE.test(line))) return truncateEvidence(lines[i]!);
-  }
-  return null;
-}
-
 const PI_DIALOG_HINTS = [
   /^↑↓ navigate\s+\S.* select\s+\S.* cancel$/,
   /^\S+ submit\s+\S+ cancel$/,
@@ -361,16 +355,25 @@ function findCurrentPiDialog(paneContent: string): string | null {
 
 function findCurrentClaudeQuestion(paneContent: string): string | null {
   // Claude 2.1.289 can wrap a current choice beyond the general prompt window.
-  // Anchor at its terminal footer, then follow only the adjoining choice block.
-  // Preserve columns so indented draft/quoted text does not gain new authority.
+  // Anchor at its terminal footer, then follow only the adjoining choice block. AskUserQuestion and the plan approval
+  // draw the same block, so both are read here.
+  // Preserve columns so indented draft/quoted text does not gain new authority: each footer counts only at the column
+  // Claude draws it at, and the choice block above it is read from that same column.
   const lines = paneContent.split("\n").map(line => line.trimEnd()).filter(line => line.length > 0);
-  if (!CLAUDE_QUESTION_FOOTER.test(lines.at(-1) ?? "")) return null;
+  const footer = lines.at(-1) ?? "";
+  const indent = footer.length - footer.trimStart().length;
+  const footerText = footer.slice(indent);
+  if (!((indent === 0 && CLAUDE_QUESTION_FOOTER.test(footerText))
+    || (indent <= 2 && CLAUDE_QUESTION_FOOTER_NAVIGATION_FIRST.test(footerText))
+    || (indent <= 3 && CLAUDE_PLAN_APPROVAL_FOOTER.test(footerText)))) return null;
+  const margin = " ".repeat(indent);
   // The preview layout (Claude Code 2.1.282's bundle) adds an unnumbered "Chat about this" row before the footer, which
   // can hold the pointer itself, and rows under the options that carry only the preview column: options are 30 wide,
   // then a 4-column gap. A pointer on that row still needs the numbered choices adjoining it.
   let chat: string | null = null;
   for (let i = lines.length - 2; i >= 0; i--) {
-    const line = lines[i]!;
+    if (!lines[i]!.startsWith(margin)) break;
+    const line = lines[i]!.slice(indent);
     if (/^❯ \d+\.\s+\S/.test(line)) return truncateEvidence(line);
     if (/^(?:❯ | {2})Chat about this$/.test(line)) {
       if (line.startsWith("❯")) chat = line;
@@ -932,15 +935,15 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
 
   const recentLines = lastNonBlank.slice(-8);
   const claudeComposer = findClaudeComposer(paneContent, options);
-  // Claude's own timer row above its complete, empty input box means the turn is running, not waiting at a dialogue,
-  // so for a Claude read, prompt-looking text above that box is quoted output or history. Only the timer row counts,
-  // never a selector-shaped "mid-work" line. A prompt drawn above the box shows no timer row, so it's still caught.
-  // This rests on where Claude draws a dialogue. A native check on Claude Code 2.1.309 saw the MCP menu, a Read
-  // permission and AskUserQuestion each replace the input box, including with two Read calls issued in parallel, and
-  // never drawn beside a timer row. That covers the layouts exercised, not every Claude version.
+  // Claude draws a dialogue in place of its input box, so for a Claude read, prompt-looking text above a complete, empty,
+  // framed input box with its mode bar is history: a reply quoting a prompt, or a dialogue already answered, whether the
+  // turn is running or finished (#4648; #1955 first applied this only beside a running timer row). Native checks: on Claude
+  // Code 2.1.309 the MCP menu, a Read permission and AskUserQuestion, including two Reads issued in parallel; on 2.1.330
+  // and 2.1.339 the Bash, Write and Edit permissions, AskUserQuestion and the plan approval. Each replaced the input box.
+  // That covers the layouts exercised, not every Claude version. The current-dialogue readers below still read the
+  // whole pane, and without this box (a draft, an unrecognized mode bar) the scan reads as before.
   const historyAboveInput = options.runtime === "claude-code" && claudeComposer?.framed === true &&
-    CLAUDE_ANCHORED_MODE_FOOTER.test(claudeComposer.bar) && IDLE_PROMPT_PATTERNS.some(pattern => pattern.test(claudeComposer.text)) &&
-    !!claudeComposer.liveStatus && CLAUDE_LIVE_STATUS_PATTERN.test(claudeComposer.liveStatus);
+    CLAUDE_ANCHORED_MODE_FOOTER.test(claudeComposer.bar) && IDLE_PROMPT_PATTERNS.some(pattern => pattern.test(claudeComposer.text));
   // Wider window for prompt SIGNATURES so a tall footer can't push a real prompt out of view (see
   // PROMPT_SCAN_LINES). The generic activity checks below keep the tighter 8-line window.
   const promptScanLines = historyAboveInput ? [] : currentPromptRegion(lastNonBlank.slice(-PROMPT_SCAN_LINES), options.runtime);
@@ -953,15 +956,9 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
     ? lastLine
     : null;
   const oldQuestionEnd = promptScanLines.map(line => CLAUDE_QUESTION_FOOTER.test(line)).lastIndexOf(true);
-  // Above Claude's complete, empty input box with its mode bar, a permission question counts only with its numbered
-  // choices after it, as every native menu draws them: a bare question there is a finished reply quoting one, and
-  // refusing on it held wakes until the line scrolled out of the scan. Without that box, or on another runtime, any
-  // listed question line counts, as before.
-  const emptyClaudeInputBelow = options.runtime === "claude-code" && claudeComposer?.framed === true &&
-    CLAUDE_ANCHORED_MODE_FOOTER.test(claudeComposer.bar) && IDLE_PROMPT_PATTERNS.some(pattern => pattern.test(claudeComposer.text));
-  const permissionPromptEvidence = emptyClaudeInputBelow
-    ? findPermissionQuestionWithChoices(promptScanLines)
-    : findPatternEvidence(promptScanLines, PERMISSION_PROMPT_PATTERNS);
+  // Above Claude's complete, empty input box the scan is empty (historyAboveInput), so a question a finished reply quotes
+  // there no longer counts (#2520 first did this for a question with no numbered choices after it).
+  const permissionPromptEvidence = findPatternEvidence(promptScanLines, PERMISSION_PROMPT_PATTERNS);
   // A complete later empty composer with a recognized Claude bar makes the preceding question history.
   // Keep draft handling and selectors without this dialog boundary unchanged.
   const selectionLines = claudeComposer?.framed &&

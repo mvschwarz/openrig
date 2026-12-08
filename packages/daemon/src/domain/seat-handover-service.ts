@@ -52,6 +52,7 @@ import { claudeCommandForkParent, explainNativeRejection, listNativeProcesses, n
 import { readClaudePidSessionId } from "./resume-metadata-refresher.js";
 import { claudeConfigRootFor } from "./seat-runtime-home.js";
 import nodePath from "node:path";
+import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 import type { RuntimeHint } from "./discovery-types.js";
 import { recapSectionLines } from "./predecessor-recap-resolver.js";
 import { SnapshotCapture } from "./snapshot-capture.js";
@@ -774,6 +775,10 @@ export class SeatHandoverService {
     // or any seat rebuilt into a working directory that doesn't hold them. A block OpenRig wrote whose source changed is
     // refreshed; one left as it is (edited, or possibly stale) is named here and in the successor's packet.
     const guidancePutBack = this.putBackGuidance(node.id, node.cwd, statusResult.status.rig_id);
+    const codexGuidance: CodexGuidanceObservation = {};
+    if (node.runtime === "codex" && node.cwd) {
+      recordCodexGuidanceWrite(codexGuidance, nodePath.join(node.cwd, "AGENTS.md"), guidancePutBack.codexGuidanceBytes);
+    }
     const guidanceNote = keptGuidanceSeatLine(guidancePutBack.notes);
     // #2456: a fresh or rebuild successor is a new conversation no start delivered to, so its first turn points to the seat's
     // send_text startup files, role first. A fork carries its parent's conversation; a discovered successor was prepared.
@@ -829,7 +834,7 @@ export class SeatHandoverService {
       // spec (else the running topology drifts from the founder-designed one at every handover).
       // A4-profile: likewise carry the codex config profile (adapter emits -p) — the restore path
       // already threads it; handover must too, or a profile-pinned codex seat reverts at handover.
-      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, seatEnv: withPluginDirs(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs]), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
+      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, ...(codexGuidance.written ? { codexGuidance } : {}), ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, seatEnv: withPluginDirs(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs]), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
       departingSessionName: latestSession.session_name,
       occupantGeneration,
       // OPR.0.5.5.5: a fork-sourced successor launches as a NATIVE FORK of the
@@ -857,7 +862,8 @@ export class SeatHandoverService {
     // #3915: the warnings this launch raised: openrig-core's copy notes (from retiring its copies before the successor
     // starts), then the launch's own, such as an unreadable environment marker's. A failure from here on reports them
     // as a success does.
-    const raisedWarnings = [...coreCopyNotes, ...(launch.warnings ?? [])];
+    const guidanceBudgetNote = codexGuidanceWarning(codexGuidance);
+    const raisedWarnings = [...(guidanceBudgetNote ? [`${node.id}: ${guidanceBudgetNote}`] : []), ...coreCopyNotes, ...(launch.warnings ?? [])];
     if (!launch.ok) {
       // #3253: a respawn that went on without the seat's limit says so in the failure too.
       const limitsFailure = launch.processLimits ? { processLimits: launch.processLimits } : {};
@@ -2519,6 +2525,7 @@ export class SeatHandoverService {
         if (input.launchedHarness) {
           this.sessionRegistry.recordCommunityHarnessSelection(newSession.id, input.launchedHarness.app, input.launchedHarness.runner,
             input.launchedHarness.activityHooks);
+          if (input.launchedHarness.launchResultFile) this.sessionRegistry.recordLaunchResultFile(newSession.id, input.launchedHarness.launchResultFile);
         }
       }
       // The receipt's lineage record: that mint is best-effort (a failure is logged and swallowed), so read it back.

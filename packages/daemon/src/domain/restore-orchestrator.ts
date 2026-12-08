@@ -1,4 +1,5 @@
 import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
+import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 import type { HarnessNotStartedReport } from "./harness-not-started-notice.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { automaticRestoreOverrides, type AutomaticSeatReplacement } from "./existing-rig-restore.js";
@@ -12,7 +13,7 @@ import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { effortPrecedence, readSeatEffort, type LaunchEffortSelection } from "./seat-effort.js";
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { folderPresent, insideMissingFolder } from "./cwd-resolution.js";
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, ensureSeatSkillPlugin, followSeatSkills, hasFollowingSeatSkills, hasSeatSkillRecords, rehydrateSeatSkills, seatSkillPaths, seatSkillPathsForNode, seatCatalogKeptNote, seatSkillRejectionNotes, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillRehydration, type SeatSkillSelection, writeSeatSkillRouter, seatRouterKeptNote } from "./seat-skill-storage.js";
 import type Database from "better-sqlite3";
@@ -1614,7 +1615,11 @@ export class RestoreOrchestrator {
   /** Restore one seat, then arm its continuity notice when a session is running again. Every restore path (the whole rig, a
    *  subset, a kept pane, a selected history) goes through here, so the notice is armed the same way for all of them. */
   private async restoreNodeWithCompensation(...args: Parameters<RestoreOrchestrator["restoreNodeCore"]>): Promise<RestoreNodeResult> {
+    const guidance: CodexGuidanceObservation = {};
+    args[4] = { ...args[4], codexGuidance: guidance };
     const result = await this.restoreNodeCore(...args);
+    const budgetWarning = codexGuidanceWarning(guidance);
+    if (budgetWarning) args[5]?.push(`${result.nodeId}: ${budgetWarning}`);
     if (this.armContinuity && CONTINUITY_ARMED_STATUSES.has(result.status)) {
       try {
         const problem = await this.armContinuity(args[1], result.nodeId);
@@ -1632,7 +1637,7 @@ export class RestoreOrchestrator {
     rigId: string,
     snapshotId: string,
     data: SnapshotData,
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; emptyShellPane?: string; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean; kernelSeat?: { attemptId: number; seat: KernelRestoreSeat } },
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; emptyShellPane?: string; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean; kernelSeat?: { attemptId: number; seat: KernelRestoreSeat }; codexGuidance?: CodexGuidanceObservation },
     warnings?: string[],
     preserveStoppedCurrent = false,
   ): Promise<RestoreNodeResult> {
@@ -2545,7 +2550,8 @@ export class RestoreOrchestrator {
        *  retired and its replacement's), so the caller doesn't stop the retired shell again. */
       shutdownRollback?: { outcome?: ShutdownRollback };
       /** #4475 r2: the early catalog scan's rejection notes, exactly as added to `warnings`. */
-      earlyCatalogRejections?: string[] },
+      earlyCatalogRejections?: string[];
+      codexGuidance?: CodexGuidanceObservation },
     warnings?: string[],
     priorState?: { binding: import("./types.js").Binding | null; sessions: PriorSession[] },
     seatRehydration?: SeatSkillRehydration,
@@ -2829,6 +2835,10 @@ export class RestoreOrchestrator {
         }
         for (const kept of repair.kept) warnings?.push(`Restore guidance: ${node.logicalId}: ${kept}`);
         for (const gap of repair.gaps) warnings?.push(`Restore guidance: ${node.logicalId}: ${gap}`);
+        if (startupCtx?.runtime === "codex" && liveRuntime === "codex"
+          && resolve(guidance.targetPath) === resolve(launchCwd, "AGENTS.md")) {
+          recordCodexGuidanceWrite(opts?.codexGuidance, guidance.targetPath, repair.writtenBytes);
+        }
       }
     }
 
@@ -2859,7 +2869,8 @@ export class RestoreOrchestrator {
         // registered: a seat recreated after the snapshot runs under a new id, which its launch stamps as OPENRIG_NODE_ID.
         const seatNodeId = launchResult?.session.nodeId ?? node.id;
         const resumeOutcome = await this.attemptResume(seatNodeId, sessionName, resumeType, resumeToken, launchCwd, this.liveCodexProfile(rigId, node, selected?.nodeId), modelForRestore(), this.resolveRestorePosture(seatNodeId, rigId), effortForRestore(), warnings, node.advisor,
-          beforeNative ? () => beforeNative(launchedSessionId, launchResult?.binding.id) : undefined, opts?.claudeExecutable, opts?.claudeLaunch, !!legacyFork);
+          beforeNative ? () => beforeNative(launchedSessionId, launchResult?.binding.id) : undefined, opts?.claudeExecutable, opts?.claudeLaunch,
+          opts?.codexGuidance?.written ? opts.codexGuidance : undefined, !!legacyFork);
         if (legacyFork && launchedSessionId) {
           const rejected = resumeOutcome.kind === "retry_fresh" && resumeOutcome.claudeReopenRejected;
           recordForkReopen(this.db, legacyFork, launchedSessionId, forkGeneration, rejected ? "unavailable" : "unknown");
@@ -3231,6 +3242,7 @@ export class RestoreOrchestrator {
             ...(opts?.claudeLauncher ? { claudeLauncher: opts.claudeLauncher } : {}),
             ...(opts?.claudeLaunch ? { claudeLaunch: opts.claudeLaunch } : {}),
             cwd: launchCwd,
+            codexGuidance: opts?.codexGuidance,
             codexConfigProfile: this.liveCodexProfile(rigId, node, selected?.nodeId) ?? undefined,
             // OPR.0.4.8.3 Seam B: the pod-aware restore path binds the restored posture too
             // (both restore paths consume persisted provenance — preflight surface 3).
@@ -3614,6 +3626,7 @@ export class RestoreOrchestrator {
     beforeNative?: () => boolean,
     claudeExecutable?: string,
     claudeLaunch?: ClaudeContinuationLaunch,
+    codexGuidance?: CodexGuidanceObservation,
     observeClaudeReopen = false,
   ): Promise<
     | { kind: "resumed"; launchedProcess?: ClaudeLaunchedProcess; claudeReopenReady?: true }
@@ -3718,9 +3731,12 @@ export class RestoreOrchestrator {
       const wrappedCodexTail = launchWrapper?.length
         ? [...guardedCodexTail, ...Array(Math.max(0, 7 - guardedCodexTail.length)).fill(undefined), launchWrapper]
         : guardedCodexTail;
+      const observedCodexTail = codexGuidance
+        ? [...wrappedCodexTail, ...Array(Math.max(0, 8 - wrappedCodexTail.length)).fill(undefined), codexGuidance]
+        : wrappedCodexTail;
       if (beforeNative && !beforeNative()) return { kind: "attention_required", message: "The selected seat, settings or history changed during native preparation; resume was not dispatched." };
       const result = await this.codexResume.resume(sessionName, resumeType, resumeToken, cwd, codexConfigProfile, resolvedPosture, model,
-        ...(wrappedCodexTail as [...typeof launchTail, seatCodexHome?: string, codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions, beforeNativeDispatch?: () => boolean, launchWrapper?: readonly string[]]));
+        ...(observedCodexTail as [...typeof launchTail, seatCodexHome?: string, codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions, beforeNativeDispatch?: () => boolean, launchWrapper?: readonly string[], codexGuidance?: CodexGuidanceObservation]));
       // The resume's own launch notes (a policy not verified, the conversation plugin) reach the restore's warnings.
       for (const note of (result as { warnings?: string[] }).warnings ?? []) warnings?.push(`${sessionName}: ${note}`);
       if (result.ok) {

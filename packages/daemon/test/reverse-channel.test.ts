@@ -384,6 +384,17 @@ describe("reverse channel: registry", () => {
     expect(plain.ok && Object.keys(plain.registry)).toEqual(["hosts", "pullReceivers"]);
   });
 
+  it("projected for the home's own paths, a reverse host's headers file goes on with the one name its channel carries", () => {
+    const base = () => validateHostRegistry({ hosts: [
+      { id: "m", transport: "reverse", bearer_env: "T", headers_file: "/h/m.headers" },
+      { id: "n", transport: "reverse", bearer_env: "T" },
+    ] }, "t");
+    const loaded = new ReverseChannelHub().registryVia(base)();
+    const projected = loaded.ok ? loaded.registry.hosts : [];
+    expect(projected.find((h) => h.id === "m")).toMatchObject({ transport: "http", headers_file: "/h/m.headers", headers_carried: ["Openrig-Door-Pass"] });
+    expect(projected.find((h) => h.id === "n")).not.toHaveProperty("headers_carried");
+  });
+
   it("a registry rewrite (rig host add) keeps a reverse entry, and its id stays taken", () => {
     const path = join(mkdtempSync(join(tmpdir(), "reverse-reg-")), "hosts.yaml");
     writeFileSync(path, "hosts:\n  - id: mini\n    transport: reverse\n    bearer_env: MINI_LINK_TOKEN\n");

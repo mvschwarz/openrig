@@ -106,6 +106,8 @@ interface SeatStatusResponse {
     home: string | null;
     source: "member" | "rig" | "daemon" | "native_default" | "account-switch";
     ignored?: { source: string; value: string };
+    launchWrapper?: string[];
+    effectiveHome?: "unverified";
   };
   claude_token?: { kind?: "api-key"; label: string; token_file: string; file: "readable" | "unusable"; problem?: string; notice?: string };
   /** A running Claude or Codex seat: when OpenRig wrote each block in its guidance file, before or after a recorded session
@@ -336,7 +338,10 @@ function printHuman(status: SeatStatusResponse): void {
     const from = h.source === "member" || h.source === "rig" ? `the seat's own, from its ${h.source} env`
       : h.source === "account-switch" ? "the seat's selected account home"
       : h.source === "daemon" ? "the daemon's" : "the native default";
-    console.log(`Runtime home (${h.variable}) for launches: ${display(h.home)} (${from}; configured, not proof of the login a running session uses)`);
+    const qualification = h.launchWrapper?.length
+      ? `configured; launch_wrapper ${terminalJson(h.launchWrapper)} may override ${h.variable}; actual home and running login unverified`
+      : "configured, not proof of the login a running session uses";
+    console.log(`Runtime home (${h.variable}) for launches: ${display(h.home)} (${from}; ${qualification})`);
     if (h.ignored) console.log(`  Ignored: its ${h.ignored.source} env sets ${h.variable}=${h.ignored.value}, which isn't an absolute path`);
   }
   if (status.claude_token) {
@@ -1543,7 +1548,11 @@ Example:
       const d = res.data;
       const s = d["seat"] as { logicalId?: string; rigName?: string } | undefined;
       const record = d["record"] as { revision: number; home: string; recordedAt: string } | null;
-      console.log(`${s?.logicalId}@${s?.rigName} (${String(d["runtime"])}): ${String(d["variable"])}=${d["home"] === null ? "(native default)" : String(d["home"])} from ${String(d["source"])}`);
+      const launchWrapper = Array.isArray(d["launchWrapper"]) && d["launchWrapper"].length > 0 ? d["launchWrapper"] as string[] : undefined;
+      console.log(`${s?.logicalId}@${s?.rigName} (${String(d["runtime"])}): ${String(d["variable"])}=${d["home"] === null ? "(native default)" : String(d["home"])} from ${String(d["source"])}${launchWrapper ? " (configured)" : ""}`);
+      if (launchWrapper) {
+        console.log(`  Launch wrapper: ${terminalJson(launchWrapper)} (may override ${String(d["variable"])} at launch; actual home unverified)`);
+      }
       const ignored = d["ignored"] as { source: string; value: string } | undefined;
       if (ignored) console.log(`  Ignored ${ignored.source} value (not an absolute path): ${ignored.value}`);
       console.log(`  Occupant generation: ${String(d["occupantGeneration"] ?? "none")}`);
