@@ -234,6 +234,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "acp.to",
       // OPR.0.4.6.FS-1 W2 — queue-retention maintenance knobs.
       "retention.enabled",
+      "retention.recaps_keep",
       "retention.transitions_days",
       "retention.watchdog_days",
       "retention.usage_samples_days", // how long usage samples are kept

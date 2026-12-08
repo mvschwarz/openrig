@@ -10,11 +10,13 @@ import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, s
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Command } from "commander";
+import { Hono } from "hono";
 import { contextCommand } from "../src/commands/context.js";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
 import { resolveAuthoredRecapPointer } from "../../daemon/src/domain/context-packs/seat-recap-store.js";
+import { contextPacksRoutes } from "../../daemon/src/routes/context-packs.js";
 
 /** A running daemon on `port`, as the CLI's status check sees it. */
 function lifecycleDeps(port: number): LifecycleDeps {
@@ -214,6 +216,55 @@ describe("rig context recap-write — the boundary write verb", () => {
 // A sandboxed seat (a default Codex seat) can't write the topology tree. The OS refuses the write (EPERM under a
 // sandbox; EACCES here, from a read-only rig folder), so the CLI hands the same recap to the daemon, which owns the tree.
 describe.skipIf(process.getuid?.() === 0)("rig context recap-write when this process may not write the topology tree", () => {
+  it("uses the same retention setting for a local write and a real daemon route fallback", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "recap-retention-fallback-"));
+    const topologyRoot = join(tmp, "topology");
+    const seatDir = join(topologyRoot, "rigs", "r1", "seats", "s1");
+    const daemonRoot = join(tmp, "daemon-topology");
+    const daemonSeat = join(daemonRoot, "rigs", "r1", "seats", "s1");
+    const recap = join(tmp, "recap.md");
+    const app = new Hono();
+    app.route("/api/context-packs", contextPacksRoutes());
+    const post = vi.fn(async (url: string, body: unknown) => {
+      process.env["OPENRIG_TOPOLOGY_ROOT"] = daemonRoot;
+      try {
+        const response = await app.request(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        return { status: response.status, data: await response.json() };
+      } finally {
+        process.env["OPENRIG_TOPOLOGY_ROOT"] = topologyRoot;
+      }
+    });
+    vi.stubEnv("OPENRIG_TOPOLOGY_ROOT", topologyRoot);
+    vi.stubEnv("OPENRIG_RETENTION_RECAPS_KEEP", "1");
+    const text = (n: number) => `## Decisions\nrecap ${n}`;
+    const args = ["recap-write", "--rig", "r1", "--seat", "s1", "--file", recap];
+    try {
+      for (const dir of [seatDir, daemonSeat]) mkdirSync(join(dir, "recap-superseded"), { recursive: true });
+      for (const dir of [seatDir, daemonSeat]) {
+        writeFileSync(join(dir, "RECAP.md"), text(2));
+        writeFileSync(join(dir, "recap-superseded", "RECAP-1000.md"), text(1));
+      }
+      writeFileSync(recap, text(3));
+      expect((await runRecapWrite(args)).exitCode ?? 0).toBe(0);
+      chmodSync(seatDir, 0o555);
+      const fallback = await runRecapWrite(args, {
+        lifecycleDeps: lifecycleDeps(4242), clientFactory: (() => ({ post, baseUrl: "http://daemon.test" })) as never,
+      });
+      expect(fallback.exitCode ?? 0).toBe(0);
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(fallback.logs.join("\n")).toContain("1 superseded predecessor retained");
+      for (const dir of [seatDir, daemonSeat]) {
+        expect(readFileSync(join(dir, "RECAP.md"), "utf8")).toBe(text(3));
+        const chain = join(dir, "recap-superseded");
+        expect(readdirSync(chain).map(name => readFileSync(join(chain, name), "utf8"))).toEqual([text(2)]);
+      }
+    } finally {
+      chmodSync(seatDir, 0o755);
+      vi.unstubAllEnvs();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("hands the recap to the daemon, which writes it; nothing is written by this process", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "recap-via-daemon-"));
     const saved = process.env["OPENRIG_TOPOLOGY_ROOT"];

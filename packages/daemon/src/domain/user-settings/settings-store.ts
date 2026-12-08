@@ -254,6 +254,7 @@ export const SETTINGS_VALID_KEYS = [
   // flip is read at the next daily maintenance tick — never retroactive to an
   // in-flight sweep.
   "retention.enabled",
+  "retention.recaps_keep",
   "retention.transitions_days",
   "retention.watchdog_days",
   "retention.usage_samples_days",
@@ -406,6 +407,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "acp.to": { primary: "OPENRIG_ACP_TO" },
   // OPR.0.4.6.FS-1 W2 — retention knobs; net-new keys, OPENRIG_* primary only.
   "retention.enabled": { primary: "OPENRIG_RETENTION_ENABLED" },
+  "retention.recaps_keep": { primary: "OPENRIG_RETENTION_RECAPS_KEEP" },
   "retention.transitions_days": { primary: "OPENRIG_RETENTION_TRANSITIONS_DAYS" },
   "retention.watchdog_days": { primary: "OPENRIG_RETENTION_WATCHDOG_DAYS" },
   "retention.usage_samples_days": { primary: "OPENRIG_RETENTION_USAGE_SAMPLES_DAYS" },
@@ -532,6 +534,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "decisions.template_dir": ["decisions", "templateDir"],
   "acp.to": ["acp", "to"],
   "retention.enabled": ["retention", "enabled"],
+  "retention.recaps_keep": ["retention", "recapsKeep"],
   "retention.transitions_days": ["retention", "transitionsDays"],
   "retention.watchdog_days": ["retention", "watchdogDays"],
   "retention.usage_samples_days": ["retention", "usageSamplesDays"],
@@ -933,6 +936,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     // terminal+aged transitions >30d; prune watchdog_history >14d keep-50/job;
     // 500 rows/qitems per bounded batch; enabled by default).
     case "retention.enabled": return true;
+    case "retention.recaps_keep": return 0;
     case "retention.transitions_days": return 30;
     case "retention.watchdog_days": return 14;
     case "retention.usage_samples_days": return 14;
@@ -1027,6 +1031,11 @@ function seatScaleRigListConstraint(raw: string): void {
 }
 
 const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
+  "retention.recaps_keep": (raw, value) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error(`Invalid value for retention.recaps_keep: must be an integer >= 0, got "${raw}"`);
+    }
+  },
   "policies.seat_scale.idle_threshold_minutes": (raw, value) => {
     positiveIntegerConstraint("policies.seat_scale.idle_threshold_minutes")(raw, value);
     if (typeof value !== "number" || value < 60 || value > 525600) throw new RangeError("Seat idle threshold must be 60..525600 whole minutes");

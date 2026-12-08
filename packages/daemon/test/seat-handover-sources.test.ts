@@ -14,7 +14,8 @@ import { ROUTE_DECLARATIONS } from "../src/domain/connection-contract.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { observeCodexSandbox } from "../src/domain/permission-drift.js";
-import { buildRebuildPrimingChain } from "../src/domain/rebuild-priming-chain.js";
+import { buildRebuildPrimingChain, releaseRebuildRecapHistory } from "../src/domain/rebuild-priming-chain.js";
+import { listRecapChain, writeSeatRecap } from "../src/domain/context-packs/seat-recap-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
@@ -300,6 +301,35 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
       primedArtifacts: [expect.objectContaining({ address: "/seats/dev-impl/RECAP.md" })],
       gaps: ["/seats/dev-impl/LEARNED.md"],
     });
+  });
+
+  it.each([true, false])("rebuild keeps briefed history through delivery and releases it only after a confirmed cutover (%s)", async (delivered) => {
+    seedSeat();
+    const topologyRoot = mkdtempSync(join(tmpdir(), "rebuild-retention-"));
+    const seatDir = join(topologyRoot, "rigs", "seat-rig", "seats", "dev-impl");
+    try {
+      mkdirSync(seatDir, { recursive: true });
+      const recap = (n: number) => `## Decisions\nrecap ${n}`;
+      const write = (n: number, keepSuperseded = 0) => writeSeatRecap({ seatDir, content: recap(n), now: () => n, keepSuperseded });
+      for (let n = 0; n < 4; n++) write(n);
+      const briefed = listRecapChain(seatDir).map(entry => entry.path);
+      rebuildChain.mockImplementation((seatRef: string, generation: string) =>
+        buildRebuildPrimingChain(seatRef, { topologyRoot, openrigHome: topologyRoot }, generation));
+      artifactExists.mockImplementation(existsSync);
+      sendText.mockImplementationOnce(async () => {
+        expect(write(4, 1).warnings.join(" ")).toContain("rebuild/recovery");
+        expect(briefed.map(path => readFileSync(path, "utf8"))).toEqual([0, 1, 2].map(recap));
+        return delivered ? { ok: true } : { ok: false, message: "could not deliver rebuild packet" };
+      });
+      service = newService({ releaseRebuildHistory: (seatRef, generation) => releaseRebuildRecapHistory(seatRef, topologyRoot, generation) });
+
+      expect(await service.handover({ seatRef: "dev-impl@seat-rig", reason: "recover work", source: "rebuild" })).toMatchObject({ ok: delivered });
+      write(5, 1);
+      const remaining = listRecapChain(seatDir).map(entry => readFileSync(entry.path, "utf8"));
+      expect(remaining).toEqual((delivered ? [4] : [0, 1, 2, 3, 4]).map(recap));
+    } finally {
+      rmSync(topologyRoot, { recursive: true, force: true });
+    }
   });
 
   it("rebuild: superseded recaps are briefed as optional history after the required artifacts, never under 'read each'", async () => {

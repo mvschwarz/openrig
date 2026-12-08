@@ -22,7 +22,7 @@ import type { ContextUsageStore } from "../domain/context-usage-store.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { resolveAuthoredRecapPointer } from "../domain/context-packs/seat-recap-store.js";
-import { buildRebuildPrimingChain } from "../domain/rebuild-priming-chain.js";
+import { buildRebuildPrimingChain, releaseRebuildRecapHistory } from "../domain/rebuild-priming-chain.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { transportSenderSession } from "./require-sender-identity.js";
@@ -350,10 +350,12 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
     // (rebuild-priming-chain.ts): RECAP.md, LEARNED.md, latest restore packet
     // when the seat's restore-pending marker names one, superseded recaps
     // newest-first. Declares only; the service existence-filters (named gaps).
-    rebuildPrimingResolver: (seatRef: string) => buildRebuildPrimingChain(seatRef, {
+    rebuildPrimingResolver: (seatRef, generation) => buildRebuildPrimingChain(seatRef, {
       topologyRoot: String(new SettingsStore().resolveOne("topology.root").value),
       openrigHome: OPENRIG_HOME,
-    }),
+    }, generation),
+    releaseRebuildHistory: (seatRef, generation) => releaseRebuildRecapHistory(seatRef,
+      String(new SettingsStore().resolveOne("topology.root").value), generation),
     // OPR.0.4.6.PI1 FR-6 — the Pi adapter in the runtime-adapter map exposes
     // the pi-runner sidecar reader; reuse it structurally (no new context var).
     piRunnerStateStore: (() => {

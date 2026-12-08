@@ -235,6 +235,7 @@ export interface RiggedConfig {
   // settings-store): enabled + the four bounded numeric tunables.
   retention: {
     enabled: boolean;
+    recapsKeep: number;
     transitionsDays: number;
     watchdogDays: number;
     usageSamplesDays: number;
@@ -446,6 +447,7 @@ const DEFAULTS = {
   // OPR.0.4.6.FS-1 W2 — retention defaults (twin of daemon getDefaultValue).
   retention: {
     enabled: true,
+    recapsKeep: 0,
     transitionsDays: 30,
     watchdogDays: 14,
     // Usage samples age out after this many days; the daemon's own default.
@@ -627,6 +629,7 @@ export const VALID_KEYS = [
   // OPR.0.4.6.FS-1 W2 — queue-retention maintenance knobs; CLI-settable twin,
   // lockstep with the daemon settings-store SETTINGS_VALID_KEYS.
   "retention.enabled",
+  "retention.recaps_keep",
   "retention.transitions_days",
   "retention.watchdog_days",
   // How long the daemon keeps usage samples; lockstep with the daemon twin.
@@ -779,6 +782,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "acp.to": { primary: "OPENRIG_ACP_TO" },
   // OPR.0.4.6.FS-1 W2 — retention knobs; net-new keys, OPENRIG_* primary only.
   "retention.enabled": { primary: "OPENRIG_RETENTION_ENABLED" },
+  "retention.recaps_keep": { primary: "OPENRIG_RETENTION_RECAPS_KEEP" },
   "retention.transitions_days": { primary: "OPENRIG_RETENTION_TRANSITIONS_DAYS" },
   "retention.watchdog_days": { primary: "OPENRIG_RETENTION_WATCHDOG_DAYS" },
   "retention.usage_samples_days": { primary: "OPENRIG_RETENTION_USAGE_SAMPLES_DAYS" },
@@ -908,6 +912,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "decisions.template_dir": ["decisions", "templateDir"],
   "acp.to": ["acp", "to"],
   "retention.enabled": ["retention", "enabled"],
+  "retention.recaps_keep": ["retention", "recapsKeep"],
   "retention.transitions_days": ["retention", "transitionsDays"],
   "retention.watchdog_days": ["retention", "watchdogDays"],
   "retention.usage_samples_days": ["retention", "usageSamplesDays"],
@@ -1183,6 +1188,11 @@ function retryInteger(max: number) {
 }
 
 const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | number | boolean) => void>> = {
+  "retention.recaps_keep": (raw, value) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error(`Invalid value for retention.recaps_keep: must be an integer >= 0, got "${raw}"`);
+    }
+  },
   "transport.retry_base_ms": retryInteger(120_000),
   "transport.retry_cap_ms": retryInteger(120_000),
   "transport.retry_attempts": retryInteger(20),
@@ -1709,6 +1719,7 @@ export class ConfigStore {
       acp: { to: v("acp.to") as string },
       retention: {
         enabled: v("retention.enabled") as boolean,
+        recapsKeep: Number(v("retention.recaps_keep")),
         transitionsDays: v("retention.transitions_days") as number,
         watchdogDays: v("retention.watchdog_days") as number,
         usageSamplesDays: v("retention.usage_samples_days") as number,

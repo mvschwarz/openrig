@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
-import { listRecapChain, RECAP_FILENAME } from "./context-packs/seat-recap-store.js";
+import { listRecapChain, readProtectedRecapHistory, RECAP_FILENAME, releaseRecapHistory, resolveSeatRecapDirectory, type RecapChainEntry } from "./context-packs/seat-recap-store.js";
 import { parseSessionName } from "./session-name.js";
 
 /**
@@ -22,27 +22,54 @@ import { parseSessionName } from "./session-name.js";
  * silently dropped). An unparseable seat ref is a NAMED empty chain, never a
  * guess.
  */
+export type RebuildPrimingChain =
+  | { artifacts: Array<{ address: string; label: string; optional?: true }>; historyGap?: string }
+  | { emptyReason: string };
+
 export function buildRebuildPrimingChain(
   seatRef: string,
   opts: { topologyRoot: string; openrigHome: string },
-): { artifacts: Array<{ address: string; label: string; optional?: true }> } | { emptyReason: string } {
+  generation?: string | null,
+): RebuildPrimingChain {
   const parsed = parseSessionName(seatRef);
   if (parsed.kind !== "canonical") {
     return { emptyReason: `seat ref '${seatRef}' did not parse as canonical <seat>@<rig> — no durable chain resolved, never guessed` };
   }
   const seatDir = join(opts.topologyRoot, "rigs", parsed.rig, "seats", parsed.member);
   const recapPath = join(seatDir, RECAP_FILENAME);
+  let history: RecapChainEntry[] = [];
+  let historyGap: string | undefined;
+  if (generation === undefined) {
+    history = listRecapChain(seatDir);
+  } else if (generation === null) {
+    if (listRecapChain(seatDir).length > 0) historyGap = "Superseded recap history was omitted because the rebuild could not reserve an occupant generation to protect it.";
+  } else if (existsSync(seatDir)) {
+    try {
+      const checked = resolveSeatRecapDirectory({ topologyRoot: opts.topologyRoot, rig: parsed.rig, seat: parsed.member });
+      history = readProtectedRecapHistory(checked, generation);
+    } catch (error) {
+      historyGap = `Superseded recap history could not be protected: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
   const artifacts = [
     { address: recapPath, label: "authored seat recap (highest trust)" },
     { address: join(seatDir, "LEARNED.md"), label: "seat lineage lessons" },
     ...restorePacketLeg(seatRef, opts.openrigHome, recapPath),
-    ...listRecapChain(seatDir).reverse().map((entry, index) => ({
+    ...history.reverse().map((entry, index) => ({
       address: entry.path,
       label: `superseded recap (${index + 1} generation${index === 0 ? "" : "s"} back)`,
       optional: true as const,
     })),
   ];
-  return { artifacts };
+  return { artifacts, ...(historyGap ? { historyGap } : {}) };
+}
+
+export function releaseRebuildRecapHistory(seatRef: string, topologyRoot: string, generation: string): void {
+  const parsed = parseSessionName(seatRef);
+  if (parsed.kind !== "canonical") return;
+  const seatDir = join(topologyRoot, "rigs", parsed.rig, "seats", parsed.member);
+  if (!existsSync(seatDir)) return;
+  releaseRecapHistory(resolveSeatRecapDirectory({ topologyRoot, rig: parsed.rig, seat: parsed.member }), generation);
 }
 
 /**
