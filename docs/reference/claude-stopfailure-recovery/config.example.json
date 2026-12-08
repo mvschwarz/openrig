@@ -1,0 +1,16 @@
+{
+  "daemonOrigin": "http://127.0.0.1:45821",
+  "eventLogId": "private-recovery-lab-1",
+  "rigId": "REPLACE_WITH_THE_RIG_ID",
+  "senderSession": "recovery-owner@recovery-lab",
+  "checkpoint": "./recovery-state/checkpoint.json",
+  "startAfter": 0,
+  "requestTimeoutMs": 10000,
+  "wake": false,
+  "seats": {
+    "team-worker@recovery-lab": {
+      "logicalId": "team.worker",
+      "recoveryOwner": "recovery-owner@recovery-lab"
+    }
+  }
+}

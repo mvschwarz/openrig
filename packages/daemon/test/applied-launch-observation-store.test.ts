@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import Database from "better-sqlite3";
 import type { Database as DatabaseType } from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -34,6 +37,86 @@ describe("AppliedLaunchObservationStore", () => {
       value: "acceptEdits",
     });
     expect(registry.currentOccupantTenure("node-1")).toEqual(tenure);
+  });
+
+  it("persists the latest status line decision across a reopened DB and replaces it on relaunch", async () => {
+    registry.registerSession("node-1", "dev-impl@r1");
+    const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
+    const permission = observeClaudePermission("--permission-mode acceptEdits");
+    const decision = { decision: "kept_custom", layer: "user", collectorAdded: false } as const;
+    expect(store.recordGeneration(generation, { ...permission, statusLineDecision: decision })).toBe(true);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "launch-decision-"));
+    try {
+      const file = path.join(root, "restarted.sqlite");
+      await db.backup(file);
+      const reopened = new Database(file);
+      try {
+        const restored = new AppliedLaunchObservationStore(reopened);
+        expect(restored.readCurrent("node-1")?.statusLineDecision).toEqual(decision);
+        expect(restored.readCurrentObservations().get("node-1")?.statusLineDecision).toEqual(decision);
+        expect(restored.recordGeneration(generation, { ...permission, statusLineDecision: { ...decision, layer: "local" } })).toBe(true);
+        expect(restored.readCurrent("node-1")?.statusLineDecision?.layer).toBe("local");
+        expect(reopened.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 1 });
+        expect(restored.recordGeneration(generation, permission)).toBe(true);
+        expect(restored.readCurrent("node-1")).not.toHaveProperty("statusLineDecision");
+        expect(reopened.prepare("SELECT status_line_decision_json FROM applied_launch_observations").get()).toEqual({ status_line_decision_json: null });
+      } finally { reopened.close(); }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    registry.mintOccupantTenure("node-1", "fresh");
+    expect(store.readCurrent("node-1")).toBeNull();
+  });
+
+  it("updates only the status line decision on the current generation, preserving the rest", () => {
+    registry.registerSession("node-1", "dev-impl@r1");
+    const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
+    const permission = observeClaudePermission("--permission-mode acceptEdits");
+    const prior = { ...permission, claudeAutoMode: { allow: ["Read"] }, statusLineDecision: { decision: "kept_custom", layer: "user", collectorAdded: false } } as const;
+    expect(store.recordGeneration(generation, prior)).toBe(true);
+    const added = { decision: "collector_added", collectorAdded: true } as const;
+    expect(store.updateCurrentStatusLineDecision("node-1", generation, added)).toBe(true);
+    const current = store.readCurrent("node-1")!;
+    expect(current.statusLineDecision).toEqual(added);
+    expect(current).toMatchObject({ value: "acceptEdits", claudeAutoMode: { allow: ["Read"] } });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 1 });
+  });
+
+  it("creates no observation when the current generation has none, and never touches a successor", () => {
+    registry.registerSession("node-1", "dev-impl@r1");
+    const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
+    const decision = { decision: "collector_added", collectorAdded: true } as const;
+    expect(store.updateCurrentStatusLineDecision("node-1", generation, decision)).toBe(false);
+    expect(store.readCurrent("node-1")).toBeNull();
+    expect(db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 0 });
+    expect(store.recordGeneration(generation, observeClaudePermission("--permission-mode auto"))).toBe(true);
+    registry.mintOccupantTenure("node-1", "handover");
+    expect(store.updateCurrentStatusLineDecision("node-1", generation, decision)).toBe(false);
+    expect(store.readCurrent("node-1")).toBeNull();
+    expect(db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 1 });
+  });
+
+  it("does not fabricate an observation when the database cannot be read", () => {
+    const broken = createFullTestDb();
+    try {
+      broken.close();
+      const brokenStore = new AppliedLaunchObservationStore(broken);
+      expect(brokenStore.updateCurrentStatusLineDecision("node-1", "generation", { decision: "collector_added", collectorAdded: true })).toBe(false);
+    } finally {
+      // Already closed; nothing to clean up.
+    }
+  });
+
+  it("round-trips the collector-added and unknown decisions through storage", () => {
+    registry.registerSession("node-1", "dev-impl@r1");
+    const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
+    const permission = observeClaudePermission("--permission-mode acceptEdits");
+    const added = { decision: "collector_added", collectorAdded: true } as const;
+    const unknown = { decision: "unknown", reason: "private_staging_failed", collectorAdded: false } as const;
+    expect(store.recordGeneration(generation, { ...permission, statusLineDecision: added })).toBe(true);
+    expect(store.readCurrent("node-1")?.statusLineDecision).toEqual(added);
+    expect(store.updateCurrentStatusLineDecision("node-1", generation, unknown)).toBe(true);
+    expect(store.readCurrent("node-1")?.statusLineDecision).toEqual(unknown);
+    expect(store.recordGeneration(generation, { ...permission, statusLineDecision: { decision: "kept_custom", layer: "bogus", collectorAdded: false } as never })).toBe(true);
+    expect(store.readCurrent("node-1")).not.toHaveProperty("statusLineDecision");
   });
 
   it("never inherits a predecessor observation after a new occupant generation is minted", () => {

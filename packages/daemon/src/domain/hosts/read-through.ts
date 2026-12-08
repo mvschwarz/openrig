@@ -37,8 +37,7 @@ export const READ_THROUGH_TIMEOUT_MS = 5_000;
 // `/*` matches one-or-more tail segments. v1 = the MVP read screens
 // (topology / project / library / dashboard-ps) exactly.
 //
-// Queue reads: a paired seat's queue (the list, with its filters and page
-// marker) and one row (the detail a row view and a decision action read).
+// Queue reads: a paired seat's list, one row, and scoped commit transitions.
 // The other single-segment queue GETs share the row's one-segment shape, so
 // READ_THROUGH_EXCLUDED names them and they stay refused (live streams,
 // identity and the operator views). GET /api/queue/attention-aggregate
@@ -83,6 +82,7 @@ export const READ_THROUGH_ALLOWLIST = [
   // A paired machine's queue: the selected seat's list and one of its rows. An action on a listed row keeps
   // its host through the mission-control forward.
   "/api/queue/list",
+  "/api/queue/commit-transitions",
   "/api/queue/:qitemId",
   // Talk: a paired seat's answer is its terminal transcript, read on its own machine (the read `rig transcript --host`
   // already makes). Only the tail: the grep sibling stays local.

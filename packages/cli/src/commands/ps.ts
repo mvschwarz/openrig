@@ -134,6 +134,9 @@ export interface NodeEntry {
     stale?: boolean;
     fallback?: boolean;
   };
+  statusLineDecision?: { decision: "kept_custom"; layer?: "user" | "project" | "local" | "--settings"; collectorAdded: false }
+    | { decision: "collector_added"; collectorAdded: true }
+    | { decision: "unknown"; reason: string; collectorAdded: false };
   // PL-012: context-usage block surfaced from the daemon's
   // /api/rigs/:id/nodes route (already populated). Optional because
   // older daemons may not emit it.
@@ -272,6 +275,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "arbitratedNeedsInput",
   "needsInputEvidence",
   "contextUsage",
+  "statusLineDecision",
   "heldReason",
   "startedWithoutRequired",
   "storedSessionStatus",
@@ -818,6 +822,8 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       // runtime is complete fleet-wide; model is a DECLARATION, absent on 13 of
       // 15 claude-code seats — see formatDeclaredModel for the render rule.
       runtime: n.runtime ?? null,
+      ...(n.statusLineDecision ? { statusLineDecision: n.statusLineDecision,
+        contextUsage: { sampledAt: n.contextUsage?.sampledAt ?? null, fresh: n.contextUsage?.fresh ?? false } } : {}),
       ...(n.communityHarness ? { communityHarness: n.communityHarness } : {}),
       ...(n.launchWrapper?.length ? { launchWrapper: n.launchWrapper } : {}),
       model: n.model ?? null,
@@ -1683,6 +1689,18 @@ async function handleNodes(
   }
   for (const line of modelLines(humanList as NodeEntry[])) console.log(line);
   for (const n of humanList as NodeEntry[]) {
+    if (n.statusLineDecision?.decision === "kept_custom") {
+      const layer = n.statusLineDecision.layer ? ` (${n.statusLineDecision.layer})` : "";
+      const usage = n.contextUsage;
+      const sample = usage?.sampledAt
+        ? usage.fresh ? `samples arriving (fresh as of ${usage.sampledAt})` : `latest sample stale as of ${usage.sampledAt}`
+        : "no samples yet";
+      console.log(`Status line (${n.canonicalSessionName ?? n.logicalId}): kept custom line${layer}; collector not added; ${sample}`);
+    } else if (n.statusLineDecision?.decision === "collector_added") {
+      console.log(`Status line (${n.canonicalSessionName ?? n.logicalId}): collector added`);
+    } else if (n.statusLineDecision?.decision === "unknown") {
+      console.log(`Status line (${n.canonicalSessionName ?? n.logicalId}): couldn't tell (${n.statusLineDecision.reason})`);
+    }
     if (n.contextUsage?.source === "claude_statusline_json") {
       const budget = n.contextUsage.configuredBudget;
       const compaction = n.contextUsage.compactionUsedPercentage;

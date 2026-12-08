@@ -15,6 +15,7 @@ import { resolveActiveSnapshotSession } from "./active-occupant.js";
 import { keepAliveIncidentAdopts } from "./keep-alive-supervisor.js";
 import { SeatPoolSlotsRepository } from "./seat-pool-slots.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
+import type { InterruptedKernelRestore } from "./kernel-restore-recovery.js";
 
 export interface ExistingRigRestoreDeps {
   rigRepo: RigRepository;
@@ -73,7 +74,8 @@ export async function runExistingRigRestore(
     freshLogicalIds?: string[]; nonInterruptive?: boolean; exists: (path: string) => boolean;
     /** `rig up <rig> --existing --cwd <dir>`: launch every restored seat there, for this run only. */
     cwdOverride?: string;
-    automatic?: boolean; onSnapshot?: (snapshotId: string) => void; onSessionLaunched?: (nodeId: string, sessionId: string) => void;
+    automatic?: boolean; interrupted?: InterruptedKernelRestore;
+    onSnapshot?: (snapshotId: string) => void; onSessionLaunched?: (nodeId: string, sessionId: string) => void;
   },
 ) {
   let { snapshot, snapshotSelection } = choice;
@@ -102,6 +104,7 @@ export async function runExistingRigRestore(
     snapshotSelection,
     onSessionLaunched: opts.onSessionLaunched,
     automatic: opts.automatic,
+    interruptedKernelRestore: opts.interrupted,
     preserveStoppedInitial: !opts.automatic,
   });
   return { snapshot, capturedCurrentState, result };
@@ -374,6 +377,7 @@ export function restoreExistingRigUnattended(
   deps: ExistingRigRestoreDeps & { tmuxAdapter?: { hasSession(name: string): Promise<boolean>; probeSession?(name: string): Promise<SessionProbe> } },
   rigId: string,
   exists: (path: string) => boolean,
+  interrupted?: InterruptedKernelRestore,
 ): Promise<{ errors: string[] }> {
   const tmux = deps.tmuxAdapter;
   const probeSession = tmux?.probeSession?.bind(tmux);
@@ -383,10 +387,21 @@ export function restoreExistingRigUnattended(
     ...(probeSession ? { probeSession } : {}),
   };
   const outcome = (async (): Promise<ExistingRigRestoreOutcome> => {
-    const choice = chooseRestoreSnapshot(deps, rigId);
+    const rig = interrupted && deps.rigRepo.getRig(rigId);
+    const selected = rig && deps.snapshotRepo.selectRestoreUsable(rigId, interrupted.snapshotId);
+    if (interrupted && (!rig || !selected || !selected.ok)) {
+      return { ok: false, choice: { ok: false, status: 404, body: {
+        code: "no_snapshot", error: "The interrupted kernel restore's snapshot is unavailable.",
+      } } };
+    }
+    const choice: RestoreSnapshotChoice = rig && selected?.ok
+      ? { ok: true, rig, snapshot: selected.snapshot, snapshotSelection: {
+        ...selected.selection, mode: "automatic", rationale: "continuing the snapshot selected by the interrupted automatic kernel restore",
+      }, staleSnapshot: false }
+      : chooseRestoreSnapshot(deps, rigId);
     if (!choice.ok) return { ok: false, choice };
     const run = runExistingRigRestore(deps, choice, {
-      exists, automatic: true,
+      exists, automatic: true, interrupted,
       onSnapshot: (id) => { entry.snapshotId = id; },
       onSessionLaunched: (nodeId, sessionId) => {
         entry.launched.set(nodeId, sessionId);

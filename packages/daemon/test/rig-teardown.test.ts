@@ -1631,7 +1631,7 @@ describe("RigTeardownOrchestrator", () => {
       .toEqual({ intentionally_stopped: 1 });
     expect(checkRunningNameGuard({ findRigsByName: (name) => rigRepo.findRigsByName(name),
       countRunningSessions: makeRunningSessionCounter(db) }, "test-rig")).toEqual({ ok: true });
-    expect(terminal.commands).toEqual(["tmux has-session -t '=r01-dev'"]);
+    expect(terminal.commands).toEqual(["tmux has-session -t '=r01-dev:'"]);
     expect((await confirmStoppedGenerations(db, [rigId], tmux.probeSession.bind(tmux))).ok).toBe(true);
     rigRepo.archiveRig(rigId);
     expect(db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rigId))
@@ -1979,8 +1979,8 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       const session = await h.bind();
       const result = await h.teardown();
       expectLeftRunning(h, session.id, result, /doesn't carry this seat's OpenRig marker \(OPENRIG_NODE_ID\)/);
-      expect(result.errors[0]).toContain(`If it is this seat's, look first with \`tmux -L own attach -t '=${NAME}'\`, `
-        + `then stop it with \`tmux -L own kill-session -t '=${NAME}'\` and run the command again.`);
+      expect(result.errors[0]).toContain(`If it is this seat's, look first with \`tmux -L own attach -t '=${NAME}:'\`, `
+        + `then stop it with \`tmux -L own kill-session -t '=${NAME}:'\` and run the command again.`);
       expect(await h.alive(NAME)).toBe(true);
     } finally { setDaemonTmuxServer([]); await h.close(); }
   });

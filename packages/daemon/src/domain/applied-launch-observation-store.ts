@@ -1,3 +1,4 @@
+import type { StatusLineDecision } from "./types.js";
 import type Database from "better-sqlite3";
 import type {
   AppliedLaunchAxis,
@@ -10,6 +11,20 @@ import type { AppliedClaudeAutoMode } from "./claude-auto-mode.js";
 /** "null" records a launch that sent no block; anything unreadable reads as unknown. */
 function parseAppliedAutoMode(json: string): AppliedClaudeAutoMode | undefined {
   try { return JSON.parse(json) as AppliedClaudeAutoMode; } catch { return undefined; }
+}
+
+function parseStatusLineDecision(json: string | null | undefined): StatusLineDecision | undefined {
+  try {
+    const value = JSON.parse(json ?? "null");
+    if (value?.decision === "collector_added" && value.collectorAdded === true) return { decision: "collector_added", collectorAdded: true };
+    if (value?.decision === "unknown" && value.collectorAdded === false
+      && ["settings_unreadable", "private_staging_failed", "collector_unavailable", "settings_disabled"].includes(value.reason)) {
+      return { decision: "unknown", reason: value.reason, collectorAdded: false };
+    }
+    if (value?.decision !== "kept_custom" || value.collectorAdded !== false) return undefined;
+    if (value.layer !== undefined && !["user", "project", "local", "--settings"].includes(value.layer)) return undefined;
+    return { decision: "kept_custom", ...(value.layer ? { layer: value.layer } : {}), collectorAdded: false };
+  } catch { return undefined; }
 }
 
 export interface StoredAppliedLaunchObservation extends AppliedLaunchObservation {
@@ -28,10 +43,13 @@ interface ObservationRow {
   daemon_opt_out?: number | null;
   claude_auto_mode_json?: string | null;
   observed_at: string;
+  status_line_decision_json?: string | null;
 }
 
 function rowToStoredObservation(row: ObservationRow): StoredAppliedLaunchObservation {
+  const statusLineDecision = parseStatusLineDecision(row.status_line_decision_json);
   return {
+    ...(statusLineDecision ? { statusLineDecision } : {}),
     generationUuid: row.generation_uuid,
     runtime: row.runtime,
     axis: row.axis as AppliedLaunchAxis,
@@ -53,6 +71,24 @@ function rowToStoredObservation(row: ObservationRow): StoredAppliedLaunchObserva
  */
 export class AppliedLaunchObservationStore {
   constructor(private readonly db: Database.Database) {}
+
+  /** An in-place restart changes only this choice, and cannot create an observation or update a successor. */
+  updateCurrentStatusLineDecision(nodeId: string, generationUuid: string, decision: StatusLineDecision | null): boolean {
+    try {
+      return this.db.prepare(`
+        UPDATE applied_launch_observations SET status_line_decision_json = ?
+         WHERE generation_uuid = ?
+           AND generation_uuid = (
+             SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM applied_launch_observation_invalidations WHERE generation_uuid = ?
+           )
+      `).run(decision ? JSON.stringify(decision) : null, generationUuid, nodeId, generationUuid).changes > 0;
+    } catch {
+      return false;
+    }
+  }
 
   recordGeneration(generationUuid: string, observation: AppliedLaunchObservation): boolean {
     try {
@@ -77,11 +113,12 @@ export class AppliedLaunchObservationStore {
 
   /** Writes the permission observation. Where the column exists it resets the auto mode block to unknown (NULL). */
   private upsert(generationUuid: string, observation: AppliedLaunchObservation, autoModeColumn: boolean): boolean {
+    const statusLineColumn = this.hasStatusLineDecisionColumn();
     return this.db.prepare(`
       INSERT INTO applied_launch_observations (
-        generation_uuid, runtime, axis, observation_state, value, reason, approval_policy, daemon_opt_out, observed_at
+        generation_uuid, runtime, axis, observation_state, value, reason, approval_policy, daemon_opt_out, observed_at${statusLineColumn ? ", status_line_decision_json" : ""}
       )
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')${statusLineColumn ? ", ?" : ""}
        WHERE NOT EXISTS (
          SELECT 1
            FROM applied_launch_observation_invalidations
@@ -95,6 +132,7 @@ export class AppliedLaunchObservationStore {
         reason = excluded.reason,
         approval_policy = excluded.approval_policy,
         daemon_opt_out = excluded.daemon_opt_out,${autoModeColumn ? "\n        claude_auto_mode_json = NULL," : ""}
+        ${statusLineColumn ? "status_line_decision_json = excluded.status_line_decision_json," : ""}
         observed_at = excluded.observed_at
     `).run(
       generationUuid,
@@ -105,8 +143,16 @@ export class AppliedLaunchObservationStore {
       observation.reason ?? null,
       observation.approvalPolicy ?? null,
       observation.daemonOptOut === undefined ? null : observation.daemonOptOut ? 1 : 0,
+      ...(statusLineColumn ? [observation.statusLineDecision ? JSON.stringify(observation.statusLineDecision) : null] : []),
       generationUuid,
     ).changes > 0;
+  }
+
+  private statusLineDecisionColumn: boolean | undefined;
+  private hasStatusLineDecisionColumn(): boolean {
+    this.statusLineDecisionColumn ??= (this.db.prepare("PRAGMA table_info(applied_launch_observations)").all() as { name: string }[])
+      .some(column => column.name === "status_line_decision_json");
+    return this.statusLineDecisionColumn;
   }
 
   private autoModeColumn: boolean | undefined;

@@ -5,7 +5,7 @@
 // puts a credential, a registered URL or an exception's text into a result: a credential can sit in either.
 import { loadHostRegistry, resolveHost, type HostRegistryLoadResult } from "./hosts-registry-reader.js";
 import { resolveBearer } from "./remote-daemon-http.js";
-import { readHostHeaders, redirectNotFollowed } from "./host-headers.js";
+import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "./host-headers.js";
 
 /** How long the check of that machine's terminal route may take before it reads as unavailable. */
 export const REMOTE_TERMINAL_CHECK_TIMEOUT_MS = 5_000;
@@ -87,6 +87,9 @@ export async function remoteTerminalReach(hostId: string, session: string, deps:
       return fail("invalid-entry", `A header in host '${hostId}''s headers file can't be sent as a header value (it holds a control character or a character above U+00FF).`);
     }
     const hasExtra = Object.keys(extra.headers).length > 0;
+    // The same rule as the other requests to a host: a read headers file means no redirect is followed, even when nothing in it is
+    // sent (a reverse host's file with no pass), so a door's redirect is reported rather than read as the terminal route.
+    const redirect = redirectWithHeaders(extra.headers, undefined, !!host.headers_file);
     const socket = new URL(route.href);
     socket.protocol = route.protocol === "https:" ? "wss:" : "ws:";
     // Where the real attempt goes when this check has no usable answer: only a confirmed outcome stops it.
@@ -97,7 +100,7 @@ export async function remoteTerminalReach(hostId: string, session: string, deps:
         headers: { ...(bearer.token ? { Authorization: `Bearer ${bearer.token}` } : {}), ...extra.headers },
         // A redirect would carry the extra headers to the new address: it isn't followed. (The socket's handshake
         // doesn't follow one either.)
-        ...(hasExtra ? { redirect: "manual" as const } : {}),
+        ...(redirect ? { redirect } : {}),
         signal: AbortSignal.timeout(deps.timeoutMs ?? REMOTE_TERMINAL_CHECK_TIMEOUT_MS),
       });
       status = res.status;
@@ -107,7 +110,7 @@ export async function remoteTerminalReach(hostId: string, session: string, deps:
       return fail("unavailable", `Host '${hostId}' didn't answer${timedOut ? " in time" : ""}.`, open);
     }
     if (status === 401 || status === 403) return fail("refused", `Host '${hostId}' rejected the credential this daemon presented for its terminals (HTTP ${status}).`);
-    if (hasExtra && status >= 300 && status < 400) return fail("unavailable", `Host '${hostId}' ${redirectNotFollowed(status)}.`, open);
+    if (redirect === "manual" && status >= 300 && status < 400) return fail("unavailable", `Host '${hostId}' ${redirectNotFollowed(status)}.`, open);
     if (status >= 500) return fail("unavailable", `Host '${hostId}' answered its terminal route with a server error (HTTP ${status}).`, open);
     return { ok: true, ...open };
   } catch {

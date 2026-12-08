@@ -1495,6 +1495,17 @@ Seats launched before this OpenRig version have no recorded running version, so 
 goes ahead. An npm install of Claude Code 2.1.100 or older (run as `node …/cli.js`), and a native install
 under `$XDG_DATA_HOME/claude/versions/`, aren't recognised as Claude: the restart refuses and stops nothing.
 
+**A whole rig's Claude seats:** `rig seat restart --rig <rig> --keep-conversation --wait-for-idle 1800` plans
+each one and changes nothing.
+- **Seats left out.** The seat you run it from is left out; the plan gives its own command. Read every row's verdict
+  with the person.
+- **Running the plan.** Add `--apply <digest> --reason "<why>"` to run exactly that plan, one seat at a time, then
+  follow the run.
+- **Ctrl-C** ends only the following: `--follow <handle>` picks it up again, and `--cancel <handle>` starts no
+  further seat.
+- **Uncertain results.** An `incomplete` or `native_unknown` seat keeps its recovery in the results. Don't apply the
+  plan again to retry it: plan again, and handle that seat on its own.
+
 ### Snapshots and restore
 
 ```bash

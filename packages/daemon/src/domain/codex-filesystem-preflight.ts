@@ -7,6 +7,7 @@ import {
   type CodexFilesystemPermissions,
 } from "./codex-member-permissions.js";
 import { readCodexConfiguration } from "./codex-network-default.js";
+import { codexGuidanceSettings, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 
 export type CodexFilesystemDecision =
   | { ok: true; verified: true }
@@ -213,6 +214,7 @@ export function resolveCodexFilesystemHome(home?: string, normalHome?: string): 
 export async function verifyCodexFilesystemPolicy(request: {
   permissions: CodexFilesystemPermissions; cwd: string; codexHome?: string;
   launchPath?: string; launchWrapper?: readonly string[]; codexConfigProfile?: string;
+  guidance?: CodexGuidanceObservation;
 }): Promise<CodexFilesystemDecision> {
   if (request.launchWrapper?.length) return unknown("launch_wrapper may change the effective home or configuration; the unwrapped reader cannot certify it");
   // app-server does not expose this CLI profile layer on the supported path.
@@ -225,9 +227,14 @@ export async function verifyCodexFilesystemPolicy(request: {
       args: ["-c", `approval_policy=${JSON.stringify(request.permissions.approval)}`,
         ...codexFilesystemOverrides(request.permissions).flatMap(value => ["-c", value]),
         "-c", "features.plugins=false", "-c", "features.apps=false"] });
+    if (request.guidance) request.guidance.configuration = read.ok ? codexGuidanceSettings(read.configRead) : { reason: read.reason };
     if (!read.ok) return unknown(read.reason);
     return decideCodexFilesystemPolicy({ permissions: request.permissions, configRead: read.configRead, requirementsRead: read.requirementsRead });
-  } catch { return unknown("Native Codex configuration reader failed"); }
+  } catch {
+    const reason = "Native Codex configuration reader failed";
+    if (request.guidance) request.guidance.configuration = { reason };
+    return unknown(reason);
+  }
 }
 
 export type CodexFilesystemVerifier = typeof verifyCodexFilesystemPolicy;

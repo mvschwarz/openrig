@@ -21,7 +21,20 @@ delete env.TMUX_PANE;
 // rename "origin:0").
 const exec = async (cmd: string): Promise<string> =>
   (await pexec("sh", ["-c", cmd.startsWith("tmux ") ? `tmux -L ${SOCK} -f /dev/null ${cmd.slice(5)}` : cmd], { env })).stdout;
-const tmux = async (...args: string[]): Promise<string> => (await pexec("tmux", ["-L", SOCK, "-f", "/dev/null", ...args], { env })).stdout.trim();
+// The fixture's own `new-session` can meet a server that a step before it just killed and is still exiting; on a loaded
+// machine tmux then answers "server exited unexpectedly" before any assertion. Only that call, with only that answer, is
+// tried again, briefly; every other call, and everything the code under test runs, runs once.
+const tmux = async (...args: string[]): Promise<string> => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return (await pexec("tmux", ["-L", SOCK, "-f", "/dev/null", ...args], { env })).stdout.trim();
+    } catch (error) {
+      const raced = args[0] === "new-session" && String((error as { stderr?: unknown }).stderr ?? "").includes("server exited unexpectedly");
+      if (!raced || attempt === 5) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+    }
+  }
+};
 const available = (() => { try { execFileSync("sh", ["-c", "command -v tmux"], { stdio: "ignore" }); return true; } catch { return false; } })();
 
 /** Sessions "origin" and "survivor" naming the same window: origin's window is linked into survivor, and survivor's

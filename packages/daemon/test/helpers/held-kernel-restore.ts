@@ -7,6 +7,7 @@ import { Reconciler } from "../../src/domain/reconciler.js";
 import { bootKernelIfNeeded } from "../../src/domain/kernel-boot.js";
 import { restoreExistingRigUnattended } from "../../src/domain/existing-rig-restore.js";
 import type { TmuxAdapter } from "../../src/adapters/tmux.js";
+import type { RuntimeAdapter } from "../../src/domain/runtime-adapter.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../../src/domain/seat-delivery-guard.js";
 import { migrate } from "../../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../src/db/all-migrations.js";
@@ -15,12 +16,8 @@ export const name = "operator-agent@kernel";
 export const token = "00000000-0000-4000-8000-000000001078";
 export const corrected = "00000000-0000-4000-8000-000000001079";
 
-/** A lost kernel whose automatic restore is held: before tmux creates the session (`at: "create"`),
- *  or once the new session row exists and the runtime is launching (`at: "launch"`). */
-export async function heldRestore(opts: { at: "create" | "launch"; launchFails?: boolean; sibling?: boolean; nonInterruptive?: boolean; automaticReject?: boolean }) {
-  const db = createFullTestDb();
-  // Including the seat delivery guard's tables, which the full test database leaves out.
-  migrate(db, ALL_MIGRATIONS);
+export function kernelRuntimeFixture(opts?: { at: "create" | "launch"; heldSeat?: string; launchFails?: boolean | string }) {
+  const heldSeat = opts?.heldSeat ?? name;
   const live = new Set([name]);
   let entered!: () => void, release!: () => void;
   const atGate = new Promise<void>(r => { entered = r; });
@@ -35,8 +32,8 @@ export async function heldRestore(opts: { at: "create" | "launch"; launchFails?:
     getPaneCommand: vi.fn(async () => "sh"),
     capturePaneContent: vi.fn(async () => "Claude Code\n❯ accept edits on"),
     createSession: vi.fn(async (n: string) => {
-      if (opts.at === "create" && n === name) { entered(); await gate; }
-      if (opts.launchFails) return { ok: false, error: "fixture launch refused" };
+      if (opts?.at === "create" && n === heldSeat) { entered(); await gate; }
+      if (opts?.launchFails === true || opts?.launchFails === n) return { ok: false, error: "fixture launch refused" };
       live.add(n);
       return { ok: true };
     }),
@@ -46,8 +43,6 @@ export async function heldRestore(opts: { at: "create" | "launch"; launchFails?:
     sendText: vi.fn(async () => ({ ok: true })),
     sendKeys: vi.fn(async () => ({ ok: true })),
   } as unknown as TmuxAdapter;
-  // The production seat leases: a restore holds every seat's, and rebinds them as it launches.
-  (tmux as { deliveryGuard?: SeatDeliveryGuard }).deliveryGuard = new SeatDeliveryGuard(db, (target) => resolveGuardTarget(db, target));
   let launchedToken = token;
   const listProcesses = async () => [
     { pid: 100, ppid: 1, pgid: 100, tpgid: 101, executableName: "bash", command: "-bash", startedAt: "fixture-start" },
@@ -55,16 +50,28 @@ export async function heldRestore(opts: { at: "create" | "launch"; launchFails?:
   ];
   const adapter = {
     runtime: "claude-code",
-    project: async () => ({ applied: [], skipped: [], failed: [] }),
-    deliverStartup: async () => ({ delivered: [], skipped: [], failed: [] }),
+    listInstalled: async () => [],
+    project: async () => ({ projected: [], skipped: [], failed: [] }),
+    deliverStartup: async () => ({ delivered: 0, failed: [] }),
     launchHarness: vi.fn(async (_binding, input) => {
-      if (opts.at === "launch" && _binding.tmuxSession === name) { entered(); await gate; }
+      if (opts?.at === "launch" && _binding.tmuxSession === heldSeat) { entered(); await gate; }
       launchedToken = input.resumeToken ?? token;
       return { ok: true, resumeType: "claude_id", resumeToken: launchedToken };
     }),
     checkReady: async () => ({ ready: true }),
-  };
-  const setup = createTestApp(db, { tmux, listProcesses, adapters: { "claude-code": adapter } as never });
+  } satisfies RuntimeAdapter;
+  return { tmux, listProcesses, adapter, live, atGate, entered, gate, release };
+}
+
+/** A lost kernel whose automatic restore is held before tmux creates a session, or during runtime launch. */
+export async function heldRestore(opts: NonNullable<Parameters<typeof kernelRuntimeFixture>[0]> & { sibling?: boolean; nonInterruptive?: boolean; automaticReject?: boolean }) {
+  const db = createFullTestDb();
+  // Including the seat delivery guard's tables, which the full test database leaves out.
+  migrate(db, ALL_MIGRATIONS);
+  const { tmux, listProcesses, adapter, live, atGate, entered, gate, release } = kernelRuntimeFixture(opts);
+  // The production seat leases: a restore holds every seat's, and rebinds them as it launches.
+  (tmux as { deliveryGuard?: SeatDeliveryGuard }).deliveryGuard = new SeatDeliveryGuard(db, (target) => resolveGuardTarget(db, target));
+  const setup = createTestApp(db, { tmux, listProcesses, adapters: { "claude-code": adapter } });
   const { rigRepo, sessionRegistry, snapshotRepo, snapshotCapture, restoreOrchestrator, eventBus, app } = setup;
   let restoresCompleted = 0;
   eventBus.subscribe(event => { if (event.type === "restore.completed") restoresCompleted++; });
@@ -101,7 +108,7 @@ export async function heldRestore(opts: { at: "create" | "launch"; launchFails?:
   const tracker = await bootKernelIfNeeded({ rigRepo, sessionRegistry, eventBus, bootstrapOrchestrator: setup.bootstrapOrchestrator, detachedAtStart,
     specsDir: "/tmp", cwdOverride: "/tmp", degradedTimeoutMs: 0, probeRuntimes: async () => ({ claudeCode: "ok", codex: "ok" }), log: () => {},
     restoreLostKernel: rigId => automatic = restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator,
-      runtimeAdapters: { "claude-code": adapter } as never, tmuxAdapter: tmux }, rigId, () => true),
+      runtimeAdapters: { "claude-code": adapter }, tmuxAdapter: tmux }, rigId, () => true),
   });
   expect(tracker.getStatus().kernelState).toBe("booting");
   await atGate;

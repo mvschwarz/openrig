@@ -19,6 +19,86 @@ export const CODEX_CORE_MARKETPLACE = "openrig";
 export const CODEX_CORE_PLUGIN = "openrig-core";
 export const CODEX_CORE_PLUGIN_KEY = `${CODEX_CORE_PLUGIN}@${CODEX_CORE_MARKETPLACE}`;
 
+// The optional conversation plugin a person adds to their own Codex conversation (the rigs skill's offer). It brings the
+// team's questions and results into THAT conversation; a managed seat has its own delivery through openrig-core, and the
+// plugin's hooks do nothing in a seat. Loaded there, its hook review stops the seat at startup. So a managed launch
+// leaves it out of its own Codex process with a launch override, never a config edit. Codex 0.151.0 and later read
+// plugin enablement from the merged config, where `-c` outranks the user config, and the startup hook review lists only
+// enabled plugins' hooks; an older Codex accepts the override and ignores it. Codex splits override keys on every dot,
+// even inside quotes, so the id (which has none) stays unquoted, and `.enabled` stays: `plugins.<id>=false` would replace
+// the plugin's table.
+export const CODEX_CONVERSATION_PLUGIN_KEY = "openrig@openrig-app";
+export const CODEX_CONVERSATION_PLUGIN_OFF = `plugins.${CODEX_CONVERSATION_PLUGIN_KEY}.enabled=false`;
+
+/** A config file Codex loads for a seat. `managed`: Codex's legacy managed config, which outranks launch flags. */
+export type CodexVisibleLayer = CodexConfigLayerRead & { managed?: boolean };
+
+/** Whether a `plugins` table at any depth (the top level, or a legacy `[profiles.<name>]`) names the conversation plugin. */
+function namesConversationPlugin(value: unknown): boolean {
+  if (!isTable(value)) return false;
+  return Object.entries(value).some(([key, item]) =>
+    (key === "plugins" && isTable(item) && item[CODEX_CONVERSATION_PLUGIN_KEY] !== undefined) || namesConversationPlugin(item));
+}
+
+const MAY_STOP = `the seat may stop at Codex's "Hooks need review" for that plugin's two hooks. The choice there is yours: `
+  + `"Continue without trusting" keeps the seat working, and the team's delivery doesn't use those hooks.`;
+
+/**
+ * What a managed launch does about the person's conversation plugin, from the config files Codex loads for the seat
+ * (lowest precedence first) and the seat's Codex version. `off`: pass `CODEX_CONVERSATION_PLUGIN_OFF`, only when a file
+ * OpenRig read names the plugin, since naming one the person never added could lead Codex to copy it into its cache.
+ * `notes`: what the launch can't establish (deliver and report; nothing is refused): an unread file that could enable the
+ * plugin where the flag doesn't reach, Codex's managed config enabling it above launch flags, and an unknown or older
+ * Codex version. Nothing is said when the plugin is plainly absent, or named and left out on a Codex that honours it.
+ */
+export function codexConversationPluginPlan(layers: CodexVisibleLayer[], version: { value?: string; error?: string }):
+  { off: boolean; notes: string[] } {
+  const unread: Array<{ path: string; managed: boolean; reason: string }> = [];
+  let named = false;
+  let managedOn: string | undefined;
+  for (const layer of layers) {
+    if (layer.state === "absent") continue;
+    if (layer.state === "unreadable") { unread.push({ path: layer.path, managed: !!layer.managed, reason: layer.reason }); continue; }
+    let doc: unknown;
+    try { doc = parseToml(layer.content); }
+    catch (error) { unread.push({ path: layer.path, managed: !!layer.managed, reason: (error as Error).message.split("\n")[0]! }); continue; }
+    if (!namesConversationPlugin(doc)) continue;
+    named = true;
+    const plugins = isTable(doc) ? doc["plugins"] : undefined;
+    const entry = isTable(plugins) ? plugins[CODEX_CONVERSATION_PLUGIN_KEY] : undefined;
+    if (layer.managed && isTable(entry) && entry["enabled"] === true) managedOn = layer.path;
+  }
+  const notes: string[] = [];
+  // With the flag passed, only a managed file outranks it; without it, any unread file could be the one that enables it.
+  const relevant = unread.filter((file) => !named || file.managed);
+  if (relevant.length > 0) {
+    notes.push(`OpenRig couldn't read ${relevant.map((file) => `${file.path} (${file.reason})`).join(", ")}, so it can't tell whether `
+      + `that file enables your conversation plugin ${CODEX_CONVERSATION_PLUGIN_KEY} for this seat. If it does, ${MAY_STOP}`);
+  }
+  if (!named) return { off: false, notes };
+  if (managedOn) {
+    notes.push(`Codex's managed config ${managedOn} enables your conversation plugin ${CODEX_CONVERSATION_PLUGIN_KEY}, and it outranks `
+      + `launch flags, so this seat still loads it: ${MAY_STOP}`);
+  }
+  const match = version.value ? /^(\d+)\.(\d+)/.exec(version.value.trim()) : null;
+  if (!match) {
+    notes.push(`OpenRig couldn't read this seat's Codex version${version.error ? ` (${version.error})` : version.value ? ` ("${version.value.trim()}")` : ""}, `
+      + `so it can't tell whether that Codex honours the launch flag that leaves your conversation plugin ${CODEX_CONVERSATION_PLUGIN_KEY} out `
+      + `(Codex 0.151.0 or later does). On an older Codex, ${MAY_STOP}`);
+  } else if (!codexHonoursPluginOverride(version.value!)) {
+    notes.push(`Codex ${version.value!.trim()} can't leave your conversation plugin ${CODEX_CONVERSATION_PLUGIN_KEY} out of this seat `
+      + `(that needs Codex 0.151.0 or later), so ${MAY_STOP}`);
+  }
+  return { off: true, notes };
+}
+
+/** Codex 0.151.0 or later, where a `-c plugins.<id>.enabled` override reaches plugin loading. */
+export function codexHonoursPluginOverride(version: string): boolean {
+  const match = /^(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return false;
+  return parseInt(match[1]!, 10) > 0 || parseInt(match[2]!, 10) >= 151;
+}
+
 /** The config files Codex reads at fixed paths, lowest precedence first, as `{ name, path }`. */
 export function codexReadableConfigLayers(codexHome: string, systemDir = "/etc/codex"): Array<{ name: string; path: string }> {
   return [

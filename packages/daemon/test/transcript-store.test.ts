@@ -415,6 +415,7 @@ describe("TranscriptStore", () => {
         [
           "Claude Code v2.1.101",
           "Opus 4.6 (Claude Max)",
+          "Opus 5.5 with high effort · Claude Max",
           "╭───────────────────────────────────────╮",
           "│ >_ OpenAI Codex (v0.120.0)            │",
           "│                                       │",
@@ -433,6 +434,7 @@ describe("TranscriptStore", () => {
       // Branded headers removed
       expect(result).not.toContain("Claude Code v2.1.101");
       expect(result).not.toContain("Opus 4.6");
+      expect(result).not.toContain("Opus 5.5");
       expect(result).not.toContain("OpenAI Codex");
       // Box-wrapped inner lines removed (model/directory/blank rows inside │...│)
       expect(result).not.toContain("model:");
@@ -448,6 +450,9 @@ describe("TranscriptStore", () => {
       writeFileSync(
         filePath,
         [
+          "Claude Code v2.1.101 reproduced it.",
+          "Opus 4.6 was used for this run.",
+          "Codex now reads v1.2 files.",
           "I was running Claude Code v2.1.101 when the bug appeared.",
           "The Opus 4.6 model performed well on the benchmark.",
           "We tested against OpenAI Codex (v0.120.0) for comparison.",
@@ -456,6 +461,9 @@ describe("TranscriptStore", () => {
 
       const result = store.readTail("my-rig", "dev@my-rig", 20);
 
+      expect(result).toContain("Claude Code v2.1.101 reproduced it.");
+      expect(result).toContain("Opus 4.6 was used for this run.");
+      expect(result).toContain("Codex now reads v1.2 files.");
       expect(result).toContain("I was running Claude Code v2.1.101 when the bug appeared.");
       expect(result).toContain("The Opus 4.6 model performed well on the benchmark.");
       expect(result).toContain("We tested against OpenAI Codex (v0.120.0) for comparison.");

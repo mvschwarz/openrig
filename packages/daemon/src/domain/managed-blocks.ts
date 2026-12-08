@@ -24,6 +24,22 @@ export interface ManagedBlockMergeFsOps {
   mkdirp?(path: string): void;
 }
 
+/** Track the last complete guidance file a single batch actually wrote, including cleanup of duplicate blocks.
+ * A failed write or a block delivered only as launch instructions does not change the observed size. */
+export function trackGuidanceWrites(fs: ManagedBlockMergeFsOps) {
+  let written: string | undefined;
+  const files: ManagedBlockMergeFsOps = {
+    exists: path => fs.exists(path),
+    readFile: path => fs.readFile(path),
+    mkdirp: path => fs.mkdirp?.(path),
+    writeFile: (path, content) => {
+      fs.writeFile(path, content);
+      written = content;
+    },
+  };
+  return { files, get bytes(): number | undefined { return written === undefined ? undefined : Buffer.byteLength(written, "utf8"); } };
+}
+
 export interface ManagedBlockCleanupFsOps extends ManagedBlockMergeFsOps {
   deleteFile(path: string): void;
 }

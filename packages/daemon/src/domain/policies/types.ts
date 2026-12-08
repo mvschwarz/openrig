@@ -6,6 +6,8 @@
 // records meaningful outcomes via watchdog-history-log, and emits
 // the corresponding RigEvent.
 
+import type { CompactionCondition } from "../compaction-observations.js";
+
 export interface PolicyJob {
   jobId: string;
   policy: string;
@@ -32,6 +34,12 @@ export interface PolicyJob {
   thresholdTokens: number | null;
   /** Issue #1180 — per-watchdog percent-of-seat-window threshold; null = not percent-gated. */
   thresholdPercent: number | null;
+  /** Issue #4219 — fire when the current occupant's own-compaction count reaches this; null = not count-gated. */
+  thresholdCompactions: number | null;
+  /** Issue #4219 — fire when the latest own compaction's tokens after reach this; null = not floor-gated. */
+  thresholdFloorTokens: number | null;
+  /** Issue #4219 — the seat's compaction reading for a count or floor job (its freshness is in the reading); null otherwise or when unavailable. */
+  compactionCondition: CompactionCondition | null;
   /**
    * Issue #1180 — the target seat's latest context-usage sample under its live
    * occupant generation (tokens estimated from the seat's own reported window).

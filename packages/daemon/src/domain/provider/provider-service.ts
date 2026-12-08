@@ -8,6 +8,7 @@ import type { UsageRefreshResult } from "./usage-windows.js";
 import type { CodexRestartInPlaceResult } from "../seat-lifecycle-service.js";
 import type { PeerReport } from "../seat-restart-in-place.js";
 import type { ClaudeSeatTokenRef } from "../claude-seat-token.js";
+import type { ClaudeTokenStepSessionRead } from "../seat-launch-environment.js";
 import type { CredentialPrecedence } from "../claude-credential-precedence.js";
 import type { LaunchEffortSelection } from "../seat-effort.js";
 import type { AssignmentPlan } from "./assignment-plan.js";
@@ -123,6 +124,11 @@ export interface ClaudeSeatRelaunch {
   /** The running Claude's `--effort` (null: launched without one) beside the effort its relaunch would launch with, and
    *  whether that one is the seat's own explicit choice (`rig seat set-effort`). null when the running process can't be read. */
   effortChange?(nodeId: string, pane: string): Promise<{ running: string | null; relaunch: string | null; relaunchIsSeatChoice: boolean } | null>;
+  /** What one read of this running seat's tmux session found, before anything is touched, when it would leave a relaunch's
+   *  token step out: no OpenRig identity, or another seat's. An observation at that read; the relaunch's launch checks again.
+   *  Null when the session names the seat, and without a read when the relaunch takes the managed launch (its binding carries
+   *  a Claude permission mode), which stages the step from the seat's binding; `unchecked` when it can't be read now. */
+  tokenStepProblem?(seat: string, nodeId: string): Promise<ClaudeTokenStepSessionRead>;
   /** Relaunch only this seat from that snapshot in its own pane: its process ends in place, the pane and its scrollback stay,
    *  and restore resumes the conversation there. `effect: "none"` when it was refused before anything stopped. `effort`:
    *  launch with it in place of the seat's saved effort (the running process's own, kept by a switch), unless the seat
@@ -148,7 +154,9 @@ export interface SeatSwitchReport {
   credentialKind?: "api-key";
   /** Claude: the conversation the relaunch resumes. */
   conversation?: string | null;
-  /** Whether the seat's login source is now `account`. */
+  /** Codex: whether the home's active login is now `account`. Claude: whether the seat's saved token reference is now
+   *  `account`, the selection its launches use from now on. It isn't evidence the running Claude uses it: a relaunch's token
+   *  step can fall back, and `tokenApplied` says what that relaunch's step did. */
   loginChanged: boolean;
   /** Codex: the outgoing login, saved in the same home first under a name of its own; null when the home had no active login. */
   savedBefore?: string | null;

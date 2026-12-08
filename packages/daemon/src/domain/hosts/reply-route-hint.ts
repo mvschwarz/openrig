@@ -1,7 +1,9 @@
 // A message from another machine carries a reply line its sending machine rendered (pane-envelope.ts wrapPaneEnvelope,
 // or the CLI's byte-identical wrapSendBody) without knowing this machine's routes. When this machine knows it has no
 // route for the command that line shows, the receiving route replaces only that line with one that says so and names
-// the existing setup that adds the route. Everything else is delivered exactly as sent, and an unknown route keeps
+// the existing setup that adds the route. When the sending machine says it shows the sender this conversation (Talk's
+// readsBack), the line says to answer here instead, with the route as a note, and so it does when a queue create would only
+// be staged for a pull the other machine may never make. Everything else is delivered exactly as sent, and an unknown route keeps
 // the original line: no network call, no credential read, no reachability claim.
 
 import { wrapPaneEnvelope } from "../../lib/pane-envelope.js";
@@ -28,6 +30,18 @@ function commandReplyLines(sender: string): Array<{ line: string; command: Reply
   return out;
 }
 
+/** The line for a message whose sending machine shows the sender this seat's conversation (Talk, `readsBack`): an answer
+ *  here reaches them, so it says to answer here; the missing or staged-only route comes after, as a note. It names no
+ *  setup: a machine that dials home has no address here for `rig host add` to use, and can't pull a staged row. */
+function answerHereLine(command: ReplyCommand, sender: string, host: string, route: "none" | "staged"): string {
+  const lead = `↩ Answer here, in this conversation: the machine this came from (${host}) shows it to ${sender}.`;
+  if (route === "staged") {
+    return `${lead} A queue create to ${sender} from here is only staged, for ${host} to pull, and reaches them only if it does; a route isn't needed to answer.`;
+  }
+  const unsent = command === "queue-create" ? `a queue create to ${sender}` : `rig send to ${sender}`;
+  return `${lead} This machine has no reply route to ${host}, so ${unsent} can't be sent from here; a route isn't needed to answer.`;
+}
+
 function noRouteLine(command: ReplyCommand, sender: string, host: string): string {
   return command === "queue-create"
     ? `↩ No reply route from this machine yet: no http entry or pull receiver here resolves ${host}, so a queue create to ${sender} can't be sent from here. To add one: rig host add --id <alias> --transport http --url <that machine's daemon URL>, then rig host doctor <alias> to learn its id (or set hostId: ${host} on the entry in hosts.yaml).`
@@ -42,6 +56,9 @@ export interface ReplyRouteHintInput {
   /** The transport-derived sender (the X-OpenRig-Session header), never a body claim. */
   sender: string | null | undefined;
   fromAnotherHost: boolean | undefined;
+  /** The sending machine says its client shows the sender this seat's conversation (Talk). Only then does a missing or
+   *  staged-only route become "answer here"; a sender address alone never promises that anyone reads this conversation. */
+  readsBack?: boolean;
   /** This machine's self-id; null before boot reconciles it, which leaves every hint unchanged. */
   selfHostId: string | null;
   loadRegistry: () => HostRegistryLoadResult;
@@ -68,6 +85,12 @@ export function correctReplyRouteHint(input: ReplyRouteHintInput): string {
   } catch {
     route = "unknown";
   }
+  // A queue create staged for a pull reaches the other machine only if it pulls, which isn't known here (a machine that
+  // dials home can't), so a Talk message says to answer here. Without readsBack the staged line stays as sent.
+  if (route === "staged" && input.readsBack === true) {
+    return text.slice(0, text.length - match.line.length) + answerHereLine(match.command, sender, host, "staged");
+  }
   if (route !== "none") return text;
-  return text.slice(0, text.length - match.line.length) + noRouteLine(match.command, sender, host);
+  const line = input.readsBack === true ? answerHereLine(match.command, sender, host, "none") : noRouteLine(match.command, sender, host);
+  return text.slice(0, text.length - match.line.length) + line;
 }

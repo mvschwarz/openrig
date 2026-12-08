@@ -40,7 +40,8 @@ export async function snapshotRigIds(
     if (kept.status !== 200) {
       return { ids, known: true, unreadable: `retained history under id "${handle}" could not be read (HTTP ${kept.status})` };
     }
-    if (Array.isArray(kept.data) && kept.data.length > 0) return { ids: [handle], known: true };
+    if (!Array.isArray(kept.data)) return { ids, known: true, unreadable: `retained history under id "${handle}" could not be read (expected a snapshot list)` };
+    if (kept.data.length > 0) return { ids: [handle], known: true };
     return { ids, known: true };
   }
   return { ids: [handle], known: false };

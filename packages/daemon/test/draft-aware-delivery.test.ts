@@ -509,7 +509,7 @@ describe("current draft-aware delivery through the real transport", () => {
     return snapshot;
   });
 
-  it.each(["/rc failed", "/rc reconnecting", "/rc connecting…", "/rc active"])("submits one owned paste above Claude's %j indicator", async indicator => {
+  it.each(["/rc failed", "/rc reconnecting", "/rc connecting…", "/rc active", "control this session from your phone · /remote-control"])("submits one owned paste above Claude's %j indicator", async indicator => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     const text = "first line\nsecond line\nlast line";
     underRemoteControl(f, text, indicator);
@@ -520,7 +520,7 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(f.writes.filter(write => write.startsWith("keys:"))).toHaveLength(1);
   });
 
-  it.each(["/rc failed · Enter to view", "/rc disconnected", "\x1b[7m/rc failed\x1b[27m"])("holds a send under %j with no paste and no Enter", async indicator => {
+  it.each(["/rc failed · Enter to view", "/rc disconnected", "\x1b[7m/rc failed\x1b[27m", "control this session from your phone · /remote-…"])("holds a send under %j with no paste and no Enter", async indicator => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     const text = "first line\nsecond line\nlast line";
     underRemoteControl(f, text, indicator);

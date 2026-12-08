@@ -1225,6 +1225,8 @@ function buildInventoryItem(
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
   const entry: NodeInventoryEntry = {
     nodeId: row.node_id,
+    ...(row.runtime === "claude-code" && recordedLaunch?.statusLineDecision
+      ? { statusLineDecision: recordedLaunch.statusLineDecision } : {}),
     rigId: row.rig_id,
     rigName: row.rig_name,
     logicalId: row.logical_id,

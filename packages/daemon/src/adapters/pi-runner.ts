@@ -3140,7 +3140,9 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   });
   if (runtime === "pi" && args.accountHome && fs.lstatSync(nodePath.join(paths.agentDir, "auth.json"), { throwIfNoEntry: false })?.isSymbolicLink()) {
     // Only selected accounts load the Node compatibility shim; unrelated launches are unchanged.
-    childEnv.NODE_OPTIONS = `--require=${JSON.stringify(nodePath.resolve(import.meta.dirname, "../../assets/pi-account-lock.cjs"))}`;
+    const preload = `--require=${JSON.stringify(nodePath.resolve(import.meta.dirname, "../../assets/pi-account-lock.cjs"))}`;
+    const existing = childEnv.NODE_OPTIONS?.trim();
+    childEnv.NODE_OPTIONS = existing ? `${existing} ${preload}` : preload;
   }
   const childArgs = buildPiChildArgs({
     sessionsDir: paths.sessionsDir,

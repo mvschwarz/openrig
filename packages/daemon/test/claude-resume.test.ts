@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import type { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
@@ -479,7 +480,8 @@ describe("ClaudeResumeAdapter", () => {
         const adapter = new ClaudeResumeAdapter(mockTmux({ getPaneCommand: async () => command, capturePaneContent: async () => content,
           getPanePid: async () => 4321 }), { pollMs: 0, maxWaitMs: 0, listProcesses });
         const result = await adapter.resume("worker", "claude_id", "retained-history", "/repo");
-        expect(result).toEqual({ ok: false, code: "attention_required", message, evidence: "  ⎿  Not logged in · Please run /login" });
+        expect(result).toEqual({ ok: false, code: "attention_required", message, evidence: "  ⎿  Not logged in · Please run /login",
+          appliedLaunch: { ...observeClaudePermission("--permission-mode acceptEdits"), claudeAutoMode: null } });
         expect(JSON.stringify(result)).not.toContain("hello");
       });
     });

@@ -415,7 +415,7 @@ describe("a fresh launch with a limit counts only once its scope is seen to star
     const result = await h.adapter.createSession("impl-a@demo", "/work", A);
     expect(result).toMatchObject({ ok: false, code: "process_limits_unverified", retryable: false,
       processLimits: { possiblyRunning: true, commandStarted: "unknown" } });
-    expect((result as { message: string }).message).toContain("kill-session -t '=impl-a@demo'");
+    expect((result as { message: string }).message).toContain("kill-session -t '=impl-a@demo:'");
     expect(h.tmuxCalls("kill-session")).toEqual([]);
     // a recovery never stops for the limit: the same window stays the plain session_unconfirmed
     const recovery = makeAdapter({ limits: { "node-a": 256 }, printed: "" });
@@ -450,9 +450,18 @@ describe("a fresh launch with a limit counts only once its scope is seen to star
     const message = (result as { message: string }).message;
     expect(message).toContain("whether its terminal is running is unknown");
     expect(message).toContain(`Its session "impl-a@demo" ($3) may still be running: it could not be removed (lost server: timed out)`);
-    expect(message).toContain("kill-session -t '=impl-a@demo'");
+    expect(message).toContain("kill-session -t '=impl-a@demo:'");
     expect(message).not.toContain("retry the launch");
     expect(message).not.toContain("Command failed");
+  });
+
+  it("prints the stop for an id-shaped session name by name (=%1:), never as the pane tmux would read %1 as", async () => {
+    const h = makeAdapter({ limits: { "node-a": 256 }, killError: "Command failed: tmux if-shell -F -t $3\nlost server: timed out" });
+    seen(h, true, "pending\n");
+    const message = ((await h.adapter.createSession("%1", "/work", A)) as { message: string }).message;
+    expect(message).toContain("attach -t '=%1:'");
+    expect(message).toContain("kill-session -t '=%1:'");
+    expect(message).not.toContain("kill-session -t '%1'");
   });
 
   it("a refused fresh launch whose new-session printed no identity removes nothing (never by name) and says so", async () => {

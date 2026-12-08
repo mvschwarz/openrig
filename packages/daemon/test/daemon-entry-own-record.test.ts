@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:net";
+import { createServer, type AddressInfo, type Server } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -152,11 +152,12 @@ describe("the daemon run as the entry (#4101)", () => {
   }, 120_000);
 
   it("on a guest activity port another process holds, it exits 69 the same way, before it opens its database", async () => {
-    const port = await findFreePort();
-    const guestPort = await findFreePort();
+    // The holder takes an OS-assigned port and keeps it, so the daemon port found after it can't be the same one (#4629).
     const holder = createServer();
     servers.push(holder);
-    await new Promise<void>((done) => holder.listen({ host: "127.0.0.1", port: guestPort }, () => done()));
+    await new Promise<void>((done) => holder.listen({ host: "127.0.0.1", port: 0 }, () => done()));
+    const guestPort = (holder.address() as AddressInfo).port;
+    const port = await findFreePort();
     const entry = runEntry(port, { OPENRIG_GUEST_ACTIVITY_PORT: String(guestPort) });
     const { code } = await entry.exited;
     expect(code, entry.output()).toBe(69);

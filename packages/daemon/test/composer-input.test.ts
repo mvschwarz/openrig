@@ -98,7 +98,7 @@ describe("cursor-bound composer input", () => {
       cursor: { x: 2 + rows.at(-1)!.length, y: lead + rows.length, width: 80, height: 24 }, inMode: false };
     };
 
-    it.each(["/rc failed", "/rc connecting…", "/rc active", "/rc reconnecting", "/rc"])("reads an empty prompt and a draft above %j", indicator => {
+    it.each(["/rc failed", "/rc connecting…", "/rc active", "/rc reconnecting", "/rc", "control this session from your phone · /remote-control"])("reads an empty prompt and a draft above %j", indicator => {
       expect(inspectComposerInput(remoteControl("", indicator), "claude-code")).toMatchObject({ state: "empty", frame: JSON.stringify(["❯", 2, 80, "claude-composer"]) });
       expect(inspectComposerInput(remoteControl("preserve this draft", indicator), "claude-code")).toMatchObject({ state: "text", rows: ["preserve this draft"], cursorAtEnd: true });
     });
@@ -108,12 +108,13 @@ describe("cursor-bound composer input", () => {
       expect(inspectComposerInput(remoteControl(body), "claude-code")).toMatchObject({ state: "text", rows: body.split("\n") });
     });
 
-    it.each(["/rc failed · Enter to view", "/rc failed now", "rc failed", "/rc Failed", "/rc  failed", "/rcfailed", "/rc connecting...", "/rc disconnected", "/rc failed…"])(
+    it.each(["/rc failed · Enter to view", "/rc failed now", "rc failed", "/rc Failed", "/rc  failed", "/rcfailed", "/rc connecting...", "/rc disconnected", "/rc failed…",
+      "control this session from your phone · /remote-…", "control this session from your phone", "control this session from your phone · /remote-control now"])(
       "keeps a near miss %j unknown", indicator => {
         expect(inspectComposerInput(remoteControl("", indicator), "claude-code")).toMatchObject({ state: "unknown", unknownReason: "unrecognized_composer" });
       });
 
-    it.each(["/rc failed", "/rc"])("keeps %j drawn selected (inverse) unknown: Enter there opens its panel", indicator => {
+    it.each(["/rc failed", "/rc", "control this session from your phone · /remote-control"])("keeps %j drawn selected (inverse) unknown: Enter there opens its panel", indicator => {
       for (const body of ["", "preserve this draft"]) {
         expect(inspectComposerInput(remoteControl(body, indicator, `\x1b[7m${indicator}\x1b[27m`), "claude-code")).toMatchObject({ state: "unknown", unknownReason: "unrecognized_composer" });
       }

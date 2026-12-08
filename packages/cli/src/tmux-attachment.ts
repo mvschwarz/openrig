@@ -22,6 +22,13 @@ export function readTmuxAttachCommand(value: unknown): string[] {
   return [...value] as string[];
 }
 
+/** An exact tmux target for a session name: `=name:`, as the daemon's exactTarget writes it. The `=` stops a prefix
+ *  match; the final `:` stops tmux splitting the name at a `.` (tmux 3.7a and later keep one in a session name), so
+ *  `=a.b` would look up session `a`. A name with a `:` can't be written as a target at all; only its `$N` id reaches it. */
+export function exactSessionTarget(session: string): string {
+  return `=${session}:`;
+}
+
 /** The daemon supplies server options as data; clients never parse a shell command. */
 export function readTmuxServerArgs(value: unknown): string[] {
   if (value === undefined) return []; // Compatibility with a daemon predating server metadata.
@@ -107,7 +114,7 @@ export function attachTmux(target: TmuxAttachment): Promise<number> {
     }
     const argv = process.platform === "win32" && bindNativeSessionName(target.session).marker
       ? windowsTileAttachArgv(command[0]!, [...command.slice(1), ...server], target.session, target.readOnly ?? false, 30, true)
-      : [...command, ...server, "attach-session", ...(target.readOnly ? ["-r"] : []), "-t", `=${target.session}`];
+      : [...command, ...server, "attach-session", ...(target.readOnly ? ["-r"] : []), "-t", exactSessionTarget(target.session)];
     const start = process.platform === "win32" ? { file: argv[0]!, args: argv.slice(1) } : tmuxServerStartCommand(argv[0]!, argv.slice(1));
     const child = spawn(start.file, start.args,
       { stdio: "inherit", env, windowsHide: true });

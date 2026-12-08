@@ -120,7 +120,8 @@ describe("pairing over an attempt connection", () => {
     // The machine: where home is, no secret; and it's dialing.
     expect(JSON.parse(readFileSync(join(machineDir, "dial-home.json"), "utf8"))).toMatchObject({ homeUrl: `http://127.0.0.1:${homePort}`, hostId: "mini" });
     expect(readFileSync(join(machineDir, "dial-home.json"), "utf8")).not.toContain(MACHINE_TOKEN);
-    await until(() => hub.isConnected("mini"));
+    // The home registers the socket before this daemon handles its own open event, so wait for both sides, not only the home's.
+    await until(() => hub.isConnected("mini") && d.status().state === "connected");
     expect(d.status()).toMatchObject({ state: "connected", hostId: "mini", lastLink: { outcome: "approved" } });
     d.stop();
     await until(() => !hub.isConnected("mini"));
@@ -129,7 +130,7 @@ describe("pairing over an attempt connection", () => {
   it("a fresh daemon start reads dial-home.json and dials again with no attempt (the link survives restarts)", async () => {
     const d = dialer();
     d.start();
-    await until(() => hub.isConnected("mini"));
+    await until(() => hub.isConnected("mini") && d.status().state === "connected");
     expect(d.status()).toMatchObject({ state: "connected" });
     d.stop();
     await until(() => !hub.isConnected("mini"));

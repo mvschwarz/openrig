@@ -23,13 +23,13 @@ import { closeSync } from "node:fs";
 
 import { Command } from "commander";
 import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect, isIP, type Socket } from "node:net";
 import { execFile } from "node:child_process";
 import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigUrl } from "../openrig-compat.js";
-import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
-import { headersFileOpenToOthers, redirectNotFollowed } from "@openrig/daemon/host-headers";
+import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, undoPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
+import { headersFileOpenToOthers, readHostHeaders, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
 import { DaemonClient, RemoteOutcomeUnconfirmedError, homeDaemonUrl, operatorAuthHeaders, unconfirmedAnswer } from "../client.js";
@@ -79,7 +79,7 @@ export interface DoctorDeps {
   /** OPR.0.4.6.MH1 FR-6: bounded JSON POST for the pair handshake.
    *  Optional so existing DoctorDeps fixtures keep compiling; the pair
    *  verb falls back to plain fetch when absent. */
-  httpPost?: (url: string, body: unknown) => Promise<{ status: number; body: string }>;
+  httpPost?: (url: string, body: unknown, headers?: Record<string, string>, redirect?: "manual") => Promise<{ status: number; body: string }>;
   /** TCP connect probe: "open" (connected) | "closed" (refused/filtered/timeout) | "unknown" (probe itself failed). */
   tcpProbe: (target: string, port: number, timeoutMs: number) => Promise<"open" | "closed" | "unknown">;
   /** Slice 14 Source-1: record an observed `/healthz` selfHostId for a registry alias in the learned
@@ -215,11 +215,12 @@ function defaultDoctorDeps(): DoctorDeps {
       }
       return { status: res.status, body };
     },
-    httpPost: async (url, body) => {
+    httpPost: async (url, body, headers, redirect) => {
       const res = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { ...(headers ?? {}), "Content-Type": "application/json" },
         body: JSON.stringify(body),
+        ...(redirect ? { redirect } : {}),
         signal: AbortSignal.timeout(10_000),
       });
       return { status: res.status, body: await res.text() };
@@ -949,8 +950,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--id <id>", "Registry id for the new host (default: derived from the hostname)")
     .option("--timeout <seconds>", "How long to wait for the target-side approval; the request stays open that long on the target (a target older than this CLI keeps it 10 minutes)", "600")
     .option("--human <address>", "Registered @external approval recipient on the target (required when several exist)")
+    .option("--headers-file <path>", "Absolute path of a file of extra request headers for this target, one Name: value per line (a sign-in door's pass): sent on the pairing requests and kept on the new entry")
     .option("--json", "JSON output")
-    .action(async (rawUrl: string, opts: { id?: string; timeout?: string; json?: boolean; human?: string }) => {
+    .action(async (rawUrl: string, opts: { id?: string; timeout?: string; json?: boolean; human?: string; headersFile?: string }) => {
       // OPR.0.4.6.MH1 FR-6 — THE founder-simple add path: one pasted
       // address, one approval ON the target, done. The flag-heavy
       // `rig host add` stays as the unchanged advanced path. B1: the CLI
@@ -976,6 +978,19 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       // pre-existing CREDENTIAL STATE: rejected, never overwritten, and
       // never deleted by this request's cleanup.
       const id = (opts.id ?? "").trim() || target.hostname.toLowerCase().replace(/[^a-z0-9.-]/g, "-").replace(/\./g, "-").replace(/^-+|-+$/g, "") || "paired-host";
+      // A target behind a sign-in door admits only a request with its pass: the headers file is checked before the target is contacted,
+      // read again for each request (a renewer may replace the pass meanwhile), never sent after a redirect, and kept on the entry.
+      const headersFile = opts.headersFile !== undefined ? opts.headersFile.trim() : undefined;
+      if (headersFile !== undefined && (!headersFile || !isAbsolute(headersFile))) {
+        console.error(`--headers-file needs an absolute path (got '${opts.headersFile}')`);
+        process.exitCode = 1;
+        return;
+      }
+      const pairHeaders = () => readHostHeaders({ id, ...(headersFile ? { headers_file: headersFile } : {}) });
+      {
+        const first = pairHeaders();
+        if (!first.ok) { console.error(`cannot pair: ${first.detail}`); process.exitCode = 1; return; }
+      }
       const secretsDir = join(getOpenRigHome(), "secrets");
       const tokenPath = join(secretsDir, `host-${id}.token`);
       {
@@ -992,7 +1007,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
           existing = allRegistryEntries(loaded.registry);
         }
         const preflight = validateHostRegistry(
-          { hosts: [...existing, { id, transport: "http", url: targetBase, bearer_file: tokenPath }] },
+          { hosts: [...existing, { id, transport: "http", url: targetBase, bearer_file: tokenPath, ...(headersFile ? { headers_file: headersFile } : {}) }] },
           registryPath,
         );
         if (!preflight.ok) {
@@ -1007,11 +1022,12 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         }
       }
 
-      const httpPost = deps.httpPost ?? (async (url: string, payload: unknown) => {
+      const httpPost = deps.httpPost ?? (async (url: string, payload: unknown, headers?: Record<string, string>, redirect?: "manual") => {
         const res = await fetch(url, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { ...(headers ?? {}), "Content-Type": "application/json" },
           body: JSON.stringify(payload),
+          ...(redirect ? { redirect } : {}),
           signal: AbortSignal.timeout(10_000),
         });
         return { status: res.status, body: await res.text() };
@@ -1028,11 +1044,21 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       let issued: { pairId?: string; code?: string; approvalQitemId?: string; error?: string; message?: string;
         person?: string; owner?: string | null; ownerNote?: string; noReader?: string };
       try {
+        const sent = pairHeaders();
+        if (!sent.ok) { console.error(`cannot pair: ${sent.detail}`); process.exitCode = 1; return; }
         const res = await httpPost(`${targetBase}/api/hosts/pair-request`, {
           requester: `${userInfo().username}@${osHostname()}`,
+          // Shown to the target's person as this side's own description.
+          machine: osHostname(),
+          platform: process.platform,
           ...(opts.human ? { human: opts.human } : {}),
           timeoutMs,
-        });
+        }, sent.headers, headersFile ? "manual" : undefined);
+        if (headersFile && res.status >= 300 && res.status < 400) {
+          console.error(`pairing refused: ${targetBase} ${redirectNotFollowed(res.status)}`);
+          process.exitCode = 1;
+          return;
+        }
         issued = parseJson(res.body) as typeof issued;
         if (res.status !== 200 || !issued.pairId || !issued.code) {
           console.error(issued.message ?? `pairing refused: target responded HTTP ${res.status}${issued.error ? ` (${issued.error})` : ""}`);
@@ -1067,9 +1093,14 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       // as this side waits, so a short --timeout still sees an approval that's already there.
       const deadline = Date.now() + timeoutMs;
       let outcome: { status?: string; token?: string } = {};
+      let headersProblem = "";
       for (;;) {
         try {
-          const res = await deps.httpGet(`${targetBase}/api/hosts/pair-request/${issued.pairId}`);
+          const sent = pairHeaders();
+          // An unreadable headers file isn't a passing failure: stop with the reader's own words, never wait out the timeout.
+          if (!sent.ok) { outcome = { status: "headers" }; headersProblem = sent.detail; break; }
+          const res = await deps.httpGet(`${targetBase}/api/hosts/pair-request/${issued.pairId}`, sent.headers, headersFile ? "manual" : undefined);
+          if (headersFile && res.status >= 300 && res.status < 400) { outcome = { status: "redirected" }; break; }
           outcome = parseJson(res.body) as typeof outcome;
           if (outcome.status && outcome.status !== "pending") break;
         } catch {
@@ -1083,6 +1114,8 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       if (outcome.status !== "approved" || !outcome.token) {
         const why = outcome.status === "denied" ? "the target DENIED the pairing"
           : outcome.status === "expired" ? "the pairing EXPIRED on the target"
+          : outcome.status === "headers" ? `the headers file stopped being usable while waiting (${headersProblem})`
+          : outcome.status === "redirected" ? `${targetBase} redirected its answer; not followed, so the extra headers didn't go to another address`
           : "no approval arrived before the timeout";
         console.error(`pairing failed: ${why}. Nothing was persisted (no registry entry, no token file).`);
         process.exitCode = 1;
@@ -1097,12 +1130,15 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       // on), then the registry entry via the ONE shipped write path.
       // addHostEntry re-validates authoritatively (the registry may have
       // changed since preflight).
+      const written = Buffer.from(`${outcome.token}\n`);
       try {
         mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
         const tokenFd = openPrivateTextFile(tokenPath);
-        try { writeFileSync(tokenFd, `${outcome.token}\n`); }
+        try { writeFileSync(tokenFd, written); }
         finally { closeSync(tokenFd); }
       } catch (err) {
+        // A write that failed after creating the file leaves a part of ours: removed (EEXIST is someone else's file, never touched).
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") undoPairingTokenFile(tokenPath, written);
         if ((err as NodeJS.ErrnoException).code === "EEXIST") {
           console.error(`a credential file appeared at ${tokenPath} during pairing — refusing to overwrite it. Nothing was persisted by this request.`);
         } else {
@@ -1113,9 +1149,12 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       }
       // The file's ownership marker, as the daemon's pairing writes it: without it, rig host remove leaves the file behind and pairing
       // this id again refuses. A marker that can't be written undoes this pairing's own file, so nothing half-paired stays.
-      try { recordPairingTokenFile(tokenPath); } catch (err) {
-        rmSync(tokenPath, { force: true });
-        console.error(`pairing approved, but its token file's ownership marker couldn't be written (${(err as Error).message}). The token file (created by this request) was removed, so nothing persisted; pair again.`);
+      // What the undo did, said as it happened: removed, or left because the file no longer holds this request's bytes.
+      const undone = (removed: boolean) => removed ? "The token file (created by this request) was removed, so nothing persisted"
+        : `The token file at ${tokenPath} no longer holds this request's token (another writer's, or gone), so it was left as it is; nothing of this request's persisted`;
+      try { recordPairingTokenFile(tokenPath, written); } catch (err) {
+        const removed = undoPairingTokenFile(tokenPath, written);
+        console.error(`pairing approved, but its token file's ownership marker couldn't be written (${(err as Error).message}). ${undone(removed)}; pair again.`);
         process.exitCode = 1;
         return;
       }
@@ -1124,12 +1163,13 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         transport: "http",
         url: targetBase,
         bearer_file: tokenPath,
+        ...(headersFile ? { headers_file: headersFile } : {}),
         notes: `paired ${new Date().toISOString().slice(0, 10)}`,
       });
       if (!added.ok) {
-        rmSync(tokenPath, { force: true });
-        rmSync(`${tokenPath}.paired`, { force: true });
-        console.error(`pairing approved but the registry write failed: ${added.error}. The token file (created by this request) was removed — nothing persisted.`);
+        // Only this request's own file and marker go: a file another writer put there in between stays.
+        const removed = undoPairingTokenFile(tokenPath, written);
+        console.error(`pairing approved but the registry write failed: ${added.error}. ${undone(removed)}.`);
         process.exitCode = 1;
         return;
       }
@@ -1151,6 +1191,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--attempt <id>", "The link attempt's ID, made on the home machine (single use, 10 minutes)")
     .option("--status", "Show this machine's link to its home machine")
     .option("--remove", "Stop dialing and forget the home machine (the home machine forgets this machine separately)")
+    .option("--headers-file <path>", "A home behind a sign-in door: a private file of 'Name: value' lines (the door's pass) sent on every dial; this daemon reads it each time, so a renewed pass is used")
     .addHelpText("after", `
 The home machine is the other OpenRig machine this one links to. Its daemon must have reverse-channel support enabled (OPENRIG_REVERSE_CHANNEL=1).
 
@@ -1158,18 +1199,24 @@ On the home daemon, create an attempt with POST /api/hosts/reverse-attempts and 
 
 The response gives the attempt ID. When OPENRIG_REVERSE_DIAL_URL is configured on the home daemon, it also gives dialUrl and the complete command. Otherwise, use the home's reachable HTTP(S) address.
 
+If the home machine requires sign-in (a sign-in door in front of its daemon), add --headers-file <path> with the door's pass, the same file format as a host's headers_file. This daemon reads it for every dial.
+
 Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.`)
     .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN)")
     .option("--json", "JSON output")
-    .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean }) => {
+    .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean; headersFile?: string }) => {
       type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
-        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number };
+        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number; reason?: string; attempt?: string };
       const client = new DaemonClient();
       const say = (st: State): string => {
         switch (st.state) {
-          case "connected": return `Linked to ${st.homeUrl} as '${st.hostId}': connected since ${st.since}.${st.bufferedBytes ? ` ${st.bufferedBytes} bytes are waiting to be sent.` : ""}`;
+          case "connected": return `Linked to ${st.homeUrl} as '${st.hostId}': connected since ${st.since}.${typeof st.bufferedBytes !== "number" ? "" : st.bufferedBytes > 0 ? ` ${st.bufferedBytes} bytes are waiting to be sent.` : " Nothing is waiting to be sent."}`;
           case "connecting": return `Linked to ${st.homeUrl} as '${st.hostId}': connecting.`;
-          case "waiting": return `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
+          case "waiting": return st.reason === "door"
+            ? `Linked to ${st.homeUrl} as '${st.hostId}': the home's sign-in door refused this machine's pass (next try ${st.nextDialAt}). If the pass expired, put a new one in the headers file; it's read again at the next dial.`
+            : st.reason === "redirect"
+              ? `Linked to ${st.homeUrl} as '${st.hostId}': the home's address answered with a redirect, as a sign-in door does without a pass it takes (next try ${st.nextDialAt}). Check the headers file and the address.`
+              : `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
           case "refused": return `The home machine (${st.homeUrl}) refused this machine's last dial (HTTP 401). If this machine was forgotten there or its operator token changed, link it again with a new attempt made on the home machine.`;
           case "no-token": return `Linked to ${st.homeUrl}, but not dialing: this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so it has no grant to present.`;
           case "linking": return st.code ? `Waiting for approval on this machine: if the home machine shows code ${st.code}, approve it with rig host approve ${st.code}.` : `Connecting to ${st.homeUrl}…`;
@@ -1185,12 +1232,17 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
         }
         if (opts.status || !homeUrl) {
           const r = await client.get<State>("/api/hosts/dial-home");
+          // A refusal or error is said as one, never rendered as a link state ("isn't linked").
+          if (r.status !== 200) { console.error(r.data?.message ?? r.data?.error ?? `HTTP ${r.status}`); process.exitCode = 1; return; }
           console.log(opts.json ? JSON.stringify(r.data) : say(r.data));
           return;
         }
         if (!opts.attempt) { console.error("Give the link attempt's ID from the home machine: rig host dial-home <address> --attempt <id>"); process.exitCode = 1; return; }
+        const headersFile = opts.headersFile !== undefined ? opts.headersFile.trim() : undefined;
+        if (headersFile !== undefined && (!headersFile || !isAbsolute(headersFile))) { console.error(`--headers-file needs an absolute path (got '${opts.headersFile}')`); process.exitCode = 1; return; }
+        if (headersFile && headersFileOpenToOthers(headersFile)) console.error(`warning: ${headersFile} can be read by other users of this machine (chmod 600 ${headersFile})`);
         // The attempt identifies this link; client and daemon clocks need not agree.
-        const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim() }, { headers: operatorAuthHeaders(opts.bearer) });
+        const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim(), ...(headersFile ? { headersFile } : {}) }, { headers: operatorAuthHeaders(opts.bearer) });
         if (started.status === 401) { console.error("Operator authentication failed (HTTP 401). Use this daemon's operator bearer token via OPENRIG_AUTH_BEARER_TOKEN or --bearer <token>."); process.exitCode = 1; return; }
         if (started.status !== 202) { console.error(started.data?.message ?? started.data?.error ?? `HTTP ${started.status}`); process.exitCode = 1; return; }
         // Follow it to its end: the person approves the code on this machine; the attempt expires after 10 minutes.
@@ -1198,13 +1250,17 @@ Run rig host dial-home <address> --attempt <id> on this machine. Read the matchi
         const until = Date.now() + 11 * 60_000;
         for (;;) {
           const r = await client.get<State>("/api/hosts/dial-home");
+          if (r.status !== 200) { console.error(`${r.data?.message ?? r.data?.error ?? `HTTP ${r.status}`}. Check rig host dial-home --status before trying again.`); process.exitCode = 1; return; }
           const st = r.data;
-          if (st.state === "linking") {
+          // Only THIS attempt's linking is followed: another attempt linking meanwhile means this one ended (its outcome is lastLink's).
+          if (st.state === "linking" && (st.attempt === undefined || st.attempt === opts.attempt.trim())) {
             if (st.code && st.code !== shownCode && !opts.json) { shownCode = st.code; console.log(say(st)); }
           } else {
             const outcome = st.lastLink?.attempt === opts.attempt.trim() ? st.lastLink.outcome : "unknown";
-            if (opts.json) console.log(JSON.stringify(st));
-            else if (outcome === "approved") console.log(`Approved. ${say(st)}`);
+            // This attempt's outcome only: while another attempt is linking, the daemon's state is THAT attempt's (its code, its prompt), never
+            // rendered as this one's (review of the follow-ups: an approved A printed B's code and invited approving it). JSON too.
+            if (opts.json) console.log(JSON.stringify(st.state === "linking" ? { attempt: opts.attempt.trim(), outcome, lastLink: st.lastLink ?? null } : st));
+            else if (outcome === "approved") console.log(st.state === "linking" ? "Approved. Another link attempt has started on this machine since; check rig host dial-home --status." : `Approved. ${say(st)}`);
             else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."
               : outcome === "expired" ? "The attempt expired before it was approved. Make a new one on the home machine."
               : outcome === "unknown" ? "This link's outcome isn't known. Check rig host dial-home --status before trying again."
@@ -1306,7 +1362,8 @@ this host's operator token.`;
       const linkStates = new Map<string, string>();
       if (reverseHosts.length) {
         try {
-          const r = await new DaemonClient().get<{ hosts?: Array<{ id: string; link?: { state?: string } }> }>("/api/hosts", { timeoutMs: 3_000 });
+          // The registry listed is this home's, so its channels' states come from this home's daemon, never one OPENRIG_URL names; down: unknown.
+          const r = await new DaemonClient(homeDaemonUrl()).get<{ hosts?: Array<{ id: string; link?: { state?: string } }> }>("/api/hosts", { timeoutMs: 3_000 });
           for (const h of r.data?.hosts ?? []) if (h.link?.state) linkStates.set(h.id, h.link.state);
         } catch { /* the daemon isn't answering: "unknown" below */ }
       }

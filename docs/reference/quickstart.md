@@ -54,7 +54,7 @@ it, and it asks before installing anything on your system. It finishes when you'
 ## What you need
 
 - macOS or Linux. On Windows, use WSL2 ([one person's working setup](getting-started.md#wsl2-a-reported-working-setup)).
-- Node.js 22 or 24 (on Apple silicon, Node.js 22) and tmux.
+- Node.js 22 (22.14.0 or newer) or 24, and tmux. Use Node.js 22 on Apple silicon.
 - Claude Code or Codex, signed in. One is enough to start.
 
 If `node --version` does not show a supported version, first check your existing Node installation and PATH.

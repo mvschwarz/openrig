@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { buildInProcessWire } from "../src/domain/gateway/gateway-subsystem.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { OUTBOUND_OP, type OutboundPostPayload } from "../src/domain/gateway/slack/outbound-driver.js";
@@ -480,6 +482,40 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     releaseDeliver();
     await tick();
     expect(findPendingRelayReplyRef(home, offeredRef)).toEqual({ found: false });
+  });
+
+  // A bridge restart closes the idle socket a pooled POST would reuse; Node 22.16's fetch then fails that POST
+  // with "other side closed" before it reaches the bridge (the lost-ACK replay case below, on that version).
+  it("asks the bridge to close each relay POST's connection, so no later POST reuses a socket the bridge may have closed", async () => {
+    const requested: Array<string | undefined> = [];
+    const socketClosed: Array<Promise<void>> = [];
+    const server = createServer((req, res) => {
+      requested.push(req.headers.connection);
+      socketClosed.push(new Promise((resolve) => req.socket.once("close", () => resolve())));
+      req.resume();
+      req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end("{}"));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/outbound`;
+    const envelope: RelayOutboundEnvelope = {
+      v: 1,
+      deliveryId: "dec-conn-1",
+      recipient: { handle: "sam_wa" },
+      intent: "decision",
+      outcome: "interrupt",
+      summary: "Deploy v2?",
+      body: "Body",
+      replyRef: null,
+    };
+    try {
+      expect(await postRelayEnvelope({ url, outboundToken: "out-tok-valid-123456", envelope })).toEqual({ ok: true, status: 200 });
+      expect(requested).toEqual(["close"]);
+      // The connection ends after the answer instead of idling in the pool.
+      await socketClosed[0];
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("enforces loopback http endpoint, rejects redirects, bounds timeouts, and sanitizes secret tokens on error", async () => {

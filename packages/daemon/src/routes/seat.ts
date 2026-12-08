@@ -15,6 +15,8 @@ import type { QueueRepository } from "../domain/queue-repository.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
 import { SeatSwitchClientService } from "../domain/seat-switch-client-service.js";
 import { SeatLifecycleService } from "../domain/seat-lifecycle-service.js";
+import { fleetRuns, planFleet, reconstructFleetRun, type FleetDeps, type FleetPlanRequest, type FleetRefusal } from "../domain/claude-fleet-restart.js";
+import { LOCAL_HOST_ID, getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { makePredecessorRecapResolver } from "../domain/predecessor-recap-resolver.js";
 import type { ContextUsageStore } from "../domain/context-usage-store.js";
 import { existsSync } from "node:fs";
@@ -840,6 +842,101 @@ seatRoutes.post("/restart-verify/:seatRef", async (c) => {
     expectAccount: typeof body["expectAccount"] === "string" ? body["expectAccount"] : null,
   });
   return result.ok ? c.json(result) : c.json(result, seatLifecycleStatus(result.code));
+});
+
+// #3766 fleet form: plan this daemon's Claude seats in bulk, apply one digest, follow the run, cancel it. Each seat is
+// restarted exactly as /restart restarts it (pinned to its node, its plan's fingerprint, under its lifecycle lease).
+export function fleetDeps(c: { get(key: never): unknown }): FleetDeps {
+  const lifecycle = seatLifecycleService(c);
+  const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
+  return {
+    db: (c.get("rigRepo" as never) as RigRepository).db,
+    hostId: getSelfHostId() ?? LOCAL_HOST_ID,
+    restartInPlace: (input) => lifecycle.restartInPlace(input),
+    verifyRestartInPlace: (input) => lifecycle.verifyRestartInPlace(input),
+    ...(transport ? { readiness: async (sessionName: string, opts: { paneOnly: boolean; signal?: AbortSignal }) => {
+      // The send-readiness reading `rig send --wait-for-idle` uses, without allowDraft: one observation, no lease.
+      const readPane = () => transport.waitUntilIdle(sessionName, 5_000, opts.signal,
+        { singleObservation: true, ...(opts.paneOnly ? { readinessFromPaneOnly: true as const } : {}) });
+      const read = await readPane();
+      if (!read.ok) return { state: read.activity.state, detail: read.error };
+      // Under the lease, idle also needs the input box itself to read empty: the pane can read idle from its mode footer
+      // with a draft in the box above it. Then the pane once more: a prompt submitted between the two readings leaves an
+      // empty box while its turn runs, and that turn shows in the pane's frame or in its fresh runtime hook.
+      if (opts.paneOnly) {
+        const box = await transport.claudeComposerEmpty(sessionName);
+        if (!box.empty) return { state: "draft", detail: box.detail };
+        const again = await readPane();
+        if (!again.ok) return { state: again.activity.state, detail: again.error };
+      }
+      return { state: "idle", detail: "idle" };
+    } } : {}),
+  };
+}
+
+function fleetRequest(body: Record<string, unknown>): FleetPlanRequest | FleetRefusal {
+  const rigs = Array.isArray(body["rigs"]) ? body["rigs"].filter((r): r is string => typeof r === "string") : [];
+  // Absent or null means no wait; any other value that isn't a number is refused, never read as no wait (the domain checks
+  // a number is a whole one above 0).
+  const wait = body["waitForIdle"];
+  if (wait !== undefined && wait !== null && typeof wait !== "number") {
+    return { ok: false, code: "invalid_wait", message: "--wait-for-idle takes a whole number of seconds above 0." };
+  }
+  return {
+    rigs,
+    allRigs: body["allRigs"] === true,
+    runtime: typeof body["runtime"] === "string" ? body["runtime"] : null,
+    caller: typeof body["caller"] === "string" ? body["caller"] : null,
+    waitForIdle: typeof wait === "number" ? wait : null,
+  };
+}
+
+function fleetStatus(code: FleetRefusal["code"]): 400 | 404 | 409 {
+  return code === "unknown_rig" || code === "unknown_run" ? 404 : code === "rig_ambiguous" || code === "nothing_to_cancel" ? 409 : 400;
+}
+
+seatRoutes.post("/restart-fleet-plan", async (c) => {
+  const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  const request = fleetRequest(body);
+  if ("ok" in request) return c.json(request, fleetStatus(request.code));
+  const result = await planFleet(fleetDeps(c), request);
+  return result.ok ? c.json(result) : c.json(result, fleetStatus(result.code));
+});
+
+// The apply returns at once with the run's handle (answer 2); the run goes on in the daemon whatever happens to the
+// request. A second accepted run waits its turn; a request for a run already accepted follows it.
+seatRoutes.post("/restart-fleet", async (c) => {
+  const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  const request = fleetRequest(body);
+  if ("ok" in request) return c.json(request, fleetStatus(request.code));
+  const result = fleetRuns.accept(fleetDeps(c), {
+    ...request,
+    digest: typeof body["digest"] === "string" ? body["digest"] : "",
+    reason: typeof body["reason"] === "string" ? body["reason"] : "",
+    operator: typeof body["operator"] === "string" ? body["operator"] : null,
+  });
+  return result.ok ? c.json(result, result.following ? 200 : 202) : c.json(result, fleetStatus(result.code));
+});
+
+// Read-only: the run, its current step and each seat's result so far; after a daemon restart, what the seats' own
+// restart journals still show, and what can't be known.
+seatRoutes.get("/restart-fleet/:handle", (c) => {
+  const handle = c.req.param("handle")!;
+  const run = fleetRuns.view(handle) ?? reconstructFleetRun((c.get("rigRepo" as never) as RigRepository).db, handle);
+  return run ? c.json({ ok: true, run })
+    : c.json({ ok: false, code: "unknown_run", message: `This daemon holds no run ${handle}, and no seat's restart journal names it. If the daemon restarted since, or the run is older than the last ones it keeps, the results of seats that weren't restarted aren't known.` }, 404);
+});
+
+seatRoutes.post("/restart-fleet-cancel", async (c) => {
+  // No handle cancels the active run, so only a readable object that leaves it out means that. A body that isn't one,
+  // or a handle that isn't a non-empty string, is refused rather than read as no handle.
+  const body: unknown = await c.req.json().catch(() => undefined);
+  const handle = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>)["handle"] : null;
+  if (handle === null || (handle !== undefined && (typeof handle !== "string" || !handle.trim()))) {
+    return c.json({ ok: false, code: "invalid_handle", message: "Name the run to cancel by its handle (fleet-…), or send no handle to cancel the active run." }, 400);
+  }
+  const result = fleetRuns.cancel(handle ?? null);
+  return result.ok ? c.json(result) : c.json(result, fleetStatus(result.code));
 });
 
 seatRoutes.post("/continue/:seatRef", async (c) => {

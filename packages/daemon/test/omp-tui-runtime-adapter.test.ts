@@ -9,7 +9,8 @@ import * as nodePath from "node:path";
 import { OmpTuiRuntimeAdapter } from "../src/adapters/omp-tui-runtime-adapter.js";
 import { OmpTuiResumeAdapter } from "../src/adapters/omp-tui-resume.js";
 import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
-import { buildWindowsOmpLaunch, ompSeatPaths } from "../src/adapters/omp-seat-protocol.js";
+import { buildWindowsOmpLaunch, ompSeatPaths, OMP_ENV_BASELINE_VARS } from "../src/adapters/omp-seat-protocol.js";
+import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS } from "../src/domain/seat-env.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { ProjectionEntry, ProjectionPlan } from "../src/domain/projection-planner.js";
 
@@ -118,6 +119,45 @@ describe("OMP launches natively", () => {
     // The install-wide hook token never enters OMP's environment: OMP hands that environment to its shell tools.
     expect(command).not.toContain("OPENRIG_ACTIVITY_HOOK_TOKEN");
     expect(command).toContain("exec /usr/bin/env -i ");
+    for (const name of SEAT_PROXY_CA_ENV_VARS) {
+      expect(OMP_ENV_BASELINE_VARS).toContain(name);
+      expect(command).toContain(`\${${name}+"${name}=$${name}"}`);
+    }
+  });
+
+  it("forwards declared rig/member env and session one-off keys by name while blocking reserved or fixed keys", async () => {
+    const { tmux, fs } = fakeSeat({ [currentFile]: "session" });
+    const getSessionEnv = vi.fn(async (_session: string, key: string) =>
+      key === SEAT_ENV_KEYS_VAR ? "ONE_OFF_VAR,OPENRIG_ACTIVITY_HOOK_TOKEN,HOME,bad-key" : undefined);
+    Object.assign(tmux, { getSessionEnv });
+    const launcher = new OmpSeatLauncher({
+      tmux: tmux as unknown as TmuxAdapter, fsOps: fs, stateRoot, seatExtensionPath: extension, sleep: async () => {},
+      newLaunchId: () => "attempt-1", now: () => "2026-11-11T00:00:00.000Z",
+      seatEnvKeys: () => ["RIG_VAR", "PI_CODING_AGENT_DIR", "OMP_SKIP_SETUP", "OPENRIG_RUN_ID"],
+    });
+    const outcome = await launcher.launch({ sessionName: seat, nodeId: "node-1", cwd: "/work", model: "anthropic/claude-example" });
+    expect(outcome.ok).toBe(true);
+    expect(getSessionEnv).toHaveBeenCalledWith(seat, SEAT_ENV_KEYS_VAR);
+    const command = vi.mocked(tmux.sendShellCommand).mock.calls[0]?.[1] ?? "";
+    expect(command).toContain('${RIG_VAR+"RIG_VAR=$RIG_VAR"}');
+    expect(command).toContain('${ONE_OFF_VAR+"ONE_OFF_VAR=$ONE_OFF_VAR"}');
+    for (const blocked of ["HOME", "PI_CODING_AGENT_DIR", "OMP_SKIP_SETUP", "OPENRIG_ACTIVITY_HOOK_TOKEN", "OPENRIG_RUN_ID", "bad-key"]) {
+      expect(command).not.toContain(`\${${blocked}+`);
+    }
+  });
+
+  it("still forwards stored seat env keys when tmux session env cannot be read", async () => {
+    const { tmux, fs } = fakeSeat({ [currentFile]: "session" });
+    Object.assign(tmux, { getSessionEnv: vi.fn(async () => { throw new Error("session unreadable"); }) });
+    const launcher = new OmpSeatLauncher({
+      tmux: tmux as unknown as TmuxAdapter, fsOps: fs, stateRoot, seatExtensionPath: extension, sleep: async () => {},
+      newLaunchId: () => "attempt-1", now: () => "2026-11-11T00:00:00.000Z",
+      seatEnvKeys: () => ["RIG_ONLY_VAR"],
+    });
+    const outcome = await launcher.launch({ sessionName: seat, nodeId: "node-1", cwd: "/work", model: "anthropic/claude-example" });
+    expect(outcome.ok).toBe(true);
+    const command = vi.mocked(tmux.sendShellCommand).mock.calls[0]?.[1] ?? "";
+    expect(command).toContain('${RIG_ONLY_VAR+"RIG_ONLY_VAR=$RIG_ONLY_VAR"}');
   });
 
   it("writes this launch's settings overlay and scopes the sidecar to the attempt before typing", async () => {

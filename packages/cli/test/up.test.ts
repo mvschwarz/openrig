@@ -57,7 +57,9 @@ function runningDeps(port: number): StatusDeps {
       }),
       fetch: vi.fn(async () => ({ ok: true })),
     }),
-    clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+    // The stub server answers only the route a case is about and leaves every other request open, so the client's 5 s
+    // default wait is injected as 1 s: those requests end in a second, not five.
+    clientFactory: (baseUrl) => new DaemonClient(baseUrl, { timeoutMs: 1_000 }),
   };
 }
 

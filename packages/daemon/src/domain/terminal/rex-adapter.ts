@@ -9,7 +9,7 @@ import type {
 } from "./terminal-provider.js";
 import { RexError, type RexProbeResult, type RexTransport } from "./rex-transport.js";
 import { buildRexGrid, REX_LABEL_LIMIT, rexLabel } from "./rex-layout.js";
-import { planTileLabels } from "./tile-layout.js";
+import { namedTabLabel, planTileLabels } from "./tile-layout.js";
 
 /** Sentinel host for a seat Rex itself failed to show. */
 const REX_SURFACE_HOST = "rex";
@@ -160,6 +160,8 @@ export class RexAdapter implements TerminalProvider {
     if (view.pages.length === 0) return { ...base, ok: view.opened.length === 0, pages: 0 };
 
     const labels = planTileLabels(view, this.newLaunchToken());
+    // A saved view can resolve to a rig: id too; only a rig view opened as such takes its seats' names.
+    const seatLabels = view.id.startsWith("rig:") && view.viewDescriptor?.kind !== "fixed";
     const grids = view.pages.map((page) => buildRexGrid(page, view.columns));
     const plain = rexLabel(labels.space);
     const label = await this.freeSessionLabel(plain);
@@ -186,7 +188,7 @@ export class RexAdapter implements TerminalProvider {
     for (const [index, pagePanes] of view.pages.entries()) {
       try {
         const window = await this.transport.request("session.new_window", {
-          session_id: sessionId, window_label: rexLabel(labels.pages[index]!), ...(index > 0 ? { focus: false } : {}), layout: grids[index]!.root,
+          session_id: sessionId, window_label: rexLabel(seatLabels ? namedTabLabel(pagePanes) : labels.pages[index]!), ...(index > 0 ? { focus: false } : {}), layout: grids[index]!.root,
         });
         const ids = window["block_ids"];
         painted++;

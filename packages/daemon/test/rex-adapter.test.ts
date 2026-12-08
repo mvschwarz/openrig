@@ -129,12 +129,19 @@ describe("rex adapter: openView", () => {
     expect(requests[1]!.params).toEqual({ label: "acme" });
     expect(requests[2]!.params).toEqual({
       session_id: "session:new",
-      window_label: "openrig:rig:acme#0123456789abcdef#tok",
+      window_label: "pod.a@r · s02",
       layout: { block: { flavor: FLAVOR, label: "pod.a@r · s02", options: { command: ["sh", "-c", "tmux attach -t 'a@r'"], exit: HOLD } } },
     });
     expect(requests[3]!.params).toEqual({ session_id: "session:new" });
     expect(requests[4]!.params).toEqual({ session_id: "session:new", block_id: "w1/b0", args: {} });
     expect(waits).toEqual([REX_TILE_SETTLE_MS]);
+  });
+
+  it("keeps the view key as the tab label of a saved view whose id starts with rig:", async () => {
+    const { transport, requests } = fakeRex();
+    const view = viewOf([pane("a@r")], { id: "rig:acme-build", viewDescriptor: { kind: "fixed", name: "rig:acme-build" } });
+    await new RexAdapter({ transport, newLaunchToken: () => "tok", sleep: noWait }).openView(view);
+    expect(requests.find((r) => r.method === "session.new_window")!.params["window_label"]).toBe("openrig:rig:acme-build#tok");
   });
 
   it("numbers the session when a view by that name is already open, and says so", async () => {
@@ -191,6 +198,12 @@ describe("rex adapter: openView", () => {
     expect(methods(requests)).toEqual(["session.list", "session.create"]);
   });
 
+  it("keeps the view key as the tab label of a saved view", async () => {
+    const { transport, requests } = fakeRex();
+    await new RexAdapter({ transport, newLaunchToken: () => "tok", sleep: noWait }).openView(viewOf([pane("a@r")], { id: "watchtower" }));
+    expect(requests.find((r) => r.method === "session.new_window")!.params["window_label"]).toBe("openrig:watchtower#tok");
+  });
+
   it("opens 17 seats as a 4×4 first window and a second window that keeps focus where it was", async () => {
     const seats = Array.from({ length: 17 }, (_, i) => pane(`s${i}@r`));
     const { transport, requests } = fakeRex();
@@ -203,10 +216,10 @@ describe("rex adapter: openView", () => {
     ]);
     const [first, second] = requests.filter((r) => r.method === "session.new_window").map((r) => r.params);
     expect(first).not.toHaveProperty("focus");
-    expect(first!["window_label"]).toBe("openrig:rig:acme#t/1");
+    expect(first!["window_label"]).toBe(rexLabel(seats.slice(0, 16).map((s) => s.label).join(" · ")));
     expect(blockIds("w", first!["layout"] as RexLayoutNode)).toHaveLength(16);
     expect(second).toEqual({
-      session_id: "session:new", window_label: "openrig:rig:acme#t/2", focus: false,
+      session_id: "session:new", window_label: "pod.s16@r · s02", focus: false,
       layout: { block: { flavor: FLAVOR, label: "pod.s16@r · s02", options: { command: ["sh", "-c", "tmux attach -t 's16@r'"], exit: HOLD } } },
     });
     const checked = requests.filter((r) => r.method === "com.superlogical.terminal.process").map((r) => r.params["block_id"]);

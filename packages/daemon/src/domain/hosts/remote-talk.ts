@@ -54,6 +54,8 @@ export interface RemoteSendInput {
   typeWithoutChecking?: boolean;
   reason?: string;
   urgent?: boolean;
+  /** The caller shows the sender this seat's conversation (Talk reads it back). */
+  readsBack?: boolean;
 }
 
 /** Send to a seat on a registered machine: the message is wrapped here as `rig send --host` wraps it, with the sender as
@@ -84,6 +86,8 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
       session: input.session, text, exactText: raw ? undefined : input.text, verify: input.verify, force: input.force,
       waitForIdleMs: input.waitForIdleMs, dangerouslyInteract: input.dangerouslyInteract, typeWithoutChecking: input.typeWithoutChecking,
       reason: input.reason, actorSession: input.sender, ...(input.urgent ? { urgent: true } : {}),
+      // Only a client that shows the sender this seat's conversation says so; the receiving machine then says to answer there.
+      ...(input.readsBack ? { readsBack: true } : {}),
       // The caller's conversation is on this machine, not that one: an unsigned send's notice there offers no queue create.
       fromAnotherHost: true,
     },

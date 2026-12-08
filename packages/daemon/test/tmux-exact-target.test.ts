@@ -189,7 +189,7 @@ describe("exact session targets for capture, session environment and pipe-pane",
       const { a, calls } = adapter(sessions);
       expect(await a.killSession(GONE)).toMatchObject({ ok: false, code: "session_not_found" });
       expect(Object.keys(sessions)).toEqual([SIBLING]);
-      expect(calls.map((c) => c[c.indexOf(c[1] === "detach-client" ? "-s" : "-t") + 1])).toEqual([`=${GONE}`, `=${GONE}`]);
+      expect(calls.map((c) => c[c.indexOf(c[1] === "detach-client" ? "-s" : "-t") + 1])).toEqual([`=${GONE}:`, `=${GONE}:`]);
     });
 
     it(`${mode}: the guarded kill's immutable $N id passes through and kills exactly that session`, async () => {
@@ -248,7 +248,7 @@ describe("exact session targets for capture, session environment and pipe-pane",
       expect(await a.capturePaneContent(`${GONE}:0.0`)).toBe("OWN-SCREEN\n");
       expect(await a.capturePaneContent("%dev")).toBeNull(); // a name that only starts like an id is still exact
       const targets = calls.map((c) => c[c.indexOf("-t") + 1]);
-      expect(targets).toEqual([`=${GONE}:`, `=${GONE}:`, `=${GONE}`, `=${GONE}:`, "%0", `${GONE}:0.0`, "=%dev:"]);
+      expect(targets).toEqual([`=${GONE}:`, `=${GONE}:`, `=${GONE}:`, `=${GONE}:`, "%0", `${GONE}:0.0`, "=%dev:"]);
     });
   }
 });

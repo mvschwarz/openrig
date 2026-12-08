@@ -31,7 +31,7 @@ describe("the CLI registry twin: reverse entries", () => {
     const bad = [
       { id: "m", transport: "reverse", bearer_env: "T", url: "http://m" },
       { id: "m", transport: "reverse", bearer_env: "T", target: "m" },
-      { id: "m", transport: "reverse", bearer_env: "T", headers_file: "/h/headers/m.json" },   // never called: no extra request headers
+      { id: "m", transport: "reverse", bearer_env: "T", headers_file: " " },   // a headers file is a path (a sign-in door's pass)
       { id: "m", transport: "reverse" },
       { id: "m", transport: "reverse", bearer_env: "T", bearer_file: "/f" },
       { id: "m", transport: "reverse", bearer_env: "" },
@@ -145,5 +145,30 @@ describe("rig host remove (a machine that dials in) changes the registry it read
       r = await remove("mini");
       expect(r.code).toBe(0); expect(own.seen).toContain("POST /api/hosts/remove"); expect(other.seen).toEqual([]);
     } finally { await own.close(); await other.close(); }
+  });
+});
+
+// rig host list reads its reverse entries' channel states from THIS home's daemon, never one OPENRIG_URL names (#4499 follow-up); that
+// daemon down, they read unknown.
+describe("rig host list: reverse link states from this home's daemon", () => {
+  it("states come from this home's daemon; OPENRIG_URL's daemon is never asked; this daemon down: unknown", async () => {
+    const home = mkdtempSync(join(tmpdir(), "reverse-list-own-")); dirs.push(home); process.env.OPENRIG_HOME = home;
+    writeFileSync(join(home, "hosts.yaml"), "hosts:\n  - id: mini\n    transport: reverse\n    bearer_file: /h/secrets/host-mini.token\n");
+    const { createServer } = await import("node:http");
+    const up = async (state: string) => { const seen: string[] = []; const server = createServer((req, res) => { seen.push(String(req.url)); res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ hosts: [{ id: "mini", link: { state } }] })); });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+      // Closing twice is safe: the test closes its own daemon part-way, and finally closes both whatever happened before.
+      return { seen, port: (server.address() as { port: number }).port, close: () => { if (!server.listening) return Promise.resolve(); server.closeAllConnections(); return new Promise<void>((r) => server.close(() => r())); } }; };
+    const own = await up("connected"), other = await up("refused");
+    const out = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      writeFileSync(join(home, "daemon.json"), JSON.stringify({ pid: process.pid, port: own.port, host: "127.0.0.1" }));
+      process.env.OPENRIG_URL = `http://127.0.0.1:${other.port}`;
+      const run = async () => { out.mockClear(); const p = new Command(); p.addCommand(hostCommand()); await p.parseAsync(["node", "rig", "host", "list", "--json"]); return JSON.parse(String(out.mock.calls[0]?.[0])); };
+      expect(await run()).toEqual([expect.objectContaining({ id: "mini", status: "connected" })]);
+      expect(other.seen).toEqual([]);
+      await own.close();
+      expect(await run()).toEqual([expect.objectContaining({ id: "mini", status: "unknown" })]);
+    } finally { out.mockRestore(); await own.close(); await other.close(); }
   });
 });

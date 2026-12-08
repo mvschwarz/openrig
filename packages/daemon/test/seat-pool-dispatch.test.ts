@@ -900,11 +900,11 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
 
   /** The parked-owner consumer as the daemon composes it, the model seat parked holding its open rows, with the pool's
    *  dispatch window read from this world. */
-  const remind = async (w: World, m: Model) => {
-    const open = () => w.queue.listOpenObligations(m.session, 100);
+  const remind = async (w: World, m: Model, seat = m.session) => {
+    const open = () => w.queue.listOpenObligations(seat, 100);
     const policy = makeParkedOwnerConsumerPolicy({
       diagnoseRig: () => ({ seats: [{
-        sessionName: m.session,
+        sessionName: seat,
         parked: true,
         activity: { value: "idle-at-prompt", needsInput: { count: 0, reason: null } },
         obligations: { items: open().map((r) => ({ qitemId: r.qitemId, state: r.state, summary: null })), held: [] },
@@ -938,7 +938,7 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
       skipped: (result as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats,
     };
   };
-  const LEFT_OUT = (m: Model) => ({ action: "skip", named: undefined, skipped: [{ seat: m.session, why: "pool-dispatch-window" }] });
+  const LEFT_OUT = (m: Model, seat = m.session) => ({ action: "skip", named: undefined, skipped: [{ seat, why: "pool-dispatch-window" }] });
   /** The world's clock `seconds` after the row was created. */
   const at = (w: World, qitemId: string, seconds: number) => {
     w.clock.now = new Date(Date.parse(w.queue.getById(qitemId)!.tsCreated) + seconds * 1000);
@@ -1264,6 +1264,90 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
       w.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(new Date(olderAt + 1_000).toISOString(), newer);
       expect(added()).toEqual([{ kind: "add", count: 1 }]);
       expect(await named()).toEqual({ action: "send", named: [newer, late].sort() });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  /** The model seat running in an adopted physical session (a tmux name of its own, outside the rig's canonical names), as
+   *  adopting it records the session and its binding. */
+  const adoptSeat = (w: World, nodeId: string, name: string) => {
+    const session = w.sessions.registerClaimedSession(nodeId, name);
+    w.sessions.updateBinding(nodeId, { tmuxSession: name, tmuxPane: "%1" });
+    return session;
+  };
+
+  it("A model seat running in an adopted physical session: the rows the pool will move are left out of that seat's reminder, sent to either of its names, and the pool moves them.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      adoptSeat(w, m.nodeId, "adopted-pane");
+      const s1 = w.agent(m, 1, "live");
+      w.idle(s1);
+      const job = w.jobFor(m);
+      const logical = await w.row(m.session);
+      const physical = await w.row("adopted-pane");
+      // the physical row is the younger, so the pool's one free agent takes the logical row
+      w.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?")
+        .run(new Date(Date.parse(w.queue.getById(logical)!.tsCreated) + 1_000).toISOString(), physical);
+      // the queue reads both rows as the adopted seat's, and as the model's
+      const open = (name: string) => w.queue.listOpenObligations(name, 100).map((r) => r.qitemId).sort();
+      expect(open("adopted-pane")).toEqual([logical, physical].sort());
+      expect(open(m.session)).toEqual([logical, physical].sort());
+
+      at(w, logical, 10);
+      expect(await remind(w, m, "adopted-pane")).toEqual(LEFT_OUT(m, "adopted-pane"));
+      // past dispatch_after_s, before the next evaluation: still the pool's, and its evaluation moves the older row
+      at(w, logical, SPEC.dispatchAfterSeconds + 30);
+      expect(await remind(w, m, "adopted-pane")).toEqual(LEFT_OUT(m, "adopted-pane"));
+      await w.evaluate(job.jobId);
+      expect(w.destinationOf(logical)).toBe(s1.session);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it.each([
+    ["another member's adopted physical session, which that member holds now", "adopted-pane", "other"],
+    ["the model's former adopted session, which another member holds now", "adopted-pane", "former"],
+    ["another member's canonical name, which no node holds now", "dev-other@pool-rig", "stopped"],
+    ["a former canonical name of the model, among its aliases, which another member holds now", "dev-before@pool-rig", "alias"],
+    ["a former canonical name of the model, among its aliases, which another member held after it and no node holds now", "dev-before@pool-rig", "released"],
+  ] as const)("A name that isn't the model seat's now gets no dispatch window, even for the model's rows: %s.", async (_case, name, setup) => {
+    const w = poolWorld();
+    try {
+      const m = w.model();
+      const formerAlias = setup === "alias" || setup === "released";
+      if (setup === "former") {
+        const ended = adoptSeat(w, m.nodeId, name);
+        // the model's adopted session ends and its binding goes
+        w.sessions.markDetached(ended.id);
+        w.db.prepare("DELETE FROM bindings WHERE node_id = ?").run(m.nodeId);
+      }
+      // the model ran under this canonical name before, so the name stays among its aliases
+      if (formerAlias) w.sessions.markDetached(w.sessions.registerSession(m.nodeId, name).id);
+      const other = w.rigRepo.addNode(m.rigId, "dev.other", { runtime: "claude-code", podId: m.podId });
+      if (setup === "stopped") w.sessions.markIntentionallyStopped(w.sessions.registerSession(other.id, name).id);
+      else if (formerAlias) {
+        // the other member launched under that name: its session and its tmux binding
+        const taken = w.sessions.registerSession(other.id, name);
+        w.sessions.updateBinding(other.id, { tmuxSession: name, tmuxPane: "%2" });
+        if (setup === "released") {
+          // and its session ended and its binding went: no node holds the name now, and the other seat's session keeps it
+          w.sessions.markDetached(taken.id);
+          w.db.prepare("DELETE FROM bindings WHERE node_id = ?").run(other.id);
+        }
+      }
+      else adoptSeat(w, other.id, name);
+      if (formerAlias) expect(resolveSeatPoolModel(w.db, m.nodeId)!.aliases).toContain(name);
+      w.idle(w.agent(m, 1, "live"));
+      w.jobFor(m);
+      const q = await w.row(m.session);
+      at(w, q, 10);
+      const window = (seat: string) => [...poolExecutor.readSeatPoolDispatchWindow({ ...w.deps, jobsRepo: w.jobsRepo }, seat, [q])];
+
+      expect(window(m.session)).toEqual([q]);
+      expect(window(name)).toEqual([]);
     } finally {
       w.db.close();
     }

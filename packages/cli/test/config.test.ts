@@ -296,6 +296,20 @@ describe("Config CLI", () => {
     expect(parsed.health.contextPressure).toEqual({ warningPercent: 95, criticalPercent: 99 });
   });
 
+  // decision-20261208-0053: an origin the browser boundary reads as written and ignores is saved as written, and the set says so.
+  it("rig config set daemon.allowed_origins saves an entry the browser check ignores, and warns with the entry and the expected form", async () => {
+    const prev = process.env.OPENRIG_ALLOWED_ORIGINS; delete process.env.OPENRIG_ALLOWED_ORIGINS;
+    try {
+      const prog = new Command(); prog.exitOverride(); prog.addCommand(configCommand(join(tmpDir, "config.json")));
+      const { logs, exitCode } = await captureLogs(async () => {
+        await prog.parseAsync(["node", "rig", "config", "set", "daemon.allowed_origins", "https:///me.ts.net"]);
+      });
+      expect(exitCode).toBeUndefined();
+      expect(logs).toContain("daemon.allowed_origins = https:///me.ts.net");
+      expect(logs).toContain('warning: daemon.allowed_origins entry "https:///me.ts.net" is saved, but the browser origin check ignores it: write an origin as scheme://host[:port], e.g. https://me.ts.net');
+    } finally { if (prev === undefined) delete process.env.OPENRIG_ALLOWED_ORIGINS; else process.env.OPENRIG_ALLOWED_ORIGINS = prev; }
+  });
+
   it("rig config get exposes context-pressure policy provenance", async () => {
     const cmd = configCommand(join(tmpDir, "config.json"));
     const prog = new Command();

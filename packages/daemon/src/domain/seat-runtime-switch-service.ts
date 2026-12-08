@@ -39,7 +39,7 @@ import { clearCodexMemberPermissions } from "./codex-member-permissions.js";
 import { validateNativePermissionSelection, type NativePermissionSelection } from "./native-permission-selection.js";
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
 import { validateResumeToken } from "./resume-token-validation.js";
-import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
+import { launchAttemptAt, readLaunchResult, usableCommunityNativeRef } from "./community-harness-launch-result.js";
 import { SnapshotCapture } from "./snapshot-capture.js";
 import { SnapshotRepository } from "./snapshot-repository.js";
 import { CheckpointStore } from "./checkpoint-store.js";
@@ -652,7 +652,8 @@ export class SeatRuntimeSwitchService {
     let committed: { event: PersistedEvent; notifications: PersistedEvent[]; claimsMoved: number; afterCommit: Array<() => void> };
     try {
       committed = this.commit({ ...ctx, id, successorGeneration, successorPane: successorPane!, appliedLaunch: launch.appliedLaunch,
-        launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null, packetHasRecap: !!recap && "recap" in recap });
+        launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null,
+        ...(launch.launchResultFile ? { launchResultFile: launch.launchResultFile } : {}), packetHasRecap: !!recap && "recap" in recap });
     } catch (error) {
       if (activityGrantId) new ActivityGrantStore(db).revoke({ grantId: activityGrantId }, "cutover_failed");
       const back = nativeIdentity
@@ -696,6 +697,8 @@ export class SeatRuntimeSwitchService {
     selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
     appliedLaunch?: Parameters<AppliedLaunchObservationStore["recordGeneration"]>[1]; launchResume: { type?: string; token: string } | null;
+    /** #4551: the community launch's result file when its launcher hadn't reported within the launch wait. */
+    launchResultFile?: string;
     /** The handover packet carried an earlier-session recap. */
     packetHasRecap?: boolean;
   }) {
@@ -746,6 +749,7 @@ export class SeatRuntimeSwitchService {
         const found = loadCommunityHarnessPreset(target);
         sessionRegistry.recordCommunityHarnessSelection(successor.id, target,
           found.ok ? (found.preset.protocol === "pi-rpc" ? "pi-rpc" : found.preset.runner) : undefined, found.ok ? found.preset.activityHooks : undefined);
+        if (ctx.launchResultFile) sessionRegistry.recordLaunchResultFile(successor.id, ctx.launchResultFile);
       }
       // The successor was launched in the seat's saved folder (stageSuccessor's node.cwd).
       sessionRegistry.recordLaunchedCwd(successor.id, node.cwd);
@@ -763,6 +767,12 @@ export class SeatRuntimeSwitchService {
           ? { ok: true as const, resumeType: `community:${target}`, token: nativeId } : null;
         const token = communityToken ?? (isCommunityHarnessRuntime(target) ? null : validateResumeToken(target, nativeId));
         if (token?.ok) sessionRegistry.updateResumeToken(successor.id, token.resumeType, token.token, hookedToken ? "hook" : "scrape");
+      }
+      // #4551: a launcher that names its conversation at its first prompt (the handover) may have written its record after
+      // the launch wait but before the confirmation. Read that attempt now, so the snapshot below carries it.
+      if (ctx.launchResultFile) {
+        const late = readLaunchResult(launchAttemptAt(ctx.launchResultFile), target);
+        if (late.ok) sessionRegistry.fillLauncherReportedToken(successor.id, `community:${target}`, late.nativeRef);
       }
       const observations = new AppliedLaunchObservationStore(db);
       observations.invalidateGeneration(ctx.predecessorGeneration);

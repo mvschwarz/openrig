@@ -3,14 +3,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { preparePiAccount } from "../src/adapters/pi-runner.js";
+import { SEAT_ENV_KEYS_VAR } from "../src/domain/seat-env.js";
 
 const require = createRequire(import.meta.url);
 const lockModule = require.resolve("proper-lockfile");
 const lockfile = require("proper-lockfile");
 const shim = path.resolve(import.meta.dirname, "../assets/pi-account-lock.cjs");
+const runnerEntry = path.resolve(import.meta.dirname, "../src/adapters/pi-runner.ts");
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => fs.rmSync(root, { recursive: true, force: true })));
 
@@ -89,3 +91,44 @@ it("consumes only its preload and leaves Node tools and nested unselected Pi unt
   execFileSync(process.execPath, ["-e", probe], { env: { ...process.env,
     PI_CODING_AGENT_DIR: nested, NODE_OPTIONS: `--require=${JSON.stringify(shim)} --no-warnings` } });
 });
+
+it("preserves declared NODE_OPTIONS alongside the account-lock preload when spawning Pi for a selected account", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-runner-node-opts-")));
+  roots.push(root);
+  const account = path.join(root, "account"), binDir = path.join(root, "bin"), captured = path.join(root, "captured-node-options.txt");
+  fs.mkdirSync(account); fs.mkdirSync(binDir);
+  fs.writeFileSync(path.join(account, "auth.json"), "{}");
+  fs.writeFileSync(
+    path.join(binDir, "pi"),
+    `#!/bin/sh\nprintf '%s' "\${NODE_OPTIONS-}" > '${captured}'\nexit 3\n`,
+    { mode: 0o755 },
+  );
+  const preload = `--require=${JSON.stringify(shim)}`;
+  const runCase = (stateSubdir: string, extraEnv: Record<string, string>) => {
+    fs.rmSync(captured, { force: true });
+    const result = spawnSync(process.execPath, [
+      "--import", "tsx", runnerEntry,
+      "--session-name", "dev@rig",
+      "--state-root", path.join(root, stateSubdir),
+      "--cwd", root,
+      "--launch-id", "launch-1",
+      "--account-home", account,
+      "--no-approve",
+    ], {
+      env: { PATH: `${binDir}:/usr/bin:/bin`, HOME: root, TMPDIR: os.tmpdir(), ...extraEnv },
+      input: "", encoding: "utf8", timeout: 30_000,
+    });
+    const output = `${result.stdout}${result.stderr}`;
+    expect(fs.existsSync(captured), output).toBe(true);
+    return fs.readFileSync(captured, "utf8");
+  };
+
+  expect(runCase("state-declared", {
+    NODE_OPTIONS: "--max-old-space-size=512",
+    [SEAT_ENV_KEYS_VAR]: "NODE_OPTIONS",
+  })).toBe(`--max-old-space-size=512 ${preload}`);
+
+  expect(runCase("state-undeclared", {
+    NODE_OPTIONS: "--max-old-space-size=512",
+  })).toBe(preload);
+}, 40_000);

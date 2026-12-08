@@ -115,7 +115,8 @@ const sshRunnerNeverCalled = vi.fn(async (): Promise<CrossHostResult> => {
 
 function httpDeps(harness: MockClientHarness, overrides: Partial<SendDeps & CaptureDeps & TranscriptDeps & BroadcastDeps> = {}): SendDeps & CaptureDeps & TranscriptDeps & BroadcastDeps {
   return {
-    lifecycleDeps: { exists: () => false } as never,
+    // The local-daemon probe every send makes retries with a backoff sleep; none of these cases is about it.
+    lifecycleDeps: { exists: () => false, sleep: async () => {} } as never,
     clientFactory: harness.clientFactory,
     hostRegistryLoader: () => REGISTRY,
     crossHostRun: sshRunnerNeverCalled as never,
@@ -414,8 +415,9 @@ describe("send --host (http branch)", () => {
     expect(h.calls[0]!.options?.timeoutMs).toBe(60_000);
   });
 
-  it("a remote that delivers after more than 5 s reports the send, not a failure", { timeout: 20_000 }, async () => {
-    // Reproduces the desktop finding: the remote answered /api/transport/send after the old 5 s client deadline.
+  it("a remote that delivers after more than the client's default wait reports the send, not a failure", { timeout: 10_000 }, async () => {
+    // Reproduces the desktop finding: the remote answered /api/transport/send after the old 5 s client deadline. The
+    // client's default wait is injected as 500 ms and the remote answers after 700 ms, keeping that order.
     vi.stubEnv("OPENRIG_SESSION_NAME", "");
     let sends = 0;
     const server = http.createServer((req, res) => {
@@ -426,7 +428,7 @@ describe("send --host (http branch)", () => {
         setTimeout(() => {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true, sessionName: "dev-impl@my-rig" }));
-        }, 6_000);
+        }, 700);
       });
     });
     await new Promise<void>((resolve, rejectOwnedListen) => listenOwnedHttpFixture(server).then(resolve, rejectOwnedListen));
@@ -434,7 +436,7 @@ describe("send --host (http branch)", () => {
       const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
       allowFetchTarget(url);
       const deps = httpDeps(mockClient(() => ({ status: 200, data: {} })), {
-        clientFactory: (u: string) => new DaemonClient(u) as never,
+        clientFactory: (u: string) => new DaemonClient(u, { timeoutMs: 500 }) as never,
         hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "slow-b", transport: "http", url }] } }),
       });
       await sendCommand(deps).parseAsync(["--host", "slow-b", "dev-impl@my-rig", "hello"], { from: "user" });

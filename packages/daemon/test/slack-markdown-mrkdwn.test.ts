@@ -54,6 +54,12 @@ describe("Markdown in a row body renders as Slack mrkdwn", () => {
     );
   });
 
+  it("keeps a mixed marker line inside a fence", () => {
+    const inside = "~~~\n~~~`\n**literal**";
+    expect(openFenceAfter(inside)).toBe("~~~");
+    expect(md(`${inside}\n~~~~  \n**after**`)).toBe(`${inside}\n~~~~  \n*after*`);
+  });
+
   it("keeps a code span inside a link label", () => {
     expect(md("[`npm test`](https://example.com)")).toBe("<https://example.com|`npm test`>");
   });

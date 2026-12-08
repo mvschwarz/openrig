@@ -387,6 +387,61 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect(calls.find((call) => call.path === "/api/watchdog/register")).toBeUndefined();
   });
 
+  it("registers a count and a floor threshold without a spec, and says who should register them", async () => {
+    for (const [flag, value, body, yaml] of [
+      ["--threshold-compactions", "3", { thresholdCompactions: 3 }, "threshold_compactions: 3"],
+      ["--threshold-floor-tokens", "60000", { thresholdFloorTokens: 60000 }, "threshold_floor_tokens: 60000"],
+    ] as const) {
+      const { deps, calls } = makeDeps();
+      const program = createProgram({ watchdogDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "watchdog", "register", "--policy", "context-usage-threshold", "--target-session", "alice@rig",
+        flag, value, "--interval-seconds", "60", "--registered-by", "ops@kernel", "--json"]);
+      const request = calls.find((call) => call.path === "/api/watchdog/register");
+      expect(request?.body).toMatchObject({ policy: "context-usage-threshold", targetSession: "alice@rig", thresholdBytes: undefined, ...body });
+      expect((request?.body as { specYaml: string }).specYaml).toContain(yaml);
+    }
+    const { deps } = makeDeps();
+    const register = createProgram({ watchdogDeps: deps }).commands.find((c) => c.name() === "watchdog")?.commands.find((c) => c.name() === "register");
+    const help = register?.helpInformation() ?? "";
+    expect(help).toContain("--threshold-compactions");
+    expect(help).toContain("--threshold-floor-tokens");
+    let text = "";
+    register?.configureOutput({ writeOut: (str) => { text += str; } });
+    register?.outputHelp();
+    expect(text).toMatch(/Register it from the owner or orchestrator\s+seat/);
+    expect(text).toMatch(/once per occupant/);
+    // The continuity action and the notice are both: the action runs first, then the notice is sent (not one or the other).
+    expect(text).toMatch(/sends a notice and, if the spec\s+declares a continuity_action, runs that first/);
+    expect(text).not.toMatch(/notice \(or the spec/);
+    expect(text).toMatch(/adopted or attached without a recorded OpenRig launch/);
+  });
+
+  it.each([
+    [["--threshold-compactions", "3", "--threshold-floor-tokens", "1000"]],
+    [["--threshold-compactions", "3", "--threshold-tokens", "1000"]],
+    [["--threshold-floor-tokens", "1000", "--threshold-percent", "50"]],
+    [["--threshold-compactions", "0"]],
+    [["--threshold-compactions", "1.5"]],
+    [["--threshold-compactions", "abc"]],
+    [["--threshold-floor-tokens", "-5"]],
+    [["--threshold-floor-tokens", String(2 ** 60)]],
+  ])("rejects %j before calling the daemon", async (flags) => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    const previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      await program.parseAsync(["node", "rig", "watchdog", "register", "--policy", "context-usage-threshold", "--target-session", "alice@rig",
+        ...flags, "--interval-seconds", "60", "--registered-by", "ops@kernel"]);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previousExitCode;
+    }
+    expect(calls.find((call) => call.path === "/api/watchdog/register")).toBeUndefined();
+  });
+
   it("teaches conservative calibration and the margin rationale in register help", () => {
     const { deps } = makeDeps();
     const program = createProgram({ watchdogDeps: deps });

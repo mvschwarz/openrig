@@ -137,6 +137,17 @@ describe("rig snapshot list", () => {
     expect(out).not.toContain("snap-old");
   });
 
+  it("stops a restore when the exact-id history returns an object instead of a list", async () => {
+    const d = fakeDaemon();
+    vi.mocked(d.deps.clientFactory("").get)
+      .mockResolvedValueOnce({ status: 200, data: [{ id: RIG_ID, name: "solo" }] })
+      .mockResolvedValueOnce({ status: 200, data: {} });
+    const { out, exitCode } = await run(restoreCommand(d.deps), ["restore", "snap-1", "--rig", "solo"]);
+    expect(exitCode).toBe(1);
+    expect(out).toContain("expected a snapshot list");
+    expect(d.requests.some(request => request.startsWith("POST"))).toBe(false);
+  });
+
   it.each(["success-first", "error-first", "thrown"])("keeps usable history and marks %s reads incomplete", async (order) => {
     const rigs = [{ id: RIG_ID, name: "solo" }, { id: REMOVED_RIG_ID, name: "solo" }];
     const d = fakeDaemon(order === "success-first" ? rigs : rigs.reverse());

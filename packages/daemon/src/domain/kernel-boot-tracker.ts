@@ -100,6 +100,7 @@ export class KernelBootTracker {
   private bootstrapInFlight = false;
   private managedKernelLive = false;
   private managedKernelDetail: string | null = null;
+  private managedKernelPartialDetail: string | undefined;
   private existingRestore = false;
 
   constructor(private readonly deps: KernelBootTrackerDeps) {}
@@ -117,12 +118,12 @@ export class KernelBootTracker {
 
   /** The daemon skipped its boot because a kernel rig already exists. Its status then follows that
    *  rig's seats when they read ready or partial_ready (the same aggregation as a cold boot), including
-   *  seats brought back after this daemon started, instead of always `skipped`; `detailWhenUp` replaces
-   *  the skip detail while they do. Otherwise it stays `skipped`, as before, so a kernel whose seats are
-   *  not ready yet never newly blocks `rig start`. */
-  observeManagedKernel(detailWhenUp: string | null = null): void {
+   *  seats brought back after this daemon started. `detailWhenUp` replaces the skip detail, unless partial
+   *  readiness has its own diagnostic. With no ready seats the tracker stays `skipped`. */
+  observeManagedKernel(detailWhenUp: string | null = null, detailWhenPartial?: string): void {
     this.managedKernelLive = true;
     this.managedKernelDetail = detailWhenUp;
+    this.managedKernelPartialDetail = detailWhenPartial;
   }
 
   /** Auth-blocked terminal. Operator sees the 3-part error in detail. */
@@ -194,6 +195,8 @@ export class KernelBootTracker {
       kernelState = "ready";
       lastBootFailure = { state, detail: this.detail, at: this.failedAt };
     }
+    const managedDetail = kernelState === "partial_ready"
+      ? this.managedKernelPartialDetail ?? this.managedKernelDetail : this.managedKernelDetail;
     return {
       kernelState,
       agents,
@@ -203,7 +206,7 @@ export class KernelBootTracker {
           : this.firstUnreadySince,
       variant: this.variant,
       detail: lastBootFailure ? null
-        : state === "skipped" && kernelState !== "skipped" && this.managedKernelDetail !== null ? this.managedKernelDetail
+        : state === "skipped" && kernelState !== "skipped" && managedDetail !== null ? managedDetail
         : this.detail,
       lastBootFailure,
       existingRestore: this.existingRestore ? (this.bootstrapInFlight ? "in_progress" : "finished") : null,

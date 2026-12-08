@@ -170,10 +170,12 @@ export function recordPiCompactions(db: Database, input: { nodeId: string | null
       JOIN pi_usage_entries e ON e.pi_session_id = r.pi_session_id AND e.entry_id = r.pi_entry_id AND e.kind = 'compaction'
       WHERE r.node_id = ? AND r.pi_session_id = ? AND r.tokens_after IS NULL AND e.occupant_generation IS NOT NULL`)
       .all(input.nodeId, input.piSessionId) as Array<{ id: number; observed_at: string; gen: string }>;
+    // Times are compared as instants (julianday), never as text: a runner may write an offset, and "...+01:00" sorts after
+    // "...Z" however early it is. One SQLite can't read is NULL: it never pairs, so it can't pin a wrong floor.
     const turn = db.prepare(`SELECT entry_timestamp, input_tokens + cache_read_tokens + cache_write_tokens AS prompt FROM pi_usage_entries
-      WHERE pi_session_id = ? AND kind = 'assistant' AND origin <> 'inherited' AND occupant_generation = ? AND entry_timestamp > ?
-        AND entry_timestamp < COALESCE((SELECT MIN(entry_timestamp) FROM pi_usage_entries WHERE pi_session_id = ? AND kind = 'compaction' AND entry_timestamp > ?), '9999')
-      ORDER BY entry_timestamp ASC LIMIT 1`);
+      WHERE pi_session_id = ? AND kind = 'assistant' AND origin <> 'inherited' AND occupant_generation = ? AND julianday(entry_timestamp) > julianday(?)
+        AND julianday(entry_timestamp) < COALESCE((SELECT MIN(julianday(entry_timestamp)) FROM pi_usage_entries WHERE pi_session_id = ? AND kind = 'compaction' AND julianday(entry_timestamp) > julianday(?)), 1e9)
+      ORDER BY julianday(entry_timestamp) ASC, id ASC LIMIT 1`);
     const set = db.prepare("UPDATE compaction_readings SET tokens_after = ?, after_at = ?, after_basis = ? WHERE id = ? AND tokens_after IS NULL");
     for (const w of waiting) {
       const t = turn.get(input.piSessionId, w.gen, w.observed_at, input.piSessionId, w.observed_at) as { entry_timestamp: string; prompt: number } | undefined;
@@ -187,6 +189,51 @@ const observation = (observedAt: string, source: CompactionSource, provenance: C
   observedAt, source, provenance, tokensBefore: r?.tokens_before ?? null, windowTokens: r?.window_tokens ?? null,
   tokensAfter: r?.tokens_after ?? null, afterAt: r?.after_at ?? null, afterBasis: r?.tokens_after == null ? null : r.after_basis ?? null,
 });
+
+/** The raw compact reports of a node as recorded (seq, generation, time, session id, the ownership stamp), kept per database
+ *  and node so a read costs one `max(seq)` and the events newer than the last read, not a scan of the node's whole history.
+ *  Only these raw rows are cached: grouping, dedup, provenance mapping, the current occupant and the readings join are
+ *  worked out again on every read. Events are append-only (AUTOINCREMENT) and agent.activity is never pruned, so an
+ *  entry is valid until the node's highest seq falls below what was read or its newest cached report is gone; then it
+ *  is dropped and rebuilt. Only the newest cached report is checked: an older one deleted while newer events remain would keep
+ *  being served, which cannot happen to an append-only log that is neither pruned nor erased. A restart starts cold, with one full scan per node. */
+type CompactReport = { seq: number; gen: string | null; at: string | null; ownership: string | null; sid: string | null };
+const COMPACT_CACHE_NODES = 256;
+let compactCaches = new WeakMap<Database, Map<string, { lastSeq: number; reports: CompactReport[] }>>();
+/** For tests: forget everything cached. */
+export function resetCompactionReadCache(): void { compactCaches = new WeakMap(); }
+/** For tests: how many nodes the cache holds for a database, or with a node, how many reports it holds for it. */
+export function compactionReadCacheSize(db: Database, nodeId?: string): number {
+  const cache = compactCaches.get(db);
+  return nodeId === undefined ? cache?.size ?? 0 : cache?.get(nodeId)?.reports.length ?? 0;
+}
+
+function compactReports(db: Database, nodeId: string): CompactReport[] {
+  let cache = compactCaches.get(db);
+  if (!cache) compactCaches.set(db, cache = new Map());
+  const top = (db.prepare("SELECT MAX(seq) AS m FROM events WHERE node_id = ? AND type = 'agent.activity'").get(nodeId) as { m: number | null }).m ?? 0;
+  let entry = cache.get(nodeId);
+  if (entry) {
+    const newest = entry.reports.at(-1);
+    if (top < entry.lastSeq || (newest && !db.prepare("SELECT 1 FROM events WHERE seq = ? AND node_id = ?").get(newest.seq, nodeId))) { cache.delete(nodeId); entry = undefined; }
+  }
+  if (!entry) {
+    if (cache.size >= COMPACT_CACHE_NODES) cache.delete(cache.keys().next().value!); // the oldest inserted: removed nodes cannot grow this without bound
+    entry = { lastSeq: 0, reports: [] };
+    cache.set(nodeId, entry);
+  }
+  if (top > entry.lastSeq) {
+    // Only a compact SessionStart can match, so the cheap text test runs before the JSON reads; the (node, type, seq) index bounds the scan.
+    const added = db.prepare(`SELECT seq, json_extract(payload, '$.activity.generation') AS gen, json_extract(payload, '$.activity.eventAt') AS at,
+        json_extract(payload, '$.activity.sessionOwnership') AS ownership, json_extract(payload, '$.activity.hookSessionId') AS sid FROM events
+      WHERE node_id = ? AND type = 'agent.activity' AND seq > ? AND instr(payload, 'compact') > 0
+        AND json_extract(payload, '$.activity.rawEvent') = 'SessionStart' AND json_extract(payload, '$.activity.rawSubtype') = 'compact'
+      ORDER BY seq ASC`).all(nodeId, entry.lastSeq) as CompactReport[];
+    entry.reports.push(...added);
+    entry.lastSeq = Math.max(top, added.at(-1)?.seq ?? 0); // an event that landed between the two statements is not read again next time
+  }
+  return entry.reports;
+}
 
 /** What the read surface serves for a seat: the runtime's observed compactions by occupant, or unknown. The current
  *  occupant is marked and listed first. It is the live generation plus any no-launch adoption continuation of it, the rule
@@ -215,12 +262,7 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
     if (reader === "claude_session_start_compact") {
       const readings = new Map((db.prepare("SELECT event_seq, tokens_before, window_tokens, tokens_after, after_at, after_basis FROM compaction_readings WHERE node_id = ? AND event_seq IS NOT NULL")
         .all(nodeId) as Array<Reading & { event_seq: number }>).map((r) => [r.event_seq, r]));
-      // Only a compact SessionStart can match, so the cheap text test runs before the JSON reads; the (node, type, seq) index bounds the scan.
-      const events = db.prepare(`SELECT seq, json_extract(payload, '$.activity.generation') AS gen, json_extract(payload, '$.activity.eventAt') AS at,
-          json_extract(payload, '$.activity.sessionOwnership') AS ownership, json_extract(payload, '$.activity.hookSessionId') AS sid FROM events
-        WHERE node_id = ? AND type = 'agent.activity' AND instr(payload, 'compact') > 0
-          AND json_extract(payload, '$.activity.rawEvent') = 'SessionStart' AND json_extract(payload, '$.activity.rawSubtype') = 'compact'
-        ORDER BY seq ASC`).all(nodeId) as Array<{ seq: number; gen: string | null; at: string | null; ownership: string | null; sid: string | null }>;
+      const events = compactReports(db, nodeId);
       const seen = new Set<string>();
       for (const e of events) {
         if (!e.at || Number.isNaN(Date.parse(e.at))) continue;
@@ -246,8 +288,11 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
         // An entry is attributed to the occupant whose runner posted it only when it was made after that occupant booted.
         // One made before (a relaunched runner's first post carries its predecessor's) is left out, not credited to this
         // occupant. Boot unknown: it stays, under no known occupant.
+        // A time that can't be read is never a compaction of the seat: not counted, and it can't become the latest one.
+        const at = parseSqliteUtcMs(e.at);
+        if (!Number.isFinite(at)) continue;
         const boot = e.boot ? parseSqliteUtcMs(e.boot) : NaN;
-        if (Number.isFinite(boot) && Date.parse(e.at) < boot) continue;
+        if (Number.isFinite(boot) && at < boot) continue;
         add(Number.isFinite(boot) ? e.gen : null, observation(e.at, reader, e.completed === 1 ? "own" : "unresolved", e));
       }
     }
@@ -257,4 +302,64 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
       ...(reader === "pi_compaction_entry" ? { lowerBound: "Pi compaction entries without usage are not counted, and entries made before the posting occupant booted are left out" } : {}),
       occupants };
   } catch { return { status: "unknown", reader: null, reason: "record_unavailable" }; }
+}
+
+/** What a watchdog count or floor condition reads for one seat: the CURRENT occupant's own compactions since its launch,
+ *  as of the last event the reader had seen. Unknown is never 0 and never fires. `count` is own reports only, so it is a
+ *  lower bound while `unresolvedCount` is above zero (and for Pi, while `lowerBound` is named). The floor is the latest
+ *  own compaction's own `tokensAfter` and nothing else: with no own compaction yet, or a later one not yet settled, it is
+ *  unknown, and an older compaction's floor is never used in its place. */
+export type CompactionCondition =
+  | { status: "unknown"; reason: string; launchKey: string | null }
+  | {
+    status: "known"; launchKey: string; occupantGeneration: string;
+    count: number; unresolvedCount: number; foreignCount: number;
+    /** The newest event seq the reader had read when this was computed (Claude); null where the reader has no event cursor (Pi). */
+    asOfSeq: number | null;
+    /** When the newest own report counted was made; null with no own report. */
+    lastReportAt: string | null;
+    lowerBound?: string;
+    floor:
+      | { status: "known"; tokens: number; compactionAt: string; afterAt: string | null; afterBasis: string | null }
+      | { status: "unknown"; reason: "no_own_compaction_yet" | "after_not_settled" | "newer_unresolved" };
+  };
+
+function hasTenure(db: Database, nodeId: string): boolean {
+  try { return db.prepare("SELECT 1 FROM occupant_tenures WHERE node_id = ? LIMIT 1").get(nodeId) !== undefined; } catch { return false; }
+}
+
+export function readCompactionCondition(db: Database, nodeId: string, runtime: string | null): CompactionCondition {
+  // The launch key does not depend on the reading: an unknown reading carries it too, so "already told for this launch"
+  // is decided the same way whatever a later reading turns out to be.
+  let launchKey: string | null = null;
+  try { launchKey = new SessionRegistry(db).occupantLaunchKey(nodeId); } catch { /* no ledger: no key */ }
+  const read = readObservedCompactions(db, nodeId, runtime);
+  if (read.status === "unknown") {
+    // The launch check comes first: a seat that has tenures but no OpenRig launch (adopted or attached) can never be counted,
+    // whatever its runtime has yet to report, so "a later reading will act" would be untrue. No tenure at all and an unreadable
+    // record keep their own reasons.
+    if (!launchKey && read.reason !== "record_unavailable" && hasTenure(db, nodeId)) return { status: "unknown", reason: "no_recorded_launch", launchKey };
+    return { status: "unknown", reason: read.reason, launchKey };
+  }
+  try {
+    const current = read.occupants.find((o) => o.current);
+    if (!current) return { status: "unknown", reason: "no_live_occupant", launchKey };
+    // A live seat OpenRig has no launch of on record (adopted or attached, never launched or handed over) has no launch to
+    // count from, so its own reports are not a count: its own reason, so the notice can say what is missing.
+    if (!launchKey) return { status: "unknown", reason: "no_recorded_launch", launchKey };
+    let latest: CompactionObservation | null = null;
+    for (const o of current.observations) {
+      if (o.provenance === "own" && (!latest || parseSqliteUtcMs(o.observedAt) >= parseSqliteUtcMs(latest.observedAt))) latest = o;
+    }
+    // A newer compaction whose ownership is unclear (a helper session may have replaced the seat's recorded id) could be the
+    // seat's own latest: the older own floor must not stand for it. A foreign report is another seat's and does not count here.
+    const newerUnresolved = latest !== null && current.observations.some((o) => o.provenance === "unresolved" && parseSqliteUtcMs(o.observedAt) > parseSqliteUtcMs(latest!.observedAt));
+    const floor: Extract<CompactionCondition, { status: "known" }>["floor"] = !latest ? { status: "unknown", reason: "no_own_compaction_yet" }
+      : newerUnresolved ? { status: "unknown", reason: "newer_unresolved" }
+      : latest.tokensAfter === null || (latest.afterAt !== null && !(parseSqliteUtcMs(latest.afterAt) >= parseSqliteUtcMs(latest.observedAt))) ? { status: "unknown", reason: "after_not_settled" }
+      : { status: "known", tokens: latest.tokensAfter, compactionAt: latest.observedAt, afterAt: latest.afterAt, afterBasis: latest.afterBasis };
+    return { status: "known", launchKey, occupantGeneration: current.occupantGeneration!, count: current.count, unresolvedCount: current.unresolvedCount,
+      foreignCount: current.foreignCount, asOfSeq: read.reader === "claude_session_start_compact" ? compactCaches.get(db)?.get(nodeId)?.lastSeq ?? null : null,
+      lastReportAt: latest?.observedAt ?? null, ...(read.lowerBound ? { lowerBound: read.lowerBound } : {}), floor };
+  } catch { return { status: "unknown", reason: "record_unavailable", launchKey }; }
 }

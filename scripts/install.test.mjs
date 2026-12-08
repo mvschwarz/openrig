@@ -15,7 +15,7 @@ const shellPath = value => portable(value).replace(/^([A-Za-z]):\//, (_, drive) 
 const script = path.join(import.meta.dirname, "install.sh");
 const source = fs.readFileSync(script, "utf8");
 const nodeAdvice = [
-  "Node.js 22 or 24 with npm",
+  "Node.js 22 (22.14.0 or newer) or 24 with npm",
   "Distribution packages can be older; check node --version.",
   "official Node installer",
   "Linux route (NodeSource or nvm)",

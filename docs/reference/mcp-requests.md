@@ -60,6 +60,11 @@ as `as` on every call. Handles don't expire and work in any chat with the same c
 must stay apart need separate grants. After a grant is narrowed to one seat, a conversation still passing an old
 handle acts as that seat without saying so.
 
+To park a row you own while waiting on something outside OpenRig, use `rig_queue_update` with `state: "blocked"` and
+an explicit `blockedOn` such as `external:release-notes`. Use a non-empty gate name without an address. For work held on
+another queue item, use its id if the connection can read it. The park result reports `state: "blocked"` and whether
+this update recorded a timer (`parkTimerRecorded`). An attached app checks its items again through the queue tools.
+
 ## If something seems wrong
 
 | What you see | What it means | Next |

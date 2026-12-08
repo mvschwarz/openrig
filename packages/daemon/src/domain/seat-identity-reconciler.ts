@@ -10,11 +10,12 @@ import { claudeResumeRotation, codexResumeRotation } from "./session-registry.js
 import { SessionRegistry } from "./session-registry.js";
 import { BackgroundProcessEvidence, type BackgroundProcess } from "./background-process-evidence.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
+import { decodeTime } from "ulid";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { probeShowsNoServer, type TmuxAdapter } from "../adapters/tmux.js";
 import type { SeatIdentityVerdict } from "./types.js";
-import { SeatIdentityStore, SelfHostIdentityStore } from "./seat-identity-store.js";
+import { SeatIdentityStore, SelfHostIdentityStore, sameVerdictContent } from "./seat-identity-store.js";
 import { RESERVED_HOST_IDS, validateHostRegistry } from "./hosts/hosts-registry-reader.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect, sessionCommunityRunnerSelect, recordedRunner } from "./session-registry.js";
@@ -162,6 +163,9 @@ interface RunningSeatRow {
 }
 
 type RunnerProcessCensus = { rows: NativeProcessRow[]; permissionHiddenPids: number[] };
+
+/** #3895: an unchanged verdict is still rewritten at least this often, so observed_at never lags by more. */
+export const VERDICT_REFRESH_MS = 5 * 60_000;
 
 type PaneObservation = { pid: number | null; command: string | null; dead?: boolean; observedAt: string };
 type TimedNativeProof = NativeProcessObservation & { observedAt: string };
@@ -508,7 +512,9 @@ export class SeatIdentityReconciler {
         const verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
         if (generation !== this.generation) return;
         if (!this.selectionIsCurrent(seat)) continue;
-        if (!this.store.upsert(verdict)) continue;
+        // #3895: an unchanged verdict is not rewritten (a WAL append per seat per tick), but only while the stored
+        // observation still orders after every event its readers compare observed_at with; it then counts as accepted.
+        if (!this.unchangedAndCurrent(seat, verdict) && !this.store.upsert(verdict)) continue;
         const observedGrant = observedGrants.get(seat.node_id);
         if (observedGrant && (verdict.verdict === "pane_missing"
           || (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && observedGrant.shellExitConfirmed))) {
@@ -523,6 +529,55 @@ export class SeatIdentityReconciler {
       }
     }
     await this.refreshBackgroundEvidence(seats, firstPanes, occupantGenerations, generation, undefined, firstCensus, secondCensus, panes, firstCensusAt);
+  }
+
+  /** #3895: true when the stored verdict for this seat says the same thing as `verdict` and its observed_at can stand
+   *  in for the new one. Readers use observed_at only as an ordering witness ("observed after X"): the session's
+   *  created_at and ULID time (node-inventory), the node's handover_at (node-inventory), the occupant's boot_at
+   *  (expected-conversation, current-generation-record; +1 s in backgroundWorkUnknown) and a grant's issued_at
+   *  (activity-grants). The stored row must already be later than each, so every reader decides as it would after a
+   *  rewrite. The stored process evidence (evidence_at) is frozen with it, so every pid the verdict names must carry its
+   *  recorded start time (see below). The row is still rewritten every VERDICT_REFRESH_MS. Any lookup failure means write. */
+  private unchangedAndCurrent(seat: RunningSeatRow, verdict: SeatIdentityVerdict): boolean {
+    try {
+      const stored = this.store.getForNode(seat.node_id);
+      if (!stored || !sameVerdictContent(stored, verdict)) return false;
+      const storedAt = Date.parse(stored.observedAt), newAt = Date.parse(verdict.observedAt);
+      if (!Number.isFinite(storedAt) || !Number.isFinite(newAt) || storedAt > newAt
+        || newAt - storedAt >= VERDICT_REFRESH_MS) return false;
+      const e = verdict.evidence;
+      // Every pid the verdict names needs its recorded start time. evidence_at (getProcessEvidence) is compared with a
+      // process's start (reconciler.ts recordedProcessStillRunning / recordedProcessEnded, activity-grants adoption): with
+      // both start times in the content, a reused pid or a respawn in the same pane changes the content and is written, and
+      // a frozen evidence_at still orders after the recorded process's start. Without them (the direct pane path) no skip.
+      if (e.observedPid != null && e.observedPidStartedAt == null) return false;
+      if (e.observedPanePid != null && e.observedPanePidStartedAt == null) return false;
+      const row = this.db.prepare(`
+        SELECT s.created_at AS session_created_at, n.handover_at AS handover_at
+        FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE s.id = ? AND n.id = ?
+      `).get(seat.session_id, seat.node_id) as { session_created_at: string | null; handover_at: string | null } | undefined;
+      if (!row) return false;
+      const after = (value: string | null | undefined, strict: boolean, slackMs = 0): boolean => {
+        if (value == null) return true;
+        const at = parseSqliteUtcMs(value);
+        if (!Number.isFinite(at)) return false;
+        return strict ? storedAt > at + slackMs : storedAt >= at + slackMs;
+      };
+      // created_at has one-second precision; reconciler.ts floors it, node-inventory compares it exactly.
+      if (!after(row.session_created_at, false, 999)) return false;
+      if (/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i.test(seat.session_id) && !(storedAt > decodeTime(seat.session_id))) return false;
+      if (!after(row.handover_at, true)) return false;
+      const tenure = new SessionRegistry(this.db).currentOccupantTenure(seat.node_id);
+      if (tenure && !after(tenure.bootAt, false, 1000)) return false;
+      if (hasActivityGrantsTable(this.db)) {
+        const grant = this.db.prepare("SELECT MAX(issued_at) AS issued_at FROM activity_grants WHERE node_id = ?")
+          .get(seat.node_id) as { issued_at: string | null } | undefined;
+        if (!after(grant?.issued_at, false)) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Use this existing reconciliation pass; no independent poll or process signalling is introduced. */

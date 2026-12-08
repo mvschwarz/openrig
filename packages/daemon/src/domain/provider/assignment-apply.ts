@@ -58,7 +58,7 @@ export interface ApplyDeps {
   now(): string;
 }
 
-const restartCommand = (seat: string) => `rig seat restart ${shellWord(seat)} --keep-conversation`;
+const restartCommand = (seat: string) => `rig seat restart ${shellWord(seat)} --keep-conversation --reason <text>`;
 
 /** Why no restart command is given for a seat its session name no longer reaches alone (another seat has it, or none does). */
 const NO_NAME = "It has no restart command: a restart reaches a seat by its session name, and that name doesn't reach this seat alone";

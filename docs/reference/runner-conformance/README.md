@@ -18,6 +18,7 @@ node check-runner.mjs --runner 'my-runner --agent-command {agent}' --name my-har
 - **`--cases 2,4`** runs only some cases. `--json` prints a machine-readable report. `--keep` keeps each launch's
   folder: the agent's message log, the launch record and the scenario.
 - **`--wait-ms 20000`** waits longer for each step (default 8000), for a runner whose agent takes a while to start. The check's shorter settling times, and the fake agent's own delays and holds, grow in proportion.
+- **`--launch-wait-ms 20000`** sets how long the check waits for what a runner does as it starts: opening its conversation, a failed handshake's error or exit, reopening a conversation and the agent's first requests (default: the `--wait-ms` value), apart from the protocol windows `--wait-ms` sets. Raise it on a slow or busy machine; the settling times above do not change with it.
 - **`--pass-env NAME`** passes one more variable through. Otherwise the runner gets only `PATH`, `HOME`, `USER`,
   `SHELL`, `LANG` and `TMPDIR`, plus the OpenRig variables.
 - **The exit status** is 0 when nothing fails, 1 when a case fails, and 2 for a usage or setup problem. An advisory result (4c, 7c) never changes it.
