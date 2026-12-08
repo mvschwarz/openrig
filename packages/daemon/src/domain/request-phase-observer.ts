@@ -8,7 +8,7 @@ import type { SlowOperationInstrumentation } from "./slow-op-recorder.js";
 export const DIAGNOSTIC_ATTEMPT_HEADER = "x-openrig-diagnostic-attempt";
 export const DIAGNOSTIC_LIMITS = { requestsPerMinute: 128, active: 128, phases: 16, ageMs: 60_000, tickWindow: 40 } as const;
 const UUID4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-type Route = "rigs_list" | "rig_nodes";
+type Route = "rigs_list" | "rig_nodes" | "rigs_nodes";
 type Phase = "node_arrival" | "hono_enter" | "hono_exit" | "handler_enter" | "handler_exit" | "sql_begin" | "sql_end" | "response_finish" | "response_close" | "request_aborted" | "trace_expired";
 type Fields = { status?: number; headersSent?: boolean; writableFinished?: boolean; failed?: boolean };
 export type QueryObservation = (phase: "begin" | "end", failed?: boolean) => void;
@@ -22,6 +22,7 @@ export function inventoryDiagnosticRoute(method: string | undefined, url: string
   if (method !== "GET" || !url) return null;
   const path = url.split("?", 1)[0];
   if (path === "/api/rigs") return "rigs_list";
+  if (path === "/api/rigs/nodes") return "rigs_nodes";
   return /^\/api\/rigs\/[^/]+\/nodes$/.test(path ?? "") ? "rig_nodes" : null;
 }
 

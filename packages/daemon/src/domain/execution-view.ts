@@ -1199,7 +1199,15 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   // Keep Git children serial and bounded per call; caches belong to this read,
   // so mutable refs (HEAD/main) are observed again on the next request.
   const q4: Record<string, unknown>[] = [];
-  for (const s of slices) q4.push(await ladderFor(s));
+  let sliceLoopStart = performance.now();
+  for (const s of slices) {
+    if (performance.now() - sliceLoopStart >= PROJECTION_SLICE_MS) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      opts?.signal?.throwIfAborted();
+      sliceLoopStart = performance.now();
+    }
+    q4.push(await ladderFor(s));
+  }
   // #2761: say once what the mission records for the ladder, so missing records never read as missing work.
   const withCandidate = q4.filter((l) => (l["built"] as { candidate_sha?: unknown }).candidate_sha !== INDETERMINATE).length;
   const withMergeReport = q4.filter((l) => !!(l["folded"] as { merge_report?: unknown }).merge_report).length;
@@ -1217,7 +1225,13 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
 
   // ---- Q2 sequencing ----
   const q2 = [];
+  sliceLoopStart = performance.now();
   for (const s of slices) {
+    if (performance.now() - sliceLoopStart >= PROJECTION_SLICE_MS) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      opts?.signal?.throwIfAborted();
+      sliceLoopStart = performance.now();
+    }
     const fm = s.frontmatter;
     const arranged = typeof s.id === "string" ? arrangementSlice(s.id, s.dir) : null;
     const dependsOn = arranged?.dependsOn ?? parseArrayField(fm["depends_on"]);

@@ -47,6 +47,7 @@ import type { EdgeOpOutcome } from "../domain/rig-edge-ops.js";
 import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
 import type { SelfAttachService } from "../domain/self-attach-service.js";
 import { reserveOperation, validOperationId } from "../domain/operation-correlation.js";
+import { projectRigNodesPayload } from "./sessions.js";
 
 export const rigsRoutes = new Hono();
 
@@ -161,6 +162,56 @@ rigsRoutes.get("/summary", (c) => {
     });
     return c.json(enriched);
   });
+});
+
+// GET /api/rigs/nodes — bulk node inventory projection across rigs (optional ?ids=a,b).
+// Must be registered before /:id to avoid Hono resolving "nodes" as a rig ID.
+// Selection rules:
+// - Omitted or whitespace-only ?ids= selects all non-archived rigs (or includes archived when ?includeArchived=true).
+// - Non-empty ?ids= splits on ',', trims, drops empty tokens, deduplicates preserving first-seen order
+//   (so ?ids=, selects none), omits unknown rig IDs, and includes existing empty or archived rigs by ID.
+rigsRoutes.get("/nodes", observeInventoryHandler, async (c) => {
+  const repo = getRepo(c);
+  const refresh = c.req.query("refresh") === "true";
+  if (refresh) {
+    const monitor = c.get("contextMonitor" as never) as { pollOnce(): Promise<void> } | undefined;
+    if (monitor) {
+      try {
+        await monitor.pollOnce();
+      } catch (err) {
+        return c.json({
+          error: "Context refresh failed. Stale data may be returned.",
+          code: "context_refresh_failed",
+          detail: err instanceof Error ? err.message : String(err),
+        }, 502);
+      }
+    }
+  }
+  const idsParam = c.req.query("ids");
+  let rigIds: string[];
+  if (idsParam !== undefined && idsParam.trim() !== "") {
+    const requested = [...new Set(idsParam.split(",").map((id) => id.trim()).filter(Boolean))];
+    if (requested.length === 0) {
+      rigIds = [];
+    } else {
+      const existing = new Set(
+        (repo.db.prepare(`SELECT id FROM rigs WHERE id IN (${requested.map(() => "?").join(",")})`).all(...requested) as Array<{ id: string }>)
+          .map((row) => row.id),
+      );
+      rigIds = requested.filter((id) => existing.has(id));
+    }
+  } else {
+    const includeArchived = c.req.query("includeArchived") === "true";
+    rigIds = repo.listRigs({ includeArchived }, observeInventoryQuery(c)).map((r) => r.id);
+  }
+  const full = c.req.query("full") === "true" || refresh;
+  const skipModel = c.req.query("model") === "false";
+  const assignedByDest = rigIds.length > 0 ? readAssignedWorkBySession(repo.db) : undefined;
+  const rigs: Record<string, unknown[]> = {};
+  for (const rigId of rigIds) {
+    rigs[rigId] = await projectRigNodesPayload(c, rigId, { full, skipModel, assignedByDest });
+  }
+  return c.json({ rigs });
 });
 
 // OPR.0.4.3.22 — GET /api/rigs/:id/status — the composed rig-status object.
