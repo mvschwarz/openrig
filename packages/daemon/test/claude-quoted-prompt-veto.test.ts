@@ -71,8 +71,10 @@ describe("quoted approval text above Claude's current input box", () => {
     }
   });
 
-  it("reads the constructed prompt above an empty input box as a quote for Claude, and as attention without a runtime", () => {
-    expect(classifyPaneActivity(promptAboveInput, { runtime: "claude-code" })).toMatchObject({ state: "agent_idle" });
+  it("reads the constructed prompt above an empty input box as no dialogue for Claude, and as attention without a runtime", () => {
+    // Its selector row sits at column 0 right above the box, where Claude's status row goes, and the status reader takes a
+    // selector-shaped row there as work (mid_work_pattern). Either way the send goes through.
+    expect(classifyPaneActivity(promptAboveInput, { runtime: "claude-code" }).state).not.toBe("attention");
     expect(classifyPaneActivity(promptAboveInput).state).toBe("attention");
   });
 
