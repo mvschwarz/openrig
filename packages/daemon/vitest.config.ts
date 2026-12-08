@@ -7,6 +7,9 @@ const timingFiles = ["test/ps-summary-stall-red.test.ts", "test/runner-conforman
 
 export default defineConfig({
   test: {
+    // Vitest 5 defaults clearMocks to true. Keep Vitest 4's behavior: mock-call history made at module scope, in a
+    // setup file or in a beforeAll survives into each test, so a "never called" assertion still sees those calls.
+    clearMocks: false,
     setupFiles: ["../../test/hermetic-env.setup.ts"],
     projects: [
       { extends: true, test: { name: "parallel", include: ["test/**/*.test.ts"], exclude: [...configDefaults.exclude, ...timingFiles], sequence: { groupOrder: 0 } } },
