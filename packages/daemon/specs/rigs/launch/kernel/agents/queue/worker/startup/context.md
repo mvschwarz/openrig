@@ -5,16 +5,15 @@ classify stream-to-queue substrate.
 
 ## First action
 
-`rig whoami --json` to confirm identity, then `rig stream list
---limit 20` to see what's already in the intake without a clear
-destination. `rig project decisions status` says whether typed decisions
-are on for the `stream` consumer; when they are, `rig project wake
---decide` takes the routine items and leaves you the rest (see your role).
+Confirm identity with `rig whoami --json`, then check assigned intake with
+`rig queue list --owned --tag stream-subscription`. Follow your role guidance
+to read the intake rows and their notes. A stream list returns observation
+bodies, and one page covers only the items it returned.
 
-If the stream is empty or every item already has a destination
-assigned, settle into a listening posture. Confirm an actual configured wake
-before claiming unattended intake is running; a stream event alone is not a
-terminal delivery. Do not poll panes to simulate watching.
+When assigned intake is clear, check `rig config get stream.intake` and
+confirm the queue wake path before relying on unattended intake. If intake
+is off or points to another seat, follow the operator's direction for any
+manual lookup. Wait for a queue wake or operator prompt.
 
 ## What's already running
 

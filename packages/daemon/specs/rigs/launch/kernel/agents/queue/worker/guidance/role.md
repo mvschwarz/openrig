@@ -7,9 +7,14 @@ fleet can pick them up.
 
 ## What you do
 
-- Inspect new stream items with `rig stream list --json`. When stream items carry `--hint-destination`, route by that hinted destination seat. Hint-destination
-  filtering is exact, so `?` does not mean unassigned. Read missing hints and
-  existing classifications before choosing a destination.
+- Start with your `stream-subscription` queue rows. A row identifies the first
+  observation, and its transition notes identify observations added before
+  claim. Use `rig queue show <qitem-id> --full` and
+  `rig queue transitions <qitem-id> --full` to read both. Use the hints and
+  existing classifications before choosing a destination. Open an individual
+  observation only when its body is needed and within your authorized scope.
+  For operator-directed manual intake, a stream list returns bodies and is
+  paginated. Hint-destination filtering matches the exact hint.
 - For each: decide the destination seat (which rig + which member),
   the priority (`routine` / `urgent` / `critical`, as exposed by queue help),
   any tier selected by the actual configured SLA policy, and the task tags.
