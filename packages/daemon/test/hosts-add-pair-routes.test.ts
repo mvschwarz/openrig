@@ -869,6 +869,8 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
   let targetPort: number;
   let targetState: { status: string; token?: string };
   let targetRequests: number;
+  let targetPasses: Array<string | undefined>;
+  let targetRedirect: boolean;
 
   beforeEach(async () => {
     home = mkdtempSync(join(tmpdir(), "mh1-pair-client-"));
@@ -880,8 +882,12 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
 
     targetState = { status: "pending" };
     targetRequests = 0;
+    targetPasses = [];
+    targetRedirect = false;
     target = http.createServer((req, res) => {
       targetRequests += 1;
+      targetPasses.push(req.headers["openrig-door-pass"] as string | undefined);
+      if (targetRedirect) { res.writeHead(302, { Location: "http://elsewhere.invalid/" }); res.end(); return; }
       if (req.method === "POST" && req.url === "/api/hosts/pair-request") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ pairId: "remote-pair-1", code: "123456", approvalQitemId: "qitem-x" }));
@@ -978,6 +984,41 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
     expect(yaml).toContain("vps-paired");
     expect(yaml).toContain(`bearer_file: ${tokenPath}`);
     expect(yaml).not.toContain("remote-bearer-value");
+  });
+
+  // A target behind a sign-in door admits only a request carrying its pass. The headers file is checked before the
+  // target is contacted, read again for each request (the renewer may replace it), sent on the request and every poll (a redirect is
+  // never followed with it), and kept on the paired entry.
+  it("headersFile: the pass goes on the request and each poll (read each time), and the paired entry keeps the file", async () => {
+    const file = join(home, "door.headers");
+    writeFileSync(file, "Openrig-Door-Pass: pass-one\n", { mode: 0o600 });
+    const started = await app.request("/api/hosts/pair", { method: "POST", headers: auth,
+      body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "door-paired", headersFile: file }) });
+    expect(started.status).toBe(200);
+    const { pairId } = await started.json() as { pairId: string };
+    writeFileSync(file, "Openrig-Door-Pass: pass-two\n");
+    targetState = { status: "approved", token: "remote-bearer-value" };
+    const done = await app.request(`/api/hosts/pair/${pairId}`, { headers: auth });
+    expect(((await done.json()) as { status: string }).status).toBe("approved");
+    expect(targetPasses).toEqual(["pass-one", "pass-two"]);
+    expect(readFileSync(join(home, "hosts.yaml"), "utf8")).toContain(`headers_file: ${file}`);
+  });
+
+  it("headersFile: a relative path or a file that isn't Name: value lines is refused before the target is contacted; a redirect isn't followed", async () => {
+    const start = (headersFile: string) => app.request("/api/hosts/pair", { method: "POST", headers: auth,
+      body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "door-paired", headersFile }) });
+    const rel = await start("door.headers");
+    expect(rel.status).toBe(400); expect(await rel.json()).toMatchObject({ error: "pair_headers_invalid" });
+    expect((await start(join(home, "missing.headers"))).status).toBe(400);
+    const owned = join(home, "owned.headers"); writeFileSync(owned, "Authorization: Bearer x\n");
+    expect((await start(owned)).status).toBe(400);
+    expect(targetRequests).toBe(0);
+    const ok = join(home, "ok.headers"); writeFileSync(ok, "Openrig-Door-Pass: p\n");
+    targetRedirect = true;
+    const redirected = await start(ok);
+    expect(redirected.status).toBe(502); expect(await redirected.json()).toMatchObject({ error: "pair_target_redirected" });
+    expect(existsSync(join(home, "hosts.yaml"))).toBe(false);
+    expect(existsSync(join(home, "secrets"))).toBe(false);
   });
 
   it("denied walk: NOTHING persists (no token file, no registry entry)", async () => {

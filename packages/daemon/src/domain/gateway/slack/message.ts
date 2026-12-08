@@ -295,7 +295,7 @@ function convertMarkdown(text: string, openFence: string): { text: string; openF
   const lines = redactSecrets(text).split("\n").map((line) => {
     const marker = FENCE_PATTERN.exec(line)?.[1];
     if (fence) {
-      if (marker && marker[0] === fence[0] && marker.length >= fence.length && /^ {0,3}[`~]+\s*$/.test(line)) fence = "";
+      if (marker && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = "";
       return escapeSlackText(line);
     }
     if (marker) {

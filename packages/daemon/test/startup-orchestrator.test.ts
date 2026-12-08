@@ -1784,6 +1784,25 @@ describe("StartupOrchestrator", () => {
     expect(new AppliedLaunchObservationStore(db).readCurrent(seed.nodeId)).toMatchObject(appliedLaunch);
   });
 
+  it.each(["trust_gate", "returned_to_shell"] as const)("records a successful launch's status line decision only for readiness attention: %s", async code => {
+    const seed = seedSession();
+    const generation = sessionRegistry.currentOccupantTenure(seed.nodeId)!.generationUuid;
+    const appliedLaunch = { ...observeClaudePermission("--permission-mode acceptEdits"),
+      statusLineDecision: { decision: "kept_custom", layer: "local", collectorAdded: false } as const };
+    const adapter = mockAdapter({
+      launchHarness: vi.fn(async () => ({ ok: true, appliedLaunch })),
+      checkReady: vi.fn(async () => ({ ready: false, code, reason: "fixture readiness failure" })),
+    });
+    const result = await createOrchestrator().startNode(makeInput(seed, { adapter, readinessTimeoutMs: 0 }));
+    expect(result).toMatchObject({ ok: false, startupStatus: code === "trust_gate" ? "attention_required" : "failed" });
+    const observation = new AppliedLaunchObservationStore(db).readCurrent(seed.nodeId);
+    if (code === "trust_gate") {
+      expect(observation).toMatchObject({ ...appliedLaunch, generationUuid: generation });
+    } else {
+      expect(observation).toBeNull();
+    }
+  });
+
   it("binds a delayed launch observation to the generation that actually launched", async () => {
     const seed = seedSession();
     const launchedGeneration = sessionRegistry.currentOccupantTenure(seed.nodeId)!.generationUuid;
@@ -2946,6 +2965,98 @@ describe("StartupOrchestrator", () => {
     expect(deriveOriented(db, seed.nodeId)).toBe("verified");
     return { seed, submit };
   }
+
+  // #4527: a seat that never started resumes as usual and starts fresh only on its runtime's own report that the
+  // conversation doesn't exist. The runtime looks in the home it actually uses, so nothing here reads a home.
+  describe("#4527 freshOnMissingConversation", () => {
+    const missing = { ok: false as const, error: "Claude resume failed: no conversation found for the requested session",
+      recovery: "retry_fresh" as const, missingConversation: true as const };
+    // The contained resume replays nothing; the seat's fresh-start inputs are what a fresh launch of it has.
+    const freshBinding = { ...makeBinding(), cwd: "/seat/fresh" };
+    const freshInputs = () => ({ binding: freshBinding, plan: emptyPlan(), resolvedStartupFiles: [],
+      startupActions: [makeAction({ type: "send_text", value: "the seat's role text" })], refreshClaudeFragments: true });
+    async function start(first: Awaited<ReturnType<RuntimeAdapter["launchHarness"]>>, withFresh: boolean) {
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValue({ ok: true });
+      launch.mockResolvedValueOnce(first);
+      const freshOnMissingConversation = vi.fn(freshInputs);
+      const result = await createOrchestrator().startNode(makeInput(seed, {
+        isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }), ...(withFresh ? { freshOnMissingConversation } : {}),
+      }));
+      return { result, launch, freshOnMissingConversation };
+    }
+
+    it("starts fresh when the runtime reports the conversation missing, with the seat's fresh-start inputs and no earlier-session recap", async () => {
+      const { result, launch, freshOnMissingConversation } = await start(missing, true);
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(launch.mock.calls[0]![1].resumeToken).toBe("assigned-id");
+      expect(launch.mock.calls[1]![1].resumeToken).toBeUndefined();
+      expect(freshOnMissingConversation).toHaveBeenCalledOnce();
+      // The fresh start ran with the seat's own binding and actions, which the resume's emptied plan didn't have.
+      expect(launch.mock.calls[1]![0].cwd).toBe("/seat/fresh");
+      expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toContain("the seat's role text");
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "fresh", freshAfterMissingConversation: true });
+      expect((result.warnings ?? []).filter(w => w.includes("earlier-session recap"))).toEqual([]);
+    });
+
+    // Thread AqoHq: the fresh start runs in the fresh-start context, not the restore it began as, so an action that applies
+    // only to a fresh start, or isn't idempotent, still runs.
+    it("runs the fresh start as a fresh start: fresh-only and non-idempotent actions run", async () => {
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValue({ ok: true });
+      launch.mockResolvedValueOnce(missing);
+      const result = await createOrchestrator().startNode(makeInput(seed, {
+        isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }),
+        freshOnMissingConversation: () => ({ ...freshInputs(), startupActions: [
+          makeAction({ type: "send_text", value: "fresh-only text", appliesOn: ["fresh_start"] }),
+          makeAction({ type: "send_text", value: "once-only text", idempotent: false }),
+        ] }),
+      }));
+      expect(result).toMatchObject({ ok: true, freshAfterMissingConversation: true });
+      const sent = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
+      expect(sent).toContain("fresh-only text");
+      expect(sent).toContain("once-only text");
+    });
+
+    it("resumes when the runtime finds the conversation, in whatever home it keeps it (a launch wrapper's, say), replaying nothing", async () => {
+      // A managed Claude resume that worked returns the identity it resumed.
+      const { result, launch, freshOnMissingConversation } = await start({ ok: true, resumeToken: "assigned-id", resumeType: "claude_id" }, true);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(freshOnMissingConversation).not.toHaveBeenCalled();
+      expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).not.toContain("the seat's role text");
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "resumed" });
+      expect(result).not.toHaveProperty("freshAfterMissingConversation");
+    });
+
+    it("a missing conversation fails as before when the seat's fresh-start inputs can't be had", async () => {
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValueOnce(missing);
+      const result = await createOrchestrator().startNode(makeInput(seed, {
+        isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }), freshOnMissingConversation: () => null,
+      }));
+      expect(launch).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ ok: false, missingConversation: true });
+    });
+
+    it.each([
+      ["the pane went back to its shell", { ok: false as const, error: "Claude resume failed: pane returned to shell instead of entering Claude", recovery: "retry_fresh" as const }],
+      ["the runtime needs a sign-in", { ok: false as const, error: "Claude needs sign-in", recovery: "attention_required" as const }],
+      ["the launch fails outright", { ok: false as const, error: "tmux send failed" }],
+    ])("doesn't start fresh when %s", async (_case, failure) => {
+      const { result, launch } = await start(failure, true);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(result.ok).toBe(false);
+    });
+
+    it("without it, a missing conversation fails as before", async () => {
+      const { result, launch } = await start(missing, false);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ ok: false, missingConversation: true });
+    });
+  });
 
   describe.each(["fresh", "fresh-fallback"] as const)("%s lean proof boundary", (mode) => {
     const launchInput = mode === "fresh-fallback"

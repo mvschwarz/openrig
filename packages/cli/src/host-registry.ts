@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { getDefaultOpenRigPath, getOpenRigHome } from "./openrig-compat.js";
 import { VIRTUAL_DOMAIN_TOKENS } from "./session-name.js";
 import type { FailedStep } from "./cross-host-types.js";
-import { DaemonClient, RemoteOutcomeUnconfirmedError, operatorAuthHeaders } from "./client.js";
+import { DaemonClient, RemoteOutcomeUnconfirmedError, headersFileFor, operatorAuthHeaders } from "./client.js";
 
 export type { FailedStep };
 
@@ -138,6 +138,8 @@ export interface ReverseHostEntry {
   transport: "reverse";
   bearer_env?: string;
   bearer_file?: string;
+  /** Extra request headers for what this home sends it over the channel (a door's Openrig-Door-Pass), read per request. */
+  headers_file?: string;
   notes?: string;
 }
 
@@ -331,7 +333,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
 
     if (isReverse) {
       // A machine that dials in is never called, so it takes no address; its one bearer is the pairing token (the daemon's twin).
-      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"] as const) {
+      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
         if (entry[key] !== undefined) {
           return { ok: false, error: `${prefix}.${key}: a reverse host dials its home daemon and is never called, so it takes no ${key}` };
         }
@@ -345,11 +347,18 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (typeof value !== "string" || value.trim() === "") {
         return { ok: false, error: `${prefix}.${bearerEnv !== undefined ? "bearer_env" : "bearer_file"}: must be a non-empty string` };
       }
+      // Extra headers for the requests this home sends it over its channel (a door in front of that machine's daemon, which admits a
+      // request carrying its Openrig-Door-Pass): the file is read per request, as for an http host; never an address.
+      const reverseHeadersFile = entry["headers_file"];
+      if (reverseHeadersFile !== undefined && (typeof reverseHeadersFile !== "string" || reverseHeadersFile.trim() === "")) {
+        return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
+      }
       reverseHosts.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
         transport: "reverse",
         ...(bearerEnv !== undefined ? { bearer_env: bearerEnv as string } : { bearer_file: bearerFile as string }),
+        ...(reverseHeadersFile !== undefined ? { headers_file: reverseHeadersFile as string } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
       continue;
@@ -519,6 +528,10 @@ export function reverseViaLocalDaemon(reverse: ReverseHostEntry, localBaseUrl: s
     transport: "http",
     url: `${localBaseUrl.replace(/\/+$/, "")}/api/hosts/${encodeURIComponent(reverse.id)}/via`,
     ...bearer,
+    // This machine's own daemon behind its sign-in door (OPENRIG_URL names the door): the first hop carries OPENRIG_HEADERS_FILE's pass,
+    // exactly as every other local call does (headersFileFor: only for that same origin), read per request. The machine at the far end
+    // gets its own door's pass from the home's entry (the daemon's via route), never this one.
+    ...(headersFileFor(localBaseUrl) ? { headers_file: headersFileFor(localBaseUrl) } : {}),
     ...(reverse.notes !== undefined ? { notes: reverse.notes } : {}),
   };
 }
@@ -637,8 +650,8 @@ const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly stri
   ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
   http: ["url", "notes", "queue_delivery", "headers_file"],
   pull: ["hostId", "notes"],
-  // A machine that dials in: its notes only; its credential changes by pairing again.
-  reverse: ["notes"],
+  // A machine that dials in: its notes and its extra request headers (a door's pass); its credential changes by pairing again.
+  reverse: ["notes", "headers_file"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
@@ -730,10 +743,21 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
 /** Record that `rig host pair` wrote this token file as it is now: its marker (<file>.paired) names the sha256 of its bytes, the
  *  daemon's rule (paired-token.ts), so removing the host deletes the file and pairing it again starts clean. Throws when it can't be
  *  written. */
-export function recordPairingTokenFile(tokenFile: string): void {
+export function recordPairingTokenFile(tokenFile: string, bytes: Buffer = readFileSync(tokenFile)): void {
+  // The bytes pairing WROTE when it has them (the daemon's rule, paired-token.ts): a file replaced between its write and this marker is
+  // never recorded as pairing's.
   const marker = `${tokenFile}.paired`, tmp = `${marker}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, `${createHash("sha256").update(readFileSync(tokenFile)).digest("hex")}\n`, { mode: 0o600, flag: "wx" });
+  writeFileSync(tmp, `${createHash("sha256").update(bytes).digest("hex")}\n`, { mode: 0o600, flag: "wx" });
   try { renameSync(tmp, marker); } catch (err) { rmSync(tmp, { force: true }); throw err; }
+}
+
+/** Undo pairing's own write: the token file only while it still holds exactly `bytes` (or, after a failed write, a part of them), and
+ *  its marker only while it names them. Another writer's file in between stays. -> whether the token file was removed. */
+export function undoPairingTokenFile(tokenFile: string, bytes: Buffer): boolean {
+  let removed = false;
+  try { const now = readFileSync(tokenFile); if (now.length <= bytes.length && bytes.subarray(0, now.length).equals(now)) { rmSync(tokenFile, { force: true }); removed = true; } } catch { /* gone or unreadable: left */ }
+  try { if (readFileSync(`${tokenFile}.paired`, "utf8").trim() === createHash("sha256").update(bytes).digest("hex")) rmSync(`${tokenFile}.paired`, { force: true }); } catch { /* none */ }
+  return removed;
 }
 
 /** Remove ONE entry — only the registry entry; nothing else is touched. */

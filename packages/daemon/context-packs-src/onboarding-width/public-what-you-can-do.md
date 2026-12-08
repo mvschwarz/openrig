@@ -1285,7 +1285,12 @@ not have to tear one down to change it, and you rarely have to start from nothin
   wrapper's choice of Claude, and doesn't install updates. It doesn't choose an account: the relaunch
   uses the seat's current auth reference, which the plan names. `--verify` re-reads
   the replacement and its conversation. See "Restarting a Claude Code seat in place" in the RigSpec
-  reference.
+  reference. With `--rig <rig>` (or `--all-rigs`) and no seat, it plans a rig's Claude Code seats
+  together. Applying the plan's digest restarts them one at a time, idle ones only with
+  `--wait-for-idle`. The plan leaves out the seat running the command, so applying it doesn't
+  restart that seat; restart it on its own with
+  `rig seat restart <seat> --keep-conversation --reason <text>`. See
+  "Restarting a rig's Claude Code seats in place".
 - **`rig add`** / **`rig expand`** — graft one more member, or a whole new pod, onto a rig that is
   already running. `rig add`, `rig grow` and `rig remove` take the rig's name or ID; a name two active rigs share is refused
   with `rig_ambiguous` and the candidates. `rig grow --new-pod` and `rig expand` are one ingress; choose by input shape.
