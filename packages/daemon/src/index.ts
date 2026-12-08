@@ -14,6 +14,7 @@ import { resolveDaemonDbPath } from "./daemon-db-path.js";
 import { daemonEntryArguments } from "./daemon-entry-arguments.js";
 import { createGuestActivityApp } from "./server.js";
 import { createDaemon } from "./startup.js";
+import { startLifecycleHeartbeat, type LifecycleHeartbeat } from "./db/heartbeat-worker.js";
 import { removeParentSessionEnv } from "./domain/parent-session-env.js";
 import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
 import { runQueueRetentionSweep, RETENTION_DEFAULTS } from "./domain/queue-retention.js";
@@ -460,7 +461,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   let stuckSweepTimer: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
   // P7 — lifecycle heartbeat: advance last-seen every tick while running.
-  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeat: LifecycleHeartbeat | null = null;
   const servers: ServerType[] = [];
   if (guestPort !== undefined) {
     const guest = createGuestActivityApp(deps);
@@ -505,6 +506,10 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // #2940: keep_alive seats are watched from here on; boot-time recovery stays with the kernel boot in createDaemon.
         deps.keepAliveSupervisor?.start();
         deps.networkConnector?.start();
+        // a machine linked to a home that can't reach it dials that home now (dial-home.json; nothing to do otherwise).
+        deps.homeDialer?.start();
+        // The fleet inventory export on its own timer: with no enrollment it makes no call.
+        deps.fleetInventory?.start();
         // Guarded-delivery restart recovery runs in createDaemon, before the hook bridge's sweep can take a claim.
         // S10 — start the gateway subsystem's NETWORK services (replay, outbound poll,
         // Socket Mode inbound) post-bind, contextMonitor pattern: the composed wire is
@@ -541,13 +546,12 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // P7 — lifecycle heartbeat (advances last-seen). A write failure logs and
         // continues (the render degrades to an older last-seen honestly); the
         // store guards not-stopped so a tick can never pass stopped_at.
-        heartbeatTimer = setInterval(() => {
-          try {
-            deps.daemonLifecycleStore.recordHeartbeat(new Date().toISOString());
-          } catch (err) {
-            console.error("[lifecycle-heartbeat] write failed (non-fatal)", err);
-          }
-        }, HEARTBEAT_INTERVAL_MS);
+        // #3895: written from a worker connection once it is ready (main thread until then, or if it can't run).
+        heartbeat = startLifecycleHeartbeat(
+          deps.rigRepo.db,
+          (nowIso) => deps.daemonLifecycleStore.recordHeartbeat(nowIso),
+          HEARTBEAT_INTERVAL_MS,
+        );
       }
     });
     exitOnListenFailure(srv, host, p, true);
@@ -564,17 +568,20 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     receiptPath: path.join(OPENRIG_HOME, DAEMON_SHUTDOWN_RECEIPT),
     phases: [
       // First, so no keep_alive relaunch starts while the daemon goes down; a tick in flight gets a short bounded wait.
-      // Nothing is written to sessions: seats that survive stay as they are.
-      ["keep-alive", () => deps.keepAliveSupervisor?.stop()],
+      // Nothing is written to sessions: seats that survive stay as they are. Queue wake windows stop opening here, at the
+      // start, before this phase waits: a request still admitted can't open one during shutdown (#4490).
+      ["keep-alive", () => { deps.queueRepo?.beginStoppingWakeWindows(); return deps.keepAliveSupervisor?.stop(); }],
       // While transport still works: let the delivery in flight finish; the rest wait for the next start.
-      ["wake-recovery", () => wakeRecovery.stop()],
+      // Open queue wake windows are cancelled too: their rows stay pending for the next start's recovery. A window's
+      // send already under way is awaited, within the same shutdown budget (#4490).
+      ["wake-recovery", () => Promise.all([deps.queueRepo?.stopWakeWindows(), wakeRecovery.stop()])],
       ["terminal-following", () => deps.terminalService?.stop()],
       ["rex-status", () => deps.rexStatusRelay?.stop()],
-      ["timers", () => {
+      ["timers", async () => {
         deps.resumeMetadataRefresher?.stop();
-        if (heartbeatTimer) clearInterval(heartbeatTimer);
         if (retentionTimer) clearInterval(retentionTimer);
         if (stuckSweepTimer) stuckSweepTimer.stop();
+        await heartbeat?.stop();
       }],
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
@@ -583,7 +590,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["watchdog", () => deps.watchdogScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
-      ["network-connector", () => deps.networkConnector?.stop()],
+      ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
+      // The machine side of a link to its home (rig host dial-home): its dial loop and live channel end with the daemon.
+      ["home-dialer", () => deps.homeDialer?.stop()],
       ["stream-intake", () => deps.streamIntakeCoordinator?.stop()],
       ["draft-delivery", () => deps.sessionTransport?.guardedDelivery?.stop()],
       ["seat-activity", () => deps.seatActivityService?.stop()],

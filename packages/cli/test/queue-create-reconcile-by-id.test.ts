@@ -389,12 +389,17 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       ["reports no host id", { status: 200, data: {} }],
       ["has a host id this CLI couldn't read", { status: 503, data: {} }],
     ])("a daemon that %s", async (_case, health) => {
-      await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], { [`${LOCAL}/healthz`]: health, [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW } });
+      const { calls } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], { [`${LOCAL}/healthz`]: health, [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW } });
+      expect(posts(calls)).toHaveLength(1);
       const all = stderr.join("\n");
       expect(all).toContain("a retry may deliver it again: check that host first");
       expect(all).toContain(`retry with the same --id '${ID}' only if it isn't there`);
       expect(all).not.toContain("can't match a retry");
       expect(all).not.toContain(`Retry with the same --id`);
+      expect(JSON.parse(stdout.join("\n"))).toMatchObject({
+        ...FORWARD_UNKNOWN.data, qitemId: ID,
+        recovery: expect.stringContaining(`check that host first, then retry with the same --id '${ID}' only if it isn't there`),
+      });
       expect(process.exitCode).toBe(2);
     });
 
@@ -410,6 +415,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       expect(all).toContain("couldn't read the row back from host 'vps-b'");
       expect(all).toContain("a retry may deliver it again: check that host first");
       expect(all).not.toContain("Retry with the same --id");
+      expect(JSON.parse(stdout.join("\n")).recovery).toContain(`check that host first, then retry with the same --id '${ID}' only if it isn't there`);
     });
 
     it("a forward whose host isn't in the registry, from a daemon with a host id that names this seat, keeps the plain retry advice", async () => {
@@ -419,6 +425,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       expect(all).toContain("couldn't read the row back from host 'vps-b'");
       expect(all).toContain(`Retry with the same --id '${ID}'.`);
       expect(all).not.toContain("check that host first");
+      expect(JSON.parse(stdout.join("\n")).recovery).not.toContain("check that host first");
     });
 
     it("a local create under a daemon with no host id keeps the plain retry advice: the same daemon matches its own row", async () => {
@@ -437,7 +444,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     // #4345: the receiver's own answer that the row has no recorded sender (a request relayed by a proxy to this home's own
     // daemon, say): a retry isn't matched to it there, whatever host id the daemon reported.
     it.each(["sender-unrecorded", "cross-host-unrecorded"])("the receiver answering %s gives check-first advice, whatever the health id says", async (rowUnderId) => {
-      await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], {
+      const { calls } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], {
         [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
         [BY_SENDER_READ]: { status: 404, data: { error: "qitem_not_found", rowUnderId } },
       });
@@ -445,6 +452,9 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       expect(all).toContain("work whose sender wasn't recorded");
       expect(all).toContain("a retry may deliver it again: check that host first");
       expect(all).not.toContain("Retry with the same --id");
+      expect(posts(calls)).toHaveLength(1);
+      expect(readBacks(calls)).toHaveLength(1);
+      expect(JSON.parse(stdout.join("\n")).recovery).toContain(`check that host first, then retry with the same --id '${ID}' only if it isn't there`);
     });
 
     it("a receiver that reports no row yet keeps the plain retry advice for a sender it recorded", async () => {
@@ -453,6 +463,29 @@ describe("a queue create that got no answer is read back once by its ID", () => 
         [BY_SENDER_READ]: { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } },
       });
       expect(stderr.join("\n")).toContain(`Retry with the same --id '${ID}'.`);
+    });
+
+    it.each(["structured failure", "timeout"] as const)("an older receiver holding a different row gives check-first advice after a %s", async (failure) => {
+      const writeError = new DaemonTimeoutError("create timed out");
+      const { calls, error } = await run("dev@rig-b@vps-b", [failure === "timeout" ? writeError : FORWARD_UNKNOWN], {
+        [`${LOCAL}/healthz`]: { status: 200, data: {} },
+        [`${REMOTE}/api/queue/by-sender/${ID}?sender=unknown`]: new DaemonResponseError(404, "404 Not Found"),
+        [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: { ...REMOTE_ROW, destinationSession: "other@rig-b" } },
+      });
+      const advice = `check that host first, then retry with the same --id '${ID}' only if it isn't there`;
+      expect(posts(calls)).toHaveLength(1);
+      expect(readBacks(calls)).toHaveLength(2);
+      expect(stderr.join("\n")).toContain("Don't reuse this ID for other work.");
+      if (failure === "timeout") {
+        expect(error).toBe(writeError);
+        expect(writeError.message).toContain(advice);
+      } else {
+        expect(JSON.parse(stdout.join("\n"))).toMatchObject({
+          ...FORWARD_UNKNOWN.data, qitemId: ID, recovery: expect.stringContaining(advice),
+        });
+        expect(process.exitCode).toBe(2);
+      }
+      expect(stderr.join("\n")).toContain(advice);
     });
 
     it.each<[string, Reply, "there" | "unknown", string]>([
@@ -726,7 +759,10 @@ describe("a queue create that got no answer is read back once by its ID", () => 
           if (method === "POST") throw new TypeError("connection lost");
           return Response.json({ error: "qitem_not_found", rowUnderId: "sender-unrecorded" }, { status: 404 });
         });
-        expect(error).not.toBeNull();
+        expect(error).toMatchObject({
+          name: "DaemonConnectionError", writeOutcome: "unknown",
+          message: expect.stringContaining(`check that host first, then retry with the same --id '${ID}' only if it isn't there`),
+        });
         expect(requests.filter((req) => req.method === "POST")).toEqual([expect.objectContaining({ sender: "lead@rig-a@host-a" })]);
         const all = stderr.join("\n");
         expect(all).toContain("a retry may deliver it again: check that host first");
@@ -796,6 +832,22 @@ describe("a queue create that got no answer is read back once by its ID", () => 
         expect(requests.filter((r) => r.method === "POST")).toHaveLength(1);
         expect(error).not.toBeNull();
         expect(stderr.join("\n")).toContain(`isn't this create (its source differs)`);
+      });
+
+      it("keeps the original create error when an older daemon's by-ID response is unreadable", async () => {
+        const { requests, error } = await runReal((method, url) => {
+          if (url.pathname === "/healthz") return Response.json({ selfHostId: "host-b" });
+          if (method === "POST") throw new TypeError("create response lost");
+          if (url.pathname.startsWith("/api/queue/by-sender/")) return new Response("404 Not Found", { status: 404 });
+          return new Response("{", { status: 200 });
+        });
+        expect(requests.filter((request) => request.method === "POST")).toHaveLength(1);
+        expect(requests.filter((request) => request.path === `/api/queue/${ID}`)).toHaveLength(1);
+        expect(error).toMatchObject({
+          name: "DaemonConnectionError", writeOutcome: "unknown",
+          message: expect.stringContaining(`check that host first, then retry with the same --id '${ID}' only if it isn't there`),
+        });
+        expect(stderr.join("\n")).toContain(`Reading row ${ID} back didn't answer`);
       });
     });
 

@@ -17,7 +17,7 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { SliceDetailProjector } from "../src/domain/slices/slice-detail-projector.js";
 import { SliceIndexer } from "../src/domain/slices/slice-indexer.js";
 import { ViewProjector } from "../src/domain/view-projector.js";
-import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { eraseQueue, type EraseScope } from "../src/domain/queue-erasure.js";
 import { RETURN_ROUTE_NOT_CARRIED_TAG } from "../src/domain/return-route.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
@@ -2565,6 +2565,88 @@ describe("erasure of a staged pull item", () => {
     expect((await listing()).items).toEqual([]);
   });
 
+  it("scrubbing a shared id retires the stage without changing how the surviving row answers creates", async () => {
+    const qitemId = "qitem-shared-scrub";
+    const create = (destinationSession: string, sourceSession = "orch@rig-a") => as("host-sender", () => sender.app.request("/api/queue/create", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": sourceSession },
+      body: JSON.stringify({ qitemId, sourceSession, destinationSession, body: "queue words", nudge: false }),
+    }, LOCAL));
+    expect((await create("dev@rig-b")).status).toBe(201);
+    // A database from before the routes kept these ids separate can contain both records.
+    sender.db.prepare(`INSERT INTO queue_pull_staged (qitem_id, receiver, source_session, destination_session, payload, digest, staged_at)
+      VALUES (?, 'laptop', 'orch@rig-a@host-sender', 'dev@rig-b', '{"create":{"body":"staged words"}}', 'sha256:x', '2026-12-01T00:00:00Z')`).run(qitemId);
+
+    const report = await as("host-sender", () => erase(qitemId, "scrub"));
+    expect(report.error).toBeUndefined();
+    expect(stagedCount(qitemId)).toBe(0);
+    const marker = sender.db.prepare("SELECT origin_host_id, record_kind FROM queue_erased_ids WHERE qitem_id = ?");
+    expect(marker.get(qitemId)).toEqual({ origin_host_id: "host-sender", record_kind: "staged-pull" });
+    const surviving = sender.repo.getById(qitemId);
+    expect(surviving).toMatchObject({ qitemId, body: "", contentErasedAt: expect.any(String) });
+
+    const retry = await create("dev@rig-b");
+    expect(retry.status).toBe(201);
+    expect(retry.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+    expect(await retry.json()).toMatchObject({ qitemId, body: "", contentErasedAt: surviving?.contentErasedAt });
+    for (const conflict of [await create("other@rig-b"), await create("dev@rig-b", "other@rig-a")]) {
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({ error: "qitem_id_reuse" });
+    }
+    expect(sender.repo.getById(qitemId)).toEqual(surviving);
+    await expect(as("host-sender", () => staged(qitemId))).rejects.toMatchObject({ code: "qitem_erased" });
+  });
+
+  it("refuses queue creates for an erased staged-only id and explains how to submit different work", async () => {
+    const qitemId = "qitem-erased-stage-create";
+    staged(qitemId);
+    expect((await as("host-sender", () => erase(qitemId, "delete"))).error).toBeUndefined();
+    const sourceSession = "orch@rig-a";
+    const response = await as("host-sender", () => sender.app.request("/api/queue/create", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": sourceSession },
+      body: JSON.stringify({ qitemId, sourceSession, destinationSession: "dev@rig-b", body: "different work", nudge: false }),
+    }, LOCAL));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: "qitem_erased",
+      message: `Staged pull item ${qitemId} was erased on this host. Use a new ID for different work.` });
+    expect(sender.repo.getById(qitemId)).toBeNull();
+    expect(stagedCount(qitemId)).toBe(0);
+  });
+
+  it.each([
+    { label: "a local create beside another sender's scrubbed row", holder: "host-other", origin: "host-sender", scrub: true, relay: null, unknown: false },
+    { label: "a relay from the erased stage's sender", holder: "host-other", origin: "host-relay", scrub: false, relay: "host-relay", unknown: false },
+    { label: "a relay with unknown origin", holder: "host-other", origin: "host-sender", scrub: false, relay: "host-relay", unknown: true },
+    { label: "a relay naming this host beside its scrubbed row", holder: "host-sender", origin: "host-sender", scrub: true, relay: "host-sender", unknown: false },
+  ])("an unrelated row does not let $label recreate an erased stage", async ({ holder, origin, scrub, relay, unknown }) => {
+    const qitemId = "qitem-erased-stage-reuse";
+    staged(qitemId);
+    await sender.repo.create({ qitemId, sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "queue words", nudge: false });
+    recordItemOrigin(sender.db, qitemId, holder, null);
+    const report = await as("host-sender", () => scrub ? erase(qitemId, "scrub") : eraseQueue(sender.db, {
+      apply: true, nowIso: "2026-12-07T00:00:00Z", scope: { kind: "ids", entries: [{ qitemId, action: "delete",
+        record: "staged-pull", originHostId: origin, markerKind: "staged-pull", batch: "stage-erase" }],
+      commits: [{ batch: "stage-erase", committed: true }] },
+    }));
+    expect(report.error).toBeUndefined();
+    expect(stagedCount(qitemId)).toBe(0);
+    const surviving = sender.repo.getById(qitemId);
+    const sourceSession = relay === null ? "caller@rig-a" : `caller@rig-a@${relay}`;
+    const headers: Record<string, string> = { "Content-Type": "application/json", "X-OpenRig-Session": sourceSession };
+    if (relay !== null) {
+      headers["X-OpenRig-Relay"] = relay;
+      headers["X-OpenRig-Provenance"] = "transport:v1";
+    }
+    if (unknown) headers["X-OpenRig-Origin-Unknown"] = "true";
+    const response = await as("host-sender", () => sender.app.request("/api/queue/create", {
+      method: "POST", headers,
+      body: JSON.stringify({ qitemId, sourceSession, destinationSession: "dev@rig-b", body: "erased work", nudge: false }),
+    }, relay === null ? LOCAL : undefined));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: "qitem_erased" });
+    expect(sender.db.prepare("SELECT qitem_id FROM queue_items").pluck().all()).toEqual([qitemId]);
+    expect(sender.repo.getById(qitemId)).toEqual(surviving);
+  });
+
   it("one id names one thing: a queue row's id isn't staged, and a staged id isn't made a local row", async () => {
     await sender.repo.create({ qitemId: "qitem-y3", sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "row", nudge: false });
     expect(() => staged("qitem-y3")).toThrow(/already a queue row/);
@@ -2634,6 +2716,40 @@ describe("erasure of a staged pull item", () => {
     }));
     return eraseQueue(db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries, commits } });
   };
+
+  it("replays a shared-ID scrub with only the staged item's origin in the marker", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-scrub-ledger-"));
+    const qitemId = "qitem-shared-ledger";
+    try {
+      staged(qitemId);
+      await sender.repo.create({ qitemId, sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "queue words", nudge: false });
+      recordItemOrigin(sender.db, qitemId, "host-other", null);
+      const restored = new Database(sender.db.serialize());
+      try {
+        const ledgerPath = join(dir, "ledger.jsonl");
+        const nowIso = "2026-12-07T00:00:00Z";
+        const marker = (db: Database.Database) =>
+          db.prepare("SELECT origin_host_id, record_kind FROM queue_erased_ids WHERE qitem_id = ?").get(qitemId);
+        const report = await as("host-sender", () => eraseQueue(sender.db, { apply: true, nowIso, ledgerPath,
+          scope: { kind: "ids", entries: [{ qitemId, action: "scrub" }] } }));
+        expect(report.error).toBeUndefined();
+        expect(marker(sender.db)).toEqual({ origin_host_id: "host-sender", record_kind: "staged-pull" });
+        type IdScope = Extract<EraseScope, { kind: "ids" }>;
+        const lines = ledgerEntries(ledgerPath);
+        const entries = lines.filter(line => typeof line.qitemId === "string") as IdScope["entries"];
+        const commits = lines.filter(line => typeof line.committed === "boolean") as IdScope["commits"];
+        const replayed = await eraseQueue(restored, { apply: true, nowIso, scope: { kind: "ids", entries, commits } });
+        expect(replayed.error).toBeUndefined();
+        expect(restored.prepare("SELECT body FROM queue_items WHERE qitem_id = ?").get(qitemId)).toEqual({ body: "" });
+        expect(restored.prepare("SELECT 1 FROM queue_pull_staged WHERE qitem_id = ?").get(qitemId)).toBeUndefined();
+        expect(marker(restored)).toEqual(marker(sender.db));
+      } finally {
+        restored.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it("a replayed staged-only erasure never reaches an unrelated restored row with that id, from the repository or a direct insert", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pull-ledger-"));

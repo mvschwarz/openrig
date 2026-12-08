@@ -83,7 +83,7 @@ const EDGE_KEYS = new Set(["kind", "from", "to"]);
  * unknown structural key before that literal can make accepted input vanish.
  * This stays deliberately small: one check over the four topology object
  * levels, not a second schema framework. */
-function validateManagedBlocks(raw: unknown): string[] {
+export function validateManagedBlocks(raw: unknown): string[] {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return ['managed_blocks: must be a mapping such as { claude-code: CLAUDE.local.md }'];
   }

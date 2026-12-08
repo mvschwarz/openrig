@@ -1,3 +1,5 @@
+import * as codexConfig from "../src/domain/codex-network-default.js";
+import { codexGuidanceSettings } from "../src/domain/codex-guidance-budget.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
@@ -684,6 +686,7 @@ describe("StartupOrchestrator", () => {
   ] as const)("through the real %s adapter: a start writes exactly the text setup previews into %s guidance file", async (runtime, kind) => {
     const existing = kind === "an existing" ? "# Personal instructions\nPreserve these exact bytes.\n" : null;
     const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "line-exact-"));
+    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockImplementation(() => new Promise(() => {}));
     try {
       const footprint = describeSkillRouterFootprint([]);
       const asset = nodePath.join(import.meta.dirname, "../assets/guidance/openrig-seat-skills.md");
@@ -703,15 +706,70 @@ describe("StartupOrchestrator", () => {
       const real = runtime === "codex"
         ? new CodexRuntimeAdapter({ fsOps: fsOps as never, tmux: tmuxNever, listProcesses: () => [] })
         : new ClaudeCodeAdapter({ fsOps: fsOps as never, tmux: tmuxNever } as never);
-      const adapter = mockAdapter({ runtime, deliverStartup: real.deliverStartup.bind(real) as RuntimeAdapter["deliverStartup"] });
+      const adapter = mockAdapter({ runtime, deliverStartup: real.deliverStartup.bind(real) as RuntimeAdapter["deliverStartup"],
+        launchHarness: vi.fn(async binding => {
+          if (binding.codexGuidance) binding.codexGuidance.configuration = codexGuidanceSettings({ config: { project_doc_max_bytes: 1 } });
+          return { ok: true };
+        }),
+      });
       const result = await createOrchestrator({ readinessSettings, readFile: (f) => nodeFs.readFileSync(f, "utf8") }).startNode(makeInput(seed, {
         adapter, isRestore: true, binding: { ...makeBinding(), cwd },
         resolvedStartupFiles: [{ path: "openrig-seat-skills.md", absolutePath: asset, ownerRoot: nodePath.dirname(asset), deliveryHint: "guidance_merge", required: false, appliesOn: ["fresh_start", "restore"] }],
       }));
       expect(result).toMatchObject({ ok: true, routerLine: { files: [{ outcome: "delivered" }] } });
-      expect(nodeFs.readFileSync(guidance, "utf8")).toBe(existing === null ? footprint.written : `${existing}${footprint.appended}`);
+      const written = nodeFs.readFileSync(guidance, "utf8");
+      expect(written).toBe(existing === null ? footprint.written : `${existing}${footprint.appended}`);
+      expect(result.warnings?.filter(note => note.includes("project_doc_max_bytes")) ?? []).toEqual(
+        runtime === "codex" ? [expect.stringContaining(`${guidance} is ${Buffer.byteLength(written)} bytes`)] : []);
+      expect(read).not.toHaveBeenCalled();
     } finally {
+      read.mockRestore();
       nodeFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports the final file once when separate guidance batches write it in one Codex launch", async () => {
+    const cwd = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "codex-budget-launch-"));
+    const asset = nodePath.join(cwd, "team-guidance.md");
+    const skill = nodePath.join(import.meta.dirname, "../assets/guidance/openrig-seat-skills.md");
+    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockImplementation(() => new Promise(() => {}));
+    try {
+      nodeFs.writeFileSync(asset, "Use the team checklist.\n");
+      const tmux = mockTmux();
+      const real = new CodexRuntimeAdapter({ tmux, fsOps: {
+        readFile: f => nodeFs.readFileSync(f, "utf8"), writeFile: (f, c) => nodeFs.writeFileSync(f, c),
+        exists: nodeFs.existsSync, mkdirp: d => { nodeFs.mkdirSync(d, { recursive: true }); },
+        copyFile: nodeFs.copyFileSync, listFiles: d => nodeFs.readdirSync(d), homedir: cwd,
+      }, listProcesses: () => [] });
+      const adapter = mockAdapter({ runtime: "codex", deliverStartup: vi.fn(real.deliverStartup.bind(real)),
+        launchHarness: vi.fn(async binding => {
+          if (binding.codexGuidance) binding.codexGuidance.configuration = codexGuidanceSettings({ config: { project_doc_max_bytes: 1 } });
+          return { ok: true };
+        }),
+      });
+      const readinessSettings = {
+        resolveOne: (key: string) => key === "skills.router_line.enabled"
+          ? { value: true, source: "file", defaultValue: false } : { value: 30, source: "default", defaultValue: 30 },
+      } as unknown as Pick<SettingsStore, "resolveOne">;
+      const files = [asset, skill].map(absolutePath => ({
+        path: nodePath.basename(absolutePath), absolutePath, ownerRoot: nodePath.dirname(absolutePath),
+        deliveryHint: "guidance_merge" as const, required: true, appliesOn: ["restore" as const],
+      }));
+      const seed = seedSession();
+      const result = await createOrchestrator({ readinessSettings, readFile: f => nodeFs.readFileSync(f, "utf8") })
+        .startNode(makeInput(seed, { adapter, isRestore: true, binding: { ...makeBinding(), cwd }, resolvedStartupFiles: files }));
+      expect(result.ok).toBe(true);
+      expect(adapter.deliverStartup).toHaveBeenCalledTimes(2);
+      expect(adapter.launchHarness).toHaveBeenCalledOnce();
+      expect(read).not.toHaveBeenCalled();
+      const file = nodePath.join(cwd, "AGENTS.md");
+      expect(nodeFs.readFileSync(file, "utf8")).toContain("Use the team checklist.");
+      expect(result.warnings?.filter(note => note.includes("project_doc_max_bytes"))).toEqual([
+        expect.stringContaining(`${seed.nodeId}: ${file} is ${nodeFs.statSync(file).size} bytes.`),
+      ]);
+    } finally {
+      read.mockRestore();
+      nodeFs.rmSync(cwd, { recursive: true, force: true });
     }
   });
 
@@ -1782,6 +1840,25 @@ describe("StartupOrchestrator", () => {
     const result = await createOrchestrator().startNode(makeInput(seed, { adapter }));
     expect(result.ok).toBe(true);
     expect(new AppliedLaunchObservationStore(db).readCurrent(seed.nodeId)).toMatchObject(appliedLaunch);
+  });
+
+  it.each(["trust_gate", "returned_to_shell"] as const)("records a successful launch's status line decision only for readiness attention: %s", async code => {
+    const seed = seedSession();
+    const generation = sessionRegistry.currentOccupantTenure(seed.nodeId)!.generationUuid;
+    const appliedLaunch = { ...observeClaudePermission("--permission-mode acceptEdits"),
+      statusLineDecision: { decision: "kept_custom", layer: "local", collectorAdded: false } as const };
+    const adapter = mockAdapter({
+      launchHarness: vi.fn(async () => ({ ok: true, appliedLaunch })),
+      checkReady: vi.fn(async () => ({ ready: false, code, reason: "fixture readiness failure" })),
+    });
+    const result = await createOrchestrator().startNode(makeInput(seed, { adapter, readinessTimeoutMs: 0 }));
+    expect(result).toMatchObject({ ok: false, startupStatus: code === "trust_gate" ? "attention_required" : "failed" });
+    const observation = new AppliedLaunchObservationStore(db).readCurrent(seed.nodeId);
+    if (code === "trust_gate") {
+      expect(observation).toMatchObject({ ...appliedLaunch, generationUuid: generation });
+    } else {
+      expect(observation).toBeNull();
+    }
   });
 
   it("binds a delayed launch observation to the generation that actually launched", async () => {
@@ -2947,6 +3024,120 @@ describe("StartupOrchestrator", () => {
     return { seed, submit };
   }
 
+  // #4527: a seat that never started resumes as usual and starts fresh only on its runtime's own report that the
+  // conversation doesn't exist. The runtime looks in the home it actually uses, so nothing here reads a home.
+  describe("#4527 freshOnMissingConversation", () => {
+    const missing = { ok: false as const, error: "Claude resume failed: no conversation found for the requested session",
+      recovery: "retry_fresh" as const, missingConversation: true as const };
+    // The contained resume replays nothing; the seat's fresh-start inputs are what a fresh launch of it has.
+    const freshBinding = { ...makeBinding(), cwd: "/seat/fresh" };
+    const freshInputs = () => ({ binding: freshBinding, plan: emptyPlan(), resolvedStartupFiles: [],
+      startupActions: [makeAction({ type: "send_text", value: "the seat's role text" })], refreshClaudeFragments: true });
+    async function start(first: Awaited<ReturnType<RuntimeAdapter["launchHarness"]>>, withFresh: boolean) {
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValue({ ok: true });
+      launch.mockResolvedValueOnce(first);
+      const freshOnMissingConversation = vi.fn(freshInputs);
+      const result = await createOrchestrator().startNode(makeInput(seed, {
+        isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }), ...(withFresh ? { freshOnMissingConversation } : {}),
+      }));
+      return { result, launch, freshOnMissingConversation };
+    }
+
+    it("starts fresh when the runtime reports the conversation missing, with the seat's fresh-start inputs and no earlier-session recap", async () => {
+      const { result, launch, freshOnMissingConversation } = await start(missing, true);
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(launch.mock.calls[0]![1].resumeToken).toBe("assigned-id");
+      expect(launch.mock.calls[1]![1].resumeToken).toBeUndefined();
+      expect(freshOnMissingConversation).toHaveBeenCalledOnce();
+      // The fresh start ran with the seat's own binding and actions, which the resume's emptied plan didn't have.
+      expect(launch.mock.calls[1]![0].cwd).toBe("/seat/fresh");
+      expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toContain("the seat's role text");
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "fresh", freshAfterMissingConversation: true });
+      expect((result.warnings ?? []).filter(w => w.includes("earlier-session recap"))).toEqual([]);
+    });
+
+    const failedFreshNote = "its runtime found no conversation to resume, so a fresh start was made instead, and it failed.";
+    it("says a fresh start was made when that fresh start fails", async () => {
+      const note = failedFreshNote;
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>()
+        .mockResolvedValueOnce(missing).mockResolvedValueOnce({ ok: false, error: "fresh launch failed" });
+      const failed = await createOrchestrator().startNode(makeInput(seed, {
+        isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }), freshOnMissingConversation: freshInputs,
+      }));
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(failed.ok).toBe(false);
+      expect(failed).not.toHaveProperty("freshAfterMissingConversation");
+      expect((failed.warnings ?? []).filter(w => w.includes(note))).toHaveLength(1);
+    });
+
+    it("adds no such note when the fresh start completes: it carries its own marker, and restore says it started fresh", async () => {
+      const { result } = await start(missing, true);
+      expect(result).toMatchObject({ ok: true, freshAfterMissingConversation: true });
+      expect((result.warnings ?? []).filter(w => w.includes(failedFreshNote))).toEqual([]);
+    });
+
+    // Thread AqoHq: the fresh start runs in the fresh-start context, not the restore it began as, so an action that applies
+    // only to a fresh start, or isn't idempotent, still runs.
+    it("runs the fresh start as a fresh start: fresh-only and non-idempotent actions run", async () => {
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValue({ ok: true });
+      launch.mockResolvedValueOnce(missing);
+      const result = await createOrchestrator().startNode(makeInput(seed, {
+        isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }),
+        freshOnMissingConversation: () => ({ ...freshInputs(), startupActions: [
+          makeAction({ type: "send_text", value: "fresh-only text", appliesOn: ["fresh_start"] }),
+          makeAction({ type: "send_text", value: "once-only text", idempotent: false }),
+        ] }),
+      }));
+      expect(result).toMatchObject({ ok: true, freshAfterMissingConversation: true });
+      const sent = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
+      expect(sent).toContain("fresh-only text");
+      expect(sent).toContain("once-only text");
+    });
+
+    it("resumes when the runtime finds the conversation, in whatever home it keeps it (a launch wrapper's, say), replaying nothing", async () => {
+      // A managed Claude resume that worked returns the identity it resumed.
+      const { result, launch, freshOnMissingConversation } = await start({ ok: true, resumeToken: "assigned-id", resumeType: "claude_id" }, true);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(freshOnMissingConversation).not.toHaveBeenCalled();
+      expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).not.toContain("the seat's role text");
+      expect(result).toMatchObject({ ok: true, continuityOutcome: "resumed" });
+      expect(result).not.toHaveProperty("freshAfterMissingConversation");
+    });
+
+    it("a missing conversation fails as before when the seat's fresh-start inputs can't be had", async () => {
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValueOnce(missing);
+      const result = await createOrchestrator().startNode(makeInput(seed, {
+        isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }), freshOnMissingConversation: () => null,
+      }));
+      expect(launch).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ ok: false, missingConversation: true });
+    });
+
+    it.each([
+      ["the pane went back to its shell", { ok: false as const, error: "Claude resume failed: pane returned to shell instead of entering Claude", recovery: "retry_fresh" as const }],
+      ["the runtime needs a sign-in", { ok: false as const, error: "Claude needs sign-in", recovery: "attention_required" as const }],
+      ["the launch fails outright", { ok: false as const, error: "tmux send failed" }],
+    ])("doesn't start fresh when %s", async (_case, failure) => {
+      const { result, launch } = await start(failure, true);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(result.ok).toBe(false);
+    });
+
+    it("without it, a missing conversation fails as before", async () => {
+      const { result, launch } = await start(missing, false);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ ok: false, missingConversation: true });
+    });
+  });
+
   describe.each(["fresh", "fresh-fallback"] as const)("%s lean proof boundary", (mode) => {
     const launchInput = mode === "fresh-fallback"
       ? { isRestore: true, resumeToken: "stale-token", allowFreshFallback: true }
@@ -3717,7 +3908,8 @@ describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", 
   let sessions: SessionRegistry;
   afterEach(() => { db.close(); });
 
-  async function launchFresh(opts: { fenced: boolean; rows: () => Array<Record<string, unknown>> }) {
+  async function launchFresh(opts: { fenced: boolean; rows: () => Array<Record<string, unknown>>; token?: string;
+    onReady?: (sessionId: string) => void }) {
     db = createFullTestDb();
     sessions = new SessionRegistry(db);
     const rigs = new RigRepository(db);
@@ -3733,8 +3925,11 @@ describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", 
     const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: mockTmux(),
       readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
       sleep: async () => {}, listProcesses: async () => opts.rows() as never });
+    // A fresh Claude launch reports the conversation it named with --session-id.
+    const adapter = opts.token ? mockAdapter({ launchHarness: vi.fn(async () => ({ ok: true, resumeToken: opts.token, resumeType: "claude_id" })),
+      ...(opts.onReady ? { checkReady: vi.fn(async () => { opts.onReady!(session.id); return { ready: true }; }) } : {}) }) : mockAdapter();
     const result = await orchestrator.startNode({ rigId: node.rigId, nodeId: node.id, sessionId: session.id, binding: makeBinding(),
-      adapter: mockAdapter(), plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false });
+      adapter, plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false });
     expect(result.ok).toBe(true);
     const row = db.prepare("SELECT resume_launch_token, resume_launch_process FROM sessions WHERE id = ?").get(session.id) as Record<string, string | null>;
     return { fence: sessions.launchFence(node.id), row };
@@ -3758,6 +3953,55 @@ describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", 
     const { fence, row } = await launchFresh({ fenced: false, rows: freshClaude });
     expect(fence).toBeNull();
     expect(row.resume_launch_process).toBeNull();
+  });
+
+  // The foreground Claude names the launch's own --session-id: the launch records the process it started on that token,
+  // fenced or not, as a resume launch does, so a later /clear in that process can be told from a replacement.
+  const TOKEN = "00000000-0000-4000-8000-000000004242";
+  const namedClaude = () => [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "claude",
+    command: `/opt/bin/claude --session-id ${TOKEN}`, startedAt: FRESH }];
+  it.each([false, true])("fenced %s: a Claude naming the launch's --session-id is recorded with that token", async fenced => {
+    const { fence, row } = await launchFresh({ fenced, rows: namedClaude, token: TOKEN });
+    expect(JSON.parse(row.resume_launch_process!)).toEqual({ token: TOKEN, pid: 4242, startedAt: FRESH });
+    expect(row.resume_launch_token).toBeNull();
+    if (fenced) expect(fence).toMatchObject({ state: "required", process: { pid: 4242, startedAt: FRESH } });
+    else expect(fence).toBeNull();
+  });
+
+  it("a Claude naming another conversation is not recorded on an unfenced seat", async () => {
+    const { row } = await launchFresh({ fenced: false, rows: () => namedClaude().map(r => ({ ...r, command: "/opt/bin/claude --session-id 00000000-0000-4000-8000-000000000001" })), token: TOKEN });
+    expect(row.resume_launch_process).toBeNull();
+  });
+
+  // The launch is recorded right after it's sent; the pane can still show only its shell then. Readiness sees Claude, and
+  // the record is taken again with the launch's token: the fence's process (fenced) and the conversation.
+  it.each([false, true])("fenced %s: a Claude first seen at readiness is recorded with the launch's token", async fenced => {
+    let ready = false;
+    const { fence, row } = await launchFresh({ fenced, rows: () => ready ? namedClaude() : [], token: TOKEN, onReady: () => { ready = true; } });
+    expect(JSON.parse(row.resume_launch_process!)).toEqual({ token: TOKEN, pid: 4242, startedAt: FRESH });
+    expect(row.resume_launch_token).toBeNull();
+    if (fenced) expect(fence).toMatchObject({ state: "required", process: { pid: 4242, startedAt: FRESH } });
+    else expect(fence).toBeNull();
+  });
+
+  // A hook can store another conversation before readiness (here, as a /clear would): the record still names the token the
+  // launch gave its process, the one its argv names.
+  it("the record taken at readiness names the launch's token, not one a hook stored meanwhile", async () => {
+    let ready = false;
+    const { row } = await launchFresh({ fenced: false, rows: () => ready ? namedClaude() : [], token: TOKEN, onReady: (id) => {
+      sessions.updateResumeToken(id, "claude_id", "00000000-0000-4000-8000-000000000002", "hook");
+      ready = true;
+    } });
+    expect(JSON.parse(row.resume_launch_process!)).toEqual({ token: TOKEN, pid: 4242, startedAt: FRESH });
+  });
+
+  it("a launch recorded before readiness isn't observed again after it", async () => {
+    let ready = false;
+    let readsAfterReady = 0;
+    const { row } = await launchFresh({ fenced: false, rows: () => { if (ready) readsAfterReady++; return namedClaude(); }, token: TOKEN,
+      onReady: () => { ready = true; } });
+    expect(JSON.parse(row.resume_launch_process!)).toEqual({ token: TOKEN, pid: 4242, startedAt: FRESH });
+    expect(readsAfterReady).toBe(0);
   });
 });
 

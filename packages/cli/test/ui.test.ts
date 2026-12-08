@@ -55,6 +55,8 @@ function runningDeps(port: number, execFn?: UiDeps["exec"]): UiDeps {
       fetch: vi.fn(async () => ({ ok: true })),
     }),
     exec: execFn ?? vi.fn(async () => {}),
+    // macOS's opener unless a test says otherwise, so these read the same on any machine that runs them.
+    platform: "darwin",
     // The daemon serves the UI unless a test says otherwise; no test reaches a real port.
     probeUi: vi.fn(async () => ({ status: 200, headers: new Headers({ "content-type": "text/html" }) })),
   };
@@ -125,6 +127,7 @@ describe("rig ui open", () => {
           }),
         }),
         exec: execFn,
+        platform: "darwin",
       };
       const program = new Command();
       program.addCommand(uiCommand(deps));
@@ -168,6 +171,7 @@ describe("rig ui open", () => {
         fetch: vi.fn(async () => { throw new Error("refused"); }),
       }),
       exec: execFn,
+      platform: "darwin",
       probeUi: async () => new Response("", { status: 200 }),
     };
     const program = new Command();
@@ -193,8 +197,8 @@ describe("rig ui open", () => {
     expect(logs.join("\n")).toMatch(/not running/i);
   });
 
-  // Test 6: open exec fails -> UI URL still printed, clean error, non-zero exit
-  it("open exec fails -> UI URL still printed + clean error + exitCode 1", async () => {
+  // Test 6: open exec fails -> UI URL still printed, and why; the address is the useful result, so the exit isn't a failure
+  it("open exec fails -> UI URL still printed + why + no failed exit", async () => {
     const execFn = vi.fn(async () => { throw new Error("no browser"); });
     const deps = runningDeps(7433, execFn);
     const program = new Command();
@@ -208,10 +212,9 @@ describe("rig ui open", () => {
     const output = logs.join("\n");
     // URL must be printed even when open fails
     expect(output).toContain("http://127.0.0.1:7433");
-    // Clean error message
-    expect(output).toMatch(/failed to open|manually/i);
-    // Non-zero exit code
-    expect(process.exitCode).toBe(1);
+    // Why, and what to do
+    expect(output).toContain("Couldn't open a browser here (no browser). Open the address above in your browser.");
+    expect(process.exitCode).toBeUndefined();
 
     process.exitCode = savedExitCode;
   });
@@ -238,6 +241,7 @@ describe("rig ui open", () => {
       const deps: UiDeps = {
         lifecycleDeps: mockLifecycleDeps({ exists: vi.fn(() => false) }),
         exec: execFn,
+        platform: "darwin",
       };
       const program = new Command();
       program.addCommand(uiCommand(deps));
@@ -281,5 +285,61 @@ describe("rig ui open", () => {
     const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open"]).then(() => undefined));
     expect(execFn).toHaveBeenCalledWith("open", ["http://127.0.0.1:8888"]);
     expect(logs).not.toContain(UI_DISABLED_GUIDANCE);
+  });
+
+  // The platform's usual opener: macOS `open`; Linux `xdg-open` when a desktop display is set, launched detached because it can
+  // otherwise wait on the browser. Where it can't open one, the printed address is the useful result: said why, not a failed exit.
+  describe("on each platform", () => {
+    const run = async (deps: UiDeps) => {
+      const prior = process.exitCode;
+      process.exitCode = undefined;
+      const program = new Command();
+      program.addCommand(uiCommand(deps));
+      const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open"]).then(() => undefined));
+      const exitCode = process.exitCode;
+      process.exitCode = prior;
+      return { logs, exitCode };
+    };
+
+    it.each([{ DISPLAY: ":0" }, { WAYLAND_DISPLAY: "wayland-0" }])("Linux with a desktop display (%o) launches xdg-open with the address", async (env) => {
+      const launch = vi.fn(async () => {});
+      const deps: UiDeps = { ...runningDeps(8888), platform: "linux", env, launch };
+      const { logs, exitCode } = await run(deps);
+      expect(launch).toHaveBeenCalledWith("xdg-open", ["http://127.0.0.1:8888"]);
+      expect(deps.exec).not.toHaveBeenCalled();
+      expect(logs).toContain("http://127.0.0.1:8888");
+      expect(logs.join("\n")).not.toMatch(/couldn't open/i);
+      expect(exitCode).toBeUndefined();
+    });
+
+    it("Linux with no desktop display prints the address and says to open it, launching nothing", async () => {
+      const launch = vi.fn(async () => {});
+      const deps: UiDeps = { ...runningDeps(8888), platform: "linux", env: {}, launch };
+      const { logs, exitCode } = await run(deps);
+      expect(launch).not.toHaveBeenCalled();
+      expect(deps.exec).not.toHaveBeenCalled();
+      expect(logs).toContain("http://127.0.0.1:8888");
+      expect(logs).toContain("Couldn't open a browser here (no desktop display is available). Open the address above in your browser.");
+      expect(exitCode).toBeUndefined();
+    });
+
+    it("Linux without xdg-open prints the address and why", async () => {
+      const launch = vi.fn(async () => { throw Object.assign(new Error("spawn xdg-open ENOENT"), { code: "ENOENT" }); });
+      const deps: UiDeps = { ...runningDeps(8888), platform: "linux", env: { DISPLAY: ":0" }, launch };
+      const { logs, exitCode } = await run(deps);
+      expect(logs).toContain("http://127.0.0.1:8888");
+      expect(logs).toContain("Couldn't open a browser here (xdg-open isn't installed). Open the address above in your browser.");
+      expect(exitCode).toBeUndefined();
+    });
+
+    it("another platform prints the address and why, launching nothing", async () => {
+      const launch = vi.fn(async () => {});
+      const deps: UiDeps = { ...runningDeps(8888), platform: "win32", env: {}, launch };
+      const { logs, exitCode } = await run(deps);
+      expect(launch).not.toHaveBeenCalled();
+      expect(deps.exec).not.toHaveBeenCalled();
+      expect(logs).toContain("Couldn't open a browser here (no browser opener is known on win32). Open the address above in your browser.");
+      expect(exitCode).toBeUndefined();
+    });
   });
 });

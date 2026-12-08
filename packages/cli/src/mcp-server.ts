@@ -10,6 +10,7 @@ import { hostRequestHeaders, loadHostRegistry, resolveHost, type HostRegistryLoa
 import { loadHostBindings, type HostBindingsFile } from "./host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { CONVERSATION_KEY_TAG_PREFIX, conversationKeyTag } from "@openrig/daemon/conversation-key";
+import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, MAX_QUEUE_WAIT_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, QUEUE_WAIT_REQUEST_MARGIN_MS } from "@openrig/daemon/queue-wait-settings";
 import { readOpenRigEnv } from "./openrig-compat.js";
 import { resolveRigHandle } from "./rig-handle.js";
 import { formatSeatActivity, type SeatActivityFields } from "./lib/seat-activity.js";
@@ -766,8 +767,8 @@ export const PLAIN_WORDING: Readonly<Record<string, { title: string; replaces: s
  *  bind, add seats, validate or inspect local files by path, the event log) and are offered only to an owner grant for now.
  *  A local caller (stdio, or HTTP with no auth configured) is the owner. Person tools act for the person a grant explicitly
  *  names (the team's questions to them): an external grant's person, or a token-file grant bound to one with
- *  `rig mcp token add --person`. No other caller, the owner included, has a person to act for. */
-export type McpAccessClass = "work" | "workspace" | "owner" | "person";
+ *  `rig mcp token add --person`. Grant-only tools require an explicitly enabled scoped object and action. */
+export type McpAccessClass = "work" | "workspace" | "owner" | "person" | "grant";
 
 /** An authenticated HTTP caller: the seat it acts as comes with it (the DaemonClient built for it); this is what it may
  *  reach. A session is in scope when it is the caller's seat or a seat of one of its rigs; an item, when its source or
@@ -797,6 +798,7 @@ const EXTERNAL_TOOLS: Readonly<Record<string, Readonly<Record<string, string>>>>
   team: { list: "rig_team" },
   artifact: { read: "rig_artifact_read" },
   question: { read: "rig_question_list", answer: "rig_question_answer" },
+  startup_proof: { submit: "rig_startup_proof_submit" },
 };
 
 export function toolForGrantOperation(object: string, action: string): string | undefined {
@@ -849,12 +851,13 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_add", routes: ["POST /api/rigs/:rigId/pods/:podNamespace/members"], effect: "additive", access: "owner" },
   { tool: "rig_network_request", routes: ["GET /api/network/bindings", "POST /api/network/bindings/:id/requests"], effect: "additive", access: "work" },
   { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId"], effect: "additive", access: "work" },
-  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list"], effect: "read", access: "work" },
+  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key"], effect: "read", access: "work" },
   { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work" },
   { tool: "rig_queue_wait", routes: ["GET /api/queue/wait"], effect: "read", access: "work" },
   { tool: "rig_queue_claim", routes: ["POST /api/queue/:qitemId/claim"], effect: "destructive", access: "work" },
   { tool: "rig_queue_update", routes: ["POST /api/queue/:qitemId/update"], effect: "destructive", access: "work" },
   { tool: "rig_environment_export", routes: ["GET /api/queue/:qitemId", "POST /api/environments/:bindingId/export"], effect: "additive", access: "work" },
+  { tool: "rig_startup_proof_submit", routes: ["POST /api/activity/hooks"], effect: "additive", access: "grant" },
   { tool: "rig_telemetry_events", routes: ["GET /api/telemetry/v1/events"], effect: "read", access: "owner" },
   { tool: "rig_whoami", routes: ["GET /api/whoami"], effect: "read", access: "work" },
   { tool: "rig_team", routes: ["GET /api/rigs/:rigId", "GET /api/rigs/:rigId/nodes", "GET /healthz", "GET /api/queue/hosted-members"], effect: "read", access: "work" },
@@ -1008,6 +1011,7 @@ function offeredTools(access: McpAccess | undefined): (tool: string) => boolean 
     const operation = operations.get(tool);
     if (access?.readOnly && operation?.effect !== "read") return false;
     if (external) return external.has(tool);
+    if (operation?.access === "grant") return false;
     if (operation?.access === "person") return Boolean(access?.person);
     if (!access || access.owner) return true;
     return operation?.access === "work" || (operation?.access === "workspace" && access.workspace);
@@ -1201,6 +1205,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   hostBindingsLoader?: () => HostBindingsFile;
   /** For an external grant that names a person: a client acting as that person, used only to record their answers. */
   personClient?: DaemonClient;
+  /** Submit proof for the primary seat of an authenticated HTTP grant. The seat is fixed by the HTTP handler. */
+  submitStartupProof?: (proof: { challengeId: string; answer: string }) => Promise<DaemonResponse>;
   /** rig mcp serve --wait-ceiling: the longest one rig_queue_wait call may wait, in seconds (default 45). For clients that
    *  allow longer tool calls, such as one with a raised tool timeout or one that honours progress notifications. */
   queueWaitCeilingSeconds?: number;
@@ -1380,7 +1386,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     const asField = z.string().optional().describe(`Which of this connection's seats this call acts as: the handle rig_join returned for it. Pass the same handle on every call in this conversation. Without it, the call acts as ${own ?? "no seat"}.`);
     const register = server.registerTool.bind(server) as unknown as (name: string, config: Record<string, unknown>, handler: (...args: unknown[]) => unknown) => unknown;
     (server as unknown as { registerTool: typeof register }).registerTool = (name, config, handler) => {
-      if (name === "rig_join") return register(name, config, handler);
+      if (name === "rig_join" || name === "rig_startup_proof_submit") return register(name, config, handler);
       const schema = config.inputSchema instanceof z.ZodObject ? config.inputSchema.extend({ as: asField }) : config.inputSchema;
       return register(name, { ...config, inputSchema: schema }, async (args: unknown, ctx: unknown) => {
         const { as, ...rest } = (args ?? {}) as Record<string, unknown>;
@@ -2298,7 +2304,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       ...worded("rig_queue_show", "Read one queue item and its transitions. For a task you handed off, this is where its answer is: the state, the closure reason and target, the notes the assignee recorded, and evidenceRef when it names an artifact (read it with rig_artifact_read). When the item was handed off, successor names the next item (on another host: its id and host); follow it with rig_queue_show. null means none was found. A revision names the work it revises in chainOfRecord. The item's sourceSession is who created it, and each transition's actorSession and identityPrincipal (with its grant) name who made that change, not necessarily you; for an external connection, viewer is you (this connection), and createdBy and each transition's actor say whether that one is you (you: null when no principal was recorded to tell). host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.", READ_ONLY),
       inputSchema: z.object({
         qitemId: z.string().describe("The qitemId returned by rig_queue_create (or any queue item)"),
-        waitSeconds: z.number().int().min(0).max(50).optional().describe("Wait at most this many seconds while this item is pending or in-progress. Omitted or 0 reads immediately. Other states return immediately; no successor is followed. At the bound, waited names a timeout, not completion."),
+        waitSeconds: z.number().int().min(0).optional().describe(`Wait at most this many seconds while this item is pending or in-progress, up to the serving daemon's ${QUEUE_WAIT_MAX_SECONDS_KEY} (default ${DEFAULT_QUEUE_WAIT_MAX_SECONDS}). Omitted or 0 reads immediately. Other states return immediately; no successor is followed. At the bound, waited names a timeout, not completion.`),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },
@@ -2319,6 +2325,19 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       try {
         const target = hostTarget(host);
         if ("content" in target) return target;
+        // Keep the schema synchronous. Only the selected daemon can confirm a ceiling above the built-in default.
+        let checkCeilingOnQueueRoute = false;
+        if (waitSeconds !== undefined && waitSeconds > DEFAULT_QUEUE_WAIT_MAX_SECONDS) {
+          const settings = await hostGet(target, `/api/config/${QUEUE_WAIT_MAX_SECONDS_KEY}`,
+            options.requestSignal ? { signal: options.requestSignal } : undefined);
+          const configured = settings.status === 200 ? structured(settings.data).value : undefined;
+          if (!isQueueWaitCeiling(configured)) {
+            checkCeilingOnQueueRoute = true;
+          } else if (waitSeconds > configured) {
+            const message = `waitSeconds must be an integer from 0 to ${configured}`;
+            return errorResult(message, "invalid_wait_seconds", message);
+          }
+        }
         const id = encodeURIComponent(qitemId);
         let item = await hostGet(target, `/api/queue/${id}`);
         if (item.status >= 400) return mapResult(item);
@@ -2351,11 +2370,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           if (httpSignal.aborted) onStop();
           else httpSignal.addEventListener("abort", onStop, { once: true });
         }
-        if (waitSeconds && ["pending", "in-progress"].includes(String(structured(item.data).state))) {
+        if (waitSeconds && (checkCeilingOnQueueRoute || ["pending", "in-progress"].includes(String(structured(item.data).state)))) {
           // Scope is checked before parking and again after: the item may have changed parties while waiting.
           // Only this call gets a longer deadline; the client's ordinary five-second default stays intact.
           item = await hostGet(target, `/api/queue/${id}?waitSeconds=${waitSeconds}`, {
-            timeoutMs: waitSeconds * 1000 + WAIT_FOR_IDLE_REQUEST_OVERHEAD_MS,
+            timeoutMs: Math.min(waitSeconds, MAX_QUEUE_WAIT_SECONDS) * 1000 + QUEUE_WAIT_REQUEST_MARGIN_MS,
             signal,
           });
           if (item.status >= 400) return withFollowUpOnError(mapResult(item));
@@ -2399,7 +2418,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_queue_wait")) server.registerTool(
     "rig_queue_wait",
     {
-      ...worded("rig_queue_wait", "Wait for new work addressed to this seat, then return it. It returns each new request's qitemId, sender and summary, or says nothing new arrived. The first call, with no since, returns work already waiting; pass the cursor each answer returns as since on the next call, so a request isn't returned twice. Waiting claims nothing: claim what you take with rig_queue_claim, read it with rig_queue_show, then wait again. An answer to a request this seat sent comes back the same way: set your own item blocked with blockedOn that request's qitemId, and when the request closes your item returns here as new work. While a wait is open, and for 2 minutes after one answers, this seat shows as listening to whoever sends it work. "
+      ...worded("rig_queue_wait", "Wait for new work addressed to this seat, then return it. It returns each new request's qitemId, sender and summary, or says nothing new arrived. The first call, with no since, returns work already waiting; pass the cursor each answer returns as since on the next call, so a request is returned again only if it has changed since and is pending. Waiting claims nothing: claim what you take with rig_queue_claim, read it with rig_queue_show, then wait again. An answer to a request this seat sent comes back the same way: set your own item blocked with blockedOn that request's qitemId, and when the request closes your item returns here as new work. While a wait is open, and for 2 minutes after one answers, this seat shows as listening to whoever sends it work. "
         + `It waits ${waitDefault} seconds by default${waitCeiling > waitDefault ? `, and up to ${waitCeiling}` : ""}, and sends progress while it waits when the client asks for progress.`, READ_ONLY),
       inputSchema: z.object({
         since: z.number().int().min(0).optional().describe("The cursor an earlier rig_queue_wait returned. Omit it on the first call to get work already waiting."),
@@ -2589,8 +2608,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         reopen: z.boolean().optional().describe("Reopen a closed item: give an active state (pending, in-progress or blocked) and a note (as rig queue update --reopen)"),
         summary: z.string().optional().describe("Replace the one-line summary"),
         evidenceRef: z.string().optional().describe("Pointer to the durable artifact, stored on the item with a state change (a park, a done close; a blank one isn't stored). For a code result, a JSON file of kind openrig.code-result/v1 with repo, base and revision (full commit ids) and paths lets a reader diff it exactly"),
-        blockedOn: z.string().optional().describe("What it waits on, when blocking: another qitemId (this item returns to pending when that one closes), or the address of the person this item came from, not a shared channel (they're asked with this item's summary, and their answer returns it to you in progress)"),
-        wakeAfterSeconds: z.number().int().positive().optional().describe("Wake this seat after this many seconds, when blocking. Delivered only to a seat with a terminal: an attached app can't receive it today, so the item just waits until it is checked."),
+        blockedOn: z.string().optional().describe("What it waits on, when blocking: another qitemId (returns to pending when that one closes), a named external:<gate>, or the address of the person this item came from (asks them using the item's summary). A scoped external caller must name a readable qitem or an external gate without an address."),
+        wakeAfterSeconds: z.number().int().positive().optional().describe("Record a timer for this many seconds when blocking. The parkTimerRecorded result reports the timer record. An attached app checks the item itself. Timer delivery still depends on a reachable seat terminal."),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },
@@ -2600,9 +2619,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         if ("content" in target) return target;
         const denied = await itemOutOfScope(qitemId, "owner");
         if (denied) return denied;
-        // An external caller waits only on an item it names and can read: parking on a person would ask them, parking on
-        // another item would say whether it exists, and a park that names nothing would restore a blocker the team set.
-        if (access?.external && (blockedOn || state === "blocked")) {
+        // An explicitly named external gate needs no lookup. Keep address-shaped values out: the daemon may classify
+        // one as a person even when it starts with external:. A park that names nothing could restore a team blocker.
+        const namedExternalGate = state === "blocked" && blockedOn?.startsWith("external:")
+          && blockedOn.slice("external:".length).trim().length > 0 && !blockedOn.includes("@");
+        if (access?.external && (blockedOn || state === "blocked") && !namedExternalGate) {
           const blocker = blockedOn?.startsWith("qitem-") ? await client.get(`/api/queue/${encodeURIComponent(blockedOn)}`) : null;
           if (!blocker || blocker.status >= 400 || !scope?.item(blocker.data)) return outOfScope(`Blocker ${blockedOn ?? "(none named)"}`);
         }
@@ -2613,7 +2634,31 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const routed = target.remote && res.status < 400 ? { ...res, data: noteAdvisoriesForHost(res.data, target.name) } : res;
         // An external caller's updated item goes through the same projection as show and list.
         const view = externalView(scope);
-        return mapResult(view && routed.status < 400 ? { ...routed, data: projectForExternal(routed.data, view) } : routed, undefined, { structured: true });
+        if (!view || routed.status >= 400) return mapResult(routed, undefined, { structured: true });
+        const data = projectForExternal(routed.data, view);
+        const receipt = structured(data);
+        if (namedExternalGate && Array.isArray(receipt.advisories)) {
+          // The daemon's no-timer advisory names CLI commands. The MCP receipt already reports parkTimerRecorded.
+          receipt.advisories = receipt.advisories.filter((advisory: unknown) => structured(advisory).code !== "park_without_wake");
+        }
+        return mapResult({ ...routed, data }, undefined, { structured: true });
+      } catch (err) {
+        return caught(err);
+      }
+    },
+  );
+
+  const submitStartupProof = options.submitStartupProof;
+  if (submitStartupProof && offered("rig_startup_proof_submit")) server.registerTool(
+    "rig_startup_proof_submit",
+    {
+      description: "Submit the challenge ID and answer from this seat's startup text after reading it. Applies only to the seat named directly by your grant. Records orientation proof through the daemon's startup checks.",
+      inputSchema: z.object({ challengeId: z.string(), answer: z.string() }).strict(),
+      annotations: ADDITIVE,
+    },
+    async (proof) => {
+      try {
+        return mapResult(await submitStartupProof(proof), data => data.oriented !== "verified", { structured: true });
       } catch (err) {
         return caught(err);
       }

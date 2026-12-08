@@ -11,6 +11,7 @@ import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { attentionRoutes } from "../src/routes/attention.js";
 import type { AttentionRead } from "../src/attention-surface.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 const PERSON = "parkingmeter@external";
 
@@ -45,7 +46,7 @@ describe("dismissing an informational update from the Feed", () => {
     const before = db.serialize();
     const opened = await read("queue-update:fyi");
     // Opening stays passive.
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(opened.detail?.item).toMatchObject({ id: "queue-update:fyi", dismiss: { actorSession: PERSON } });
 
     const result = await act({ verb: "dismiss", qitemId: "fyi", actorSession: PERSON, authority: "primary-user" });
@@ -70,7 +71,7 @@ describe("dismissing an informational update from the Feed", () => {
     const after = db.serialize();
     const again = await act({ verb: "dismiss", qitemId: "fyi", actorSession: PERSON, authority: "primary-user" });
     expect(again).toMatchObject({ status: 409, body: { error: "qitem_already_terminal", state: "done" } });
-    expect(db.serialize()).toEqual(after);
+    expectSameBytes(db.serialize(), after);
   });
 
   it.each(["failed", "denied", "canceled"])("never dismisses a %s update: it's already closed, and nothing is written", async (closed) => {
@@ -79,7 +80,7 @@ describe("dismissing an informational update from the Feed", () => {
     const before = db.serialize();
     expect(await act({ verb: "dismiss", qitemId: "fyi", actorSession: PERSON, authority: "primary-user" }))
       .toMatchObject({ status: 409, body: { error: "qitem_already_terminal", state: closed } });
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
   });
 
   it("records a dismissed update as its recipient's, even while it's parked on another person", async () => {
@@ -97,6 +98,6 @@ describe("dismissing an informational update from the Feed", () => {
     expect((await read("queue:ask")).detail?.item.dismiss).toBeUndefined();
     expect(await act({ verb: "dismiss", qitemId: "ask", actorSession: PERSON, authority: "primary-user" }))
       .toMatchObject({ status: 409, body: { error: "not_an_update", state: "pending" } });
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
   });
 });

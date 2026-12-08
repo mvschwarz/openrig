@@ -89,19 +89,24 @@ describe("MCP operation table against the daemon", () => {
   it("names every registered tool once, with hints that match each tool's effect", async () => {
     const client = await connect();
     const { tools } = await client.listTools();
-    // A local caller is the owner and is offered every tool but the person tools, which need a person to act for.
-    expect(MCP_OPERATIONS.filter((op) => op.access !== "person").map((op) => op.tool).sort()).toEqual(tools.map((tool) => tool.name).sort());
+    // A local owner gets neither a person's tools nor actions that require an explicit grant.
+    expect(MCP_OPERATIONS.filter((op) => op.access !== "person" && op.access !== "grant").map((op) => op.tool).sort()).toEqual(tools.map((tool) => tool.name).sort());
     // An external grant naming its person is offered those, from its question pair.
     const asPerson = await connect({ seat: "cus-x-caller@team-a", access: { principal: "principal-example-02", owner: false, rigs: ["team-a"], roots: [], workspace: false,
       external: { objects: { question: ["read", "answer"] }, person: "ada" } } });
     const personTools = (await asPerson.listTools()).tools;
     expect(personTools.map((tool) => tool.name).sort()).toEqual(MCP_OPERATIONS.filter((op) => op.access === "person").map((op) => op.tool).sort());
+    const asSeat = await connect({ seat: "worker@team-a", submitStartupProof: async () => { throw new Error("catalog only"); },
+      access: { principal: "proof-grant", owner: false, rigs: ["team-a"], roots: [], workspace: false,
+        external: { objects: { startup_proof: ["submit"] } } } });
+    const grantTools = (await asSeat.listTools()).tools;
+    expect(grantTools.map((tool) => tool.name)).toEqual(["rig_startup_proof_submit"]);
     // A title is a display name, not a hint.
-    const hints = Object.fromEntries([...tools, ...personTools].map((tool) => [tool.name, { ...tool.annotations, title: undefined }]));
+    const hints = Object.fromEntries([...tools, ...personTools, ...grantTools].map((tool) => [tool.name, { ...tool.annotations, title: undefined }]));
     for (const op of MCP_OPERATIONS) {
       expect(hints[op.tool], op.tool).toEqual(HINTS[op.effect]);
       // Every tool says who an authenticated HTTP caller must be to be offered it.
-      expect(["work", "workspace", "owner", "person"], op.tool).toContain(op.access);
+      expect(["work", "workspace", "owner", "person", "grant"], op.tool).toContain(op.access);
     }
   });
 

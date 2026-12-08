@@ -10,6 +10,7 @@ import { formatWatchdogRegistrationError } from "./watchdog-auto-registration.js
 import type { ClaudeLaunchedProcess, ClaudeResumeRotation } from "./native-process-lineage.js";
 import { parseClaudeLaunchRecord, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { reusedStatement } from "../db/reused-statement.js";
+import { launchAttemptAt, readLaunchResult } from "./community-harness-launch-result.js";
 import type { SessionContinuity, SessionRecap } from "./native-session-history.js";
 
 // GHOST-STAGE atom-B (P12 3548d8eb) — the occupant-generation tenure.
@@ -60,9 +61,10 @@ function launchedProcess(json: string | null | undefined): (ClaudeLaunchedProces
 }
 
 /** The rotation a Claude identity proof may accept besides the stored token (#1077): the token
- *  OpenRig launched this row's process to resume, when the first hook after that launch, sent by
- *  that process, said Claude continued it as the stored token; and that process, the only one whose
- *  argv may name it. The hook's process must be the one the launch path itself observed starting on
+ *  OpenRig launched this row's process on, when the first hook after that launch, sent by that
+ *  process, said Claude continued it as the stored token, or a later hook from that same process
+ *  moved its conversation there (`/clear`, an in-process `/resume`); and that process, the only one
+ *  whose argv may name it. The hook's process must be the one the launch path itself observed starting on
  *  that token (`resume_launch_process`): a process that replaced it before its hook arrived is not.
  *  Null unless the stored token is still that hook's own record. Callers pass it as `rotation`. */
 export function claudeResumeRotation(row: {
@@ -79,6 +81,38 @@ export function claudeResumeRotation(row: {
   const launch = launchedProcess(row.resume_launch_process);
   if (!hooked || !launch || launch.token !== from || launch.pid !== hooked.pid || launch.startedAt !== hooked.startedAt) return null;
   return { token: from, process: { pid: hooked.pid, startedAt: hooked.startedAt } };
+}
+
+/** #3484: the rotation a Codex identity proof may accept besides the stored token: the conversation the seat's Codex
+ *  process was started to resume, when a hook sent by that same process (read from the process table by the daemon)
+ *  then reported the stored token (a `/clear` in the same process). Only that process's argv may name the earlier
+ *  conversation. Null unless the stored token is still that hook's own record. Callers pass it as `rotation`. */
+export function codexResumeRotation(row: {
+  resume_token?: string | null;
+  resume_provenance?: string | null;
+  resume_rotated_from?: string | null;
+  resume_rotated_process?: string | null;
+} | null | undefined): ClaudeResumeRotation | null {
+  if (!row || row.resume_provenance !== "hook") return null;
+  const from = row.resume_rotated_from?.trim();
+  if (!from || from === row.resume_token?.trim()) return null;
+  const hooked = launchedProcess(row.resume_rotated_process);
+  return hooked ? { token: from, process: { pid: hooked.pid, startedAt: hooked.startedAt } } : null;
+}
+
+/** #3484: the process the daemon's own resume launch proved on the stored conversation (a hook never records it). It is
+ *  kept in the rotation columns with the stored token as `resume_rotated_from`, which is no rotation
+ *  (see `codexResumeRotation`). Only a rotation of that same process (pid and start time) may later be recorded. */
+export function codexResumeAnchor(row: {
+  resume_token?: string | null;
+  resume_rotated_from?: string | null;
+  resume_rotated_process?: string | null;
+} | null | undefined): ClaudeLaunchedProcess | null {
+  if (!row) return null;
+  const token = row.resume_token?.trim();
+  if (!token || row.resume_rotated_from?.trim() !== token) return null;
+  const hooked = launchedProcess(row.resume_rotated_process);
+  return hooked ? { pid: hooked.pid, startedAt: hooked.startedAt } : null;
 }
 
 /** #3766: a Claude seat's launch fence, when it applies (set for the seat's current occupant generation). `process` is
@@ -350,13 +384,15 @@ export class SessionRegistry {
 
     this.assertAddressAvailable(nodeId, sessionName);
     const id = ulid();
+    // The row is born marked unknown (where the schema has the mark and a ledger); a successful mint clears it.
+    const mark = this.initialTenureMark();
     this.db
       .prepare(
-        "INSERT INTO sessions (id, node_id, session_name, restore_policy) VALUES (?, ?, ?, COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible'))"
+        `INSERT INTO sessions (id, node_id, session_name, restore_policy${mark.column}) VALUES (?, ?, ?, COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible')${mark.value})`
       )
       .run(id, nodeId, sessionName, nodeId);
     this.recordLaunchedCwd(id, opts?.launchedCwd);
-    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration); // atom-B: mint this occupant generation
+    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration, id, mark); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
     return this.rowToSession(
       this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as SessionRow
@@ -390,15 +426,17 @@ export class SessionRegistry {
   ): Session {
     this.assertAddressAvailable(nodeId, sessionName, this.getBindingForNode(nodeId)?.attachmentType !== "external_cli");
     const id = ulid();
+    // As in registerSession: born marked unknown where the schema has the mark and a ledger; a successful mint clears it.
+    const mark = this.initialTenureMark();
     this.db
       .prepare(
-        "INSERT INTO sessions (id, node_id, session_name, status, origin, startup_status, restore_policy) VALUES (?, ?, ?, 'running', 'claimed', 'ready', COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible'))"
+        `INSERT INTO sessions (id, node_id, session_name, status, origin, startup_status, restore_policy${mark.column}) VALUES (?, ?, ?, 'running', 'claimed', 'ready', COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible')${mark.value})`
       )
       .run(id, nodeId, sessionName, nodeId);
     // An adopted process wasn't started by OpenRig: that's what started this session. A handover's or runtime switch's
     // successor (kind "handover") is recorded by that path, which knows its source.
     if (kind === "adopt") this.setContinuity(id, "adopted");
-    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration); // atom-B: mint this occupant generation
+    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration, id, mark); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
     try { new ActivityGrantStore(this.db).reconcileBinding(nodeId); }
     catch { /* Optional run attribution must not fail an already registered claimed session. */ }
@@ -420,18 +458,30 @@ export class SessionRegistry {
   /** atom-B — mint the occupant tenure at a register verb, but FAIL-ISOLATED: a session registration
    *  (a core operation) must NOT die because the additive occupant-generation ledger write failed
    *  (e.g. a db that has not run migration 060). On failure we LOG loudly (once per process — a
-   *  missing ledger table in production is a visible defect) and let the register succeed;
-   *  generation-scoped consumers degrade to loud-pending, never a silent-wrong. Direct callers that
-   *  REQUIRE the tenure use `mintOccupantTenure` (which throws). */
+   *  missing ledger table in production is a visible defect) and let the register succeed.
+   *  Where the schema has the mark (209) and the ledger (060), the session row was normally INSERTED with
+   *  occupant_tenure_unknown = 1, so a failed mint needs no further write: the ledger's newest row is
+   *  still the PREVIOUS occupant's, and currentOccupantTenure reads the marked newest session as unknown
+   *  (null). When the column probe errored, the row was inserted without the mark, so a failed mint marks it
+   *  here (best effort; see initialTenureMark). A successful mint clears the mark; a failed clear leaves it set
+   *  (unknown, never the previous generation). Neither write ever fails the registration. A re-registration whose RESERVED generation is
+   *  already the node's newest tenure (handover recovery: the mint hits generation_uuid UNIQUE) is this
+   *  occupant's tenure, so it is cleared too. Direct callers that REQUIRE the tenure use
+   *  `mintOccupantTenure` (which throws). */
   private mintOccupantTenureBestEffort(
     nodeId: string,
     kind: OccupantKind,
-    reservedGeneration?: string | null,
+    reservedGeneration: string | null | undefined,
+    sessionId: string,
+    mark: { marked: boolean; probeErrored: boolean },
   ): void {
+    let known = false;
     try {
       this.mintOccupantTenure(nodeId, kind, null, reservedGeneration);
+      known = true;
     } catch (e) {
-      if (!SessionRegistry.tenureMintWarned) {
+      known = this.newestTenureIsReserved(nodeId, reservedGeneration);
+      if (!known && !SessionRegistry.tenureMintWarned) {
         SessionRegistry.tenureMintWarned = true;
         // Attributable (node_id + kind/verb) so a failed mint is traceable from logs (orch note 1);
         // once-per-process to avoid spamming a stale-migration db, but the FIRST failure pins the node.
@@ -442,8 +492,54 @@ export class SessionRegistry {
         );
       }
     }
+    if (known && mark.marked) {
+      try { this.db.prepare("UPDATE sessions SET occupant_tenure_unknown = 0 WHERE id = ?").run(sessionId); }
+      catch { /* The mark stays: the generation reads as unknown until a later registration mints. */ }
+    }
+    if (!known && mark.probeErrored) {
+      // The column probe errored, so the row was inserted without naming the mark. Where the column does exist, that left
+      // the default 0, and the ledger's newest tenure (the PREVIOUS occupant's) would read as current. Mark it now, on
+      // the failure path only. On a pre-209 schema this write fails for the missing column, and there is no mark to set.
+      try { this.db.prepare("UPDATE sessions SET occupant_tenure_unknown = 1 WHERE id = ?").run(sessionId); }
+      catch { /* no column (pre-209), or an unwritable row: registration still succeeds */ }
+    }
   }
   private static tenureMintWarned = false;
+
+  /** The mark a new session row is inserted with. The INSERT names the column only once the column probe has
+   *  confirmed it: a probe that finds no column (pre-209), or that errors, inserts without it, as before the mark
+   *  existed, so a schema that can't be read never stops registration. With the column confirmed, a ledger probe
+   *  that finds no ledger (pre-060) has no tenure to mistake and keeps the default 0; one that finds it, or errors,
+   *  inserts marked, and a successful mint then clears the mark. When the column probe errored and the mint then fails, the
+   *  row is marked after the fact (best effort; see mintOccupantTenureBestEffort), so a migrated schema still reads the
+   *  generation as unknown rather than the previous occupant's. */
+  private initialTenureMark(): { column: string; value: string; marked: boolean; probeErrored: boolean } {
+    const MARKED = { column: ", occupant_tenure_unknown", value: ", 1", marked: true, probeErrored: false };
+    const UNMARKED = { column: "", value: "", marked: false, probeErrored: false };
+    let hasColumn: boolean;
+    try {
+      hasColumn = Boolean(this.db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'occupant_tenure_unknown'").get());
+    } catch { return { ...UNMARKED, probeErrored: true }; }
+    if (!hasColumn) return UNMARKED;
+    let hasLedger: boolean;
+    try {
+      hasLedger = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'occupant_tenures'").get());
+    } catch { return MARKED; }
+    return hasLedger ? MARKED : UNMARKED;
+  }
+
+  /** Handover recovery: the reserved generation is already the node's newest tenure, so it is this occupant's. */
+  private newestTenureIsReserved(nodeId: string, reservedGeneration: string | null | undefined): boolean {
+    if (!reservedGeneration) return false;
+    try {
+      const row = this.db
+        .prepare("SELECT generation_uuid AS g FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1")
+        .get(nodeId) as { g: string } | undefined;
+      return row?.g === reservedGeneration;
+    } catch {
+      return false;
+    }
+  }
 
   private observeWatchdogRegistration(nodeId: string, sessionName: string, kind: OccupantKind): void {
     const observer = this.watchdogRegistrationObserver;
@@ -512,6 +608,15 @@ export class SessionRegistry {
     ).get(nodeId, generationUuid));
   }
 
+  /** The occupant a count or floor condition is keyed to: the generation of the newest tenure that was a launch (initial,
+   *  fresh, handover), not an adoption. A no-launch adoption keeps the same key; a real launch changes it, which is when a
+   *  once-per-occupant condition arms again. Null when the node has no launch tenure. Throws on ledger faults. */
+  occupantLaunchKey(nodeId: string): string | null {
+    const row = this.db.prepare("SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? AND kind <> 'adopt' ORDER BY generation_ordinal DESC LIMIT 1")
+      .get(nodeId) as { generation_uuid: string } | undefined;
+    return row?.generation_uuid ?? null;
+  }
+
   mintOccupantTenure(
     nodeId: string,
     kind: OccupantKind,
@@ -545,11 +650,59 @@ export class SessionRegistry {
   /** The LIVE (latest) occupant generation for a node, or null. Consumers compare an entry's minting
    *  generation_uuid to this to gate stale-generation state (the ghost-stage defect). */
   currentOccupantTenure(nodeId: string): OccupantTenure | null {
-    const row = this.db
-      .prepare("SELECT * FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1")
-      .get(nodeId) as OccupantTenureRow | undefined;
-    return row ? this.rowToTenure(row) : null;
+    // The tenure and the node's newest session's mark are read in ONE statement (one SQLite snapshot): two reads
+    // could pair an older tenure with a newer registration committed in between. A marked newest registration has
+    // no tenure of its own (its mint failed), so this row is the PREVIOUS occupant's: the generation is unknown.
+    // "Newest" is insertion order, by rowid: SQLite gives each new row a rowid above every row in the table, so it
+    // holds across daemon restarts whatever the clock does. created_at follows the wall clock and can step back;
+    // the ULID id is monotonic only within one process, so a restart with the clock set back can mint a lower id.
+    let row: (OccupantTenureRow & { newest_session_mark?: number | null }) | undefined;
+    try {
+      row = this.db.prepare(
+        `SELECT t.*, (SELECT s.occupant_tenure_unknown FROM sessions s WHERE s.node_id = t.node_id
+           ORDER BY s.rowid DESC LIMIT 1) AS newest_session_mark
+         FROM occupant_tenures t WHERE t.node_id = ? ORDER BY t.generation_ordinal DESC LIMIT 1`,
+      ).get(nodeId) as typeof row;
+    } catch (e) {
+      // Only a schema KNOWN to lack the mark (pre-209) reads the newest tenure as before. On a schema that has it, a
+      // failed read is an error, as it was before the mark: never the previous generation, and never null, which
+      // callers read as "no tenure" or "unknown". Callers keep their resolver-error answer.
+      if (!this.sessionMarkColumnKnownAbsent()) throw e;
+      row = this.db
+        .prepare("SELECT * FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1")
+        .get(nodeId) as typeof row;
+    }
+    if (!row) return null;
+    if (row.newest_session_mark === 1) return null;
+    return this.rowToTenure(row);
   }
+
+  /** True when this node HAS recorded occupant tenures but its current generation can't be named: the newest
+   *  registration is marked (its mint failed), so currentOccupantTenure reads null although the ledger isn't empty.
+   *  False when the current generation is known, and when the node has no tenure at all (a genuinely unrecorded
+   *  generation), including on a schema known to lack the mark (pre-209), where nothing can be marked. Throws on other
+   *  ledger faults, like isOccupantGenerationRegistered, so callers keep their resolver-error answer. */
+  isOccupantGenerationUnknown(nodeId: string): boolean {
+    try {
+      return Boolean(this.db.prepare(
+        `SELECT 1 FROM occupant_tenures t WHERE t.node_id = ? AND (SELECT s.occupant_tenure_unknown FROM sessions s
+           WHERE s.node_id = t.node_id ORDER BY s.rowid DESC LIMIT 1) = 1 LIMIT 1`,
+      ).get(nodeId));
+    } catch (e) {
+      if (this.sessionMarkColumnKnownAbsent()) return false;
+      throw e;
+    }
+  }
+
+  /** True only when the schema was read and sessions has no occupant_tenure_unknown column. */
+  private sessionMarkColumnKnownAbsent(): boolean {
+    try {
+      return !this.db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'occupant_tenure_unknown'").get();
+    } catch {
+      return false;
+    }
+  }
+
 
   /** ghost-stage (b): the LIVE occupant generation_uuid for the node currently backing a session
    *  NAME, or null when UNKNOWN (no session row / no node / no tenure — consumers treat null as
@@ -733,6 +886,41 @@ export class SessionRegistry {
     return true;
   }
 
+  /** #4551: a late launcher record, written only while the session still has no conversation, so a token recorded meanwhile
+   *  (a hook, say) is kept. */
+  fillLauncherReportedToken(sessionId: string, type: string, token: string): boolean {
+    if (typeof token !== "string" || token.trim().length === 0) return false;
+    return this.db
+      .prepare(
+        "UPDATE sessions SET resume_type = ?, resume_token = ?, resume_provenance = 'launcher', " +
+          "resume_last_verified = NULL, resume_last_probe_status = NULL, " +
+          `${CLEAR_ROTATION_ON_TOKEN_CHANGE} WHERE id = ? AND (resume_token IS NULL OR resume_token = '')`,
+      )
+      .run(type, token, token, token, sessionId).changes > 0;
+  }
+
+  /** #4551: the result file of this session's community launch whose launcher hadn't reported within the launch wait. */
+  recordLaunchResultFile(sessionId: string, file: string): void {
+    if (sessionLaunchResultFileSelect(this.db, "sessions") === "NULL") return;
+    this.db.prepare("UPDATE sessions SET launch_result_file = ? WHERE id = ?").run(file, sessionId);
+  }
+
+  /** #4551: this session's own late launcher record, read through the launch-result checks into an empty token only: the
+   *  snapshot refresher's read, and a handover's or fresh launch's before its snapshot. False when there's no record file,
+   *  the record is another attempt's or another harness's, or the session already has a token. */
+  fillLateLaunchRecord(sessionId: string, harness: string): boolean {
+    const file = this.getLaunchResultFile(sessionId);
+    const read = file ? readLaunchResult(launchAttemptAt(file), harness) : undefined;
+    return read?.ok === true && this.fillLauncherReportedToken(sessionId, `community:${harness}`, read.nativeRef);
+  }
+
+  /** The launch result file kept for this session, or null. */
+  getLaunchResultFile(sessionId: string): string | null {
+    if (sessionLaunchResultFileSelect(this.db, "sessions") === "NULL") return null;
+    const row = this.db.prepare("SELECT launch_result_file FROM sessions WHERE id = ?").get(sessionId) as { launch_result_file: string | null } | undefined;
+    return row?.launch_result_file ?? null;
+  }
+
   /** Record a Claude SessionStart hook's session id, with the evidence of how it began (#1077).
    *
    * The write itself follows `updateResumeToken`'s hook rank. The first hook carrying the node's
@@ -743,9 +931,13 @@ export class SessionRegistry {
    * not carry, and when the caller observed that the hook came from the launched process itself
    * (`claudeHookFromLaunchedProcess`): a child `claude -p --resume` inherits the marker but is a
    * different process. The rotation keeps that process (pid and start time), and only it may later
-   * name T1. Any later hook (an in-process `/resume`, a child `claude -p --resume` sharing the
-   * seat's environment, a replacement process) has no launch to name, which leaves today's refusal
-   * in place. */
+   * name T1.
+   *
+   * Once that first hook is consumed, a later current-generation hook that the launch's own recorded process sent
+   * (`resume_launch_process`, matched by pid and start time; the caller binds the hook to it as above) moves the
+   * conversation inside that process: `/clear`, an in-process `/resume` or `/compact`. Its argv still names the launch's
+   * token, so the rotation is re-anchored there instead of cleared. A child `claude -p --resume` sharing the seat's
+   * environment, or a replacement process, isn't that process, which leaves today's refusal in place. */
   recordHookSessionIdentity(
     sessionId: string,
     type: string,
@@ -756,16 +948,80 @@ export class SessionRegistry {
       const launched = (this.db.prepare("SELECT resume_launch_token FROM sessions WHERE id = ?").get(sessionId) as
         { resume_launch_token: string | null } | undefined)?.resume_launch_token?.trim() || null;
       const written = this.updateResumeToken(sessionId, type, token, "hook");
+      // `by` marks a re-anchor (a later move inside the launched process): the row holds a new conversation, so the native
+      // session list doesn't fold it into the launch's (native-session-history.ts). The proof reads only pid and start time.
+      const rotate = (from: string, process: ClaudeLaunchedProcess, by?: string) => this.db
+        .prepare("UPDATE sessions SET resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ?")
+        .run(from, JSON.stringify({ pid: process.pid, startedAt: process.startedAt, ...(by ? { by } : {}) }), sessionId);
       if (launched && evidence.currentGeneration) {
         this.db.prepare("UPDATE sessions SET resume_launch_token = NULL WHERE id = ?").run(sessionId);
         if (written && evidence.source === "resume" && evidence.resumeLaunch?.trim() === launched
-          && evidence.launchedProcess && launched !== token.trim()) {
-          this.db.prepare("UPDATE sessions SET resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ?").run(launched,
-            JSON.stringify({ pid: evidence.launchedProcess.pid, startedAt: evidence.launchedProcess.startedAt }), sessionId);
-        }
+          && evidence.launchedProcess && launched !== token.trim()) rotate(launched, evidence.launchedProcess);
+      } else if (!launched && written && evidence.currentGeneration && evidence.launchedProcess) {
+        const launch = launchedProcess((this.db.prepare("SELECT resume_launch_process FROM sessions WHERE id = ?").get(sessionId) as
+          { resume_launch_process: string | null } | undefined)?.resume_launch_process);
+        const from = typeof launch?.token === "string" ? launch.token.trim() : "";
+        if (launch && from && from !== token.trim() && launch.pid === evidence.launchedProcess.pid
+          && launch.startedAt === evidence.launchedProcess.startedAt) rotate(from, evidence.launchedProcess, evidence.source?.trim() || "later-hook");
       }
       return written;
     })();
+  }
+
+  /** The conversation this row's launch recorded its process starting on (`resume_launch_process`'s token): what that
+   *  process's argv names. Null when no launch recorded one. */
+  launchedConversation(sessionId: string): string | null {
+    const row = this.db.prepare("SELECT resume_launch_process FROM sessions WHERE id = ?").get(sessionId) as
+      { resume_launch_process: string | null } | undefined;
+    const token = launchedProcess(row?.resume_launch_process)?.token;
+    return typeof token === "string" && token.trim() ? token.trim() : null;
+  }
+
+  /** Record a Codex SessionStart hook's conversation id (#3484). The write follows `updateResumeToken`'s hook rank.
+   *  `from` is set when the daemon read the hook's own process as the one running the conversation the row stored (`storedToken`)
+   *  then: that process and the earlier conversation its argv names. The rotation is recorded only when, at the write, the
+   *  row still stores that conversation (the one the launch proved) and still records that same process; otherwise the
+   *  token is written as for any hook and no rotation is recorded, so the send guard keeps refusing. */
+  recordCodexHookSessionIdentity(
+    sessionId: string,
+    type: string,
+    token: string,
+    from?: { token: string; process: ClaudeLaunchedProcess; storedToken: string } | null,
+  ): boolean {
+    return this.db.transaction(() => {
+      const current = this.db.prepare("SELECT resume_token, resume_provenance, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?").get(sessionId) as
+        Parameters<typeof codexResumeRotation>[0];
+      // Only the first move away from the conversation the launch proved: two reports of later `/clear` can reach the
+      // route in either order, and nothing here can tell which is the newer (see the route).
+      const recorded = codexResumeAnchor(current);
+      const stands = !!from && !!recorded && from.token === from.storedToken && current?.resume_token?.trim() === from.storedToken
+        && recorded.pid === from.process.pid && recorded.startedAt === from.process.startedAt;
+      const written = this.updateResumeToken(sessionId, type, token, "hook");
+      if (written && stands) {
+        // A rotation when the conversation moved; when it is back on the one the process started on, the same record is
+        // that conversation's anchor again.
+        this.db.prepare("UPDATE sessions SET resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ?")
+          .run(from!.token, JSON.stringify({ pid: from!.process.pid, startedAt: from!.process.startedAt }), sessionId);
+      }
+      return written;
+    })();
+  }
+
+  /** The process a Codex resume launch proved on `token` (#3484), kept as the anchor a later rotation must match.
+   *  Recorded only while the row's stored conversation is that token. */
+  recordCodexResumeLaunchAnchor(sessionId: string, token: string, process: ClaudeLaunchedProcess): boolean {
+    const wanted = token.trim();
+    if (!wanted) return false;
+    return this.db.prepare("UPDATE sessions SET resume_rotated_from = ?, resume_rotated_process = ? WHERE id = ? AND trim(resume_token) = ?")
+      .run(wanted, JSON.stringify({ pid: process.pid, startedAt: process.startedAt }), sessionId, wanted).changes > 0;
+  }
+
+  /** The conversation a Codex row records, the rotation recorded with it and the anchor (#3484). */
+  codexResumeState(sessionId: string): { token: string | null; rotation: ClaudeResumeRotation | null; anchor: ClaudeLaunchedProcess | null } {
+    const row = this.db.prepare(
+      "SELECT resume_token, resume_provenance, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?",
+    ).get(sessionId) as Parameters<typeof codexResumeRotation>[0];
+    return { token: row?.resume_token?.trim() || null, rotation: codexResumeRotation(row), anchor: codexResumeAnchor(row) };
   }
 
   /** The resume launch armed for this row and not yet consumed by a hook, if any. */
@@ -794,6 +1050,25 @@ export class SessionRegistry {
    *  published with the fence's `required` state in one write (#3766). */
   recordResumeLaunchProcess(sessionId: string, token: string, process: ClaudeLaunchedProcess): void {
     this.publishLaunchProcess(sessionId, JSON.stringify({ token: token.trim(), pid: process.pid, startedAt: process.startedAt }));
+  }
+
+  /** A fresh launch's process with the conversation its `--session-id` named, as the launch's own record observed it: the
+   *  record a resume launch keeps (`resume_launch_process`), so a later `/clear` in that process re-anchors its rotation
+   *  (`recordHookSessionIdentity`). It never changes a launch fence: a seat whose fence applies (`launchFence`, for its
+   *  current occupant) only gains the token on a published record naming the same process, and a row armed for a resume
+   *  launch keeps that launch's record. A fence left from an earlier occupant doesn't apply, so it doesn't hold this back;
+   *  while the current generation is unknown, `launchFence` keeps the fence, so it does. */
+  recordFreshLaunchConversation(sessionId: string, token: string, process: ClaudeLaunchedProcess): void {
+    if (!token.trim()) return;
+    this.db.transaction(() => {
+      const row = this.db.prepare("SELECT node_id, resume_launch_token, resume_launch_process FROM sessions WHERE id = ?").get(sessionId) as
+        { node_id: string; resume_launch_token: string | null; resume_launch_process: string | null } | undefined;
+      if (!row || row.resume_launch_token?.trim()) return;
+      const current = launchedProcess(row.resume_launch_process);
+      if (current ? current.pid !== process.pid || current.startedAt !== process.startedAt : this.launchFence(row.node_id)) return;
+      this.db.prepare("UPDATE sessions SET resume_launch_process = ? WHERE id = ?")
+        .run(JSON.stringify({ token: token.trim(), pid: process.pid, startedAt: process.startedAt }), sessionId);
+    })();
   }
 
   /** #3766: a fresh launch's process on a fenced seat, as the launch path observed it (the pane's one foreground Claude).
@@ -873,14 +1148,18 @@ export class SessionRegistry {
   }
 
   /** #3766: the seat's launch fence, when it applies: set, and set for the seat's current occupant generation (a new
-   *  occupant retires it; the generation check already refuses the old one's waiters and hooks). Null for an unfenced
-   *  seat, whose paths are unchanged. */
+   *  occupant retires it; the generation check already refuses the old one's waiters and hooks). While the current
+   *  generation is unknown the fence is kept: only a known mismatch retires it. Null for an unfenced seat, whose paths
+   *  are unchanged. */
   launchFence(nodeId: string): ClaudeLaunchFence | null {
     if (!this.hasLaunchFence()) return null;
     const row = this.db.prepare("SELECT launch_fence, launch_fence_generation FROM seat_hook_bridge WHERE node_id = ?")
       .get(nodeId) as { launch_fence: string | null; launch_fence_generation: string | null } | undefined;
     if (row?.launch_fence !== "pending" && row?.launch_fence !== "required") return null;
-    if ((this.currentOccupantTenure(nodeId)?.generationUuid ?? null) !== row.launch_fence_generation) return null;
+    // Only a KNOWN different generation retires the fence. An unknown one (null: a failed mint) keeps it, so a delayed
+    // report from the earlier process of the same occupant still meets the process check.
+    const current = this.currentOccupantTenure(nodeId)?.generationUuid ?? null;
+    if (current !== null && current !== row.launch_fence_generation) return null;
     const latest = this.db.prepare("SELECT resume_launch_process FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
       .get(nodeId) as { resume_launch_process: string | null } | undefined;
     const process = launchedProcess(latest?.resume_launch_process);
@@ -1292,6 +1571,18 @@ export function sessionCommunityRunnerSelect(db: Database.Database, alias = "s")
     sessionsHaveCommunityRunner.set(db, has);
   }
   return has ? `${alias}.agent_runner` : "NULL";
+}
+
+const sessionsHaveLaunchResultFile = new WeakMap<Database.Database, boolean>();
+
+/** The SQL that reads a session's kept launch result file (#4551), or NULL on a schema without the column. */
+export function sessionLaunchResultFileSelect(db: Database.Database, alias = "s"): string {
+  let has = sessionsHaveLaunchResultFile.get(db);
+  if (has === undefined) {
+    has = (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>).some(row => row.name === "launch_result_file");
+    sessionsHaveLaunchResultFile.set(db, has);
+  }
+  return has ? `${alias}.launch_result_file` : "NULL";
 }
 
 const sessionsHaveActivityHooks = new WeakMap<Database.Database, boolean>();

@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import type { CodexPermissionEnvelope, CodexPermissionContinuity, CodexRebuildPermissions } from "./codex-rebuild-permissions.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { lstartToMinTs } from "./codex-thread-id.js";
@@ -47,6 +49,7 @@ import { claudeCommandForkParent, explainNativeRejection, listNativeProcesses, n
 import { readClaudePidSessionId } from "./resume-metadata-refresher.js";
 import { claudeConfigRootFor } from "./seat-runtime-home.js";
 import nodePath from "node:path";
+import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 import type { RuntimeHint } from "./discovery-types.js";
 import { recapSectionLines } from "./predecessor-recap-resolver.js";
 import { SnapshotCapture } from "./snapshot-capture.js";
@@ -194,7 +197,13 @@ export interface SeatHandoverMutationResult {
   recoveredFrom?: { attemptId: string; failedStep: string; failureCode: string; failedAt: string };
 }
 
+type OccupantComparison = { expected: string; current: string; matches: boolean };
+type OccupantCheckFailure = { ok: false; code: "invalid_expect_occupant" | "occupant_changed" | "occupant_check_unavailable";
+  noEffect: true; message: string; guidance: string };
+const occupantGeneration = z.uuid();
+
 export type SeatHandoverResult =
+  | OccupantCheckFailure
   | { ok: true; plan: SeatHandoverPlan }
   | { ok: true; result: SeatHandoverMutationResult }
   | { ok: false; code: "missing_reason" | "invalid_source" | "successor_creation_not_implemented" | "source_not_supported" | "resume_token_unavailable" | "fork_source_not_found"; message: string; guidance: string }
@@ -429,13 +438,72 @@ export class SeatHandoverService {
     };
   }
 
+  /** Checked requests share the existing lifecycle lease with the entire operation. A preview only reads.
+   * Never turn an error after entering the operation into a no-effect refusal: it may have launched a successor. */
+  private async withExpectedOccupant(
+    input: { seatRef: string; expectOccupant?: string; dryRun?: boolean },
+    operation: (comparison: OccupantComparison) => Promise<SeatHandoverResult>,
+  ): Promise<SeatHandoverResult> {
+    const refuse = (code: OccupantCheckFailure["code"], message: string): OccupantCheckFailure => ({
+      ok: false, code, noEffect: true, message,
+      guidance: "No handover effect occurred. Inspect the seat and its full occupant generation before making a new request.",
+    });
+    const parsed = occupantGeneration.safeParse(input.expectOccupant);
+    if (!parsed.success) return refuse("invalid_expect_occupant", "--expect-occupant requires a full occupant generation UUID.");
+    const status = this.statusService.getStatus(input.seatRef);
+    if (!status.ok) return status;
+    const node = this.lookupNode(status.status);
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (!input.dryRun && !guard) return refuse("occupant_check_unavailable", "This daemon cannot enforce the occupant check without its lifecycle lease.");
+    const run = async (): Promise<SeatHandoverResult> => {
+      let current: string | undefined;
+      try {
+        const registration = this.lookupLatestSession(node.id);
+        const tenure = this.sessionRegistry.currentOccupantTenure(node.id);
+        // The registry allocates both IDs from the same monotonic ULID factory, registration first. If a new
+        // registration succeeds but its best-effort tenure insert fails, the remaining tenure predates it.
+        if (registration && tenure && tenure.id > registration.id) current = tenure.generationUuid;
+      } catch {
+        return refuse("occupant_check_unavailable", "The current occupant generation could not be read.");
+      }
+      if (!occupantGeneration.safeParse(current).success || !current) {
+        return refuse("occupant_check_unavailable", "The seat has no verifiable current occupant generation.");
+      }
+      const comparison = { expected: parsed.data, current, matches: current === parsed.data };
+      if (!input.dryRun && !comparison.matches) return refuse("occupant_changed", "The seat's occupant generation differs from --expect-occupant.");
+      return operation(comparison);
+    };
+    if (input.dryRun || !guard || guard.ownsLifecycle(node.id)) return run();
+    let entered = false;
+    try {
+      return await guard.lifecycle([node.id], () => { entered = true; return run(); });
+    } catch (error) {
+      if (!entered) {
+        if (error instanceof DeliveryGuardError && error.code === "guard_target_changed") {
+          return refuse("occupant_changed", "The seat's occupant or binding changed while the request waited for its lifecycle lease.");
+        }
+        return refuse("occupant_check_unavailable", "The lifecycle lease could not be acquired to enforce the occupant check.");
+      }
+      throw error;
+    }
+  }
+
   async handover(input: {
     seatRef: string;
     reason?: string | null;
     source?: string | null;
     operator?: string | null;
     dryRun?: boolean;
+    expectOccupant?: string;
   }): Promise<SeatHandoverResult> {
+    if (input.expectOccupant !== undefined) {
+      return this.withExpectedOccupant(input, async comparison => {
+        const result = await this.handover({ ...input, expectOccupant: undefined });
+        return result.ok && "plan" in result
+          ? { ok: true, plan: { ...result.plan, occupantExpectation: comparison } }
+          : result;
+      });
+    }
     if (input.dryRun) {
       const planResult = this.planner.plan({ ...input, dryRun: true });
       if (planResult.ok) {
@@ -674,6 +742,10 @@ export class SeatHandoverService {
     // or any seat rebuilt into a working directory that doesn't hold them. A block OpenRig wrote whose source changed is
     // refreshed; one left as it is (edited, or possibly stale) is named here and in the successor's packet.
     const guidancePutBack = this.putBackGuidance(node.id, node.cwd, statusResult.status.rig_id);
+    const codexGuidance: CodexGuidanceObservation = {};
+    if (node.runtime === "codex" && node.cwd) {
+      recordCodexGuidanceWrite(codexGuidance, nodePath.join(node.cwd, "AGENTS.md"), guidancePutBack.codexGuidanceBytes);
+    }
     const guidanceNote = keptGuidanceSeatLine(guidancePutBack.notes);
     // #2456: a fresh or rebuild successor is a new conversation no start delivered to, so its first turn points to the seat's
     // send_text startup files, role first. A fork carries its parent's conversation; a discovered successor was prepared.
@@ -729,7 +801,7 @@ export class SeatHandoverService {
       // spec (else the running topology drifts from the founder-designed one at every handover).
       // A4-profile: likewise carry the codex config profile (adapter emits -p) — the restore path
       // already threads it; handover must too, or a profile-pinned codex seat reverts at handover.
-      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, seatEnv: withPluginDirs(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs]), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
+      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, ...(codexGuidance.written ? { codexGuidance } : {}), ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, seatEnv: withPluginDirs(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs]), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
       departingSessionName: latestSession.session_name,
       occupantGeneration,
       // OPR.0.5.5.5: a fork-sourced successor launches as a NATIVE FORK of the
@@ -749,7 +821,8 @@ export class SeatHandoverService {
     // #3915: the warnings this launch raised: openrig-core's copy notes (from retiring its copies before the successor
     // starts), then the launch's own, such as an unreadable environment marker's. A failure from here on reports them
     // as a success does.
-    const raisedWarnings = [...coreCopyNotes, ...(launch.warnings ?? [])];
+    const guidanceBudgetNote = codexGuidanceWarning(codexGuidance);
+    const raisedWarnings = [...(guidanceBudgetNote ? [`${node.id}: ${guidanceBudgetNote}`] : []), ...coreCopyNotes, ...(launch.warnings ?? [])];
     if (!launch.ok) {
       // #3253: a respawn that went on without the seat's limit says so in the failure too.
       const limitsFailure = launch.processLimits ? { processLimits: launch.processLimits } : {};
@@ -979,7 +1052,10 @@ export class SeatHandoverService {
    * successor's identity hooks are accepted from then on. It types nothing into the pane, respawns nothing and kills
    * nothing: a packet the failed handover didn't deliver is not delivered here, and the result says so.
    */
-  async recover(input: { seatRef: string; reason?: string | null; operator?: string | null }): Promise<SeatHandoverResult> {
+  async recover(input: { seatRef: string; reason?: string | null; operator?: string | null; expectOccupant?: string }): Promise<SeatHandoverResult> {
+    if (input.expectOccupant !== undefined) {
+      return this.withExpectedOccupant(input, () => this.recover({ ...input, expectOccupant: undefined }));
+    }
     const reason = input.reason?.trim() ?? "";
     if (!reason) {
       return { ok: false, code: "missing_reason", message: "A handover recovery needs a reason.",
@@ -1594,6 +1670,11 @@ export class SeatHandoverService {
         cwd: input.node.cwd,
       });
     }
+    // #4551: a launcher that names its conversation at its first prompt may have written its record after the launch wait.
+    // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
+    if ("result" in committed && input.launchedHarness) {
+      try { this.sessionRegistry.fillLateLaunchRecord(committed.result.newSessionId, input.launchedHarness.app); } catch { /* the periodic refresh reads it later */ }
+    }
     // The newest default restore describes the committed successor, as a runtime switch's commit does: an older automatic
     // snapshot would resume the predecessor's conversation. Best-effort: the handover has committed.
     let snapshotWarning: string | undefined;
@@ -2069,6 +2150,7 @@ export class SeatHandoverService {
         if (input.launchedHarness) {
           this.sessionRegistry.recordCommunityHarnessSelection(newSession.id, input.launchedHarness.app, input.launchedHarness.runner,
             input.launchedHarness.activityHooks);
+          if (input.launchedHarness.launchResultFile) this.sessionRegistry.recordLaunchResultFile(newSession.id, input.launchedHarness.launchResultFile);
         }
       }
       // The receipt's lineage record: that mint is best-effort (a failure is logged and swallowed), so read it back.

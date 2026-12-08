@@ -11,6 +11,7 @@ import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { readClaudeSeatTokenRef } from "../src/domain/claude-seat-token.js";
+import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import type { FourBlockReadModel } from "../src/domain/provider/provider-types.js";
 
 // Slice-04 (OPR.0.5.0.4) seam B — the daemon provider routes (packet 3ffa3c22 §3). Thin handlers
@@ -527,6 +528,50 @@ describe("provider account reference routes (#3625)", () => {
       expect((await app.request("/api/provider/account-refs?provider=pi")).status).toBe(400);
       expect((await app.request("/api/provider/account-refs/pi/a", { method: "DELETE" })).status).toBe(400);
     } finally { done(); }
+  });
+
+  // #4583: only the classic Claude launch reads the tmux session's identity before its token step. A relaunch whose binding
+  // carries a permission mode (a seat's own choice, or the auto posture) takes the managed launch, which stages the step
+  // from the seat's recorded binding, so the switch has nothing to forecast for it and reads nothing.
+  it.each([
+    ["classic: no permission choice, the floor posture", null, "floor", true],
+    ["managed: the seat chose auto", "auto", "floor", false],
+    ["managed: the seat chose acceptEdits", "acceptEdits", "floor", false],
+    ["managed: no choice, the auto posture", null, "auto", false],
+  ] as const)("the token-step read before a relaunch follows its launch path (%s)", async (_case, mode, posture, classic) => {
+    const db = createFullTestDb();
+    try {
+      const repo = new RigRepository(db), registry = new SessionRegistry(db);
+      const rig = repo.createRig("fixture-rig");
+      const node = repo.addNode(rig.id, "dev.a", { runtime: "claude-code" });
+      const session = registry.registerSession(node.id, "dev-a@fixture-rig");
+      registry.updateStatus(session.id, "running");
+      registry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: "dev-a@fixture-rig", tmuxPane: "%101" });
+      if (mode) new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode }, "fixture", "managed launch");
+      // The session has no OpenRig identity, so the classic launch would leave the token step out.
+      const getSessionEnv = vi.fn(async () => undefined);
+      const resolveRestorePosture = vi.fn(() => posture);
+      let lent!: ClaudeSeatRelaunch;
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        for (const [key, value] of Object.entries({ rigRepo: repo, tmuxAdapter: { getSessionEnv }, restoreOrchestrator: { launchSingleNode: vi.fn(), resolveRestorePosture },
+          runtimeAdapters: {}, providerService: { ...stubService, precheck: async (_i: unknown, _r: unknown, claudeSeat: ClaudeSeatRelaunch) => { lent = claudeSeat; return { safe: true }; } } })) {
+          c.set(key as never, value as never);
+        }
+        await next();
+      });
+      app.route("/api/provider", providerRoutes());
+      await app.request("/api/provider/precheck?seat=dev-a@fixture-rig&toAccount=work&tokenFile=%2Ftokens%2Fwork");
+      const read = await lent.tokenStepProblem!("dev-a@fixture-rig", node.id);
+      expect(resolveRestorePosture).toHaveBeenCalledWith(node.id, rig.id);
+      if (classic) {
+        expect(read).toEqual({ problem: expect.stringContaining("the tmux session has no OpenRig identity") });
+        expect(getSessionEnv).toHaveBeenCalled();
+      } else {
+        expect(read).toBeNull();
+        expect(getSessionEnv).not.toHaveBeenCalled();
+      }
+    } finally { db.close(); }
   });
 
   it("is 503 when the daemon wires no database", async () => {

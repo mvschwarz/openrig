@@ -1,7 +1,7 @@
 // Panes that have not written since their last capture are not captured again. These run against a real tmux server
 // and check that the transcript never misses output the pane printed: random prints with idle gaps, a burst right
 // after a skipped tick, writes inside a capture's own start second, and pane changes that are not output.
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -26,6 +26,8 @@ function server(name: string) {
   return { run, adapter, captures: () => captures };
 }
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Waits for the one rotating seat to have skipped a tick, the state these cases start from. */
+const untilIdle = () => vi.waitFor(() => expect(getTranscriptCaptureStats().idleSeats).toBe(1), { timeout: 10_000, interval: 50 });
 const say = (run: (...a: string[]) => Promise<string>, text: string) => run("send-keys", "-t", "seat", "-l", text).then(() => run("send-keys", "-t", "seat", "Enter"));
 
 it.skipIf(!nativeAvailable)("never loses output: random prints, idle gaps, bursts after a skipped tick, same-second writes", async () => {
@@ -41,7 +43,6 @@ it.skipIf(!nativeAvailable)("never loses output: random prints, idle gaps, burst
   ];
   try {
     await run("new-session", "-d", "-s", "seat", "-x", "100", "-y", "30", "cat");
-    await wait(200);
     startTranscriptRotation(adapter, "seat", file, opts, () => opts);
     const began = Date.now();
     let mismatches = 0;
@@ -82,9 +83,9 @@ it.skipIf(!nativeAvailable)("a resize while idle is captured on the next tick, t
   try {
     await run("new-session", "-d", "-s", "seat", "-x", "120", "-y", "30", "cat");
     await say(run, "x".repeat(110));
-    await wait(1200);
+    await vi.waitFor(async () => expect(await run("capture-pane", "-p", "-t", "seat")).toContain("x".repeat(110) + "\n" + "x".repeat(110)), { timeout: 10_000, interval: 25 });
     startTranscriptRotation(adapter, "seat", file, opts, () => opts);
-    await wait(4000);
+    await untilIdle();
     const before = readFileSync(file, "utf8");
     const activity = await run("display-message", "-p", "-t", "seat", "#{window_activity}");
     await run("resize-window", "-t", "seat", "-x", "60", "-y", "30");
@@ -111,7 +112,7 @@ it.skipIf(!nativeAvailable)("a pane with no window-activity hint keeps the confi
   try {
     await run("new-session", "-d", "-s", "seat", "-x", "100", "-y", "30", "cat");
     await say(run, "quiet");
-    await wait(300);
+    await vi.waitFor(async () => expect(await run("capture-pane", "-p", "-t", "seat")).toContain("quiet\nquiet"), { timeout: 10_000, interval: 25 });
     startTranscriptRotation(adapter, "seat", file, opts, () => opts);
     await wait(6200);
     expect(captures()).toBeGreaterThanOrEqual(6);
@@ -129,18 +130,24 @@ async function idleSeat(name: string, opts = { lines: 1000, pollIntervalMs: 1000
   const { run, adapter, captures } = server(name);
   const root = mkdtempSync(join(tmpdir(), `skip-${name}-`));
   const file = join(root, "seat.log");
-  await run("new-session", "-d", "-s", "seat", "-x", "100", "-y", "20", "sh", "-c", "seq 1 30; exec cat");
-  await wait(1500);
-  startTranscriptRotation(adapter, "seat", file, opts, () => opts);
-  await wait(3500); // idle: the ticks after the first capture are skips
+  const done = async () => { stopTranscriptRotation("seat"); await run("kill-server").catch(() => {}); rmSync(root, { recursive: true, force: true }); };
   const pane = () => run("capture-pane", "-p", "-t", "=seat:", "-S", "-1000");
+  try {
+    await run("new-session", "-d", "-s", "seat", "-x", "100", "-y", "20", "sh", "-c", "seq 1 30; exec cat");
+    await vi.waitFor(async () => expect(await pane()).toMatch(/^30$/m), { timeout: 10_000, interval: 25 });
+    startTranscriptRotation(adapter, "seat", file, opts, () => opts);
+    await untilIdle(); // the ticks after the first capture are skips
+  } catch (error) {
+    // The caller's try/finally starts only once this returns, so a setup that times out must release the server itself.
+    await done();
+    throw error;
+  }
   const landsWithin = async (ms: number) => {
     const until = Date.now() + ms;
     const read = () => { try { return readFileSync(file, "utf8"); } catch { return null; } };
     while (Date.now() < until) { if (read() === await pane()) return true; await wait(100); }
     return false;
   };
-  const done = async () => { stopTranscriptRotation("seat"); await run("kill-server").catch(() => {}); rmSync(root, { recursive: true, force: true }); };
   return { run, file, pane, landsWithin, captures, done };
 }
 
