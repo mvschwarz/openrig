@@ -151,10 +151,16 @@ describe("stuck sweep: rows staged for a pull receiver (#3269)", () => {
     const [missing] = notices(MISSING_TAG);
     expect(missing).toMatchObject({ destinationSession: "orch@rig-a", state: "pending" });
     expect(missing!.body).toContain("STUCK SWEEP FINDING (pull-receiver-missing)");
-    // A home this machine dials can't pull at all, so the notice never leaves restoring pull delivery as the only way on.
-    expect(missing!.body).toContain("If laptop is the home this machine dials, it can't pull them at all: don't set pull delivery again. " +
-      "Pairing with it doesn't collect these rows either, so they stay listed here. Each was only staged, never sent, so once this " +
-      "machine is paired with the home the work can be sent again as a new create (rig host dial-home --help says how).");
+    // For a home this machine dials, the notice says what this machine knows: the link doesn't collect them, and whether the home
+    // pulls over ssh, or a pull already took one before its acknowledgement was lost, isn't visible here.
+    expect(missing!.body).toContain("If laptop is the home this machine dials, the link doesn't collect them: unless it pulls from this " +
+      "machine over ssh, nothing does, and pairing with it doesn't send them either. This machine can't tell whether a pull took one " +
+      "before its acknowledgement was lost, so they stay listed here: send one again as a new create only once laptop confirms it " +
+      "never arrived (rig host dial-home --help says how to pair with it).");
+    // A pull's accept can commit on the receiver while its acknowledgement never reaches this machine, which then still holds the
+    // row as awaiting: the notice never calls such a row unsent, nor sends its work again under a fresh id unconditionally.
+    expect(missing!.body).not.toContain("never sent");
+    expect(missing!.body).not.toMatch(/sent again as a new create(?! only once)/);
   });
 
   // #4345: `host add` refuses an id that exists, so the notice names the command that works for the entry's state.

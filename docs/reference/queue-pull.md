@@ -134,19 +134,19 @@ Once a row is acknowledged, the sender keeps only its ids, endpoints, digest and
 
 ## A machine that dials its home
 
-A machine linked with `rig host dial-home` reaches its home over a channel it opens itself. The home reaches the machine through that channel, but the machine has no route back from the link alone, and the home can't pull from it: `rig queue pull` reads only SSH entries, and the home's entry for a dialing machine is a reverse entry, which refuses `--queue-pull`. So a pull receiver on the machine for its home stages rows that nothing collects.
+A machine linked with `rig host dial-home` reaches its home over a channel it opens itself. The home reaches the machine through that channel, but the machine has no route back from the link alone, and the link doesn't collect rows staged on the machine: the home's entry for a dialing machine is a reverse entry, which refuses `--queue-pull`. The home pulls them only if it also has an SSH entry of its own for the machine with `queue_pull`, which the machine can't see. Without one, a pull receiver on the machine for its home stages rows that nothing collects.
 
-To reply to the home by queue (a seat answering a person there with `rig queue create`), the machine pairs with the home:
+To reply to the home by queue without that (a seat answering a person there with `rig queue create`), the machine pairs with the home:
 
-1. Remove the pull receiver for the home, if there is one: `rig host remove <alias>`. Pairing refuses while a pull receiver holds the home's id.
-2. `rig host pair <the home's address> --id <alias>`. A person on the home approves it there, or someone at its terminal runs `rig host approve <code>`. **Pairing gives the machine the home's operator token: full access to the home's API, not only replies.**
+1. Remove the pull receiver for the home, if there is one: `rig host remove <alias>`. A pull receiver for the home keeps every create staged, even after pairing, and pairing under its alias is refused while it's there.
+2. `rig host pair <the home's address> --id <alias>`, adding `--headers-file` with the file `rig host dial-home` uses when the home is behind a sign-in door. A person on the home approves it there, or someone at its terminal runs `rig host approve <code>`. **Pairing gives the machine the home's operator token: full access to the home's API, not only replies.**
 3. `rig host doctor <alias>`, so a reply that names the home's host id resolves to this entry. Pairing alone doesn't record that id, and until the doctor run the create is refused (`unknown-host`) before anything is sent.
 
 A create then pushes to the home like any `http` entry. After an unknown outcome, retry it with the create's own `--id`, which makes one row; don't send it again as a new create.
 
-Rows staged for the home before pairing stay staged on the machine, and pairing doesn't collect them: `rig queue staged` lists them, so leave them in place. A reply whose create reported it as only staged was never sent, so it can be sent again over the new route as a new create.
+Rows staged for the home before pairing stay staged on the machine, and pairing doesn't send them: `rig queue staged --state all` lists them, so leave them in place. The machine can't tell whether a pull took one before its acknowledgement was lost (an accept on the home can commit while the acknowledgement back fails), so send one again as a new create only once the home confirms it never arrived.
 
-When a person on the home sends a message to a seat on the machine outside Talk, and the machine has no route that delivers a queue create to the home, the reply line says so and names these steps. It does that once the machine knows its home's own host id, which it reads from the home when the channel connects. From Talk, the reply line says to answer in the conversation, as before.
+When a person on the home sends a message to a seat on the machine outside Talk, and the machine has no route that delivers a queue create to the home, the reply line says so, within what the machine can see, and names these steps, with the `--headers-file` the link uses. It does that once the machine knows its home's own host id, which it reads from the home when the channel connects. From Talk, the reply line says to answer in the conversation, as before.
 
 ## Not in this increment
 
