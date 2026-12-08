@@ -53,6 +53,50 @@ describe("a Codex launch's project guidance budget", () => {
     expect(codexGuidanceWarning(observation)).toContain(`Codex selects ${override}`);
   });
 
+  it.each([
+    ["empty", ""],
+    ["whitespace-only", "\u0085\t\n"],
+    ["whitespace within the remaining byte window", "\u00a0".repeat(12) + "outside the window"],
+  ])("skips an ancestor override that is %s without falling back", (_label, contents) => {
+    write(join(project, ".git"), "");
+    write(join(project, "AGENTS.md"), "a".repeat(12));
+    const parent = join(project, "nested");
+    write(join(parent, "AGENTS.override.md"), contents);
+    write(join(parent, "AGENTS.md"), "must not load");
+    target = join(parent, "seat", "AGENTS.md");
+    write(target, "é".repeat(12));
+    recordCodexGuidanceWrite(observation, target, 24);
+    configuration({ project_doc_max_bytes: 36 });
+
+    expect(codexGuidanceWarning(observation)).toBeUndefined();
+  });
+
+  it.each([["a BOM", "\ufeff"], ["a partial UTF-8 character", "  é"]])(
+    "charges the byte window when it contains %s", (_label, contents) => {
+      write(join(project, ".git"), "");
+      write(join(project, "AGENTS.md"), contents);
+      configuration({ project_doc_max_bytes: 3 });
+
+      expect(codexGuidanceWarning(observation)).toContain("0 bytes left");
+    },
+  );
+
+  it("ignores invalid configured fallback entries while retaining valid ones in order", () => {
+    write(join(project, ".git"), "");
+    const fallback = join(project, "TEAM.md");
+    write(fallback, "a".repeat(12));
+    write(join(project, "NEXT.md"), "b".repeat(200));
+    configuration({
+      project_doc_max_bytes: 30,
+      project_doc_fallback_filenames: ["", ".", "..", "nested/GUIDE.md", "nul\0name", "TEAM.md", "TEAM.md", "NEXT.md"],
+    });
+
+    const warning = codexGuidanceWarning(observation);
+    expect(warning).toContain("18 bytes left");
+    expect(warning).toContain(fallback);
+    expect(warning).not.toContain("NEXT.md");
+  });
+
   it("counts the first selected fallback in a parent below a custom project marker", () => {
     write(join(project, ".project-root"), "");
     write(join(project, "README.md"), "ignored");
