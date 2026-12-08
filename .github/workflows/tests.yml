@@ -223,6 +223,9 @@ jobs:
           name: daemon-ubuntu-shard-${{ matrix.shard }}
           path: daemon-ubuntu-shard-out/
           if-no-files-found: error
+          # A rerun of a failed shard replaces that shard's earlier upload, so the merge job reads the rerun's results
+          # (two same-named artifacts in one run left it reading the failed attempt's).
+          overwrite: true
 
   daemon-ubuntu:
     if: ${{ !cancelled() && github.event_name != 'push' }}
