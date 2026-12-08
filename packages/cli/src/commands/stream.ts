@@ -201,6 +201,7 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--limit <n>", "Result limit", "100")
     .option("--after <sortKey>", "Cursor pagination — return items after this sort key")
     .option("--include-archived", "Include archived items")
+    .option("--metadata-only", "List metadata without bodies or excerpts (requires a supporting daemon)")
     .option("--json", "JSON output for agents")
     .action(async (opts: {
       source?: string;
@@ -211,6 +212,7 @@ To keep emits passive: rig config set stream.intake off`)
       limit: string;
       after?: string;
       includeArchived?: boolean;
+      metadataOnly?: boolean;
       json?: boolean;
     }) => {
       const deps = getDeps();
@@ -224,8 +226,21 @@ To keep emits passive: rig config set stream.intake off`)
       if (opts.after) params.set("afterSortKey", opts.after);
       if (opts.includeArchived) params.set("includeArchived", "true");
       await withClient(deps, async (client) => {
-        const res = await client.get<unknown>(`/api/stream/list?${params.toString()}`);
-        printResult(opts.json ?? false, res.data, res.status);
+        // Do not send an unknown query flag to /list: older daemons ignore it and return bodies.
+        const path = opts.metadataOnly ? "/api/stream/list/metadata" : "/api/stream/list";
+        const unsupported = () => printResult(opts.json ?? false, {
+          error: "stream_metadata_unsupported",
+          message: "This daemon does not support metadata-only stream lists. Upgrade the daemon; no observation bodies were requested.",
+        }, 400);
+        try {
+          const res = await client.get<unknown>(`${path}?${params.toString()}`);
+          if (opts.metadataOnly && res.status === 404) return unsupported();
+          printResult(opts.json ?? false, res.data, res.status);
+        } catch (error) {
+          // Some older daemons return a plain-text 404, which the JSON client rejects.
+          if (opts.metadataOnly && error instanceof DaemonResponseError && error.status === 404) return unsupported();
+          throw error;
+        }
       });
     });
 
