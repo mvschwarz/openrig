@@ -300,7 +300,8 @@ describe("SeatHandoverService", () => {
         const replacement = sessionRegistry.registerClaimedSession(node.id, seatRef, "handover");
         const replacementTime = timing === "same-second" ? registrationSecond : "2026-04-24 18:30:01";
         db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(replacementTime, replacement.id);
-        expect(sessionRegistry.currentOccupantTenure(node.id)).toMatchObject({ generationUuid: expected, bootAt: registrationSecond });
+        // #4405: after the failed mint the current generation is unknown (null), not the previous occupant's.
+        expect(sessionRegistry.currentOccupantTenure(node.id)).toBeNull();
         const checked = checkedService().service;
         const before = durableRows();
         const input = { seatRef, reason, expectOccupant: expected };
