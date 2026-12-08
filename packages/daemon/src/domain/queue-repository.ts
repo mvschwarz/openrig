@@ -1703,7 +1703,9 @@ export class QueueRepository {
     if (!row || !record) return;
     const body = wrapPaneEnvelope(entry.senderSession, entry.destinationSession, keptHandoffNoticeBody(row.qitemId, row.state, record),
       { stampISO: new Date().toISOString(), genUuid: this.resolveOccupantGeneration?.(entry.senderSession) ?? undefined, replyToQitem: row.qitemId, ...this.senderReach(entry.senderSession) });
-    this.db.prepare("UPDATE outbox_entries SET body = ? WHERE outbox_id = ? AND body = ''").run(body, outboxId);
+    // The scrub cleared the entry's tags with its text. A notice is OpenRig's own send, so the system-owned trigger tag goes back with the body,
+    // and only that tag: the others, and the old text, are not the record's to restore.
+    this.db.prepare("UPDATE outbox_entries SET body = ?, tags = ? WHERE outbox_id = ? AND body = ''").run(body, JSON.stringify([WAKE_TRIGGER_OPENRIG_TAG]), outboxId);
   }
 
   /** #4419: a handoff's notice to the holder that a scrub blanked after a delivery claimed it. The text that delivery holds may name what the

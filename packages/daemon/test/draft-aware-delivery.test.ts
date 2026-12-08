@@ -1613,6 +1613,22 @@ describe("supported seat and queue integration", () => {
       expect(f.outbox.heldCount("a")).toBe(100);
     });
 
+    it("a scrubbed handoff notice written again from its record is delivered under openrig-urgent, as OpenRig's own send, with only that tag restored", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" });
+      await f.guard.set("a", { mode: "openrig-urgent" }, "human@test", "quiet");
+      const staged = await stagedNotice(f, "unrelated-newer");
+      expect(f.outbox.getById(staged.noticeId)!.tags).toEqual(["queue:wake-trigger:openrig"]);
+      await staged.scrub();
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ body: "", tags: null });
+      // The input is clear. At openrig-urgent an agent's wake is held on purpose; OpenRig's own notice is typed.
+      await f.repo.drainPendingWakeIntents();
+      expect(f.submissions).toHaveLength(1);
+      expect(f.submissions[0]).toContain("qitem-successor-1");
+      expect(f.submissions[0]).not.toContain("flatseat");
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "delivered" });
+      expect(f.outbox.getById(staged.noticeId)!.tags).toEqual(["queue:wake-trigger:openrig"]);
+    });
+
     it("an obsolete wake admitted at a full quota by discounting its sender's earlier message is settled, not kept: the seat stays at 100", async () => {
       const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
       const target = f.guard.target("worker@test");
