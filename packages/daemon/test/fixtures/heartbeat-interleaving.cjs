@@ -20,9 +20,22 @@ if (dir) {
     Error.stackTraceLimit = 30;
     const frames = new Error().stack || '';
     Error.stackTraceLimit = previousLimit;
+    // Each mode pauses the daemon at the first read of one read-then-write transaction, so the heartbeat's write lands between
+    // that read and the transaction's first write.
     const target = mode === 'create'
       ? this.source.includes('SELECT rig_id FROM pods WHERE id') && frames.includes('RigRepository.addNode')
-      : frames.includes('RigTeardownOrchestrator.atomicNodeCleanup');
+      : mode === 'cleanup'
+        ? frames.includes('RigTeardownOrchestrator.atomicNodeCleanup')
+        // A launched seat's registration: the session, its status, its binding and the launch event (node-launcher).
+        : mode === 'launch'
+          ? frames.includes('SessionRegistry.registerSession') && frames.includes('NodeLauncher.')
+          // A terminal member's node at rig up.
+          : mode === 'terminal'
+            ? this.source.includes('SELECT rig_id FROM pods WHERE id') && frames.includes('processTerminalMember')
+            // rig down's stop request, recorded on every launched session before the kills (not with --force).
+            : mode === 'stop'
+              ? frames.includes('SessionRegistry.getBindingForNode') && frames.includes('RigTeardownOrchestrator.') && !frames.includes('atomicNodeCleanup')
+              : false;
     if (!target || fs.existsSync(requested)) return value;
     fs.writeFileSync(requested, mode);
     const deadline = Date.now() + 15000;
