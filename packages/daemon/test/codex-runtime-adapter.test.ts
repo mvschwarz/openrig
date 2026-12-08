@@ -3519,6 +3519,27 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     expect(text).toContain("Team culture.");
   });
 
+  // The converse: the user config trusts the folder, so Codex enables the project's own layers, and an untrusted entry there
+  // overrides the user config's (0.164.0 config loader; the effective config's project entry decides). Codex then skips AGENTS.md,
+  // so the launch must carry the block: a project layer can't establish trust, but its untrusted entry still counts.
+  it("a fresh launch whose folder the user config trusts but its own .codex/config.toml marks untrusted carries the block", async () => {
+    const cwd = "/repo/sub";
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      [`${cwd}/AGENTS.md`]: cultureBlock("Team culture."),
+      [`${HOME}/config.toml`]: `[projects."/repo"]\ntrust_level = "trusted"\n\n[projects."${cwd}"]\ntrust_level = "trusted"\n`,
+      [`${cwd}/.codex/config.toml`]: `projects = { "${cwd}" = { trust_level = "untrusted" } }\n` }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(cwd), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(` -C '${cwd}'`))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
   // #4247: a launch wrapper runs after OpenRig's environment and can select another Codex home, whose config OpenRig doesn't
   // read, so a launch through one carries the block even when AGENTS.md holds it as its source reads.
   it("a fresh launch through a launch wrapper carries a block the seat's AGENTS.md holds", async () => {
