@@ -47,11 +47,11 @@ function fixture(withOwner = true, home = "/local-instance") {
   });
   app.route("/activity", activityRoutes);
   app.route("/health", healthRoutes({ home }));
-  const post = (sequence: number, turnMarker: string, reporterId = "first-run",
+  const post = (sequence: number, turnMarker: string, reporterId: string | null = "first-run",
     occurredAt = "2026-12-03T08:00:00.000Z", turnEntryId?: string) => app.request("/activity/hooks", {
     method: "POST", headers: { authorization: "Bearer hook-token", "content-type": "application/json" },
     body: JSON.stringify({ eventFamily: "turn_result", runtime: "pi", sessionName, nodeId: seat.id,
-      generation, sequence, reporterId, turnMarker, occurredAt, ...(turnEntryId ? { turnEntryId } : {}) }),
+      generation, sequence, reporterId: reporterId ?? undefined, turnMarker, occurredAt, ...(turnEntryId ? { turnEntryId } : {}) }),
   });
   const health = async () => (await app.request(`/health?scope_type=seat&scope_id=${seat.id}`)).json();
   const healthScope = async (query = "") => (await app.request(`/health${query ? `?${query}` : ""}`)).json();
@@ -362,6 +362,19 @@ it("stores a retried older report the failed post held back, without replacing t
   expect((await post(1, "error", "first-run", "2099-12-03T08:00:05.000Z", "fail-1")).status).toBe(200);
   expect(notices()).toHaveLength(1);
   expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: { history: { sampled: 2 } } }] } });
+});
+
+it("stores and notices an older unseen failure without a run ID or reporter ID", async () => {
+  const { post, health, notices } = fixture();
+  expect((await post(2, "stop", null, "2099-12-03T08:00:10.000Z")).status).toBe(200);
+  expect(notices()).toHaveLength(0);
+
+  expect((await post(1, "error", null, "2099-12-03T08:00:05.000Z")).status).toBe(200);
+
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "succeeded", episode: null, counts: { failed: 1, succeeded: 1 }, history: { sampled: 2 },
+  } }] } });
+  expect(notices()).toHaveLength(1);
 });
 
 it("keeps the existing notice when an older failure is recovered after a later usage success", async () => {

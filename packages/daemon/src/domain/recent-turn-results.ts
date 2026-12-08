@@ -115,7 +115,7 @@ function episodeToContinue(db: Database.Database, nodeId: string, generation: st
  *  reporter's next-newer row, so the newer state stays the current one, its failure still noticed.
  *  A recovered failure of a run the newer rows already keyed joins that episode. Too old for the
  *  display window it stays dropped as before: the window is the disclosed limit. */
-function storeRecoveredReport(db: Database.Database, report: Report & { outcome: Outcome }): void {
+function storeRecoveredReport(db: Database.Database, report: Report & { readonly reporterId: string; readonly outcome: Outcome }): void {
   const { nodeId, generation, reporterId, sequence: reporterSequence, source, at, marker, outcome, entryId } = report;
   const next = db.prepare(`SELECT sequence, episode, observed_at AS at FROM seat_turn_results WHERE node_id = ? AND generation = ?
     AND reporter_id = ? AND reporter_sequence > ? ORDER BY sequence ASC LIMIT 1`)
@@ -166,7 +166,7 @@ export function recordTurnResult(db: Database.Database, report: Report): void {
     if (db.prepare(`SELECT 1 FROM seat_turn_results WHERE node_id = ? AND generation = ?
       AND reporter_id = ? AND reporter_sequence = ?`).get(nodeId, generation, reporterId, reporterSequence)) return;
     if (previous?.reporterId === reporterId && reporterSequence < previous.reporterSequence) {
-      storeRecoveredReport(db, { ...report, outcome });
+      storeRecoveredReport(db, { ...report, reporterId, outcome });
       return;
     }
     if (previous && previous.reporterId !== reporterId && (at < previous.at || db.prepare(`SELECT 1 FROM seat_turn_results
