@@ -51,9 +51,10 @@ import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import {
-  CODEX_CORE_MARKETPLACE, CODEX_CORE_PLUGIN, CODEX_CORE_PLUGIN_KEY, CODEX_MARKETPLACE_MANIFEST_PATH,
-  codexCoreMarketplaceManifest, codexCorePluginEnablement, codexReadableConfigLayers, recordedMarketplaceSource, userLayerEnablesCorePlugin,
-  type CodexConfigLayerRead,
+  CODEX_CONVERSATION_PLUGIN_KEY, CODEX_CONVERSATION_PLUGIN_OFF, CODEX_CORE_MARKETPLACE, CODEX_CORE_PLUGIN, CODEX_CORE_PLUGIN_KEY,
+  CODEX_MARKETPLACE_MANIFEST_PATH, codexConversationPluginPlan, codexCoreMarketplaceManifest, codexCorePluginEnablement,
+  codexReadableConfigLayers, recordedMarketplaceSource, userLayerEnablesCorePlugin,
+  type CodexConfigLayerRead, type CodexVisibleLayer,
 } from "../domain/codex-core-plugin-install.js";
 
 /** One Codex seat as OpenRig records it: its node and the tmux session its binding names (null when unbound). */
@@ -146,6 +147,8 @@ interface PreparedCodexLaunch {
   loginShellArg: string;
   /** What the launch's plugin setup reports to the launch's result: an openrig-core install that waits (#3385). */
   warnings: string[];
+  /** What the launch can't establish about leaving the person's conversation plugin out (also in `warnings`). */
+  pluginNotes: string[];
 }
 
 export interface CodexAdapterFsOps {
@@ -1605,7 +1608,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
     if (opts.resumeToken) {
       const verification = await this.verifyResumeLaunch(binding.tmuxSession, updatePrompt, { resumeToken: opts.resumeToken, ...this.ownHomeOpt(binding) });
-      if (!verification.ok) return verification;
+      // A resume stopped at a startup gate (such as the hook review an older Codex can't skip) keeps the launch's notes.
+      if (!verification.ok) return notices.length ? { ...verification, warnings: [...(verification.warnings ?? []), ...notices] } : verification;
       return { ok: true, resumeToken: opts.resumeToken, resumeType: "codex_id", appliedLaunch, ...policyNotice,
         ...(verification.resumedProcess ? { resumedProcess: verification.resumedProcess } : {}) };
     }
@@ -1640,8 +1644,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     } catch {
       return { ok: false, error: "launch_wrapper unavailable; no agent started." };
     }
-    return { ok: true, command, core, appliedLaunch: prepared.appliedLaunch,
-      ...(prepared.appliedLaunch.reason?.startsWith("policy not verified:") ? { warnings: [prepared.appliedLaunch.reason] } : {}) };
+    const notes = [...(prepared.appliedLaunch.reason?.startsWith("policy not verified:") ? [prepared.appliedLaunch.reason] : []), ...prepared.pluginNotes];
+    return { ok: true, command, core, appliedLaunch: prepared.appliedLaunch, ...(notes.length ? { warnings: notes } : {}) };
   }
 
   /** Type a command buildResumeCommand built into the pane's shell, then verify the resume as launchHarness
@@ -1739,7 +1743,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const appliedLaunch: AppliedLaunchObservation = memberChoice?.observation ?? (envelope ? observeCodexEnvelope(envelope) : observeCodexSandbox(posture));
     if (decision && !decision.verified) appliedLaunch.reason = codexPolicyWarning(decision.reason);
     // The seat's envelope is not full access, so a policy's full_bypass extras don't follow it.
-    const postureArg = posture + operationalLaunchArg(this.runtime, memberChoice ? { ...binding, kernelAuthority: false, launchPosture: undefined } : binding);
+    // The person's conversation plugin stays out of this seat's process (fresh, fork and resume alike).
+    // An in-place restart reads the same files: it keeps the running `-p` (a profile change is drift it refuses).
+    const conversationPlugin = await this.conversationPluginOff(home, { cwd: binding.cwd, profile });
+    warnings.push(...conversationPlugin.notes);
+    const postureArg = posture + operationalLaunchArg(this.runtime, memberChoice ? { ...binding, kernelAuthority: false, launchPosture: undefined } : binding)
+      + conversationPlugin.arg;
 
     if (running) {
       // The running Codex already loaded its profile; drift in -p is the caller's to compare.
@@ -1751,7 +1760,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         seatFolderArg: "",
         daemonOptOut: running.daemonOptOut, daemonArg: running.daemonOptOut ? " --no-daemon" : "",
         networkArg: !filesystemPermissions && running.networkOverride ? ` -c ${shellQuote(CODEX_NETWORK_DEFAULT_OVERRIDE)}` : "",
-        loginShellArg: running.nonLoginShell ? codexNonLoginShellArg : "", warnings };
+        loginShellArg: running.nonLoginShell ? codexNonLoginShellArg : "", warnings, pluginNotes: conversationPlugin.notes };
     }
 
     // OPR.0.3.4.7 — profile-LOAD probe before launch/resume. A legacy
@@ -1794,7 +1803,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // The launch facts keep the probed daemon choice, so a printed recovery command can repeat it; no probe, no fact.
     const launchFacts = daemonSupport ? { ...appliedLaunch, daemonOptOut } : appliedLaunch;
     return { ok: true, model, modelArg, effort, effortArg, profile, appliedLaunch: launchFacts, postureArg, queueStateDirArg, gitDirArg, seatFolderArg, daemonOptOut, daemonArg, networkArg,
-      loginShellArg: this.codexLoginShell?.() ? "" : codexNonLoginShellArg, warnings };
+      loginShellArg: this.codexLoginShell?.() ? "" : codexNonLoginShellArg, warnings, pluginNotes: conversationPlugin.notes };
   }
 
   private resumeCore(prepared: PreparedCodexLaunch, resumeToken: string, binding: NodeBinding): string {
@@ -2355,6 +2364,47 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
 
     this.writeCodexConfig(configPath, content);
+  }
+
+  /** The config files Codex loads for a seat, as configuredDeveloperInstructions lists them: the system config, the
+   *  user config, the selected profile's file, the legacy managed config (which outranks launch flags), and each
+   *  `.codex/config.toml` from cwd up (Codex loads only a trusted project's; any is read here). */
+  private visibleConfigLayers(home: string, cwd: string, profile?: string): CodexVisibleLayer[] {
+    const managed = nodePath.join(this.codexSystemConfigDir, "managed_config.toml");
+    const paths = [
+      nodePath.join(this.codexSystemConfigDir, "config.toml"),
+      nodePath.join(home, "config.toml"),
+      ...(profile ? [nodePath.join(home, `${profile}.config.toml`)] : []),
+      managed,
+    ];
+    for (let dir = nodePath.normalize(cwd); nodePath.isAbsolute(dir);) {
+      paths.push(nodePath.join(dir, ".codex", "config.toml"));
+      const parent = nodePath.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return [...new Set(paths)].map((path) => {
+      const layer = { name: path, path, ...(path === managed ? { managed: true } : {}) };
+      try {
+        if (!this.fs.exists(path)) return { ...layer, state: "absent" as const };
+        return { ...layer, state: "read" as const, content: this.fs.readFile(path) };
+      } catch (error) { return { ...layer, state: "unreadable" as const, reason: (error as Error).message.split("\n")[0]! }; }
+    });
+  }
+
+  /**
+   * The launch override that leaves the person's conversation plugin (`openrig@openrig-app`) out of a managed seat's Codex
+   * process, when a config file Codex loads for the seat names it, and what the launch can't establish about it. The
+   * person's files, cache, trust and conversation are left as they are, and nothing is refused. Restore's resume path
+   * reaches it through `CodexResumeOptions.conversationPluginOff`.
+   */
+  async conversationPluginOff(home: string | undefined, seat: { cwd: string; profile?: string }): Promise<{ arg: string; notes: string[] }> {
+    const layers = this.visibleConfigLayers(nodePath.dirname(this.resolveCodexConfigPath(home)), seat.cwd, seat.profile?.trim() || undefined);
+    let version: { value?: string; error?: string };
+    try { version = { value: (await this.resolveManagedConfigSettings?.())?.codexVersion }; }
+    catch (error) { version = { error: (error as Error).message.split("\n")[0]! }; }
+    const plan = codexConversationPluginPlan(layers, version);
+    return { arg: plan.off ? ` -c ${shellQuote(CODEX_CONVERSATION_PLUGIN_OFF)}` : "", notes: plan.notes };
   }
 
   private resolveCodexConfigPath(home: string | undefined = this.codexHome): string {

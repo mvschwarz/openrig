@@ -1089,7 +1089,9 @@ describe("Codex runtime adapter", () => {
     expect(result.core).toContain("--add-dir '/carried/git'");
     expect(result.core).toContain("--add-dir '/carried/queue'");
     expect(result.core).not.toContain(testQueueRoot());
-    expect(readFile).not.toHaveBeenCalledWith(profilePath);
+    // The add-dirs don't consult the profile (profileRemainsReadOnly would read it): its one read is the check for the
+    // person's conversation plugin, which reads every config file Codex loads for the seat.
+    expect(readFile.mock.calls.filter(([path]) => path === profilePath)).toHaveLength(1);
     expect(verifyProfilePreflight).not.toHaveBeenCalled();
   });
 

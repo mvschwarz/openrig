@@ -101,7 +101,9 @@ has the cases.
    approvals, and giving the person a path that exists on their side when they run something in their own terminal:
    [references/writes-and-scope.md](references/writes-and-scope.md). Read it before setup or the first start whenever
    one of those applies, and before Codex seats first start: say what they write in the shared Codex config, and, when
-   you're Codex, ask about the optional openrig plugin there as its own question.
+   you're Codex, end that same message with the optional openrig plugin question, as its own question (the reference has
+   an example). A writes message from Codex without it isn't finished, unless their config already has the plugin or
+   they've already answered it.
 6. **Read OpenRig's state with `rig` commands** (`rig queue`, `rig ps`, `rig whoami`), never by opening its database
    file: that file is OpenRig's own, and its layout changes between versions.
    *Example:* `rig queue show <id> --full`, not a query on `~/.openrig/openrig.sqlite`.

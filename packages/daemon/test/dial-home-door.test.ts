@@ -25,6 +25,7 @@ function homeDoor(get: (req: http.IncomingMessage) => { status: number; headers?
   // same dial, not a new one.
   const keys = new Set<string>();
   server.on("upgrade", (req, socket) => {
+    socket.on("error", () => {});
     const key = String(req.headers["sec-websocket-key"] ?? "");
     if (!keys.has(key)) { keys.add(key); upgrades.push(req.headers); urls.push(req.url ?? ""); }
     socket.end("HTTP/1.1 401 Unauthorized\r\nx-openrig-front-door: closed\r\ncontent-length: 0\r\n\r\n");

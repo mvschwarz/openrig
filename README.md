@@ -263,7 +263,9 @@ user's home; changing `OPENRIG_HOME` alone does not isolate provider configurati
   folder, so the hook comes back turned off. Seat startup adds
   `trust_level = "trusted"` for the workspace; selected config resources can
   add MCP settings. Managed launches pass `-c check_for_update_on_startup=false`,
-  which writes no config; a recognized update notice that still appears can be
+  and `-c plugins.openrig@openrig-app.enabled=false` when that config names your
+  conversation plugin, so a seat doesn't load it (Codex 0.151.0 or later, unless a managed
+  Codex config turns it on; the launch says when it can't); neither writes config; a recognized update notice that still appears can be
   skipped, recording the skipped version in Codex's cache; this is not an update install.
 
 Activity relays send event type/subtype, seat/runtime identity, timestamps and

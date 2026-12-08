@@ -439,8 +439,9 @@ adoption. Saved configuration isn't the live process's directory, and these exam
 running Claude seat:
 - **Claude context collection** stays with a managed session's launch settings while polling reads the samples it
   produces. For an adopted session, OpenRig configures the collector in the saved directory's
-  `.claude/settings.local.json` and preserves a custom status line. Both use the instance's
-  `$OPENRIG_HOME/state/claude-context-collector/context-collector.cjs`.
+  `.claude/settings.local.json` and preserves a custom status line. For a custom wrapper, use
+  `rig claude-context-collector "$OPENRIG_HOME/state/context-usage" "$OPENRIG_HOME/state/provider-usage"`;
+  see the [status line guide](claude-status-line.md#feed-both-commands-the-same-input).
 - **Managed compaction,** manual (`POST /api/compaction/trigger`) or automatic, asks the seat to write its restore map
   under it. That may be outside the seat's current workspace, so a seat without bypass permissions may meet a write
   prompt.
@@ -833,6 +834,14 @@ Codex 0.164.0 alone, on fresh launches without tools.
   `CODEX_HOME`, read its login and fetch managed policy, as a Codex start does.
 - Managed launches pass `-c check_for_update_on_startup=false`, so Codex skips its startup update check; your Codex
   config is not changed.
+- When a config file Codex loads for the seat (system, user, the selected profile's file, a project `.codex/config.toml`
+  or the managed config) names your conversation plugin `openrig@openrig-app`, managed launches (fresh, fork, resume and
+  an in-place restart) also pass `-c plugins.openrig@openrig-app.enabled=false`, so the seat doesn't load it or stop at
+  its hook review. The flag writes nothing: your plugin entry, plugin cache and own conversation stay as they are. Codex
+  older than 0.151.0 ignores the flag, and a managed config (`managed_config.toml`) that turns the plugin on outranks it;
+  the launch, restart or restore result says so then. It also says so when it can't read the seat's Codex version, or a
+  config file that could turn the plugin on where the flag doesn't reach (any file when no file it read names the
+  plugin; otherwise the managed config).
 - Can self-install dependencies from instructions but timer/recurring behavior is not reliably available
 
 **Pi and OMP:**
