@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { promisify } from "node:util";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { killOwnTmuxServers, sweepStaleTmuxServers, tmuxSocketDirs } from "../../../test/tmux-fixture-sweep.js";
@@ -49,6 +50,33 @@ describe("tmux fixture sweep", () => {
       expect(socketDirs.every((dir) => !fs.existsSync(path.join(dir, name)))).toBe(true);
     } finally {
       await cleanup(name);
+    }
+  });
+
+  it.runIf(available && deadPid !== undefined && process.getuid !== undefined)("stops a live fallback-dir server under a TMUX_TMPDIR override", async () => {
+    const fallbackDir = path.join("/tmp", `tmux-${process.getuid?.()}`);
+    fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
+    const overrideDir = fs.mkdtempSync("/tmp/or-sweep-");
+    const name = `openrig-sweeptest-${deadPid}-fallback${overrideDir.slice(-6)}`;
+    const socketPath = path.join(fallbackDir, name);
+    const previous = process.env.TMUX_TMPDIR;
+    // Keep the server as our child so exit is observable even if the socket is unlinked.
+    const server = spawn("tmux", ["-D", "-f", "/dev/null", "-S", socketPath], { env: cleanEnv, stdio: "ignore" });
+    const closed = once(server, "close");
+    try {
+      await expect.poll(() => fs.existsSync(socketPath)).toBe(true);
+      await exec(`tmux -S ${q(socketPath)} show-options -s`);
+      process.env.TMUX_TMPDIR = overrideDir;
+      sweepStaleTmuxServers();
+      expect(tmuxSocketDirs().every((dir) => !fs.existsSync(path.join(dir, name)))).toBe(true);
+      await expect.poll(() => server.exitCode, { timeout: 10_000 }).toBe(0);
+    } finally {
+      if (previous === undefined) delete process.env.TMUX_TMPDIR;
+      else process.env.TMUX_TMPDIR = previous;
+      fs.rmSync(overrideDir, { recursive: true, force: true });
+      server.kill();
+      await closed;
+      fs.rmSync(socketPath, { force: true });
     }
   });
 

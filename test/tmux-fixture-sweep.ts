@@ -56,19 +56,20 @@ function tmuxAvailable(): boolean {
 }
 const available = tmuxAvailable();
 
-/** Kill one `-L` server, best-effort; wait for the socket to go, unlinking residue of a dead server. */
+/** Kill one fixture server through its discovered socket, best-effort; wait for the socket to go, unlinking residue of a dead server. */
 function killServer(name: string, dir: string): void {
   const env = { ...process.env } as NodeJS.ProcessEnv;
   delete env["TMUX"]; delete env["TMUX_PANE"];
   const socketPath = path.join(dir, name);
-  const result = spawnSync("tmux", ["-L", name, "kill-server"], { stdio: "ignore", timeout: 10_000, env });
+  // -L can resolve to a different root, leaving a live server behind after unlink.
+  spawnSync("tmux", ["-S", socketPath, "kill-server"], { stdio: "ignore", timeout: 10_000, env });
   // The server unlinks its socket as it exits, which can trail the command's return.
   for (let i = 0; i < 20 && fs.existsSync(socketPath); i++) {
     spawnSync("sleep", ["0.1"], { stdio: "ignore", timeout: 1_000 });
   }
   if (!fs.existsSync(socketPath)) return;
   // Still there: either a server we could not reach (leave it) or residue of a dead one.
-  const probe = spawnSync("tmux", ["-L", name, "list-sessions"], { stdio: "ignore", timeout: 5_000, env });
+  const probe = spawnSync("tmux", ["-S", socketPath, "list-sessions"], { stdio: "ignore", timeout: 5_000, env });
   if (probe.error || probe.status !== 0) {
     try { fs.rmSync(socketPath, { force: true }); } catch { /* leave it */ }
   }
