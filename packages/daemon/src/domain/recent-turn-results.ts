@@ -269,7 +269,7 @@ export function projectTurnResults(db: Database.Database, nodeId: string, genera
   const failureEpisodes: Array<{ episode: number; at: string }> = [];
   for (const [i, row] of ordered.entries()) {
     const outcome = classifyStopReason(row.marker);
-    if (outcome === "succeeded") { closedEpisode = episode; episode = null; afterSuccess = true; }
+    if (outcome === "succeeded") { closedEpisode = episode ?? closedEpisode; episode = null; afterSuccess = true; }
     // One failure EPISODE ends at a successful turn: every failed turn in the run — each counted
     //  separately, whichever source observed it — shares ONE key, so consecutive failures send one
     //  notice and the live report and a usage reconcile converge on the same key. The key is the

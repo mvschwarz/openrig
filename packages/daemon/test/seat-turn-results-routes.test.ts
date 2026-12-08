@@ -56,12 +56,13 @@ function fixture(withOwner = true, home = "/local-instance") {
   const health = async () => (await app.request(`/health?scope_type=seat&scope_id=${seat.id}`)).json();
   const healthScope = async (query = "") => (await app.request(`/health${query ? `?${query}` : ""}`)).json();
   const notices = () => db.prepare("SELECT destination_session FROM queue_items ORDER BY qitem_id").all();
-  const usage = (entryId: string, entryTimestamp: string, stopReason = "error") => app.request("/activity/pi-usage", {
+  const usageBatch = (...entries: Array<{ entryId: string; entryTimestamp: string; stopReason: string }>) => app.request("/activity/pi-usage", {
     method: "POST", headers: { authorization: "Bearer hook-token", "content-type": "application/json" },
     body: JSON.stringify({ sessionName, nodeId: seat.id, generation, piSessionId: "pi-native",
-      facts: [{ entryId, entryTimestamp, kind: "assistant", origin: "own", input: 0, output: 0, stopReason }] }),
+      facts: entries.map(entry => ({ ...entry, kind: "assistant", origin: "own", input: 0, output: 0 })) }),
   });
-  return { queue, sessions, seat, owner, seatId: seat.id, occupy, post, health, healthScope, notices, usage };
+  const usage = (entryId: string, entryTimestamp: string, stopReason = "error") => usageBatch({ entryId, entryTimestamp, stopReason });
+  return { queue, sessions, seat, owner, seatId: seat.id, occupy, post, health, healthScope, notices, usage, usageBatch };
 }
 
 it("accepts a restarted reporter's first success without reopening on an old duplicate", async () => {
@@ -375,6 +376,24 @@ it("keeps the existing notice when an older failure is recovered after a later u
   expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
     state: "succeeded", episode: null, counts: { failed: 2, succeeded: 1 },
   } }] } });
+});
+
+it("splits two stored failures when one usage batch reports two successes between them", async () => {
+  const { post, usageBatch, health, notices } = fixture();
+  expect((await post(1, "error", "first-run", "2099-12-03T08:00:05.000Z")).status).toBe(200);
+  expect((await post(4, "error", "first-run", "2099-12-03T08:00:20.000Z")).status).toBe(200);
+  expect(notices()).toHaveLength(1);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: { episode: 1 } }] } });
+
+  expect((await usageBatch(
+    { entryId: "stop-2", entryTimestamp: "2099-12-03T08:00:10.000Z", stopReason: "stop" },
+    { entryId: "stop-3", entryTimestamp: "2099-12-03T08:00:15.000Z", stopReason: "stop" },
+  )).status).toBe(200);
+
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    episode: 4, counts: { failed: 2, succeeded: 2 },
+  } }] } });
+  expect(notices()).toHaveLength(2);
 });
 
 it.each([["success first", true], ["success late", false]] as const)(
