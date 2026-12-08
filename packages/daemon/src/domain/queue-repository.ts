@@ -1,5 +1,6 @@
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { queueDisplayText, QUEUE_DISPLAY_PREFIX_UNITS } from "./queue-display.js";
+import { erasedIdKind, erasedStagedCreateMessage } from "./queue-erased-id.js";
 import { RigDeliveryDrainStore } from "./rig-delivery-drain.js";
 import { DRAFT_HELD_WAKE_RESULT, PROMPT_ALERT_TAG, WAKE_ESCALATION_TAG, readWakeLadderBackstop, resolveWakeRetryCap } from "./queue-wake-ladder.js";
 import { LADDER_ATTEMPT_PREFIX } from "./queue-stuck-sweep.js";
@@ -8,7 +9,7 @@ import { quietCustodyBackstop, quietHoldCustody } from "./quiet-hold-custody.js"
 import type Database from "better-sqlite3";
 import { cooperativeReadFile, readRowsCooperatively } from "./execution-candidate-reader.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:os";
 import type { EventBus, NotifyRegister } from "./event-bus.js";
 import { loadHumanRegistry, registeredPeople, resolveRegisteredHumanAddress, slackSubscriptionFor, withHumanAlertTag, type HumanFragment, type LoadResult } from "./gateway/human-registry.js";
@@ -148,9 +149,18 @@ import { slackMicros } from "./gateway/slack/state-store.js";
 import { askBackRoute, RUNNER_CLOSE_WAITS, terminalAnswerMeaning } from "./receiver-context.js";
 import { runSyncSite, runSyncSiteWhenSlow } from "./sync-site-wrap.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { resolveGuardTarget } from "./seat-delivery-guard.js";
+import { anyWakeWindowSet, readWakeWindowMs, WAKE_WINDOW_MAX_MEMBERS } from "./seat-wake-window.js";
+
+/** #4490: one open wake window of a seat (see QueueRepository.holdForWakeWindow). */
+interface WakeWindow {
+  members: string[];
+  timer?: ReturnType<typeof setTimeout>;
+}
 
 /** A direct ask's answer row ID: from the ask, or from the ask and the park episode its answer belongs to. */
-function humanAnswerId(askId: string, episodeKey?: string): string {
+/** The row holding a person's typed answer to an ask: one per ask, or per parked episode (`<ask>:<transitionId>`). */
+export function humanAnswerId(askId: string, episodeKey?: string): string {
   return `qitem-human-answer-${createHash("sha256").update(episodeKey ? `${askId}\n${episodeKey}` : askId).digest("hex").slice(0, 20)}`;
 }
 
@@ -590,6 +600,9 @@ export interface QueueCreateInput {
   /** Internal: a row OpenRig creates itself (a sweep finding, a health notice, a mode-end notice) wakes as OpenRig's own
    *  message at the destination's interruption level. Queue create and the cross-host forward never take it from a request. */
   wakeTrigger?: WakeTrigger;
+  /** Internal (#4490): an agent's own row, created through the queue create route, whose wake may join or open its
+   *  destination's wake window. Set only by that route, never taken from a request; any other create wakes at once. */
+  wakeWindow?: boolean;
   qitemId?: string;
   sourceSession: string;
   destinationSession: string;
@@ -775,6 +788,9 @@ export interface QueueUpdateInput {
 }
 
 export interface QueueHandoffInput {
+  /** Internal (#4490): an agent's own handoff, through the queue handoff routes, whose wake may join or open its
+   *  destination's wake window. Set only by those routes, never taken from a request; any other handoff wakes at once. */
+  wakeWindow?: boolean;
   qitemId: string;
   fromSession: string;
   toSession: string;
@@ -942,9 +958,11 @@ export class QueueRepositoryError extends Error {
  *  that does not preallocate. */
 export function newQitemId(): string {
   const ts = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
-  const hex = Math.floor(Math.random() * 0xffffffff)
-    .toString(16)
-    .padStart(8, "0");
+  // The suffix is the row's identity, and a gate packet's id is preallocated before its row exists.
+  // Draw it from a CSPRNG rather than Math.random() so the value is not derived from predictable
+  // engine state; an id is an identifier, not a secret, and knowing one does not grant access to the
+  // row. Same 8-hex shape as before.
+  const hex = randomBytes(4).toString("hex");
   return `qitem-${ts}-${hex}`;
 }
 
@@ -2033,12 +2051,141 @@ export class QueueRepository {
     for (const id of ids) this.deliverWakeIntentAfterCommit(id);
   }
 
-  private deliverWakeIntentAfterCommit(outboxId: string): void {
+  /** `coalesce`: the wake of an agent's own row, created or handed off through the queue routes (`wakeWindow`), which may
+   *  join or open its seat's wake window (#4490). Every other wake (answers, permission prompts, OpenRig's own rows,
+   *  late answers, overrides, unparks, reroutes) goes now, as before. */
+  private deliverWakeIntentAfterCommit(outboxId: string, coalesce = false): void {
     queueMicrotask(() => this.humanRegistryMemo.exit(() => {
+      if (coalesce && this.holdForWakeWindow(outboxId)) return;
       void this.deliverWakeIntent(outboxId).catch((err) => {
         console.error(`Queue wake delivery failed for ${outboxId}:`, err);
       });
     }));
+  }
+
+  /** #4490: the open wake windows, in memory only, keyed by the seat's node: rows sent to two addresses of one seat
+   *  wait in one window (each address's rows are still sent apart, as a send names one address). Their members are committed `pending` wake intents, so a daemon that stops with a window open loses
+   *  nothing: startup recovery delivers them as it delivers any pending wake. `liveWakeWindows` holds every window whose
+   *  timer hasn't fired, including a full one a newer window replaced in `wakeWindows`. */
+  private readonly wakeWindows = new Map<string, WakeWindow>();
+  private readonly liveWakeWindows = new Set<WakeWindow>();
+  /** The sends of windows whose timer fired, until each settles: the daemon's stop waits for them. */
+  private readonly activeWakeWindowSends = new Set<Promise<void>>();
+  /** Set once the daemon starts stopping: no new window opens after that. */
+  private wakeWindowsStopping = false;
+  /** The wakes kept for the next start once stopping began: those that would have opened a window then, and the members
+   *  of the windows the stop cancelled. A recovery pass leaves them, as it leaves an open window's members, so none goes
+   *  out while the daemon stops. The next start's recovery wakes them. */
+  private readonly wakeWindowsDeferred = new Set<string>();
+
+  /** Whether this routine wake waits in its seat's wake window instead of going now. It joins a window already open for
+   *  its seat, without extending it, when the seat's window is still set and the open one has room. Otherwise it opens one
+   *  only when the seat has a window set and is observed idle at its prompt; an unreadable activity, a busy seat or one
+   *  waiting on input is woken now, as with the window off. An urgent
+   *  or critical row, a row from a registered person and OpenRig's own rows go now and alone; an open window keeps its
+   *  members and its close time. */
+  private holdForWakeWindow(outboxId: string): boolean {
+    const entry = this.outbox?.getById(outboxId);
+    if (!entry || !this.transport || entry.deliveryState !== "pending" || !entry.auditPointer) return false;
+    if (entry.tags?.includes(WAKE_TRIGGER_OPENRIG_TAG)) return false;
+    // One cheap read first: on a daemon where no seat has a window set, nothing more is read per wake.
+    if (!anyWakeWindowSet(this.db)) return false;
+    if (this.wakeAdmission(entry.auditPointer, "agent").urgent) return false;
+    const row = this.getById(entry.auditPointer);
+    if (!row) return false;
+    // A person's row wakes at once, however it was created (`rig queue create` with a person's source included).
+    if (this.mayBePersonSource(row.sourceSession)) return false;
+    const seat = entry.destinationSession;
+    let nodeId: string | undefined;
+    let windowMs = 0;
+    try {
+      nodeId = resolveGuardTarget(this.db, seat)?.nodeId;
+      windowMs = nodeId ? readWakeWindowMs(this.db, nodeId) : 0;
+    } catch { windowMs = 0; }
+    // Read before joining: a window turned off stops taking rows at once, though the one open still closes on time.
+    if (!nodeId || windowMs <= 0) return false;
+    const open = this.wakeWindows.get(nodeId);
+    if (open && open.members.length < WAKE_WINDOW_MAX_MEMBERS) {
+      open.members.push(outboxId);
+      return true;
+    }
+    // No window open, or a full one: this wake opens the next window if the seat is idle. A full window keeps its members
+    // and closes on its own timer.
+    const activity = this.ownerActivity(seat);
+    if (activity?.activity !== "idle-at-prompt" || activity.needsInput.count > 0) return false;
+    // The daemon is stopping: no window opens, and the wake stays pending for the next start's recovery.
+    if (this.wakeWindowsStopping) {
+      this.wakeWindowsDeferred.add(outboxId);
+      return true;
+    }
+    const window: WakeWindow = { members: [outboxId] };
+    this.wakeWindows.set(nodeId, window);
+    this.liveWakeWindows.add(window);
+    // A fixed timer: never extended, cancelled only when the daemon stops, and unref'd so an open window never holds the
+    // daemon up.
+    window.timer = setTimeout(() => this.humanRegistryMemo.exit(() => {
+      this.liveWakeWindows.delete(window);
+      if (this.wakeWindows.get(nodeId) === window) this.wakeWindows.delete(nodeId);
+      const send = this.deliverWakeWindow(window.members)
+        .catch((err) => console.error(`Queue wake window delivery failed for ${seat}:`, err))
+        .finally(() => this.activeWakeWindowSends.delete(send));
+      this.activeWakeWindowSends.add(send);
+    }), windowMs);
+    window.timer.unref?.();
+    return true;
+  }
+
+  /** Whether a row's source is, or may be, a registered person. Nobody registered yet means no person; a registry that
+   *  can't be read can't prove the source is an agent, so it reads as a possible person. */
+  private mayBePersonSource(source: string): boolean {
+    try {
+      return this.isHumanDestination(source);
+    } catch {
+      try {
+        const registry = this.readHumanRegistry();
+        return registry.ok || registry.noHumans !== true;
+      } catch { return true; }
+    }
+  }
+
+  /** Whether this wake intent waits in an open wake window, or was kept for the next start because the daemon is stopping:
+   *  a recovery pass leaves it to the window's own send or to that start. */
+  private heldInWakeWindow(outboxId: string): boolean {
+    if (this.wakeWindowsDeferred.has(outboxId)) return true;
+    for (const window of this.liveWakeWindows) if (window.members.includes(outboxId)) return true;
+    return false;
+  }
+
+  /** The daemon has started stopping: from now on no new window opens, and a wake that would have opened one stays
+   *  `pending` for the next start's recovery. Open windows keep their timers until `stopWakeWindows`. */
+  beginStoppingWakeWindows(): void {
+    this.wakeWindowsStopping = true;
+  }
+
+  /** The daemon is stopping: the open windows' timers are cancelled before the transport goes, so no window sends into a
+   *  closing daemon, and no new window opens. Their members, and the wakes that would have opened one, stay `pending`,
+   *  a recovery pass during the stop leaves them, and the next start's recovery wakes them like any pending wake. A
+   *  window's send already under way is awaited. */
+  async stopWakeWindows(): Promise<void> {
+    this.beginStoppingWakeWindows();
+    for (const window of this.liveWakeWindows) {
+      if (window.timer) clearTimeout(window.timer);
+      for (const member of window.members) this.wakeWindowsDeferred.add(member);
+    }
+    this.liveWakeWindows.clear();
+    this.wakeWindows.clear();
+    await Promise.all([...this.activeWakeWindowSends]);
+  }
+
+  /** A closed window's members share one wake through the existing delivery: the first still-current member leads and the
+   *  rest join its send. A member whose row was claimed, closed or moved meanwhile is left out (superseded), one held at
+   *  a different level than the lead goes on its own, and each member's outcome is recorded on its own row. */
+  private async deliverWakeWindow(members: readonly string[]): Promise<void> {
+    const attempted = new Set<string>();
+    for (let i = 0; i < members.length; i++) {
+      // A member already claimed into an earlier send (or settled elsewhere) is skipped by deliverWakeIntent itself.
+      await this.deliverWakeIntent(members[i]!, attempted, undefined, undefined, members.slice(i + 1));
+    }
   }
 
   /**
@@ -2117,6 +2264,7 @@ export class QueueRepository {
     attempted: Set<string> = new Set(), // this pass's attempt history, inherited by any release it delivers
     eligible: (entry: OutboxEntry) => boolean = () => true,
     mayWake: (entry: OutboxEntry) => boolean = eligible,
+    windowPeers: readonly string[] = [], // #4490: the rest of a closed wake window, offered to this send
   ): Promise<"delivered" | "indeterminate" | "failed" | "skipped" | "retained"> {
     if (!this.outbox) return "skipped";
     if (!this.transport) return "skipped"; // no transport → stays pending for a later drain
@@ -2211,9 +2359,24 @@ export class QueueRepository {
           ORDER BY outbox_id`).all(first.destinationSession, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, correlation) as Array<{ outbox_id: string }>;
         for (const peer of peers) {
           const entry = this.outbox!.getById(peer.outbox_id)!;
+          // Only a wake for the same recipient, as with a window's members below.
+          if (JSON.stringify(entry.guardBinding ?? null) !== JSON.stringify(first.guardBinding ?? null)) continue;
           if (outcome(entry) !== firstOutcome) continue;
           if (actionable(entry) && claim(entry)) intents.push(entry);
         }
+      }
+      // A wake window's other members join on the same terms: current, unclaimed, for the same recipient binding, and with
+      // the first one's outcome.
+      for (const peerId of windowPeers) {
+        if (intents.some(member => member.outboxId === peerId)) continue;
+        const entry = this.outbox!.getById(peerId);
+        if (!entry || entry.destinationSession !== first.destinationSession
+          || !["pending", "failed", "indeterminate"].includes(entry.deliveryState)) continue;
+        // Only a wake for the same recipient: the transport refuses a whole send if any member's recorded binding isn't
+        // the live one, so a member for another occupant goes in its own send, with its own outcome.
+        if (JSON.stringify(entry.guardBinding ?? null) !== JSON.stringify(first.guardBinding ?? null)) continue;
+        if (!actionable(entry) || outcome(entry) !== firstOutcome) continue;
+        if (claim(entry)) intents.push(entry);
       }
       return intents;
     })();
@@ -2417,7 +2580,9 @@ export class QueueRepository {
     // A stop also refuses every later claim inside a delivery: coalesced peers and members it releases for their own send.
     // So does a missing receiver, for a notification already tried. One never tried still gets its attempt, so its row
     // records why it didn't land.
-    const mayWake = (entry: OutboxEntry): boolean => !opts?.stopRequested?.() && (!opts?.eligible || opts.eligible(entry));
+    // A wake waiting in an open wake window (#4490) is left to the window's own send, which comes within its fixed time.
+    const mayWake = (entry: OutboxEntry): boolean => !opts?.stopRequested?.() && !this.heldInWakeWindow(entry.outboxId)
+      && (!opts?.eligible || opts.eligible(entry));
     const eligible = (entry: OutboxEntry): boolean => {
       if (!mayWake(entry)) return false;
       if (entry.deliveryState === "pending" || !this.wakeHasNoReceiver(entry.destinationSession, coldStartPass)) return true;
@@ -2452,17 +2617,29 @@ export class QueueRepository {
    * the name the transport sends to has stopped (exited, or detached because its tmux session is gone). A canonical
    * address resolves to its current physical session first. Anything unknown may have a receiver. */
   private wakeHasNoReceiver(destinationSession: string, drainPass?: object): boolean {
+    const missing = this.wakeReceiverMissing(destinationSession);
+    if (missing === null) return false;
+    return missing === "terminal-seat" ? true : this.noteWakeWithoutReceiver(destinationSession, drainPass);
+  }
+
+  /** The same positive evidence as `wakeHasNoReceiver`, without its cold-start notice: for reporting whether anything can
+   *  hear a row now (a create's receipt, a pending row's show). Anything unknown may have a receiver. */
+  noWakeReceiverNow(destinationSession: string): boolean {
+    return this.wakeReceiverMissing(destinationSession) !== null;
+  }
+
+  private wakeReceiverMissing(destinationSession: string): "unroutable" | "terminal-seat" | "stopped" | null {
     try {
       const destClass = this.classifyDestinationOf(destinationSession).class;
-      if (destClass === "unroutable") return this.noteWakeWithoutReceiver(destinationSession, drainPass);
-      if (destClass !== "pane-bound") return false;
+      if (destClass === "unroutable") return "unroutable";
+      if (destClass !== "pane-bound") return null;
       const physical = physicalSessionName(this.db, destinationSession);
-      if (isBoundTerminalSeat(this.db, destinationSession) || isBoundTerminalSeat(this.db, physical)) return true;
+      if (isBoundTerminalSeat(this.db, destinationSession) || isBoundTerminalSeat(this.db, physical)) return "terminal-seat";
       const newest = this.db.prepare("SELECT status FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
         .get(physical) as { status: string } | undefined;
-      return (newest?.status === "exited" || newest?.status === "detached") && this.noteWakeWithoutReceiver(destinationSession, drainPass);
+      return newest?.status === "exited" || newest?.status === "detached" ? "stopped" : null;
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -3105,7 +3282,8 @@ export class QueueRepository {
     const answered = this.getById(qitemId);
     if (answered) return answered;
     try {
-      return await this.create({ ...create, qitemId, tags: [...new Set([...(input.tags ?? []), "human-answer"])] }, verifyBeforeCreate);
+      // A person's answer wakes the seat that asked at once, never in its wake window (#4490).
+      return await this.create({ ...create, wakeWindow: false, qitemId, tags: [...new Set([...(input.tags ?? []), "human-answer"])] }, verifyBeforeCreate);
     } catch (error) {
       // `rig queue create --source` takes any source, so an ask can name a rig this daemon doesn't know, with no queue
       // here for the answer to go back to. The person's answer still counts: it's kept on the ask, as a runner's or a
@@ -3639,7 +3817,7 @@ export class QueueRepository {
     // failure is recorded on the row; callers without an outbox retain their
     // existing best-effort path without claiming durability.
     if (this.outbox) {
-      if (wakeStaged) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${id}`);
+      if (wakeStaged) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${id}`, input.wakeWindow === true);
     } else if (!startsBlocked) {
       await this.maybeNudge(id, input.destinationSession, input.nudge, wakeFrom, undefined, input.wakeTrigger);
     }
@@ -3754,10 +3932,16 @@ export class QueueRepository {
     }
     this.assertHumanAlert(input.humanAlert, input.destinationSession, input.humanIntent);
     const id = input.qitemId ?? newQitemId();
-    // A row queue erasure deleted keeps only its id: a create that reuses it would bring erased work back.
-    if (input.qitemId && this.hasErasedIdsTable
-      && this.db.prepare("SELECT 1 FROM queue_erased_ids WHERE qitem_id = ?").get(input.qitemId)) {
-      throw new QueueRepositoryError("qitem_erased", `qitem ${input.qitemId} was erased; its id can't be used again.`);
+    if (input.qitemId && this.hasErasedIdsTable) {
+      const kind = erasedIdKind(this.db, id);
+      // A stage's marker does not replace the usual id check against a queue row that still exists.
+      if (kind === "staged-pull") {
+        if (!this.db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(id)) {
+          throw new QueueRepositoryError("qitem_erased", erasedStagedCreateMessage(id));
+        }
+      } else if (kind !== undefined) {
+        throw new QueueRepositoryError("qitem_erased", `qitem ${id} was erased; its id can't be used again.`);
+      }
     }
     const ts = new Date().toISOString();
     const priority = input.priority ?? "routine";
@@ -4369,7 +4553,7 @@ export class QueueRepository {
 
     // Closure and successor are persisted. Delivery is separate and recoverable
     // from the committed intent; a slow terminal must not hold the receipt.
-    if (input.nudge !== false) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${newId}`);
+    if (input.nudge !== false) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${newId}`, input.wakeWindow === true);
 
     return {
       closed: this.getByIdOrThrow(source.qitemId),
@@ -4550,7 +4734,7 @@ export class QueueRepository {
     }
 
     // Return the persisted closure and successor without awaiting terminal delivery.
-    if (input.nudge !== false) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${newId}`);
+    if (input.nudge !== false) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${newId}`, input.wakeWindow === true);
 
     return {
       closed: this.getByIdOrThrow(source.qitemId),
@@ -6002,6 +6186,7 @@ export class QueueRepository {
 
     let previousState: string | undefined;
     let claimed = false;
+    let holder: string | undefined;
     let count = 0;
     let latest: QueueNote | undefined;
     let ambiguousCount = 0;
@@ -6012,9 +6197,11 @@ export class QueueRepository {
       if (state === "pending" || !isBlockerLive(state) || actorSession === FALLBACK_ACTOR) {
         claimed = false;
       } else if (state === "in-progress" && from !== undefined && from !== "in-progress"
-        && (!claimed || transitionNote === "claimed")) {
+        && (!claimed || (transitionNote === "claimed" && !(from === "blocked" && holder !== undefined && this.isSameSession(actorSession, holder))))) {
         // An update to in-progress can start work without a claimed_at stamp, including on reopen.
+        // The existing holder resuming a blocked row by claiming it keeps its window, as `update` does.
         claimed = true;
+        holder = actorSession;
         count = 0;
         latest = undefined;
         ambiguousCount = 0;
@@ -7026,6 +7213,11 @@ export class QueueRepository {
     return result;
   }
 
+  /** Every current address of a seat, as list and claim read them: its name, and an attached seat's physical address. */
+  sessionAddresses(name: string): string[] {
+    return this.resolveSessionAddresses(name);
+  }
+
   list(opts: QueueListOptions & { compact: true }): CompactQueueItem[];
   list(opts?: QueueListOptions & { compact?: false }): QueueItem[];
   list(opts?: QueueListOptions): Array<QueueItem | CompactQueueItem>;
@@ -7097,11 +7289,14 @@ export class QueueRepository {
    *  owner notifications, ledgers and shared reads read once for all the rows. includeWaiting: full rows (SELECT *). */
   private projectRows(rows: QueueItemRow[], includeWaiting: boolean): QueueItem[] {
     const owners = this.transitionLog.ownerNotificationsForQitems(rows.map((row) => row.qitem_id));
-    const ledgers = this.deliveryOutcomesFor(rows, owners, true);
+    // The human registry, loaded once at most for the whole listing: by the ledgers, or by a waiting view that needs it.
+    let registry: LoadResult | undefined;
+    const loadRegistry = () => (registry ??= this.readHumanRegistry());
+    const ledgers = this.deliveryOutcomesFor(rows, owners, true, loadRegistry);
     const reads = this.listingReads(rows, includeWaiting);
     return rows.map((r) => {
       const ledger = ledgers.get(r.qitem_id);
-      const item = this.rowToItem(r, includeWaiting, { owners: owners.get(r.qitem_id) ?? [], ledger: ledger ?? null, reads });
+      const item = this.rowToItem(r, includeWaiting, { owners: owners.get(r.qitem_id) ?? [], ledger: ledger ?? null, reads, loadRegistry });
       return {
         ...item,
         deliveryOutcome: ledger?.outcome ?? null,
@@ -7480,17 +7675,18 @@ export class QueueRepository {
 
   /** Human ownership includes reserved references and registered aliases, even when
    *  an alias has a terminal binding. Transport capability does not determine identity.
-   *  A canonical identity is unknown when the registry cannot be read: throw instead
-   *  of returning an agent classification that a caller could persist as a route. */
+   *  Nobody registered yet (the registry's `noHumans`) is an answer: no canonical address is a person's alias, as when
+   *  the registry names people and not this one. A canonical identity is unknown when the registry cannot be read:
+   *  throw instead of returning an agent classification that a caller could persist as a route. */
   isHumanDestination(destinationSession: string): boolean {
     if (isHumanSeatSessionRef(destinationSession)) return true;
     if (parseSessionName(destinationSession).kind !== "canonical") return false;
     const registry = this.readHumanRegistry();
-    if (!registry.ok) {
+    if (!registry.ok && registry.noHumans !== true) {
       throw new QueueRepositoryError("human_registry_unavailable",
         `Cannot classify '${destinationSession}' as human or agent: human registry unavailable (${registry.error}).`);
     }
-    return resolveRegisteredHumanAddress(destinationSession, registry.entities) !== null;
+    return resolveRegisteredHumanAddress(destinationSession, registeredPeople(registry) ?? []) !== null;
   }
 
   /** OPR.0.5.6.14 — the one destination-classification seam, as the wake path consults it.
@@ -7540,10 +7736,11 @@ export class QueueRepository {
 
   /** A session's successful read of its own pending inbox, as the list route decides: availability, never a receipt,
    *  claim or answer for any row. Written at most once a minute per session; a failed write is logged once and never
-   *  fails the read that made it. */
-  recordInboxCheckIn(session: string, at: Date = new Date()): void {
+   *  fails the read that made it. `everyRead`: written whenever it's later, for a queue wait's answer, which comes at most
+   *  every 20 seconds per waiting seat, so the 2-minute listening window counts from the seat's latest read. */
+  recordInboxCheckIn(session: string, at: Date = new Date(), opts?: { everyRead?: boolean }): void {
     const last = this.inboxCheckInWrittenAt.get(session);
-    if (last !== undefined && at.getTime() >= last && at.getTime() - last < INBOX_CHECKIN_WRITE_INTERVAL_MS) return;
+    if (!opts?.everyRead && last !== undefined && at.getTime() >= last && at.getTime() - last < INBOX_CHECKIN_WRITE_INTERVAL_MS) return;
     try {
       this.db.prepare(`INSERT INTO queue_inbox_checkins (session, checked_at) VALUES (?, ?)
         ON CONFLICT(session) DO UPDATE SET checked_at = excluded.checked_at WHERE excluded.checked_at > queue_inbox_checkins.checked_at`)
@@ -7894,6 +8091,25 @@ export class QueueRepository {
       && !this.humanNotificationPostedThisEpisode(qitemId, listed);
   }
 
+  /** True when this row's current ask (its own create-time human-required notification, at any level, not rerouted since)
+   *  is with a registered person who has no connector binding now: they're asked on Steering and in the Feed only, so
+   *  nothing can be posted to them, an alert included. It waits on them there by design, as an ask without an alert does.
+   *  Positive evidence only: an unreadable registry, an address no registered person resolves, or a person with any
+   *  binding reads false, and so does a missing delivery verdict on its own. */
+  humanAskFeedOnly(qitemId: string, listed?: ListedLedger): boolean {
+    if (!this.hasQueueTransitionsTable) return false;
+    const owners = listed?.owners ?? this.transitionLog.ownerNotificationsForQitems([qitemId]).get(qitemId) ?? [];
+    if (this.currentAskNotification(qitemId, owners)?.ownerNotificationKind !== "human-required") return false;
+    const destination = listed?.row?.qitem_id === qitemId ? listed.row.destination_session
+      : (this.db.prepare("SELECT destination_session FROM queue_items WHERE qitem_id = ?").get(qitemId) as { destination_session: string } | undefined)?.destination_session;
+    try {
+      const registry = listed?.loadRegistry ? listed.loadRegistry() : this.readHumanRegistry();
+      if (!registry.ok) return false;
+      const person = resolveRegisteredHumanAddress(destination, registry.entities);
+      return person !== null && registry.entities.some((entity) => entity.address === person && entity.connectorBindings.length === 0);
+    } catch { return false; }
+  }
+
   /** owners: the row's owner notifications as ownerNotificationsForQitems gives them, when the caller read them. */
   private deliveryLedger(qitemId: string, owners?: QueueTransition[]): DeliveryLedger | null {
     // Some repository-only fixtures intentionally model the pre-transition
@@ -7914,14 +8130,15 @@ export class QueueRepository {
    *  read them already), one of their receipts, the human registry loaded once at most. A single row's
    *  (deliveryOutcomeFor, show, the sweeps) is a batch of one. receiptsAfterEpisodes: read the receipts once the
    *  episodes (and so the registry) are worked out; listings and single-row projections use that ordering. */
-  private deliveryOutcomesFor(rows: LedgerRow[], knownOwners?: Map<string, QueueTransition[]>, receiptsAfterEpisodes = false): Map<string, DeliveryLedger> {
+  private deliveryOutcomesFor(rows: LedgerRow[], knownOwners?: Map<string, QueueTransition[]>, receiptsAfterEpisodes = false,
+    sharedRegistry?: () => LoadResult): Map<string, DeliveryLedger> {
     const ledgers = new Map<string, DeliveryLedger>();
     if (!this.hasQueueTransitionsTable || rows.length === 0) return ledgers;
     const qitemIds = rows.map((row) => row.qitem_id);
     const owners = knownOwners ?? this.transitionLog.ownerNotificationsForQitems(qitemIds);
     let notes = receiptsAfterEpisodes ? undefined : this.receiptNotesFor(qitemIds);
     let registry: LoadResult | undefined;
-    const loadRegistry = () => (registry ??= this.readHumanRegistry());
+    const loadRegistry = sharedRegistry ?? (() => (registry ??= this.readHumanRegistry()));
     let relayProfiles: LoadRelayProfilesResult | undefined;
     const loadProfiles = (entities: readonly HumanFragment[]) => (relayProfiles ??= loadRelayProfiles(undefined, { entities }));
     let pullOutboxKeys: Set<string> | undefined;
@@ -8354,6 +8571,17 @@ export class QueueRepository {
     this.db.prepare("UPDATE queue_items SET minting_generation_uuid = ? WHERE qitem_id = ?").run(gen, qitemId);
   }
 
+  /** Whether a row's claimant generation (the stamp a later park keeps) is its destination seat's current occupant
+   *  generation. False when either is unknown, or on a pre-063 db: a claim that can't be shown to be the current
+   *  occupant's is never handed back to the seat as theirs. */
+  claimedByCurrentOccupant(qitemId: string): boolean {
+    if (!this.hasClaimedGenColumn) return false;
+    const row = this.db.prepare("SELECT destination_session, claimed_by_generation_uuid AS gen FROM queue_items WHERE qitem_id = ?")
+      .get(qitemId) as { destination_session: string; gen: string | null } | undefined;
+    if (!row?.gen) return false;
+    return (this.resolveOccupantGeneration?.(row.destination_session) ?? null) === row.gen;
+  }
+
   /**
    * GHOST-STAGE (e/Class-B) — at a seat swap, RELEASE (never hard-drop) every in-progress item CLAIMED
    * by the RETIRING generation back to pending: the role work is durable and the successor re-claims it;
@@ -8483,7 +8711,11 @@ export class QueueRepository {
       // episode (same predicate as runStuckSweep), so the view must not promise that sweep.
       const episodeDelivery = view.state === "pending" ? this.humanNotificationDeliveryThisEpisode(qitemId, listed) : null;
       const posted = episodeDelivery !== null;
-      const onSteering = !posted && view.state === "pending" && this.humanAskWithoutAlert(qitemId, listed);
+      const withoutAlert = !posted && view.state === "pending" && this.humanAskWithoutAlert(qitemId, listed);
+      // As the sweep: a Feed-only person's ask waits on them unless a quiet-hours hold owns it (an orphaned one stays stuck).
+      const feedOnly = !posted && !withoutAlert && view.state === "pending" && this.humanAskFeedOnly(qitemId, listed)
+        && !quietHoldCustody(this.db, qitemId);
+      const onSteering = withoutAlert || feedOnly;
       const row = view.state === "pending" && !onSteering
         ? inHand
           ? { state: inHand.state as QueueItem["state"], human_intent: inHand.human_intent ?? null, destination_session: inHand.destination_session, last_nudge_result: inHand.last_nudge_result }
@@ -8496,7 +8728,9 @@ export class QueueRepository {
       const awaitingHuman = posted || onSteering || localOnly;
       if (awaitingHuman || humanUpdate) {
         const deliveryPhrase = episodeDelivery === "accepted" ? "accepted by the bridge" : "posted to the human";
-        view.nextBackstop = { owner: view.owner, mechanism: localOnly ? "local attention feed (no registered human gateway)" : onSteering
+        view.nextBackstop = { owner: view.owner, mechanism: localOnly ? "local attention feed (no registered human gateway)" : feedOnly
+          ? "none (on Steering and in the Feed for a person with no connector binding; awaiting their decision)"
+          : onSteering
           ? "none (on Steering for the human, with no Slack alert; awaiting their decision)"
           : humanUpdate
             ? posted
@@ -8667,7 +8901,9 @@ type ListingReads = WaitingReads & { activity?: (session: string) => ReturnType<
 
 /** A listed row's owner notifications (newest first) and its delivery ledger, read once for the whole listing, and the
  *  listing's shared reads. */
-type ListedLedger = { owners: QueueTransition[]; ledger: DeliveryLedger | null; reads?: ListingReads; row?: QueueItemRow };
+type ListedLedger = { owners: QueueTransition[]; ledger: DeliveryLedger | null; reads?: ListingReads; row?: QueueItemRow;
+  /** The listing's human registry, loaded once at most for all its rows. */
+  loadRegistry?: () => LoadResult };
 
 function ledgerItem(row: LedgerRow): LedgerItem {
   return {

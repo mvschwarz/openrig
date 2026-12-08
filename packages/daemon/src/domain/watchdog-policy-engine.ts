@@ -10,6 +10,7 @@ import { contextUsageThresholdPolicy } from "./policies/context-usage-threshold.
 import { PARK_WAKE_GUIDANCE, parkContinuationPreview, withContinuationPreview } from "./park-wake-text.js";
 import { isRefusedInteractive } from "./policies/parked-owner-consumer.js";
 import {
+  isGeneratedContinuityWatch,
   WatchdogJobsError,
   type WatchdogJob,
   type WatchdogJobsRepository,
@@ -381,7 +382,8 @@ export class WatchdogPolicyEngine {
   }
 
   /** Note that this job's stored spec failed to parse or evaluate. "new" the first time for this spec (the caller reports
-   *  it), "known" after that, and null when the error isn't a spec problem. Nothing is stopped or changed: it's retried. */
+   *  it), "known" after that, and null when the error isn't a spec problem. Nothing is stopped or changed: the scheduler
+   *  passes over the job until its spec changes (invalidSpecPassOver). */
   noteInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">, err: unknown): "new" | "known" | null {
     const problem = watchdogSpecProblem(err);
     if (!problem) return null;
@@ -396,9 +398,46 @@ export class WatchdogPolicyEngine {
 
   /** The job's spec problem, while its stored spec is still the one it was found in. */
   invalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">): WatchdogInvalidSpec | null {
-    const known = this.invalidSpecs.get(job.jobId);
-    if (!known || known.specYaml !== job.specYaml) return null;
+    const known = this.knownInvalidSpec(job);
+    if (!known) return null;
     return { code: known.code, field: known.field, message: known.message, since: known.since, count: known.count };
+  }
+
+  /** Whether a scheduler pass can leave this job out, read from the in-memory record alone (a map lookup). Its stored spec
+   *  is unchanged since it was found unusable, so an evaluation would fail the same way again.
+   *  - "skip": its spec doesn't parse; only a changed spec can make it usable.
+   *  - "check": its policy refused a spec that parsed. One thing its evaluation could still do needs no spec: it reached
+   *    the owning domain's check and was retired once that domain proved it no longer actionable (a park timer whose every
+   *    row was transferred). So before it's left out it gets that check (passOverInvalidSpec), which reads that domain, and
+   *    the pass takes an event-loop turn first, as before an evaluation.
+   *  - null: evaluate it. That's any job with no known problem or a changed spec, one whose last failure wasn't a spec
+   *    problem, and one missing `target.session`, which the job's own target can supply. */
+  invalidSpecPassOver(job: Pick<WatchdogJob, "jobId" | "specYaml">): "skip" | "check" | null {
+    const known = this.knownInvalidSpec(job);
+    if (!known || known.field === "target.session") return null;
+    return known.code === "policy_spec_invalid" ? "check" : "skip";
+  }
+
+  /** Leave out a job invalidSpecPassOver named, counting the pass as one that found its problem, so list and status read
+   *  as before. A "check" job whose owning domain proves it no longer actionable is retired instead, the way its
+   *  evaluation would have retired it, but only while it's still active: a pass works from a list read before earlier
+   *  jobs ran, and a job that ended meanwhile keeps its own ending. */
+  passOverInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml" | "policy">): void {
+    const known = this.knownInvalidSpec(job);
+    if (!known) return;
+    const reason = known.code === "policy_spec_invalid" ? this.resolvePreDeliveryTerminalReason?.({ jobId: job.jobId }) : null;
+    if (reason) {
+      // Clear only after retire returns; failures retain the diagnostic. A later pass retries only if the job remains active.
+      if (this.jobsRepo.getById(job.jobId)?.state === "active") this.retire(job, reason, this.now().toISOString());
+      this.invalidSpecs.delete(job.jobId);
+      return;
+    }
+    known.count += 1;
+  }
+
+  private knownInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">) {
+    const known = this.invalidSpecs.get(job.jobId);
+    return known && known.specYaml === job.specYaml ? known : null;
   }
 
   private countQuiet(jobId: string, reason: string): void {
@@ -485,14 +524,17 @@ export class WatchdogPolicyEngine {
     const namedWatchedFile = typeof parsed.context.watched_file === "string" && parsed.context.watched_file !== ""
       ? parsed.context.watched_file
       : null;
+    const followsContinuityTranscript = isContextUsageThreshold && byteGated && !namedWatchedFile && isGeneratedContinuityWatch(job);
+    const bindingChanged = namedWatchedFile ? watchedFilePath !== namedWatchedFile : job.watchedFileGeneration !== occupantGeneration;
     if (
       isContextUsageThreshold &&
       byteGated &&
       occupantGeneration &&
-      (namedWatchedFile ? watchedFilePath !== namedWatchedFile : job.watchedFileGeneration !== occupantGeneration)
+      (bindingChanged || (followsContinuityTranscript && job.lastFiredGeneration !== occupantGeneration))
     ) {
-      watchedFilePath = namedWatchedFile ?? this.jobsRepo.findTranscriptPath(job.targetSession, occupantGeneration);
-      if (watchedFilePath) {
+      const sampledPath = namedWatchedFile ?? this.jobsRepo.findTranscriptPath(job.targetSession, occupantGeneration);
+      if (sampledPath && (bindingChanged || sampledPath !== watchedFilePath)) {
+        watchedFilePath = sampledPath;
         this.jobsRepo.recordWatchedFileBinding(job.jobId, watchedFilePath, occupantGeneration);
         this.historyLog.record({
           jobId: job.jobId,
@@ -505,7 +547,8 @@ export class WatchdogPolicyEngine {
             watchedFilePath,
           },
         });
-      } else {
+      } else if (!sampledPath && (bindingChanged || !watchedFilePath)) {
+        watchedFilePath = null;
         currentGenerationTranscriptPending = true;
       }
     }
@@ -557,6 +600,7 @@ export class WatchdogPolicyEngine {
       lastFiredCondition: job.lastFiredCondition,
       occupantGeneration,
       currentGenerationTranscriptPending,
+      followsContinuityTranscript,
       occupantGenerationAmbiguous: isContextUsageThreshold && !occupantGeneration
         && (this.targetNameCarried?.(job.targetSession) ?? false),
       requiredReceiptSatisfied,
@@ -781,22 +825,27 @@ export class WatchdogPolicyEngine {
     const preDeliveryTerminalReason = this.resolvePreDeliveryTerminalReason?.({ jobId: job.jobId })
       ?? this.fireWithoutDelivery?.({ jobId: job.jobId });
     if (!preDeliveryTerminalReason) return null;
-    this.jobsRepo.markTerminal(job.jobId, preDeliveryTerminalReason);
+    return this.retire(job, preDeliveryTerminalReason, evaluatedAt);
+  }
+
+  /** Mark the job terminal for a reason its owning domain gave, with its history row and event. */
+  private retire(job: Pick<WatchdogJob, "jobId" | "policy">, reason: string, evaluatedAt: string): EvaluationResult {
+    this.jobsRepo.markTerminal(job.jobId, reason);
     const history = this.historyLog.record({
       jobId: job.jobId,
       evaluatedAt,
       outcome: "terminal",
-      skipReason: preDeliveryTerminalReason,
+      skipReason: reason,
     });
     this.eventBus.emit({
       type: "watchdog.evaluation_terminal",
       jobId: job.jobId,
       policy: job.policy,
-      terminalReason: preDeliveryTerminalReason,
+      terminalReason: reason,
     });
     return {
       job: this.jobsRepo.getByIdOrThrow(job.jobId),
-      outcome: { action: "terminal", reason: preDeliveryTerminalReason },
+      outcome: { action: "terminal", reason },
       history,
       delivery: null,
       meaningful: true,
@@ -1080,7 +1129,8 @@ export function watchdogJobTarget(
 }
 
 /** A stored job the daemon can't use: `spec_invalid` when its spec doesn't parse, `policy_spec_invalid` when its policy
- *  refuses it. `since` is when this daemon first found it in the current spec; `count` is the evaluations that found it. */
+ *  refuses it. `since` is when this daemon first found it in the current spec; `count` is the passes that found it: the
+ *  evaluation that did, and each pass since that left the unchanged spec out. */
 export interface WatchdogInvalidSpec {
   code: "spec_invalid" | "policy_spec_invalid";
   field: string | null;

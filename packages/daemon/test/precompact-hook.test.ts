@@ -15,7 +15,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -186,6 +186,17 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     const message = JSON.parse(stdout).systemMessage as string;
     expect(message).toContain(`it writes under ${packets}`);
     expect(message).not.toContain("/tmp/claude-compaction-restore");
+    // The marker carries this text, and the restore request says to follow it: the skill's map-first protocol, with the packet a
+    // lookup, never "read every touched file in full", which sent a restoring seat to files its read grants don't cover.
+    expect(marker.restoreInstruction).toContain(`Pre-compaction restore seed packet prepared at ${marker.outputDir}`);
+    expect(message).toContain("read your restore map and its ranked reading list. This packet is a lookup");
+    expect(message).not.toContain("read those files in full");
+    // It names the packet script beside the hook, which every install has; ~/.claude/skills has no copy on a managed seat,
+    // so a seat that ran the old path stopped at a Bash approval and then failed to load the module.
+    const script = join(dirname(HOOK_SCRIPT), "restore-from-jsonl.mjs");
+    expect(existsSync(script)).toBe(true);
+    expect(message).toContain(`"node '${script}' --json"`);
+    expect(message).not.toContain("~/.claude/skills");
 
     // A marker that doesn't name its packet: the bridge points at the same folder.
     delete marker.outputDir;
@@ -193,6 +204,19 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     const bridge = runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }, seatEnv(project, packets));
     expect(bridge.status).toBe(0);
     expect(JSON.parse(bridge.stdout.trim()).hookSpecificOutput.additionalContext).toContain(`Restore packet: ${packets}`);
+  });
+
+  it("a hook under a folder whose name has a space and an apostrophe prints a command that a shell splits back to its script", () => {
+    const scripts = join(tmpDir, "Bob's skills", "claude-compaction-restore", "scripts");
+    mkdirSync(scripts, { recursive: true });
+    for (const name of ["precompact-hook.mjs", "restore-from-jsonl.mjs"]) copyFileSync(join(dirname(HOOK_SCRIPT), name), join(scripts, name));
+    const { stdout, status } = runHook(openrigHome, true, {}, join(scripts, "precompact-hook.mjs"));
+    expect(status).toBe(0);
+    const command = /Run "(node .+ --json)" yourself/.exec(JSON.parse(stdout).systemMessage as string)?.[1];
+    expect(command).toBeDefined();
+    const split = spawnSync("sh", ["-c", `printf '%s\\0' ${command}`], { encoding: "utf8" });
+    expect(split.status).toBe(0);
+    expect(split.stdout.split("\0").slice(0, -1)).toEqual(["node", join(realpathSync(scripts), "restore-from-jsonl.mjs"), "--json"]);
   });
 
   it("a seat launched before packets moved (no packet folder in its launch) gets its packet beside its restore maps, which it reads without a grant", () => {
@@ -547,7 +571,7 @@ setTimeout(() => { const dir = path.join(out, first ? "packet-a" : "packet-b"); 
     expect(resultA).toMatchObject({ ok: true, published: false, outputDir: join(tmpDir, "packets", "packet-a") });
     expect(readJson(markerFile())).toMatchObject({ jobId: b.jobId });
     expect(readJson(b.resultPath)).toMatchObject({ jobId: b.jobId, ok: true, published: true });
-    expect(readdirSync(dirname(a.resultPath)).filter((f) => f.endsWith(".job.json"))).toEqual([]);
+    await vi.waitFor(() => expect(readdirSync(dirname(a.resultPath)).filter((f) => f.endsWith(".job.json"))).toEqual([]), { timeout: 15_000, interval: 100 });
     // Even if A's marker lands over B's late, the bridge delivers B's packet from B's own result and puts B's marker back.
     const markerPath = markerFile();
     writeFileSync(markerPath, JSON.stringify(resultA.marker));

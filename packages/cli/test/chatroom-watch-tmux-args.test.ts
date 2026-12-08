@@ -46,18 +46,18 @@ const names = ["my-rig", "my rig", "it's", 'say "hi"', "$(echo pwned)", "`id`", 
 
 const hintWord = (session: string) => chatroomAttachHint(session).slice("Attach with: tmux attach -t ".length);
 
-// The attach line is meant to be pasted into a shell, so the shell must hand tmux the session name as tmux reads it: a
-// final `;` keeps the `\` that stops tmux ending its command there.
+// The attach line is meant to be pasted into a shell, so the shell must hand tmux the session's own target: the name and a
+// final `:` (the session alone, so a `.` tmux kept in the name isn't read as a pane, and a final `;` doesn't end the command).
 describe("chatroom watch --tmux attach hint", () => {
-  it("prints a session that needs no quoting as it is", () => {
+  it("prints a session that needs no quoting as it is, as a session target", () => {
     const plain = sessionArg("my-rig");
-    expect(chatroomAttachHint(plain)).toBe(`Attach with: tmux attach -t ${plain}`);
+    expect(chatroomAttachHint(plain)).toBe(`Attach with: tmux attach -t ${plain}:`);
   });
 
-  it.each([...names, "release-0_7", "a\\$HOME"].map((rig) => `chatroom@${rig}`))("a shell hands tmux %j as tmux reads it", (session) => {
+  it.each([...names, "release-0.7", "release-0_7", "a\\$HOME"].map((rig) => `chatroom@${rig}`))("a shell hands tmux %j as tmux reads it", (session) => {
     const out = spawnSync("/bin/sh", ["-c", `printf '%s' ${hintWord(session)}`], { encoding: "utf8" });
     expect(out.status).toBe(0);
-    expect(out.stdout).toBe(session.endsWith(";") ? `${session.slice(0, -1)}\\;` : session);
+    expect(out.stdout).toBe(`${session}:`);
   });
 });
 
@@ -98,18 +98,21 @@ describe.runIf(tmuxAvailable)("chatroom watch --tmux against a real tmux server 
     }
   });
 
-  // tmux versions differ in how they normalize dots and literal dollars in session names.
-  // The reported name must address the real session, while the watcher still gets the original rig name.
+  // tmux versions differ in how they normalize dots and literal dollars in session names, and in how `#{session_name}`
+  // prints them: 3.4 keeps `a\$HOME` and prints its backslash escaped (`a\\$HOME`), so an exact `=name:` target misses
+  // it. The reported name must still reach the real session the way a person uses it, through the printed attach hint,
+  // while the watcher still gets the original rig name.
   it.each([
     ["release-0.7", ["chatroom@release-0.7", "chatroom@release-0_7"]],
-    ["a$HOME", ["chatroom@a$HOME", "chatroom@a\\$HOME"]],
+    ["a$HOME", ["chatroom@a$HOME", "chatroom@a\\$HOME", "chatroom@a\\\\$HOME"]],
   ] as const)("reports the name tmux used for %s", async (rig, expected) => {
     const out = path.join(dir, `argv-normalized-${rig}.json`);
     const reported = start(rig, out);
     expect(expected).toContain(reported);
     expect(execFileSync("tmux", ["-L", TMUX_SOCKET, "list-sessions", "-F", "#{session_name}"], { encoding: "utf8" }).split("\n"))
       .toContain(reported);
-    expect(spawnSync("tmux", ["-L", TMUX_SOCKET, "has-session", "-t", `=${reported}:`]).status).toBe(0);
+    const reached = execFileSync("/bin/sh", ["-c", `tmux -L ${TMUX_SOCKET} list-panes -F '#{session_name}' -t ${hintWord(reported)}`], { encoding: "utf8" });
+    expect(reached.trim()).toBe(reported);
     await vi.waitFor(() => expect(JSON.parse(readFileSync(out, "utf8"))).toEqual(["chatroom", "watch", "--", rig]), { timeout: 5000 });
   });
 });

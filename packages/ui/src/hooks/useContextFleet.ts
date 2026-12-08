@@ -77,7 +77,8 @@ async function fetchFleet(): Promise<FleetData> {
         fresh,
         availability,
         sampledAt: ctx?.sampledAt ?? null,
-        tier: deriveContextTier(usedPercentage, availability),
+        // Claude's compaction figure, where a sample has one, says how close the seat is to losing context.
+        tier: deriveContextTier(ctx?.compactionUsedPercentage ?? usedPercentage, availability),
       });
     }
   }

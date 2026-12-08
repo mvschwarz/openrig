@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 
 export const QUEUE_TRANSFER_FORMAT = "openrig.queue-transfer/v2";
+// v3 keeps a queue row and an erased-ID marker as separate records when their IDs match.
+export const QUEUE_TRANSFER_SHARED_ID_FORMAT = "openrig.queue-transfer/v3";
 export const QUEUE_TRANSFER_MAX_BYTES = 16 * 1024 * 1024;
 
 export type QueueTransferJson = null | boolean | number | string | readonly QueueTransferJson[] | QueueTransferObject;
@@ -29,7 +31,7 @@ export function queueTransferBodyDigest(body: QueueTransferObject): string {
 
 export function sealQueueTransfer({ digest: _digest, ...body }: QueueTransferObject, maxBytes: number): string {
   const value = queueTransferBodyDigest(body);
-  const archive = canonicalQueueJson({ ...body, digest: { algorithm: "sha256", value, coverage: QUEUE_TRANSFER_FORMAT } });
+  const archive = canonicalQueueJson({ ...body, digest: { algorithm: "sha256", value, coverage: body.format ?? QUEUE_TRANSFER_FORMAT } });
   checkQueueTransferSize(Buffer.byteLength(archive), maxBytes);
   return archive;
 }

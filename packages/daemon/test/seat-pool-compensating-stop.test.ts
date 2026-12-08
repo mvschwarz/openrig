@@ -4,9 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { stringify as stringifyYaml } from "yaml";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -24,10 +22,7 @@ import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { makeSeatPoolPolicy, seatPoolRoom } from "../src/domain/policies/seat-pool.js";
 import { reconcileSeatPoolNode, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
-import {
-  makeSeatPoolExecutor, readSeatPoolAgents, seatPoolQueueEffects,
-  type SeatPoolAddDeps, type SeatPoolComebackLaunch, type SeatPoolExecutor, type SeatPoolExecutorDeps, type SeatPoolSeatStop,
-} from "../src/domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, readSeatPoolAgents, seatPoolQueueEffects, type SeatPoolAddDeps, type SeatPoolComebackLaunch, type SeatPoolExecutor, type SeatPoolExecutorDeps, type SeatPoolSeatStop } from "../src/domain/seat-pool-executor.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
@@ -44,6 +39,7 @@ import type { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import type { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #3395 (Piece 1): the compensating stop bound to the attempt (L15). An add or a comeback that settles running after a
 // `rig down` newer than what it was issued on is stopped through the checked stop, with `expected` equal to the
@@ -70,8 +66,7 @@ function deferred<T = void>() {
 }
 
 function fullDb(): Database.Database {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   return db;
 }
 

@@ -222,7 +222,7 @@ export interface StartupSubmissionDiagnostic {
   startupAttemptId: string;
   /** One-based order among this orchestrator's interactive sends. */
   sendOrder: number;
-  source: "initial_identity" | "restore_preload" | "post_launch_file" | "challenge" | "startup_proof_instruction" | "after_files" | "after_ready";
+  source: "initial_identity" | "restore_preload" | "post_launch_file" | "challenge" | "startup_proof_instruction" | "after_files" | "after_ready" | "predecessor_recap";
   /** Zero-based index in the authored action list, when applicable. */
   actionIndex?: number;
   /** `look` is set only when our collapsed paste was looked at again: 0 for the first look, n for the last. */

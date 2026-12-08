@@ -51,11 +51,11 @@ import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import type { PaneCutoverTiming } from "./pane-cutover.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import {
-  effortPrecedence, emittedEffortFromArgv, readNativeEffort, readSeatEffort, resolveSeatEffort, unknownLevelWarning,
+  effortPrecedence, emittedEffortFromArgv, readLaunchedEffort, readNativeEffort, readSeatEffort, resolveSeatEffort, unknownLevelWarning,
   type EffortResolution, type NativeEffortObservation,
 } from "./seat-effort.js";
 import {
-  claudeCommandSessionToken, codexProcessArgv, codexProcessResumeToken, observeClaudePaneRuntime, observeCodexPaneProcess, processArgv,
+  claudeCommandSessionToken, codexProcessResumeToken, processArgv,
 } from "./native-process-lineage.js";
 import { defaultInPlaceRestartIo } from "./seat-restart-in-place.js";
 import nodePath from "node:path";
@@ -65,7 +65,7 @@ import {
 } from "./seat-restart-in-place.js";
 import {
   ClaudeInPlaceRestart, type ClaudeRestartIo, type ClaudeRestartRefusal, type ClaudeRestartReport, type ClaudeRestartTarget,
-  type ClaudeRestartVerifyResult, type InPlaceClaudeLauncher,
+  type ClaudeRestartVerifyResult, type ClaudeSiblingReads, type FleetIdleCheck, type InPlaceClaudeLauncher,
 } from "./claude-restart-in-place.js";
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
@@ -75,6 +75,10 @@ import { neverStarted, recordStopBeforeStart } from "./seat-stop-before-start.js
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { recordedProcessEnded, recordedProcessStillRunning } from "./reconciler.js";
 import { readProcessTable, readProcessTableCensusNow, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
+import { runtimeOfRow, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
+import { SnapshotCapture } from "./snapshot-capture.js";
+import { SnapshotRepository } from "./snapshot-repository.js";
+import { CheckpointStore } from "./checkpoint-store.js";
 import { applySelectedHome, readRuntimeHomeState, recordRuntimeHome, revertSelectedHome, RECORDABLE_HOME_RUNTIMES, type RecordRuntimeHomeResult, type RuntimeHomeRecordRef,
   type RuntimeHomeState, type SelectedHomePlan } from "./seat-runtime-home-record.js";
 
@@ -174,6 +178,7 @@ export interface SeatRefusal {
   code:
     | "terminal_policy_refused"
     | "terminal_policy_unavailable"
+    | "not_claude"
     | "seat_ref_required"
     | "seat_not_found"
     | "seat_ambiguous"
@@ -238,6 +243,17 @@ export interface SeatRefusal {
   /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. */
   retryable?: boolean;
   processLimits?: SeatProcessLimitsProblem;
+}
+
+/** #3766 fleet: what a fleet run adds to one Claude seat's restart. A single-seat restart passes neither. */
+export interface FleetRestartOptions {
+  /** The run's handle, recorded on the seat's restart events so a later per-seat result can't pass for this run's. */
+  fleetRun?: string;
+  /** Under the lease, after the plan comparison and before any effect: the run's cancel, and with --wait-for-idle one
+   *  pane-only readiness reading. */
+  idleCheck?: () => Promise<FleetIdleCheck>;
+  /** A fleet plan only: its reads of the other Claude seats, shared by its seats' plans (each sibling read once per plan). */
+  siblingReads?: ClaudeSiblingReads;
 }
 
 export type RestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | ClaudeRestartReport | ClaudeRestartRefusal | SeatRefusal;
@@ -388,6 +404,8 @@ export type LaunchFreshResult =
       advisor?: string | null;
       startupPolicyHash: string;
       supersededSessionIds: string[];
+      /** With `recap`, what was seen of the earlier session's recap sent to this one (see SessionRecap). */
+      recap?: SessionRecap | "unknown";
       warnings?: string[];
     }
   | (SeatRefusal & {
@@ -1029,20 +1047,17 @@ export class SeatLifecycleService {
     } else if (runtime === "pi") {
       ({ emitted, observed } = await this.piEffort(seat.nodeId, session.session_name, saved));
     } else {
-      const observe = runtime === "claude-code" ? observeClaudePaneRuntime : observeCodexPaneProcess;
-      const process = (await observe({ target, tmux: this.tmuxAdapter, ...(runtime === "codex" ? { requireArgv: true } : {}),
-        ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) }))?.process;
-      if (!process) {
+      const launch = await readLaunchedEffort({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+      if (!launch) {
         emitted = { state: "unknown", detail: `No single ${runtime === "claude-code" ? "Claude" : "Codex"} process could be read in the seat's pane.` };
         observed = { state: "not_verified", detail: "The running process could not be read, so no turn can be tied to its launch." };
       } else {
-        const argv = runtime === "codex" ? codexProcessArgv(process) : processArgv(process.command);
-        if (!argv) {
+        const { process } = launch;
+        if (!launch.emitted) {
           emitted = { state: "unknown", detail: "The running Codex's exact arguments could not be read, so its launch effort is unknown." };
           observed = { state: "not_verified", detail: "The running Codex's exact arguments could not be read, so no native turn can be tied to its launch." };
         } else {
-          const flag = emittedEffortFromArgv(runtime, argv);
-          const value = flag.flag === "present" ? flag.value : null;
+          const { value } = launch.emitted;
           emitted = { state: "observed", value, pid: process.pid, startedAt: process.startedAt ?? null, matchesSaved: value === saved.effective };
           // Native effort is attributed only from the transcript of the conversation this process is on.
           const joined = await this.joinedTranscript(runtime, session, process);
@@ -1728,6 +1743,8 @@ export class SeatLifecycleService {
       startupActions: startup.context.startupActions, isRestore: pending.mode === "fork" && pending.isRestore,
       sessionName: session.session_name, skipHarnessLaunch: true, continueFreshStartup: pending.mode === "fresh", includeDurableObligations: true, allowFreshFallback: false,
       ...(pending.mode === "fork" ? { forkSource: { kind: "native_id" as const, value: pending.parentToken } } : {}),
+      // The earlier session's recap the first attempt held without typing: this continuation types it once.
+      ...(pending.mode === "fresh" && pending.predecessorRecap ? { predecessorRecap: pending.predecessorRecap } : {}),
     });
     return { ...result, message: result.ok ? "Configured context delivered to the existing conversation." : result.errors.join("; ") };
   }
@@ -1892,6 +1909,21 @@ export class SeatLifecycleService {
    * Errors are reduced to safe codes;
    * startup text, credentials and process output are not included in the response.
    */
+  /** The earlier session a fresh launch's recap would come from: the seat's newest session with a recorded Claude Code or
+   *  Codex native id, and whether its record is still in the seat's runtime home. */
+  private freshRecapSource(nodeId: string): { nativeId: string; runtime: "claude-code" | "codex"; record: string } | { unavailable: string } {
+    const row = this.db.prepare(
+      "SELECT resume_type, resume_token, agent_app FROM sessions WHERE node_id = ? AND resume_token IS NOT NULL AND resume_token != '' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    ).get(nodeId) as { resume_type: string | null; resume_token: string; agent_app: string | null } | undefined;
+    if (!row) return { unavailable: "no earlier session of this seat has a recorded native id" };
+    const runtime = runtimeOfRow(row.resume_type, row.agent_app);
+    if (runtime !== "claude-code" && runtime !== "codex") return { unavailable: `a ${runtime ?? "unknown"} session's record isn't read for a recap` };
+    const record = seatNativeRecord(this.db, nodeId, runtime, row.resume_token);
+    if (record === "absent") return { unavailable: "the earlier session's record is no longer in the seat's runtime home" };
+    if (record === "unknown") return { unavailable: "the earlier session's record couldn't be looked for" };
+    return { nativeId: row.resume_token, runtime, record };
+  }
+
   async planFresh(input: { seatRef: string; fresh: boolean; stop?: boolean }) {
     const refusal = (error: SeatRefusal) => ({
       ...error, planOnly: true as const, complete: error.code !== "tmux_probe_failed", launchable: false as const,
@@ -1954,6 +1986,10 @@ export class SeatLifecycleService {
       startup: { projectionCount: startup.plan.entries.length,
         fileCount: startup.resolvedStartupFiles.filter(f => f.appliesOn.includes("fresh_start")).length,
         actionCount: startup.startupActions.filter(a => a.appliesOn.includes("fresh_start")).length },
+      // What `recap: true` would give this launch: the earlier session's recap, read from its record. Its presence says
+      // this daemon takes `recap`.
+      recap: (() => { const source = this.freshRecapSource(node.id); return "unavailable" in source
+        ? { available: false as const, reason: source.unavailable } : { available: true as const, runtime: source.runtime }; })(),
     };
   }
 
@@ -1970,6 +2006,8 @@ export class SeatLifecycleService {
     reason: string;
     stop?: boolean;
     operator?: string | null;
+    /** Give the new session the recap of the seat's earlier session, read from its record. A fresh session stays fresh. */
+    recap?: boolean;
   }): Promise<LaunchFreshResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -1989,6 +2027,9 @@ export class SeatLifecycleService {
     const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return prepared;
     const { seat, node, adapter, startup, canonicalSessionName, nodeLauncher, startupOrchestrator } = prepared;
+    // Chosen before the new session's row exists, so it's always an earlier session.
+    const recapSource = input.recap === true ? this.freshRecapSource(node.id) : null;
+    const recapWarnings = recapSource && "unavailable" in recapSource ? [`No earlier-session recap: ${recapSource.unavailable}.`] : [];
     const historyRefusal = await this.validateFreshHistory(seat, canonicalSessionName, input.seatRef);
     if (historyRefusal) return historyRefusal;
     // #3253: an explicit fresh launch that can't get the seat's limit says so before anything is probed, stopped,
@@ -2267,10 +2308,11 @@ export class SeatLifecycleService {
       includeDurableObligations: true,
       sessionName: canonicalSessionName,
       allowFreshFallback: false,
+      ...(recapSource && !("unavailable" in recapSource) ? { predecessorRecap: { nativeId: recapSource.nativeId, runtime: recapSource.runtime } } : {}),
     });
 
-    const warnings = launchWarnings.length || viewWarnings.length
-      ? [...launchWarnings, ...(startupResult.warnings ?? []), ...viewWarnings] : startupResult.warnings;
+    const warnings = launchWarnings.length || viewWarnings.length || recapWarnings.length
+      ? [...launchWarnings, ...recapWarnings, ...(startupResult.warnings ?? []), ...viewWarnings] : startupResult.warnings;
 
     if (!startupResult.ok && startupResult.startupStatus === "failed") {
       const compensation = await this.compensateFailedFreshLaunch({
@@ -2366,6 +2408,14 @@ export class SeatLifecycleService {
         resultWarnings = [...(warnings ?? []), `continuity policy was not armed for ${seat.logicalId}: ${(error as Error).message}`];
       }
     }
+    // The newest default restore describes the new occupant, as a runtime switch's does: an older automatic snapshot would
+    // resume the conversation this launch replaced.
+    try {
+      new SnapshotCapture({ db: this.db, rigRepo: this.rigRepo, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus,
+        snapshotRepo: new SnapshotRepository(this.db), checkpointStore: new CheckpointStore(this.db) }).captureSnapshot(seat.rigId, "fresh-launch");
+    } catch (error) {
+      resultWarnings = [...(resultWarnings ?? []), `No snapshot was taken after this fresh launch (${(error as Error).message}). Until the next one is taken, a launch can resume the conversation this launch replaced.`];
+    }
 
     if (attentionRequired) {
       return {
@@ -2394,8 +2444,15 @@ export class SeatLifecycleService {
       advisor: node.advisor ?? undefined,
       startupPolicyHash: startup.hash,
       supersededSessionIds,
+      ...(input.recap === true ? { recap: this.sessionRecap(launch.session.id) } : {}),
       warnings: resultWarnings,
     };
+  }
+
+  private sessionRecap(sessionId: string): SessionRecap | "unknown" {
+    try {
+      return ((this.db.prepare("SELECT recap FROM sessions WHERE id = ?").get(sessionId) as { recap: SessionRecap | null } | undefined)?.recap) ?? "unknown";
+    } catch { return "unknown"; }
   }
 
   /**
@@ -2407,9 +2464,9 @@ export class SeatLifecycleService {
   restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string; codexOnly: true }): Promise<CodexRestartInPlaceResult>;
   restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string;
     /** #3766, Claude seats: the plan the CLI showed, and whether to restart when there's nothing to change. */
-    fingerprint?: string | null; restartAnyway?: boolean }): Promise<RestartInPlaceResult>;
+    fingerprint?: string | null; restartAnyway?: boolean } & FleetRestartOptions): Promise<RestartInPlaceResult>;
   async restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string;
-    fingerprint?: string | null; restartAnyway?: boolean; codexOnly?: boolean }): Promise<RestartInPlaceResult> {
+    fingerprint?: string | null; restartAnyway?: boolean; codexOnly?: boolean } & FleetRestartOptions): Promise<RestartInPlaceResult> {
     if (!input.plan) {
       const required = this.requireReason(input.reason ?? "");
       if (required) return required;
@@ -2430,7 +2487,14 @@ export class SeatLifecycleService {
     if (input.nodeId !== undefined && resolved.nodeId !== input.nodeId) {
       return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names the seat in rig ${resolved.entry.rigName} (${resolved.entry.rigId}), not the one this restart was for; nothing was restarted.` };
     }
-    if (!input.codexOnly && this.seatRuntime(resolved) === "claude-code") return this.restartClaudeInPlace(resolved, input, gone);
+    const fleet = input.fleetRun !== undefined || input.idleCheck !== undefined;
+    const runtime = fleet || !input.codexOnly ? this.seatRuntime(resolved) : null;
+    // #3766 fleet: a fleet run plans Claude seats only, and its fingerprint and idle check are a Claude restart's. A seat
+    // whose runtime changed by its turn is refused here, before either restart path; a single-seat request is unchanged.
+    if (fleet && runtime !== "claude-code") {
+      return { ok: false, code: "not_claude", message: `${input.seatRef} isn't a Claude Code seat now (${runtime ?? "runtime unknown"}); a fleet run restarts Claude Code seats only, so nothing was restarted.` };
+    }
+    if (!input.codexOnly && runtime === "claude-code") return this.restartClaudeInPlace(resolved, input, gone);
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
     if (input.plan) {
@@ -2450,18 +2514,31 @@ export class SeatLifecycleService {
   }
 
   /** `--verify`: report `moved` only with a completed tool turn since the restart and account-specific evidence. */
-  async verifyRestartInPlace(input: { seatRef: string; expectAccount?: string | null }): Promise<VerifyRestartInPlaceResult> {
+  async verifyRestartInPlace(input: { seatRef: string; expectAccount?: string | null; /** #3766 fleet: verify this run's restart only. */ fleetRun?: string;
+    /** #3766 fleet: the node it restarted. A name that now reaches another seat, several or none is refused as the restart
+     *  refuses it (#3625); without one the name is read, as before. */ nodeId?: string }): Promise<VerifyRestartInPlaceResult> {
     const resolved = this.resolveSeat(input.seatRef);
-    if ("code" in resolved) return resolved;
+    if (input.nodeId !== undefined && "code" in resolved && resolved.code === "seat_ambiguous") {
+      return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names more than one seat, not only the one this restart was for; nothing was verified.` };
+    }
+    // No seat by the name, or the node gone by the time its target is read: the same as the restart's `gone`.
+    const gone = <T,>(r: T | SeatRefusal): T | SeatRefusal => input.nodeId !== undefined && typeof r === "object" && r !== null
+      && "code" in r && r.code === "seat_not_found"
+      ? { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" no longer names the seat this restart was for, or any seat; nothing was verified.` }
+      : r;
+    if ("code" in resolved) return gone(resolved);
+    if (input.nodeId !== undefined && resolved.nodeId !== input.nodeId) {
+      return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names the seat in rig ${resolved.entry.rigName} (${resolved.entry.rigId}), not the one this restart was for; nothing was verified.` };
+    }
     if (this.seatRuntime(resolved) === "claude-code") {
       const claude = this.claudeRestarter();
       if ("code" in claude) return claude;
-      const target = await this.claudeInPlaceTarget(resolved, input.seatRef);
-      return "code" in target ? target : claude.verify(target);
+      const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
+      return "code" in target ? target : claude.verify(target, input.fleetRun !== undefined ? { fleetRun: input.fleetRun } : {});
     }
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
-    const target = await this.inPlaceTarget(resolved, input.seatRef);
+    const target = gone(await this.inPlaceTarget(resolved, input.seatRef));
     return "code" in target ? target : prepared.verify(target, { expectAccount: input.expectAccount ?? null });
   }
 
@@ -2473,12 +2550,12 @@ export class SeatLifecycleService {
   /** #3766: a Claude seat's in-place restart. The plan is read-only; a restart takes the plan's fingerprint and runs
    *  under the seat's lifecycle lease, where the plan is observed again and compared before any effect. */
   private async restartClaudeInPlace(resolved: ResolvedSeat, input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null;
-    fingerprint?: string | null; restartAnyway?: boolean }, gone: <T>(r: T | SeatRefusal) => T | SeatRefusal): Promise<RestartInPlaceResult> {
+    fingerprint?: string | null; restartAnyway?: boolean } & FleetRestartOptions, gone: <T>(r: T | SeatRefusal) => T | SeatRefusal): Promise<RestartInPlaceResult> {
     const prepared = this.claudeRestarter();
     if ("code" in prepared) return prepared;
     if (input.plan) {
       const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
-      return "code" in target ? target : prepared.plan(target);
+      return "code" in target ? target : prepared.plan(target, input.siblingReads ? { siblingReads: input.siblingReads } : {});
     }
     // Recorded before waiting for the lease: a restart that ran meanwhile refuses this one.
     const seenStartedSeq = prepared.latestStartedSeq(resolved.nodeId);
@@ -2486,7 +2563,8 @@ export class SeatLifecycleService {
       const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
       if ("code" in target) return target;
       return prepared.execute(target, { reason: input.reason ?? "", operator: input.operator ?? null, seenStartedSeq,
-        fingerprint: input.fingerprint ?? null, restartAnyway: input.restartAnyway === true });
+        fingerprint: input.fingerprint ?? null, restartAnyway: input.restartAnyway === true,
+        ...(input.fleetRun ? { fleetRun: input.fleetRun } : {}), ...(input.idleCheck ? { idleCheck: input.idleCheck } : {}) });
     };
     const guard = this.tmuxAdapter.deliveryGuard;
     return guard && !guard.ownsLifecycle(resolved.nodeId) ? guard.lifecycle([resolved.nodeId], run) : run();
@@ -3050,12 +3128,14 @@ export class SeatLifecycleService {
     const tx = this.db.transaction(() => {
       if (stopped) {
         this.sessionRegistry.updateStatus(input.launch.session.id, "exited");
+        this.sessionRegistry.setContinuity(input.launch.session.id, "failed");
         this.sessionRegistry.clearBinding(input.seat.nodeId);
         this.db.prepare(
           "UPDATE nodes SET occupant_lifecycle = 'unknown', continuity_outcome = 'failed' WHERE id = ?",
         ).run(input.seat.nodeId);
       } else {
         this.sessionRegistry.updateStartupStatus(input.launch.session.id, "attention_required");
+        this.sessionRegistry.setContinuity(input.launch.session.id, "fresh");
         this.db.prepare(
           "UPDATE nodes SET occupant_lifecycle = 'active', continuity_outcome = 'fresh' WHERE id = ?",
         ).run(input.seat.nodeId);

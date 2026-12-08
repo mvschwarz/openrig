@@ -184,7 +184,7 @@ export function parseClaudeTranscript(content: string): StructuredTranscript {
   let messageCount = 0;
   // Claude transcripts don't have "compacted" records; field stays at 0.
 
-  for (const rawLine of content.split("\n")) {
+  for (const rawLine of content.replace(/^\uFEFF/, "").split("\n")) {
     if (!rawLine.trim()) continue;
     lineCount++;
 

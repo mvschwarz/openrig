@@ -5,14 +5,13 @@ import { createServer } from "node:http";
 import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { NetworkBindingStore, networkCredentialFile, readNetworkCredential, writePrivateToken } from "../src/domain/network/network-bindings.js";
 import { runNetworkProviderRemovalPass } from "../src/domain/network/network-provider-removal.js";
 import { NetworkConnectorService, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { HubError } from "../src/domain/network/hub-client.js";
 import { networkRoutes } from "../src/routes/network.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const provider = { id: "example-provider", installation: "local-install", remoteInstallation: "remote-install", participant: "alex" };
 describe("provider-managed network bindings", () => {
@@ -21,7 +20,7 @@ describe("provider-managed network bindings", () => {
   let home: string;
   let store: NetworkBindingStore;
   beforeEach(() => {
-    db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db); home = mkdtempSync(join(tmpdir(), "openrig-provider-"));
     const rig = rigs.createRig("lab"); const node = rigs.addNode(rig.id, "a", { runtime: "codex" });
     db.prepare("INSERT INTO sessions (id,node_id,session_name,status) VALUES ('s',?,'a@lab','running')").run(node.id);

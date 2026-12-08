@@ -261,8 +261,13 @@ function runsForThisSeatsProject(env = process.env) {
 // A Claude started elsewhere inside this seat is not the seat: no packet, no marker.
 if (!runsForThisSeatsProject()) process.exit(0);
 
+/** A POSIX shell word: single-quoted, with each embedded ' written as '\''. */
+function shellWord(value) {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 function restoreText(outputDir) {
-  return `Pre-compaction restore seed packet prepared at ${outputDir}. This hook output is informational. After compaction, OpenRig may send a later normal user message asking you to restore from this packet; treat that later normal user message as the action request. The restore protocol is: load/read the claude-compaction-restore skill, run "node ~/.claude/skills/claude-compaction-restore/scripts/restore-from-jsonl.mjs --json" yourself when needed (it writes under ${path.dirname(outputDir)}), read the generated restore-instructions.md, read the generated touched-files.md, identify remembered important files, read those files in full, read root/as-built/codemap docs before real work, then reply with "restored from packet at <path>; resumed at step <X>" with the files you read in full. If any step fails, report the failure explicitly.`;
+  return `Pre-compaction restore seed packet prepared at ${outputDir}. This hook output is informational. After compaction, OpenRig may send a later normal user message asking you to restore from this packet; treat that later normal user message as the action request. The restore protocol is the claude-compaction-restore skill's "If You Just Compacted": load/read the skill, then read your restore map and its ranked reading list. This packet is a lookup: use its restore-instructions.md and touched-files.md to find what the map doesn't cover, and follow restore-instructions.md's own sequence only when you have no map. Run "node ${shellWord(restoreScript)} --json" yourself when needed (it writes under ${path.dirname(outputDir)}). Then reply with "restored from packet at <path>; resumed at step <X>" with the files you read in full. If any step fails, report the failure explicitly.`;
 }
 
 function failureText(reason) {

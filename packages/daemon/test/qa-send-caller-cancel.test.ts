@@ -2,21 +2,19 @@
 // A send whose caller has gone away while it still waited never types later; once input may have started, its result
 // stays honest. Driven through the real transport route, SessionTransport, seat delivery guard and tmux adapter (a
 // recording exec, no tmux server). Native: not run.
-import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { transportRoutes } from "../src/routes/transport.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
@@ -24,8 +22,7 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 const settle = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function fixture(opts: { guarded?: boolean } = {}) {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','terminal'),('b','rig','sibling','terminal');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test','%1'),('bb','b','sibling@test','%2');

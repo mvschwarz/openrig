@@ -264,12 +264,14 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
       summary: full.summary ? `From ${item.sourceSession} via network hub: ${full.summary}` : `From ${item.sourceSession} via network hub`,
       body: [
         `From ${item.sourceSession} through the network hub ${binding.hubUrl}, as ${binding.hubSeat} (hub item ${item.qitemId}).`,
+        // The requester can look up only the hub's id; this item's id is this OpenRig's own.
+        `The requester knows this work as ${item.qitemId}: use that id when you mention it to them or anywhere outside this OpenRig, not ${localId}.`,
         "",
         full.body ?? "",
         "",
         "---",
         // What leaves this install is what reportBack sends: the queued and pickup notes, then the result (closingWords).
-        "The requester gets back only this item's progress (queued, picked up, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
+        "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
         "Put in your answer only what this seat's sharing instructions allow.",
         `Answer by closing this item with your result: rig queue update ${localId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
         `If you need the requester's decision, ask with rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. On a supporting hub this keeps this same work blocked on the question receipt. An unsupported hub writes no question or wait; keep the work open and report that limit. Never put the question only in a private note or substitute your own answer for the person's decision.`,
@@ -437,7 +439,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         mark("pickup_sent_at", receipt);
       }
       if (!end) {
-        await unknown("This item was handed on here without one successor, so its outcome is unknown. It won't be run again.");
+        await unknown("This item was handed off here without one successor, so its outcome is unknown. It won't be run again.");
         continue;
       }
       if (end.state === "blocked" && end.blockedOn) {
@@ -477,12 +479,15 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       const state = end.state === "failed" ? "failed" as const : "done" as const;
       const closureReason = state === "failed" ? null : reason;
       const words = closingWords(deps.queueRepo, end);
+      // The close carries its own note, so an earlier stage note ("Not picked up yet") isn't the item's last word. A pickup
+      // that wasn't reported before the item ended is said here, in the same call.
+      const pickedUp = !receipt.pickup_sent_at && local.claimedAt ? ` It was picked up at ${local.claimedAt}.` : "";
       // A final check before the close: a hub item already closed, by our own close whose answer was lost or by someone
       // else, gets no write, so another actor's failure or cancel never becomes our done.
       let shown = await hub.show(receipt.hub_qitem_id);
       if (!HUB_CLOSED.has(shown.state)) {
         try {
-          await hub.close(receipt.hub_qitem_id, { state, closureReason, resolution: words });
+          await hub.close(receipt.hub_qitem_id, { state, closureReason, resolution: words, note: `Closed on the connected OpenRig.${pickedUp}` });
         } catch (error) {
           // Refused: closed by someone else between the check and the close. The readback says how.
           if (!(error instanceof HubError) || error.kind !== "refused") throw error;

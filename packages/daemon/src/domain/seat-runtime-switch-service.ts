@@ -24,7 +24,7 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import type { RuntimeAdapter, PreparedInput } from "./runtime-adapter.js";
 import type { OccupantInvalidator } from "./occupant-invalidator.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
-import type { PersistedEvent } from "./types.js";
+import type { Node, PersistedEvent } from "./types.js";
 import { SeatStatusService } from "./seat-status-service.js";
 import { SeatLifecycleService } from "./seat-lifecycle-service.js";
 import { SuccessorSessionLauncher } from "./successor-session-launcher.js";
@@ -137,9 +137,14 @@ export interface RuntimeSwitchPlan {
   warnings: string[];
 }
 
+type RuntimeSwitchPermissionCheck =
+  | { mode: string; status: "offered" }
+  | { mode: string; status: "not_offered"; blocker: { code: "claude_permission_mode_not_offered"; message: string } }
+  | { mode?: string; status: "unverified"; blocker: { code: "claude_permission_mode_unverified"; message: string } };
+
 export type SetRuntimeResult =
   | RuntimeSwitchRefusal
-  | ({ ok: true; dryRun: true; changed: true } & RuntimeSwitchPlan)
+  | ({ ok: true; dryRun: true; changed: true; permissionCheck?: RuntimeSwitchPermissionCheck } & RuntimeSwitchPlan)
   /** The seat already runs that runtime and no settings were given: nothing to do. */
   | ({ ok: true; dryRun: boolean; changed: false } & Pick<RuntimeSwitchPlan, "seat" | "from" | "to">)
   | ({ ok: true; dryRun: false; changed: true; switchId: string; generation: string; previousGeneration: string;
@@ -388,9 +393,58 @@ export class SeatRuntimeSwitchService {
       notRun: materials.notRun.map((command) => `startup slash command not run by a switch: ${command}`),
       warnings: materials.warnings,
     };
-    if (input.dryRun) return { ok: true, dryRun: true, changed: true, ...plan };
+    const changesPiRuntime = target !== node.runtime && (target === "pi" || node.runtime === "pi" || target === "omp" || node.runtime === "omp" || target === "omp-tui" || node.runtime === "omp-tui");
+    const accountBinding = {
+      // Explicit nulls make adapters resolve target defaults without reading a legacy source token.
+      ...(changesPiRuntime ? { accountHome: null, accountToken: null } : {}),
+      ...(input.accountHome !== undefined ? { accountHome: input.accountHome, accountToken: input.accountToken ?? null }
+        : input.clearAccountHome || node.accountHome ? { accountHome: null, ...(node.accountHome ? { accountToken: null } : {}) } : {}),
+    };
+    if (input.dryRun) {
+      const permissionCheck = target === "claude-code"
+        ? await this.previewClaudePermission(node, sourceRuntime, selection, materials.settings.codexConfigProfile.value, accountBinding.accountHome)
+        : undefined;
+      return { ok: true, dryRun: true, changed: true, ...plan, ...(permissionCheck ? { permissionCheck } : {}) };
+    }
     return this.execute({ input: { ...input, reason }, node, seatRef, sessionName: sessionName!, predecessorPane: binding!.tmuxPane!,
-      predecessorGeneration: predecessorGeneration!, target, materials, selection, plan });
+      predecessorGeneration: predecessorGeneration!, target, materials, selection, plan, accountBinding, changesPiRuntime });
+  }
+
+  private launchPermission(node: Pick<Node, "id" | "rigId">, target: SwitchRuntime, override: ReturnType<NativePermissionStore["launchOverride"]>) {
+    const { rigRepo } = this.deps;
+    const policyPosture = rigRepo.getNodePolicyProvenance(node.id)?.launchPosture ?? rigRepo.getRigPolicyProvenance(node.rigId)?.launchPosture ?? "floor";
+    const posture = override.launchPosture ?? policyPosture;
+    // Codex has no auto mode; it launches at the floor, as its permission resolution says.
+    const launchPosture = posture === "auto" && target === "codex" ? "floor" : posture;
+    const permissionMode = override.permissionMode ?? (posture === "auto" && target === "claude-code" ? "auto" : undefined);
+    return { launchPosture, permissionMode };
+  }
+
+  private async previewClaudePermission(node: Pick<Node, "id" | "rigId">, sourceRuntime: string,
+    selection: NativePermissionSelection | null, codexProfile: string | null, accountHome?: string | null): Promise<RuntimeSwitchPermissionCheck | undefined> {
+    let mode: string | undefined;
+    let modes: string[] | null | undefined;
+    try {
+      const override = new NativePermissionStore(this.deps.db).launchOverride(node.id, "claude-code", { selection, codexProfile });
+      mode = this.launchPermission(node, "claude-code", override).permissionMode;
+      if (mode === undefined) return undefined;
+      const launch = this.deps.runtimeAdapters?.["claude-code"]?.claudeManagedLaunch;
+      modes = await launch?.runtimeSwitchPermissionModes(node.id, sourceRuntime, accountHome);
+    } catch { /* A preview remains available when capability discovery fails. */ }
+
+    if (mode === undefined || !modes) {
+      return { ...(mode === undefined ? {} : { mode }), status: "unverified", blocker: {
+        code: "claude_permission_mode_unverified",
+        message: mode === undefined ? "Could not verify the Claude permission mode for the successor."
+          : `Could not verify whether the successor's installed Claude offers permission mode '${mode}'.`,
+      } };
+    }
+    try {
+      validateNativePermissionSelection("claude-code", mode, modes);
+      return { mode, status: "offered" };
+    } catch (error) {
+      return { mode, status: "not_offered", blocker: { code: "claude_permission_mode_not_offered", message: (error as Error).message } };
+    }
   }
 
   /** The staged successor's confirmation: only that switch's reserved generation, at the seat it names. */
@@ -415,10 +469,10 @@ export class SeatRuntimeSwitchService {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; seatRef: string; sessionName: string;
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
     selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
+    accountBinding: { accountHome?: string | null; accountToken?: ClaudeSeatTokenRef | null }; changesPiRuntime: boolean;
   }): Promise<SetRuntimeResult> {
     const { db, rigRepo, sessionRegistry, tmuxAdapter: tmux } = this.deps;
-    const { node, sessionName, target, materials } = ctx;
-    const changesPiRuntime = target !== node.runtime && (target === "pi" || node.runtime === "pi" || target === "omp" || node.runtime === "omp" || target === "omp-tui" || node.runtime === "omp-tui");
+    const { node, sessionName, target, materials, changesPiRuntime } = ctx;
     const failed = (message: string, guidance?: string): RuntimeSwitchRefusal => ({ ok: false, code: "runtime_switch_failed", committed: false, message,
       guidance: guidance ?? `${ctx.seatRef} is unchanged on ${node.runtime}. Correct the cause and try again.` });
     // Refuse unreadable target settings before an active switch can hold sends to the current occupant.
@@ -467,11 +521,7 @@ export class SeatRuntimeSwitchService {
     };
 
     // 1. The successor, on the target runtime, beside the predecessor.
-    const policyPosture = rigRepo.getNodePolicyProvenance(node.id)?.launchPosture ?? rigRepo.getRigPolicyProvenance(node.rigId)?.launchPosture ?? "floor";
-    const posture = override.launchPosture ?? policyPosture;
-    // Codex has no auto mode; it launches at the floor, as its permission resolution says.
-    const launchPosture = posture === "auto" && target === "codex" ? "floor" : posture;
-    const permissionMode = override.permissionMode ?? (posture === "auto" && target === "claude-code" ? "auto" : undefined);
+    const { launchPosture, permissionMode } = this.launchPermission(node, target, override);
     const targetNode = { id: node.id, runtime: target };
     const corePluginDir = seatCorePluginDir(targetNode, db, materials.pluginPaths, this.deps.pluginsDir);
     const codexCorePluginDir = seatCodexCorePluginDir(targetNode, db, materials.pluginPaths, this.deps.pluginsDir);
@@ -518,11 +568,8 @@ export class SeatRuntimeSwitchService {
           ? retireSeatCoreSkillCopies(materials.seatSkills, corePluginDir, { namesKept: false }) : [];
         return materials.prepare(binding, adapter).then((notes) => [...coreCopyNotes, ...notes]);
       },
-        binding: { ...materials.bindingAdditions(),
-          // Explicit nulls make adapters resolve target defaults without reading a legacy source token.
-          ...(changesPiRuntime ? { accountHome: null, accountToken: null } : {}),
-          ...(ctx.input.accountHome !== undefined ? { accountHome: ctx.input.accountHome, accountToken: ctx.input.accountToken ?? null }
-          : ctx.input.clearAccountHome || node.accountHome ? { accountHome: null, ...(node.accountHome ? { accountToken: null } : {}) } : {}), runtimeSwitchFrom: { runtime: node.runtime!, session: sessionName, pane: ctx.predecessorPane, generation: ctx.predecessorGeneration } } },
+        binding: { ...materials.bindingAdditions(), ...ctx.accountBinding,
+          runtimeSwitchFrom: { runtime: node.runtime!, session: sessionName, pane: ctx.predecessorPane, generation: ctx.predecessorGeneration } } },
     });
     stagedLimits = launch.processLimits;
     if (!launch.ok) {
@@ -586,7 +633,7 @@ export class SeatRuntimeSwitchService {
     let committed: { event: PersistedEvent; notifications: PersistedEvent[]; claimsMoved: number; afterCommit: Array<() => void> };
     try {
       committed = this.commit({ ...ctx, id, successorGeneration, successorPane: successorPane!, appliedLaunch: launch.appliedLaunch,
-        launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null });
+        launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null, packetHasRecap: !!recap && "recap" in recap });
     } catch (error) {
       if (activityGrantId) new ActivityGrantStore(db).revoke({ grantId: activityGrantId }, "cutover_failed");
       const back = await tmux.swapRuntimeSwitchPanes({ nodeId: node.id, stagingSession: row.staging_session, canonicalSession: sessionName,
@@ -623,6 +670,8 @@ export class SeatRuntimeSwitchService {
     selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
     appliedLaunch?: Parameters<AppliedLaunchObservationStore["recordGeneration"]>[1]; launchResume: { type?: string; token: string } | null;
+    /** The handover packet carried an earlier-session recap. */
+    packetHasRecap?: boolean;
   }) {
     const { db, rigRepo, sessionRegistry, eventBus } = this.deps;
     const { node, materials, target } = ctx;
@@ -660,6 +709,10 @@ export class SeatRuntimeSwitchService {
       const successor = sessionRegistry.registerClaimedSession(node.id, ctx.sessionName, "handover", ctx.successorGeneration);
       if (sessionRegistry.currentOccupantTenure(node.id)?.generationUuid !== ctx.successorGeneration) throw new Error("the successor's generation couldn't be recorded");
       db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);
+      // A new runtime is a fresh native session (migration 210). A commit comes only after the successor confirmed the
+      // handover packet it was asked to read, so a recap in that packet was consumed.
+      sessionRegistry.setContinuity(successor.id, "fresh");
+      sessionRegistry.setRecap(successor.id, ctx.packetHasRecap ? "consumed" : "none");
       // A successor on a community harness keeps that fact on its session, as a fresh launch and a restore both record it:
       // without it a relaunch or restore can't resolve the harness, and switching back is refused.
       if (isCommunityHarnessRuntime(target)) {

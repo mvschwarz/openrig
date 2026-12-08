@@ -14,6 +14,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { PsProjectionService } from "../src/domain/ps-projection.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
@@ -31,6 +32,7 @@ import type { ProcessTableRow } from "../src/domain/process-table.js";
 
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CLAUDE_BYPASS_CONSENT } from "./fixtures/claude-bypass-consent.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 function startupEntry(category: "skill" | "guidance", id: string) {
   return {
@@ -446,7 +448,8 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     const current = sessionRegistry.getSessionsForRig(seat.rig.id).find(s => s.status === "running")!;
     expect(current.id).not.toBe(seat.session!.id);
     expect(current.startupStatus).toBe(valid ? "ready" : "attention_required");
-    expect(new SeatIdentityStore(db).getForNode(seat.node.id)?.verdict).toBe(valid ? "verified" : "mismatch");
+    // No executable path is missing proof (unconfirmed); another session id is contrary evidence (mismatch).
+    expect(new SeatIdentityStore(db).getForNode(seat.node.id)?.verdict).toBe(valid ? "verified" : mode === "missing path" ? "unconfirmed" : "mismatch");
     expect(alive.has(seat.sessionName)).toBe(true);
   });
 
@@ -644,7 +647,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       siblings: [{ logicalId: "dev.qa", sessionName: siblingSession.sessionName, effect: "unchanged" }] });
     expect(result).not.toHaveProperty("command");
     expect(result).not.toHaveProperty("permission");
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     for (const name of ["createSession", "killSession", "startServer", "sendText", "sendKeys", "setSessionOption"] as const) expect(tmux[name]).not.toHaveBeenCalled();
     for (const name of ["project", "deliverStartup", "launchHarness", "checkReady"] as const) expect(adapter[name]).not.toHaveBeenCalled();
     expect(alive.has(siblingSession.sessionName)).toBe(true);
@@ -662,7 +665,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(result).toMatchObject({ ok: true, planOnly: true, complete: false, launchable: null,
       currentOccupant: "unknown", stopRequired: null, wouldStop: null });
     expect(JSON.stringify(result)).not.toContain("secret-provider-token");
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(tmux.startServer).not.toHaveBeenCalled();
     expect(tmux.createSession).not.toHaveBeenCalled();
     expect(tmux.killSession).not.toHaveBeenCalled();
@@ -688,7 +691,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
         guidance: "rig seat stop targets the seat's latest session, not a selected historical session; it may stop the current occupant instead.",
       }),
     ]));
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(tmux.killSession).not.toHaveBeenCalled();
     expect(tmux.startServer).not.toHaveBeenCalled();
   });
@@ -706,7 +709,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     const before = db.serialize();
     expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
       .toMatchObject({ launchable: false, wouldStop: false, blockers: expect.arrayContaining([expected]) });
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "fixture" }))
       .toMatchObject({ ok: false, ...expected });
     expect(tmux.killSession).not.toHaveBeenCalled();
@@ -1023,7 +1026,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(result).toMatchObject({ ok: false, code: "process_limits_setup", retryable: false,
       processLimits: { kind: "setup", reason: "this daemon gives seats no launch environment" } });
     expect(result).not.toHaveProperty("processLimits.state");
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(sessionRegistry.getBindingForNode(stopped.node.id)).not.toBeNull();
     expect(tmux.probeSession).not.toHaveBeenCalled();
     expect(tmux.createSession).not.toHaveBeenCalled();
@@ -1058,7 +1061,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       guidance: "rig seat stop targets the seat's latest session, not a selected historical session; it may stop the current occupant instead.",
     });
     expect(killed).toEqual([]);
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(tmux.startServer).not.toHaveBeenCalled();
   });
 
@@ -1760,6 +1763,160 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(launchOpts).toEqual({ name: seat.sessionName, resumeToken: undefined });
     const event = db.prepare("SELECT payload FROM events WHERE type = 'seat.fresh_launched' ORDER BY seq DESC LIMIT 1").get() as { payload: string };
     expect(JSON.parse(event.payload)).toMatchObject({ nativeSessionId: "codex-fresh-uuid" });
+  });
+
+  it("takes a snapshot that names the new occupant, as a runtime switch does, so a later relaunch resumes its conversation", async () => {
+    const seat = seedSeat({ clean: true, runtime: "codex", model: "gpt-5.6-codex" });
+    harnessResult = { ok: true, resumeToken: "codex-fresh-uuid", resumeType: "codex_thread_id" };
+    paneCommand = "codex";
+    const result = await service.launchFresh({ seatRef: "dev.impl", fresh: true, reason: "codex blank restart" });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    const snapshot = db.prepare("SELECT kind, data FROM snapshots WHERE rig_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(seat.rig.id) as { kind: string; data: string };
+    expect(snapshot.kind).toBe("fresh-launch");
+    expect(JSON.parse(snapshot.data).activeSessionIdByNode?.[seat.node.id]).toBe(result.ok ? result.sessionId : "");
+  });
+
+  it("still launches when that snapshot can't be taken, and says a launch can resume the replaced conversation until the next one", async () => {
+    seedSeat({ clean: true, runtime: "codex", model: "gpt-5.6-codex" });
+    harnessResult = { ok: true, resumeToken: "codex-fresh-uuid", resumeType: "codex_thread_id" };
+    paneCommand = "codex";
+    const capture = vi.spyOn(SnapshotCapture.prototype, "captureSnapshot").mockImplementation(() => { throw new Error("disk full"); });
+    try {
+      const result = await service.launchFresh({ seatRef: "dev.impl", fresh: true, reason: "codex blank restart" });
+      expect(result).toMatchObject({ ok: true, status: "ready" });
+      expect(result.warnings).toEqual(expect.arrayContaining([
+        "No snapshot was taken after this fresh launch (disk full). Until the next one is taken, a launch can resume the conversation this launch replaced.",
+      ]));
+    } finally { capture.mockRestore(); }
+  });
+
+  describe("an earlier session's recap, on request", () => {
+    let codexHome: string;
+    let savedCodexHome: string | undefined;
+    beforeEach(() => {
+      savedCodexHome = process.env.CODEX_HOME;
+      codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-recap-codex-"));
+      process.env.CODEX_HOME = codexHome;
+    });
+    afterEach(() => {
+      if (savedCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = savedCodexHome;
+      fs.rmSync(codexHome, { recursive: true, force: true });
+    });
+    /** A Codex seat with an earlier, ended session whose native id Core recorded. */
+    function seatWithEarlier(): ReturnType<typeof seedSeat> {
+      const seat = seedSeat({ clean: true, runtime: "codex", model: "gpt-5.6-codex" });
+      const earlier = sessionRegistry.registerSession(seat.node.id, seat.sessionName);
+      db.prepare("UPDATE sessions SET resume_type = 'codex_id', resume_token = 'thread-before', status = 'exited' WHERE id = ?").run(earlier.id);
+      harnessResult = { ok: true, resumeToken: "codex-fresh-uuid", resumeType: "codex_thread_id" };
+      paneCommand = "codex";
+      return seat;
+    }
+    function earlierRecord(): void {
+      const dir = path.join(codexHome, "sessions", "2026", "12", "04");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "rollout-2026-12-04T10-00-00-thread-before.jsonl"), [
+        { type: "session_meta", payload: { id: "thread-before" } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "what broke the build?" }] } },
+        { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "a missing import in the router" }] } },
+      ].map((line) => JSON.stringify(line)).join("\n") + "\n");
+    }
+    const recapSends = () => vi.mocked(tmux.sendText).mock.calls.filter(([, text]) => text.includes("recap of the earlier one"));
+
+    it("the plan says whether a recap is available, and why not", async () => {
+      seatWithEarlier();
+      expect(await service.planFresh({ seatRef: "dev.impl", fresh: true }))
+        .toMatchObject({ ok: true, recap: { available: false, reason: expect.stringContaining("no longer in the seat's runtime home") } });
+      earlierRecord();
+      expect(await service.planFresh({ seatRef: "dev.impl", fresh: true })).toMatchObject({ ok: true, recap: { available: true, runtime: "codex" } });
+    });
+
+    it("sends the earlier session's recap to a fresh launch that asked, and says what was seen of it", async () => {
+      seatWithEarlier();
+      earlierRecord();
+      const result = await service.launchFresh({ seatRef: "dev.impl", fresh: true, recap: true, reason: "start over with a recap" });
+      expect(result).toMatchObject({ ok: true, status: "ready", recap: "accepted" });
+      expect(recapSends()).toHaveLength(1);
+      expect(recapSends()[0]![1]).toContain("This is a new session, started fresh on request.");
+      expect(recapSends()[0]![1]).toContain("assistant: a missing import in the router");
+      const row = db.prepare("SELECT continuity, recap FROM sessions WHERE id = ?").get(result.ok ? result.sessionId : "") as { continuity: string; recap: string };
+      expect(row).toEqual({ continuity: "fresh", recap: "accepted" });
+    });
+
+    it("leaves a fresh launch that didn't ask blank", async () => {
+      seatWithEarlier();
+      earlierRecord();
+      const result = await service.launchFresh({ seatRef: "dev.impl", fresh: true, reason: "blank restart" });
+      expect(result).toMatchObject({ ok: true, status: "ready" });
+      expect(result).not.toHaveProperty("recap");
+      expect(recapSends()).toHaveLength(0);
+    });
+
+    it("launches fresh without a recap, and says why, when the earlier record is gone", async () => {
+      seatWithEarlier();
+      const result = await service.launchFresh({ seatRef: "dev.impl", fresh: true, recap: true, reason: "start over with a recap" });
+      expect(result).toMatchObject({ ok: true, status: "ready", recap: "none" });
+      expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("No earlier-session recap: the earlier session's record is no longer")]));
+      expect(recapSends()).toHaveLength(0);
+    });
+  });
+
+  // A recap held (never typed) when the turn before it was refused is kept for `rig seat continue`.
+  describe("an earlier session's recap held by a refused start, through rig seat continue", () => {
+    let claudeHome: string;
+    let savedClaudeHome: string | undefined;
+    beforeEach(() => {
+      savedClaudeHome = process.env.CLAUDE_CONFIG_DIR;
+      claudeHome = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-recap-claude-"));
+      process.env.CLAUDE_CONFIG_DIR = claudeHome;
+    });
+    afterEach(() => {
+      if (savedClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedClaudeHome;
+      fs.rmSync(claudeHome, { recursive: true, force: true });
+    });
+
+    it("types the held recap exactly once across both attempts, in the continuation, and records it there", async () => {
+      const seat = seedSeat({ clean: true });
+      const actions = normalizeStartupBlock({ actions: [{ type: "send_text", value: "Configured startup instructions", idempotent: true }] }).actions;
+      db.prepare("UPDATE node_startup_context SET startup_actions_json=? WHERE node_id=?").run(JSON.stringify(actions), seat.node.id);
+      const earlier = sessionRegistry.registerSession(seat.node.id, seat.sessionName);
+      db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'claude-before', status = 'exited' WHERE id = ?").run(earlier.id);
+      const dir = path.join(claudeHome, "projects", "-project");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "claude-before.jsonl"), [
+        { type: "user", sessionId: "claude-before", message: { role: "user", content: "what broke the build?" } },
+        { type: "assistant", sessionId: "claude-before", message: { role: "assistant", content: [{ type: "text", text: "a missing import in the router" }] } },
+      ].map((line) => JSON.stringify(line)).join("\n") + "\n");
+      harnessResult = { ok: true, resumeToken: "claude-fresh-uuid", resumeType: "claude_id" };
+      paneCommand = "claude";
+      // The login expires once the configured instructions are submitted, and the person signs in before continuing.
+      let refused = false, signedIn = false;
+      vi.mocked(tmux.sendText).mockImplementation(async (_session: string, text: string) => {
+        if (!signedIn && text.includes("Configured startup instructions")) refused = true;
+        return { ok: true as const };
+      });
+      adapter.checkReady = async () => refused && !signedIn
+        ? { ready: false, code: "login_required", reason: "Claude refused the request: Login expired · Please run /login" } : { ready: true };
+      const recapSends = () => vi.mocked(tmux.sendText).mock.calls.filter(([, text]) => text.includes("recap of the earlier one"));
+
+      const first = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, recap: true, reason: "start over with a recap" });
+      expect(first).toMatchObject({ ok: false, status: "attention_required" });
+      expect("message" in first ? first.message : "").toContain("rig seat continue");
+      expect(recapSends()).toHaveLength(0);
+
+      signedIn = true;
+      const continued = await service.continueStartup(seat.sessionName);
+      expect(continued).toMatchObject({ ok: true });
+      expect(recapSends()).toHaveLength(1);
+      expect(recapSends()[0]![1]).toContain("This is a new session, started fresh on request.");
+      expect(recapSends()[0]![1]).toContain("assistant: a missing import in the router");
+      const current = db.prepare("SELECT continuity, recap FROM sessions WHERE node_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+        .get(seat.node.id) as { continuity: string | null; recap: string | null };
+      expect(current.continuity).toBe("fresh");
+      expect(["consumed", "unconfirmed"]).toContain(current.recap);
+      // Nothing is left to continue, so it can't be typed again.
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: false, code: "continuation_unavailable" });
+      expect(recapSends()).toHaveLength(1);
+    });
   });
 
   it("supersedes historically ambiguous dead rows without selecting a continuity source", async () => {

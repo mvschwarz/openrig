@@ -93,11 +93,11 @@ function isStartupSplashLine(line: string): boolean {
   }
 
   // Claude Code version header: "Claude Code v2.1.101"
-  if (/^Claude Code v[\d.]+/.test(stripped)) return true;
+  if (/^Claude Code v[\d.]+$/.test(stripped)) return true;
   // Claude model/plan line: "Opus 4.6 (Claude Max)", "Sonnet 4.6 (1M context)"
-  if (/^(?:Opus|Sonnet|Haiku) \d[\d.]+ /.test(stripped)) return true;
+  if (/^(?:Opus|Sonnet|Haiku) \d[\d.]+ (?:\([^)]+\)|(?:with [\w-]+ effort · |· )Claude [\w-]+)$/.test(stripped)) return true;
   // Codex version header: "OpenAI Codex (v0.120.0)", ">_ OpenAI Codex (v0.120.0)"
-  if (/^>?_?\s*(?:OpenAI )?Codex\b.*v[\d.]+/.test(stripped)) return true;
+  if (/^(?:>_\s*)?(?:OpenAI )?Codex (?:\(v[\d.]+\)|v[\d.]+)$/.test(stripped)) return true;
 
   // Box-wrapped startup banner inner content (model/directory lines inside
   // │...│). Only match when the original line has box-drawing wrappers so

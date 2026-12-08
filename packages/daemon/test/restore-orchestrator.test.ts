@@ -35,6 +35,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
+import { followCurrentSeatSession } from "../src/domain/rehydrate-eligibility.js";
 import { PeriodicSnapshotScheduler } from "../src/domain/periodic-snapshot-scheduler.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { RestoreOrchestrator, rollupRestoreRigResult, snapshotLaunchOutcome } from "../src/domain/restore-orchestrator.js";
@@ -57,6 +58,7 @@ import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-obse
 import { observeClaudePermission, observeCodexSandbox, observePiResourceTrust, observeOmpApprovalMode, type AppliedLaunchObservation } from "../src/domain/permission-drift.js";
 import { SeatIdentityReconciler } from "../src/domain/seat-identity-reconciler.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { recordStopBeforeStart } from "../src/domain/seat-stop-before-start.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { createHash } from "node:crypto";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -402,6 +404,13 @@ describe("RestoreOrchestrator", () => {
     }
 
     return snapshotCapture.captureSnapshot(rig.id, "manual");
+  }
+
+  /** Puts the rig's seats in a pod after its snapshots were taken, so `rig launch <rig> <seat>` takes restore's path
+   *  (routes/sessions.ts) and the provider switch forecasts a pod seat's launch. The snapshots keep their legacy nodes. */
+  function inPod(rigId: string): void {
+    db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES (?, ?, 'dev', 'Dev')").run(`pod-${rigId}`, rigId);
+    db.prepare("UPDATE nodes SET pod_id = ? WHERE rig_id = ?").run(`pod-${rigId}`, rigId);
   }
 
   function updateSnapshotData(snapshot: Snapshot, mutate: (data: any) => void): Snapshot {
@@ -798,6 +807,129 @@ describe("RestoreOrchestrator", () => {
     expect(vi.mocked(claude.resume).mock.calls.at(-1)?.slice(1, 3)).toEqual(["claude_id", "carried-conversation"]);
   });
 
+  // A runtime that reports its native id just after it starts (Codex) can leave the fresh launch's snapshot without it.
+  // Reading the snapshot completes the id from that same occupant's own session record: no other session, never over a
+  // saved id, and the launch plan reads the same completed snapshot.
+  describe("a snapshot occupant whose native id was recorded after the snapshot", () => {
+    function freshOccupantWithoutId() {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "lead", role: "lead", runtime: "claude-code" },
+        { logicalId: "worker", role: "worker", runtime: "claude-code" },
+      ], edges: [], resumeType: "claude_id", resumeToken: "before-fresh" });
+      const lead = original.data.nodes.find(node => node.logicalId === "lead")!;
+      const worker = original.data.nodes.find(node => node.logicalId === "worker")!;
+      db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(lead.id);
+      const fresh = sessionRegistry.registerSession(lead.id, "r99-fresh", "fresh");
+      sessionRegistry.updateStatus(fresh.id, "running");
+      const snapshot = snapshotCapture.captureSnapshot(original.rigId, "fresh-launch");
+      expect(snapshot.data.sessions.find(row => row.id === fresh.id)?.resumeToken ?? null).toBeNull();
+      return { original, lead, worker, fresh, snapshot };
+    }
+    const plan = (rigId: string) => buildRestorePlanPreview(rigRepo.getRig(rigId)!, snapshotRepo.findLatestRestoreUsable(rigId), [], undefined, Date.now(), {})
+      .nodes.find(n => n.logicalId === "lead")!;
+
+    it("resumes the occupant's own conversation once its native id is recorded, and the launch plan says so", async () => {
+      const { original, fresh, snapshot } = freshOccupantWithoutId();
+      sessionRegistry.updateResumeToken(fresh.id, "claude_id", "reported-after-the-snapshot");
+      sessionRegistry.updateStatus(fresh.id, "exited"); // the relaunch's stop
+      const read = snapshotRepo.findLatestRestoreUsable(original.rigId)!;
+      expect(read.id).toBe(snapshot.id);
+      expect(read.data.sessions.find(row => row.id === fresh.id)).toMatchObject({ resumeType: "claude_id", resumeToken: "reported-after-the-snapshot", resumeIdFromSessionRecord: true });
+      expect(plan(original.rigId)).toMatchObject({ intendedAction: "resume-original", occupantSessionId: fresh.id });
+      // The provider switch's next-launch prediction reads the same selection.
+      const selected = snapshotRepo.selectRestoreUsable(original.rigId);
+      expect(selected.ok && snapshotLaunchOutcome(selected.snapshot.data, fresh.nodeId, "claude-code", "claude-code").kind).toBe("resume");
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "reported-after-the-snapshot") })
+        .launchSingleNode(original.rigId, "lead");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]?.slice(1, 3)).toEqual(["claude_id", "reported-after-the-snapshot"]);
+    });
+
+    it("still stops for a decision while the occupant's native id isn't recorded, and the plan says so", async () => {
+      const { original, fresh } = freshOccupantWithoutId();
+      sessionRegistry.updateStatus(fresh.id, "exited");
+      expect(plan(original.rigId).intendedAction).toBe("awaiting-decision");
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "lead");
+      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      expect(claude.resume).not.toHaveBeenCalled();
+    });
+
+    it("never takes an id from another session: not a newer row of the same agent, nor another agent's", async () => {
+      const { original, lead, worker, fresh } = freshOccupantWithoutId();
+      // The occupant itself never reports an id. A newer row of the same agent and the other agent both have one.
+      sessionRegistry.updateStatus(fresh.id, "exited");
+      const newer = sessionRegistry.registerSession(lead.id, "r99-newer");
+      sessionRegistry.updateResumeToken(newer.id, "claude_id", "a-newer-row");
+      sessionRegistry.updateStatus(newer.id, "exited");
+      db.prepare("UPDATE sessions SET resume_token = 'worker-conversation' WHERE node_id = ?").run(worker.id);
+      const read = snapshotRepo.findLatestRestoreUsable(original.rigId)!;
+      expect(read.data.sessions.find(row => row.id === fresh.id)?.resumeToken ?? null).toBeNull();
+      // The completion above never fills the occupant's id from another row. Which session the relaunch resumes is a
+      // separate selection: the newer row is this seat's current session, so it is resumed from its
+      // own record; the other agent's id is never used.
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "a-newer-row") }).launchSingleNode(original.rigId, "lead");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["a-newer-row"]));
+      expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("worker-conversation");
+    });
+
+    it("never replaces an id the snapshot saved, even after the session's record changes", async () => {
+      const { original, fresh } = freshOccupantWithoutId();
+      sessionRegistry.updateResumeToken(fresh.id, "claude_id", "saved-in-the-snapshot");
+      const saved = snapshotCapture.captureSnapshot(original.rigId, "fresh-launch");
+      expect(saved.data.sessions.find(row => row.id === fresh.id)?.resumeToken).toBe("saved-in-the-snapshot");
+      db.prepare("UPDATE sessions SET resume_token = 'changed-later' WHERE id = ?").run(fresh.id);
+      sessionRegistry.updateStatus(fresh.id, "exited");
+      const read = snapshotRepo.findLatestRestoreUsable(original.rigId)!;
+      expect(read.data.sessions.find(row => row.id === fresh.id)).toMatchObject({ resumeToken: "saved-in-the-snapshot" });
+      expect(read.data.sessions.find(row => row.id === fresh.id)?.resumeIdFromSessionRecord).toBeUndefined();
+      const claude = mockClaudeResume();
+      await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "saved-in-the-snapshot") }).launchSingleNode(original.rigId, "lead");
+      expect(vi.mocked(claude.resume).mock.calls[0]?.slice(1, 3)).toEqual(["claude_id", "saved-in-the-snapshot"]);
+    });
+  });
+
+  // The fresh-launch and handover snapshots outrank the periodic one, so they keep its carry for a down sibling.
+  it.each([
+    ["fresh-launch", "immediately"], ["fresh-launch", "after the next periodic tick"],
+    ["handover", "immediately"], ["handover", "after the next periodic tick"],
+  ] as const)("#1822 a down agent resumes its own conversation after the other agent's %s snapshot (%s)", async (kind, when) => {
+    const original = seedRigAndSnapshot({ nodes: [
+      { logicalId: "lead", role: "lead", runtime: "claude-code" },
+      { logicalId: "worker", role: "worker", runtime: "claude-code" },
+    ], edges: [], resumeType: "claude_id", resumeToken: "lead-conversation" });
+    const lead = original.data.nodes.find(node => node.logicalId === "lead")!;
+    const worker = original.data.nodes.find(node => node.logicalId === "worker")!;
+    // Each agent has its own conversation, so a resume with the other agent's id can't pass (R1-C-F1).
+    db.prepare("UPDATE sessions SET resume_token = 'worker-conversation' WHERE node_id = ?").run(worker.id);
+    snapshotCapture.captureSnapshot(original.rigId, "auto-pre-down");
+    db.prepare("UPDATE sessions SET status = 'exited'").run();
+    const claude = mockClaudeResume();
+    const leadLaunch = await createOrchestrator({ claude, listProcesses: nativeLineage("claude-code", "lead-conversation") }).launchSingleNode(original.rigId, "lead");
+    expect(leadLaunch.launched?.[0]?.status).toBe("resumed");
+    expect(vi.mocked(claude.resume).mock.calls.at(-1)?.slice(1, 3)).toEqual(["claude_id", "lead-conversation"]);
+    await new PeriodicSnapshotScheduler({ db, snapshotCapture, snapshotRepo }).tick();
+    expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.data.periodicResumeSourcesByNode?.[worker.id]).toBeTruthy();
+    // The lead moves to a new conversation, and its fresh launch or handover takes its snapshot.
+    db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ? AND status = 'running'").run(lead.id);
+    const next = sessionRegistry.registerSession(lead.id, "r99-lead-next", kind === "fresh-launch" ? "fresh" : "handover");
+    sessionRegistry.updateResumeToken(next.id, "claude_id", "lead-new-conversation");
+    sessionRegistry.updateStatus(next.id, "running");
+    const taken = snapshotCapture.captureSnapshot(original.rigId, kind);
+    expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(taken.id);
+    if (when === "after the next periodic tick") {
+      await new PeriodicSnapshotScheduler({ db, snapshotCapture, snapshotRepo }).tick();
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.kind).toBe("auto-periodic");
+    }
+    const result = await createOrchestrator({ claude, listProcesses: nativeLineage("claude-code", "worker-conversation") }).launchSingleNode(original.rigId, "worker");
+    expect(result.snapshotSelection?.mode).toBe("automatic");
+    expect(result.launched?.[0]?.status).toBe("resumed");
+    expect(vi.mocked(claude.resume).mock.calls.at(-1)?.slice(1, 3)).toEqual(["claude_id", "worker-conversation"]);
+  });
+
   it("a stopped Claude seat's switch prediction across a periodic capture matches what rig launch then does: the plain launch resumes by carry, a pinned one doesn't", async () => {
     const original = seedRigAndSnapshot({ nodes: [
       { logicalId: "lead", role: "lead", runtime: "claude-code" },
@@ -812,6 +944,7 @@ describe("RestoreOrchestrator", () => {
     const periodic = snapshotRepo.findLatestRestoreUsable(original.rigId)!;
     expect(periodic.kind).toBe("auto-periodic");
     const worker = original.data.nodes.find(node => node.logicalId === "worker")!;
+    inPod(original.rigId); // a pod seat: its plain launch is restore's (a seat with no pod is forecast by its named snapshot)
     // The provider route's prediction, lent to the switch for one call.
     let lent!: ClaudeSeatRelaunch;
     const app = new Hono();
@@ -824,7 +957,13 @@ describe("RestoreOrchestrator", () => {
     });
     app.route("/api/provider", providerRoutes());
     await app.request("/api/provider/precheck?seat=worker@rig&toAccount=work&tokenFile=%2Ftokens%2Fwork");
-    expect(lent.nextLaunch(original.rigId, worker.id)).toEqual({ snapshotId: periodic.id, resumes: true, automatic: true, conversation: "carried-conversation" });
+    expect(lent.nextLaunch(original.rigId, worker.id)).toEqual({ snapshotId: periodic.id, resumes: true, via: "periodic-carry", conversation: "carried-conversation" });
+    // The same seat with no pod: its plain launch doesn't restore, and its named snapshot doesn't carry, so no launch resumes
+    // the carried conversation. The forecast says so, and lets the switch save the reference without promising a launch.
+    db.prepare("UPDATE nodes SET pod_id = NULL WHERE rig_id = ?").run(original.rigId);
+    expect(lent.nextLaunch(original.rigId, worker.id)).toEqual({ snapshotId: periodic.id, resumes: false, saveOnly: true,
+      why: "holds this seat's conversation only for the periodic carry, which no launch of a seat with no pod uses" });
+    db.prepare("UPDATE nodes SET pod_id = ? WHERE rig_id = ?").run(`pod-${original.rigId}`, original.rigId);
     // Naming that snapshot makes the selection explicit, which turns the carry off, so a pinned launch wouldn't resume.
     expect(snapshotLaunchOutcome(periodic.data, worker.id, "claude-code", "claude-code", false).kind).not.toBe("resume");
     // The plain launch the switch recommends resumes the predicted conversation.
@@ -889,6 +1028,16 @@ describe("RestoreOrchestrator", () => {
       const before = db.prepare("SELECT * FROM sessions ORDER BY id").all();
       const tmux = mockTmux();
       const claude = mockClaudeResume();
+      if (mode === "newer session" || mode === "fresh successor") {
+        // The newer row is the seat's current session with its own id: an explicit relaunch returns to it, and the
+        // retired carried conversation is still never resumed.
+        const followed = await createOrchestrator({ tmux, claude, listProcesses: nativeLineage("claude-code", "new-conversation") })
+          .launchSingleNode(original.rigId, "worker");
+        expect(followed.launched?.[0]?.status).toBe("resumed");
+        expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["new-conversation"]));
+        expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("retired-after-tick");
+        return;
+      }
       const result = await createOrchestrator({ tmux, claude, listProcesses: nativeLineage("claude-code", "retired-after-tick") })
         .launchSingleNode(original.rigId, "worker");
       expect(result.launched?.[0]?.status).toBe("awaiting-decision");
@@ -896,6 +1045,392 @@ describe("RestoreOrchestrator", () => {
       expect(claude.resume).not.toHaveBeenCalled();
       expect(db.prepare("SELECT * FROM sessions ORDER BY id").all()).toEqual(before);
     });
+
+  // A relaunch (stop, then launch) right after a fresh launch resumed the conversation the fresh launch had replaced,
+  // because the newest snapshot was the periodic one taken before it. The fresh launch's own snapshot outranks it.
+  it("resumes a fresh launch's conversation from the snapshot it took, not the periodic one taken before it", async () => {
+    const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+      edges: [], resumeType: "claude_id", resumeToken: "before-fresh" });
+    const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+    const node = original.data.nodes[0]!;
+    db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(node.id);
+    const fresh = sessionRegistry.registerSession(node.id, "r99-fresh", "fresh");
+    sessionRegistry.updateResumeToken(fresh.id, "claude_id", "the-fresh-conversation");
+    sessionRegistry.updateStatus(fresh.id, "running");
+    expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
+    const named = snapshotCapture.captureSnapshot(original.rigId, "fresh-launch");
+    sessionRegistry.updateStatus(fresh.id, "exited"); // the relaunch's stop
+    expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(named.id);
+    const claude = mockClaudeResume();
+    const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+      .launchSingleNode(original.rigId, "worker");
+    expect(result.launched?.[0]?.status).toBe("resumed");
+    expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
+  });
+
+  describe("an explicit relaunch returns to the seat's current conversation when the snapshot predates it", () => {
+    // The fresh launch's own snapshot was never taken (it is best-effort), so the newest automatic snapshot still names the
+    // conversation the fresh launch replaced. A supported stop follows, then `rig launch <rig> <seat>`.
+    it("keeps an earlier conversation recorded only in the snapshot from replacing an id-less current session", async () => {
+      const original = seedRigAndSnapshot({
+        nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: "before-fresh",
+      });
+      const node = original.data.nodes[0]!;
+      const old = sessionRegistry.getSessionsForRig(original.rigId)[0]!;
+      // Explicitly clearing a session does not erase the positive identity retained in its earlier snapshot.
+      sessionRegistry.clearResumeToken(old.id);
+      sessionRegistry.markSuperseded(old.id);
+      const fresh = sessionRegistry.registerSession(node.id, "r99-failed-fresh", "fresh");
+      sessionRegistry.updateStartupStatus(fresh.id, "failed");
+      sessionRegistry.updateStatus(fresh.id, "exited");
+      expect(db.prepare("SELECT 1 FROM seats_started WHERE node_id = ?").get(node.id)).toBeUndefined();
+      expect(original.data.sessions[0]?.resumeToken).toBe("before-fresh");
+      const before = db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all();
+      const tmux = mockTmux(), claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux, claude }).launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      expect(tmux.createSession).not.toHaveBeenCalled();
+      expect(claude.resume).not.toHaveBeenCalled();
+      expect(db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all()).toEqual(before);
+    });
+
+    function freshLaunchWithoutItsSnapshot(opts?: { token?: string | null; tickAfterStop?: boolean; sibling?: boolean }) {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "worker", role: "worker", runtime: "claude-code" },
+        ...(opts?.sibling ? [{ logicalId: "lead", role: "lead", runtime: "claude-code" }] : []),
+      ], edges: [], resumeType: "claude_id", resumeToken: "before-fresh" });
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const node = original.data.nodes.find(n => n.logicalId === "worker")!;
+      const replaced = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(node.id) as { id: string };
+      db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(node.id);
+      const fresh = sessionRegistry.registerSession(node.id, "r99-fresh", "fresh");
+      sessionRegistry.updateStatus(fresh.id, "running");
+      sessionRegistry.markIntentionallyStopped(fresh.id); // the supported stop
+      // Codex records its id just after a fresh launch returns: here the id lands after the stop, before the relaunch.
+      if (opts?.token !== null) sessionRegistry.updateResumeToken(fresh.id, "claude_id", opts?.token ?? "the-fresh-conversation");
+      if (opts?.tickAfterStop) snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      return { original, periodic, node, replaced, fresh };
+    }
+
+    it.each(["detached", "exited-unintentional", "exited-intentional"])("follows a current %s session with a recorded id after a real empty-worker snapshot", async mode => {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "worker", role: "worker", runtime: "claude-code" },
+        { logicalId: "lead", role: "lead", runtime: "claude-code" },
+      ], edges: [] }); // configured worker has never run
+      const node = original.data.nodes.find(n => n.logicalId === "worker")!;
+      const lead = original.data.nodes.find(n => n.logicalId === "lead")!;
+      const sibling = sessionRegistry.registerSession(lead.id, "r99-lead");
+      sessionRegistry.updateResumeToken(sibling.id, "claude_id", "sibling-conversation");
+      sessionRegistry.updateStatus(sibling.id, "running");
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      expect(periodic.data.activeOccupantsByNode?.[node.id]).toEqual({ kind: "absent" });
+      expect(periodic.data.periodicResumeSourcesByNode?.[node.id]).toBeUndefined();
+      expect(periodic.data.sessions.some(row => row.nodeId === node.id)).toBe(false);
+      const fresh = sessionRegistry.registerSession(node.id, "r99-first-fresh", "fresh");
+      sessionRegistry.updateResumeToken(fresh.id, "claude_id", "the-fresh-conversation");
+      if (mode === "exited-intentional") sessionRegistry.markIntentionallyStopped(fresh.id);
+      else sessionRegistry.updateStatus(fresh.id, mode === "detached" ? "detached" : "exited");
+      // No fresh snapshot was captured, matching the selected missed-capture outcome.
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
+      const beforeSibling = db.prepare("SELECT id,status,resume_token FROM sessions WHERE node_id = ?").all(lead.id);
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(db.prepare("SELECT id,status,resume_token FROM sessions WHERE node_id = ?").all(lead.id)).toEqual(beforeSibling);
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
+    });
+
+    it.each([
+      ["claude-code", "detached"], ["claude-code", "exited-unintentional"], ["claude-code", "exited-intentional"],
+      ["codex", "detached"], ["codex", "exited-unintentional"], ["codex", "exited-intentional"],
+    ] as const)("keeps a known %s %s conversation without an id awaiting decision after an empty snapshot", async (runtime, mode) => {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "worker", role: "worker", runtime },
+        { logicalId: "lead", role: "lead", runtime: "claude-code" },
+      ], edges: [] });
+      const node = original.data.nodes.find(n => n.logicalId === "worker")!;
+      const lead = original.data.nodes.find(n => n.logicalId === "lead")!;
+      const sibling = sessionRegistry.registerSession(lead.id, "r99-f2-lead");
+      sessionRegistry.updateResumeToken(sibling.id, "claude_id", "sibling-conversation");
+      sessionRegistry.updateStatus(sibling.id, "running");
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      expect(periodic.data.activeOccupantsByNode?.[node.id]).toEqual({ kind: "absent" });
+      expect(periodic.data.periodicResumeSourcesByNode?.[node.id]).toBeUndefined();
+      expect(periodic.data.sessions.some(row => row.nodeId === node.id)).toBe(false);
+      const fresh = sessionRegistry.registerSession(node.id, "r99-f2-fresh", "fresh");
+      sessionRegistry.updateStatus(fresh.id, "running"); // real session, whose native id has not landed
+      sessionRegistry.updateStartupStatus(fresh.id, "ready"); // it ran: its start reached ready, so it had a conversation
+      if (mode === "exited-intentional") sessionRegistry.markIntentionallyStopped(fresh.id);
+      else sessionRegistry.updateStatus(fresh.id, mode === "detached" ? "detached" : "exited");
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
+      const before = db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all();
+      const tmux = mockTmux(), claude = mockClaudeResume(), codex = mockCodexResume();
+      const result = await createOrchestrator({ tmux, claude, codex }).launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      expect(tmux.createSession).not.toHaveBeenCalled();
+      expect(claude.resume).not.toHaveBeenCalled();
+      expect(codex.resume).not.toHaveBeenCalled();
+      expect(db.prepare("SELECT id,status,resume_token FROM sessions ORDER BY id").all()).toEqual(before);
+    });
+
+    // A first start that failed before the harness was ready (no ready start, no id on any session) left no conversation:
+    // an explicit launch starts the seat as it did before, and doesn't stop for a decision about a conversation that never was.
+    it("starts a seat whose first start never reached ready, and which recorded no id, as before", async () => {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "worker", role: "worker", runtime: "claude-code" },
+        { logicalId: "lead", role: "lead", runtime: "claude-code" },
+      ], edges: [] });
+      const node = original.data.nodes.find(n => n.logicalId === "worker")!;
+      const lead = original.data.nodes.find(n => n.logicalId === "lead")!;
+      const sibling = sessionRegistry.registerSession(lead.id, "r99-f3-lead");
+      sessionRegistry.updateResumeToken(sibling.id, "claude_id", "sibling-conversation");
+      sessionRegistry.updateStatus(sibling.id, "running");
+      snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const failed = sessionRegistry.registerSession(node.id, "r99-f3-first", "fresh");
+      sessionRegistry.updateStartupStatus(failed.id, "failed");
+      sessionRegistry.updateStatus(failed.id, "exited");
+      expect(db.prepare("SELECT 1 FROM seats_started WHERE node_id = ?").get(node.id)).toBeUndefined();
+      const freshAdapters = mockFreshAdapters();
+      const tmux = mockTmux(), claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux, claude }).launchSingleNode(original.rigId, "worker", { adapters: freshAdapters });
+      expect(result.launched?.[0]?.status).not.toBe("awaiting-decision");
+      expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalled();
+      expect(claude.resume).not.toHaveBeenCalled();
+    });
+
+    it("resumes the stopped fresh conversation, not the one the snapshot names", async () => {
+      const { original, periodic, fresh } = freshLaunchWithoutItsSnapshot();
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
+      expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("before-fresh");
+      expect(result.warnings?.join(" ")).toMatch(/predates this seat's current conversation/);
+      // The result itself names what was launched, not only the warning.
+      expect(result.launched?.[0]).toMatchObject({ sourceSessionId: fresh.id,
+        followedCurrentSession: { sessionId: fresh.id, resumeType: "claude_id", nativeId: "the-fresh-conversation" } });
+      expect(result.launched?.[0]?.resultSessionId).toBeTruthy();
+      expect(result.launched?.[0]?.resultSessionId).not.toBe(fresh.id);
+    });
+
+    // A seat with no pod is restored only by --snapshot-id, which doesn't follow the seat's newer session. So the switch
+    // forecasts the selected snapshot's own conversation (A) and prints that launch, which resumes A: whether the newer
+    // session holds another conversation (B) or, after a normal resume, the same one. A pod seat keeps following.
+    it.each([["conv-B", "another conversation"], ["conv-A", "the same conversation"]])("a seat with no pod is forecast by its named snapshot, which resumes A, when its newer session holds %s (%s)", async (newer) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }], edges: [],
+        resumeType: "claude_id", resumeToken: "conv-A" });
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const node = original.data.nodes.find(n => n.logicalId === "worker")!;
+      const first = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(node.id) as { id: string };
+      sessionRegistry.updateStatus(first.id, "exited");
+      await new Promise(resolve => setTimeout(resolve, 2)); // a later session id
+      const second = sessionRegistry.registerSession(node.id, "r99-worker");
+      sessionRegistry.updateResumeToken(second.id, "claude_id", newer);
+      sessionRegistry.updateStatus(second.id, "exited");
+      expect(second.id > first.id).toBe(true);
+      let lent!: ClaudeSeatRelaunch;
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        for (const [key, value] of Object.entries({ rigRepo, snapshotRepo, sessionRegistry,
+          providerService: { precheck: async (_i: unknown, _r: unknown, claudeSeat: ClaudeSeatRelaunch) => { lent = claudeSeat; return { safe: true }; } } })) c.set(key as never, value as never);
+        await next();
+      });
+      app.route("/api/provider", providerRoutes());
+      await app.request("/api/provider/precheck?seat=r99-worker&toAccount=work&tokenFile=%2Ftokens%2Fwork");
+      expect(lent.nextLaunch(original.rigId, node.id)).toEqual({ snapshotId: periodic.id, resumes: true, via: "snapshot", conversation: "conv-A" });
+      inPod(original.rigId);
+      expect(lent.nextLaunch(original.rigId, node.id)).toEqual({ snapshotId: periodic.id, resumes: true, via: "current-conversation", conversation: newer });
+      db.prepare("UPDATE nodes SET pod_id = NULL WHERE rig_id = ?").run(original.rigId);
+      // The launch the switch prints for the seat with no pod: --snapshot-id, through restore, without following.
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "conv-A") })
+        .launchSingleNode(original.rigId, "worker", { snapshotId: periodic.id });
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["conv-A"]));
+      expect(result.launched?.[0]?.followedCurrentSession).toBeUndefined();
+    });
+
+    it("resumes it after a periodic snapshot taken while it was stopped", async () => {
+      const { original } = freshLaunchWithoutItsSnapshot({ tickAfterStop: true });
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
+    });
+
+    it("never resumes the older conversation when the current one's id isn't recorded", async () => {
+      const { original, node, replaced, fresh } = freshLaunchWithoutItsSnapshot({ token: null });
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      expect(result.launched?.[0]?.error).toMatch(/current session/);
+      // The stopped session isn't expected to record its id, so only the deliberate fresh start is advised. A write already on
+      // its way may still land, so the advice doesn't promise it won't, and says a relaunch then resumes it.
+      expect(result.launched?.[0]?.error).toContain("That session isn't running, so its id isn't expected to be recorded (if one already on its way is, launching again resumes that conversation); to start only this seat, start it fresh deliberately:");
+      expect(result.launched?.[0]?.error).not.toContain("won't be recorded");
+      expect(result.launched?.[0]?.error).not.toContain("once the id is recorded");
+      expect(claude.resume).not.toHaveBeenCalled();
+      // A session still running can record it, so waiting for the id stays advised beside the fresh start.
+      sessionRegistry.updateStatus(fresh.id, "running");
+      const follow = followCurrentSeatSession(db, sessionRegistry.getSessionsForRig(original.rigId), original.rigId, node.id, replaced.id, "claude-code");
+      expect(follow.kind).toBe("decide");
+      expect(follow.kind === "decide" && follow.error("worker", "rig seat launch worker --fresh")).toContain(
+        "Launch it again once the id is recorded, or deliberately start only this seat fresh: rig seat launch worker --fresh.");
+    });
+
+    it("keeps a person's explicit snapshot choice", async () => {
+      const { original, periodic } = freshLaunchWithoutItsSnapshot();
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "before-fresh") })
+        .launchSingleNode(original.rigId, "worker", { snapshotId: periodic.id });
+      expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("the-fresh-conversation");
+      expect(result.launched?.[0]?.status).not.toBe("failed");
+    });
+
+    it("keeps cold start's stop for a decision", async () => {
+      const { original } = freshLaunchWithoutItsSnapshot();
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "worker", { requireCurrentOccupant: true });
+      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      expect(claude.resume).not.toHaveBeenCalled();
+    });
+
+    it("leaves a sibling seat as it was", async () => {
+      const { original } = freshLaunchWithoutItsSnapshot({ sibling: true });
+      const lead = original.data.nodes.find(n => n.logicalId === "lead")!;
+      const before = db.prepare("SELECT id, status, resume_token FROM sessions WHERE node_id = ? ORDER BY id").all(lead.id);
+      const claude = mockClaudeResume();
+      await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(db.prepare("SELECT id, status, resume_token FROM sessions WHERE node_id = ? ORDER BY id").all(lead.id)).toEqual(before);
+      expect(vi.mocked(claude.resume).mock.calls).toHaveLength(1);
+    });
+
+    it.each([
+      { token: undefined, recoverable: "recoverable", resumes: true },
+      { token: null, recoverable: "detached", resumes: false },
+    ])("rig ps and the provider switch's prediction say what the launch then does (id recorded: $resumes)", async ({ token, recoverable, resumes }) => {
+      const { original, node } = freshLaunchWithoutItsSnapshot({ token, tickAfterStop: true });
+      inPod(original.rigId); // a pod seat, whose plain launch is restore's
+      expect(getNodeInventory(db, original.rigId).find(entry => entry.nodeId === node.id)?.lifecycleState).toBe(recoverable);
+      let lent!: ClaudeSeatRelaunch;
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        for (const [key, value] of Object.entries({ rigRepo, snapshotRepo, sessionRegistry,
+          providerService: { precheck: async (_i: unknown, _r: unknown, claudeSeat: ClaudeSeatRelaunch) => { lent = claudeSeat; return { safe: true }; } } })) {
+          c.set(key as never, value as never);
+        }
+        await next();
+      });
+      app.route("/api/provider", providerRoutes());
+      await app.request("/api/provider/precheck?seat=worker@rig&toAccount=work&tokenFile=%2Ftokens%2Fwork");
+      expect(lent.nextLaunch(original.rigId, node.id)).toMatchObject(resumes
+        ? { resumes: true, via: "current-conversation", conversation: "the-fresh-conversation" } : { resumes: false });
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe(resumes ? "resumed" : "awaiting-decision");
+    });
+
+    it.each([
+      { rotatedFrom: "before-rotation", resumes: "after-rotation" },
+      { rotatedFrom: null, resumes: "before-rotation" },
+    ])("follows the same session's recorded Claude resume rotation, and only that (rotated from $rotatedFrom)", async ({ rotatedFrom, resumes }) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: "before-rotation" });
+      snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const row = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(original.data.nodes[0]!.id) as { id: string };
+      sessionRegistry.updateResumeToken(row.id, "claude_id", "after-rotation");
+      db.prepare("UPDATE sessions SET resume_rotated_from = ? WHERE id = ?").run(rotatedFrom, row.id);
+      sessionRegistry.markIntentionallyStopped(row.id);
+      const claude = mockClaudeResume();
+      await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", resumes) })
+        .launchSingleNode(original.rigId, "worker");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining([resumes]));
+    });
+
+    it.each([
+      { rotatedFrom: "before-clear", resumes: "after-clear" },
+      { rotatedFrom: null, resumes: "before-clear" },
+    ])("follows the same Codex session's recorded first-/clear rotation, and only that (rotated from $rotatedFrom) (#3484)", async ({ rotatedFrom, resumes }) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "codex" }],
+        edges: [], resumeType: "codex_id", resumeToken: "before-clear" });
+      snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const row = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(original.data.nodes[0]!.id) as { id: string };
+      sessionRegistry.updateResumeToken(row.id, "codex_id", "after-clear");
+      db.prepare("UPDATE sessions SET resume_rotated_from = ? WHERE id = ?").run(rotatedFrom, row.id);
+      sessionRegistry.markIntentionallyStopped(row.id);
+      const codex = mockCodexResume();
+      await createOrchestrator({ tmux: mockTmux(), codex, listProcesses: nativeLineage("codex", resumes) })
+        .launchSingleNode(original.rigId, "worker");
+      expect(vi.mocked(codex.resume).mock.calls[0]).toEqual(expect.arrayContaining([resumes]));
+    });
+
+    it("restores an explicitly selected historical snapshot's Codex conversation, not the one after a /clear (#3484)", async () => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "codex" }],
+        edges: [], resumeType: "codex_id", resumeToken: "before-clear" });
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const row = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(original.data.nodes[0]!.id) as { id: string };
+      sessionRegistry.updateResumeToken(row.id, "codex_id", "after-clear");
+      db.prepare("UPDATE sessions SET resume_rotated_from = ? WHERE id = ?").run("before-clear", row.id);
+      sessionRegistry.markIntentionallyStopped(row.id);
+      const codex = mockCodexResume();
+      await createOrchestrator({ tmux: mockTmux(), codex, listProcesses: nativeLineage("codex", "before-clear") })
+        .launchSingleNode(original.rigId, "worker", { snapshotId: periodic.id });
+      expect(vi.mocked(codex.resume).mock.calls).toHaveLength(1);
+      expect(vi.mocked(codex.resume).mock.calls[0]).toEqual(expect.arrayContaining(["before-clear"]));
+      expect(vi.mocked(codex.resume).mock.calls.flat()).not.toContain("after-clear");
+    });
+
+    it.each(["fresh", "handover"] as const)("follows a %s successor whose own snapshot wasn't taken", async (kind) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: "predecessor" });
+      snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const node = original.data.nodes[0]!;
+      db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(node.id);
+      const successor = sessionRegistry.registerSession(node.id, "r98-successor", kind);
+      sessionRegistry.updateResumeToken(successor.id, "claude_id", "successor");
+      sessionRegistry.updateStatus(successor.id, "detached"); // lost, not stopped
+      const claude = mockClaudeResume();
+      await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "successor") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["successor"]));
+    });
+
+    it.each([true, false])("follows a lost session with a recorded id after a snapshot naming no occupant (started after it: %s)", async (startedAfter) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: "known-to-the-snapshot" });
+      const node = original.data.nodes[0]!;
+      db.prepare("UPDATE sessions SET status = 'detached' WHERE node_id = ?").run(node.id); // lost, not stopped
+      const down = snapshotCapture.captureSnapshot(original.rigId, "auto-pre-down"); // names no occupant, carries nothing
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(down.id);
+      if (startedAfter) {
+        db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(node.id);
+        const later = sessionRegistry.registerSession(node.id, "r97-later");
+        sessionRegistry.updateResumeToken(later.id, "claude_id", "started-after-the-snapshot");
+        sessionRegistry.updateStatus(later.id, "detached");
+      }
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", startedAfter ? "started-after-the-snapshot" : "known-to-the-snapshot") })
+        .launchSingleNode(original.rigId, "worker");
+      // Started after the snapshot or known to it, a lost current session with a recorded id is the seat's conversation.
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining([startedAfter ? "started-after-the-snapshot" : "known-to-the-snapshot"]));
+      expect(result.launched?.[0]?.followedCurrentSession?.nativeId).toBe(startedAfter ? "started-after-the-snapshot" : "known-to-the-snapshot");
+    });
+
+    it("keeps a seat's relaunch_fresh policy", async () => {
+      const { original, node } = freshLaunchWithoutItsSnapshot();
+      db.prepare("UPDATE nodes SET restore_policy = 'relaunch_fresh' WHERE id = ?").run(node.id);
+      const claude = mockClaudeResume();
+      await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "worker");
+      expect(claude.resume).not.toHaveBeenCalled();
+    });
+  });
 
   it("#1822 passes the carried source to a pod-aware runtime adapter", async () => {
     const { StubRuntimeAdapter } = await import("../src/adapters/stub-runtime-adapter.js");
@@ -965,8 +1500,28 @@ describe("RestoreOrchestrator", () => {
     expect(claude.resume).not.toHaveBeenCalled();
   });
 
+  it("#1822 missing token: an automatic relaunch stops for a decision when the seat's current session has no id", async () => {
+    const freshAdapters = mockFreshAdapters();
+    const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+      edges: [], resumeType: "claude_id" });
+    // The session ran (its start reached ready) and exited before its native id was recorded.
+    db.prepare("UPDATE sessions SET startup_status = 'ready'").run();
+    snapshotCapture.captureSnapshot(original.rigId, "auto-pre-down");
+    db.prepare("UPDATE sessions SET status = 'exited'").run();
+    const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+    expect(periodic.data.periodicResumeSourcesByNode).toBeUndefined();
+    const tmux = mockTmux();
+    const claude = mockClaudeResume();
+    const result = await createOrchestrator({ tmux, claude }).launchSingleNode(original.rigId, "worker", { adapters: freshAdapters });
+    expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+    expect(result.launched?.[0]?.error).toMatch(/conversation id isn't recorded/);
+    expect(tmux.createSession).not.toHaveBeenCalled();
+    expect(claude.resume).not.toHaveBeenCalled();
+    expect(freshAdapters["claude-code"].launchHarness).not.toHaveBeenCalled();
+  });
+
   it.each([
-    ["automatic", "claude-code"], ["explicit", "claude-code"], ["whole rig", "claude-code"],
+    ["explicit", "claude-code"], ["whole rig", "claude-code"],
     ["explicit", "terminal"], ["whole rig", "terminal"],
   ])("#1822 missing token keeps the existing fresh path for %s (%s)", async (mode, runtime) => {
     const freshAdapters = mockFreshAdapters();
@@ -2533,8 +3088,11 @@ describe("RestoreOrchestrator", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.result.nodes[0]?.status).toBe("attention_required");
+    // Missing proof (no native process, a background or unrelated one, no start time) is unconfirmed; positive contrary
+    // evidence (another conversation, a changed process or pane) is mismatch. Either way restore keeps attention.
+    const missingProof = ["bare", "background", "unrelated", "missing-metadata"].includes(failure);
     expect(db.prepare("SELECT verdict FROM seat_identity_verdicts WHERE node_id = ?").get(result.result.nodes[0]!.nodeId))
-      .toEqual({ verdict: failure === "process-error" ? "tmux_unavailable" : "mismatch" });
+      .toEqual({ verdict: failure === "process-error" ? "tmux_unavailable" : missingProof ? "unconfirmed" : "mismatch" });
     expect(tmux.sendKeys).not.toHaveBeenCalled();
   });
 
@@ -2649,6 +3207,7 @@ describe("RestoreOrchestrator", () => {
       resumeToken,
     });
     const tmux = { ...mockTmux(), getPaneCommand: vi.fn(async () => "node") } as unknown as TmuxAdapter;
+    // The argv resumes another conversation: positive contrary evidence, so mismatch with that reason.
     const codexArgv = ["codex", "-p", "resume", "resume", "--add-dir", "/tmp/openrig-state", "different-thread", "resume", resumeToken];
     const codexCommand = codexArgv.join(" ");
     const result = await createOrchestrator({
@@ -2667,7 +3226,7 @@ describe("RestoreOrchestrator", () => {
     expect(db.prepare("SELECT verdict, reason, observed_pid, observed_command FROM seat_identity_verdicts WHERE node_id = ?")
       .get(result.result.nodes[0]!.nodeId)).toEqual({
         verdict: "mismatch",
-        reason: "process_identity_ambiguous",
+        reason: "process_identity_mismatch",
         observed_pid: 1234,
         observed_command: "node",
       });
@@ -2694,9 +3253,10 @@ describe("RestoreOrchestrator", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.result.nodes[0]!.status).toBe("attention_required");
+    // No argv: the command text alone can't prove which conversation runs, so unconfirmed (restore keeps attention).
     expect(db.prepare("SELECT verdict, reason, observed_pid, observed_command FROM seat_identity_verdicts WHERE node_id = ?")
       .get(result.result.nodes[0]!.nodeId)).toEqual({
-        verdict: "mismatch",
+        verdict: "unconfirmed",
         reason: "process_identity_ambiguous",
         observed_pid: 1234,
         observed_command: "node",
@@ -2750,7 +3310,7 @@ describe("RestoreOrchestrator", () => {
       } else {
         expect(result.result.nodes[0]!.error).toContain("did not pass the process check for runtime 'claude-code'");
         expect(result.result.nodes[0]!.error).toContain("could not be found in the process listing");
-        expect(verdict).toEqual({ verdict: "mismatch", reason: "process_identity_ambiguous" });
+        expect(verdict).toEqual({ verdict: "unconfirmed", reason: "process_identity_ambiguous" });
       }
     },
   );
@@ -3623,7 +4183,9 @@ describe("RestoreOrchestrator", () => {
     } else {
       expect(result.result.nodes[0]?.status).toBe("attention_required");
       const identityOnly = mode === "no usable screen" || mode === "trust gate";
-      expect(verdict.verdict).toBe(identityOnly ? "verified" : "mismatch");
+      // Another conversation or a reused PID contradicts the seat; the other failures only leave it unproved.
+      const contradicted = mode === "wrong token" || mode === "native PID reused" || mode === "pane PID reused";
+      expect(verdict.verdict).toBe(identityOnly ? "verified" : contradicted ? "mismatch" : "unconfirmed");
       if (identityOnly || mode === "shell only") {
         // An attempted UUID may be retained without certifying conversation
         // readiness. Periodic identity must not clear this startup failure.
@@ -4153,6 +4715,27 @@ describe("RestoreOrchestrator", () => {
 
   // An attempt that positively leaves a seat as a bare shell hands that seat to the grouped notice once, under the
   // attempt's own identity, and carries the notice's report. Seats not positively left as shells aren't handed over.
+
+  it.each(["refused", "thrown"] as const)("#4408 R1 unconfirmed missing-adapter shell stays in the owner notice (%s)", async stop => {
+    const { node, snap } = seatWithoutStartupContext("claude-code", null, true);
+    const report = { notices: [], unrouted: [], warnings: [] };
+    const notice = vi.fn(async () => report);
+    const tmux = mockTmux();
+    vi.mocked(tmux.killSession).mockImplementation(async () => {
+      if (stop === "thrown") throw new Error("fixture stop unavailable");
+      return { ok: false } as never;
+    });
+    const result = await createOrchestrator({ tmux, harnessNotStartedNotice: notice })
+      .restore(snap.id, { adapters: {}, freshLogicalIds: ["dev.moved"] });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect.soft(result.result.nodes[0]).toMatchObject({ stage: "harness_not_started" });
+    expect(notice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      seats: [{ nodeId: node.id, logicalId: "dev.moved", cause: expect.stringContaining("couldn't be confirmed stopped") }],
+    }));
+    expect(result.result.harnessNotStarted).toEqual(report);
+  });
+
   it("hands the seats a restore left as bare shells to the notice, with the attempt's identity, and carries its report", async () => {
     const { snap, adapter } = seatWithoutStartupContext("claude-code", "00000000-0000-4000-8000-0000000f7e54");
     const report = { notices: [{ owner: "lead@r", qitemId: "qitem-harness-not-started-x", seats: ["dev-moved@r"] }], unrouted: [], warnings: [] };
@@ -4733,6 +5316,154 @@ describe("RestoreOrchestrator", () => {
       }
       else expect(tmux.killSession).toHaveBeenCalled();
     }
+  });
+
+  // #4527: the same launch for a seat stopped before it ever started. Its runtime's own "no conversation found" is enough:
+  // the seat is started fresh in that launch and says so after the fact, instead of waiting for a decision. The case above,
+  // a seat with no stop before start on record, is its control.
+  it("pod-aware missing conversation of a seat stopped before it ever started starts it fresh, and says so after", async () => {
+    const rig = rigRepo.createRig("test-rig");
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-claude-never", rig.id, "Dev");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", podId: "pod-claude-never" });
+    const session = sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", "assigned-claude-id", "scrape");
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)").run(node.id, "[]", "[]", "[]", "claude-code");
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+    expect(recordStopBeforeStart(db, node.id, "held at the trust prompt", "operator")).not.toBeNull();
+
+    const launchHarness = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-claude-id", resumeType: "claude_id" });
+    const mockAdapter = {
+      runtime: "claude-code",
+      listInstalled: vi.fn(async () => []),
+      project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })),
+      checkReady: vi.fn(async () => ({ ready: true })),
+      launchHarness,
+    };
+    const result = await createOrchestrator().launchSingleNode(rig.id, node.logicalId, { snapshotId: snap.id, adapters: { "claude-code": mockAdapter } });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(launchHarness).toHaveBeenCalledTimes(2);
+    expect(launchHarness.mock.calls[0]![1].resumeToken).toBe("assigned-claude-id");
+    expect(launchHarness.mock.calls[1]![1].resumeToken).toBeUndefined();
+    const nodeResult = result.launched!.find((n) => n.nodeId === node.id)!;
+    expect(nodeResult.status).toBe("fresh-primed");
+    expect(nodeResult.error).toBeUndefined();
+    expect(result.warnings).toContain("dev.impl was stopped before it ever started, and its runtime found no conversation to resume, so it was started fresh.");
+    const running = db.prepare("SELECT status FROM sessions WHERE node_id = ? AND status = 'running'").all(node.id);
+    expect(running).toHaveLength(1);
+  });
+
+  // #4527: that fresh start gets the seat's saved startup context, as a fresh launch of it would. Its resume replayed none of
+  // it, and a seat that never started never received it.
+  it("the fresh start of a never-started seat gets its saved startup files and actions, which its resume replayed none of", async () => {
+    const rig = rigRepo.createRig("test-rig");
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-claude-never-ctx", rig.id, "Dev");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", podId: "pod-claude-never-ctx" });
+    const session = sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", "assigned-claude-id", "scrape");
+    const role = { path: "role.md", absolutePath: "/tmp/openrig-4527-role.md", ownerRoot: "/tmp", deliveryHint: "guidance_merge", required: false, appliesOn: ["fresh_start", "restore"] };
+    const action = { type: "send_text", value: "the seat's role text", phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true };
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, ?, 'claude-code')")
+      .run(node.id, JSON.stringify([role]), JSON.stringify([action]));
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+    expect(recordStopBeforeStart(db, node.id, "held at the trust prompt", "operator")).not.toBeNull();
+
+    const launchHarness = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-claude-id", resumeType: "claude_id" });
+    const deliverStartup = vi.fn(async () => ({ delivered: 0, failed: [] }));
+    const mockAdapter = { runtime: "claude-code", listInstalled: vi.fn(async () => []), project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup, checkReady: vi.fn(async () => ({ ready: true })), launchHarness };
+    const tmux = mockTmux();
+    const result = await createOrchestrator({ tmux }).launchSingleNode(rig.id, node.logicalId, { snapshotId: snap.id, adapters: { "claude-code": mockAdapter } });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(launchHarness).toHaveBeenCalledTimes(2);
+    expect(launchHarness.mock.calls[1]![1].resumeToken).toBeUndefined();
+    expect(result.launched!.find((n) => n.nodeId === node.id)!.status).toBe("fresh-primed");
+    // The saved file reached the fresh start's pre-launch delivery, and the saved action its post-launch input.
+    const delivered = deliverStartup.mock.calls.flatMap((call) => (call as unknown as [Array<{ path: string }>])[0].map((file) => file.path));
+    expect(delivered).toContain("role.md");
+    expect(vi.mocked(tmux.sendText).mock.calls.map((call) => call[1])).toContain("the seat's role text");
+  });
+
+  // #4527 (thread AqoHf): a never-started seat with a resume token but no saved startup context. Its resume's plan is an
+  // empty stand-in, not the seat's fresh-start context, so a missing conversation isn't answered with an empty fresh start:
+  // it stays the resume's failure, and the seat waits for a decision.
+  it("a never-started seat with no saved startup context isn't started fresh from an empty plan", async () => {
+    const rig = rigRepo.createRig("test-rig");
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-claude-never-noctx", rig.id, "Dev");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", podId: "pod-claude-never-noctx" });
+    const session = sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", "assigned-claude-id", "scrape");
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+    expect(recordStopBeforeStart(db, node.id, "held at the trust prompt", "operator")).not.toBeNull();
+
+    const launchHarness = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-claude-id", resumeType: "claude_id" });
+    const mockAdapter = { runtime: "claude-code", listInstalled: vi.fn(async () => []), project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), checkReady: vi.fn(async () => ({ ready: true })), launchHarness };
+    const result = await createOrchestrator().launchSingleNode(rig.id, node.logicalId, { snapshotId: snap.id, adapters: { "claude-code": mockAdapter } });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(launchHarness).toHaveBeenCalledOnce();
+    const nodeResult = result.launched!.find((n) => n.nodeId === node.id)!;
+    expect(nodeResult.status).toBe("awaiting-decision");
+    expect(result.warnings).toContain("dev.impl's runtime found no conversation to resume, and it wasn't started fresh: it has no saved startup context to start from.");
+    expect(result.warnings).not.toContain("dev.impl was stopped before it ever started, and its runtime found no conversation to resume, so it was started fresh.");
+  });
+
+  // #4527 (thread A0rfC): the fresh start decides where its guidance goes as a fresh launch does. A saved null is asked
+  // again, so a runtime that takes guidance at launch (Codex's launch instructions) isn't sent to the repository file;
+  // a saved file name stays.
+  it.each([
+    ["a saved null is decided again", null, true],
+    ["a saved file name is kept", "CLAUDE.md", false],
+  ] as const)("the fresh start of a never-started seat decides its guidance place as a fresh launch does: %s", async (_label, saved, askedFresh) => {
+    const rig = rigRepo.createRig("test-rig");
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-claude-never-guide", rig.id, "Dev");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", podId: "pod-claude-never-guide" });
+    const session = sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", "assigned-claude-id", "scrape");
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime, guidance_file) VALUES (?, '[]', '[]', '[]', 'claude-code', ?)")
+      .run(node.id, saved);
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+    expect(recordStopBeforeStart(db, node.id, "held at the trust prompt", "operator")).not.toBeNull();
+
+    const launchHarness = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-claude-id", resumeType: "claude_id" });
+    const guidanceFileFor = vi.fn((_binding: unknown, _opts: { resuming: boolean; resumingConversation?: boolean }) => ({ file: null, launchInstructions: true }));
+    const mockAdapter = { runtime: "claude-code", listInstalled: vi.fn(async () => []), project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), checkReady: vi.fn(async () => ({ ready: true })), launchHarness, guidanceFileFor };
+    const result = await createOrchestrator().launchSingleNode(rig.id, node.logicalId, { snapshotId: snap.id, adapters: { "claude-code": mockAdapter } });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(launchHarness).toHaveBeenCalledTimes(2);
+    expect(result.launched!.find((n) => n.nodeId === node.id)!.status).toBe("fresh-primed");
+    const freshAsks = guidanceFileFor.mock.calls.filter((call) => call[1].resuming === false);
+    expect(freshAsks).toHaveLength(askedFresh ? 1 : 0);
+    if (askedFresh) expect((freshAsks[0]![0] as { guidanceFile?: string | null }).guidanceFile).toBeUndefined();
   });
 
   // The blank attempt's terminal stop isn't confirmed (tmux refused, or the call threw): the session may still be running,
@@ -5405,7 +6136,7 @@ describe("RestoreOrchestrator", () => {
     const result = await createOrchestrator({ claude }).restore(snap.id, mode === "without adapter" ? {} : { adapters: { "claude-code": adapter } });
     expect(result.ok).toBe(true); if (!result.ok) return;
     expect(claude.resume).not.toHaveBeenCalled();
-    if (mode === "without adapter") expect(result.result.nodes[0]).toMatchObject({ status: "attention_required", stage: "harness_not_started" });
+    if (mode === "without adapter") expect(result.result.nodes[0]).toMatchObject({ status: "attention_required", stage: "harness_rolled_back" });
     else if (mode === "harness refused") {
       expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
       expect(result.result.nodes[0]).toMatchObject({ status: "failed", error: expect.stringContaining("fixture harness refused") });
@@ -5446,6 +6177,55 @@ describe("RestoreOrchestrator", () => {
       expect(result.result.nodes[0]).toMatchObject({ nodeId: node.id, status: "fresh-primed" });
       expect(mockAdapter.launchHarness).not.toHaveBeenCalled();
     }
+  });
+
+  // #4475: a Codex pod seat with no saved startup context restores through the delegated fresh launch, whose own startup
+  // scans the catalog again. Its notes replace restore's early one only when that scan ran.
+  async function restoreFreshWithRejectedSkill(fresh: (rejected: string) => Awaited<ReturnType<NonNullable<RestoreOrchestratorDeps["freshLaunch"]>>>) {
+    const rig = rigRepo.createRig("fresh-rejected-skill");
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-fresh-rejected", rig.id, "Dev");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex", podId: "pod-fresh-rejected" });
+    const session = sessionRegistry.registerSession(node.id, "dev-impl@fresh-rejected-skill");
+    sessionRegistry.updateStatus(session.id, "running");
+    const paths = seatSkillPaths({ rigId: rig.id, logicalId: node.logicalId, runtime: "codex" });
+    const source = path.join(paths.root, "source", "SKILL.md");
+    const kept = path.join(paths.skillsRoot, "kept", "SKILL.md");
+    const keptText = "---\nname: kept\ndescription: a kept skill\n---\nbody";
+    for (const file of [source, kept]) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, keptText); }
+    recordSeatSkillWrite(paths.skillsRoot, kept, source, keptText);
+    const rejected = path.join(paths.skillsRoot, "tour-guide", "SKILL.md");
+    fs.mkdirSync(path.dirname(rejected), { recursive: true });
+    fs.writeFileSync(rejected, "---\nname: tour-guide\ndescription: folders with tour: true\n---\nbody\n");
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+    const freshLaunch = vi.fn(async () => fresh(rejected));
+    const adapter = {
+      runtime: "codex",
+      listInstalled: vi.fn(async () => []),
+      project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })),
+      checkReady: vi.fn(async () => ({ ready: true })),
+      launchHarness: vi.fn(async () => ({ ok: true as const })),
+    };
+    const result = await createOrchestrator({ freshLaunch }).restore(snap.id, { adapters: { codex: adapter }, freshLogicalIds: [node.logicalId] });
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("restore did not run");
+    expect(freshLaunch).toHaveBeenCalled();
+    const warnings = result.result.warnings;
+    return { warnings, early: warnings.filter((warning) => warning.startsWith(`Restore: seat_skill_not_indexed: ${rejected}: `)), rejected };
+  }
+
+  it("#4475: a delegated fresh launch whose own catalog scan ran replaces restore's early rejection note", async () => {
+    const final = (rejected: string) => `dev-impl@fresh-rejected-skill: seat_skill_not_indexed: ${rejected}: frontmatter YAML parse error`;
+    const { warnings, early, rejected } = await restoreFreshWithRejectedSkill((file) => ({ status: "launched", warnings: [final(file)], seatCatalogScanned: true }));
+    expect(early, JSON.stringify(warnings)).toHaveLength(0);
+    expect(warnings).toContain(final(rejected));
+  });
+
+  it("#4475: a delegated fresh launch that stops before its own catalog scan keeps restore's early rejection note, once", async () => {
+    const { warnings, early } = await restoreFreshWithRejectedSkill(() => ({ status: "failed", error: "Projection failed for x: disk full" }));
+    expect(early, JSON.stringify(warnings)).toHaveLength(1);
   });
 
   it("#3253: a provisional shell replaced by a fresh launch leaves one process-limits line, the replacement's", async () => {
@@ -6814,6 +7594,27 @@ describe("RestoreOrchestrator", () => {
       return { tmux, listProcesses };
     };
 
+    it.each(["tok-abc-123", "another-token"])("clears full-restore Daybreak attention only for the saved token (%s)", async token => {
+      const seeded = seedFailedAttempt({ runtime: "codex", restoreOutcome: "attention_required", withResumeToken: true });
+      const session = sessionRegistry.getSessionsForRig(seeded.rig.id)[0]!;
+      sessionRegistry.updateStartupStatus(session.id, "attention_required");
+      const { tmux, listProcesses } = resumedCodexPane(token);
+      vi.mocked(tmux.capturePaneContent).mockResolvedValue("› Continue\n  Daybreak Blue high · /project");
+      const restore = createOrchestrator({ tmux, listProcesses });
+      const reconciler = new SeatAttentionReconciler({ db, sessionRegistry, eventBus,
+        agentActivityStore: new AgentActivityStore({ db, eventBus }),
+        reconcileRestoreOutcome: (rigId, nodeId) => restore.reconcileNodeRuntimeTruth(rigId, nodeId),
+      });
+      const result = await reconciler.clearAttention(seeded.sessionName);
+      const matched = token === "tok-abc-123";
+      expect(result.ok).toBe(matched);
+      expect(sessionRegistry.getSessionsForRig(seeded.rig.id)[0]?.startupStatus).toBe(matched ? "ready" : "attention_required");
+      const receipts = db.prepare("SELECT json_extract(payload, '$.to') AS outcome FROM events WHERE type = 'restore.outcome_reconciled'").all();
+      expect(receipts).toEqual(matched ? [{ outcome: "operator_recovered" }] : []);
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+    });
+
     it.each(["attention_required", "failed"] as const)("reconciles a subset-launched Codex seat (%s) from the same exact lineage, keeping its outcome and appending the recovery", async (outcome) => {
       const seeded = seedSubsetAttempt(outcome);
       const original = db.prepare("SELECT payload FROM events WHERE type = 'restore.subset_completed'").get();
@@ -7862,7 +8663,7 @@ describe("RestoreOrchestrator", () => {
     });
 
     it.each([
-      ["c42a.lead", 'tmux turns "." into "_" in a session name'],
+      ["c42a.lead", 'tmux 3.6 and earlier turn "." into "_" in a session name, and tmux 3.7 refuses it'],
       ["c42a#Slead", 'tmux replaces "#S" with a value in a new session\'s name'],
       ["c42a#{x}", 'tmux expands "#{…}" in a new session\'s name'],
       ["c42a##lead", 'tmux reads "##" as "#" in a new session\'s name'],

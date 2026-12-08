@@ -34,9 +34,10 @@ export function seatsStoppedBeforeStart(db: Database.Database, nodeIds: readonly
   return new Set(nodeIds.filter((nodeId) => stopBeforeStart(db, nodeId) !== null));
 }
 
-/** What a restore preview says about a seat it leaves down for that stop. */
+/** What a restore preview says about a seat it keeps down for that stop: the reason restore's result gives, and the
+ *  command that starts it. */
 export function stoppedBeforeStartReason(logicalId: string, rigName: string): string {
-  return `${logicalId} was stopped before its first start, so restore leaves it down. Start it with: rig launch ${rigName} ${logicalId}`;
+  return `stopped before its first start, not started. Start it with: rig launch ${rigName} ${logicalId}`;
 }
 
 /** Whether the seat has never started: none of its sessions ever reached a ready startup, and none is current. The first
@@ -49,6 +50,13 @@ export function neverStarted(db: Database.Database, nodeId: string): boolean {
   if (!tableExists(db, "seats_started")) return false;
   if (db.prepare("SELECT 1 FROM seats_started WHERE node_id = ?").get(nodeId)) return false;
   return !db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND status NOT IN ('superseded', 'exited') LIMIT 1").get(nodeId);
+}
+
+/** Whether one of the seat's sessions ever reached a ready startup (migration 207's record, kept whatever the session
+ *  reads now). A database without that record reads true, so a caller keeps its path for a seat that started. */
+export function seatEverStarted(db: Database.Database, nodeId: string): boolean {
+  if (!tableExists(db, "seats_started")) return true;
+  return !!db.prepare("SELECT 1 FROM seats_started WHERE node_id = ?").get(nodeId);
 }
 
 /** Record the stop for a seat that has never started, under the caller's lifecycle lease. A stop already recorded is

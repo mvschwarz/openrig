@@ -78,6 +78,7 @@ export interface NodeDetailData {
   pendingWorkCount?: number;
   contextUsage?: {
     configuredBudget?: ConfiguredContextBudget | null;
+    compactionUsedPercentage?: number | null;
     availability: string;
     reason?: string | null;
     usedPercentage?: number | null;

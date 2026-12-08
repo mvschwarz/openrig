@@ -1,8 +1,13 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { resourceCommand } from "../src/commands/resource.js";
+
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, readFileSync: vi.fn(fs.readFileSync) };
+});
 
 let home: string;
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); rmSync(home, { recursive: true, force: true }); });
@@ -18,6 +23,21 @@ function setup() {
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   return { get, factory, log, run, list: () => JSON.parse(log.mock.lastCall![0]) };
 }
+
+it("lists the remaining links if one is unlinked after directory enumeration", async () => {
+  const { run, list } = setup();
+  for (const id of ["a", "b"]) await run("--rig", "one", "link", "pr", `https://example.com/${id}`, `qitem:${id}`);
+  const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+  vi.mocked(readFileSync).mockImplementationOnce((path, options) => {
+    fs.unlinkSync(path as string);
+    return fs.readFileSync(path, options);
+  });
+  await expect(run("--rig", "one", "list", "--json")).resolves.toBeDefined();
+  const remaining = list();
+  expect(remaining).toHaveLength(1);
+  await run("--rig", "one", "list", "--json");
+  expect(list()).toEqual(remaining);
+});
 
 it("keeps exact URLs and independent references scoped to a rig", async () => {
   const { factory, log, run } = setup();

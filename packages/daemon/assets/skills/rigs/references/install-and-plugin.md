@@ -5,7 +5,8 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
 <!-- Moved verbatim from SKILL.md (main 261ff94a, lines 126-145, 146-217) when the skill was distilled into principles. "Step N" means SKILL.md's step N; "above" and "below" mean the same section as it stood there. -->
 
 - **Check first:** `rig --version`. If it prints a version, run `rig doctor`; when its `rig_login_shell` row warns, give
-  the person its Fix. Then go on to SKILL.md step 2; the plugin is offered after its handover (below).
+  the person its Fix. Then go on to SKILL.md step 2; the plugin is offered after its handover (below), except in Codex, where it
+  comes earlier, with the config writes.
 - **What it needs:** macOS or Linux, Node.js 22 or 24, tmux, and Claude Code or Codex signed in. Check only what's
   missing: `node --version`, `tmux -V`, `claude auth status` or `codex login status`.
 - **A check that needs the network** (`gh auth status`, a registry or other fetch) can fail falsely in a sandbox without
@@ -27,15 +28,23 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   in the handoff so the operator fits the team before anything starts.
 
 - **Then offer the openrig plugin for this app** (once, and once more only as below), unless this app already has it. **Ask it as its own question,
-  once you've relayed the person's answers to the operator's first questions after the handover, or, if it asks none, once the
-  background wait is running (SKILL.md step 2): not
-  in a list of optional extras, and not together with joining, registering or the operator's questions.** If another
-  question to the person is open then, ask or relay it first and wait for the reply; then offer the plugin in your next
-  message, alone. Never ask it before that handover, or in the same dialog as any other choice. A message that lists several choices,
-  numbered or not, counts as one dialog, so the offer is the only choice in its message. If your app asks with a choice
+  once you've relayed the person's answers to the operator's first questions after the handover, or, at your first turn
+  after the handover, if no question from the operator is waiting then (SKILL.md step 2), in a message of its own: not
+  in a list of optional extras, and not together with joining, registering or the operator's questions.** If a
+  question you've already put to the person is open then, wait for their reply and relay it; then make the offer your
+  very next message, alone, ahead of any seat prompts that came in meanwhile, which you relay right after it. Outside Codex, never ask it before that handover. In Codex it comes earlier, with the shared config writes before
+  Codex seats start, and at this point only if that moment passed without it (**Codex** below). Outside Codex, never
+  ask it in the same dialog as any other choice: a message that lists several choices, numbered or not, counts as one
+  dialog, so the offer is the only choice in its message. In Codex it shares a message at two points only: after the
+  launch question, with the config writes ([writes-and-scope.md](writes-and-scope.md)), and last in a reply that relays
+  seat prompts (below). At both it's its own question, and only a reply that clearly answers it counts. If your app asks with a choice
   dialog, give it a dialog of its own and list installing it first, since a dialog marks its first option; the person
   can still say no.
-  **In Codex, ask it in your reply as one plain question, and end your turn to wait.** Don't use a question tool for it:
+  **In Codex, ask it in your reply as one plain question, and end your turn to wait.** Because that ends your turn,
+  relay any seat prompts that came in meanwhile first, in the same reply, and put the offer last, as its own question:
+  that's the exception here to a message of its own with no other choice in it, so they don't wait for the person's
+  next message. A bare yes to
+  that reply isn't a yes to the plugin: ask it once more, alone. Don't use a question tool for it:
   Codex can keep that question in a list of pending questions the person may never open (seen with Codex 0.171). And
   don't let an approval prompt stand in for it: approving the install command isn't their answer to the offer, so run
   the command only after they answer.
@@ -57,7 +66,8 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   only when the team's first question reaches the person through your own check, once their answer to it is recorded:
   say the plugin would have brought it here by itself (in Claude Code, within two hours of a turn here; in an older
   Codex, such as 0.162.1, at their next message), and that the choice is still theirs. After a second no, don't offer
-  it again.
+  it again. After a setup they limited, a no isn't asked again: [writes-and-scope.md](writes-and-scope.md) says what to
+  tell them instead.
   - **First find the plugins folder of the OpenRig you're using:** the `rig doctor` you ran in step 1 names it. Its
     `daemon_dist` row says "Daemon dist found at `<folder>`", and the plugins folder is `<folder>/assets/plugins`: the
     package behind the `rig` that ran it, wherever it was installed (for a project's own `rig`, run `doctor` through
@@ -115,17 +125,42 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     and check at each turn (SKILL.md step 2).
   - **Active means the plugin loaded,** not that a question from the team has arrived: keep the wait running while
     work is open (SKILL.md step 2).
-  - **Codex:** `codex plugin marketplace add "<plugins>/openrig-codex"`, then
-    `codex plugin add openrig@openrig-app`. If Codex says `openrig-app` is already added from a different source (an
-    earlier install from the `openrig` folder), run `codex plugin marketplace remove openrig-app`, then both again.
-    Codex runs hooks outside its sandbox, so it asks the person to trust the plugin's two hooks (session start and end)
-    before they run, and again after the plugin changes; untrusted, they don't run. They load when a Codex session
-    starts, so they don't run in this conversation yet, and they wake only the conversation that handed the work over.
+  - **Codex:** the offer comes with the shared Codex config writes you name before Codex seats first start
+    ([writes-and-scope.md](writes-and-scope.md)). Make it at the point above only if that moment has passed without it.
+    Before you run anything, read the selected config (`$CODEX_HOME/config.toml`, else `~/.codex/config.toml`). If
+    `[plugins."openrig@openrig-app"]` there has `enabled = false`, the plugin is off by the person's own choice: say so,
+    and install nothing unless they now ask for it, because `codex plugin add` sets it back to `enabled = true`.
+    On their yes: `codex plugin marketplace add "<plugins>/openrig-codex"`, then `codex plugin add openrig@openrig-app`.
+    - **What they write:** `[marketplaces.openrig-app]` (this folder, as a local source) and `[plugins."openrig@openrig-app"]`
+      with `enabled = true` in that file, and a copy of the plugin under `plugins/cache/openrig-app` in that Codex home.
+      Run again, they change nothing.
+    - **No plugin command:** if `codex plugin --help` has no such command, this Codex can't take the plugin. Say so, and
+      check at each turn.
+    - **A source conflict:** if Codex answers `marketplace 'openrig-app' is already added from a different source`, an
+      earlier install added it from another folder (the `openrig` one, say) and nothing changed. Read that folder in
+      `[marketplaces.openrig-app]` of the same config, tell them, and ask which to use before changing anything. If it's
+      an `openrig` folder rather than `openrig-codex`, say first that Codex reads that folder's root `plugin.json` and
+      runs no hooks from it (the plugin's README says so for Codex 0.171), so the team's questions won't come in by
+      themselves. To keep theirs, run only `codex plugin add openrig@openrig-app`; kept from an `openrig` folder, check
+      at each turn, don't say the hooks will run, and skip the resume step below, which would activate nothing. To use this install's folder, run `codex plugin marketplace remove
+      openrig-app` (it leaves the plugin's entry in place), then both commands again.
+    - **Versions:** these commands and `codex resume <id>` behave the same in Codex 0.162.1, 0.171.0 and 0.174.0.
+
+    Codex runs hooks outside its sandbox. So when it next starts this conversation, it shows "Hooks need review" for the
+    plugin's two hooks (session start and end), with "Review hooks", "Trust all and continue" and "Continue without
+    trusting (hooks won't run)". The choice is theirs, so don't answer it for them. Untrusted, the hooks don't run, and
+    Codex asks again after the plugin changes. They load when a Codex session starts, so they don't run in this
+    conversation yet: never say the install made it active here. They wake only the conversation that handed the work
+    over. The team's Codex seats don't load this plugin: each OpenRig launch turns `openrig@openrig-app` off for that
+    seat's own process, with nothing written, so this review isn't theirs to answer. That takes Codex 0.151.0 or later,
+    and no managed Codex config turning the plugin on (it outranks launch flags); otherwise a seat may show the same
+    review, "Continue without trusting" keeps that seat working, and the launch says so.
     A Codex whose `codex queue` has no `--resume` (0.162.1, say) gets the team's tasks only at the chat's next turn, and
     the hooks say so once in the chat: then tell the person the team's questions wait until they next write here, and
     offer the upgrade (Codex 0.171.0 starts the turn by itself).
-    Offer the step that keeps this conversation: they exit Codex, run `codex resume <id>` with this conversation's id,
-    and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
+    Unless they kept an `openrig` folder (above), offer the step that keeps this conversation, as its own short request
+    soon after the install: before the handover if it hasn't happened yet, since the team's first questions follow it. They exit Codex, run `codex resume <id>` with this
+    conversation's id, and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
     `--last` can pick a newer session. The hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at
     `OPENRIG_RIG_BIN`, on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or
     as that home records it. When this install's home or `rig` isn't found that way (OpenRig inside the project with
