@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { getDaemonVersion } from "./daemon-version.js";
-import { keepsClosureTarget } from "./queue-erasure.js";
+import { keepsClosureTarget, scrubbedTransitionNote } from "./queue-erasure.js";
 import { REPLY_LINKED_NOTE_PREFIX, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 import { SelfHostIdentityStore } from "./seat-identity-store.js";
 import {
@@ -181,8 +181,11 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
           // Keep old v2 rows byte-equivalent when there is no runtime evidence.
           if (transition.writer_runtime === null) delete transition.writer_runtime;
           if (scrubbed) {
-            // A reply-link note keeps its fixed prefix, as a scrub here leaves it, so the destination still tells it from a close.
-            transition.transition_note = linkNote ? REPLY_LINKED_NOTE_PREFIX : null;
+            // As a scrub leaves it: a cross-host handoff's delivery record keeps its note (destination, host and successor id), a
+            // reply-link note keeps its fixed prefix so the destination still tells it from a close, and every other note goes.
+            transition.transition_note = scrubbedTransitionNote({ actorSession: String(transition.actor_session), identityProvenance: transition.identity_provenance as string | null | undefined,
+              closureReason: transition.closure_reason as string | null | undefined, transitionNote: transition.transition_note as string | null })
+              ?? (linkNote ? REPLY_LINKED_NOTE_PREFIX : null);
             transition.identity_principal = null;
             scrubClosureTarget(transition);
           }
