@@ -70,7 +70,8 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
             + `}else{[Console]::Error.WriteLine('Run-bound reporting unavailable; using existing install-token reporting.')}\nRemove-Variable openrigGrant\n`;
           return prepareWindowsLaunch(command, step);
         }
-        const target = shellQuote(`=${session}`);
+        // The exact session, with a final ":" so tmux doesn't split a name at a "." (adapters/tmux-server.ts exactTarget).
+        const target = shellQuote(`=${session}:`);
         // No eval: token text is treated only as data. Disable tracing before reading the private value.
         const script = `set +x; unset OPENRIG_RUN_ID; if _openrig_grant=$(tmux show-environment -t ${target} ${key} 2>/dev/null) && `
           + `case "$_openrig_grant" in ${key}=oag_*) true;; *) false;; esac && tmux set-environment -t ${target} -r ${key} 2>/dev/null; then `

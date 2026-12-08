@@ -14,7 +14,8 @@ import { observeCodexSandbox } from "../domain/permission-drift.js";
 import { codexMemberLaunch, withSeatGitDirs, type CodexMemberPermissions } from "../domain/codex-member-permissions.js";
 import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
 import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "../domain/codex-daemon-support.js";
-import { codexNetworkDefaultArg, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
+import { codexNetworkDefaultArg, readCodexGuidanceIfNeeded, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
+import type { CodexGuidanceObservation } from "../domain/codex-guidance-budget.js";
 
 const CODEX_TYPES = new Set(["codex_id", "codex_last"]);
 const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
@@ -49,6 +50,9 @@ interface CodexResumeOptions {
   upgradeCorePlugin?: (tmuxSessionName: string, codexHome?: string) => Promise<void>;
   /** Process rows for the idle-shell check; defaults to the OS listing. */
   listProcesses?: NativeProcessLister;
+  /** The launch override that leaves the person's conversation plugin out of the resumed seat, for the Codex home it
+   *  resumes in (`CodexRuntimeAdapter.conversationPluginOff`). Absent: none is added. */
+  conversationPluginOff?: (codexHome: string | undefined, seat: { cwd: string; profile?: string }) => Promise<{ arg: string; notes: string[] }>;
 }
 
 export class CodexResumeAdapter {
@@ -89,6 +93,7 @@ export class CodexResumeAdapter {
     codexPermissions?: CodexMemberPermissions,
     beforeNativeDispatch?: () => boolean,
     launchWrapper?: readonly string[],
+    codexGuidance?: CodexGuidanceObservation,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
       return { ok: false, code: "no_resume", message: "Codex resume not available" };
@@ -106,7 +111,7 @@ export class CodexResumeAdapter {
     if (filesystem) {
       try {
         const verified = await (this.options.verifyFilesystemPolicy ?? verifyCodexFilesystemPolicy)({ permissions: filesystem, cwd, codexHome, launchPath: this.options.launchPath, launchWrapper,
-          codexConfigProfile: codexConfigProfile?.trim() || undefined });
+          codexConfigProfile: codexConfigProfile?.trim() || undefined, ...(codexGuidance ? { guidance: codexGuidance } : {}) });
         if (!verified.ok) return { ok: false, code: "resume_failed", message: verified.error };
         if (!verified.verified) policyWarning = codexPolicyWarning(verified.reason);
       } catch { policyWarning = codexPolicyWarning("Native Codex configuration reader failed"); }
@@ -140,13 +145,19 @@ export class CodexResumeAdapter {
     const profileArg = codexConfigProfile ? ` -p ${shellQuote(codexConfigProfile)}` : "";
     const choice = permissions ? codexMemberLaunch(permissions) : undefined;
     const posture = choice ? profileArg + choice.args : codexPostureArg(profileArg, process.env, resolvedPosture);
+    const unverifiedGuidance = wrapped ? "the launch wrapper can change the effective configuration"
+      : profileArg && (choice || posture === profileArg) ? `the launch selects Codex profile ${codexConfigProfile}`
+      : undefined;
+    if (codexGuidance && unverifiedGuidance) codexGuidance.configuration = { reason: unverifiedGuidance };
     const appliedLaunch = choice ? choice.observation : observeCodexSandbox(posture);
     if (policyWarning) appliedLaunch.reason = policyWarning;
+    const conversationPlugin = await this.options.conversationPluginOff?.(codexHome, { cwd, ...(codexConfigProfile ? { profile: codexConfigProfile } : {}) }) ?? { arg: "", notes: [] };
     const postureArg = posture + operationalLaunchArg("codex", choice ? { nonInterruptive }
-      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture });
+      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture }) + conversationPlugin.arg;
     const readNetworkDefault = this.options.readNetworkDefault;
-    const networkArg = choice ? "" : await codexNetworkDefaultArg(seatCodexHome && readNetworkDefault ? ((dir: string) => readNetworkDefault(dir, seatCodexHome)) : readNetworkDefault,
-      appliedLaunch, cwd, tmuxSessionName);
+    const networkArg = choice ? "" : await codexNetworkDefaultArg(readNetworkDefault,
+      appliedLaunch, cwd, tmuxSessionName, unverifiedGuidance ? undefined : codexGuidance, seatCodexHome);
+    await readCodexGuidanceIfNeeded(codexGuidance, { cwd, codexHome, launchPath: this.options.launchPath });
     const workspaceArg = !choice && teamPermissionDefault && !codexConfigProfile?.trim()
       && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write"
       ? codexTeamWorkspaceArg(this.options.prepareTeamWorkspace, tmuxSessionName) : "";
@@ -184,7 +195,10 @@ export class CodexResumeAdapter {
 
     const result = await this.verifyResume(tmuxSessionName);
     const launchFacts = daemonSupport ? { ...appliedLaunch, daemonOptOut: daemonSupport.kind === "supported" } : appliedLaunch;
-    return result.ok ? { ...result, appliedLaunch: launchFacts, ...(policyWarning ? { warnings: [policyWarning] } : {}) } : result;
+    const notes = [...(policyWarning ? [policyWarning] : []), ...conversationPlugin.notes];
+    if (result.ok) return { ...result, appliedLaunch: launchFacts, ...(notes.length ? { warnings: notes } : {}) };
+    // A resume that didn't complete (such as one held at the hook review an older Codex can't skip) keeps the launch's notes.
+    return notes.length ? { ...result, warnings: [...(result.warnings ?? []), ...notes] } : result;
   }
 
   // Mirrors ClaudeResumeAdapter.verifyResume: poll the pane, run the native

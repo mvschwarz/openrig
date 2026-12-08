@@ -18,6 +18,7 @@
 
 import nodePath from "node:path";
 import { shellQuote } from "./shell-quote.js";
+import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS, parseSeatEnvKeys } from "../domain/seat-env.js";
 /** Run-local managed channel input, shared wire only; native execution remains in each runner. */
 export interface PiManagedRequest {
   version: 1; runId: string; requestId: string; sequence: number; kind: "input" | "wake" | "cancel";
@@ -208,8 +209,16 @@ export const OMP_PROVIDER_EXTRA_ENV_VARS: Record<string, readonly string[]> = {
 
 // Baseline process needs. No host credential families or shell customization.
 // SSH_AUTH_SOCK lets Pi's shell tools run git over SSH (#1159): the path isn't key material, but the socket lets the
-// agent use the keys loaded in ssh-agent.
-export const PI_ENV_BASELINE_VARS = ["PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "TERM", "LANG", "LC_ALL", "SHELL", "TMPDIR"] as const;
+// agent use the keys loaded in ssh-agent. Proxy and CA variables let agents behind private CAs or proxies reach their
+// providers and tools.
+export const PI_ENV_BASELINE_VARS = [
+  "PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "TERM", "LANG", "LC_ALL", "SHELL", "TMPDIR",
+  ...SEAT_PROXY_CA_ENV_VARS,
+] as const;
+
+const PI_FIXED_ENV_KEYS: ReadonlySet<string> = new Set([
+  "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR",
+]);
 
 // NodeLauncher supplies identity and instance routing on both fresh and resumed
 // seats. Pi's shell tools inherit this child env: dropping these values makes
@@ -231,7 +240,8 @@ export function providerFromModel(model: string | undefined): string | null {
 }
 
 /** Build the deny-by-default env for the pi child process (BR-3). `source` is
- *  the runner's own env; only allowlisted names cross the boundary. */
+ *  the runner's own env; only allowlisted names and seat-declared `env:` names
+ *  listed in OPENRIG_SEAT_ENV_KEYS cross the boundary. */
 export function buildPiChildEnv(
   source: Record<string, string | undefined>,
   opts: { agentDir: string; sessionsDir: string; model?: string; runtime?: RunnerRuntime | string; sessionName?: string; nodeId?: string; openrigHome?: string; openrigUrl?: string; platform?: NodeJS.Platform },
@@ -240,6 +250,11 @@ export function buildPiChildEnv(
   const platform = opts.platform ?? process.platform;
   for (const name of [...PI_ENV_BASELINE_VARS, ...PI_ENV_OPENRIG_VARS]) {
     const value = readPlatformEnv(source, name, platform);
+    if (value !== undefined) env[name] = value;
+  }
+  for (const name of parseSeatEnvKeys(source[SEAT_ENV_KEYS_VAR])) {
+    if (PI_FIXED_ENV_KEYS.has(name) || (opts.runtime === "omp" && name === "HOME")) continue;
+    const value = source[name];
     if (value !== undefined) env[name] = value;
   }
   env.PI_CODING_AGENT_DIR = opts.agentDir;

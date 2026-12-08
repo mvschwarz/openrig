@@ -54,6 +54,10 @@ export interface HttpHostEntry {
   /** A private file of extra request headers for this host only (`Name: value` lines, such as an access gateway's
    *  service token), read at call time and sent on every request to `url`, never to another origin. */
   headers_file?: string;
+  /** Not a hosts.yaml field: a reverse host projected as http (registryVia) names the only headers its channel carries from
+   *  headers_file, so another name in that file is left out with a warning when read, rather than dropped on the way unsaid
+   *  (readHostHeaders). */
+  headers_carried?: readonly string[];
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
   notes?: string;
@@ -83,6 +87,8 @@ export interface ReverseHostEntry {
   transport: "reverse";
   bearer_env?: string;
   bearer_file?: string;
+  /** Extra request headers for what this home sends it over the channel (a door's Openrig-Door-Pass), read per request. */
+  headers_file?: string;
   notes?: string;
 }
 
@@ -247,7 +253,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
 
     if (isReverse) {
       // Never called, so no address; exactly one bearer, the pairing token it presents when it dials in.
-      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"] as const) {
+      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
         if (entry[key] !== undefined) {
           return { ok: false, error: `${prefix}.${key}: a reverse host dials this daemon and is never called, so it takes no ${key}` };
         }
@@ -261,11 +267,18 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (typeof value !== "string" || value.trim() === "") {
         return { ok: false, error: `${prefix}.${bearerEnv !== undefined ? "bearer_env" : "bearer_file"}: must be a non-empty string` };
       }
+      // Extra headers for the requests this home sends it over its channel (a door in front of that machine's daemon, which admits a
+      // request carrying its Openrig-Door-Pass): the file is read per request, as for an http host; never an address.
+      const reverseHeadersFile = entry["headers_file"];
+      if (reverseHeadersFile !== undefined && (typeof reverseHeadersFile !== "string" || reverseHeadersFile.trim() === "")) {
+        return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
+      }
       reverseHosts.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
         transport: "reverse",
         ...(bearerEnv !== undefined ? { bearer_env: bearerEnv as string } : { bearer_file: bearerFile as string }),
+        ...(reverseHeadersFile !== undefined ? { headers_file: reverseHeadersFile as string } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
       continue;

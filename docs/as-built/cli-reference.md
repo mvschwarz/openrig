@@ -724,7 +724,7 @@ herdr-app views (`--provider herdr-app`, plain `rig terminal open <view>` inside
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig watchdog` | — | — |
-| `rig watchdog register` | — | `--spec <path>`<br>`--policy <policy>` **required**<br>`--target-session <session>` **required**<br>`--interval-seconds <n>` **required**<br>`--registered-by <session>` **required**<br>`--threshold-bytes <n>`<br>`--threshold-mb <n>`<br>`--threshold-tokens <n>`<br>`--threshold-percent <n>`<br>`--watched-file <path>`<br>`--requires-job <jobId>`<br>`--message <text>`<br>`--active-wake-interval-seconds <n>`<br>`--scan-interval-seconds <n>`<br>`--json` |
+| `rig watchdog register` | — | `--spec <path>`<br>`--policy <policy>` **required**<br>`--target-session <session>` **required**<br>`--interval-seconds <n>` **required**<br>`--registered-by <session>` **required**<br>`--threshold-bytes <n>`<br>`--threshold-mb <n>`<br>`--threshold-tokens <n>`<br>`--threshold-percent <n>`<br>`--threshold-compactions <n>`<br>`--threshold-floor-tokens <n>`<br>`--watched-file <path>`<br>`--requires-job <jobId>`<br>`--message <text>`<br>`--active-wake-interval-seconds <n>`<br>`--scan-interval-seconds <n>`<br>`--json` |
 | `rig watchdog list` | — | `-a, --all`<br>`--full`<br>`--limit <n>`<br>`--json` |
 | `rig watchdog show <jobId>` | — | `--json` |
 | `rig watchdog status <jobId>` | — | `--json` |
@@ -1270,6 +1270,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat set-startup-text <seat>` | — | `--inspect`<br>`--clear-override`<br>`--override-index <index>`<br>`--layer <layer>` (`rig`, `pod`, `member`, `context`)<br>`--recipe-index <index>`<br>`--context-index <index>`<br>`--text-file <path>`<br>`--expected-revision <revision>`<br>`--json` |
 | `rig seat launch <seat>` | — | `--fresh` **required**<br>`--reason <text>`<br>`--plan`<br>`--stop`<br>`--recap`<br>`--operator <address>`<br>`--json` |
 | `rig seat restart <seat>` | — | `--keep-conversation` **required**<br>`--reason <text>`<br>`--plan`<br>`--verify`<br>`--restart-anyway`<br>`--expect-account <text>`<br>`--operator <address>`<br>`--host <id>`<br>`--json` |
+| `rig seat restart` (fleet: no seat) | — | `--keep-conversation` **required**, except with `--follow` or `--cancel`<br>`--rig <rig>` (repeatable) or `--all-rigs`<br>`--runtime claude-code`<br>`--wait-for-idle <seconds>`<br>`--plan` (the default: shows the plan, changes nothing; it reads one seat at a time, about 0.6 s per Claude seat with a native Claude install, and the CLI waits up to 300 s for it)<br>`--apply <digest>` with `--reason <text>`<br>`--detach` (with `--apply`)<br>`--follow <handle>`<br>`--cancel <handle>`<br>`--operator <address>`<br>`--json` |
 | `rig seat continue <seat>` | — | `--json` |
 | `rig seat stop <seat>` | — | `--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat clean <seat>` | — | `--reason <text>` **required**<br>`--operator <address>`<br>`--json` |

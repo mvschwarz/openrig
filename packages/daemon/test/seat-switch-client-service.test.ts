@@ -97,7 +97,7 @@ describe("SeatSwitchClientService", () => {
     const calls: string[] = [];
     const actual = new TmuxAdapter(async (cmd) => {
       calls.push(cmd);
-      if (cmd.includes("'=dev-impl@seat-rig'")) throw new Error("can't find session: dev-impl@seat-rig");
+      if (cmd.includes("'=dev-impl@seat-rig:'")) throw new Error("can't find session: dev-impl@seat-rig");
       return "1|sibling-window|1|1\n";
     });
     probes.listWindows.mockImplementation((target) => actual.listWindows(target));

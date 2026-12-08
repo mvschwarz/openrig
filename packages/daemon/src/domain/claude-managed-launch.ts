@@ -8,7 +8,7 @@ import { readPlatformEnv } from "./platform-env.js";
 import { prepareWindowsJobProcess } from "./windows-job-process.js";
 import { recognizedWindowsClaudeScript, resolveWindowsProviderCommand } from "./windows-provider-command.js";
 import { renderWindowsManagedLaunch } from "../adapters/windows-launch.js";
-import { SEAT_ENV_KEYS_VAR, parseStoredSeatEnv, validateSeatEnvName } from "./seat-env.js";
+import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS, parseStoredSeatEnv, validateSeatEnvName } from "./seat-env.js";
 import { CLAUDE_PLUGIN_DIRS_ENV, SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV, seatCorePluginDir } from "./claude-core-plugin-env.js";
 import { seatSkillPluginDirForNode } from "./seat-skill-storage.js";
 import { shellQuote } from "../adapters/shell-quote.js";
@@ -486,7 +486,7 @@ export class ClaudeManagedLaunch {
     // inside tmux; without it Claude never asks tmux for extended keys, and Shift+Enter reaches it
     // as a plain Enter. TMUX is left out on purpose: a bare `tmux` follows $TMUX ahead of
     // TMUX_TMPDIR, so tools the seat runs (and any daemon it starts) would follow the seat's own tmux server.
-    const terminalKeys = [...PANE_TERMINAL_KEYS, ...PANE_SESSION_KEYS];
+    const terminalKeys = [...PANE_TERMINAL_KEYS, ...PANE_SESSION_KEYS, ...SEAT_PROXY_CA_ENV_VARS];
     const selectedKeys = [...Object.keys(context.env), ...Object.keys(publicEnv), ...Object.keys(identity), ...inherited,
       ...seatKeys, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])];
     const otherwise = (key: string) => selectedKeys.includes(key) ? "" : ` else unset ${key};`;
@@ -518,7 +518,7 @@ export class ClaudeManagedLaunch {
         const boundNames = new Set([...Object.keys(identity), ...Object.keys(publicEnv), "PATHEXT"].map(nativeName));
         const forwardedNames = [...inherited, ...seatKeys.filter(key => !inherited.includes(key))]
           .filter(key => !boundNames.has(nativeName(key)));
-        const terminalNames = [...PANE_TERMINAL_KEYS, "EDITOR", "VISUAL"];
+        const terminalNames = [...PANE_TERMINAL_KEYS, "EDITOR", "VISUAL", ...SEAT_PROXY_CA_ENV_VARS];
         const allowedLaunchEnv = Object.fromEntries(Object.entries(launchEnv).filter(([key]) => !isCredentialKey(key)));
         return renderWindowsManagedLaunch(wrapper[0] ?? context.executable, [...(wrapper.length ? [...wrapper.slice(1), context.executable] : []), ...context.prefix, ...args], cwd, { ...context.env, ...publicEnv, ...identity, ...allowedLaunchEnv }, [...forwardedNames, ...terminalNames, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])], token?.step, terminalNames);
       }

@@ -1,5 +1,6 @@
 import { Command } from "commander";
-import { DaemonClient, DaemonResponseError, DaemonTimeoutError } from "../client.js";
+import { DaemonClient, DaemonResponseError, DaemonTimeoutError, openRigUrlHeaders, openRigUrlRedirectProblem } from "../client.js";
+import { redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { shellQuote } from "../cross-host-executor.js";
@@ -236,12 +237,16 @@ To keep emits passive: rig config set stream.intake off`)
       const deps = getDeps();
       await withClient(deps, async (client) => {
         try {
+          // OPENRIG_URL's entrance (a sign-in door) wants its headers here too; a redirect isn't followed, so they go nowhere else.
+          const door = openRigUrlHeaders(client.baseUrl);
+          const redirect = redirectWithHeaders(door, undefined);
           const res = await (deps.fetchImpl ?? fetch)(`${client.baseUrl}/api/stream/sse`, {
-            headers: { Accept: "text/event-stream" },
+            headers: { ...door, Accept: "text/event-stream" }, ...(redirect ? { redirect } : {}),
           });
           if (!res.ok) {
             void res.body?.cancel().catch(() => {});
-            console.error(`Watch failed (HTTP ${res.status})`);
+            const redirected = openRigUrlRedirectProblem(door, res.status);
+            console.error(redirected ? `Watch failed: ${redirected}` : `Watch failed (HTTP ${res.status})`);
             process.exitCode = res.status >= 500 ? 2 : 1;
             return;
           }

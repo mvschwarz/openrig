@@ -151,7 +151,10 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     trusting (hooks won't run)". The choice is theirs, so don't answer it for them. Untrusted, the hooks don't run, and
     Codex asks again after the plugin changes. They load when a Codex session starts, so they don't run in this
     conversation yet: never say the install made it active here. They wake only the conversation that handed the work
-    over.
+    over. The team's Codex seats don't load this plugin: each OpenRig launch turns `openrig@openrig-app` off for that
+    seat's own process, with nothing written, so this review isn't theirs to answer. That takes Codex 0.151.0 or later,
+    and no managed Codex config turning the plugin on (it outranks launch flags); otherwise a seat may show the same
+    review, "Continue without trusting" keeps that seat working, and the launch says so.
     A Codex whose `codex queue` has no `--resume` (0.162.1, say) gets the team's tasks only at the chat's next turn, and
     the hooks say so once in the chat: then tell the person the team's questions wait until they next write here, and
     offer the upgrade (Codex 0.171.0 starts the turn by itself).

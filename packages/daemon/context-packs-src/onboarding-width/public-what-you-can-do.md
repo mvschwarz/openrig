@@ -662,6 +662,20 @@ you that is still running.
   (`rig ps --filter`) measure the model's full window, so when Claude's auto-compact window is
   smaller they read lower and fire later than in 0.7.29: re-check a percent threshold set earlier.
   There, `rig health`'s context-pressure finding may not reach 95% before Claude compacts on its own.
+  Two more units read what the daemon observed of the watched seat's compactions, not a sample:
+  `--threshold-compactions N` (its current occupant's own compactions since its launch) and
+  `--threshold-floor-tokens N` (the first context reading after its latest own compaction, in absolute
+  tokens; may include restore work). Neither exists unless you register it; each acts once per
+  occupant, banked once its notice is delivered (a failed or held notice is tried again each scan): it sends the notice
+  and, if the spec declares a `continuity_action`, runs that first. It arms again for the next
+  occupant after a handover. The count is a lower bound (a report the daemon can't attribute to the seat is
+  left out and named in the notice, with the event it read up to), and a runtime that doesn't report
+  compactions (Codex) is unknown, never 0, and never fires. Register it from the owner's or orchestrator's
+  seat: a watch the watched seat registered for itself ends at that seat's handover.
+  A seat adopted or attached without a recorded OpenRig launch (never launched or handed over by OpenRig) has no launch to count
+  from: the watch tells it so once per occupant and does not act (an OpenRig launch followed by an adoption counts from that launch).
+  A watch registered after N is already reached fires on its first scan, registering again makes a new watch
+  with no memory of the old one's notice, and `rig watchdog update` changes a watch's message and interval, not its unit or its spec.
 - **`rig watchdog update <jobId>`** (`--interval-seconds`, `--message`, `--spec`) — retune a live
   job in place. It keeps the job id, so a queue row's attachment still holds; don't stop and
   re-register a job to change it. A stopped or finished job is refused, not restarted. Since 0.7.25
@@ -1272,7 +1286,12 @@ not have to tear one down to change it, and you rarely have to start from nothin
   wrapper's choice of Claude, and doesn't install updates. It doesn't choose an account: the relaunch
   uses the seat's current auth reference, which the plan names. `--verify` re-reads
   the replacement and its conversation. See "Restarting a Claude Code seat in place" in the RigSpec
-  reference.
+  reference. With `--rig <rig>` (or `--all-rigs`) and no seat, it plans a rig's Claude Code seats
+  together. Applying the plan's digest restarts them one at a time, idle ones only with
+  `--wait-for-idle`. The plan leaves out the seat running the command, so applying it doesn't
+  restart that seat; restart it on its own with
+  `rig seat restart <seat> --keep-conversation --reason <text>`. See
+  "Restarting a rig's Claude Code seats in place".
 - **`rig add`** / **`rig expand`** — graft one more member, or a whole new pod, onto a rig that is
   already running. `rig add`, `rig grow` and `rig remove` take the rig's name or ID; a name two active rigs share is refused
   with `rig_ambiguous` and the candidates. `rig grow --new-pod` and `rig expand` are one ingress; choose by input shape.

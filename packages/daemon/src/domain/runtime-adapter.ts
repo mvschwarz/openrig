@@ -24,6 +24,8 @@ export interface NodeBinding extends Binding {
   /** Claude-only, session-scoped Advisor model. */
   advisor?: string;
   codexConfigProfile?: string;
+  /** Shared by all guidance writes and configuration reads belonging to this launch. */
+  codexGuidance?: import("./codex-guidance-budget.js").CodexGuidanceObservation;
   /** #875: the file this launch merges its managed guidance blocks into, chosen once at a fresh launch
    *  (`guidanceFileFor`) or carried from a restore's saved startup context. Null means the rule's file in `cwd`;
    *  undefined means not chosen yet. */
@@ -167,6 +169,9 @@ export type HarnessLaunchResult = {
     resumeProvenance?: "launcher" | "passed";
     /** Launch notes for the person, such as a community harness whose launch identity is unavailable. */
     warnings?: string[];
+    /** A community launch whose launcher hadn't written its result within the launch wait: that attempt's result file,
+     *  kept with the session so a later refresh can read a late record (#4551). */
+    launchResultFile?: string;
     launchedProcess?: import("./native-process-lineage.js").ClaudeLaunchedProcess;
     /** Claude: the executable the launch ran (a managed launch's frozen one, or a classic continuation's verified launch
      *  path) and whether it is a #! script (#2341), which a later proof of that launch needs as readiness has it (the
@@ -184,6 +189,8 @@ export type HarnessLaunchResult = {
   // conversation doesn't exist; other `retry_fresh` failures (such as a pane back at its shell)
   // leave it unset.
   | { ok: false; error: string; recovery?: HarnessLaunchRecovery; evidence?: string; missingConversation?: true;
+    /** The settings sent to a launch retained for attention; absent if native dispatch did not happen. */
+    appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation;
     /** With `recovery: "attention_required"`: the launch notes of the launch kept for attention, which still runs. */
     warnings?: string[];
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
@@ -287,6 +294,9 @@ export interface RuntimeAdapter {
   /** `resuming`: a resume, fork or startup continuation. `resumingConversation`: of those, a resume of the seat's own
    *  conversation (a restore or `rig up --existing`), which launches and can carry guidance as a fresh launch does. */
   guidanceFileFor?(binding: NodeBinding, opts?: { resuming?: boolean; resumingConversation?: boolean }): GuidanceChoice | Promise<GuidanceChoice>;
+
+  /** Compare the last complete guidance file this batch wrote against the runtime's effective byte limit.
+   * Undefined bytes means nothing was written; an unavailable limit can be reported without failing the write. */
 
   /** #3039: the guidance block ids the last launch in this tmux session sent as developer instructions, once (the record is
    *  cleared when read, and when a later projection carries guidance). Undefined when that launch sent none or the adapter doesn't carry any. */

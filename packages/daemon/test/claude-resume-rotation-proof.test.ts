@@ -1,8 +1,10 @@
 // #1077 — a resumed Claude seat whose session id changes. OpenRig launched the seat with
 // `--resume T1`, Claude continued as T2 and its SessionStart hook recorded T2. The proof accepts T1
 // in argv only when the first current-generation hook after that launch said `source: resume`.
-// Every other hook (a /clear, startup or compaction, no source, a stale generation, and anything
-// after the first) keeps today's refusal.
+// Every other first hook (a /clear, startup or compaction, no source, a stale generation) keeps today's
+// refusal. After the first, a hook from the launched process itself (`/clear`, an in-process `/resume`)
+// re-anchors the rotation at the launch token; one from another process (a child `claude -p`, a
+// replacement) still names nothing.
 
 import { createRequire } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -50,9 +52,11 @@ function seat(opts: { armed?: boolean; launchWrite?: boolean; launchObserved?: t
     "SELECT resume_token, resume_provenance, resume_launch_token, resume_rotated_from FROM sessions WHERE id = ?",
   ).get(session.id) as { resume_token: string; resume_provenance: string; resume_launch_token: string | null; resume_rotated_from: string | null };
   // By default the hook comes from the process OpenRig launched, whose command carried the marker.
-  const hook = (token: string, source: string | null, currentGeneration = true, resumeLaunch: string | null = T1, launchedProcess = true) =>
+  // `launchedProcess`: true for the launched Claude, false for a hook no process binding matched, or the process it came from.
+  const hook = (token: string, source: string | null, currentGeneration = true, resumeLaunch: string | null = T1,
+    launchedProcess: boolean | typeof launchedClaude = true) =>
     registry.recordHookSessionIdentity(session.id, "claude_id", token,
-      { source, currentGeneration, resumeLaunch, launchedProcess: launchedProcess ? launchedClaude : null });
+      { source, currentGeneration, resumeLaunch, launchedProcess: launchedProcess === true ? launchedClaude : launchedProcess || null });
   const rotation = () => claudeResumeRotation(db.prepare(
     `SELECT ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE id = ?`,
   ).get(session.id) as Parameters<typeof claudeResumeRotation>[0]);
@@ -101,17 +105,28 @@ describe("the first hook after OpenRig's --resume launch", () => {
     const s = seat();
     s.hook(T2, source);
     expect(s.row()).toMatchObject({ resume_token: T2, resume_launch_token: null, resume_rotated_from: null });
-    // A resume after that (in-process /resume, a child `claude -p --resume`) has no launch to name.
-    s.hook(T3, "resume");
+    // A resume after that from a child `claude -p --resume` (not the launched process) has no launch to name.
+    s.hook(T3, "resume", true, T1, false);
     expect(s.rotatedFrom()).toBeNull();
   });
 
-  it("a resume that kept the id consumes the launch; a later in-process /resume names nothing", () => {
+  it.each(["clear", "startup", "compact", null])("after source %s, the launched process's own later move names the launch token", (source) => {
+    const s = seat();
+    s.hook(T2, source);
+    s.hook(T3, "clear");
+    expect(s.row()).toMatchObject({ resume_token: T3, resume_rotated_from: T1 });
+    expect(s.rotation()).toEqual({ token: T1, process: launchedClaude });
+  });
+
+  it("a resume that kept the id consumes the launch; a child's later resume names nothing, the launched process's /clear names it", () => {
     const s = seat();
     s.hook(T1, "resume");
     expect(s.row()).toMatchObject({ resume_token: T1, resume_launch_token: null, resume_rotated_from: null });
-    s.hook(T2, "resume");
+    s.hook(T2, "resume", true, T1, false);
     expect(s.rotatedFrom()).toBeNull();
+    s.hook(T3, "clear");
+    expect(s.row()).toMatchObject({ resume_token: T3, resume_rotated_from: T1 });
+    expect(s.rotatedFrom()).toBe(T1);
   });
 
   it.each([
@@ -121,7 +136,8 @@ describe("the first hook after OpenRig's --resume launch", () => {
     const s = seat();
     s.hook(T2, "resume", true, marker);
     expect(s.row()).toMatchObject({ resume_token: T2, resume_launch_token: null, resume_rotated_from: null });
-    s.hook(T3, "resume");
+    // That Claude's own later resume: no process binding matches the launch's record.
+    s.hook(T3, "resume", true, T1, false);
     expect(s.rotatedFrom()).toBeNull();
   });
 
@@ -166,13 +182,29 @@ describe("after a recorded rotation", () => {
 
   it.each([
     ["an in-process /resume", "resume"],
-    ["a child claude -p --resume sharing the seat's environment", "resume"],
     ["a /clear", "clear"],
-  ] as const)("%s drops it and names nothing new", (_label, source) => {
+  ] as const)("%s in the launched process keeps naming the launch token", (_label, source) => {
     const s = rotated();
     s.hook(T3, source);
+    expect(s.row()).toMatchObject({ resume_token: T3, resume_rotated_from: T1 });
+    expect(s.rotation()).toEqual({ token: T1, process: launchedClaude });
+  });
+
+  it.each([
+    ["a child claude -p --resume sharing the seat's environment", false],
+    ["a replacement with another pid", { pid: 4243, startedAt: launchedClaude.startedAt }],
+    ["a replacement reusing the pid, started later", { pid: launchedClaude.pid, startedAt: "Fri Oct  9 02:00:00 2026" }],
+  ] as const)("%s drops it and names nothing new", (_label, process) => {
+    const s = rotated();
+    s.hook(T3, "resume", true, T1, process);
     expect(s.row()).toMatchObject({ resume_token: T3, resume_rotated_from: null });
     expect(s.rotatedFrom()).toBeNull();
+  });
+
+  it("an earlier generation's hook drops it and names nothing new", () => {
+    const s = rotated();
+    s.hook(T3, "clear", false);
+    expect(s.row()).toMatchObject({ resume_token: T3, resume_rotated_from: null });
   });
 
   it("a later hook for the same id (a compaction) keeps it", () => {
@@ -195,6 +227,52 @@ describe("after a recorded rotation", () => {
     s.registry.recordResumeAttempt(s.session.id, "claude_id", T1);
     expect(s.rotatedFrom()).toBe(T1);
   });
+});
+
+describe("a fresh launch's recorded conversation (--session-id)", () => {
+  const fresh = () => {
+    const s = seat({ armed: false, launchWrite: false });
+    s.registry.recordResumeLaunch(s.session.id, null);
+    s.registry.updateResumeToken(s.session.id, "claude_id", T1, "scrape");
+    s.registry.recordFreshLaunchConversation(s.session.id, T1, launchedClaude);
+    return s;
+  };
+
+  it("the launched process's /clear names the launch's own conversation", () => {
+    const s = fresh();
+    s.hook(T1, "startup");
+    expect(s.rotatedFrom()).toBeNull();
+    s.hook(T2, "clear");
+    expect(s.row()).toMatchObject({ resume_token: T2, resume_rotated_from: T1 });
+    expect(s.rotation()).toEqual({ token: T1, process: launchedClaude });
+  });
+
+  it("is never written over another launch's record: a row armed for a resume launch, or a record naming another process", () => {
+    const armed = seat();
+    armed.registry.recordFreshLaunchConversation(armed.session.id, T2, { pid: 9, startedAt: "x" });
+    expect(armed.db.prepare("SELECT resume_launch_process FROM sessions WHERE id = ?").get(armed.session.id))
+      .toEqual({ resume_launch_process: JSON.stringify({ token: T1, pid: launchedClaude.pid, startedAt: launchedClaude.startedAt }) });
+    const other = fresh();
+    other.registry.recordFreshLaunchConversation(other.session.id, T2, { pid: 9, startedAt: "x" });
+    expect(JSON.parse((other.db.prepare("SELECT resume_launch_process FROM sessions WHERE id = ?").get(other.session.id) as
+      { resume_launch_process: string }).resume_launch_process)).toEqual({ token: T1, ...launchedClaude });
+  });
+
+  // A launch fence (#3766) holds the record back only while it applies to the seat's current occupant. A fence an earlier
+  // occupant left (a handover has since registered another) doesn't apply, so the fresh launch's conversation is recorded.
+  it.each(["no fence", "an earlier occupant's fence", "an active fence with no process published", "an active fence that published this process"] as const)(
+    "with %s, the fresh launch's conversation is recorded unless an active fence holds it back", (mode) => {
+      const s = seat({ armed: false, launchWrite: false });
+      if (mode !== "no fence") s.registry.enterLaunchFence(s.node.id, s.generation);
+      if (mode === "an earlier occupant's fence") {
+        s.registry.mintOccupantTenure(s.node.id, "handover", "new-native");
+        expect(s.registry.launchFence(s.node.id)).toBeNull();
+      }
+      s.registry.recordResumeLaunch(s.session.id, null);
+      if (mode === "an active fence that published this process") s.registry.recordFreshLaunchProcess(s.session.id, launchedClaude);
+      s.registry.recordFreshLaunchConversation(s.session.id, T1, launchedClaude);
+      expect(s.registry.launchedConversation(s.session.id)).toBe(mode === "an active fence with no process published" ? null : T1);
+    });
 });
 
 describe("the relay forwards the evidence", () => {

@@ -4,6 +4,7 @@ import { resolveWindowsCommand } from "../domain/windows-command.js";
 
 import nodePath from "node:path";
 import { shellQuote } from "./shell-quote.js";
+import { SEAT_PROXY_CA_ENV_VARS, validateSeatEnvName } from "../domain/seat-env.js";
 import {
   EFFORT_SHAPE, OMP_PROVIDER_ENV_VARS, OMP_PROVIDER_EXTRA_ENV_VARS, piSeatPaths, providerFromModel,
   buildPendingRunnerState, parsePiRunnerState, type PiRunnerState,
@@ -88,11 +89,17 @@ export const OMP_LAUNCH_CONFIG = [
 
 /** What a terminal UI and its shell tools need. HOME is not here: the seat gets its own. SSH_AUTH_SOCK lets the
  *  agent's shell tools run git over SSH; the path isn't key material, but the socket lets the agent use the keys
- *  loaded in ssh-agent. TMUX and TMUX_PANE let OMP's terminal handling know it is drawing inside tmux. */
+ *  loaded in ssh-agent. TMUX and TMUX_PANE let OMP's terminal handling know it is drawing inside tmux. Proxy and CA
+ *  variables let OMP and its shell tools work behind private CAs or proxies. */
 export const OMP_ENV_BASELINE_VARS = [
   "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "SSH_AUTH_SOCK",
   "TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMUX", "TMUX_PANE",
+  ...SEAT_PROXY_CA_ENV_VARS,
 ] as const;
+
+const OMP_FIXED_ENV_KEYS: ReadonlySet<string> = new Set([
+  "HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "OMP_SKIP_SETUP",
+]);
 
 /** The seat's identity and its daemon's address, so `rig` commands the agent runs resolve as this seat on this
  *  instance. OPENRIG_ACTIVITY_HOOK_TOKEN is deliberately absent: it speaks for every seat, OMP hands its whole
@@ -108,17 +115,24 @@ export const OMP_ENV_OPENRIG_VARS = [
   "OPENRIG_REFOCUS_WORK_NODE", "OPENRIG_REFOCUS_WORK_PACKET",
 ] as const;
 
-/** The names forwarded from the pane's environment: the baseline, the seat's identity, and the credential of the
- *  model's declared provider (with its endpoint, for a provider whose key belongs to one). Nothing else crosses. */
-export function ompForwardedEnvNames(model: string | undefined): string[] {
+/** The names forwarded from the pane's environment: the baseline, the seat's identity, the credential of the model's
+ *  declared provider (with its endpoint, for a provider whose key belongs to one), and any non-reserved names declared
+ *  in the seat's `env:` or one-off `--env` overrides. Nothing else crosses. */
+export function ompForwardedEnvNames(model: string | undefined, seatEnvKeys?: readonly string[]): string[] {
   const provider = providerFromModel(model);
   const key = provider && Object.hasOwn(OMP_PROVIDER_ENV_VARS, provider) ? OMP_PROVIDER_ENV_VARS[provider] : undefined;
-  return [
+  const names = new Set<string>([
     ...OMP_ENV_BASELINE_VARS,
     ...OMP_ENV_OPENRIG_VARS,
     ...(key ? [key] : []),
     ...(provider && Object.hasOwn(OMP_PROVIDER_EXTRA_ENV_VARS, provider) ? OMP_PROVIDER_EXTRA_ENV_VARS[provider]! : []),
-  ];
+  ]);
+  for (const extra of seatEnvKeys ?? []) {
+    if (extra !== "TMUX" && extra !== "TMUX_PANE" && !OMP_FIXED_ENV_KEYS.has(extra) && validateSeatEnvName(extra) === null) {
+      names.add(extra);
+    }
+  }
+  return [...names];
 }
 
 // ── Command construction ─────────────────────────────────────────────────────
@@ -150,6 +164,9 @@ export interface OmpLaunchOpts {
   /** The interpreter a selected plugin's hook scripts run with (OPENRIG_NODE), so they never depend on `node` being on
    *  the seat's PATH. */
   nodeExecutable?: string;
+  /** Additional non-reserved env variable names declared for this seat (`rig.yaml` `env:` / `rig up --env`),
+   *  forwarded by name from the pane shell. */
+  seatEnvKeys?: readonly string[];
 }
 
 /** The `--thinking` value a launch sends: only one of set-effort's shape, so it can never read as another flag. */
@@ -226,7 +243,7 @@ export function buildOmpFixedEnv(opts: OmpLaunchOpts): Record<string, string> {
  * launch environment put in front of it (the seat's identity and the paired `rig` on PATH).
  */
 export function buildOmpLaunchCommand(opts: OmpLaunchOpts): string {
-  const forwarded = ompForwardedEnvNames(opts.model).map((name) => `\${${name}+"${name}=$${name}"}`).join(" ");
+  const forwarded = ompForwardedEnvNames(opts.model, opts.seatEnvKeys).map((name) => `\${${name}+"${name}=$${name}"}`).join(" ");
   const fixed = Object.entries(buildOmpFixedEnv(opts)).map(([name, value]) => shellQuote(`${name}=${value}`));
   return [
     "/bin/sh", "-c", shellQuote(`exec /usr/bin/env -i ${forwarded} "$@"`), "openrig-omp",
@@ -241,7 +258,7 @@ export function buildWindowsOmpLaunch(opts: OmpLaunchOpts, searchPath: string, p
   seatEnv: Record<string, string>, wrapper: readonly string[] = []): string {
   const program = resolveWindowsCommand([opts.ompCommand], searchPath, pathExt, opts.cwd);
   const [executable, ...args] = [...wrapper, ...program, ...buildOmpArgs(opts)];
-  const forwarded = ompForwardedEnvNames(opts.model);
+  const forwarded = ompForwardedEnvNames(opts.model, opts.seatEnvKeys);
   const identity = Object.fromEntries(Object.entries(seatEnv).filter(([name]) => forwarded.includes(name)));
   const fixed = { ...identity, ...buildOmpFixedEnv(opts), USERPROFILE: opts.paths.seatRoot };
   const inherited = [...forwarded, "SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP"]
