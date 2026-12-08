@@ -669,15 +669,23 @@ export function allowedListProblem(key: "daemon.allowed_hosts" | "daemon.allowed
       let u: URL;
       try { u = new URL(e); } catch { return `Invalid value for ${key}: "${item.trim()}" isn't an origin`; }
       if (u.username || u.password || u.search || u.hash || (u.pathname !== "/" && u.pathname !== "")) return `Invalid value for ${key}: "${item.trim()}" must be an origin alone (no path, query or user)`;
-      // The browser boundary reads the entry as written (scheme://host[:port], an optional trailing slash), not as URL parsing repairs it:
-      // "https:///me.ts.net" would save here and then be dropped there, so refuse it here.
-      if (!/^https?:\/\/[^/?#]+\/?$/.test(e)) return `Invalid value for ${key}: "${item.trim()}" isn't an origin as written (scheme://host[:port], e.g. https://me.ts.net)`;
       if (!bare(u.hostname)) return `Invalid value for ${key}: "${item.trim()}" has no usable host name`;
     } else if (!e.includes("://") && !bare(e)) {
       return `Invalid value for ${key}: "${item.trim()}" isn't a host name or an origin`;
     }
   }
   return null;
+}
+
+/**
+ * What a saved daemon.allowed_origins value holds that the browser boundary will ignore (twin of the CLI store's). The boundary
+ * reads an http(s) entry as written (scheme://host[:port], an optional trailing slash), not as URL parsing repairs it, so an entry
+ * such as "https:///me.ts.net" saves but never matches. Said at save, never refused or rewritten (decision-20261208-0053).
+ */
+export function ignoredOriginEntries(raw: string): string[] {
+  return raw.split(",").map((item) => item.trim())
+    .filter((item) => /^https?:\/\//i.test(item) && !/^https?:\/\/[^/?#]+\/?$/i.test(item))
+    .map((item) => `daemon.allowed_origins entry "${item}" is saved, but the browser origin check ignores it: write an origin as scheme://host[:port], e.g. https://me.ts.net`);
 }
 
 function readEnv(primary: string, legacy?: string): string | undefined {
@@ -1676,6 +1684,7 @@ export class SettingsStore {
     mkdirSync(path.dirname(this.configPath), { recursive: true });
     this.writeConfig(JSON.stringify(fc, null, 2) + "\n");
     this.verifyPersisted(KEY_TO_PATH[key], coerced);
+    if (key === "daemon.allowed_origins") for (const note of ignoredOriginEntries(value)) process.stderr.write(`[openrig-settings] warning: ${note}\n`);
   }
 
   /** OPR.0.4.4.15 — resolve one dynamic feed-host subscription key.

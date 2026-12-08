@@ -20,6 +20,7 @@ import {
   VALID_KEYS,
   parseNamedPairs,
   deriveWorkspaceDefault,
+  ignoredOriginEntries,
 } from "../src/config-store.js";
 import { configCommand } from "../src/commands/config.js";
 import { initWorkspaceCommand, runInitWorkspace } from "../src/commands/config-init-workspace.js";
@@ -1567,8 +1568,13 @@ describe("daemon.allowed_hosts / daemon.allowed_origins (the browser boundary's 
       expect(() => store.set("daemon.allowed_hosts", "me.ts.net:8443")).toThrow(/isn't a host name/);
       store.set("daemon.allowed_origins", "https://me.ts.net");
       expect(store.resolve().daemon.allowedOrigins).toBe("https://me.ts.net");
-      // URL parsing would repair the extra slash; the boundary reads the entry as written and would drop it.
-      expect(() => store.set("daemon.allowed_origins", "https:///me.ts.net")).toThrow(/isn't an origin as written/);
+      // URL parsing would repair the extra slash; the boundary reads the entry as written and ignores it. It saves as written, and
+      // rig config set says the boundary ignores it (ignoredOriginEntries); a well-formed entry has nothing to say.
+      store.set("daemon.allowed_origins", "https:///me.ts.net");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https:///me.ts.net");
+      expect(ignoredOriginEntries("https:///me.ts.net, https://me.ts.net")).toEqual([
+        `daemon.allowed_origins entry "https:///me.ts.net" is saved, but the browser origin check ignores it: write an origin as scheme://host[:port], e.g. https://me.ts.net`]);
+      expect(ignoredOriginEntries("https://me.ts.net/, app://local, bare.example")).toEqual([]);
       store.set("daemon.allowed_origins", "https://me.ts.net/");
       expect(store.resolve().daemon.allowedOrigins).toBe("https://me.ts.net/");
       process.env.OPENRIG_ALLOWED_HOSTS = "env.ts.net";

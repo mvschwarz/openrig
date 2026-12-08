@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { ConfigStore, ENV_MAP, VALID_KEYS, type ResolvedSetting, type ValidKey } from "../config-store.js";
+import { ConfigStore, ENV_MAP, VALID_KEYS, ignoredOriginEntries, type ResolvedSetting, type ValidKey } from "../config-store.js";
 import { initWorkspaceCommand } from "./config-init-workspace.js";
 
 function formatRow(key: string, value: unknown): string {
@@ -281,6 +281,7 @@ Precedence: CLI flag > environment variable > config file > default`)
               ? `${key} file override saved; effective value ${resolved.value} (source: default)`
               : `${key} = ${resolved.value}`);
         }
+        if (key === "daemon.allowed_origins") for (const note of ignoredOriginEntries(value)) console.error(`warning: ${note}`);
         // SWEEP-c: boot-only key + running daemon = stale-until-restart; say so loudly.
         if (isBootOnlyKey(key) && (await probeDaemonRunning())) {
           console.error(resolved.source === "env"
