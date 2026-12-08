@@ -55,10 +55,12 @@ import { getOpenRigHome } from "../openrig-compat.js";
 import { addHostEntry, updateHostEntry, removeHostEntry } from "../domain/hosts/hosts-registry-writer.js";
 import { allRegistryEntries, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
 import { pairedMarkerOf, pairedTokenFileOf, recordPairedToken, removePairedToken } from "../domain/hosts/paired-token.js";
-import { reverseHostUrl, type ReverseChannelHub, type ReverseHostStatus } from "../domain/hosts/reverse-channel.js";
+import { REVERSE_HEADERS_CARRIED, reverseHostUrl, type ReverseChannelHub, type ReverseHostStatus } from "../domain/hosts/reverse-channel.js";
 import { resolveBearer } from "../domain/hosts/remote-daemon-http.js";
 import type { HomeDialer } from "../domain/hosts/home-dialer.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
+import type { RigRepository } from "../domain/rig-repository.js";
+import { thisMachineName } from "../domain/hosts/machine-name.js";
 import { UNATTRIBUTED_ACTOR, type QueueItem, type QueueRepository } from "../domain/queue-repository.js";
 import { askBackRoute } from "../domain/receiver-context.js";
 import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/default-receiver.js";
@@ -140,6 +142,9 @@ interface IssuedPair {
   code: string;
   qitemId: string;
   requester: string;
+  /** What else the requesting side says about itself: its machine's name and platform, the address its people reach it
+   *  at, and who can use it. Its own words, never checked here. */
+  described?: RequesterDescription;
   createdAt: number;
   expiresAt: number;
   /** The person asked. */
@@ -186,6 +191,39 @@ const SECRET_SHAPED_FIELDS = ["bearer_value", "bearer_token", "token", "secret",
 function deriveHostId(url: URL): string {
   const raw = url.hostname.toLowerCase().replace(/[^a-z0-9.-]/g, "-").replace(/\./g, "-");
   return raw.replace(/^-+|-+$/g, "") || "paired-host";
+}
+
+interface RequesterDescription { machine?: string; platform?: string; address?: string; audience?: string }
+
+/** A requester's own words for a surface that shows them: line breaks, and characters that change how the text around
+ *  them displays without showing themselves (DEL, C1 controls, zero-width and byte-order marks, bidirectional overrides
+ *  and isolates), become spaces, here once for every surface; quoting escapes the remaining controls visibly. Empty or
+ *  not text: undefined. */
+function selfDescribed(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim().slice(0, max).replace(/[\r\n\t\u2028\u2029\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, " ").trim();
+  return text || undefined;
+}
+
+/** The description a pair request carries, kept only where given. */
+function requesterDescription(body: { machine?: unknown; platform?: unknown; address?: unknown; audience?: unknown }): RequesterDescription | undefined {
+  const described: RequesterDescription = {};
+  for (const [key, max] of [["machine", 128], ["platform", 32], ["address", 256], ["audience", 200]] as const) {
+    const value = selfDescribed(body[key], max);
+    if (value) described[key] = value;
+  }
+  return Object.keys(described).length ? described : undefined;
+}
+
+/** The ask's line for that description, quoted as the requester's own words. */
+function describedLine(quoted: string, described: RequesterDescription | undefined): string[] {
+  if (!described) return [];
+  const parts = [
+    described.machine ? `machine ${quotedRequester(described.machine)}${described.platform ? ` (${quotedRequester(described.platform)})` : ""}` : described.platform ? `platform ${quotedRequester(described.platform)}` : null,
+    described.address ? `reached at ${quotedRequester(described.address)}` : null,
+    described.audience ? `used by ${quotedRequester(described.audience)}` : null,
+  ].filter((part): part is string => !!part);
+  return [`${quoted} also says: ${parts.join("; ")}. These are the requesting side's own words; nothing here checks them.`];
 }
 
 export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult; reverseHub?: ReverseChannelHub | null; homeDialer?: HomeDialer | null }): Hono {
@@ -286,6 +324,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       body: [
         ...lead,
         `A remote operator (${quoted}) is asking to pair with this host. ${quoted} is how the requesting machine describes itself.`,
+        ...describedLine(quoted, rec.described),
         `Pairing code: ${code} — confirm it matches the code shown on the requesting side.`,
         ...(owner ? [
           `Answer with Approve or Deny, or in your own words. ${owner} reads your answer and acts on it: a clear yes pairs, a clear no denies, and if your answer isn't clear it asks you back.${rec.ownerNote ? ` (${rec.ownerNote}, so ${owner} reads it instead.)` : ""}`,
@@ -440,7 +479,8 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
         message: "this daemon runs without OPENRIG_AUTH_BEARER_TOKEN; pairing has no credential to issue. Set OPENRIG_AUTH_BEARER_TOKEN on the target daemon and retry.",
       }, 409);
     }
-    const body = (await c.req.json<{ requester?: string; human?: string; timeoutMs?: number }>().catch(() => ({}))) as { requester?: string; human?: string; timeoutMs?: number };
+    type PairRequestBody = { requester?: string; human?: string; timeoutMs?: number; machine?: unknown; platform?: unknown; address?: unknown; audience?: unknown };
+    const body = (await c.req.json<PairRequestBody>().catch(() => ({}))) as PairRequestBody;
     const registry = (opts?.humanRegistry ?? loadHumanRegistry)();
     // Nobody registered on this host (never, or no longer): the fix is here, and the requester's CLI prints this.
     const noPerson = { error: "pair_human_required", addresses: [] as string[],
@@ -463,19 +503,15 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
         issued.delete(id);
       }
     }
-    const rawRequester = (typeof body.requester === "string" ? body.requester : "").trim();
-    // Line breaks, and characters that change how the text around them displays without showing themselves (DEL, C1
-    // controls, zero-width and byte-order marks, bidirectional overrides and isolates), become spaces, here once for
-    // every surface that shows the name; quoting escapes the remaining controls visibly.
-    const requester = rawRequester.slice(0, 128)
-      .replace(/[\r\n\t\u2028\u2029\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, " ").trim() || "unknown requester";
+    const requester = selfDescribed(body.requester, 128) ?? "unknown requester";
+    const described = requesterDescription(body);
     const pairId = randomUUID();
     const code = String(randomInt(100000, 1000000));
 
     // Retain the request while its approval item is being created; remove it on failure.
     const ttlMs = pairTtlMs(body.timeoutMs);
     const createdAt = Date.now();
-    const rec: IssuedPair = { code, qitemId: "", requester, createdAt, expiresAt: createdAt + ttlMs, person: humans[0]!.address, ...pairOwner(c) };
+    const rec: IssuedPair = { code, qitemId: "", requester, ...(described ? { described } : {}), createdAt, expiresAt: createdAt + ttlMs, person: humans[0]!.address, ...pairOwner(c) };
     issued.set(pairId, rec);
 
     let qitemId: string;
@@ -520,6 +556,11 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     const requests = [...issued.values()].filter((rec) => now <= rec.expiresAt).map((rec) => ({
       code: rec.code,
       requester: rec.requester,
+      // The requester's own description, never checked here.
+      ...(rec.described?.machine ? { requesterMachine: rec.described.machine } : {}),
+      ...(rec.described?.platform ? { requesterPlatform: rec.described.platform } : {}),
+      ...(rec.described?.address ? { requesterAddress: rec.described.address } : {}),
+      ...(rec.described?.audience ? { requesterAudience: rec.described.audience } : {}),
       createdAt: new Date(rec.createdAt).toISOString(),
       expiresAt: new Date(rec.expiresAt).toISOString(),
       status: ((d) => d === undefined ? "unknown" : d === null ? "pending" : d ? "approved" : "denied")(decidedOf(rec)),
@@ -805,8 +846,8 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     const path = `${url.pathname.slice(at + marker.length)}${url.search}`;
     // A sign-in door in front of that machine's daemon: its pass from the entry's headers_file, read for this request, as the home's
     // read-through sends it (registryVia). readHostHeaders refuses request-owned names (authorization, x-openrig-*), so it never
-    // replaces the pairing token.
-    const extra = readHostHeaders({ id: entry.id, ...(entry.headers_file ? { headers_file: entry.headers_file } : {}) });
+    // replaces the pairing token, and leaves out (with a warning) any name but the pass, which the channel would drop on the way.
+    const extra = readHostHeaders({ id: entry.id, ...(entry.headers_file ? { headers_file: entry.headers_file, headers_carried: REVERSE_HEADERS_CARRIED } : {}) });
     if (!extra.ok) return c.json({ error: "headers", message: extra.detail }, 500);
     const headers: Record<string, string> = { ...extra.headers, ...(bearer.token ? { authorization: `Bearer ${bearer.token}` } : {}) };
     for (const name of ["content-type", "x-openrig-session"]) { const v = c.req.header(name); if (v) headers[name] = v; }
@@ -815,7 +856,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     try {
       // With the door's pass on it, a redirect isn't followed at that machine (the channel keeps this choice), so the pass never goes
       // to another address: the same rule the read-through keeps.
-      const redirect = redirectWithHeaders(extra.headers, undefined);
+      const redirect = redirectWithHeaders(extra.headers, undefined, !!entry.headers_file);
       const r = await hub.fetchVia(undefined)(`${reverseHostUrl(entry.id)}${path}`, { method, headers, signal: c.req.raw.signal,
         ...(redirect !== undefined ? { redirect } : {}), ...(body !== undefined ? { body } : {}) });
       // The headers the machine passed (its answer allowlist): the content type and the queue's page markers, so a --limit read still
@@ -835,7 +876,8 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
   });
 
   router.post("/pair", async (c) => {
-    const body = (await c.req.json<{ url?: string; id?: string; requester?: string; human?: string; headersFile?: string }>().catch(() => ({}))) as { url?: string; id?: string; requester?: string; human?: string; headersFile?: string };
+    type PairBody = { url?: string; id?: string; requester?: string; human?: string; address?: string; audience?: string; headersFile?: string };
+    const body = (await c.req.json<PairBody>().catch(() => ({}))) as PairBody;
     const rawUrl = (body.url ?? "").trim();
     if (!rawUrl) return c.json({ error: "pair_url_required", message: "body.url is required (the target daemon's address)" }, 400);
     let target: URL;
@@ -929,6 +971,15 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
             ? body.requester.trim()
             : `dashboard@${getOpenRigHome()}`,
           ...(body.human ? { human: body.human } : {}),
+          // What the target's person is shown about this side: this machine's name and platform, and the address and
+          // audience the client passes (where its people reach it, and who can use it).
+          ...((machine) => machine ? { machine } : {})(thisMachineName({
+            setting: () => (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("host.name"),
+            rigNames: () => (c.get("rigRepo" as never) as RigRepository | undefined)?.listUnarchivedRigNames() ?? [],
+          })),
+          platform: process.platform,
+          ...(typeof body.address === "string" && body.address.trim() ? { address: body.address.trim() } : {}),
+          ...(typeof body.audience === "string" && body.audience.trim() ? { audience: body.audience.trim() } : {}),
         }),
         signal: AbortSignal.timeout(PAIR_HTTP_TIMEOUT_MS),
       });

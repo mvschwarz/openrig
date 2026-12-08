@@ -775,6 +775,32 @@ export class SessionRegistry {
     return true;
   }
 
+  /** #4551: a late launcher record, written only while the session still has no conversation, so a token recorded meanwhile
+   *  (a hook, say) is kept. */
+  fillLauncherReportedToken(sessionId: string, type: string, token: string): boolean {
+    if (typeof token !== "string" || token.trim().length === 0) return false;
+    return this.db
+      .prepare(
+        "UPDATE sessions SET resume_type = ?, resume_token = ?, resume_provenance = 'launcher', " +
+          "resume_last_verified = NULL, resume_last_probe_status = NULL, " +
+          `${CLEAR_ROTATION_ON_TOKEN_CHANGE} WHERE id = ? AND (resume_token IS NULL OR resume_token = '')`,
+      )
+      .run(type, token, token, token, sessionId).changes > 0;
+  }
+
+  /** #4551: the result file of this session's community launch whose launcher hadn't reported within the launch wait. */
+  recordLaunchResultFile(sessionId: string, file: string): void {
+    if (sessionLaunchResultFileSelect(this.db, "sessions") === "NULL") return;
+    this.db.prepare("UPDATE sessions SET launch_result_file = ? WHERE id = ?").run(file, sessionId);
+  }
+
+  /** The launch result file kept for this session, or null. */
+  getLaunchResultFile(sessionId: string): string | null {
+    if (sessionLaunchResultFileSelect(this.db, "sessions") === "NULL") return null;
+    const row = this.db.prepare("SELECT launch_result_file FROM sessions WHERE id = ?").get(sessionId) as { launch_result_file: string | null } | undefined;
+    return row?.launch_result_file ?? null;
+  }
+
   /** Record a Claude SessionStart hook's session id, with the evidence of how it began (#1077).
    *
    * The write itself follows `updateResumeToken`'s hook rank. The first hook carrying the node's
@@ -1420,6 +1446,18 @@ export function sessionCommunityRunnerSelect(db: Database.Database, alias = "s")
     sessionsHaveCommunityRunner.set(db, has);
   }
   return has ? `${alias}.agent_runner` : "NULL";
+}
+
+const sessionsHaveLaunchResultFile = new WeakMap<Database.Database, boolean>();
+
+/** The SQL that reads a session's kept launch result file (#4551), or NULL on a schema without the column. */
+export function sessionLaunchResultFileSelect(db: Database.Database, alias = "s"): string {
+  let has = sessionsHaveLaunchResultFile.get(db);
+  if (has === undefined) {
+    has = (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>).some(row => row.name === "launch_result_file");
+    sessionsHaveLaunchResultFile.set(db, has);
+  }
+  return has ? `${alias}.launch_result_file` : "NULL";
 }
 
 const sessionsHaveActivityHooks = new WeakMap<Database.Database, boolean>();

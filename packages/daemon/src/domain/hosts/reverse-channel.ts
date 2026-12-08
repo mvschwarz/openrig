@@ -53,6 +53,9 @@ const PASSED_ANSWER_HEADERS = ["content-type", "x-openrig-limit", "x-openrig-tru
 /** The pass a sign-in door in front of a machine's daemon admits : the home sends it from that machine's headers_file,
  *  read per request; the channel carries it by name, untouched, and the machine never mints one. */
 export const DOOR_PASS_HEADER = "openrig-door-pass";
+/** What a reverse host's headers_file may set: the channel carries only the door's pass from it (the other carried names are the
+ *  request's own), so readHostHeaders leaves any other name out and says so in a warning, rather than letting it vanish unsaid. */
+export const REVERSE_HEADERS_CARRIED = ["Openrig-Door-Pass"] as const;
 /** Request headers a machine passes to its own daemon: the home's pairing token among them, as an http host would receive it, and a
  *  door's pass when the home's entry carries one. */
 const PASSED_REQUEST_HEADERS = ["authorization", "content-type", "x-openrig-session", "x-openrig-relay", DOOR_PASS_HEADER];
@@ -350,7 +353,7 @@ export class ReverseChannelHub {
         id: r.id, ...(r.hostId ? { hostId: r.hostId } : {}), transport: "http", url: reverseHostUrl(r.id),
         ...(r.bearer_file ? { bearer_file: r.bearer_file } : {}), ...(r.bearer_env ? { bearer_env: r.bearer_env } : {}),
         // Its extra headers (a door's pass): every remote path reads the file per request and sends them, as for an http host.
-        ...(r.headers_file ? { headers_file: r.headers_file } : {}),
+        ...(r.headers_file ? { headers_file: r.headers_file, headers_carried: REVERSE_HEADERS_CARRIED } : {}),
       }));
       return { ok: true, registry: { ...loaded.registry, hosts: [...loaded.registry.hosts, ...projected] } };
     };

@@ -288,6 +288,13 @@ export function openRigUrlHeaders(baseUrl: string, env: NodeJS.ProcessEnv = proc
   return read.headers;
 }
 
+/** What a carrier outside DaemonClient says about a redirect it didn't follow because it sent those headers: the entrance (a
+ *  sign-in door) answers that way when its pass has expired. Undefined for any other answer, or when no headers went. */
+export function openRigUrlRedirectProblem(headers: Record<string, string>, status: number): string | undefined {
+  return Object.keys(headers).length > 0 && status >= 300 && status < 400
+    ? `${redirectNotFollowed(status)}; the pass in OPENRIG_HEADERS_FILE may need renewal` : undefined;
+}
+
 export class DaemonClient {
   readonly baseUrl: string;
   private fetchImpl: typeof fetch = fetch;
