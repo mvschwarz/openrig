@@ -1727,7 +1727,12 @@ export class SeatLifecycleService {
     if (!pane.ok || pane.pane !== binding.tmuxPane) return { ok: false as const, code: "binding_changed", message: "The managed terminal binding changed; context was not delivered." };
     const adapter = seatAdapter(this.runtimeAdapters, node.runtime, session.community_harness);
     if (!adapter) return { ok: false as const, code: "runtime_adapter_missing", message: "The configured runtime adapter is unavailable." };
-    const ready = await adapter.checkReady({ ...binding, cwd: node.cwd ?? "." });
+    const generation = node.runtime === "claude-code" ? this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid : undefined;
+    const currentBinding = { ...binding, cwd: node.cwd ?? ".", ...(generation ? { launchGeneration: generation } : {}) };
+    const evidence = node.runtime === "claude-code" ? this.sessionRegistry.claudeReadinessOptions(session.id) : undefined;
+    const ready = evidence
+      ? await adapter.checkReady(currentBinding, evidence)
+      : await adapter.checkReady(currentBinding);
     if (!ready.ready) return { ok: false as const, code: "attention_required", message: ready.reason ?? "Resolve the native prerequisite first." };
     const startup = this.readStartupContext(node.id, node.cwd ?? ".");
     if (!startup.ok) return startup.refusal;
@@ -1735,13 +1740,14 @@ export class SeatLifecycleService {
     // Recheck after the asynchronous native observation; startNode immediately
     // records pending before its first await, consuming the retained permission.
     if (this.latestSession(node.id)?.id !== session.id || this.sessionRegistry.getBindingForNode(node.id)?.tmuxPane !== pane.pane
+      || (generation && this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid !== generation)
       || !this.stillPending(node.id, session.id, pending)) return { ok: false as const, code: "continuation_unavailable", message: "Startup changed during the readiness check. Refresh." };
     // #4547: a Claude conversation already loaded the file it was launched with; one pinned there when the rig's
     // setting changed keeps that file and its pin.
     const claudePin = node.runtime === "claude-code" ? readNodeStartupSnapshot(this.db, node.id)?.guidanceFile : undefined;
     const result = await this.startupOrchestrator.startNode({
       rigId: seat.rigId, nodeId: node.id, sessionId: session.id,
-      binding: { ...binding, cwd: node.cwd ?? ".", model: node.model ?? undefined, effort: resolveSeatEffort(node).effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codexConfigProfile ?? undefined,
+      binding: { ...currentBinding, model: node.model ?? undefined, effort: resolveSeatEffort(node).effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codexConfigProfile ?? undefined,
         ...(claudePin ? { guidanceFile: claudePin, claudeManagedBlockFile: nodePath.basename(claudePin) as ClaudeManagedBlockFile } : {}),
         // #875: the launch already carried this seat's guidance as developer instructions; keep that, and write no AGENTS.md.
         ...(pending.mode === "fresh" && pending.guidanceLaunchInstructions ? { guidanceFile: null, guidanceLaunchInstructions: true } : {}) },

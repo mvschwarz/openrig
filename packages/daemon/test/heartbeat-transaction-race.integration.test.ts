@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { heartbeatWorkerWriting } from "./helpers/heartbeat-interleaving.js";
 import { prepareHermeticEnv } from "./helpers/hermetic-env.js";
 import { runRig, spawnScenarioDaemon } from "./helpers/scenario-daemon.js";
 
@@ -24,6 +25,7 @@ it.each(["create", "cleanup"] as const)("keeps rig %s atomic while the lifecycle
   let rigId: string | undefined;
   const cli = (args: string[]) => runRig(args, daemon.readEnv, rigBin, 120_000);
   try {
+    await heartbeatWorkerWriting(control);
     if (mode === "create") writeFileSync(join(control, "armed"), mode);
     const up = await cli(["up", spec, "--yes", "--json"]);
     expect(up.code, JSON.stringify(up)).toBe(0);

@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type {
   RegisterWatchdogJobInput,
@@ -433,21 +433,30 @@ export function recordManagedWidthReceipt(
   return { jobId: job.jobId, receipt };
 }
 
-export function findClaudeTranscriptByToken(projectsRoot: string, token: string): string | null {
-  if (!token.trim() || !existsSync(projectsRoot)) return null;
+/** A caller that reports absence can require a complete search. Existing callers use a best-effort lookup. */
+export function findClaudeTranscriptByToken(projectsRoot: string, token: string, inspection?: "require-complete"): string | null {
+  if (!token.trim()) return null;
   let directories: string[];
   try {
     directories = readdirSync(projectsRoot, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
-  } catch {
+  } catch (error) {
+    if (inspection) throw error;
     return null;
   }
+  let incomplete: unknown;
   for (const directory of directories) {
     const candidate = join(projectsRoot, directory, `${token}.jsonl`);
-    if (existsSync(candidate)) return candidate;
+    try {
+      statSync(candidate);
+      return candidate;
+    } catch (error) {
+      if (inspection && (error as NodeJS.ErrnoException).code !== "ENOENT") incomplete ??= error;
+    }
   }
+  if (incomplete) throw incomplete;
   return null;
 }
 

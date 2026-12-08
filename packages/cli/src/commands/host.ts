@@ -1160,7 +1160,13 @@ The response gives the attempt ID. When OPENRIG_REVERSE_DIAL_URL is configured o
 
 If the home machine requires sign-in (a sign-in door in front of its daemon), add --headers-file <path> with the door's pass, the same file format as a host's headers_file. This daemon reads it for every dial.
 
-Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.`)
+Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.
+
+Replying to the home by queue: linking lets the home reach this machine, not this machine reach the home, and the link doesn't collect rows staged here. The home pulls them only through an ssh entry of its own for this machine with queue_pull, which this machine can't see. Without that, a rig queue create to the home (a seat's reply to a person there) needs this machine to pair with the home:
+  1. If a pull receiver stands for the home here, remove it: rig host remove <alias>. A pull receiver for the home keeps every create staged, even after pairing (and pairing under its alias is refused while it's there).
+  2. rig host pair <the home's address> --id <alias>, adding --headers-file with the file dial-home uses when the home is behind a sign-in door. A person on the home approves it there (or someone at its terminal runs rig host approve <code>). Pairing gives this machine the home's operator token: full access to the home's API, not only replies.
+  3. rig host doctor <alias>, so replies that name the home's host id resolve to this entry.
+Rows staged for the home before you paired stay staged here, and pairing doesn't send them: rig queue staged --state all lists them. Leave them in place, and don't send their work again as new creates: a staged row can still arrive (a pull that listed it can still accept it, and restoring pull delivery lists it again), and a new create would make it twice. A create whose outcome was unknown is retried only with the --id it printed, never as a new create.`)
     .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN)")
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean; headersFile?: string }) => {
