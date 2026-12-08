@@ -460,13 +460,20 @@ export function startupAttentionSummary(data: Record<string, unknown>): string[]
 export function bundleRoutingSummary(data: Record<string, unknown>): string[] {
   const lines: string[] = [];
   for (const [key, label] of ROUTING_LABELS) {
-    const routing = data[key] as { routedCount?: number; records?: Array<{ declaredPath?: string; id?: string; status?: string; detail?: string }> } | undefined;
+    const routing = data[key] as { routedCount?: number; records?: Array<{ declaredPath?: string; id?: string; status?: string; detail?: string; changedFiles?: string[] }> } | undefined;
     if (!routing || typeof routing.routedCount !== "number") continue;
     const rejected = (routing.records ?? []).filter((r) => r.status !== "routed");
     const detail = rejected.length > 0 ? `; not routed: ${rejected.map((r) => `${r.declaredPath ?? r.id ?? "?"} (${r.status ?? "?"})`).join(", ")}` : "";
     lines.push(`${label}: ${routing.routedCount} routed${detail}`);
     // Each entry's own explanation, which can carry the command that resolves it
     for (const r of rejected) if (r.detail) lines.push(`  ${r.declaredPath ?? r.id ?? "?"}: ${r.detail}`);
+    // The files a routed entry's copy wrote, including one rewritten with identical bytes, so an install
+    // that touched an installed plugin or skill says which files moved.
+    for (const r of routing.records ?? []) {
+      if (r.status === "routed" && r.changedFiles && r.changedFiles.length > 0) {
+        lines.push(`  ${r.declaredPath ?? r.id ?? "?"}: wrote ${r.changedFiles.join(", ")}`);
+      }
+    }
   }
   const project = data["projectRegistration"] as { status?: string; projectId?: string; projectRoot?: string; rigName?: string; catalogPath?: string; projectFolderKept?: boolean } | undefined;
   if (project && project.status !== "conflict") {

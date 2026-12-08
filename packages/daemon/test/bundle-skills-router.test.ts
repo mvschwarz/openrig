@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import nodePath from "node:path";
 import realFs from "node:fs";
 import os from "node:os";
@@ -19,6 +19,8 @@ function mockFs(initialFiles: Record<string, string> = {}): SkillsRouterFsOps & 
       written.set(dest, v);
     },
     mkdirp: (p: string) => { mkdirpCalls.push(p); },
+    readFileBuffer: (p: string) => Buffer.from(written.get(p) ?? "", "utf-8"),
+    statMode: () => 0o100644,
   };
 }
 
@@ -186,7 +188,7 @@ describe("routeSkills copies bytes through the real filesystem", () => {
       const target = nodePath.join(root, "target");
       const result = routeSkills(
         { ...makeInput(), bundleRoot, declaredSkills: ["skills/blob/logo.png"], targetSkillsDir: target },
-        { exists: realFs.existsSync, mkdirp: (p) => realFs.mkdirSync(p, { recursive: true }), copyFile: realFs.copyFileSync },
+        { exists: realFs.existsSync, mkdirp: (p) => realFs.mkdirSync(p, { recursive: true }), copyFile: realFs.copyFileSync, readFileBuffer: (p) => realFs.readFileSync(p), statMode: (p) => realFs.statSync(p).mode },
       );
       expect(result.routedCount).toBe(1);
       const installedAt = result.records[0]!.installedAt!;
@@ -194,5 +196,116 @@ describe("routeSkills copies bytes through the real filesystem", () => {
     } finally {
       realFs.rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+// A bundle's skills[] names a destination file in the operator's library. Today's install copies over
+// an installed file of the same name; what it did not say was that it replaced one. Same report as the
+// plugins router: the changed file is named, and a byte-identical copy writes nothing.
+describe("bundle-skills-router — reports which installed skill files an install changed", () => {
+  let root: string;
+  let bundleRoot: string;
+  let skillsDir: string;
+
+  beforeEach(() => {
+    root = realFs.mkdtempSync(nodePath.join(os.tmpdir(), "bundle-skills-changed-"));
+    bundleRoot = nodePath.join(root, "bundle");
+    skillsDir = nodePath.join(root, "packages");
+  });
+
+  afterEach(() => {
+    realFs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function write(base: string, rel: string, content: string): void {
+    const full = nodePath.join(base, rel);
+    realFs.mkdirSync(nodePath.dirname(full), { recursive: true });
+    realFs.writeFileSync(full, content);
+  }
+
+  function realFsOps(record?: { copies: string[] }): SkillsRouterFsOps {
+    return {
+      exists: (p) => realFs.existsSync(p),
+      copyFile: (s, d) => { record?.copies.push(d); realFs.copyFileSync(s, d); },
+      mkdirp: (p) => { realFs.mkdirSync(p, { recursive: true }); },
+      readFileBuffer: (p) => realFs.readFileSync(p),
+      statMode: (p) => realFs.statSync(p).mode,
+    };
+  }
+
+  function route(record?: { copies: string[] }): ReturnType<typeof routeSkills> {
+    return routeSkills(
+      { bundleRoot, declaredSkills: ["packages/or1/SKILL.md"], targetSkillsDir: skillsDir, targetPrefixToStrip: "packages/" },
+      realFsOps(record),
+    );
+  }
+
+  it("replaces an installed skill file and names it", () => {
+    write(bundleRoot, "packages/or1/SKILL.md", "bundle version");
+    write(skillsDir, "or1/SKILL.md", "installed version");
+
+    const result = route();
+
+    expect(result.records[0]!.status).toBe("routed");
+    expect(result.records[0]!.changedFiles).toEqual(["or1/SKILL.md"]);
+    expect(realFs.readFileSync(nodePath.join(skillsDir, "or1/SKILL.md"), "utf-8")).toBe("bundle version");
+  });
+
+  it("does not skip the copy when the installed skill file's permission differs", () => {
+    write(bundleRoot, "packages/or1/tool.sh", "#!/bin/sh\n");
+    write(skillsDir, "or1/tool.sh", "#!/bin/sh\n");
+    const modes = new Map<string, number>([
+      [nodePath.join(bundleRoot, "packages/or1/tool.sh"), 0o100755],
+      [nodePath.join(skillsDir, "or1/tool.sh"), 0o100644],
+    ]);
+
+    const result = routeSkills(
+      { bundleRoot, declaredSkills: ["packages/or1/tool.sh"], targetSkillsDir: skillsDir, targetPrefixToStrip: "packages/" },
+      { ...realFsOps(), statMode: (p) => modes.get(p) ?? 0o100644 },
+    );
+
+    expect(result.records[0]!.status).toBe("routed");
+    expect(realFs.readFileSync(nodePath.join(skillsDir, "or1/tool.sh"), "utf-8")).toBe("#!/bin/sh\n");
+  });
+
+  it("replaces an installed skill file the process cannot read", () => {
+    write(bundleRoot, "packages/or1/SKILL.md", "bundle version");
+    write(skillsDir, "or1/SKILL.md", "installed version");
+    const unreadable = nodePath.join(skillsDir, "or1/SKILL.md");
+    const base = realFsOps();
+    const readGuard: SkillsRouterFsOps = {
+      ...base,
+      readFileBuffer: (p) => {
+        if (p === unreadable) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        return base.readFileBuffer(p);
+      },
+    };
+
+    const result = routeSkills(
+      { bundleRoot, declaredSkills: ["packages/or1/SKILL.md"], targetSkillsDir: skillsDir, targetPrefixToStrip: "packages/" },
+      readGuard,
+    );
+
+    expect(result.records[0]!.status).toBe("routed");
+    expect(realFs.readFileSync(unreadable, "utf-8")).toBe("bundle version");
+  });
+
+  it("writes nothing and says already_installed when the file already matches", () => {
+    write(bundleRoot, "packages/or1/SKILL.md", "same bytes");
+    write(skillsDir, "or1/SKILL.md", "same bytes");
+    const copies: string[] = [];
+
+    expect(route({ copies }).records[0]!.status).toBe("already_installed");
+    expect(copies).toEqual([]);
+  });
+
+  it("copies a skill file the library does not have and names it", () => {
+    write(bundleRoot, "packages/or1/SKILL.md", "new");
+
+    const result = route();
+
+    expect(result.records[0]!.status).toBe("routed");
+    expect(result.records[0]!.changedFiles).toEqual(["or1/SKILL.md"]);
+    expect(realFs.readFileSync(nodePath.join(skillsDir, "or1/SKILL.md"), "utf-8")).toBe("new");
   });
 });

@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import http from "node:http";
 import nodePath from "node:path";
 import { Command } from "commander";
-import { bundleCommand } from "../src/commands/bundle.js";
+import { bundleCommand, bundleRoutingSummary } from "../src/commands/bundle.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
@@ -393,6 +393,24 @@ describe("Bundle CLI", () => {
     expect(logs).toContain("Warning: Bundle skills routing failed: boom");
     expect(logs).toContain("Warning: Startup submission unverified in worker@fixture");
     expect(logs).toContain("Project: openrig (registered) at /ws/projects/openrig; rig openrig-dev is associated with it in /ws/workspace.yaml");
+  });
+
+  it("names the plugin and skill files an install changed", () => {
+    const lines = bundleRoutingSummary({
+      pluginsRouting: {
+        routedCount: 1,
+        rejectedCount: 0,
+        records: [{ id: "or1", status: "routed", changedFiles: ["core.js", "hooks/on.js"] }],
+      },
+      skillsRouting: {
+        routedCount: 0,
+        rejectedCount: 1,
+        records: [{ declaredPath: "packages/or1/SKILL.md", status: "already_installed" }],
+      },
+    });
+    expect(lines).toContain("Plugins: 1 routed");
+    expect(lines).toContain("  or1: wrote core.js, hooks/on.js");
+    expect(lines).toContain("Skills: 0 routed; not routed: packages/or1/SKILL.md (already_installed)");
   });
 
   it("bundle create --preset builds a staged copy and sends the configuration; the author's folder is unchanged", async () => {
