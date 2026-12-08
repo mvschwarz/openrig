@@ -24,6 +24,7 @@ const at = (min: number) => new Date(T0 + min * 60000).toISOString();
 describe("a dependent watch after an adoption (a prerequisite receipt names the launch, not the newest generation)", () => {
   let db: Database.Database, store: AgentActivityStore, repo: WatchdogJobsRepository, nodeId: string;
   let sent: Array<{ targetSession: string; message: string }>, clock: Date, queue: QueueRepository, deliveryStatus: "ok" | "failed" | "retained";
+  let actionCompletes = true;
 
   beforeEach(() => {
     resetCompactionReadCache();
@@ -42,6 +43,7 @@ describe("a dependent watch after an adoption (a prerequisite receipt names the 
     repo = new WatchdogJobsRepository(db);
     sent = [];
     deliveryStatus = "ok";
+    actionCompletes = true;
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     clock = new Date("2026-04-24T13:00:00.000Z");
   });
@@ -60,13 +62,14 @@ describe("a dependent watch after an adoption (a prerequisite receipt names the 
     deliver: async (request) => {
       sent.push(request);
       // What the real delivery does: the action first, then the notification, whose outcome the test chooses.
-      if (request.continuityAction) await createContinuityCutoverBaton(request.continuityAction, queue);
-      return { status: deliveryStatus, continuityActionCompleted: request.continuityAction !== undefined, ...(deliveryStatus === "ok" ? {} : { error: "seat unreachable" }) };
+      if (request.continuityAction && actionCompletes) await createContinuityCutoverBaton(request.continuityAction, queue);
+      return { status: deliveryStatus, continuityActionCompleted: request.continuityAction !== undefined && actionCompletes, ...(deliveryStatus === "ok" ? {} : { error: "seat unreachable" }) };
     },
     resolveTargetGeneration: generationNow,
     resolveCompactionReading: (s) => repo.findCompactionConditionForSession(s),
     now: () => clock,
   });
+  const batons = () => (db.prepare("SELECT qitem_id AS id FROM queue_items ORDER BY qitem_id").all() as Array<{ id: string }>).map((r) => r.id);
   const spec = "policy: context-usage-threshold\ntarget:\n  session: dev-impl@test-rig\n";
   const count = (n: number, requiresJobId: string | null = null) => repo.register({ policy: "context-usage-threshold", specYaml: spec,
     targetSession: "dev-impl@test-rig", intervalSeconds: 60, registeredBySession: "ops@kernel", thresholdCompactions: n, requiresJobId });
@@ -149,6 +152,8 @@ describe("a dependent watch after an adoption (a prerequisite receipt names the 
     const a = count(1);
     expect((await tick(a.jobId)).outcome).toMatchObject({ action: "send" });
     expect(repo.getByIdOrThrow(a.jobId)).toMatchObject({ lastFiredCondition: null, lastFiredGeneration: null, lastFireAt: null });   // nothing succeeded: no receipt, no fire time
+    // The attempt still moves the evaluation time, so the retry waits its interval instead of running every tick.
+    expect(repo.getByIdOrThrow(a.jobId).lastEvaluationAt).toBe(clock.toISOString());
     const b = count(1, a.jobId);
     expect((await tick(b.jobId)).outcome).toMatchObject({ action: "skip", reason: "required_watchdog_receipt_missing" });
     deliveryStatus = "ok";
@@ -190,6 +195,24 @@ describe("a dependent watch after an adoption (a prerequisite receipt names the 
     expect(Date.parse(done.lastFireAt!)).toBeLessThanOrEqual(clock.getTime());
     tenures([["g1", "initial"], ["g2", "adopt"]]);
     const b = count(1, a.jobId);
+    expect((await tick(b.jobId)).outcome).toMatchObject({ action: "send" });
+  });
+
+  it("A's action did NOT complete while its notice would be delivered: no receipt and no fire time, B waits; once the action completes B acts", async () => {
+    actionCompletes = false;
+    deliveryStatus = "ok";
+    report(1, "own", "g1");
+    const a = countWithAction(1);
+    await tick(a.jobId);
+    expect(sent.at(-1)).toMatchObject({ continuityAction: expect.anything() });
+    expect(repo.getByIdOrThrow(a.jobId)).toMatchObject({ lastFiredCondition: null, lastFiredGeneration: null, lastFireAt: null });
+    expect(batons()).toEqual([]);
+    const b = count(1, a.jobId);
+    expect((await tick(b.jobId)).outcome).toMatchObject({ action: "skip", reason: "required_watchdog_receipt_missing" });
+    actionCompletes = true;
+    expect((await tick(a.jobId)).outcome).toMatchObject({ action: "send", conditionReceipt: "compactions:g1" });
+    expect(repo.getByIdOrThrow(a.jobId)).toMatchObject({ lastFiredCondition: "compactions:g1", lastFiredGeneration: "g1" });
+    expect(batons()).toHaveLength(1);
     expect((await tick(b.jobId)).outcome).toMatchObject({ action: "send" });
   });
 });
