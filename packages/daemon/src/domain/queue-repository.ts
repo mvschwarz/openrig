@@ -8620,7 +8620,8 @@ export class QueueRepository {
       if (this.sharedReminderRename(job, qitemId) === null) {
         return { ...base, wake, action: { kind: "skip", reason: `its wake ${job.jobId} also wakes rows that stay here, and naming them in its reminder would change what else the timer reads; move the row with rig queue fallback and park it again there` } };
       }
-      const shared = this.wakeRepo.findBlockedQitemsByWatchdog(job.jobId, true).some((r) => r.qitemId !== qitemId);
+      // A row a queue transfer relinquished isn't this host's work: the timer stays for it only through rows still here.
+      const shared = this.wakeRepo.findBlockedQitemsByWatchdog(job.jobId, true).some((r) => r.qitemId !== qitemId && !this.transferFence(r.qitemId));
       return { ...base, wake, action: { kind: "move", wake: "rearm_one_shot", deadline,
         ...(failed.length > 0 && !shared ? { retireOccurrences: failed.map((o) => o.outbox_id) } : {}),
         specDigest: createHash("sha256").update(job.specYaml).digest("hex").slice(0, 32) } };
@@ -8845,7 +8846,9 @@ export class QueueRepository {
    *  change anything else (renamedReminderSpec), and the row then doesn't move. */
   private sharedReminderRename(job: NonNullable<ReturnType<WatchdogJobsRepository["getById"]>>, movedQitemId: string): string | null | undefined {
     if (job.state !== "active" || reminderMessageOf(job.specYaml) !== defaultParkWakeMessage(movedQitemId)) return undefined;
-    const remaining = this.wakeRepo.findBlockedQitemsByWatchdog(job.jobId, true).map((r) => r.qitemId).filter((id) => id !== movedQitemId);
+    // A row transferred to another host is left out, as the shared reminder's delivery leaves it out.
+    const remaining = this.wakeRepo.findBlockedQitemsByWatchdog(job.jobId, true).map((r) => r.qitemId)
+      .filter((id) => id !== movedQitemId && !this.transferFence(id));
     if (remaining.length === 0) return undefined;
     const message = remaining.length === 1 ? defaultParkWakeMessage(remaining[0]!)
       : `Wake timer fired for parked qitems ${remaining.join(", ")}. Resume each row's recorded continuation and update it.`;

@@ -90,7 +90,9 @@ check, a digest of the facts the move reads. On a first apply, a plan row whose 
 (edited, missing a field, or not from a dry run) is refused with the whole plan before anything is recorded; a retry
 with the move id only compares its plan with the one the move recorded. The check finds a mistake in a plan; it isn't
 a signature. The move's records keep each row's id and facts, and only digests of its blocker, of the move's reason
-and of the plan, so erasing a row leaves no copy of its content there.
+and of the plan, so erasing a row leaves no copy of its content in a record written in this format. A move recorded by
+an earlier public draft of this command can keep annotations its plan or member list carried, and they can remain
+after queue erasure: the upgrade removes only that move's reason. A retry of such a move still compares and reads it.
 
 Limits in this version: watchdog jobs don't move. A pending row's wake, and the wake of the row that lists the moved
 in-progress rows, are staged in the same commit as the move and delivered after it. If the daemon stops between the

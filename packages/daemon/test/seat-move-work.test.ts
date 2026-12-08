@@ -22,6 +22,11 @@ import { seatMoveRequestReasonSchema } from "../src/db/migrations/213_seat_move_
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { withWatchdogReceipts } from "../src/domain/watchdog-delivery-receipts.js";
+import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
+import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
+import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
+import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
+import type { SendResult } from "../src/domain/session-transport.js";
 import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { SeatMoveWorkService, type SeatMovePlan, type SeatResolution } from "../src/domain/seat-move-work.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
@@ -556,6 +561,185 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
       } finally {
         broken.mockRestore();
       }
+    });
+  });
+
+  // The maintainer's round 4 (b16cfa66): the timer left at the source, driven by the real scheduler, policy engine and
+  // delivery receipts on this database, with a test transport.
+  describe("round 4: the shared timer left at the source, with the real scheduler and delivery receipts", () => {
+    let sent: Array<{ session: string; body: string }>;
+    let reachable: boolean;
+    let errors: unknown[];
+    let engine: WatchdogPolicyEngine;
+    let scheduler: WatchdogScheduler;
+    const later = (seconds: number) => vi.setSystemTime(Date.now() + seconds * 1000);
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      sent = []; reachable = true; errors = [];
+      const send = async (session: string, body: string): Promise<SendResult> => {
+        if (!reachable) return { ok: false, sessionName: session, sent: false, inputPhase: "not_reached", reason: "tmux_unavailable", error: "Terminal service not yet listening" };
+        sent.push({ session, body });
+        return { ok: true, sessionName: session, sent: true };
+      };
+      engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: new WatchdogHistoryLog(db), eventBus: new EventBus(db),
+        deliver: makeWatchdogDeliver({ sessionTransport: { send }, outbox: new OutboxHandler(db), now: () => new Date(), retryIntervalSeconds: 300, retryCap: 1,
+          notificationCurrent: (jobId) => !queue.watchdogReminderSuperseded(jobId), resolveSharedParkReminder: (jobId) => queue.resolveSharedParkReminder(jobId) }),
+        resolvePreDeliveryTerminalReason: ({ jobId }) => queue.resolveWatchdogPreDeliveryTerminalReason(jobId),
+        onWakeAttempt: ({ jobId, deliveryStatus, retryAt }: { jobId: string; deliveryStatus: string; retryAt?: string }) => queue.recordWatchdogWakeAttempt(jobId, deliveryStatus, retryAt),
+        // As startup wires it: a pass holds parked-row reminders and sends them at its end.
+        resolveDigestEntry: ({ jobId, message }) => queue.parkReminderDigestEntry(jobId, message) });
+      scheduler = new WatchdogScheduler({ jobsRepo: jobs, policyEngine: engine, onTickError: (e) => errors.push(e) });
+    });
+    afterEach(() => { vi.useRealTimers(); });
+
+    // X is parked with a one-shot; the given number of rows attach to that timer and stay at the source.
+    const shared = async (stays: number) => {
+      const owner = await create(); park(owner, { wakeAfterSeconds: 1800 });
+      const ref = (queue.getParkWakeStatus(owner) as { ref: string }).ref;
+      const attached: string[] = [];
+      for (let i = 0; i < stays; i++) {
+        const id = await create();
+        queue.update({ qitemId: id, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: y", wakeWatchdogId: ref } as never);
+        attached.push(id);
+      }
+      return { owner, ref, attached };
+    };
+    const moved = (result: ReturnType<typeof apply>, owner: string) => {
+      if (!result.ok || result.dryRun) throw new Error("move refused");
+      expect(result.outcomes.find((o) => o.qitemId === owner)).toMatchObject({ outcome: "moved", wake: "one_shot_rearmed" });
+      return result.outcomes.find((o) => o.qitemId === owner)!;
+    };
+    const toSource = () => sent.filter((s) => s.session === SOURCE).map((s) => s.body).join("\n");
+
+    it("case 1: a retry that reaches the cap while nothing can be sent still owes the row that stays its source reminder", async () => {
+      const { owner, ref, attached: [stays] } = await shared(1);
+      moved(apply("move-r4-cap"), owner);
+
+      reachable = false;
+      later(1800); await scheduler.runTickNow();
+      for (let i = 0; i < 3; i++) { later(300); await scheduler.runTickNow(); }
+      // Past the cap (1), with no input sent: the source's timer is still owed to the row that stays.
+      expect(jobs.getById(ref)).toMatchObject({ state: "active" });
+      expect(queue.getParkWakeStatus(stays!)).toMatchObject({ phase: "armed", live: true });
+      expect(sent).toEqual([]);
+
+      reachable = true;
+      later(300); await scheduler.runTickNow();
+      expect(toSource()).toContain(stays);
+      expect(toSource()).not.toContain(owner);
+      expect(queue.getParkWakeStatus(stays!)).toMatchObject({ phase: "fired", deliveryStatus: "ok", live: false });
+      expect(sent.filter((s) => s.session === DEST).map((s) => s.body).join("\n")).toContain(owner);
+      expect(errors).toEqual([]);
+    });
+
+    it("case 1: a timer no park made keeps the ordinary cap for a row attached to it", async () => {
+      const job = jobs.register({ policy: "periodic-reminder", specYaml: "message: Check work\n", targetSession: SOURCE, intervalSeconds: 1800, registeredBySession: "operator@rig-a" });
+      const attached = await create();
+      queue.update({ qitemId: attached, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: y", wakeWatchdogId: job.jobId } as never);
+
+      reachable = false;
+      later(1800); await scheduler.runTickNow();
+      for (let i = 0; i < 3; i++) { later(300); await scheduler.runTickNow(); }
+
+      expect(queue.getParkWakeStatus(attached)).toMatchObject({ phase: "fired", live: false });
+      expect(errors).toEqual([]);
+    });
+
+    it("case 2: a move during a scheduler pass that already selected the source's timer: the source gets the rewritten reminder", async () => {
+      // A job registered first, so the pass reaches the shared timer only after a yield.
+      const first = jobs.register({ policy: "periodic-reminder", specYaml: "message: Check work\n", targetSession: SENDER, intervalSeconds: 1800, registeredBySession: "operator@rig-a" });
+      later(1);
+      const { owner, attached: [stays] } = await shared(1);
+      later(1800);
+      const evaluate = engine.evaluate.bind(engine);
+      let movedDuringPass = false;
+      vi.spyOn(engine, "evaluate").mockImplementation(async (job, at, pass) => {
+        const out = await evaluate(job, at, pass);
+        if (job.jobId === first.jobId && !movedDuringPass) { movedDuringPass = true; moved(apply("move-r4-pass"), owner); }
+        return out;
+      });
+
+      await scheduler.runTickNow();
+
+      expect(movedDuringPass).toBe(true);
+      expect(toSource()).toContain(stays);
+      expect(toSource()).not.toContain(owner);
+      expect(errors).toEqual([]);
+    });
+
+    it("case 2: a move after the pass held the source's reminder and before it is sent: nothing goes from the old spec, and the next pass sends the rewritten one", async () => {
+      const owner = await create(); park(owner, { wakeAfterSeconds: 1800 });
+      const ref = (queue.getParkWakeStatus(owner) as { ref: string }).ref;
+      later(1800);
+      let stays = "";
+      const deliverHeld = engine.deliverHeldReminders.bind(engine);
+      vi.spyOn(engine, "deliverHeldReminders").mockImplementationOnce(async (pass, onError, shouldStop) => {
+        // The pass evaluated X's timer while X was its only row; Y attaches and X moves before the held reminder goes.
+        stays = await create();
+        queue.update({ qitemId: stays, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: y", wakeWatchdogId: ref } as never);
+        moved(apply("move-r4-held"), owner);
+        return deliverHeld(pass, onError, shouldStop);
+      });
+
+      await scheduler.runTickNow();
+
+      expect(toSource()).not.toContain(owner);
+      expect(jobs.getById(ref)).toMatchObject({ state: "active" });
+      expect(queue.getParkWakeStatus(stays)).toMatchObject({ phase: "armed", live: true });
+
+      await scheduler.runTickNow();
+
+      expect(toSource()).toContain(stays);
+      expect(toSource()).not.toContain(owner);
+      expect(queue.getParkWakeStatus(stays)).toMatchObject({ phase: "fired", deliveryStatus: "ok", live: false });
+      expect(errors).toEqual([]);
+    });
+
+    const transfer = (qitemId: string) => {
+      db.exec(`INSERT INTO queue_transfer_ledger (record_id, side, kind, transfer_id, archive_digest, origin_host_id,
+        origin_minted_at, destination_host_id, authorization_digest, mapping_digest, actor, recorded_at)
+        VALUES ('r4-rel', 'origin', 'relinquished', 'transfer', 'digest', 'origin', 'minted', 'target', 'auth', 'map', 'operator', '1')`);
+      db.prepare(`INSERT INTO queue_transfer_relinquished (qitem_id, record_id, archive_digest, destination_host_id, source_state)
+        VALUES (?, 'r4-rel', 'digest', 'target', 'blocked')`).run(qitemId);
+    };
+
+    it("case 3: a row transferred to another host is left out of the source's rewritten reminder", async () => {
+      const { owner, ref, attached: [stays, gone] } = await shared(2);
+      transfer(gone!);
+      moved(apply("move-r4-fenced"), owner);
+      expect(parseWatchdogSpec(jobs.getById(ref)!.specYaml).message).toBe(defaultParkWakeMessage(stays!));
+
+      later(1800); await scheduler.runTickNow();
+
+      expect(toSource()).toContain(stays);
+      expect(toSource()).not.toContain(gone);
+      expect(toSource()).not.toContain(owner);
+      expect(errors).toEqual([]);
+    });
+
+    it("case 3: when only a transferred row is left on the timer, the source's failed wake is retired with the move", async () => {
+      const { owner, ref, attached: [gone] } = await shared(1);
+      const deliver = withWatchdogReceipts(async () => ({ status: "failed", sent: false, inputPhase: "not_reached" }) as never,
+        { outbox: new OutboxHandler(db), retryIntervalSeconds: 300, retryCap: 3 });
+      await deliver({ targetSession: SOURCE, message: "look" }, { policy: "periodic-reminder", jobId: ref, occurrenceId: "occ-r4" } as never);
+      transfer(gone!);
+
+      const outcome = moved(apply("move-r4-fenced-only"), owner);
+
+      expect(outcome.retiredOccurrences).toEqual(["watchdog-occurrence-occ-r4"]);
+      expect(occurrenceState("watchdog-occurrence-occ-r4")).toBe("retired");
+      // Nothing local waits on the timer: the source isn't reminded of the moved row or the transferred one, and the
+      // timer isn't kept owed for the transferred row past the cap.
+      reachable = false;
+      later(1800); await scheduler.runTickNow();
+      for (let i = 0; i < 3; i++) { later(300); await scheduler.runTickNow(); }
+      reachable = true;
+      later(300); await scheduler.runTickNow();
+      expect(toSource()).not.toContain(owner);
+      expect(toSource()).not.toContain(gone);
+      expect(jobs.getById(ref)!.state).not.toBe("active");
+      expect(errors).toEqual([]);
     });
   });
 
