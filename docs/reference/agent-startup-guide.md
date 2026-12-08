@@ -437,9 +437,11 @@ preservation. The result reports what was emitted, not native successor equivale
 **Adopt it promptly.** The saved directory doesn't move the running process, but background work can use it before
 adoption. Saved configuration isn't the live process's directory, and these examples aren't the only consumers. For a
 running Claude seat:
-- **Collector provisioning** merges `.claude/settings.local.json` in the saved directory, under its existing
-  preservation rules. The collector script itself lives at `$OPENRIG_HOME/state/claude-context-collector/context-collector.cjs`.
-  Repointing an owned legacy command removes its regular `.openrig/context-collector.cjs` file and the directory if empty.
+- **Claude context collection** stays with a managed session's launch settings while polling reads the samples it
+  produces. For an adopted session, OpenRig configures the collector in the saved directory's
+  `.claude/settings.local.json` and preserves a custom status line. For a custom wrapper, use
+  `rig claude-context-collector "$OPENRIG_HOME/state/context-usage" "$OPENRIG_HOME/state/provider-usage"`;
+  see the [status line guide](claude-status-line.md#feed-both-commands-the-same-input).
 - **Managed compaction,** manual (`POST /api/compaction/trigger`) or automatic, asks the seat to write its restore map
   under it. That may be outside the seat's current workspace, so a seat without bypass permissions may meet a write
   prompt.
@@ -632,7 +634,8 @@ OpenRig performs best-effort deterministic runtime configuration for managed ses
   `<CLAUDE_CONFIG_DIR>/.claude.json` when that variable is set. Classic startup
   retains the daemon-home path.
 - Claude project-local config: `.claude/settings.local.json`
-  Purpose: apply context collector/activity hooks and selected `claude_settings_fragment` resources inside the project without committing them to git.
+  Purpose: apply selected `claude_settings_fragment` resources and configure context collection for adopted sessions.
+  Managed sessions receive the collector through launch settings. Their selected plugin or launch settings provide activity hooks.
 - Claude project-local MCP config: `.mcp.json`
   Purpose: apply selected `claude_mcp_fragment` resources for Claude in that project.
 - Codex global config: `$CODEX_HOME/config.toml`, or `~/.codex/config.toml` when unset
@@ -839,6 +842,14 @@ Codex 0.164.0 alone, on fresh launches without tools.
   `CODEX_HOME`, read its login and fetch managed policy, as a Codex start does.
 - Managed launches pass `-c check_for_update_on_startup=false`, so Codex skips its startup update check; your Codex
   config is not changed.
+- When a config file Codex loads for the seat (system, user, the selected profile's file, a project `.codex/config.toml`
+  or the managed config) names your conversation plugin `openrig@openrig-app`, managed launches (fresh, fork, resume and
+  an in-place restart) also pass `-c plugins.openrig@openrig-app.enabled=false`, so the seat doesn't load it or stop at
+  its hook review. The flag writes nothing: your plugin entry, plugin cache and own conversation stay as they are. Codex
+  older than 0.151.0 ignores the flag, and a managed config (`managed_config.toml`) that turns the plugin on outranks it;
+  the launch, restart or restore result says so then. It also says so when it can't read the seat's Codex version, or a
+  config file that could turn the plugin on where the flag doesn't reach (any file when no file it read names the
+  plugin; otherwise the managed config).
 - Can self-install dependencies from instructions but timer/recurring behavior is not reliably available
 
 **Pi and OMP:**
@@ -967,8 +978,8 @@ relative to that directory.
 | Path | When OpenRig writes it | What `rig down` does |
 | --- | --- | --- |
 | Managed blocks in `CLAUDE.md` (or the rig's `managed_blocks` file, such as `CLAUDE.local.md`) or `AGENTS.md` | Each launch merges the seat's guidance blocks. A fresh Codex launch that takes developer instructions puts them in its launch text instead: in `AGENTS.md` it adds only the seat-skills line, after your yes, and refreshes blocks already there. A fresh Pi seat writes its own agent-directory `AGENTS.md` outside the project, except when that folder or file is a link: then its guidance stays in the repository `AGENTS.md`. | Removes OpenRig's blocks, current or legacy, and keeps everything else. When nothing else is left, it deletes the file if the file began with an OpenRig block, or held only blocks in an older format. A block-only file isn't proof that OpenRig created it. The seat-skills line is kept if you edited it. |
-| Legacy `.openrig/context-collector.cjs`, left by launches before the collector moved to instance state | Claude seats, at launch, before the move. Migration removes it when repointing an owned legacy command. | Removes it while its bytes match the current shipped collector's; otherwise keeps it and says so. |
-| `.claude/settings.local.json` | Claude seats, at launch: OpenRig's status line and its activity hooks are merged in, separately. Your own status line is never replaced, but the activity hooks are still merged beside it. A file that doesn't parse gets neither. | Removes OpenRig's status line and hooks and keeps the file, even if `{}` is all that's left. |
+| Legacy `.openrig/context-collector.cjs` | Earlier releases installed the Claude collector here. An adopted session's collector setup removes the legacy file when repointing an owned command. | Removes it while its bytes match the shipped collector's; otherwise keeps it and says so. |
+| `.claude/settings.local.json` | Earlier managed Claude launches stored telemetry here. Managed launches now supply the collector through launch settings. Their selected plugin or launch settings provide activity hooks. Collector setup for adopted sessions still uses this file and preserves a custom status line. | Removes OpenRig's status line and hooks after other seats sharing the directory have stopped. Keeps the file and its other settings. |
 | `.claude/settings.local.json` fragments and `.mcp.json` | When a profile or spec declares `claude_settings_fragment` or `claude_mcp_fragment`. | Leaves the merged content in place. |
 | `.claude/agents/`, `.claude/plugins/<id>/`, `.claude/extensions/<id>/`; `.agents/<id>.yaml`, `.codex/plugins/<id>/`, `.agents/extensions/<id>/` | When the seat's projection includes subagents, plugins or runtime resources (Claude, then Codex). | Leaves them in place. |
 | `.claude/skills/<id>/`, `.agents/skills/<id>/` | Only for a seat without seat storage. New Claude and Codex seats keep their skills under `$OPENRIG_HOME/state/seats/`, outside the project. | Leaves them in place. |

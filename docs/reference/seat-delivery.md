@@ -297,6 +297,10 @@ recipient alone doesn't make the command fail. The reasons are:
 one with a reused `deliveryId`; the result warns older callers that this field no
 longer deduplicates input. The CLI does not generate a deduplication key.
 
+An [activity-bound conditional send](daemon-http-clients.md#conditional-terminal-input) keeps its condition
+with the delivery ID. If a draft blocks that send, it stays for inspection. After input may have been written,
+the ID cannot start a second attempt.
+
 The last recorded managed-compaction input refusal appears as `inputReadFailure` in the attempt
 record and `rig compact --state`: the preparation or compact stage, `composer`
 (the explicit composer hold) or `draft-aware` check, reader status, confidence,
@@ -415,9 +419,10 @@ rig seat hook-bridge dev-impl@my-rig
 
 **Who can opt in.** Anyone who can run the command, with a reason. From a terminal with no seat identity, the change is recorded as unattributed, as the typing guard records it.
 
-**When it takes effect.** At the seat's next launch or restore, if its Claude Code is 2.1.287 or later (the first version whose changelog shows the `asyncRewake` hooks; 2.1.306's and 2.1.322's own schemas carry them). An older Claude, or one whose version can't be read, launches unchanged with typed delivery, and `rig seat hook-bridge` says why. The launch adds three hooks to its `--settings`:
-- SessionStart and Stop run one waiter for the seat, as `asyncRewake` command hooks. Exiting 2 wakes Claude with the
-  waiter's output. The hook timeout is 7200 s.
+**When it takes effect.** At the seat's next launch or restore, if its Claude Code is 2.1.287 or later (the first version whose changelog shows the `asyncRewake` hooks; 2.1.306's and 2.1.322's own schemas carry them). An older Claude, or one whose version can't be read, launches unchanged with typed delivery, and `rig seat hook-bridge` says why. The launch adds four hooks to its `--settings`:
+- SessionStart, Stop and StopFailure run one waiter for the seat, as `asyncRewake` command hooks. Exiting 2 wakes Claude
+  with the waiter's output. The hook timeout is 7200 s. Claude Code sends StopFailure instead of Stop when an API error
+  ends the turn, so that turn's end is a boundary too.
 - UserPromptSubmit runs a quick marker that tells OpenRig a turn started.
 
 The bridge is used only for an occupant launched with it, once its waiter has armed. Until then delivery is typed as before.
@@ -425,7 +430,7 @@ The bridge is used only for an occupant launched with it, once its waiter has ar
 **Delivery at a turn boundary.**
 - A message to an opted-in seat is queued as an outbox row (result `outcome: "bridged"`). The waiter armed at the last
   turn boundary takes the queued messages, oldest first, and writes them into the seat's context.
-- A seat mid-turn, including one at a permission prompt, gets its messages when that turn ends, or after 15 minutes, whichever comes first: a turn that ends without a Stop (an interrupt, an API error), or one running when the daemon restarted, can't hold messages longer than that, even while a waiter polls. That includes a turn the bridge's own wake started: Claude Code reports the woken input as a prompt, and the bridge counts that prompt as part of the same turn.
+- A seat mid-turn, including one at a permission prompt, gets its messages when that turn ends, or after 15 minutes, whichever comes first: a turn that ends without a Stop or StopFailure (an interrupt), or one running when the daemon restarted, can't hold messages longer than that, even while a waiter polls. That includes a turn the bridge's own wake started: Claude Code reports the woken input as a prompt, and the bridge counts that prompt as part of the same turn.
 - Only a plain message is bridged. A send that carries a check or action at the moment of writing (managed compaction's `/compact` and its stages, a parked-owner reminder's checks, staged or exact text, an idle or draft rule), one bound to an original conversation (an expected identity), a slash command, and every watchdog reminder are typed as before, where those checks run. A watchdog reminder stays typed until its receipts can represent a queued message.
 - Each poll checks again that the seat is still opted in, that a message was queued for that same occupant, and that the typing guard wouldn't hold it now. A message the bridge can't deliver to this occupant (the seat opted out, or the guard holds it now) is typed at once, with the admission it was queued with, and the guard then decides (a hold retains it). One queued for an occupant who has gone isn't typed (below).
 - A message queued for an occupant who has since gone isn't typed into the seat's new occupant: it ends `failed`, with `guard_delivery.state` `not-delivered` and the reason, a `transport.hook_bridge_fallback` event says so, and `rig seat hook-bridge` lists it with its reason. Its sender isn't told; a fresh send reaches the current occupant.
@@ -448,7 +453,7 @@ The bridge is used only for an occupant launched with it, once its waiter has ar
 - Messages already queued are typed in order, by one sweep at a time (every 5 s) once they've waited 20 s without a live waiter. A send that goes behind them also runs the sweep for that seat at once: if none of them has waited 20 s yet, it types them all then, the new one last. The sweep takes back each message under the seat's delivery lease, just before typing it; one the bridge took first isn't typed, and nothing behind it overtakes it. A waiter's poll takes the same lease, so it can't take the next message while an earlier one is being typed.
 - A daemon restart leaves messages that were only queued for the bridge queued; they aren't marked indeterminate, and the bridge delivers each once, by the rules above: to a waiter at the seat's next turn boundary, or typed after the bound. Restart recovery runs before the bridge's sweep can take one. A batch a waiter had taken before the restart reads uncertain after it, and a message the bridge had handed back for typing isn't sent again.
 - A waiter exits by itself shortly before its hook timeout and reports that it expired. The next turn re-arms it.
-- **A waiter that expires during a person's turn** (one Claude reported with UserPromptSubmit while that waiter was armed) doesn't hand the turn to typing. Its messages, and new ones, wait for the turn's Stop, which arms a new waiter that delivers them at the boundary. If the turn ends without a Stop (the person interrupts it, or an API error ends it; Claude Code runs no Stop hook for either), they wait until 15 minutes from the turn's start, then they're typed at the next sweep, in order. The person's next prompt ends the wait sooner: it starts a new turn, and from then they're typed like any message queued without a live waiter, as above. The cost: after an interrupt or an API error, a message can be typed up to the rest of those 15 minutes later than it would have been. A waiter that expires while the seat is idle, or before a turn began, leaves messages typed after the 20 s bound, as above.
+- **A waiter that expires during a person's turn** (one Claude reported with UserPromptSubmit while that waiter was armed) doesn't hand the turn to typing. Its messages, and new ones, wait for the turn's Stop (or StopFailure, when an API error ends it), which arms a new waiter that delivers them at the boundary. If the turn ends without either (the person interrupts it; Claude Code runs no hook for that), they wait until 15 minutes from the turn's start, then they're typed at the next sweep, in order. The person's next prompt ends the wait sooner: it starts a new turn, and from then they're typed like any message queued without a live waiter, as above. The cost: after an interrupt, a message can be typed up to the rest of those 15 minutes later than it would have been. A waiter that expires while the seat is idle, or before a turn began, leaves messages typed after the 20 s bound, as above.
 
 **What still decides first.** The typing guard: hold and the interruption levels hold or refuse as for typed delivery. A rig's delivery drain holds the bridge's automatic deliveries (queue wakes, and a held message's retry) as it holds typed ones: while the seat's rig is drained, no waiter takes them and no fallback types them, and they're delivered in their order once the drain ends. A fallback reads the drain under the seat's lease when it takes one back for typing; a held message's retry is also read again just before its paste, and one a drain or a pending restore refuses there goes back to the held list. A change of the seat's typing mode alone doesn't hold a retry the bridge already has: the typing guard decides it as for any typed delivery. A direct send and an explicit queue notification pass a drain, and pass any held wakes, as on the typed path. A queue wake whose row no longer wants it (claimed, closed or moved on) isn't handed over: it ends `failed` (`not-delivered`), as the typed path refuses it. If the drain can't be read, delivery goes ahead and the daemon log says so.
 The bridge only replaces how an admitted message reaches the seat. Watchdog reminders and queue wakes take the same path.
@@ -460,6 +465,56 @@ The bridge only replaces how an admitted message reaches the seat. Watchdog remi
 - Claude Code seats managed by OpenRig. Codex isn't covered.
 - Measured on Claude Code 2.1.319 to 2.1.323. Its `rewakeMessage` and `rewakeSummary` fields are internal and unused.
 - A guest-only listener doesn't serve the bridge.
+
+### Queue wake window (opt-in)
+
+A burst of queue rows to an idle seat sends it one wake notification per row. A seat can opt in to a short wake window
+so that a burst shares one wake notification. It is off by default, and off is the delivery described above. Fewer wake
+notifications are what was measured, with a fake transport and simulated wake delay; how many model turns that saves,
+and the wake delay a real seat sees, are not established.
+
+```bash
+rig seat set-wake-window dev-impl@my-rig --seconds 3 --reason "bursts of handoffs"
+rig seat wake-window dev-impl@my-rig
+rig seat set-wake-window dev-impl@my-rig --seconds 0
+```
+
+The reason is optional. The time of the change is always recorded, and so is who made it: the seat that sent the
+request, or `unattributed (no seat identity)` when the request carries no seat identity.
+
+- The seat's activity decides whether a window opens. When a routine queue row that an agent creates or hands off
+  (`rig queue create`, `rig queue handoff`) arrives for a seat with a window set and no window is open, and the seat is
+  observed idle at its prompt, its wake waits for the window (1 to 20 seconds). If the seat is busy, waiting on input or
+  its activity can't be read, no window opens and the row is woken at once, as with the window off.
+- Once a window is open, the eligible routine rows that arrive for the seat keep joining it until its fixed end or its
+  cap of 20 rows, whatever the seat's activity by then; they share its one wake. The window is fixed: a row that arrives
+  in it never extends it. After the cap, the next row is treated as the first again and opens another window only if
+  the seat is idle.
+- Rows are recorded at once. Only the wake waits; `rig queue` shows a waiting row as pending, with no wake result yet.
+  `rig queue create --verify` waits up to 30 seconds for the wake's receipt, which is why the window is at most 20
+  seconds: the window's wake can land within that wait. It can still return without a wake result, when the row is
+  claimed before its wake or the 30 seconds run out.
+- Turning the window off (`--seconds 0`) stops new rows from joining at once; a window already open still closes at its
+  time. If the seat is relaunched or handed over while a window is open, the new occupant's rows are woken apart from
+  the previous occupant's when the window closes: a wake is only ever shared by rows for the same occupant.
+- An urgent or critical row skips the wait and is woken at once, on its own. An open window keeps its other rows and its
+  close time. Direct sends, explicit notifications, rows from a registered person (their answers through Mission
+  Control or the gateway, or a `rig queue create` with a person as the source), OpenRig's own rows and notices (and any
+  row its own components create or hand on), watchdog reminders and permission prompts never wait.
+- One specific exception lets a waiting row go early: when a completed task unblocks another task, the immediate wake
+  that resumes the waiting task also carries the returned result, even if the result's own wake is waiting in a window
+  (whether it opened that window or joined it), so the seat gets one wake instead of two. It covers only that returned
+  result and its resume; any other row for the seat still waits for its window.
+- When the window closes, its rows go through the usual queue delivery as one combined wake (the same one a returned
+  result and its resume share): typed, or through the hook bridge, with the typing guard's levels and the draft-aware
+  check unchanged. A row claimed, closed or moved while it waited is left out. A row the seat's level holds differently
+  from the first row is delivered on its own.
+- Each row records its own wake result, as before: an uncertain or unconfirmed wake is recorded as uncertain, never as
+  delivered, and keeps its existing recovery. The window itself lives only in the daemon's memory: if the daemon stops
+  with a window open, its rows are woken at the next start, like any wake not yet delivered; a recovery pass while the
+  daemon runs leaves a waiting row to its window. When the daemon stops, a window whose wake is already being sent
+  finishes it first (including any of its rows that go in separate sends), within the usual shutdown time limit. Once
+  stopping has begun, no new window opens: a row that would have opened one keeps its wake for the next start.
 
 ## Input evidence and outcomes
 

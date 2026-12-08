@@ -430,3 +430,24 @@ export class SeatPoolSlotsRepository {
     ).all(rigId) as Array<{ node_id: string }>).map((row) => row.node_id);
   }
 }
+
+
+// The same read-only pool observation for whole-rig restore and its forecasts.
+// A failed pool read keeps apply's existing ordinary-seat fallback and warning.
+export function readRestorePoolState(db: Database.Database, nodes: readonly { id: string; logicalId: string }[]) {
+  const slots = new SeatPoolSlotsRepository(db);
+  const drainedByLogicalId = new Map<string, string>();
+  const unknown: string[] = [];
+  let readError = "";
+  for (const node of nodes) {
+    try {
+      if (slots.isDrainedPoolNode(node.id)) drainedByLogicalId.set(node.logicalId, node.id);
+    } catch (err) {
+      unknown.push(node.logicalId);
+      readError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  const warnings = unknown.length === 0 ? [] : [`Restore: the seat pool read failed for ${unknown.join(", ")} `
+    + `(${readError}); restore treats ${unknown.length === 1 ? "it" : "them"} as ordinary seats.`];
+  return { drainedByLogicalId, warnings };
+}

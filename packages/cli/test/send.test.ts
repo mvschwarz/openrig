@@ -1310,6 +1310,39 @@ describe("Send CLI", () => {
   });
 
 
+  // Over SSH the remote `rig send` makes the request, and its receipt is printed back on this host: it's told so.
+  it("send --host over ssh asks the remote rig send to say the send came from another host", async () => {
+    let options: { fromAnotherHost?: boolean } | undefined;
+    const deps: SendDeps = {
+      ...runningDeps(port),
+      hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "vm-test", transport: "ssh", target: "vm.local" }] } }),
+      crossHostRun: async (_host, _argv, opts) => { options = opts; return { ok: true, stdout: "remote ok", stderr: "" }; },
+    };
+    await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "send", "dev-impl@my-rig", "Build the login page", "--host", "vm-test"]);
+    });
+    expect(options?.fromAnotherHost).toBe(true);
+  });
+
+  it("a send run with OPENRIG_SEND_FROM_ANOTHER_HOST=1 says so in its request; without it, the request is as before", async () => {
+    try {
+      vi.stubEnv("OPENRIG_SEND_FROM_ANOTHER_HOST", "1");
+      await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "send", "team-unrouted", "Build the login page"]);
+      });
+      expect(lastSendBody?.["fromAnotherHost"]).toBe(true);
+      vi.stubEnv("OPENRIG_SEND_FROM_ANOTHER_HOST", "");
+      lastSendBody = null;
+      await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "send", "team-unrouted", "Build the login page"]);
+      });
+      expect(lastSendBody).not.toBeNull();
+      expect(lastSendBody).not.toHaveProperty("fromAnotherHost");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("send --host over ssh forwards --urgent, so the remote seat's level sees the mark", async () => {
     let captured: readonly string[] | null = null;
     const deps: SendDeps = {
@@ -1333,7 +1366,8 @@ describe("Send CLI", () => {
         "--host", "vm-test", "--dangerously-interact", "--reason", "explicit key"]);
     });
     expect(result.exitCode).toBeFalsy();
-    expect(captured.slice(0, 4)).toEqual(["rig", "send", "dev-impl@my-rig", answer]);
+    expect(captured.slice(0, 2)).toEqual(["rig", "send"]);
+    expect(captured.slice(-3)).toEqual(["--", "dev-impl@my-rig", answer]);
     expect(captured).toContain("--dangerously-interact");
     expect(captured[captured.indexOf("--reason") + 1]).toBe("explicit key");
   });

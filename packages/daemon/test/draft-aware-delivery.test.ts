@@ -509,7 +509,7 @@ describe("current draft-aware delivery through the real transport", () => {
     return snapshot;
   });
 
-  it.each(["/rc failed", "/rc reconnecting", "/rc connecting…", "/rc active"])("submits one owned paste above Claude's %j indicator", async indicator => {
+  it.each(["/rc failed", "/rc reconnecting", "/rc connecting…", "/rc active", "control this session from your phone · /remote-control"])("submits one owned paste above Claude's %j indicator", async indicator => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     const text = "first line\nsecond line\nlast line";
     underRemoteControl(f, text, indicator);
@@ -520,7 +520,7 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(f.writes.filter(write => write.startsWith("keys:"))).toHaveLength(1);
   });
 
-  it.each(["/rc failed · Enter to view", "/rc disconnected", "\x1b[7m/rc failed\x1b[27m"])("holds a send under %j with no paste and no Enter", async indicator => {
+  it.each(["/rc failed · Enter to view", "/rc disconnected", "\x1b[7m/rc failed\x1b[27m", "control this session from your phone · /remote-…"])("holds a send under %j with no paste and no Enter", async indicator => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     const text = "first line\nsecond line\nlast line";
     underRemoteControl(f, text, indicator);
@@ -1532,6 +1532,17 @@ describe("supported seat and queue integration", () => {
 
 describe("deliberate override preserves existing input", () => {
   const override = { dangerouslyInteract: true, reason: "fixture interaction", verify: false };
+  it("records an explicit OMP arrow once when the bound pane has no recognized selector", async () => {
+    const f = fixture(undefined, { runtime: "omp-tui", idleHook: false });
+    f.bodies.a = null;
+    const result = await f.send("omp-arrow", "\x1b[B", override);
+    expect(result).toMatchObject({ ok: true, sent: true, verified: false, warning: expect.stringContaining("No Enter") });
+    expect(f.writes).toHaveLength(1);
+    expect(f.writes[0]).toMatch(/^keys:a:.*send-keys.*%1.*Down/);
+    expect(f.submissions).toEqual([]);
+    expect(f.db.prepare("SELECT payload FROM events WHERE type='transport.prompt_override'").all()).toHaveLength(1);
+  });
+
   it("keeps explicit terminal interaction draft protection with a native input preference", async () => {
     const f = fixture();
     f.db.prepare("UPDATE nodes SET input_route='native' WHERE id='a'").run();
@@ -1685,6 +1696,70 @@ describe("draft-aware at a full held quota (#2430)", () => {
   });
 });
 
+
+// #4272: a person attached to a seat who scrolled back left its pane in tmux copy mode. The guard leaves an idle copy
+// mode, as deliver() does, and reads the input; while a writable client is active it keeps the person's place.
+describe("#4272: a pane left in tmux copy mode", () => {
+  const inCopyMode = (f: ReturnType<typeof fixture>) => {
+    const mode = { inMode: true, left: 0 };
+    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async name => {
+      const body = f.bodies[f.guard.target(name).nodeId]; return body == null ? null : { ...frame(body), inMode: mode.inMode };
+    });
+    vi.spyOn(f.tmux, "cancelPaneMode").mockImplementation(async () => { mode.left++; mode.inMode = false; return { ok: true }; });
+    return mode;
+  };
+  const pasted = (f: ReturnType<typeof fixture>) => f.writes.filter(w => w.startsWith("paste:"));
+
+  it("leaves an idle copy mode, reads the empty input and delivers", async () => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true });
+    await f.enable();
+    const mode = inCopyMode(f);
+    vi.spyOn(f.tmux, "lastClientActivity").mockImplementation(async () => Date.now() - 120_000);
+    expect(await f.send("idle-copy", "Wake timer fired.", { openrigNotice: true, verify: false })).toMatchObject({ ok: true });
+    expect(mode).toEqual({ inMode: false, left: 1 });
+    expect(f.submissions).toEqual(["Wake timer fired."]);
+  });
+
+  it("keeps a person's copy mode while a writable client is active: held, the mode and the input untouched", async () => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true });
+    await f.enable();
+    const mode = inCopyMode(f);
+    vi.spyOn(f.tmux, "lastClientActivity").mockImplementation(async () => Date.now() - 1000);
+    expect(await f.send("busy-copy", "Wake timer fired.", { openrigNotice: true, verify: false }))
+      .toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
+    expect(mode).toEqual({ inMode: true, left: 0 });
+    expect(pasted(f)).toEqual([]);
+    expect(f.submissions).toEqual([]);
+  });
+
+  // A person scrolling into copy mode between OpenRig's paste and its Enter: leaving the mode completes that delivery,
+  // so it's left whatever the activity reads, and the paste is submitted once rather than stranded as a "draft".
+  it.each([
+    ["recent", async () => Date.now() - 1000],
+    ["unreadable", async (): Promise<number | null> => { throw new Error("PRIVATE_DETAIL command timed out"); }],
+  ] as const)("submits OpenRig's own paste when copy mode starts between its paste and Enter (activity %s)", async (_label, activity) => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true });
+    await f.enable();
+    const mode = inCopyMode(f);
+    mode.inMode = false;
+    vi.spyOn(f.tmux, "lastClientActivity").mockImplementation(async () => Date.now() - 120_000);
+    f.hooks.paste = async () => { mode.inMode = true; vi.mocked(f.tmux.lastClientActivity).mockImplementation(activity); };
+    expect(await f.send("copy-after-paste", "Wake timer fired.", { openrigNotice: true, verify: false })).toMatchObject({ ok: true });
+    expect(mode).toEqual({ inMode: false, left: 1 });
+    expect(f.submissions).toEqual(["Wake timer fired."]);
+  });
+
+  it("keeps copy mode when the clients' activity can't be read: held as unreadable, as at the paste", async () => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true });
+    await f.enable();
+    const mode = inCopyMode(f);
+    vi.spyOn(f.tmux, "lastClientActivity").mockRejectedValue(new Error("PRIVATE_DETAIL command timed out"));
+    expect(await f.send("unreadable-copy", "Wake timer fired.", { openrigNotice: true, verify: false })).toMatchObject({
+      sent: false, reason: "draft_input_unknown", inputReadFailure: { reason: "client_activity_unavailable" } });
+    expect(mode).toEqual({ inMode: true, left: 0 });
+    expect(pasted(f)).toEqual([]);
+  });
+});
 
 describe("#3076: a draft typed between the guard's read and the paste", () => {
   const draft = "Please send it to the team. Also";

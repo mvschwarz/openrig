@@ -13,6 +13,7 @@ type Load = () => Promise<Command>;
 
 /** Each top-level command by its name, in createProgram()'s order (a test keeps them equal). */
 export const COMMAND_LOADERS: ReadonlyMap<string, Load> = new Map<string, Load>([
+  ["resource", async () => (await import("./commands/resource.js")).resourceCommand()],
   ["start", async () => (await import("./commands/start.js")).startCommand()],
   ["daemon", async () => (await import("./commands/daemon.js")).daemonCommand()],
   ["status", async () => (await import("./commands/status.js")).statusCommand()],
@@ -38,6 +39,7 @@ export const COMMAND_LOADERS: ReadonlyMap<string, Load> = new Map<string, Load>(
   ["archive", async () => (await import("./commands/archive.js")).archiveCommand()],
   ["unarchive", async () => (await import("./commands/unarchive.js")).unarchiveCommand()],
   ["host", async () => (await import("./commands/host.js")).hostCommand()],
+  ["claude-context-collector", async () => (await import("./commands/claude-context-collector.js")).claudeContextCollectorCommand()],
   ["ps", async () => (await import("./commands/ps.js")).psCommand()],
   ["roster", async () => (await import("./commands/roster.js")).rosterCommand()],
   ["mcp", async () => (await import("./commands/mcp.js")).mcpCommand()],

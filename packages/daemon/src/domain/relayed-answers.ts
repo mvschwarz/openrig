@@ -65,6 +65,7 @@ export type RelayAnswerWrite = {
   readonly actorSession: string;
   readonly identityProvenance?: string;
   readonly identityPrincipal?: string;
+  readonly writerRuntime?: string;
   readonly nudge?: boolean;
 } & ({ readonly relay: RelaySubmission } | {
   readonly direct: {
@@ -75,6 +76,8 @@ export type RelayAnswerWrite = {
     readonly eventId?: string;
     readonly recovering?: boolean;
     readonly attachments?: { readonly body: string; readonly tag: string };
+    /** Send and close: the words close the whole ask, whatever is still open (#3556). */
+    readonly closeAsk?: boolean;
   };
 });
 

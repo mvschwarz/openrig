@@ -1,10 +1,22 @@
 import type Database from "better-sqlite3";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
+import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 
-export const LAUNCH_WRAPPER_RUNTIMES: ReadonlySet<string> = new Set(["pi", "codex", "claude-code"]);
+export const LAUNCH_WRAPPER_RUNTIMES: ReadonlySet<string> = new Set(["pi", "omp-tui", "codex", "claude-code"]);
 
 export function isLaunchWrapperRuntime(runtime: unknown): runtime is string {
   return typeof runtime === "string" && (LAUNCH_WRAPPER_RUNTIMES.has(runtime) || (isCommunityHarnessRuntime(runtime) && runtime !== "openshell-claude"));
+}
+
+/** Classify the installed preset without running launch preflight or starting a process. */
+export function communityLaunchWrapperCompatibility(
+  runtime: string,
+  presetsDir?: string,
+): "compatible" | "incompatible" | "unknown" | "not-a-community-runtime" {
+  if (!isCommunityHarnessRuntime(runtime)) return "not-a-community-runtime";
+  const found = loadCommunityHarnessPreset(runtime, presetsDir);
+  if (!found.ok) return "unknown";
+  return found.preset.runner === true && found.preset.launchWrapper !== true ? "incompatible" : "compatible";
 }
 
 export function unsupportedCommunityRunnerLaunchWrapperMessage(runtime: string): string {
@@ -85,7 +97,7 @@ export function readSeatLaunchWrapper(db: Database.Database, nodeId: string): st
     | undefined;
   const parsed = parseStoredLaunchWrapper(row?.launch_wrapper, `Seat ${nodeId} launch_wrapper`);
   if (parsed && row?.runtime !== undefined && row?.runtime !== null && !isLaunchWrapperRuntime(row.runtime)) {
-    throw new Error(`Seat ${nodeId} launch_wrapper: only valid when runtime is "pi", "codex", "claude-code" or a supported community harness`);
+    throw new Error(`Seat ${nodeId} launch_wrapper: only valid when runtime is "pi", "omp-tui", "codex", "claude-code" or a supported community harness`);
   }
   return parsed;
 }

@@ -1,21 +1,13 @@
 import { describe, it, expect, vi } from "vitest";
 import type BetterSqlite3 from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import {
-  loadCrashCartDiscovery,
-  DaemonLiveError,
-  DaemonStateChangedError,
-  CrashCartReadError,
-} from "../src/domain/crash-cart-discovery.js";
-
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { loadCrashCartDiscovery, DaemonLiveError, DaemonStateChangedError, CrashCartReadError } from "../src/domain/crash-cart-discovery.js";
 // Crash-cart C2 — the compose orchestrator: fail-closed guard FIRST, then copy-then-read, read the
 // discovery view, and ALWAYS clean up the scratch copy. All IO injected → hermetic.
 
 function seededDb(): BetterSqlite3.Database {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   db.prepare("INSERT INTO rigs (id, name) VALUES ('r1','alpha')").run();
   db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('n1','r1','worker')").run();
   return db;

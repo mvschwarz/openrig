@@ -3,10 +3,11 @@ import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 
 const DEFAULT_PROJECT_DOC_BYTES = 32 * 1024;
-const names = z.array(z.string().refine(name => !!name && name !== "." && name !== ".." && basename(name) === name));
+const fallbackFilenames = z.array(z.string().refine(name => !!name && name !== "." && name !== ".." && basename(name) === name));
+const rootMarkers = z.array(z.string());
 const settingsSchema = z.object({
   project_doc_max_bytes: z.number().int().nonnegative().optional(),
-  project_doc_fallback_filenames: names.optional(),
+  project_doc_fallback_filenames: fallbackFilenames.optional(),
 });
 const layerSchema = z.object({
   name: z.object({ type: z.string() }),
@@ -28,7 +29,7 @@ export function codexGuidanceSettings(configRead: unknown): CodexGuidanceSetting
   // The app server reports highest precedence first. Codex discovery skips project and disabled layers.
   const layer = layers?.find(entry => entry.name.type !== "project" && entry.disabledReason == null
     && entry.config?.project_root_markers !== undefined);
-  const markers = names.safeParse(layer?.config?.project_root_markers);
+  const markers = rootMarkers.safeParse(layer?.config?.project_root_markers);
   return { settings: {
     limit: config.project_doc_max_bytes ?? DEFAULT_PROJECT_DOC_BYTES,
     fallbacks: config.project_doc_fallback_filenames ?? [],

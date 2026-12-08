@@ -19,7 +19,7 @@ last-updated: 2026-10-08
 # Adapters and Runtimes
 
 How OpenRig drives the agent harnesses. Pod-aware launches go through a
-`RuntimeAdapter`: five adapter classes implement one contract of five required
+`RuntimeAdapter`: six adapter classes implement one contract of five required
 methods. Legacy (non-pod-aware) restore resumes through separate resume
 adapters (`ClaudeResumeAdapter`, `CodexResumeAdapter`, `PiResumeAdapter` and
 `OmpResumeAdapter` in `packages/daemon/src/adapters/*-resume.ts`), which are not
@@ -124,14 +124,14 @@ login-refusal UI, and its scenario runner does not bind the restore action.
 
 ## 2. The runtime adapters
 
-**5** classes implement `RuntimeAdapter`
+**6** classes implement `RuntimeAdapter`
 (`git grep -l 'implements RuntimeAdapter' packages/daemon/src | wc -l`):
 `ClaudeCodeAdapter`, `CodexRuntimeAdapter`, `PiRuntimeAdapter`,
-`StubRuntimeAdapter` and `TerminalAdapter`. All live under
+`OmpTuiRuntimeAdapter`, `StubRuntimeAdapter` and `TerminalAdapter`. All live under
 `packages/daemon/src/adapters/` (Architecture Rule 1: **0** files there import
 Hono, `git grep -l 'from "hono' -- packages/daemon/src/adapters | wc -l`).
 `OmpRuntimeAdapter` (Oh My Pi) extends `PiRuntimeAdapter`, so the daemon wires
-**6** runtime keys — `claude-code`, `codex`, `pi`, `omp`, `stub`, `terminal`
+**7** runtime keys — `claude-code`, `codex`, `pi`, `omp`, `omp-tui`, `stub`, `terminal`
 (`startup.ts:989`, and the same map at `:1259`;
 `grep 'adapters: {' packages/daemon/src/startup.ts | grep -o -E '"[a-z-]+": ' | wc -l`).
 
@@ -347,7 +347,13 @@ resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
   applied launch but no token (`:466`). Every Codex launch, fresh, fork or resume,
   also carries `-c check_for_update_on_startup=false`, so a managed seat leaves Codex
   upgrades to the operator (`kernel-authority.ts:60`, added to the posture at
-  `codex-runtime-adapter.ts:363`).
+  `codex-runtime-adapter.ts:363`). When a config file Codex loads for the seat (its home's, the
+  selected profile's, a project's or the managed one) names the person's conversation plugin, the posture also carries
+  `-c plugins.openrig@openrig-app.enabled=false` (`conversationPluginOff`; restore's resume
+  reaches it through `CodexResumeOptions.conversationPluginOff`), so the seat neither loads it
+  nor stops at its hook review. Which files it reads (`visibleConfigLayers`) and what it reports
+  (`codexConversationPluginPlan`: an unread file, a managed config that outranks the flag, an
+  unknown or older Codex) travel in the launch's, restart's and restore's warnings.
 - **Network default.** On the plain `-s workspace-write` floor,
   `domain/codex-network-default.ts` asks a one-shot `codex app-server` for the
   effective configuration; when it allows it, the launch adds
@@ -372,6 +378,7 @@ resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
 - `PiRuntimeAdapter` (`pi-runtime-adapter.ts:64`), `runtime` `"pi"` (`:65`).
 - `OmpRuntimeAdapter` (`omp-runtime-adapter.ts:7`) extends it with
   `runtime = "omp"` (`:8`).
+- `OmpTuiRuntimeAdapter` (`omp-tui-runtime-adapter.ts`) launches the stock OMP terminal UI for members declaring `runtime: omp-tui`.
 - `StubRuntimeAdapter` (`stub-runtime-adapter.ts:69`), `runtime` defaulting to
   `"stub"` (`:81`).
 

@@ -178,7 +178,7 @@ it("answers a question ask from its request view: an act per open option, reply 
   // reply: the person's words on the open request; without one open it says how.
   expect(parseCommand("reply Neither, call it Gamma")).toEqual({ type: "attention-reply", text: "Neither, call it Gamma" });
   expect(replyAct(read, asked.id, "Neither, call it Gamma")).toEqual({ type: "act", act: "answer", qitemId: "two-questions", verb: "answer",
-    actorSession: "human-founder@kernel", decision: "Neither, call it Gamma" });
+    actorSession: "human-founder@kernel", decision: "Neither, call it Gamma", questionId: "q2" }); // the question the hint names
   expect(replyAct(read, null, "words")).toMatchObject({ type: "notice" });
 });
 

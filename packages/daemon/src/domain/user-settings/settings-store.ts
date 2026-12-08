@@ -19,6 +19,8 @@ import { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, lstatSy
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import * as os from "node:os";
+import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, validateQueueWaitCeiling } from "../../queue-wait-settings.js";
+import { isIP } from "node:net";
 
 const DEFAULT_CONFIG_PATH = path.join(
   process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
@@ -74,6 +76,12 @@ export const SETTINGS_VALID_KEYS = [
   // #3637: how long a start waits for its child's readiness (rig daemon start, rig start, rig up, the TUI); read by
   // each start, not by the running daemon. Twin of the CLI key.
   "daemon.start_readiness_wait_seconds",
+  QUEUE_WAIT_MAX_SECONDS_KEY,
+  // The browser boundary's two allowlists, saved (target names and browser origins the daemon accepts, such as the name an HTTPS
+  // entrance serves it under). Read once at daemon start; OPENRIG_ALLOWED_HOSTS / OPENRIG_ALLOWED_ORIGINS win whenever set, even
+  // to "" (server.ts). Twins of the CLI keys.
+  "daemon.allowed_hosts",
+  "daemon.allowed_origins",
   // OPR.0.4.6.MH1 FR-1 — the persisted host-selection pointer, ONE
   // static key, lockstep with cli/src/config-store.ts VALID_KEYS (the
   // twins parity test pins both). Default "local" (unset ≡ local host).
@@ -271,6 +279,7 @@ export const SETTINGS_VALID_KEYS = [
   // Same lockstep contract as the pickup key.
   "queue.stuck_sweep_interval_seconds",
   "queue.stuck_sweep_unclaimed_age_minutes",
+  "queue.stuck_sweep_max_rows_per_pass",
   // S01 (OPR.0.5.5.1) — wake-or-escalate ladder: retry cadence + cap, the F1
   // unconfirmed-confirmation window, and the F2 post-swap grace. Same lockstep contract.
   "queue.wake_retry_interval_seconds",
@@ -294,6 +303,9 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "daemon.seat_poll_interval_ms": { primary: "OPENRIG_SEAT_POLL_INTERVAL_MS" },
   "daemon.identity_poll_interval_ms": { primary: "OPENRIG_IDENTITY_POLL_INTERVAL_MS" },
   "daemon.start_readiness_wait_seconds": { primary: "OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS" },
+  [QUEUE_WAIT_MAX_SECONDS_KEY]: { primary: "OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS" },
+  "daemon.allowed_hosts": { primary: "OPENRIG_ALLOWED_HOSTS" },
+  "daemon.allowed_origins": { primary: "OPENRIG_ALLOWED_ORIGINS" },
   "db.path": { primary: "OPENRIG_DB", legacy: "RIGGED_DB" },
   "transcripts.enabled": { primary: "OPENRIG_TRANSCRIPTS_ENABLED", legacy: "RIGGED_TRANSCRIPTS_ENABLED" },
   "transcripts.path": { primary: "OPENRIG_TRANSCRIPTS_PATH", legacy: "RIGGED_TRANSCRIPTS_PATH" },
@@ -410,6 +422,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "queue.pickup_stall_threshold_minutes": { primary: "OPENRIG_QUEUE_PICKUP_STALL_THRESHOLD_MINUTES" },
   "queue.stuck_sweep_interval_seconds": { primary: "OPENRIG_QUEUE_STUCK_SWEEP_INTERVAL_SECONDS" },
   "queue.stuck_sweep_unclaimed_age_minutes": { primary: "OPENRIG_QUEUE_STUCK_SWEEP_UNCLAIMED_AGE_MINUTES" },
+  "queue.stuck_sweep_max_rows_per_pass": { primary: "OPENRIG_QUEUE_STUCK_SWEEP_MAX_ROWS_PER_PASS" },
   "queue.wake_retry_interval_seconds": { primary: "OPENRIG_QUEUE_WAKE_RETRY_INTERVAL_SECONDS" },
   "queue.wake_retry_cap": { primary: "OPENRIG_QUEUE_WAKE_RETRY_CAP" },
   "queue.wake_unconfirmed_window_minutes": { primary: "OPENRIG_QUEUE_WAKE_UNCONFIRMED_WINDOW_MINUTES" },
@@ -424,6 +437,9 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "daemon.seat_poll_interval_ms": ["daemon", "seatPollIntervalMs"],
   "daemon.identity_poll_interval_ms": ["daemon", "identityPollIntervalMs"],
   "daemon.start_readiness_wait_seconds": ["daemon", "startReadinessWaitSeconds"],
+  [QUEUE_WAIT_MAX_SECONDS_KEY]: ["daemon", "queueWaitMaxSeconds"],
+  "daemon.allowed_hosts": ["daemon", "allowedHosts"],
+  "daemon.allowed_origins": ["daemon", "allowedOrigins"],
   "db.path": ["db", "path"],
   "transcripts.enabled": ["transcripts", "enabled"],
   "transcripts.path": ["transcripts", "path"],
@@ -531,6 +547,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "queue.pickup_stall_threshold_minutes": ["queue", "pickupStallThresholdMinutes"],
   "queue.stuck_sweep_interval_seconds": ["queue", "stuckSweepIntervalSeconds"],
   "queue.stuck_sweep_unclaimed_age_minutes": ["queue", "stuckSweepUnclaimedAgeMinutes"],
+  "queue.stuck_sweep_max_rows_per_pass": ["queue", "stuckSweepMaxRowsPerPass"],
   "queue.wake_retry_interval_seconds": ["queue", "wakeRetryIntervalSeconds"],
   "queue.wake_retry_cap": ["queue", "wakeRetryCap"],
   "queue.wake_unconfirmed_window_minutes": ["queue", "wakeUnconfirmedWindowMinutes"],
@@ -628,6 +645,36 @@ function coerceFeedHostSubscriptionValue(key: string, raw: string): boolean {
   if (v === "true") return true;
   if (v === "false") return false;
   throw new Error(`Invalid value for ${key}: expected "true" or "false", got "${raw}"`);
+}
+
+const ALLOWED_NAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.?$/;
+/**
+ * The daemon's two allowlists (twin of the CLI store's): comma lists in browser-boundary.ts's own format. Its parsers drop an entry
+ * they can't use (a host with a port, an origin with a path), so a saved value names that entry instead. "" clears the list.
+ * daemon.allowed_hosts: host names or IP addresses, no port. daemon.allowed_origins: http(s)://host[:port] with no path, a bare host
+ * name (any scheme and port), or another scheme's exact origin. Returns the problem, or null.
+ */
+export function allowedListProblem(key: "daemon.allowed_hosts" | "daemon.allowed_origins", raw: string): string | null {
+  for (const item of raw.split(",")) {
+    const e = item.trim().toLowerCase();
+    if (!e) continue;
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f\s]/.test(e)) return `Invalid value for ${key}: "${item.trim()}" has a space or a control character`;
+    const bare = (h: string) => ALLOWED_NAME.test(h) || isIP(h.replace(/^\[|\]$/g, "")) !== 0;
+    if (key === "daemon.allowed_hosts") {
+      if (!bare(e)) return `Invalid value for ${key}: "${item.trim()}" isn't a host name (give the name alone, with no port or scheme)`;
+      continue;
+    }
+    if (/^https?:\/\//.test(e)) {
+      let u: URL;
+      try { u = new URL(e); } catch { return `Invalid value for ${key}: "${item.trim()}" isn't an origin`; }
+      if (u.username || u.password || u.search || u.hash || (u.pathname !== "/" && u.pathname !== "")) return `Invalid value for ${key}: "${item.trim()}" must be an origin alone (no path, query or user)`;
+      if (!bare(u.hostname)) return `Invalid value for ${key}: "${item.trim()}" has no usable host name`;
+    } else if (!e.includes("://") && !bare(e)) {
+      return `Invalid value for ${key}: "${item.trim()}" isn't a host name or an origin`;
+    }
+  }
+  return null;
 }
 
 function readEnv(primary: string, legacy?: string): string | undefined {
@@ -757,6 +804,9 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "daemon.seat_poll_interval_ms": return 1000;
     case "daemon.identity_poll_interval_ms": return 5000;
     case "daemon.start_readiness_wait_seconds": return 180;
+    case QUEUE_WAIT_MAX_SECONDS_KEY: return DEFAULT_QUEUE_WAIT_MAX_SECONDS;
+    case "daemon.allowed_hosts": return "";
+    case "daemon.allowed_origins": return "";
     case "db.path": return path.join(path.dirname(DEFAULT_CONFIG_PATH), "openrig.sqlite");
     case "transcripts.enabled": return true;
     case "transcripts.path": return path.join(path.dirname(DEFAULT_CONFIG_PATH), "transcripts");
@@ -887,6 +937,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "queue.pickup_stall_threshold_minutes": return 3;
     case "queue.stuck_sweep_interval_seconds": return 300;
     case "queue.stuck_sweep_unclaimed_age_minutes": return 60;
+    case "queue.stuck_sweep_max_rows_per_pass": return 200;
     case "queue.wake_retry_interval_seconds": return 300;
     case "queue.wake_retry_cap": return 3;
     case "queue.wake_unconfirmed_window_minutes": return 30;
@@ -933,6 +984,14 @@ function positiveIntegerConstraint(key: string) {
   return (raw: string, coerced: string | number | boolean): void => {
     if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced <= 0) {
       throw new Error(`Invalid value for ${key}: must be a positive integer, got "${raw}"`);
+    }
+  };
+}
+
+function nonNegativeIntegerConstraint(key: string) {
+  return (raw: string, coerced: string | number | boolean): void => {
+    if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for ${key}: must be a non-negative integer, got "${raw}"`);
     }
   };
 }
@@ -1016,6 +1075,9 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
       throw new Error(`Invalid value for daemon.start_readiness_wait_seconds: must be a whole number of seconds in [1, 2147464], got "${raw}"`);
     }
   },
+  [QUEUE_WAIT_MAX_SECONDS_KEY]: validateQueueWaitCeiling,
+  "daemon.allowed_hosts": (raw) => { const p = allowedListProblem("daemon.allowed_hosts", raw); if (p) throw new Error(p); },
+  "daemon.allowed_origins": (raw) => { const p = allowedListProblem("daemon.allowed_origins", raw); if (p) throw new Error(p); },
   "transport.draft_delivery": choiceConstraint(["refuse", "deliver"],
     (raw) => `Invalid value for transport.draft_delivery: must be "refuse" or "deliver", got "${raw}"`),
   "transcripts.lines": (raw, value) => {
@@ -1212,6 +1274,7 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "queue.pickup_stall_threshold_minutes": positiveIntegerConstraint("queue.pickup_stall_threshold_minutes"),
   "queue.stuck_sweep_interval_seconds": positiveIntegerConstraint("queue.stuck_sweep_interval_seconds"),
   "queue.stuck_sweep_unclaimed_age_minutes": positiveIntegerConstraint("queue.stuck_sweep_unclaimed_age_minutes"),
+  "queue.stuck_sweep_max_rows_per_pass": nonNegativeIntegerConstraint("queue.stuck_sweep_max_rows_per_pass"),
   // S01 — wake-or-escalate ladder knobs (same positive-integer contract).
   "queue.wake_retry_interval_seconds": positiveIntegerConstraint("queue.wake_retry_interval_seconds"),
   "queue.wake_retry_cap": positiveIntegerConstraint("queue.wake_retry_cap"),
@@ -1391,6 +1454,10 @@ export class SettingsStore {
 
   private resolveOneUnpaired(key: SettingsValidKey, fc: Record<string, unknown>, wr: string): ResolvedSetting {
     const defaultValue = getDefaultValue(key, wr);
+    // These lists use environment presence at boot, including an empty value that clears the saved list.
+    const allowedListEnv = key === "daemon.allowed_hosts" || key === "daemon.allowed_origins"
+      ? process.env[ENV_MAP[key].primary] : undefined;
+    if (allowedListEnv !== undefined) return { value: allowedListEnv, source: "env", defaultValue };
     // Slice 27 BLOCKING-FIX-2 — env override is validated; on invalid
     // env, drop the override + warn so the operator sees the
     // misconfiguration on daemon stderr (which captures-pane / log

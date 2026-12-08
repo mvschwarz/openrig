@@ -9,15 +9,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import YAML from "yaml";
 import { Hono } from "hono";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { addHumanFragment } from "../src/domain/gateway/human-registry.js";
 import { setDefaultPerson } from "../src/domain/gateway/participants.js";
 import { attentionRoutes } from "../src/routes/attention.js";
 import type { AttentionRead } from "../src/attention-surface.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("the Feed's asks, read on their own for a badge", () => {
   let db: Database.Database;
@@ -32,8 +30,7 @@ describe("the Feed's asks, read on their own for a badge", () => {
     mkdirSync(join(workspace, "a"), { recursive: true });
     writeFileSync(join(workspace, "workspace.yaml"), YAML.stringify({ projects: [{ id: "a", root: "./a" }] }));
     writeFileSync(join(workspace, "a", "project.yaml"), YAML.stringify({ metadata: { id: "a" } }));
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     for (const entityId of ["mike", "sarah"]) expect(addHumanFragment({
       entityId, class: "human", displayName: entityId, address: `${entityId}@external`,

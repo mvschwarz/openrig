@@ -145,6 +145,8 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 const ALLOWED_ENVELOPE_KEYS = new Set([
   "v",
   "deliveryId",
+  "qitemId",
+  "notificationKey",
   "recipient",
   "intent",
   "outcome",
@@ -178,6 +180,11 @@ function validateOutboundEnvelope(
   }
   if (typeof parsed.deliveryId !== "string" || !parsed.deliveryId.trim()) {
     return { ok: false, error: "Missing or empty deliveryId" };
+  }
+  for (const key of ["qitemId", "notificationKey"] as const) {
+    if (parsed[key] !== undefined && (typeof parsed[key] !== "string" || !parsed[key].trim())) {
+      return { ok: false, error: `Invalid optional ${key}` };
+    }
   }
   if (
     !isPlainObject(parsed.recipient) ||
@@ -246,6 +253,8 @@ function validateOutboundEnvelope(
     envelope: {
       v: 1,
       deliveryId: parsed.deliveryId,
+      ...(parsed.qitemId !== undefined ? { qitemId: parsed.qitemId as string } : {}),
+      ...(parsed.notificationKey !== undefined ? { notificationKey: parsed.notificationKey as string } : {}),
       recipient: { handle: parsed.recipient.handle },
       intent: parsed.intent,
       outcome: parsed.outcome,

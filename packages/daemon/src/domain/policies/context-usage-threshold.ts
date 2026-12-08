@@ -80,6 +80,13 @@ export function makeContextUsageThresholdPolicy(
         try {
           observedBytes = source.measure(job);
         } catch (error) {
+          if (job.followsContinuityTranscript && error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+            return {
+              action: "skip",
+              reason: "current_generation_transcript_pending",
+              notes: { targetSession: job.target.session, occupantGeneration: job.occupantGeneration },
+            };
+          }
           return {
             action: "terminal",
             reason: "watched_file_unresolved",

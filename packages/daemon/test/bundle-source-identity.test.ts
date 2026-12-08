@@ -3,11 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createTestApp } from "./helpers/test-app.js";
 import { packageDigest } from "../src/domain/bundle-identity.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 vi.mock("../src/build-info.js", async original => ({
   ...await original<object>(),
@@ -36,7 +34,7 @@ describe("bundle source and artifact identity", () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-identity-route-"));
     fs.writeFileSync(path.join(root, "rig.yaml"), spec);
     fs.writeFileSync(path.join(root, "README.md"), "# Fixture\n");
-    db = createDb(); migrate(db, ALL_MIGRATIONS); app = createTestApp(db).app;
+    db = createAllMigrationsTestDb(); app = createTestApp(db).app;
   });
   afterEach(() => { db.close(); fs.rmSync(root, { recursive: true, force: true }); });
 

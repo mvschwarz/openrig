@@ -308,7 +308,8 @@ export function verifiedPaneProcessChain(
       ? commandNamesClaude(command) && hasClaudeSessionArg(command)
       : isRuntimeCommand(command, "claude-code") || (commandNamesClaude(command) && hasClaudeSessionArg(command)))
     : isCodexRuntimeCommand;
-  const leafSet = new Set<number>(findDescendants(processes, panePid, leafMatcher));
+  // A dual-PID Codex verdict pins its native process, not any codex-named tool child it later starts.
+  const leafSet = new Set<number>(runtime === "codex" && pinnedNative ? [nativePid!] : findDescendants(processes, panePid, leafMatcher));
   if (pinnedNative) leafSet.add(nativePid);
   const leaves = [...leafSet].sort((a, b) => a - b);
   return JSON.stringify(leaves.map((leaf) => {
@@ -358,6 +359,7 @@ export async function resolveLiveCodexThreadId(
 }
 
 export interface PiOccupantRecordInput {
+  runtime?: "pi" | "omp";
   sessionName: string;
   generation: string | null;
   occupantBootAt: string | null;
@@ -456,11 +458,13 @@ export async function resolveIdentityVerifiedPiRecord(
   if (!command.startsWith(head)) {
     return { ok: false, reason: `the Pi runner under ${binding.tmuxPane} does not start with the managed runner arguments` };
   }
-  // The runner's parser keeps the last of a repeated flag, and a Pi launch never passes --runtime,
-  // so either one leaves the runner's identity ambiguous.
+  // Pi omits --runtime. OMP RPC supplies it exactly once on the same managed runner.
   const words = command.split(/\s+/);
   const repeated = ["--session-name", "--state-root", "--cwd", "--launch-id"].filter((flag) => words.filter((word) => word === flag).length !== 1);
-  if (repeated.length > 0 || words.includes("--runtime")) {
+  const runtimeFlags = words.filter(word => word === "--runtime").length;
+  const matchesRuntime = input.runtime === "omp"
+    ? runtimeFlags === 1 && flagValue(words, "--runtime") === "omp" : runtimeFlags === 0;
+  if (repeated.length > 0 || !matchesRuntime) {
     return { ok: false, reason: `the Pi runner under ${binding.tmuxPane} has ambiguous identity arguments` };
   }
   const paneLaunchId = flagValue(words, "--launch-id")!;

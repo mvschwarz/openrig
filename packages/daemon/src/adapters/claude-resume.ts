@@ -1,14 +1,13 @@
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, rewriteLegacyCollectorSettings, sendsSeatPermissionPolicy, sentClaudeAutoMode, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { operationalLaunchArgs } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
+import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, type ClaudeMcp } from "../domain/claude-mcp.js";
 import { claudeSeatTokenFallbackNotice, claudeSeatTokenUnknownNotice, isClaudeSeatTokenFallback } from "../domain/claude-seat-token.js";
 import { setTimeout as sleep } from "node:timers/promises";
-import fs from "node:fs";
-import { throttledStatusLineForLaunch } from "../domain/claude-statusline-throttle.js";
 import type { TmuxAdapter } from "./tmux.js";
 import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
 import { shellQuote } from "./shell-quote.js";
@@ -29,9 +28,12 @@ export type ResumeResult =
   // Non-terminal: a chooser or an inconclusive observation must preserve the
   // launch. Attention is not proof of native identity or successful continuity.
   | { ok: false; code: "attention_required"; message: string; evidence?: string;
+    appliedLaunch?: AppliedLaunchObservation;
     /** The launch notes of the launch it retained, as a resumed result carries them (such as rules not applied). */
     warnings?: string[] }
-  | { ok: false; code: string; message: string };
+  | { ok: false; code: string; message: string;
+    /** The launch's own notes, kept when it didn't resume (such as a seat held at a startup gate). */
+    warnings?: string[] };
 
 const CLAUDE_TYPES = new Set(["claude_name", "claude_id"]);
 
@@ -46,8 +48,7 @@ interface ClaudeResumeOptions {
   restoreReadPolicy?: () => RestoreReadPolicy | null;
   /** Slice 13: whether this restore adds a seat's hook bridge (opted in, on a Claude with asyncRewake). */
   hookBridgeLaunch?: (nodeId: string, executable?: string) => boolean | Promise<boolean>;
-  /** #3416 (3): the seat's status line throttle in seconds, or null when it has none; read at each restore. */
-  statuslineThrottleLaunch?: (nodeId: string) => number | null | Promise<number | null>;
+  launchTelemetry?: ClaudeLaunchTelemetry;
   seatLaunchEnvironment?: SeatLaunchEnvironment;
   claudeManagedLaunch?: ClaudeManagedLaunch;
   listProcesses?: NativeProcessLister;
@@ -66,17 +67,6 @@ export class ClaudeResumeAdapter {
     if (!isClaudeResumeType(resumeType)) return false;
     if (!resumeToken) return false;
     return true;
-  }
-
-  /** #3416 (3): the throttled status line for this restore's --settings, as on a fresh launch (claude-code-adapter.ts). */
-  private async throttledStatusLine(nodeId: string | null | undefined, cwd: string, sessionName: string,
-    notes: string[]): Promise<{ statusLine?: Record<string, unknown> }> {
-    const seconds = nodeId ? await this.options.statuslineThrottleLaunch?.(nodeId) ?? null : null;
-    if (seconds === null || !this.options.openrigHome || !cwd) return {};
-    const result = throttledStatusLineForLaunch({ readFile: (p: string) => fs.readFileSync(p, "utf-8"), exists: (p: string) => fs.existsSync(p), cwd,
-      stateDir: this.options.openrigHome, nodeExecutable: process.execPath, sessionName, seconds });
-    if ("note" in result) { notes.push(result.note); return {}; }
-    return { statusLine: result.statusLine };
   }
 
   async resume(
@@ -146,8 +136,7 @@ export class ClaudeResumeAdapter {
     if (seatToken) tokenWarnings.push(...(await this.options.claudeManagedLaunch?.tokenPrecedenceWarnings?.(nodeId!, seatToken.ref) ?? []));
     const choice = { claudePermissions, claudeAutoMode, kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture, permissionMode: selectedPermissionMode,
       // The version gate reads the Claude this resume runs, not PATH's.
-      hookBridge: nodeId ? (await this.options.hookBridgeLaunch?.(nodeId, executable ?? undefined)) === true : false,
-      ...await this.throttledStatusLine(nodeId, cwd, tmuxSessionName, tokenWarnings) };
+      hookBridge: nodeId ? (await this.options.hookBridgeLaunch?.(nodeId, executable ?? undefined)) === true : false };
     const posture = claudePostureFlag(process.env, resolvedPosture, selectedPermissionMode);
     const autoMode = claudeAutoModeForLaunch(claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
@@ -167,17 +156,19 @@ export class ClaudeResumeAdapter {
     const seatPolicy = claudePermissions !== undefined ? composedSeatPermissionPolicy(launchArgs) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? managedRestoreReadRules(restoreContext) : []);
-    if (continuation?.args && cwd && this.options.openrigHome) {
-      // As on the launch path: a seat launched before the collector moved still carries the cwd script in its
-      // captured arguments; rewrite it to the instance copy before the transport stages them (#3893 review).
-      nativeArgs = rewriteLegacyCollectorSettings(nativeArgs, { cwd, stateDir: this.options.openrigHome }, settingsSeat);
-    }
     const sentNative = !!managed || !!(continuation?.args && executable);
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
     // The packet variable follows the grant this resume sends: a continuation sends the running Claude's arguments.
     const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs, { openrigHome: this.options.openrigHome, nativeSessionId: resumeToken! });
-    if (sentNative) nativeArgs = transportClaudeSettings(nativeArgs, settingsSeat, tokenWarnings, continuation?.args);
-    else launchArgs = transportClaudeSettings(launchArgs, settingsSeat, tokenWarnings, continuation?.args);
+    let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
+    const transportSettings = async (args: string[]) => transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
+      args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName,
+      onStatusLineDecision: decision => { statusLineDecision = decision; },
+      configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
+      executable: managed?.executable ?? executable, warnings: tokenWarnings,
+    }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
+    if (sentNative) nativeArgs = await transportSettings(nativeArgs);
+    else launchArgs = await transportSettings(launchArgs);
     const permissionMode = posture + launchArgs.map(arg => ` ${shellQuote(arg)}`).join("");
     const cmd = managed ? managed.command(nativeArgs, { ...claudeResumeLaunchEnv(resumeToken!), ...packetEnv })
       : `${claudeResumeLaunchPrefix(resumeToken!)}${commandEnvPrefix(packetEnv)}${claudeClassicRendererEnvPrefix(process.env)}${executable ? `exec ${wrapperPrefix}${shellQuote(executable)}` : "claude"} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(resumeToken!)}`;
@@ -191,7 +182,7 @@ export class ClaudeResumeAdapter {
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = managed || (continuation?.args && executable) ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");
-    const appliedLaunch = { ...observeClaudePermission(posture), claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode };
+    const appliedLaunch = { ...observeClaudePermission(posture), ...(statusLineDecision ? { statusLineDecision } : {}), claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode };
 
     const assertSelected = beforeNativeDispatch ? () => { if (!beforeNativeDispatch()) throw new Error("Selected history changed before Claude resume input"); } : undefined;
     const beforeManagedInput = beforeNativeDispatch ? () => { assertSelected?.(); managed?.assertCurrent?.(); } : managed?.assertCurrent;
@@ -204,13 +195,15 @@ export class ClaudeResumeAdapter {
         if (beforeNativeDispatch && !beforeNativeDispatch()) return { ok: false as const, code: "selection_changed", message: "Selected history changed before Claude resume input" };
         return assertSelected ? this.tmux.sendText(tmuxSessionName, classicCommand, assertSelected) : this.tmux.sendText(tmuxSessionName, classicCommand);
       }
+      const omitted: { reason?: string } = {};
       const staged = await this.options.seatLaunchEnvironment.command(tmuxSessionName, classicCommand, { runtime: "claude-code", nodeId,
         ...(occupantGeneration ? { generation: occupantGeneration } : {}),
         ...(launchWrapper?.length ? { launchWrapper } : {}), ...(executable && launchWrapper?.length ? { claudeShellLookup: false as const } : {}),
-        ...(seatToken ? { claudeTokenStep: seatToken.step } : {}) });
+        ...(seatToken ? { claudeTokenStep: seatToken.step, onClaudeTokenOmitted: (reason: string) => { omitted.reason = reason; } } : {}) });
       if (seatToken && !staged.includes(seatToken.step)) {
         if (requiresApiKey) return { ok: false as const, code: "api_key_unavailable", message: "This pane cannot apply the selected API key; no Claude process started." };
-        tokenWarnings.push(this.options.claudeManagedLaunch?.tokenNotApplied?.(nodeId!, seatToken.ref, "the seat's pane shell can't run the token step") ?? claudeSeatTokenFallbackNotice(seatToken.ref, "the seat's pane shell can't run the token step"));
+        const why = omitted.reason ?? "the seat's pane shell can't run the token step";
+        tokenWarnings.push(this.options.claudeManagedLaunch?.tokenNotApplied?.(nodeId!, seatToken.ref, why) ?? claudeSeatTokenFallbackNotice(seatToken.ref, why));
       }
       if (beforeNativeDispatch && !beforeNativeDispatch()) return { ok: false as const, code: "selection_changed", message: "Selected history changed before Claude resume input" };
       // The token step is POSIX shell: a fish pane runs the launch with /bin/sh rather than sourcing it.
@@ -258,8 +251,9 @@ export class ClaudeResumeAdapter {
     const warnings = result.ok ? [...tokenWarnings, ...(result.warnings ?? [])] : [];
     if (result.ok) return { ...result, appliedLaunch, ...(warnings.length ? { warnings } : {}) };
     // The launch is retained while it needs attention, so its notes still describe the process that runs.
-    if (result.code !== "attention_required" || !tokenWarnings.length) return result;
-    return { ...(result as Extract<ResumeResult, { code: "attention_required" }>), warnings: [...tokenWarnings] };
+    if (result.code !== "attention_required") return result;
+    return { ...(result as Extract<ResumeResult, { code: "attention_required" }>), appliedLaunch,
+      ...(tokenWarnings.length ? { warnings: [...tokenWarnings] } : {}) };
   }
 
   private async verifyResume(tmuxSessionName: string, resumeToken: string, launchLine?: string): Promise<ResumeResult> {

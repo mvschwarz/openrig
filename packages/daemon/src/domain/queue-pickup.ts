@@ -29,8 +29,7 @@ export const DEFAULT_PICKUP_STALL_THRESHOLD_MINUTES = 3;
  *  life past the stall threshold. A ceiling, so a forgotten shell still surfaces: CI watches, test suites and mutation
  *  runs seen in the field took 20-65 min. */
 export const BACKGROUND_SHELL_GRACE_MINUTES = 60;
-/** #2661 (c): how long a pending managed post-compaction restore (the daemon owns the seat's recovery) counts as life
- *  past the stall threshold. A ceiling, so a restore that never comes still surfaces. */
+/** How long a managed preparation or a pending restore counts as life past the stall threshold. */
 export const COMPACTION_RESTORE_GRACE_MINUTES = 20;
 /** #331: how long working activity counts as life past the stall threshold, counted from the claim's own anchor (its last
  *  meaningful queue change), as the background-shell grace is. A ceiling, so "busy" can't hold a claim forever: the
@@ -42,6 +41,18 @@ export const WORKING_ACTIVITY_CEILING_MINUTES = WORKFLOW_STEP_STUCK_THRESHOLD_SE
  *  doesn't read stalled between writes under a short threshold. */
 export const INBOX_CHECKIN_WRITE_INTERVAL_MS = 60_000;
 
+export interface PickupCompaction {
+  stage: "compaction-preparing" | "restore-pending";
+  since: number;
+}
+
+export type PickupCompactionReader = (session: string) => PickupCompaction | null;
+
+export function readPickupCompaction(reader: PickupCompactionReader | undefined, session: string | null | undefined): PickupCompaction | null {
+  if (!session) return null;
+  try { return reader?.(session) ?? null; } catch { return null; }
+}
+
 export interface PickupReceipt {
   state: "unclaimed" | "working" | "needs-input" | "stalled-after-claim" | "parked" | "terminal";
   /** Present when waiting for input, stalled or terminal, or working on a named grace (a background shell, a pending
@@ -52,7 +63,7 @@ export interface PickupReceipt {
   /** #2661: working only on a bounded grace (a background shell, a pending managed restore, or an owner that picks up its
    *  work by polling and checked its queue just now), not on activity or queue motion. The sweep keeps an already open
    *  stall recovery open on it: a grace stops new detection, never resolves. */
-  grace?: "background-shell" | "restore-pending" | "polling-check-in";
+  grace?: "background-shell" | PickupCompaction["stage"] | "polling-check-in";
 }
 
 /** The closed states. The waiting view already reports every state outside
@@ -85,8 +96,7 @@ export interface PickupFacts {
   needsInputReason?: string | null;
   /** #2661 (b): the owner is idle at the prompt with a live background shell, first seen at observedAt. */
   backgroundWork?: { observedAt: string } | null;
-  /** #2661 (c): the daemon owes the owner its managed post-compaction stages since this time (ISO). */
-  compactionOwedSince?: string | null;
+  compaction?: PickupCompaction | null;
   /** When the owner last read its own pending queue (queue_inbox_checkins), read only when it's needed: the
    *  claim is past its threshold and nothing here observes the owner's activity, as for a connected OpenRig's seat on a
    *  network hub, whose connector lists that queue every pass. Absent, nothing changes. */
@@ -143,7 +153,7 @@ function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
   // today's needs-input reading (derivePickup), so neither applies with one.
   // (b) a background shell: its window is counted from the claim's own anchor (the same one the stall uses), never from
   //     the current shell's start, so a shell that never ends, or one restarted each turn, cannot hold a claim forever.
-  // (c) a pending managed restore: counted from when the daemon began owing it (one bounded episode it owns).
+  // (c) managed compaction: counted from the preparation attempt's start, or from when the restore became owed.
   // An owner whose activity nothing here observes, but which read its own pending queue just now, is reading its work: a
   // connected OpenRig's connector does that every pass while its report of this item waits its turn. That's life up to the
   // working ceiling from the claim's anchor, as working activity is. "Just now" is the threshold, or twice the check-in's
@@ -155,6 +165,7 @@ function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
   const checkedInNow = Number.isFinite(checkInMs)
     && now.getTime() - checkInMs <= Math.max(thresholdMs, 2 * INBOX_CHECKIN_WRITE_INTERVAL_MS);
   if (!facts.needsInput) {
+    const preparing = facts.compaction?.stage === "compaction-preparing";
     for (const g of [
       { on: checkedInNow, sinceMs: anchor, grace: "polling-check-in" as const,
         ceiling: facts.workingCeilingMinutes ?? WORKING_ACTIVITY_CEILING_MINUTES,
@@ -164,11 +175,13 @@ function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
         ceiling: facts.backgroundShellGraceMinutes ?? BACKGROUND_SHELL_GRACE_MINUTES,
         live: (m: number) => `owner idle at prompt with a live background shell; no queue change for ${m} min`,
         over: (m: number, c: number) => `background shell live, past its ${c} min ceiling (${m} min since the claim's last queue change)` },
-      { on: !!facts.compactionOwedSince, sinceMs: facts.compactionOwedSince ? Date.parse(facts.compactionOwedSince) : NaN,
-        grace: "restore-pending" as const,
+      { on: !!facts.compaction, sinceMs: facts.compaction?.since ?? NaN,
+        grace: facts.compaction?.stage,
         ceiling: facts.compactionRestoreGraceMinutes ?? COMPACTION_RESTORE_GRACE_MINUTES,
-        live: (m: number) => `managed post-compaction restore owed for ${m} min`,
-        over: (m: number, c: number) => `managed restore owed ${m} min, past its ${c} min ceiling` },
+        live: (m: number) => preparing
+          ? `managed compaction preparation underway for ${m} min` : `managed post-compaction restore owed for ${m} min`,
+        over: (m: number, c: number) => preparing
+          ? `managed preparation underway ${m} min, past its ${c} min ceiling` : `managed restore owed ${m} min, past its ${c} min ceiling` },
     ]) {
       if (!g.on || !Number.isFinite(g.sinceMs)) continue;
       const m = Math.max(0, Math.floor((now.getTime() - g.sinceMs) / 60_000));

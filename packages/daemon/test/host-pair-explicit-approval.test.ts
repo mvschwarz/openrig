@@ -35,7 +35,7 @@ afterEach(() => { for (const close of closes.splice(0).reverse()) close(); });
 /** The production destination check. `kernel: false` is a daemon started without a kernel rig (--no-kernel), where no
  *  row can be addressed to `…@kernel`; the agent's rig is registered either way. `operator` is the kernel operator's
  *  session state when the request is made (none: no session row). */
-async function fixture({ kernel = true, operator, ownershipUnreadable = false, requester = "requester@far-host" }: { kernel?: boolean; operator?: "running" | "exited"; ownershipUnreadable?: boolean; requester?: string } = {}) {
+async function fixture({ kernel = true, operator, ownershipUnreadable = false, requester = "requester@far-host", described }: { kernel?: boolean; operator?: "running" | "exited"; ownershipUnreadable?: boolean; requester?: string; described?: Record<string, unknown> } = {}) {
   const home = mkdtempSync(join(tmpdir(), "pair-explicit-"));
   const db = new Database(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
   if (operator) {
@@ -63,7 +63,7 @@ async function fixture({ kernel = true, operator, ownershipUnreadable = false, r
     return real(sql);
   }) as typeof db.prepare) : null;
   const issuedResponse = await app.request("/api/hosts/pair-request", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ requester }) });
+    body: JSON.stringify({ requester, ...described }) });
   const issued = await issuedResponse.json() as { pairId: string; code: string; approvalQitemId: string };
   unreadable?.mockRestore();
   const ask = issued.approvalQitemId;
@@ -289,6 +289,25 @@ describe("host pairing with the kernel operator running: the person's answer goe
     expect((await f.decide(f.issued.code, "deny", OPERATOR)).body).toMatchObject({ requester: name });
   });
 
+  it("shows what the requesting side says about itself (machine, platform, address, audience) as its own words, in the ask and the listing", async () => {
+    const f = await fixture({ described: { machine: "home-mac", platform: "darwin", address: "https://home.example", audience: "everyone who can open home's console" } });
+    expect(f.repo.getById(f.ask)!.body).toContain(`"requester@far-host" also says: machine "home-mac" ("darwin"); reached at "https://home.example"; used by "everyone who can open home's console". These are the requesting side's own words; nothing here checks them.`);
+    expect(JSON.parse((await f.requests()).text).requests[0]).toMatchObject({ requester: "requester@far-host", requesterMachine: "home-mac",
+      requesterPlatform: "darwin", requesterAddress: "https://home.example", requesterAudience: "everyone who can open home's console" });
+  });
+
+  it("says nothing more when the requester sends no description, and cleans and caps one it does send", async () => {
+    const plain = await fixture();
+    expect(plain.repo.getById(plain.ask)!.body).not.toContain("also says:");
+    expect(Object.keys(JSON.parse((await plain.requests()).text).requests[0])).not.toEqual(expect.arrayContaining(["requesterMachine"]));
+    const f = await fixture({ described: { machine: "home\u202emac\nnext", platform: 7, address: "   ", audience: "x".repeat(300) } });
+    const listed = JSON.parse((await f.requests()).text).requests[0];
+    expect(listed.requesterMachine).toBe("home mac next");
+    expect(listed).not.toHaveProperty("requesterPlatform");
+    expect(listed).not.toHaveProperty("requesterAddress");
+    expect(listed.requesterAudience).toHaveLength(200);
+  });
+
   it("characters that change how the text around them displays become spaces where the request is taken", async () => {
     const f = await fixture({ requester: "a\u202eb\u2066c\u200bd\ufeffe\u0085f\u007fg\u009bh" });
     expect(f.repo.getById(f.ask)!.humanQuestions![0]!.question).toBe(`Pair "a b c d e f g h" (code ${f.issued.code}) with this host?`);
@@ -402,6 +421,27 @@ describe("host pairing with the kernel operator running: the person's answer goe
     expect(await f.decide(f.ask, "deny", OPERATOR)).toMatchObject({ status: 200, body: { ok: true, decision: "deny", by: OPERATOR } });
     expect(await f.poll()).toEqual({ http: 200, body: { status: "denied" }, leaksToken: false });
     expect(f.toPerson()[0]!.body).toBe(`Pairing request ${f.issued.code} from "requester@far-host": denied by ${OPERATOR}. Nothing was handed over.`);
+  });
+
+  // An agent that heard the person elsewhere relays their answer (`rig queue relay-answer`). On an owned ask that answer is
+  // passed on to the receiving agent, like a click or words here: it decides nothing by itself, the request stays pending,
+  // and the receiving agent's own `rig host approve|deny` is the one decision.
+  it.each([
+    { said: "Approve", relay: { optionId: "approve", text: "Approve it" }, decision: "approve", expected: { status: "approved", token: BEARER } },
+    { said: "Deny", relay: { optionId: "deny", text: "Deny it" }, decision: "deny", expected: { status: "denied" } },
+    { said: "qualified words", relay: { text: "approve only if it's the lab box" }, decision: "approve", expected: { status: "approved", token: BEARER } },
+  ])("a relayed $said on an owned request goes to the receiving agent, and its own decision is the one decision", async ({ relay, decision, expected }) => {
+    const f = await fixture({ operator: "running" });
+    f.repo.writeRelayedAnswer({ qitemId: f.ask, actorSession: AGENT,
+      relay: { attributedTo: PERSON, channel: "voice call", questionId: "pair", ...relay } });
+    // Not a refusal: still pending for the requester, and nothing handed over.
+    expect(await f.poll()).toMatchObject({ http: 200, body: { status: "pending", code: f.issued.code }, leaksToken: false });
+    // The relayed answer reaches the receiving agent.
+    const returned = f.repo.list({ limit: 1000 }).filter((item) => item.destinationSession === OPERATOR && item.qitemId !== f.ask);
+    expect(returned.map((item) => item.body).join("\n")).toContain(relay.text);
+    // Its explicit decision is accepted, not refused as already decided.
+    expect(await f.decide(f.issued.code, decision, OPERATOR)).toMatchObject({ status: 200, body: { ok: true, decision, by: OPERATOR } });
+    expect(await f.poll()).toEqual({ http: 200, body: expected, leaksToken: decision === "approve" });
   });
 
   it("a decision is made once: a second one, an unknown request or a malformed call changes nothing", async () => {

@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import nodePath from "node:path";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
@@ -7,10 +6,10 @@ import {
   inspectSkillDirectory, reconcileSkillLoadout, resolveSkillLoadout,
   type CatalogSkill, type ReconcileSkillLoadoutResult, type SkillRuntime,
 } from "./skill-catalog.js";
-import { parseSkillFrontmatter } from "./skill-discovery.js";
+import type { SkillRejection } from "./skill-discovery.js";
 import { readFootprintAnswer, type FootprintAnswer } from "./footprint-choice.js";
 import type { SettingsStore } from "./user-settings/settings-store.js";
-import { seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, type SeatSkillPaths, SEAT_SKILL_ROUTER_ID, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
+import { scanSeatSkills, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, type SeatSkillPaths, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
 import { seatLaunchAdditionsReport, type SeatLaunchAdditionsReport } from "./seat-launch-additions.js";
 
 // OPR.0.7.0.13 (B) — the seat mode of `rig skill loadout`: inspect a seat's stored selection, or apply it and tell the
@@ -31,7 +30,7 @@ export interface SeatRef {
   nodeId: string;
   rigId: string;
   logicalId: string;
-  runtime: "claude-code" | "codex";
+  runtime: "claude-code" | "codex" | "omp-tui";
   sessionName: string;
   cwd: string;
 }
@@ -53,6 +52,9 @@ export interface SeatSkillInspection {
   seat: SeatRef;
   storage: string | null;
   skills: SeatSkill[];
+  /** Each SKILL.md in the seat's storage that OpenRig couldn't index, with the parser's own reason, as the files are now.
+   *  The files are unchanged, and the seat's harness may still load them itself. */
+  rejected: SkillRejection[];
   catalogDigest: string | null;
   occupant: string | null;
   /** The latest delivery attempt to the current occupant, if any. */
@@ -85,9 +87,9 @@ export function resolveSeat(db: Db, sessionName: string): { ok: true; seat: Seat
     FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`).get(sessionName) as
     { nodeId: string; rigId: string; logicalId: string; runtime: string | null; cwd: string | null } | undefined;
   if (!row) return { ok: false, error: `no OpenRig seat has the session ${sessionName}` };
-  if (row.runtime !== "claude-code" && row.runtime !== "codex") {
+  if (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui") {
     const runtime = row.runtime ?? "unknown";
-    return { ok: false, error: `${sessionName} is a ${runtime} seat; seat skills are kept for Claude Code and Codex seats`, unsupportedRuntime: runtime };
+    return { ok: false, error: `${sessionName} is a ${runtime} seat; seat skills are kept for Claude Code, Codex and OMP seats`, unsupportedRuntime: runtime };
   }
   return { ok: true, seat: { nodeId: row.nodeId, rigId: row.rigId, logicalId: row.logicalId, runtime: row.runtime, sessionName, cwd: row.cwd ?? "." } };
 }
@@ -121,32 +123,19 @@ export function recoverSeatSkillAttempts(db: Database.Database): number {
   return new OutboxHandler(db).reconcileAbandonedSending(SEAT_SKILL_ATTEMPT_PREFIX);
 }
 
-function listSkills(paths: SeatSkillPaths): SeatSkill[] {
-  let ids: string[] = [];
-  // As in the catalog: only OpenRig's own generated router is left out; anything else under that name is listed.
-  const routerGenerated = resolveSeatSkillRouter(paths).written;
-  try { ids = fs.readdirSync(paths.skillsRoot, { withFileTypes: true }).filter((e) => e.isDirectory() && !(e.name === SEAT_SKILL_ROUTER_ID && routerGenerated)).map((e) => e.name).sort(); } catch {}
-  const out: SeatSkill[] = [];
-  for (const id of ids) {
-    const file = nodePath.join(paths.skillsRoot, id, "SKILL.md");
-    try {
-      const parsed = parseSkillFrontmatter(fs.readFileSync(file, "utf8"));
-      if (parsed.ok) out.push({ id: String(parsed.frontmatter.name), trigger: String(parsed.frontmatter.description).replace(/\s+/g, " ").trim(), path: file });
-    } catch {}
-  }
-  return out;
-}
-
 /** What a seat has on disk, and what its current occupant was last sent. Reads only. */
 export function inspectSeatSkills(seat: SeatRef, occupant: string | null, db?: Database.Database,
   bootstrapLine: SeatSkillInspection["bootstrapLine"] = null): SeatSkillInspection {
   const paths = pathsOf(seat);
   const exists = fs.existsSync(paths.root);
   const digest = (() => { try { return createHash("sha256").update(fs.readFileSync(paths.catalogPath)).digest("hex"); } catch { return null; } })();
+  // The same scan the catalog is built from, so the two agree on what was indexed and why the rest wasn't.
+  const scan = exists ? scanSeatSkills(paths) : { skills: [], rejected: [] };
   return {
     seat,
     storage: exists ? paths.root : null,
-    skills: exists ? listSkills(paths) : [],
+    skills: scan.skills.map((skill) => ({ id: skill.id, trigger: skill.description, path: skill.file })),
+    rejected: scan.rejected,
     router: exists ? resolveSeatSkillRouter(paths) : null,
     bootstrapLine,
     launchAdditions: seat.runtime === "claude-code" ? seatLaunchAdditionsReport(paths) : null,
@@ -204,7 +193,7 @@ export async function applySeatSkills(input: {
     try { writeSeatSkillRouter(paths); } catch { /* reported by the inspection: the router isn't there as written */ }
   }
   const result = (delivery: SeatSkillApplyResult["delivery"]): SeatSkillApplyResult => ({ inspection: inspectSeatSkills(seat, input.occupant, db, input.bootstrapLine ?? null), disk, delivery });
-  if (seat.runtime !== "codex") return result({ state: "not-sent", reason: "a Claude seat reads its skills from its own plugin; nothing is sent to the running session" });
+  if (seat.runtime !== "codex") return result({ state: "not-sent", reason: seat.runtime === "omp-tui" ? "native skills are read at launch; reload or relaunch OMP to discover newly installed skills" : "a Claude seat reads its skills from its own plugin; nothing is sent to the running session" });
   // An unreadable selection never reaches the catalog or the seat.
   if (!disk.ok) return result({ state: "not-sent", reason: disk.selection === "unreadable"
     ? "the seat's stored selection couldn't be read, so nothing was reconciled or sent" : "the seat's selection was not reconciled, so its list was not sent" });

@@ -21,10 +21,12 @@ export function chatroomWatchTmuxArgs(rig: string): string[] {
     "rig", "chatroom", "watch", "--", tmuxArg(rig)];
 }
 
-/** The printed attach line. The session gets tmux's final-`;` escape, then is quoted for a shell when it needs it, so a
- *  pasted line attaches to that exact session; a name that needs neither prints as it is. */
+/** The printed attach line. The target is `<session>:`, the session alone: tmux reads a `-t` target as
+ *  session:window.pane, so without the colon a name tmux kept a `.` in (tmux 3.7a and later keep it; 3.7 refuses it;
+ *  earlier versions write `_`) is read as a window and a pane. Because the argument ends in `:`, a session name's final `;`
+ *  needs no `\` here. It's quoted for a shell when it needs it, so a pasted line attaches to that exact session. */
 export function chatroomAttachHint(session: string): string {
-  return `Attach with: tmux attach -t ${shellWord(tmuxArg(session))}`;
+  return `Attach with: tmux attach -t ${shellWord(`${session}:`)}`;
 }
 
 /** tmux ends a command at an argument that ends in `;`, unless a `\` comes before it, so a final `;` gets that `\`. */
@@ -338,12 +340,12 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
       const timeoutMs = timeoutSeconds * 1000;
       const pollIntervalMs = 3000;
 
-      // Bootstrap cursor: use --after if provided, otherwise generate a ULID at start time
-      // as a practical time-based baseline. Messages with IDs after this point are considered new.
+      // Without --after, include every ULID in the starting millisecond: an independently
+      // generated random suffix could sort after a message that arrives in that same millisecond.
       let cursor = opts.after ?? "";
       if (!cursor) {
-        const { monotonicFactory } = await import("ulid");
-        cursor = monotonicFactory()();
+        const { encodeTime } = await import("ulid");
+        cursor = encodeTime(Date.now() - 1, 10) + "ZZZZZZZZZZZZZZZZ";
       }
 
       // Build filter params

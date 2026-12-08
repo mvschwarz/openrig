@@ -50,6 +50,9 @@ interface CodexResumeOptions {
   upgradeCorePlugin?: (tmuxSessionName: string, codexHome?: string) => Promise<void>;
   /** Process rows for the idle-shell check; defaults to the OS listing. */
   listProcesses?: NativeProcessLister;
+  /** The launch override that leaves the person's conversation plugin out of the resumed seat, for the Codex home it
+   *  resumes in (`CodexRuntimeAdapter.conversationPluginOff`). Absent: none is added. */
+  conversationPluginOff?: (codexHome: string | undefined, seat: { cwd: string; profile?: string }) => Promise<{ arg: string; notes: string[] }>;
 }
 
 export class CodexResumeAdapter {
@@ -148,8 +151,9 @@ export class CodexResumeAdapter {
     if (codexGuidance && unverifiedGuidance) codexGuidance.configuration = { reason: unverifiedGuidance };
     const appliedLaunch = choice ? choice.observation : observeCodexSandbox(posture);
     if (policyWarning) appliedLaunch.reason = policyWarning;
+    const conversationPlugin = await this.options.conversationPluginOff?.(codexHome, { cwd, ...(codexConfigProfile ? { profile: codexConfigProfile } : {}) }) ?? { arg: "", notes: [] };
     const postureArg = posture + operationalLaunchArg("codex", choice ? { nonInterruptive }
-      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture });
+      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture }) + conversationPlugin.arg;
     const readNetworkDefault = this.options.readNetworkDefault;
     const networkArg = choice ? "" : await codexNetworkDefaultArg(readNetworkDefault,
       appliedLaunch, cwd, tmuxSessionName, unverifiedGuidance ? undefined : codexGuidance, seatCodexHome);
@@ -160,7 +164,8 @@ export class CodexResumeAdapter {
     // The seat's own writable roots, as a launch gets them: its git metadata dirs (so it can still commit) and its topology
     // folder (its LEARNED.md and recap). Only on the plain workspace-write floor: a named profile here isn't checked for
     // read-only, and Codex refuses a writable root under one, so it gets none. After the conversation id, so the resume
-    // proof reads the id even from a path with a space.
+    // proof reads the id even from a path with a space. -C names the seat's directory, as a fresh launch does: without it, a
+    // conversation recorded in another directory makes Codex ask which one to use.
     const plainFloor = !codexConfigProfile?.trim() && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write";
     const ownRoots = plainFloor
       ? [...(await this.options.resolveGitAddDirs?.(cwd) ?? []), this.options.prepareSeatFolder?.(tmuxSessionName)] : [];
@@ -174,7 +179,7 @@ export class CodexResumeAdapter {
       `${postureArg}${networkArg}${this.options.codexLoginShell?.() ? "" : codexNonLoginShellArg}`,
       daemonSupport?.kind === "supported",
       effort,
-    ) + ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join("");
+    ) + ` -C ${shellQuote(cwd)}` + ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join("");
 
     const launchEnv = [this.options.launchPath ? `PATH=${shellQuote(this.options.launchPath)}` : "", codexHome ? `CODEX_HOME=${shellQuote(codexHome)}` : ""].filter(Boolean);
     const staged = this.options.seatLaunchEnvironment
@@ -190,7 +195,10 @@ export class CodexResumeAdapter {
 
     const result = await this.verifyResume(tmuxSessionName);
     const launchFacts = daemonSupport ? { ...appliedLaunch, daemonOptOut: daemonSupport.kind === "supported" } : appliedLaunch;
-    return result.ok ? { ...result, appliedLaunch: launchFacts, ...(policyWarning ? { warnings: [policyWarning] } : {}) } : result;
+    const notes = [...(policyWarning ? [policyWarning] : []), ...conversationPlugin.notes];
+    if (result.ok) return { ...result, appliedLaunch: launchFacts, ...(notes.length ? { warnings: notes } : {}) };
+    // A resume that didn't complete (such as one held at the hook review an older Codex can't skip) keeps the launch's notes.
+    return notes.length ? { ...result, warnings: [...(result.warnings ?? []), ...notes] } : result;
   }
 
   // Mirrors ClaudeResumeAdapter.verifyResume: poll the pane, run the native

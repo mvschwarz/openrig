@@ -9,6 +9,7 @@
 // The glance test is the bar: same fact type, same visual place, every page.
 import type { Action } from "./types.js";
 import type { Token } from "./theme.js";
+import { columnIndex, columns } from "./visual-layout.js";
 
 /** First `end` UTF-16 units of `text`, one shorter when that would split a surrogate pair. */
 export function sliceWhole(text: string, end: number): string {
@@ -32,6 +33,38 @@ export function escapeControlChars(text: string): string {
   return text.replace(/\t/g, "    ").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, (ch) => `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`);
 }
 
+const detailGraphemes = new Intl.Segmenter();
+
+/** Keep only the current row and its word-wrap suffix, even for a long source line. */
+function wrapUnicode(text: string, room: number): string[] {
+  const rows: string[] = [];
+  let parts: Array<{ text: string; width: number }> = [];
+  let indent = "";
+  let used = 0;
+  const emit = () => {
+    let cut = parts.length;
+    let at = indent.length;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i]!.text === " " && at >= room / 2) cut = i;
+      at += parts[i]!.width;
+    }
+    rows.push(indent + parts.slice(0, cut).map((part) => part.text).join(""));
+    parts = parts.slice(cut);
+    while (parts.length && /^\s+$/.test(parts[0]!.text)) parts.shift();
+    indent = "    ";
+    used = indent.length + parts.reduce((sum, part) => sum + part.width, 0);
+  };
+  for (const { segment } of detailGraphemes.segment(text)) {
+    const width = columns(segment);
+    while (parts.length && used + width > room) emit();
+    if (indent && parts.length === 0 && /^\s+$/.test(segment)) continue;
+    parts.push({ text: segment, width });
+    used += width;
+  }
+  rows.push(indent + parts.map((part) => part.text).join(""));
+  return rows;
+}
+
 export function wrapDetailLines(lines: ContentLine[], width: number): ContentLine[] {
   const room = Math.max(8, width);
   // A ContentLine is one logical terminal row. YAML block scalars and current
@@ -42,8 +75,11 @@ export function wrapDetailLines(lines: ContentLine[], width: number): ContentLin
   })));
   return logical.flatMap((line) => {
     if (line.zones) return [line]; // tab hit zones retain the renderer's existing clipping rules
-    if (line.text.startsWith("  ──") && line.text.replace(/─+$/, "").length <= room) return [{ ...line, text: line.text.slice(0, room) }];
-    if (line.text.length <= room) return [line];
+    if (line.text.startsWith("  ──") && columns(line.text.replace(/─+$/, "")) <= room) return [{ ...line, text: line.text.slice(0, columnIndex(line.text, room)) }];
+    if (columns(line.text) <= room) return [line];
+    if (/[^\x20-\x7e]/.test(line.text)) {
+      return wrapUnicode(line.text, room).map((text, i) => ({ text, ...(i === 0 && line.action ? { action: line.action } : {}) }));
+    }
     const result: ContentLine[] = [];
     // Keep the source flat: prepending indent to the remaining suffix on every
     // row repeatedly flattens/copies a large unbroken file line.
@@ -86,7 +122,7 @@ export interface Section {
 }
 
 function pad(text: string, width: number): string {
-  return text.length >= width ? text : text + " ".repeat(width - text.length);
+  return text + " ".repeat(Math.max(0, width - columns(text)));
 }
 
 export function fieldLine(field: Field): ContentLine {

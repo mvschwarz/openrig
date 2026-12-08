@@ -8,6 +8,7 @@ import { shellQuote } from "./shell-quote.js";
 import { fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
 import { HOOK_BRIDGE_TIMEOUT_SECONDS } from "../domain/hook-bridge.js";
+import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 
 import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK } from "../../assets/claude-permission-policies.cjs";
 export { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK };
@@ -23,15 +24,17 @@ type LaunchChoice = Pick<NodeBinding, "kernelAuthority" | "teamPermissionDefault
 
 /** Slice 13: an opted-in Claude seat's hook bridge, merged into the session's one --settings value beside any hooks
  *  already there. SessionStart and Stop run the waiter as `asyncRewake` command hooks (Claude Code 2.1.322's schema:
- *  "runs in background and wakes the model on exit code 2"), with a timeout past an hour idle; UserPromptSubmit runs the
- *  quick turn marker. Each command is this daemon's node and the bundled script, quoted for the shell. */
+ *  "runs in background and wakes the model on exit code 2"), with a timeout past an hour idle, and so does StopFailure,
+ *  which Claude Code sends instead of Stop when an API error ends the turn; UserPromptSubmit runs the quick turn marker. Each command is this daemon's node and the bundled script, quoted for the shell. */
 export function withHookBridge(args: string[], on: boolean, script = fileURLToPath(new URL("../../assets/claude-hook-bridge.cjs", import.meta.url))): string[] {
   if (!on || !existsSync(script)) return args;
-  const command = (mode: string) => [process.execPath, script, mode].map(shellQuote).join(" ");
+  const node = durableNodeExecutable();
+  const command = (mode: string) => [node, script, mode].map(shellQuote).join(" ");
   const waiter = { type: "command", command: command("waiter"), asyncRewake: true, timeout: HOOK_BRIDGE_TIMEOUT_SECONDS };
   const bridge: Record<string, unknown[]> = {
     SessionStart: [{ hooks: [waiter] }],
     Stop: [{ hooks: [waiter] }],
+    StopFailure: [{ hooks: [waiter] }],
     UserPromptSubmit: [{ hooks: [{ type: "command", command: command("turn"), timeout: 5 }] }],
   };
   const at = args.indexOf("--settings");
@@ -71,7 +74,7 @@ function claudeCommandSettings(kind: "kernel" | "team"): string[] {
   const permissions = { allow, ...(ask.length ? { ask } : {}) };
   const hook = fileURLToPath(new URL("../../assets/claude-team-permissions.cjs", import.meta.url));
   if (!existsSync(hook)) return ["--settings", JSON.stringify({ permissions })];
-  const command = [process.execPath, hook, kind].map(shellQuote).join(" ");
+  const command = [durableNodeExecutable(), hook, kind].map(shellQuote).join(" ");
   return ["--settings", JSON.stringify({
     permissions: { allow },
     hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command, timeout: 5 }] }] },

@@ -69,6 +69,23 @@ describe("a Codex launch's project guidance budget", () => {
     expect(warning).not.toContain("OTHER_GUIDE.md");
   });
 
+  it("warns when a path-style root marker brings an ancestor file inside the budget", () => {
+    write(join(project, ".project", "root"), "");
+    const parent = join(project, "AGENTS.md");
+    write(parent, "a".repeat(30_000));
+    write(join(root, "AGENTS.md"), "outside project");
+    write(target, "b".repeat(40_000));
+    recordCodexGuidanceWrite(observation, target, 40_000);
+    configuration({ project_doc_max_bytes: 65_536 }, [
+      { name: { type: "user" }, config: { project_root_markers: [".project/root"] } },
+    ]);
+
+    const warning = codexGuidanceWarning(observation);
+    expect(warning).toContain("35536 bytes left under its 65536-byte project_doc_max_bytes limit");
+    expect(warning).toContain(parent);
+    expect(warning).not.toContain(join(root, "AGENTS.md"));
+  });
+
   it("uses the account root markers when the trusted project overrides them in the effective config", () => {
     write(join(project, ".git"), "gitdir: /fixture");
     const parent = join(project, "AGENTS.md");

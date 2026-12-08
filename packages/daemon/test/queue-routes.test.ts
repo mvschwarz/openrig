@@ -11,13 +11,15 @@ import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
 import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
 import { queueTransitionsArchiveSchema } from "../src/db/migrations/054_queue_transitions_archive.js";
 import { archiveIdentityProvenanceSchema } from "../src/db/migrations/082_archive_identity_provenance.js";
+import { missionControlActionsSchema } from "../src/db/migrations/037_mission_control_actions.js";
+import { queueTransferActivationSchema } from "../src/db/migrations/191_queue_transfer_activation.js";
+import { queueTransitionsArchiveActorIndexSchema } from "../src/db/migrations/201_queue_transitions_archive_actor_index.js";
 import { watchdogJobsSchema } from "../src/db/migrations/031_watchdog_jobs.js";
 import { inboxEntriesSchema } from "../src/db/migrations/026_inbox_entries.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
@@ -33,6 +35,7 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { setSelfHostId, getSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { expectLimitParsing } from "./helpers/limit-query-cases.js";
 import { noticeRosterReady } from "../src/domain/roster-ready-notice.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function buildApp(opts: {
   eventBus: EventBus;
@@ -85,6 +88,9 @@ describe("queue routes", () => {
       queueItemSummarySchema,
       i3IdentityProvenanceSchema, // P21 §4 era-stamp column on the queue-spine stores (last: needs all 4 tables)
       archiveIdentityProvenanceSchema, // the archive carries the same column, which retention requires
+      missionControlActionsSchema,
+      queueTransferActivationSchema,
+      queueTransitionsArchiveActorIndexSchema,
     ]);
     createWakeContractTable(db);
     bus = new EventBus(db);
@@ -99,6 +105,94 @@ describe("queue routes", () => {
     db.close();
     if (temporaryWorkspace) fs.rmSync(temporaryWorkspace, { recursive: true, force: true });
     temporaryWorkspace = undefined;
+  });
+
+  it("finds candidate transition notes across live and archived review history before applying the limit", async () => {
+    const commit = "a".repeat(40);
+    const add = db.prepare(`INSERT INTO queue_items
+      (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, tags, body, target_repo)
+      VALUES (?, '2020-01-01', '2020-01-01', ?, ?, 'done', 'routine', ?, ?, ?)`);
+    const note = (verdict: string, candidate = commit) =>
+      `{"schema":"aether.review/v1","commit":"${candidate}","verdict":"${verdict}"}`;
+    const live = db.prepare(`INSERT INTO queue_transitions
+      (qitem_id, ts, state, transition_note, actor_session, identity_provenance)
+      VALUES (?, '2026-12-06', 'done', ?, ?, ?)`);
+    const archived = db.prepare(`INSERT INTO queue_transitions_archive
+      (transition_id, qitem_id, ts, state, transition_note, actor_session, identity_provenance, archived_at)
+      VALUES (?, ?, '2020-01-01', 'done', ?, ?, 'transport:v1', '2026-12-07')`);
+    const unrelated = note("PASS", "b".repeat(40));
+    db.transaction(() => {
+      for (let i = 0; i < 4_101; i++) {
+        const id = `other-${i}`;
+        add.run(id, "writer@team", "reviewer@team", '["review"]', "Old unrelated review", "app");
+        live.run(id, unrelated, "reviewer@team", "transport:v1");
+        archived.run(10_000 + i * 2, id, unrelated, "reviewer@team");
+        archived.run(10_001 + i * 2, id, unrelated, "reviewer@team");
+      }
+      add.run("review-pass", "writer@team", "reviewer@team", '["review"]', commit, "app");
+      live.run("review-pass", note("PASS"), "reviewer@team", "transport:v1");
+      add.run("archived-fail", "writer@team", "former@team", '["review"]', "Reused prose row", "app");
+      archived.run(9000, "archived-fail", note("FAIL", "\\u0061" + "a".repeat(39)), "former@team");
+      db.exec(`INSERT INTO queue_transfer_ledger (
+        record_id, side, kind, transfer_id, archive_digest, origin_host_id, origin_minted_at,
+        destination_host_id, authorization_digest, mapping_digest, actor, recorded_at
+      ) VALUES ('activation', 'destination', 'activated', 'transfer', 'archive', 'origin', '2026-12-01',
+        'local', 'authorization', 'mapping', 'operator', '2026-12-06');
+      INSERT INTO queue_transfer_transition_origins
+        (transition_id, record_id, origin_transition_id, origin_host_id, origin_minted_at)
+        VALUES (9000, 'activation', 42, 'origin', '2026-12-01');`);
+      add.run("not-a-match", "writer@other", "reviewer@other", '["review"]', commit, "app");
+      live.run("not-a-match", note("FAIL"), "reviewer@other", "transport:v1");
+      add.run("outside-author", "writer@other", "reviewer@team", '["review"]', commit, "app");
+      live.run("outside-author", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("outside-reviewer", "writer@team", "reviewer@other", '["review"]', commit, "app");
+      live.run("outside-reviewer", note("FAIL"), "reviewer@other", "transport:v1");
+      add.run("other-rig-source", "writer@other@team", "reviewer@team", '["review"]', commit, "app");
+      live.run("other-rig-source", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("other-rig-destination", "writer@team", "reviewer@other@team", '["review"]', commit, "app");
+      live.run("other-rig-destination", note("FAIL"), "reviewer@other@team", "transport:v1");
+      add.run("host-qualified", "writer@team@remote", "reviewer@team@remote", '["review"]', commit, "app");
+      live.run("host-qualified", note("PASS"), "reviewer@team@remote", "transport:v1");
+      add.run("other-repo", "writer@team", "reviewer@team", '["review"]', commit, "other");
+      live.run("other-repo", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("wrong-tag", "writer@team", "reviewer@team", '["review-extra"]', commit, "app");
+      live.run("wrong-tag", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("names-only", "writer@team", "reviewer@team", '["review"]', commit, "app");
+      live.run("names-only", note("FAIL"), "reviewer@team", null);
+      live.run("names-only", note("FAIL"), "writer@team", "transport:v1");
+    })();
+
+    const query = `/api/queue/commit-transitions?rig=team&targetRepo=app&tag=review&commit=${commit}`;
+    const full = await app.request(query);
+    expect(full.status).toBe(200);
+    const response = await full.json();
+    expect(response).toMatchObject({ rig: "team", targetRepo: "app", tag: "review", commit, truncated: false });
+    expect(response.matches.map((match: { qitemId: string }) => match.qitemId)).toEqual([
+      "archived-fail", "host-qualified", "names-only", "review-pass",
+    ]);
+    expect(response.matches).toEqual(expect.arrayContaining([
+      expect.objectContaining({ qitemId: "review-pass", namesCommit: true, transitionNote: note("PASS") }),
+      expect.objectContaining({ qitemId: "archived-fail", namesCommit: false, transitionId: 9000,
+        transitionNote: note("FAIL", "\\u0061" + "a".repeat(39)), identityProvenance: "transport:v1",
+        importedFrom: { hostId: "origin", mintedAt: "2026-12-01", transitionId: 42 } }),
+      expect.objectContaining({ qitemId: "host-qualified", actorSession: "reviewer@team@remote",
+        transitionNote: note("PASS") }),
+      expect.objectContaining({ qitemId: "names-only", namesCommit: true, transitionNote: null }),
+    ]));
+    expect(response.matches.at(-1)).not.toHaveProperty("importedFrom");
+    const exact = await (await app.request(query + "&limit=4")).json();
+    expect(exact.truncated).toBe(false);
+    expect(exact.matches).toEqual(response.matches);
+    const truncated = await (await app.request(query + "&limit=2")).json();
+    expect(truncated.truncated).toBe(true);
+    expect(truncated.matches).toHaveLength(2);
+    expect((await app.request(query + "&limit=-1")).status).toBe(400);
+    expect((await app.request("/api/queue/commit-transitions?rig=team")).status).toBe(400);
+    for (const malformed of [commit.slice(1), commit.toUpperCase(), "z".repeat(40)]) {
+      const invalid = await app.request(query.replace(commit, malformed));
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ error: "invalid_commit_transition_scope" });
+    }
   });
 
   it("creates a blocked queue row and timer through one create request without an immediate nudge", async () => {
@@ -406,6 +500,63 @@ describe("queue routes", () => {
       expect(await response.json()).toMatchObject({ error: "invalid_blocked_on", field: "blockedOn" });
       expect(queueRepo.list()).toHaveLength(0);
     }
+  });
+
+  describe("#4541: a park on a blank blocker", () => {
+    const post = async (qitemId: string, body: Record<string, unknown>) => {
+      const response = await app.request(`/api/queue/${qitemId}/update`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "worker@rig" }, body: JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() as Record<string, any> };
+    };
+    const blankAdvisory = (body: Record<string, any>) => (body.advisories ?? []).find((advisory: { code?: string }) => advisory.code === "blank_blocker");
+    const armedTimer = (qitemId: string) => {
+      const wake = db.prepare("SELECT wake_ref FROM queue_transition_wakes WHERE qitem_id = ? AND phase = 'armed' ORDER BY transition_id DESC")
+        .get(qitemId) as { wake_ref: string } | undefined;
+      return wake ? { ref: wake.wake_ref, job: db.prepare("SELECT interval_seconds, state FROM watchdog_jobs WHERE job_id = ?").get(wake.wake_ref) } : undefined;
+    };
+    async function claimed() {
+      const row = await queueRepo.create({ sourceSession: "orch@rig", destinationSession: "worker@rig", body: "Gated", nudge: false });
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "worker@rig" });
+      return row.qitemId;
+    }
+
+    it.each([
+      ["", undefined], ["   ", undefined], ["", 600], ["   ", 600],
+    ] as const)("blockedOn %j with wakeAfterSeconds %j parks as sent, registers the timer when asked, and warns", async (blank, wakeAfterSeconds) => {
+      const id = await claimed();
+      const { status, body } = await post(id, { state: "blocked", blockedOn: blank, transitionNote: "parked", ...(wakeAfterSeconds ? { wakeAfterSeconds } : {}) });
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ state: "blocked", blockedOn: blank });
+      expect(queueRepo.getById(id)).toMatchObject({ state: "blocked", blockedOn: blank });
+      const advisory = blankAdvisory(body);
+      expect(advisory).toMatchObject({ qitemId: id, blockedOn: blank, message: expect.stringContaining("parked on a blank blocker") });
+      if (wakeAfterSeconds) {
+        const timer = armedTimer(id);
+        expect(timer?.job).toMatchObject({ interval_seconds: 600, state: "active" });
+        expect(advisory.message).toContain(`Its timed wake (watchdog:${timer!.ref}) is due ${body.waiting.nextBackstop.dueAt}`);
+      } else {
+        expect(armedTimer(id)).toBeUndefined();
+        expect(advisory.message).toContain("No timed wake is set");
+      }
+    });
+
+    it("warns on a blank blocker restored from the park before a claim, and an explicit blocker still replaces it", async () => {
+      const id = await claimed();
+      expect((await post(id, { state: "blocked", blockedOn: "   ", transitionNote: "parked" })).status).toBe(200);
+      queueRepo.claim({ qitemId: id, destinationSession: "worker@rig" });
+      expect(queueRepo.getById(id)).toMatchObject({ state: "in-progress", blockedOn: null });
+
+      const restored = await post(id, { state: "blocked", transitionNote: "parked again" });
+      expect(restored.status).toBe(200);
+      expect(restored.body).toMatchObject({ state: "blocked", blockedOn: "   " });
+      expect(blankAdvisory(restored.body)).toMatchObject({ blockedOn: "   " });
+
+      const replaced = await post(id, { state: "blocked", blockedOn: "external:vendor-fix", transitionNote: "waiting on the vendor" });
+      expect(replaced.status).toBe(200);
+      expect(replaced.body).toMatchObject({ state: "blocked", blockedOn: "external:vendor-fix" });
+      expect(blankAdvisory(replaced.body)).toBeUndefined();
+    });
   });
 
   it("`POST /:qitemId/fallback` keeps today's behaviour: it passes no guard, moves the row as before, and stages no fallback wake.", async () => {
@@ -1656,6 +1807,24 @@ describe("queue routes", () => {
       });
     });
 
+    it.each(["claim", "update"])("keeps the note window when the holder resumes a blocked item by %s", async (resume) => {
+      const row = await create();
+      const id = row.qitemId;
+      queueRepo.claim({ qitemId: id, destinationSession: "b@r" });
+      expect((await update(id, "a@r", { transitionNote: "first note" })).status).toBe(200);
+      expect((await update(id, "b@r", { state: "blocked", blockedOn: "external:approval" })).status).toBe(200);
+      expect((await update(id, "c@r", { transitionNote: "second note" })).status).toBe(200);
+      expect((await show(id)).notesSinceClaim).toMatchObject({ count: 2 });
+      const res = resume === "claim"
+        ? await app.request(`/api/queue/${id}/claim`, {
+          method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "b@r" },
+          body: JSON.stringify({ destinationSession: "b@r" }),
+        })
+        : await update(id, "b@r", { state: "in-progress" });
+      expect(res.status).toBe(200);
+      expect(await show(id)).toMatchObject({ state: "in-progress", notesSinceClaim: { count: 2, latest: { excerpt: "second note" } } });
+    });
+
     it("uses the new claim after unclaim and omits the summary on close", async () => {
       const row = await create();
       queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
@@ -2383,6 +2552,30 @@ describe("queue routes", () => {
     expect(tlist[0]!.state).toBe("pending");
   });
 
+  it("reads stored transition history without inspecting the owner's live activity", async () => {
+    const item = await queueRepo.create({ sourceSession: "a@r", destinationSession: "b@r", body: "review" });
+    const expected = queueRepo.listTransitions(item.qitemId);
+    const activity = vi.fn(() => null);
+    queueRepo.attachActivityReader(activity);
+
+    const response = await app.request(`/api/queue/${item.qitemId}/transitions`);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(expected);
+    expect(activity).not.toHaveBeenCalled();
+  });
+
+  it("returns a missing history's 404 without inspecting live activity", async () => {
+    const activity = vi.fn(() => null);
+    queueRepo.attachActivityReader(activity);
+
+    const response = await app.request("/api/queue/missing-row/transitions");
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "qitem_not_found" });
+    expect(activity).not.toHaveBeenCalled();
+  });
+
   it("inbox drop / absorb / deny round-trip", async () => {
     const drop = await app.request("/api/queue/inbox/drop", {
       method: "POST",
@@ -2690,6 +2883,34 @@ describe("queue routes", () => {
     expect((await ids("attention=1")).length).toBe(1);
     expect(await ids(`attention=1&updatedSince=${encodeURIComponent("2999-01-01T00:00:00Z")}`)).toEqual([]);
     expect(await ids(`attention=1&handedOffFrom=${source}`)).toEqual([]);
+  });
+
+  it("GET /api/queue/list applies an inclusive updatedSince with destination and state before the limit", async () => {
+    const seed = async (destinationSession: string, state: "pending" | "done", time: string, created: string) => {
+      const { qitemId } = await queueRepo.create({ sourceSession: "a@r", destinationSession, body: "time filter", nudge: false });
+      db.prepare("UPDATE queue_items SET ts_updated = ?, ts_created = ?, state = ? WHERE qitem_id = ?")
+        .run(`2026-12-01T05:00:00.${time}Z`, `2026-12-01T00:00:00.${created}Z`, state, qitemId);
+      return qitemId;
+    };
+    const at = await seed("b@r", "pending", "001", "001");
+    const after = await seed("b@r", "pending", "002", "002");
+    await seed("b@r", "pending", "000", "003");
+    await seed("b@r", "done", "003", "004");
+    await seed("c@r", "pending", "004", "005");
+
+    const params = new URLSearchParams({
+      destinationSession: "b@r", state: "pending", updatedSince: "2026-12-01T00:00:00.001-05:00",
+    });
+    const compact = await app.request(`/api/queue/list?${params}&compact=1&limit=1`);
+    expect(compact.headers.get("X-OpenRig-Truncated")).toBe("1");
+    expect(await compact.json()).toMatchObject([{ qitemId: after, tsUpdated: "2026-12-01T05:00:00.002Z" }]);
+
+    const full = await app.request(`/api/queue/list?${params}&limit=2`);
+    expect(full.headers.get("X-OpenRig-Truncated")).toBe("0");
+    expect(await full.json()).toMatchObject([
+      { qitemId: after, tsUpdated: "2026-12-01T05:00:00.002Z" },
+      { qitemId: at, tsUpdated: "2026-12-01T05:00:00.001Z" },
+    ]);
   });
 
   it("GET /api/queue/list?sort=updated picks a bounded window by latest update, so an old item closed last is in it", async () => {
@@ -3566,8 +3787,7 @@ describe("queue routes", () => {
       const catalog = path.join(temporaryWorkspace, "workspace.yaml");
       for (const project of ["alpha", "beta"]) fs.mkdirSync(path.join(temporaryWorkspace, project, "src"), { recursive: true });
       fs.writeFileSync(catalog, "projects:\n  - id: alpha\n    root: alpha\n  - id: beta\n    root: beta\n");
-      const seats = createDb();
-      migrate(seats, ALL_MIGRATIONS);
+      const seats = createAllMigrationsTestDb();
       seats.prepare("INSERT INTO rigs (id, name) VALUES ('rig-1', 'r')").run();
       seats.prepare("INSERT INTO nodes (id, rig_id, logical_id, cwd) VALUES ('node-1', 'rig-1', 'bob', ?)")
         .run(path.join(temporaryWorkspace, "beta", "src"));

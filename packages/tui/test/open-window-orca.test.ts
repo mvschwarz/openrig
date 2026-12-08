@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DaemonClient } from "../src/daemon-client.js";
 import { demoSnapshot } from "../src/demo-data.js";
+import { parseCommand } from "../src/grammar.js";
+import { renderScreen } from "../src/render.js";
 import { createViewState } from "../src/state.js";
-import { openTerminalInWindow, terminalWindowNotice, windowTarget } from "../src/terminals/open-window.js";
+import { openTerminalInWindow, terminalWindowNotice, topologyTerminalPlan, windowTarget } from "../src/terminals/open-window.js";
 import { readTerminals, terminalLines } from "../src/terminals/terminal-model.js";
 
 const platform = process.platform;
@@ -85,6 +87,40 @@ describe("TUI Orca placement", () => {
     vi.stubEnv("HERDR_PANE_ID", "pane-1");
     vi.stubEnv("HERDR_SOCKET_PATH", "/tmp/herdr.sock");
     expect(await windowTarget(viewer)).toEqual({ provider: "herdr" });
+  });
+
+  it("opens from the shared Topology link once, using a fresh plan without navigating to a preview", async () => {
+    const f = terminalFixture([[local]]);
+    const cli = cliFixture({ provider: "orca", ok: true, opened: ["local"], absent: [], degraded: [], pages: 1 });
+    const snapshot = demoSnapshot();
+    snapshot.hosts[0]!.rigs.find(rig => rig.name === "openrig-build")!.id = "demo";
+    const state = createViewState({ instanceId: "orca-topology", getSnapshot: () => snapshot });
+    state.dispatch(parseCommand("rig openrig-build"));
+    const screen = renderScreen(state.get(), snapshot, { cols: 140, rows: 42 });
+    const line = screen.lines.findIndex(text => text.includes("Open terminals ▸ rig openrig-build"));
+    const shortcut = screen.contentTargets.find(hit => hit.y === line + 1)?.action;
+    expect(shortcut).toEqual({ type: "act", act: "open-terminal", view });
+    if (shortcut?.type !== "act" || shortcut.act !== "open-terminal") throw new Error("Topology Open link missing");
+    const plan = await topologyTerminalPlan(f.client, shortcut.view, (await windowTarget(viewer)).provider, shortcut.expectedPlan);
+    expect(f.fetchImpl.mock.calls.map(([url]) => url)).toEqual([`${endpoint}/api/terminal/preview?view=rig%3Ademo&provider=herdr`]);
+    await expect(openTerminalInWindow(shortcut.view, endpoint, cli.entry, plan)).resolves.toMatchObject({ provider: "orca", ok: true });
+    expect(cli.calls()).toEqual([{ url: endpoint, workspace,
+      args: ["terminal", "open", "--provider", "orca", "--orca-reveal", "--json", "--expected-plan", "current-plan", "--", view] }]);
+  });
+
+  it("does not read a new plan for other providers, remote endpoints or a plan already previewed", async () => {
+    const f = terminalFixture([[local]]);
+    await expect(topologyTerminalPlan(f.client, view, "herdr-app")).resolves.toBeUndefined();
+    await expect(topologyTerminalPlan(f.client, view, "orca", "shown-plan")).resolves.toBe("shown-plan");
+    expect(f.fetchImpl).not.toHaveBeenCalled();
+    const remoteFixture = terminalFixture([[local]], "current-plan", "http://selected.example:7433");
+    await expect(topologyTerminalPlan(remoteFixture.client, view, "orca")).resolves.toBeUndefined();
+    expect(remoteFixture.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("refuses a direct Orca open without a confirmed plan", async () => {
+    const f = terminalFixture([[local]], null);
+    await expect(topologyTerminalPlan(f.client, view, "orca")).rejects.toThrow("did not confirm a terminal preview plan");
   });
 
   it("previews passively with the existing daemon contract, then opens the same plan in Orca once", async () => {

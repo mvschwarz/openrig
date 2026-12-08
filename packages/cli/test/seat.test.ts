@@ -322,6 +322,41 @@ describe("seat typing guard commands", () => {
     expect(result.logs).toContain(`Managed compaction (compacting): ${detail}`);
   });
 
+  it("#4219: prints observed compactions, the Pi lower-bound note (also for none) and the managed attempt as not counted", async () => {
+    const logs = async (observed_compactions: Record<string, unknown>) => (await captureLogs(() => makeCommand(makeDeps({ status: 200,
+      data: { ...STATUS, observed_compactions } }, [])).parseAsync(["node", "rig", "seat", "status", "worker@test"]).then(() => undefined))).logs;
+    const bound = "Pi compaction entries without usage are not counted";
+    expect(await logs({ status: "known", reader: "pi_compaction_entry", lowerBound: bound, occupants: [] }))
+      .toContain(`Observed compactions: current occupant unknown (lower bound: ${bound}); details in --json`);
+    expect(await logs({ status: "known", reader: "pi_compaction_entry", lowerBound: bound,
+      occupants: [{ occupantGeneration: "g1", current: true, count: 2 }] }))
+      .toContain(`Observed compactions: current occupant 2 (lower bound: ${bound}); details in --json`);
+    // the current occupant is its own figure; earlier occupants and reports with no known occupant stay apart
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [
+      { occupantGeneration: "g2", current: true, count: 1 },
+      { occupantGeneration: "g1", current: false, count: 3 }, { occupantGeneration: null, current: false, count: 0 }] }))
+      .toContain("Observed compactions: current occupant 1; earlier: 3 (occupant g1); details in --json");
+    // the group with no known occupant is its own line
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g2", current: true, count: 1 },
+      { occupantGeneration: null, current: false, count: 0 }] })).toContain("  unknown occupant: none");
+    // reports that could not be confirmed are named beside the count, never in it; none shows no total
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g2", current: true, count: 2, unresolvedCount: 3 }] }))
+      .toContain("Observed compactions: current occupant 2, 3 unresolved; details in --json");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g2", current: true, count: 0, unresolvedCount: 4, foreignCount: 1 }] }))
+      .toContain("Observed compactions: current occupant none, 4 unresolved, 1 foreign; details in --json");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g2", current: true, count: 1 },
+      { occupantGeneration: null, current: false, count: 0, unresolvedCount: 2 }] }))
+      .toContain("  unknown occupant: none, 2 unresolved");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g1", current: true, count: 0 }] }))
+      .toContain("Observed compactions: current occupant none; details in --json");
+    expect(await logs({ status: "unknown", reason: "codex_signal_not_confirmed" }))
+      .toContain("Observed compactions: unknown (codex_signal_not_confirmed)");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g1", current: true, count: 0 }],
+      managedAttemptContext: { stage: "compacting", detail: "being compacted: /compact was submitted" } }))
+      .toEqual(expect.arrayContaining(["Observed compactions: current occupant none; details in --json",
+        "  Managed attempt (compacting, not counted above): being compacted: /compact was submitted"]));
+  });
+
   it("keeps the legacy on prefix when status reports hold", async () => {
     const paths: string[] = [];
     const deps = makeDeps({ status: 200, data: { ...STATUS, typingGuard: { desired: true, effective: true, effectiveMode: "hold", pending: false, heldCount: 0 } } }, paths);
@@ -683,6 +718,21 @@ describe("rig seat status", () => {
     expect(shown).toContain("Agent: not verified: the pane's foreground is zsh, not a verified hermes agent (identity check at "
       + "2026-11-27T12:15:30.000Z). It may have exited to its shell, or run behind a wrapper; rig capture dev-impl@seat-rig shows the pane.");
     expect((await run({})).some(line => line.startsWith("Agent:"))).toBe(false);
+  });
+
+  // #4443: a ready startup is the runtime; the conversation it was asked to resume is shown beside it until proven.
+  it("shows an unproven conversation beside a ready startup, and says nothing when the daemon serves none", async () => {
+    const run = async (extra: Record<string, unknown>) => {
+      const deps = makeDeps({ status: 200, data: { ...STATUS, runtime: "codex", startup_status: "ready", ...extra } }, []);
+      return (await captureLogs(async () => {
+        await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+      })).logs;
+    };
+    const shown = await run({ conversation_unverified: { since: "2026-12-04T15:00:20Z", detail: "Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted." } });
+    expect(shown).toContain("Startup: ready");
+    expect(shown).toContain("Conversation: unverified since 2026-12-04T15:00:20Z: the runtime is ready, but the conversation it was asked to "
+      + "resume isn't proven. A later match in Codex's own records marks it verified. Startup said: Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.");
+    expect((await run({})).some(line => line.startsWith("Conversation:"))).toBe(false);
   });
 
   // A seat joined with rig attach runs in someone else's program: OpenRig can't see its process, only what it writes.
@@ -1767,5 +1817,65 @@ describe("seat request deadlines (#260)", () => {
     const output = await run(deps, argv as string[], 5_000);
     expect(output).toHaveProperty("error");
     expect((output as { error: Error }).error.message).toContain("timed out after 5000ms");
+  });
+  it.each([false, true])("tells the operator where to read the expected occupant generation (nested=%s)", nested => {
+    const program = makeCommand(makeDeps({ status: 200, data: {} }, []));
+    const parent = nested ? program.commands.find(command => command.name() === "seat") : program;
+    const command = parent?.commands.find(command => command.name() === "handover");
+    if (!command) throw new Error("The handover command was not registered");
+    expect(command.helpInformation().replace(/\s+/g, " ")).toContain("rig seat runtime-home <seat> --json");
+  });
+
+  it.each([false, true])("#4265 checked request keeps unknown timeout outcome (recover=%s)", async recover => {
+    vi.useFakeTimers();
+    const { deps, fetchImpl } = slowClient(null, () => Response.json({}));
+    const result = captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "dev-impl@seat-rig",
+      "--reason", "conditional", "--expect-occupant", "18e2bc3c-4498-49f1-bcdc-174ea8ea624c", ...(recover ? ["--recover"] : []), "--json"]).then(() => undefined));
+    await vi.advanceTimersByTimeAsync(recover ? 60_000 : 120_000);
+    const output = await result;
+    expect(JSON.parse(output.logs.join("\n"))).toMatchObject({ code: "handover_outcome_unknown", status: "unknown" });
+    expect(output.logs.join(" ")).not.toContain("noEffect");
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+});
+
+
+describe("#4265 checked handover", () => {
+  const generation = "18e2bc3c-4498-49f1-bcdc-174ea8ea624c";
+  afterEach(() => { vi.restoreAllMocks(); process.exitCode = 0; });
+  it.each([false, true])("both command verbs use only the checked route (top-level=%s)", async top => {
+    const paths: string[] = [], bodies: unknown[] = [];
+    const output = vi.spyOn(console, "log").mockImplementation(() => {});
+    const deps = makeDeps({ status: 409, data: { ok: false, code: "occupant_changed", noEffect: true } }, paths, bodies);
+    await makeCommand(deps).parseAsync(["node", "rig", ...(top ? [] : ["seat"]), "handover", "dev-impl@seat-rig",
+      "--reason", "conditional recovery", "--source", "fork:dev-impl@seat-rig", "--expect-occupant", generation, "--json"]);
+    expect(paths).toEqual(["/api/seat/handover/dev-impl%40seat-rig/checked"]);
+    expect(bodies[0]).toMatchObject({ expectOccupant: generation, source: "fork:dev-impl@seat-rig" });
+    expect(output.mock.calls.flat().join(" ")).toContain('"noEffect": true');
+    expect(process.exitCode).toBe(1);
+  });
+  it.each([false, true])("an older daemon's plain-text 404 is a no-effect refusal without fallback (recover=%s)", async recover => {
+    const paths: string[] = [];
+    const output = vi.spyOn(console, "log").mockImplementation(() => {});
+    const deps: StatusDeps = { lifecycleDeps: mockLifecycleDeps(), clientFactory: url => new DaemonClient(url, {
+      fetchImpl: async url => { paths.push(String(url)); return new Response("404 Not Found", { status: 404 }); },
+    }) };
+    await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "dev-impl@seat-rig", "--reason", "conditional",
+      "--expect-occupant", generation, ...(recover ? ["--recover"] : []), "--json"]);
+    expect(paths).toHaveLength(1);
+    expect(paths[0]).toContain(`/checked${recover ? "/recover" : ""}`);
+    expect(output.mock.calls.flat().join(" ")).toContain('"code": "occupant_check_unavailable"');
+    expect(output.mock.calls.flat().join(" ")).toContain('"noEffect": true');
+    expect(process.exitCode).toBe(1);
+  });
+  it("recovery carries its expectation on the checked recovery request", async () => {
+    const paths: string[] = [], bodies: unknown[] = [];
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const deps = makeDeps({ status: 409, data: { ok: false, code: "occupant_changed", noEffect: true } }, paths, bodies);
+    await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "dev-impl@seat-rig", "--reason", "conditional",
+      "--expect-occupant", generation, "--recover", "--json"]);
+    expect(paths).toEqual(["/api/seat/handover/dev-impl%40seat-rig/checked/recover"]);
+    expect(bodies).toEqual([{ reason: "conditional", expectOccupant: generation }]);
   });
 });

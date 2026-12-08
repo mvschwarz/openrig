@@ -93,13 +93,23 @@ seconds, where they used to stop it at 5; the other OpenRig hooks keep theirs. S
 pass 5 seconds now completes instead of being stopped with nothing delivered, and a hook that hangs outside its lookups
 can hold a prompt for up to those 60 seconds.
 
+For native OMP seats (`runtime: omp-tui`), the wrapper allows 25 seconds. Lookups get at most 23 seconds,
+leaving 1.5 seconds for the issue report and 0.5 seconds for process overhead. If
+`OPENRIG_REFOCUS_BUDGET_MS` exceeds 23000, the seat displays both budgets at session start.
+Refocus stays pending until OMP accepts the custom message into the conversation. If OMP cancels
+or retries prompt preparation, the next preparation can deliver the pending context.
+
 A configured REF resolution failure degrades loudly in the delivered payload while still completing the hook — a
 refocus must never break a seat's turn.
 
-**Overlapping events (unresolved).** Two hook runs for the same seat and occupant are not serialized. If they overlap,
-a `PostCompact` recorded while a prompt is delivering can be lost, and one refocus can be delivered twice. This is
-reproduced between hook processes; whether a harness overlaps these events for one session is not established, so it is
-an open gap, not one shown to be safe.
+**Coordinating events.** Hook runs share a per-occupant pending revision and delivery claim. A new `PostCompact`
+recorded while an earlier refocus is rendering remains due. A live delivery owner is honored even when the next hook
+cannot take the start guard. Before writing context, a coordinated delivery reserves the completion guard; if it is
+busy, that attempt emits no context and leaves the refocus pending for the next submission. An interrupted writer can
+retry, and another compaction in the same turn gets its own refocus. The guard covers the output callback and state
+update, not trace rendering or the daemon health report. These are hook-process controls, not evidence of native
+submission overlap or of the model consuming the output. Unavailable or unwritable coordination retains the existing
+fail-open delivery behavior; it does not guarantee one delivery when coordination fails.
 
 Failed trace or configured-content resolution keeps refocus due. After three
 consecutive failed attempts for the same seat and occupant, the hook emits one

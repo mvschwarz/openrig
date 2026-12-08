@@ -1,6 +1,7 @@
-import { Worker, type WorkerOptions } from "node:worker_threads";
+import type { Worker, WorkerOptions } from "node:worker_threads";
 import type Database from "better-sqlite3";
 import { cooperativeReadFile } from "../domain/execution-candidate-reader.js";
+import { startSqliteWorker, type SqliteWorker } from "./sqlite-worker.js";
 
 /**
  * Moves SQLite's WAL checkpoints off the daemon's event loop (#3895).
@@ -51,10 +52,6 @@ export const WAL_CAP_FACTOR = 4;
 /** `PRAGMA wal_checkpoint(NOOP)`, the size check that does no work, was added in SQLite 3.51.0. An older SQLite
  *  reads the unknown word as PASSIVE and would checkpoint on every poll, so the worker refuses to run on one. */
 const NOOP_CHECKPOINT_MIN_SQLITE = [3, 51, 0];
-const START_TIMEOUT_MS = 10_000;
-const STOP_TIMEOUT_MS = 5_000;
-/** How long a start that failed waits for the worker thread to end before startup goes on without it. */
-const START_FAILED_EXIT_WAIT_MS = 1_000;
 
 const SOURCE = new URL(`data:text/javascript,${encodeURIComponent(`
 import { parentPort, workerData } from "node:worker_threads";
@@ -146,12 +143,9 @@ export async function startWalCheckpointer(db: Database.Database, opts: WalCheck
   const pollMs = opts.pollMs ?? CHECKPOINT_POLL_MS;
 
   let active = false;
-  let stopping: Promise<void> | undefined;
   let warned = false;
-  let closedWatch: ReturnType<typeof setInterval> | undefined;
   const restore = () => {
     active = false;
-    clearInterval(closedWatch);
     if (db.open) db.pragma(`wal_autocheckpoint = ${thresholdPages}`);
   };
   const fallBack = (why: string) => {
@@ -162,83 +156,39 @@ export async function startWalCheckpointer(db: Database.Database, opts: WalCheck
     }
   };
 
-  // execArgv: [] as in profile-resolution-worker.ts: the worker needs none of the daemon's loaders or flags.
-  // new Worker() can throw where it stands (no thread to be had, for one), before there is a worker to listen to.
-  let worker: Worker;
-  try {
-    worker = (opts.spawn ?? ((source, options) => new Worker(source, options)))(SOURCE, {
-      execArgv: [],
-      workerData: {
-        file, pollMs, thresholdPages, capPages: thresholdPages * (opts.capFactor ?? WAL_CAP_FACTOR),
-        minSqlite: NOOP_CHECKPOINT_MIN_SQLITE, requireFrom: import.meta.url,
-      },
-    });
-  } catch (error) {
-    fallBack(`could not start (${error instanceof Error ? error.message : String(error)})`);
-    return null;
-  }
-  let stopped: () => void = () => {};
-  const stoppedPromise = new Promise<void>((resolve) => { stopped = resolve; });
-
-  // Every call gets the one stop, wait included: a second call made after the wait ran out must not wait on a worker
-  // thread that is still inside its fsync.
-  function stop(): Promise<void> {
-    stopping ??= stopOnce();
-    return stopping;
-  }
-  async function stopOnce(): Promise<void> {
-    clearInterval(closedWatch);
-    worker.postMessage("stop");
-    // A checkpoint in flight on a slow disk can outlast the wait. Shutdown goes on without it: the thread ends when
-    // its fsync returns, and a checkpoint cut short is as safe as a crash during one (the WAL still holds every frame).
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([stoppedPromise, new Promise<void>((resolve) => { timer = setTimeout(resolve, opts.stopTimeoutMs ?? STOP_TIMEOUT_MS); })]);
-    clearTimeout(timer);
-    void worker.terminate().catch(() => undefined);
-    if (active) restore();
-  }
-
-  const ready = await new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => { fallBack("did not start in time"); resolve(false); }, START_TIMEOUT_MS);
-    worker.on("message", (message: { type: string; message?: string }) => {
-      if (message.type === "ready") { clearTimeout(timer); resolve(true); }
-      else if (message.type === "failed") { clearTimeout(timer); fallBack(`could not start (${message.message})`); resolve(false); }
-      else if (message.type === "checkpoint-error" && !stopping) { fallBack(`failed a checkpoint (${message.message})`); void stop(); }
+  // Start, the ready/failed/stopped handshake, the bounded stop and the closed-connection watch are the shared
+  // lifecycle (sqlite-worker.ts). A checkpoint cut short by the stop's bound is as safe as a crash during one: the
+  // WAL still holds every frame. Until the worker is ready the main connection's automatic checkpoint was never turned
+  // off, so a start that fails changes nothing.
+  const worker: SqliteWorker | null = startSqliteWorker(db, {
+    file,
+    source: SOURCE,
+    workerData: {
+      pollMs, thresholdPages, capPages: thresholdPages * (opts.capFactor ?? WAL_CAP_FACTOR), minSqlite: NOOP_CHECKPOINT_MIN_SQLITE,
+    },
+    watchMs: pollMs,
+    stopTimeoutMs: opts.stopTimeoutMs,
+    spawn: opts.spawn,
+    onStartFailed: fallBack,
+    onLost: fallBack,
+    onReady: () => {
+      db.pragma("wal_autocheckpoint = 0");
+      active = true;
+    },
+    onMessage: (message) => {
+      if (message.type === "checkpoint-error" && !worker!.stopping) { fallBack(`failed a checkpoint (${message.message})`); void worker!.stop(); }
       // Over the cap the main connection checkpoints inside its own commits until the WAL has been reused.
       else if (message.type === "over-cap" && active && db.open) db.pragma(`wal_autocheckpoint = ${thresholdPages}`);
       else if (message.type === "under-cap" && active && db.open) db.pragma("wal_autocheckpoint = 0");
-      else if (message.type === "stopped") stopped();
-    });
-    worker.on("error", (error) => { clearTimeout(timer); if (!stopping) fallBack(`stopped with an error (${error.message})`); resolve(false); stopped(); });
-    worker.on("exit", () => { clearTimeout(timer); if (!stopping) fallBack("exited"); resolve(false); stopped(); });
+    },
+    // A daemon that exits without stop() loses nothing: frames not yet checkpointed stay in the WAL and the next open
+    // reads them.
+    onStopped: () => { if (active) restore(); },
   });
-
-  if (!ready || warned) {
-    // terminate() resolves when the thread has ended, and a thread inside a synchronous SQLite call (opening the file
-    // on a stalled disk) ends only when that call returns. Startup waits a moment for a tidy end and then goes on
-    // without it: the worker has not taken the checkpoints over, the main connection's automatic checkpoint was never
-    // turned off, and the thread ends at its next return to JavaScript without having polled.
-    worker.unref();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      worker.terminate().catch(() => undefined),
-      new Promise<void>((resolve) => { timer = setTimeout(resolve, START_FAILED_EXIT_WAIT_MS); }),
-    ]);
-    clearTimeout(timer);
-    return null;
-  }
-  // Never keeps the process alive on its own. A daemon that exits without stop() loses nothing: frames not yet
-  // checkpointed stay in the WAL and the next open reads them.
-  worker.unref();
-  db.pragma("wal_autocheckpoint = 0");
-  active = true;
-  // A caller that closes the connection without stop() (a test, a startup that failed later) must not leave the
-  // worker polling a file nobody writes.
-  closedWatch = setInterval(() => { if (!db.open) void stop(); }, pollMs);
-  closedWatch.unref();
+  if (!worker || !(await worker.ready)) return null;
 
   return {
     get active() { return active; },
-    stop,
+    stop: worker.stop,
   };
 }

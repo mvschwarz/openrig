@@ -368,8 +368,7 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
     expect([...(result.nodes[0]?.guidanceGaps ?? [])].sort()).toEqual(["SOP.md", "lead-role"]);
   });
 
-  // The other writers into a seat's folder follow the same rule: the restore's reapplied activity hooks, and the context
-  // monitor's collector on every poll, don't bring back a saved folder this machine doesn't have.
+  // Neither restoring activity hooks nor provisioning an adopted session's collector should recreate the missing folder.
   it("a saved folder this machine doesn't have stays absent through the restore's hooks and a context poll", async () => {
     const { rigId, guidanceFile } = launchedSeat();
     const collector = path.join(tmp, "collector.cjs");
@@ -388,8 +387,11 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
     expect(result.warnings.join("\n")).toContain(`activity-hooks: not written, because ${cwd} doesn't exist on this machine`);
     expect(result.nodes.find((n) => n.logicalId === "lead")?.restoreGaps).toEqual(
       ["claude_activity_hooks: the saved hooks could not be reapplied: skipped activity-hooks."]);
+    const adopted = rigRepo.addNode(rigId, "adopted", { runtime: "claude-code", cwd });
+    sessionRegistry.registerClaimedSession(adopted.id, "adopted@poc");
     await new ContextMonitor(db, { readAndNormalize: () => null, readCodexAndNormalize: () => null } as never, claude).pollOnce();
-    expect(provision).toHaveBeenCalledWith(expect.objectContaining({ cwd }));
+    expect(provision).toHaveBeenCalledTimes(1);
+    expect(provision).toHaveBeenCalledWith(expect.objectContaining({ nodeId: adopted.id, cwd }));
     expect(fs.existsSync(cwd), "after one context poll").toBe(false);
   });
 

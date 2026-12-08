@@ -372,6 +372,9 @@ describe("Capability 3 gateway relay — whole-capability production HTTP integr
       expect(deliveredEnvelope).toMatchObject({
         v: 1,
         deliveryId: parentDeliveryId,
+        // #3844: the real poller's push carries the row link, keyed like the owner receipt.
+        qitemId: ask.qitemId,
+        notificationKey: receipt!.notificationKey,
         recipient: { handle: "alice_ops" },
         intent: "decision",
         outcome: "interrupt",
@@ -562,6 +565,12 @@ describe("Capability 3 gateway relay — whole-capability production HTTP integr
     await waitForCondition(
       () => daemon.deps.queueRepo!.getById(infoUpdate.qitemId)?.state === "done",
     );
+
+    const updateReceipt = daemon.deps.queueRepo!.getRelayOwnerNotificationReceipt(infoUpdate.qitemId);
+    expect(updateReceipt).toBeDefined();
+    expect(updateRecord.envelope).toMatchObject({
+      qitemId: infoUpdate.qitemId, notificationKey: updateReceipt!.notificationKey,
+    });
 
     // Real serialized delivered-updates HTTP endpoint exposes deliveryOutcome: "accepted" for relay-accepted updates
     const deliveredUpdatesRes = await fetch(

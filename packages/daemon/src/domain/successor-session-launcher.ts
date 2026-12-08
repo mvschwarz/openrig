@@ -2,7 +2,8 @@ import { ActivityGrantStore } from "./activity-grants.js";
 import { ulid } from "ulid";
 import { SEAT_ENV_KEYS_VAR, diffSeatEnvKeys, parseSeatEnvKeys, seatEnvLaunchVars, type SeatEnv } from "./seat-env.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
-import { launchDirEnv } from "./seat-launch-environment.js";
+import { durableNodeExecutable } from "./durable-node-executable.js";
+import { launchDirEnv, recordSeatFolderEnvInSession, seatFolderEnvWarning } from "./seat-launch-environment.js";
 import type { PaneTerminal, SeatEnvironmentReconciliation, TmuxAdapter } from "../adapters/tmux.js";
 import type { DiscoveryRepository } from "./discovery-repository.js";
 import type { RuntimeHint } from "./discovery-types.js";
@@ -14,6 +15,7 @@ import type { AppliedLaunchObservation } from "./permission-drift.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
+import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { terminatePaneInPlace, type PaneTerminationResult } from "./pane-cutover.js";
 import type { NativeProcessLister } from "./native-process-lineage.js";
@@ -260,7 +262,7 @@ export class SuccessorSessionLauncher {
       ...seatEnvLaunchVars(declaredEnv),
       ...(input.node.seatProjectDir ? { [SEAT_PROJECT_DIR_ENV]: input.node.seatProjectDir } : {}),
       // Selected Claude and Codex plugin hooks use this interpreter, as at launch (node-launcher.ts).
-      ...(input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code") ? { [SEAT_NODE_ENV]: process.execPath } : {}),
+      ...(input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code") ? { [SEAT_NODE_ENV]: durableNodeExecutable() } : {}),
       // #3328: the folder the respawned pane starts in (its -c below), for every seat; it replaces the session's copy.
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration ?? undefined,
@@ -361,6 +363,10 @@ export class SuccessorSessionLauncher {
       return { ok: false, code: terminated.code ?? "retiree_not_terminated", step: "create_successor", message: terminated.message, replacementStarted: false };
     }
     input.onReplacementStarted?.();
+    // #3870: the tmux session's copy of the seat-folder variables follows this successor, as `env` gives them to its pane,
+    // so a later bare respawn (a Codex restart in place) or a new pane doesn't start from the retiree's folder. After the
+    // retiree has ended, so a failed stop leaves the session as it was.
+    const folderWarning = seatFolderEnvWarning(departingSession, await recordSeatFolderEnvInSession(this.tmuxAdapter, departingSession, env));
     // KI-14: the respawn command must be EXPLICIT. `respawn-pane` without a command re-runs the
     // pane's creation (or last-respawn) command — the default shell only for createSession panes.
     // Adopted/hand-recovered panes carry a full harness invocation there (`codex … resume
@@ -376,6 +382,7 @@ export class SuccessorSessionLauncher {
         code: (respawned as { code?: string }).code ?? "respawn_failed",
         step: "create_successor",
         replacementStarted: true,
+        ...(folderWarning ? { warnings: [folderWarning] } : {}),
         message: `Could not respawn the successor into pane "${pane.id}" of "${departingSession}": ${(respawned as { message?: string }).message ?? "respawn-pane failed"}`,
       };
     }
@@ -387,7 +394,8 @@ export class SuccessorSessionLauncher {
     // #3253: a failure from here on is after a respawn that may have gone on without the limit, so it carries the notice.
     const limitsNotice = respawned.processLimits ? { processLimits: respawned.processLimits } : {};
     // #3915: so do the warnings already raised. A failed handover is where an operator looks for them.
-    const warnings = [...preflightWarnings, ...(environmentWarning ? [environmentWarning] : []), ...(respawned.warnings ?? [])];
+    const warnings = [...preflightWarnings, ...(environmentWarning ? [environmentWarning] : []),
+      ...(folderWarning ? [folderWarning] : []), ...(respawned.warnings ?? [])];
     const warningsNotice = warnings.length ? { warnings } : {};
     const blank = await this.verifyPaneIsBlankShell(pane.id, blankShell);
     if (!blank.ok) {
@@ -483,7 +491,7 @@ export class SuccessorSessionLauncher {
       ...(input.node.runtime ? this.runtimeSessionEnv[input.node.runtime] : undefined),
       ...seatEnvLaunchVars(input.node.seatEnv ?? {}),
       ...(input.node.seatProjectDir ? { [SEAT_PROJECT_DIR_ENV]: input.node.seatProjectDir } : {}),
-      ...(input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code") ? { [SEAT_NODE_ENV]: process.execPath } : {}),
+      ...(input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code") ? { [SEAT_NODE_ENV]: durableNodeExecutable() } : {}),
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration,
     });
@@ -613,11 +621,15 @@ export class SuccessorSessionLauncher {
     }
     if (!readiness.ready) {
       revokeRun();
+      const attention = isAttentionRequiredReadinessCode(readiness.code);
+      // #4347: a launch whose script is still present (its run unconfirmed) says so, with the pane's last lines; an
+      // attention code means the agent ran.
+      const unrun = attention ? undefined : await describeUnrunLaunch(this.tmuxAdapter, binding.tmuxSession, binding.tmuxPane);
       return {
         ok: false,
         ...passedInput,
-        code: isAttentionRequiredReadinessCode(readiness.code) ? "successor_attention_required" : "successor_not_ready",
-        message: `Successor did not become a ready agent: ${readiness.reason ?? "readiness timeout"}`,
+        code: attention ? "successor_attention_required" : "successor_not_ready",
+        message: withUnrunLaunch(`Successor did not become a ready agent: ${readiness.reason ?? "readiness timeout"}`, unrun),
         launched: true,
         ...(resumeToken ? { resumeToken, resumeType } : {}),
         ...appliedLaunch,

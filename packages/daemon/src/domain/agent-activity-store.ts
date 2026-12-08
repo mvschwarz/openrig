@@ -1,4 +1,5 @@
 import { FRESHNESS_THRESHOLD_MS } from "./context-usage-store.js";
+import { recordClaudeCompactionReading } from "./compaction-observations.js";
 import { ActivityGrantStore, type ActivityGrant } from "./activity-grants.js";
 import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
@@ -10,6 +11,7 @@ import type Database from "better-sqlite3";
 import type { EventBus } from "./event-bus.js";
 import type { AgentActivity, PersistedEvent, RunnerObservation, RunnerObservations } from "./types.js";
 import { ELICITATION_DESCRIPTOR, PermissionStopObservations, unavailablePermissionStop, type PermissionStopStatus } from "./permission-stop-observation.js";
+import type { ActivityCondition, ExpectedActivity, ExpectedConversation } from "./expected-conversation.js";
 
 export const AGENT_ACTIVITY_FRESHNESS_MS = 5 * 60 * 1000;
 
@@ -172,12 +174,31 @@ export class AgentActivityStore {
 
   /** #99: whether a hook's Claude session id is the seat's own Claude session (its current resume token). A helper
    *  Claude started from the seat's shell posts as the seat but runs its own session, possibly on another login. */
-  private isSeatOwnClaudeSession(nodeId: string, hookSessionId: string | null | undefined): boolean {
-    const token = typeof hookSessionId === "string" ? hookSessionId.trim() : "";
-    if (!token) return false;
+  private claudeSessionOwnership(nodeId: string, hookSessionId: string | null | undefined): "own" | "foreign" | "unknown" {
+    const hook = typeof hookSessionId === "string" ? hookSessionId.trim() : "";
+    if (!hook) return "unknown";
     const row = this.db.prepare("SELECT resume_type, resume_token FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
       .get(nodeId) as { resume_type: string | null; resume_token: string | null } | undefined;
-    return row?.resume_type === "claude_id" && row.resume_token?.trim() === token;
+    const own = row?.resume_type === "claude_id" ? row.resume_token?.trim() : "";
+    return !own ? "unknown" : own === hook ? "own" : "foreign";
+  }
+
+  /** #4219: who a SessionStart(compact) report came from, by the session id the seat has stored. "own": the id is one of the
+   *  seat's own Claude sessions (any row, so a late predecessor report still matches). "foreign": the id is another seat's
+   *  recorded session, positive evidence of another session (checked even when this seat has no token yet). An id that matches no row of this seat is "unknown": the seat's
+   *  own session may have been replaced in place, and a helper in the same directory can overwrite the stored id (a
+   *  separate defect), so nothing is inferred. No id: "unknown". */
+  private compactReportOwnership(nodeId: string, hookSessionId: string | null | undefined): "own" | "foreign" | "unknown" {
+    const hook = typeof hookSessionId === "string" ? hookSessionId.trim() : "";
+    if (!hook) return "unknown";
+    const rows = this.db.prepare("SELECT resume_token FROM sessions WHERE node_id = ? AND resume_type = 'claude_id' AND resume_token IS NOT NULL AND resume_token <> ''")
+      .all(nodeId) as Array<{ resume_token: string }>;
+    if (rows.some((r) => r.resume_token.trim() === hook)) return "own";
+    return this.db.prepare("SELECT 1 FROM sessions WHERE node_id <> ? AND resume_type = 'claude_id' AND resume_token = ? LIMIT 1").get(nodeId, hook) ? "foreign" : "unknown";
+  }
+
+  private isSeatOwnClaudeSession(nodeId: string, hookSessionId: string | null | undefined): boolean {
+    return this.claudeSessionOwnership(nodeId, hookSessionId) === "own";
   }
 
   recordHookEvent(input: HookActivityInput): RecordHookActivityResult {
@@ -226,6 +247,14 @@ export class AgentActivityStore {
     if (input.hookAgentId !== undefined) activity.hookAgentId = input.hookAgentId;
     if (input.sourceSequence) activity.sourceSequence = input.sourceSequence;
     if (input.livenessSeconds) activity.livenessSeconds = input.livenessSeconds;
+    // #4219: a Claude SessionStart(compact) keeps the session it came from and whether that was the seat's own when it was
+    // recorded, so the count can tell the agent, a helper and a predecessor apart without inferring it later.
+    const compactReport = session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact";
+    const ownership = compactReport ? this.compactReportOwnership(session.node_id, input.sessionId) : null;
+    if (compactReport && ownership) {
+      activity.hookSessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim() : null;
+      activity.sessionOwnership = ownership;
+    }
     if (input.resetsAt && isClaudeRateLimitHook(activity.runtime, input.hookEvent, input.subtype)
       && this.isSeatOwnClaudeSession(session.node_id, input.sessionId)) {
       activity.resetsAt = input.resetsAt;
@@ -239,6 +268,12 @@ export class AgentActivityStore {
       runtime: activity.runtime ?? session.runtime,
       activity,
     });
+
+    // #4219: the readings around a compaction the seat's session reported (the event is the record; the count is derived).
+    // A report from a session known to be another seat's is not this seat's compaction.
+    if (compactReport && ownership !== "foreign") {
+      recordClaudeCompactionReading(this.db, { nodeId: session.node_id, eventSeq: event.seq, generation, observedAt: eventAt, hookSessionId: activity.hookSessionId }, sampledAt);
+    }
 
     return { ok: true, activity, event };
   }
@@ -381,6 +416,8 @@ export class AgentActivityStore {
       const observedAt = activity?.eventAt ? Date.parse(activity.eventAt) : NaN;
       const generation = activity?.generation;
       if (!(observedAt >= input.sinceMs) || typeof generation !== "string" || !fromThisOccupant(generation)) continue;
+      // A report from another seat's session is not this seat's compaction (the same attribution the count reads); unknown stays accepted.
+      if (activity?.sessionOwnership === "foreign") continue;
       if (!earliest || observedAt < earliest.observedAt) earliest = { observedAt, generation };
     }
     return earliest;
@@ -432,15 +469,15 @@ export class AgentActivityStore {
     const nodeId = input.nodeId ?? (input.sessionName ? this._resolveSession({ sessionName: input.sessionName })?.node_id : null);
     if (!nodeId) return null;
 
-    const payload = input.order === "source" ? this.latestBySourceOrder(nodeId, input.sessionName ?? null) : (() => {
+    const record = input.order === "source" ? this.latestBySourceOrder(nodeId, input.sessionName ?? null) : (() => {
       const row = this.db.prepare(
-        "SELECT payload FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1"
-      ).get(nodeId) as EventPayloadRow | undefined;
-      return row ? parseActivityPayload(row.payload) : null;
+        "SELECT payload, seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1"
+      ).get(nodeId) as (EventPayloadRow & { seq: number }) | undefined;
+      return row ? { seq: row.seq, payload: parseActivityPayload(row.payload) } : null;
     })();
-    if (!payload?.activity) return null;
-
-    const activity = payload.activity;
+    if (!record?.payload?.activity) return null;
+    const payload = record.payload;
+    const activity = { ...record.payload.activity, eventSeq: record.seq };
     if (input.sessionName && payload.sessionName !== input.sessionName) return null;
 
     const referenceTime = input.now ?? this.now();
@@ -490,6 +527,37 @@ export class AgentActivityStore {
       stale: false,
       generationProvenance,
     };
+  }
+
+  /** Compare accepted event identities for the occupant already verified by the conditional send. */
+  compareExpectedActivity(identity: ExpectedConversation, generation: string, expected: ExpectedActivity,
+    now = this.now()): ActivityCondition | "occupant_changed" {
+    const sessionName = physicalSessionName(this.db, identity.sessionName);
+    const original = this.db.prepare("SELECT payload FROM events WHERE seq = ? AND node_id = ? AND type = 'agent.activity'")
+      .get(expected.eventSeq, identity.nodeId) as EventPayloadRow | undefined;
+    const usable = (payload: ReturnType<typeof parseActivityPayload>, occupant: string) => {
+      const activity = payload?.activity;
+      if (payload?.sessionName !== sessionName || !activity || activity.generation !== occupant
+        || activity.runtime !== identity.runtime || activity.hookAgentId != null || typeof activity.eventAt !== "string"
+        || typeof activity.rawEvent !== "string" || !activity.rawEvent) return;
+      const at = Date.parse(activity.eventAt);
+      if (Number.isFinite(at) && now.getTime() - at <= this.freshnessMs) return { at, sequence: activity.sourceSequence ?? 0 };
+    };
+    const named = original && usable(parseActivityPayload(original.payload), expected.occupantGeneration);
+    if (!named) return "unchecked";
+    if (expected.occupantGeneration !== generation) return "occupant_changed";
+    const latest = this.latestBySourceOrder(identity.nodeId, sessionName);
+    if (!latest) return "unchecked";
+    const latestOrder = usable(latest.payload, generation);
+    if (latestOrder && latest.seq === expected.eventSeq) return "matched";
+    // An unrelated hook can obscure the latest main-session activity without disproving it.
+    const newestUsable = !latestOrder && this.latestBySourceOrder(identity.nodeId, sessionName,
+      payload => usable(payload, generation) !== undefined);
+    const current = latestOrder || (newestUsable && usable(newestUsable.payload, generation));
+    if (!current) return "unchecked";
+    // Emitter order can differ from acceptance order. An order tie alone cannot prove a different event came later.
+    return current.at > named.at || (current.at === named.at && current.sequence > named.sequence)
+      ? "superseded" : "unchecked";
   }
 
   /** The typed usage limit (Claude's StopFailure/rate_limit, Codex's at_limit) this occupant still held when the daemon
@@ -563,17 +631,24 @@ export class AgentActivityStore {
    *  SOURCE_ORDER_WINDOW records to arrive are ordered, and the session is chosen from those: a runner's heartbeat grows
    *  the history without bound, and a late post can't be behind more than the few still in flight. Filtering the session
    *  before the window would make SQLite walk a new session's whole earlier history. Read once per seat on a restart. */
-  private latestBySourceOrder(nodeId: string, sessionName: string | null): ReturnType<typeof parseActivityPayload> {
-    const row = this.db.prepare(`
-      SELECT payload FROM (
-        SELECT payload, seq FROM events
-        WHERE node_id = ? AND type = 'agent.activity'
-        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-      WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
-      ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC
-      LIMIT 1`).get(nodeId, sessionName, sessionName) as EventPayloadRow | undefined;
-    return row ? parseActivityPayload(row.payload) : null;
+  private latestBySourceOrder(nodeId: string, sessionName: string | null,
+    accept?: (payload: ReturnType<typeof parseActivityPayload>) => boolean): { seq: number; payload: ReturnType<typeof parseActivityPayload> } | null {
+    try {
+      const rows = this.db.prepare(`
+        SELECT payload, seq FROM (
+          SELECT payload, seq FROM events
+          WHERE node_id = ? AND type = 'agent.activity'
+          ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
+        WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
+        ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
+          COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC
+        ${accept ? "" : "LIMIT 1"}`).iterate(nodeId, sessionName, sessionName) as IterableIterator<EventPayloadRow & { seq: number }>;
+      for (const row of rows) {
+        const payload = parseActivityPayload(row.payload);
+        if (!accept || accept(payload)) return { seq: row.seq, payload };
+      }
+      return null;
+    } catch { return null; } // An unreadable window cannot prove which activity is current.
   }
 
   /** The occupant verdict getLatestForNode gives a record (W2a-1, above): a demoted row when the record isn't the
@@ -730,7 +805,7 @@ export class AgentActivityStore {
     if (!row) return null;
     // OMP identity is node-scoped so a reused session name on another node can
     // never receive this seat's resume token. Other runtimes keep main's lookup.
-    const sessionRow = (row.runtime === "omp"
+    const sessionRow = ((row.runtime === "omp" || row.runtime === "omp-tui")
       ? this.db.prepare("SELECT id FROM sessions WHERE session_name = ? AND node_id = ? ORDER BY id DESC LIMIT 1").get(row.session_name, row.node_id)
       : this.db.prepare("SELECT id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1").get(row.session_name)) as { id: string } | undefined;
     if (!sessionRow) return null;
@@ -793,7 +868,7 @@ export function hookEventState(rawEvent: string | null | undefined, rawSubtype: 
   if (rawEvent === "PermissionRequest") return seatRuntime === "codex" ? "unknown" : "needs_input";
   if (rawEvent === "PermissionPromptConfirmed") return "needs_input";
   if (rawEvent === "Notification") {
-    if (rawSubtype === "permission_prompt" || rawSubtype === "elicitation_dialog" || ((seatRuntime === "omp" || piRpc) && rawSubtype === "runtime_error")) return "needs_input";
+    if (rawSubtype === "permission_prompt" || rawSubtype === "elicitation_dialog" || ((seatRuntime === "omp" || seatRuntime === "omp-tui" || piRpc) && rawSubtype === "runtime_error")) return "needs_input";
     return rawSubtype === "idle_prompt" ? "idle" : "unknown";
   }
   // The runner posts Stop when its child process exits: nothing is at a prompt, so it isn't idle.
@@ -816,7 +891,7 @@ export function hookPrecedes(a: { eventAt?: string | null; sourceSequence?: numb
  *  `<runtime>_exited` means the same only on a session recorded as launched for a runner; any other seat keeps its
  *  existing reading. */
 export function isRunnerExit(rawSubtype: string | null | undefined, seatRuntime: string | null, communityRunner = false): boolean {
-  return (seatRuntime === "pi" || seatRuntime === "omp" || (communityRunner && !!seatRuntime))
+  return (seatRuntime === "pi" || seatRuntime === "omp" || seatRuntime === "omp-tui" || (communityRunner && !!seatRuntime))
     && rawSubtype === `${seatRuntime}_exited`;
 }
 

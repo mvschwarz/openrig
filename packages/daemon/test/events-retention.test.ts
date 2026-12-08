@@ -4,18 +4,11 @@ import { tmpdir } from "node:os";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { join, relative } from "node:path";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import {
-  PRUNABLE_EVENT_TYPES,
-  RETENTION_DEFAULTS,
-  eventsCutoffSql,
-  pruneEvents,
-  runQueueRetentionSweep,
-} from "../src/domain/queue-retention.js";
+import { PRUNABLE_EVENT_TYPES, RETENTION_DEFAULTS, eventsCutoffSql, pruneEvents, runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import { readTelemetryPage } from "../src/domain/finite-telemetry.js";
 import { startQueueRetentionScheduler } from "../src/index.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The events pass of the queue-retention sweep: an allowlist of history-only event types, a cutoff in
 // SQLite's own timestamp format, one bounded seq window per statement, and a persisted low-water mark.
@@ -30,8 +23,7 @@ afterEach(() => {
 });
 
 function makeDb(): Database.Database {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   open.push(db);
   return db;
 }
