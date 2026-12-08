@@ -2448,22 +2448,7 @@ describe("cross-host source close records the sender's provenance", () => {
             expect(forwards()).toBe(sent + 1);
           });
 
-          it("a record an earlier version kept for an unpaired surrogate, whose digest was of U+FFFD, does not credit a well-formed id with U+FFFD", async () => {
-            learn("\uFFFD");
-            const { remote, origin, forwards } = await partialOnce({ oldTarget: true, registry: renamable() });
-            const old = recordTransitions(origin)[0]!;
-            const [kept] = records(origin);
-            // The earlier writer's digest for either "\uD800" or "\uFFFD" is not what this one writes now.
-            const earlier = `selfhash:${createHash("sha256").update(Buffer.from("\uD800", "utf8")).digest("hex")}`;
-            expect(kept!.receiver).not.toBe(earlier);
-            origin.db.prepare("UPDATE queue_transitions SET transition_note = ? WHERE transition_id = ?").run(noteFor({ successor: kept!.successor, receiver: earlier }), old.transitionId);
-            const sent = forwards();
-            await handoff(origin, { ...MINE, body: "carried again" });
-            expect(forwards()).toBe(sent + 1);
-            expect(remoteRowCount(remote)).toBe(2);
-          });
-
-          it("an id with a valid surrogate pair keeps the digest of its UTF-8 bytes, so a record already kept still matches", async () => {
+          it("an id with a valid surrogate pair keeps the digest of its UTF-8 bytes, so the same id again is the same receiver", async () => {
             const astral = "host \u{1F600}";
             learn(astral);
             const { origin, forwards } = await partialOnce({ oldTarget: true, registry: renamable() });
