@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { exactSessionTarget } from "./tmux-attachment.js";
 import Database from "better-sqlite3";
 
 export const DESTROY_CONFIRM_TOKEN = "destroy-openrig-state";
@@ -290,7 +291,7 @@ export function findListeningPidWithLsof(port: number): number | null {
 
 export function killTmuxSessionWithCli(sessionName: string, serverArgs: readonly string[] = []): boolean {
   try {
-    execFileSync("tmux", [...serverArgs, "kill-session", "-t", `=${sessionName}`], { stdio: "ignore" });
+    execFileSync("tmux", [...serverArgs, "kill-session", "-t", exactSessionTarget(sessionName)], { stdio: "ignore" });
     return true;
   } catch {
     return false;

@@ -24,6 +24,7 @@ import { readAttemptOutcome, type SeatPoolSlot, type SeatPoolSlotsRepository } f
 import { parsePoolBlock, type SeatPoolSpec, type StoredSeatPool } from "./seat-pool-spec.js";
 import type { SeatPoolDispatchGuardRunner, SeatPoolDispatchGuardVerdict } from "./seat-pool-dispatch-guard.js";
 import { deriveCanonicalSessionName } from "./session-name.js";
+import { hasOtherSeatHistory, resolveCurrentSessionAddress } from "./session-registry.js";
 import { seatLaunchAdditionPathsForNode } from "./seat-launch-additions.js";
 import type { SeatSkillPaths } from "./seat-skill-storage.js";
 import type { AddMemberOutcome } from "./rigspec-instantiator.js";
@@ -528,7 +529,10 @@ export type SeatPoolDispatchWindowReads = SeatPoolStateReads & {
  * is found, with a stored block and its rig not held by `rig.stopped`. A pool whose block was removed drains, and one
  * whose block can't be read holds: neither has a window. Its room under `max` counts only while it can add: no add
  * refusal from the model member and no failed add holding new numbers. The latest drain step is read as the cycle reads
- * it, so the room counts for a row only when the cooldown ends before that row's wait does.
+ * it, so the room counts for a row only when the cooldown ends before that row's wait does. `sessionName` is the model
+ * seat when the queue reaches the model's node by it now (an adopted physical session too), or, when no node holds it
+ * now, when it is one of the model's canonical names that no other seat holds or held; a name another node holds now is
+ * not the model seat.
  */
 export function readSeatPoolDispatchWindow(deps: SeatPoolDispatchWindowReads, sessionName: string, qitemIds: readonly string[]): Set<string> {
   const inWindow = new Set<string>();
@@ -537,7 +541,7 @@ export function readSeatPoolDispatchWindow(deps: SeatPoolDispatchWindowReads, se
   for (const job of deps.jobsRepo.listActive()) {
     if (job.policy !== SEAT_POOL_POLICY_NAME) continue;
     const found = seatPoolModelOfJob(deps.db, { context: specContext(job.specYaml) });
-    if (!found.found || !found.model.aliases.includes(sessionName)) continue;
+    if (!found.found || !isModelSeatName(deps.db, found.modelNodeId, found.model, sessionName)) continue;
     const block = blockView(deps.rigRepo.getNodePool(found.modelNodeId));
     if (block.block !== "stored" || readSeatPoolHold(deps.db, found.rigId).stoppedSeq !== null) continue;
     if (block.spec.drain) continue;
@@ -550,6 +554,16 @@ export function readSeatPoolDispatchWindow(deps: SeatPoolDispatchWindowReads, se
     }
   }
   return inWindow;
+}
+
+/** Whether the seat named `sessionName` is the model's: by the node the name reaches now, as the queue resolves it (an
+ *  adopted physical session included). When the name reaches no single node now, by the model's canonical names, unless
+ *  another seat's session holds or held that spelling (two current holders included), which reserves it as the queue's
+ *  derived read does. */
+function isModelSeatName(db: Database.Database, modelNodeId: string, model: SeatPoolModel, sessionName: string): boolean {
+  const current = resolveCurrentSessionAddress(db, sessionName);
+  if (current !== null) return current.nodeId === modelNodeId;
+  return model.aliases.includes(sessionName) && !hasOtherSeatHistory(db, sessionName, modelNodeId);
 }
 
 type HeldCause = "job stopped" | "rig stopped" | "pool block unreadable" | "model node gone" | "model has no canonical session";

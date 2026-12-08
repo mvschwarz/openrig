@@ -12,8 +12,9 @@ import { windowsCmdBridgeInvocation, windowsPosixBridgeInvocation } from "../dom
 import { windowsPowerShell } from "../domain/windows-executables.js";
 import { isTmuxCredentialEnvKey } from "./tmux-credential-env.js";
 import { tmuxFormatLiteral, tmuxSessionNameFormat } from "./tmux-format.js";
+import { exactTarget } from "./tmux-server.js";
 import {
-  classifyWriteError, defaultTmuxFileOps, escapeTmuxCommandSeparator, exactTarget, isNoServerError, isSessionAbsenceError,
+  classifyWriteError, defaultTmuxFileOps, escapeTmuxCommandSeparator, isNoServerError, isSessionAbsenceError,
   isTmuxTransportAbsentError, PANE_FORMAT, parseLines, parsePaneLine, shellQuote, TmuxAdapter, tmuxReportedError,
   type ArgvExecFn, type ExecFn, type SessionProbe, type StopPhase, type TmuxFileOps, type TmuxPane, type TmuxResult,
   type TmuxShellCommandOptions,
@@ -297,7 +298,7 @@ export class PsmuxAdapter extends TmuxAdapter {
         !/^(?:PSMUX_.*|TMUX(?:_.*)?|TERM(?:_.*)?|SHELL|PATH|PATHEXT|SYSTEMROOT|WINDIR|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP)$/i.test(key)));
       const output = await this.run([...rewritten, ...command], undefined, undefined,
         creating && this.nativeExec?.supportsEnvironment ? creationEnv : undefined);
-      const persistArgv = ["tmux", "source-file", "-t", creating ? exactTarget(target, "session") : target, config.path];
+      const persistArgv = ["tmux", "source-file", "-t", creating ? exactTarget(target) : target, config.path];
       if (creating) await this.runNamedSession(persistArgv, target); else await this.run(persistArgv);
       await config.dispose().catch(() => {});
       return output;
@@ -544,7 +545,7 @@ export class PsmuxAdapter extends TmuxAdapter {
    *  case-insensitive, and psmux prints a value's own CR. */
   override async getSessionEnv(session: string, key: string): Promise<string | undefined> {
     if (!isWindowsPrivateEnvironmentName(key)) throw new Error("Invalid session environment key.");
-    const target = exactTarget(session, "session");
+    const target = exactTarget(session);
     try {
       const delimiter = key.startsWith("-") ? ["--"] : [];
       const output = await this.runNamedSession(["tmux", "show-environment", "-t", target, ...delimiter, key], session,
@@ -577,13 +578,13 @@ export class PsmuxAdapter extends TmuxAdapter {
     if (!isWindowsPrivateEnvironmentName(key)) throw new Error("Invalid session environment key.");
     const config = await this.nativeFileOps.privateConfig(psmuxPrivateEnvironmentLine(key, value));
     // Keep the file after any uncertain call; never fall back to value argv.
-    await this.runNamedSession(["tmux", "source-file", "-t", exactTarget(session, "session"), config.path], session);
+    await this.runNamedSession(["tmux", "source-file", "-t", exactTarget(session), config.path], session);
     await config.dispose().catch(() => { console.warn(`Native environment config cleanup failed: ${config.path}`); });
   }
 
   override async unsetSessionEnv(session: string, key: string, opts?: { beforeWrite?: () => void }): Promise<void> {
     if (!isWindowsPrivateEnvironmentName(key)) throw new Error("Invalid session environment key.");
-    const target = exactTarget(session, "session");
+    const target = exactTarget(session);
     const parents = parentSessionEnvKeys(await this.globalEnvironment()).filter(name => process.platform === "win32" ? name.toUpperCase() === key.toUpperCase() : name === key);
     const flag = isTmuxCredentialEnvKey(key) || parents.length ? "-r" : "-u";
     opts?.beforeWrite?.();
@@ -607,7 +608,7 @@ export class PsmuxAdapter extends TmuxAdapter {
   /** psmux server scope is selected by its owning session target; each session has a separate server.
    *  Call only for a freshly created target. */
   async setNativeServerOption(sessionName: string, option: string, value: string): Promise<TmuxResult> {
-    const exact = exactTarget(sessionName, "pane");
+    const exact = exactTarget(sessionName);
     try {
       await this.runNamedSession(["tmux", "set-option", "-s", "-t", exact, option, value], sessionName,
         `tmux set-option -s -t ${shellQuote(exact)} ${shellQuote(option)} ${shellQuote(value)}`, true);

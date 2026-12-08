@@ -9,6 +9,8 @@ import type { StatusDeps } from "./status.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { localSelfHostId, originFor, runOnSshHost, type RunOnHostDeps } from "../lib/run-on-host.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
+import { runFleetRestart, type FleetCliOptions } from "./seat-fleet-restart.js";
+import { rigIdForHandle } from "../rig-handle.js";
 import { seatLaunchAdditionLines, type SeatLaunchAdditionsView } from "../seat-launch-additions-lines.js";
 
 export type SeatDeps = StatusDeps;
@@ -644,7 +646,7 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
     if (result.status >= 400) process.exitCode = result.status >= 500 ? 2 : 1;
   };
   cmd.command("history")
-    .requiredOption("--rig <id>", "Exact rig ID")
+    .requiredOption("--rig <rig>", "Rig name or ID")
     .requiredOption("--node-id <id>", "Exact durable node ID")
     .option("--snapshot-id <id>", "Validate a reference returned by this list")
     .option("--history-session-id <id>", "Validate a reference returned by this list")
@@ -659,7 +661,19 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
       const deps = getDeps(); const daemon = await getDaemonStatus(deps.lifecycleDeps, { cleanupStaleState: false });
       if (!daemonStatusGuard(daemon, { json: opts.json })) return;
       const client = deps.clientFactory(getDaemonUrl(daemon));
-      const path = `/api/startup/${encodeURIComponent(opts.rig)}/nodes/${encodeURIComponent(opts.nodeId)}/history`;
+      // The daemon reads this route by rig ID only, and answers any miss as an unavailable seat.
+      // So a rig name resolves here, and a shared or unknown name stops with what is actually wrong.
+      const target = await rigIdForHandle(client, opts.rig);
+      if (!target.ok || !target.known) {
+        const refusal = target.ok
+          ? { ok: false, code: "rig_not_found", message: `No active rig is named '${opts.rig}', and no rig has that ID. rig ps --json lists each rig's name and ID.` }
+          : { ok: false, code: "rig_ambiguous", message: target.message, candidates: target.candidates };
+        if (opts.json) console.log(JSON.stringify(refusal, null, 2));
+        else console.error(refusal.message);
+        process.exitCode = 1;
+        return;
+      }
+      const path = `/api/startup/${encodeURIComponent(target.id)}/nodes/${encodeURIComponent(opts.nodeId)}/history`;
       const response = opts.snapshotId && opts.historySessionId
         ? await client.post<Record<string, unknown>>(`${path}/validate`, { snapshotId: opts.snapshotId, historySessionId: opts.historySessionId }, { headers: terminalAuthHeaders() })
         : await client.get<Record<string, unknown>>(path, { headers: terminalAuthHeaders() });
@@ -798,6 +812,40 @@ Examples:
     .description("Show a seat's hook bridge: opted in, effective for this occupant, its waiter, queued messages and wakes")
     .action(async (seat: string, opts: { json?: boolean }) => {
       await guardRequest("GET", `/api/hook-bridge/seat/${encodeURIComponent(seat)}`, undefined, opts.json);
+    });
+  cmd.command("set-wake-window").argument("<seat>")
+    .requiredOption("--seconds <n>", "how long the first routine queue wake waits for others to share it, 1 to 20; 0 turns it off")
+    .option("--reason <text>", "optional; the time and the requesting seat (or unattributed) are always recorded").option("--json").description("Set or turn off a seat's queue wake window (off by default)")
+    .addHelpText("after", `
+Off (the default), each queue row's wake goes as the row arrives. On, the seat's activity decides whether a window
+opens: when a routine queue row that an agent creates or hands off (rig queue create, rig queue handoff) arrives for
+this seat while it is observed idle at its prompt and no window is open, its wake waits this many seconds. Once open,
+the routine rows that arrive for the seat join it until its fixed end or its cap of 20 rows, whatever the seat's
+activity by then, and share the one wake; the wait is never extended. After the cap, the next row opens another window
+only if the seat is idle. The rows themselves are recorded at once, as always. Turned off, the open window takes no more rows and still closes on time.
+
+Urgent and critical rows skip the wait and are woken at once; the open window keeps its other rows. Direct sends,
+explicit notifications, a registered person's rows and answers, OpenRig's own rows and notices, watchdog timers and
+permission prompts never wait. The wake goes through
+the usual queue delivery, typed or through the hook bridge, with the typing and draft guards unchanged; a row claimed,
+closed or moved while it waited is left out of the wake, and a row for a new occupant of the seat (relaunched or handed
+over while the window was open) never shares a wake with the previous occupant's rows. If the daemon stops with a window
+open, its rows are woken at the next start, like any wake not yet delivered. The reason is optional; who made the change
+and when are always recorded, and from a terminal with no seat identity the change is recorded as unattributed.
+
+Examples:
+  rig seat set-wake-window dev-impl@my-rig --seconds 3 --reason "bursts of handoffs"
+  rig seat set-wake-window dev-impl@my-rig --seconds 0
+  rig seat wake-window dev-impl@my-rig
+`)
+    .action(async (seat: string, opts: { seconds: string; reason?: string; json?: boolean }) => {
+      if (!/^\d+$/.test(opts.seconds) || Number(opts.seconds) > 20) { console.error("Choose --seconds from 0 (off) to 20."); process.exitCode = 1; return; }
+      await guardRequest("POST", `/api/seat/wake-window/${encodeURIComponent(seat)}`, { seconds: Number(opts.seconds), ...(opts.reason === undefined ? {} : { reason: opts.reason }) }, opts.json);
+    });
+  cmd.command("wake-window").argument("<seat>").option("--json")
+    .description("Show a seat's queue wake window: its seconds (0 is off), who set it, when, and the reason if one was given")
+    .action(async (seat: string, opts: { json?: boolean }) => {
+      await guardRequest("GET", `/api/seat/wake-window/${encodeURIComponent(seat)}`, undefined, opts.json);
     });
   cmd.command("held-messages").argument("<seat>").option("--limit <n>", "Page size", "100").option("--offset <n>", "Page offset", "0").option("--id <id>", "Read one retained or retired record by ID").option("--json")
     .description("Read retained messages outside the protected terminal; reading never delivers them")
@@ -1009,7 +1057,7 @@ identity remains unverified; a version number alone cannot clear it.
   ): Promise<void> => {
     const deps = getDeps();
     const daemon = await getDaemonStatus(deps.lifecycleDeps);
-    if (!daemonStatusGuard(daemon)) return;
+    if (!daemonStatusGuard(daemon, { json: opts.json })) return;
     const client = deps.clientFactory(getDaemonUrl(daemon));
     let res;
     try {
@@ -1985,8 +2033,8 @@ Examples:
 
   cmd
     .command("restart")
-    .argument("<seat>", "Canonical session name or logical seat ref")
-    .requiredOption("--keep-conversation", "Resume the seat's own conversation in its own pane; never a fresh launch or fork")
+    .argument("[seat]", "Canonical session name or logical seat ref (omit with --rig or --all-rigs for the fleet form)")
+    .option("--keep-conversation", "Resume the seat's own conversation in its own pane; never a fresh launch or fork (required, except with --follow or --cancel)")
     .option("--reason <text>", "Audit reason (required when executing)")
     .option("--plan", "Run every check and show what a restart would keep; nothing is stopped or restarted")
     .option("--verify", "With --keep-conversation: re-read the last restart's evidence, restarting nothing (Codex: after a real tool-using turn, check whether the restarted seat can be reported as moved)")
@@ -1994,8 +2042,16 @@ Examples:
     .option("--expect-account <text>", "Codex seats, with --verify: the account Codex's /status Account line must name")
     .option("--operator <address>", "Operator recorded on the audit event")
     .option("--host <id>", "Restart a seat on this registered machine, over its SSH entry, as this seat")
+    .option("--rig <rig>", "Fleet form: plan every Claude Code seat in this rig (repeatable)", (value: string, previous: string[] = []) => [...previous, value])
+    .option("--all-rigs", "Fleet form: plan every Claude Code seat on this machine's daemon")
+    .option("--runtime <runtime>", "Fleet form: claude-code, the only runtime it supports (optional)")
+    .option("--wait-for-idle <seconds>", "Fleet form: restart only seats confirmed idle, waiting up to this long for the whole run (suggested: 1800)")
+    .option("--apply <digest>", "Fleet form: run exactly the plan with this digest, one seat at a time, then follow the run")
+    .option("--detach", "Fleet form, with --apply: return the run's handle without following it")
+    .option("--follow <handle>", "Fleet form: follow a run this daemon holds (Ctrl-C ends the following, not the run)")
+    .option("--cancel <handle>", "Fleet form: start no further seat in this run (the plan lists the runs this daemon holds); a restart under way finishes")
     .option("--json", "JSON output for agents")
-    .description("Restart one Codex or Claude Code seat in place, on its own conversation")
+    .description("Restart one Codex or Claude Code seat in place, on its own conversation; or, with --rig/--all-rigs, this daemon's Claude Code seats, one at a time")
     .addHelpText("after", `
 Claude Code seats: restarts Claude in the seat's own pane on the same conversation,
 on the version its installation selects now, with OpenRig's own settings (hook
@@ -2054,8 +2110,8 @@ resume the earlier one: check the pane with rig capture <seat> first.
 --plan starts no Codex process: the network override, --no-daemon and add-dirs are
 taken from the running Codex's own command line, not probed again. Building the
 command can create OpenRig's own seat-bin link, as every managed launch does.
-A restart that started under an earlier daemon run and never recorded a result is
-shown as staleRestart; it does not block a new restart.
+A restart that started and never recorded a result, and isn't running in this
+daemon, is shown as staleRestart; it does not block a new restart.
 Linux and macOS: the running Codex's arguments, Codex home and working directory are
 read from /proc on Linux, and on macOS from its launch record (KERN_PROCARGS2) and
 lsof, for a Codex running as the daemon's own user. Elsewhere, or when the OS gives no
@@ -2066,13 +2122,74 @@ native_unknown (what happened could not be observed). Only --verify reports move
 and only with a completed tool turn since the restart AND --expect-account matched.
 With --host, the same restart runs on that machine against its daemon, over its SSH entry; the audit names this
 seat as the operator unless --operator does, and the result is that machine's, as it reports it.
+Fleet form (Claude Code seats on this machine's daemon, #3766): with --rig <rig>
+(repeatable) or --all-rigs and no seat, it plans one row per Claude Code seat:
+would restart (with its reasons and versions), nothing to change, not running,
+refused (its single-seat refusal) or not included (the seat running this command,
+with its own single-seat command). Nothing is stopped; the plan ends with a digest.
+--plan may be given to the plan; beside --apply or --cancel it is refused.
+  --apply <digest> --reason <text>
+             runs exactly that plan: the daemon returns a run handle at once and
+             this command follows it, printing each seat's result as it lands.
+             Each seat is restarted as rig seat restart <seat> --keep-conversation
+             restarts it, one at a time; an incomplete or unknown result is
+             reported with its recovery and the others carry on. A plan that
+             changed since restarts nothing and is shown again. Another run
+             already going makes this one wait its turn.
+  --wait-for-idle <seconds>
+             (plan and apply alike) restarts only seats confirmed idle, passing
+             over the others until the one deadline; each seat's pane is read once
+             more under its lease before anything stops. Without it, activity is
+             shown and not refused, as for one seat.
+  --follow <handle>, --cancel <handle>
+             follow a run again, or start no further seat (a restart under way
+             finishes). Ctrl-C ends only the following. These two restart
+             nothing, so they don't need --keep-conversation.
+The run lives in the daemon's memory: results of seats that weren't restarted and
+the live progress don't survive a daemon restart; a restarted seat's result stays
+in its own journal: its plan shows it as lastRestart, naming the run. Nothing resumes or
+retries by itself. Exit 0 when every seat ends restarted, nothing_to_change, not
+running or not included; 1 otherwise; 2 when tmux or the daemon fails; 130 when
+Ctrl-C ends the following before the run ends.
 Examples:
+  rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800
+  rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800 --apply <digest> --reason "pick up the new Claude"
   rig seat restart dev.impl --keep-conversation --plan --json
   rig seat restart dev-impl@my-rig --keep-conversation --reason "take the home's new account"
   rig seat restart dev.impl --keep-conversation --verify --expect-account me@example.com
   rig seat restart dev-claude@my-rig --keep-conversation --reason "pick up the new Claude"
   rig seat restart dev-claude@my-rig --keep-conversation --verify`)
-    .action(async (seat: string, opts: { keepConversation: boolean; reason?: string; plan?: boolean; verify?: boolean; restartAnyway?: boolean; expectAccount?: string; operator?: string; host?: string; json?: boolean }) => {
+    .action(async (seat: string | undefined, opts: { keepConversation?: boolean; reason?: string; plan?: boolean; verify?: boolean; restartAnyway?: boolean; expectAccount?: string; operator?: string; host?: string; json?: boolean }
+      & FleetCliOptions) => {
+      // Every restart says it keeps the conversation; following or cancelling a fleet run restarts nothing.
+      if (!opts.keepConversation && opts.follow === undefined && opts.cancel === undefined) {
+        const error = { ok: false, code: "invalid_options",
+          message: "rig seat restart takes --keep-conversation: it resumes the seat's own conversation in its own pane. Only --follow and --cancel go without it." };
+        if (opts.json) console.log(JSON.stringify(error, null, 2));
+        else console.error(error.message);
+        process.exitCode = 1;
+        return;
+      }
+      const fleet = opts.rig !== undefined || opts.allRigs || opts.runtime !== undefined || opts.waitForIdle !== undefined || opts.apply !== undefined
+        || opts.follow !== undefined || opts.cancel !== undefined || opts.detach;
+      if (fleet || seat === undefined) {
+        const refusal = seat !== undefined ? "Name one seat, or select seats with --rig/--all-rigs; not both."
+          : opts.verify || opts.restartAnyway || opts.expectAccount !== undefined || opts.host ? "--verify, --restart-anyway, --expect-account and --host are single-seat options."
+          : !fleet ? "Name the seat to restart, or select seats with --rig <rig> or --all-rigs." : null;
+        if (refusal) {
+          const error = { ok: false, code: "invalid_options", message: refusal };
+          if (opts.json) console.log(JSON.stringify(error, null, 2));
+          else console.error(error.message);
+          process.exitCode = 1;
+          return;
+        }
+        const deps = getDeps();
+        const daemon = await getDaemonStatus(deps.lifecycleDeps);
+        if (!daemonStatusGuard(daemon, { json: opts.json })) return;
+        await runFleetRestart(opts, { client: deps.clientFactory(getDaemonUrl(daemon)),
+          caller: readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim() || null });
+        return;
+      }
       if (opts.plan && opts.verify) {
         const error = { ok: false, code: "invalid_options", message: "--plan and --verify are separate steps; pass one." };
         if (opts.json) console.log(JSON.stringify(error, null, 2));
@@ -2571,8 +2688,8 @@ function printRestartReport(data: Record<string, unknown>): void {
   if (account.startupGate) console.log(`Codex startup gate${account.startupGateKind ? ` (${account.startupGateKind})` : ""}: ${account.startupGate}`);
   const stale = data["staleRestart"] as { startedAt: string; detail: string } | undefined;
   if (stale) console.log(`Stale restart from ${stale.startedAt}: ${stale.detail}`);
-  const last = data["lastRestart"] as { outcome: string; finishedAt: string } | undefined;
-  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}.`);
+  const last = data["lastRestart"] as { outcome: string; finishedAt: string; fleetRun?: string } | undefined;
+  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}${last.fleetRun ? `, in fleet run ${last.fleetRun}` : ""}.`);
   const held = data["paneHeld"] as { detail: string } | undefined;
   if (held) console.log(`Pane held (remain-on-exit on): ${held.detail}`);
   const seen = data["observedAfterStop"] as { detail: string } | undefined;
@@ -2621,8 +2738,8 @@ function printClaudeRestartReport(data: Record<string, unknown>): void {
   if (children.length > 0) console.log(`Child processes (stopped with Claude): ${children.map((child) => `${child.name} ${child.pid}`).join(", ")}.`);
   const stale = data["staleRestart"] as { startedAt: string; detail: string } | undefined;
   if (stale) console.log(`Stale restart from ${stale.startedAt}: ${stale.detail}`);
-  const last = data["lastRestart"] as { outcome: string; finishedAt: string } | undefined;
-  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}.`);
+  const last = data["lastRestart"] as { outcome: string; finishedAt: string; fleetRun?: string } | undefined;
+  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}${last.fleetRun ? `, in fleet run ${last.fleetRun}` : ""}.`);
   const held = data["paneHeld"] as { detail: string } | undefined;
   if (held) console.log(`Pane held (remain-on-exit on): ${held.detail}`);
   const stop = data["stop"] as { path: string; detail: string } | undefined;

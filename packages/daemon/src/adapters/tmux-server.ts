@@ -127,10 +127,15 @@ export function tmuxOnDaemonServer(command: readonly string[] = daemonAttachComm
  *  target, and the words `~` and `{marked}` mean the marked target. One more `=` in front turns
  *  each of those back into a session name, because the marker is consumed and the rest is looked up
  *  as the name. A name starting with `$` is the one that cannot be rescued this way:
- *  `cmd_find_get_session` reads it as a session id before the exact-match flag is consulted. */
+ *  `cmd_find_get_session` reads it as a session id before the exact-match flag is consulted.
+ *
+ *  tmux 3.7a and later keep a `.` in a session name, and a target with no `:` is split at its `.`, so a name with a `.`
+ *  gets a final `:` (`a.b:` is session `a.b`; `a.b` would be session `a`, pane `b`). That word no longer ends in `;`.
+ *  Other names print as before. A name with a `:` can't be written as a target at all; only its `$N` id reaches it. */
 function tmuxSessionWord(session: string): string {
   const markedTarget = session === "~" || session === "{marked}";
   const word = /^[=@%]/.test(session) || markedTarget ? `=${session}` : session;
+  if (word.includes(".")) return `${word}:`;
   return escapeFinalSeparator(word);
 }
 
@@ -139,7 +144,31 @@ function escapeFinalSeparator(word: string): string {
   return word.endsWith(";") ? `${word.slice(0, -1)}\\;` : word;
 }
 
-/** `tmux attach -t <session>`, with the daemon's server flags when it isn't on the default server. */
+/**
+ * An exact tmux target for a session by name: `=name:`. tmux resolves a bare name by prefix when no session has that
+ * exact name, so a read or pipe for a session that just ended would act on another (`dev-impl@my-rig` on
+ * `dev-impl@my-rig2`); the `=` stops that. tmux splits a target at its first `:`, then at a `.` (cmd-find.c), so without
+ * the final `:` a name with a `.` would be read as session and pane: `=a.b` acts on session `a`. tmux 3.7a and later keep
+ * a `.` in an adopted session's name (3.6 and earlier write `_`, 3.7 refuses it). Every command that takes a session,
+ * window or pane target reads `=name:` as that session.
+ * Pane, window and session ids (`%3`, `@1`, `$2`) and targets that already name a window (`name:window.pane`) pass
+ * through. Limit: from 3.7a a session name can also hold a `:`, and no target written by name reaches it (only its `$N`
+ * id does), so a `:` here is read as an explicit target.
+ */
+export function exactTarget(target: string): string {
+  if (/^[%@$]\d+$/.test(target) || target.includes(":")) return target;
+  return `=${target}:`;
+}
+
+/** `tmux attach -t <session>`, with the daemon's server flags when it isn't on the default server.
+ *
+ *  The session is encoded for tmux first and then quoted like any other shell word: callers type
+ *  this line into a fresh terminal (the CMUX panes) or hand it to a person to run, and a session
+ *  name is not guaranteed to be shell-safe — an adopted session's name comes from outside
+ *  OpenRig. `shellWord` leaves the ordinary `name@rig` form byte-identical. `=` is the one
+ *  character it cannot leave bare: zsh expands a word beginning with `=` to the path of that
+ *  command, and with MAGIC_EQUAL_SUBST it can expand one inside a `name=value` word, so any
+ *  session word carrying `=` is forced into quotes. A shell passes those quotes through. */
 export function tmuxAttachCommand(session: string, command: readonly string[] = daemonAttachCommand): string {
   if (!command[0] || [...command, ...daemonServerArgs, session].some(value => value.includes("\0"))) throw new Error("Invalid attach command argv");
   if (process.platform !== "win32") {

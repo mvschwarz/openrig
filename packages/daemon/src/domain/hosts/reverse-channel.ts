@@ -17,7 +17,7 @@
 //
 // Framing: JSON text frames on one WebSocket, multiplexed by a random id per request or per relayed socket.
 //   home -> machine: req {id, method, path, headers, body?} | cancel {id} | ws-open {id, path, auth?} | ws-data {id, s|b} |
-//                    ws-close {id, code?, reason?} | hello {v, hostId} | ping
+//                    ws-close {id, code?, reason?} | ws-ack {id, n} | hello {v, hostId, flow} | ping
 //   machine -> home: res {id, status, headers, body} | res-err {id, neverConnected} | ws-opened {id} | ws-data {id, s|b} |
 //                    ws-close {id, code, reason} | pong
 // Binary terminal frames (the geometry frame) ride as base64 in `b`.
@@ -32,6 +32,7 @@
 // Liveness on both ends: the home pings every channel and closes one that answers nothing for 2.5 pings (4408); the machine
 // closes and redials when nothing arrives for its idle bound.
 import { randomUUID } from "node:crypto";
+import WsClient from "ws";
 import type { Context, Hono, Next } from "hono";
 import { constantTimeEqual } from "../../middleware/auth-bearer-token.js";
 import { resolveBearer } from "./remote-daemon-http.js";
@@ -49,10 +50,26 @@ export const REVERSE_CHANNEL_BASE = "http://reverse-channel.openrig.invalid";
 export const REVERSE_CHANNEL_ROUTE = "/api/reverse-channel/:hostId";
 /** Origin answer headers a peer passes back (the read-through's page markers and the content type). */
 const PASSED_ANSWER_HEADERS = ["content-type", "x-openrig-limit", "x-openrig-truncated"];
-/** Request headers a machine passes to its own daemon: the home's pairing token among them, as an http host would receive it. */
-const PASSED_REQUEST_HEADERS = ["authorization", "content-type", "x-openrig-session", "x-openrig-relay"];
+/** The pass a sign-in door in front of a machine's daemon admits : the home sends it from that machine's headers_file,
+ *  read per request; the channel carries it by name, untouched, and the machine never mints one. */
+export const DOOR_PASS_HEADER = "openrig-door-pass";
+/** Request headers a machine passes to its own daemon: the home's pairing token among them, as an http host would receive it, and a
+ *  door's pass when the home's entry carries one. */
+const PASSED_REQUEST_HEADERS = ["authorization", "content-type", "x-openrig-session", "x-openrig-relay", DOOR_PASS_HEADER];
 /** Frames a relayed terminal may queue before the peer's own terminal socket opens (the relay's own bound). */
 const MAX_EARLY_FRAMES = 32;
+/** Backpressure on the machine's side: when the channel holds more than HIGH_WATER bytes the home hasn't taken (a link slower than this
+ *  machine's terminal output), the relay stops reading its local terminal sockets, so their output waits in this daemon's own terminal
+ *  path instead of in front of every other answer on the channel; below LOW_WATER it reads again. Measured on two daemons at a
+ *  256 KB/s uplink: without it the channel buffered 1.77 MB and quick reads waited up to the 5 s deadline. */
+export const CHANNEL_HIGH_WATER = 256 * 1024;
+export const CHANNEL_LOW_WATER = 64 * 1024;
+/** Credit on a relayed terminal: the home acknowledges each terminal frame as it relays it (ws-ack), and the machine keeps at most this
+ *  many unacknowledged bytes of one terminal's output in flight, end to end. The socket buffers along the path (the machine's, the
+ *  network's, the home's) are then bounded too, so an answer waits behind at most this much terminal output: measured on two
+ *  daemons at 256 KB/s, the high-water mark alone left quick reads waiting up to 5 s behind those buffers. Only when the home says it
+ *  acknowledges (hello `flow: 1`), so a newer machine never stalls on an older home. */
+export const TERMINAL_CREDIT = 128 * 1024;
 /** Statuses a Response may not carry a body with. */
 const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 /** Connection errors meaning the peer's own daemon was never reached (remote-daemon-http.ts NOT_CONNECTED_CODES). */
@@ -106,8 +123,11 @@ class ChannelSocket {
   opened(): void { if (this.readyState === 0) { this.readyState = 1; this.onopen?.({}); } }
   data(frame: Frame): void {
     if (this.readyState !== 1) return;
-    if (typeof frame.s === "string") this.onmessage?.({ data: frame.s });
-    else if (typeof frame.b === "string") { const buf = Buffer.from(frame.b, "base64"); this.onmessage?.({ data: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) }); }
+    let n = 0;
+    if (typeof frame.s === "string") { n = Buffer.byteLength(frame.s); this.onmessage?.({ data: frame.s }); }
+    else if (typeof frame.b === "string") { const buf = Buffer.from(frame.b, "base64"); n = buf.byteLength; this.onmessage?.({ data: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) }); }
+    // Relayed: the machine may send that much more of this terminal (its credit, TERMINAL_CREDIT).
+    if (n > 0) { try { this.channel?.emit({ t: "ws-ack", id: this.id, n }); } catch { /* channel gone */ } }
   }
   ended(code: number, reason: string): void {
     if (this.readyState === 3) return;
@@ -123,7 +143,7 @@ export class HomeChannel {
   private readonly pending = new Map<string, Pending>();
   private readonly sockets = new Map<string, ChannelSocket>();
   private closed = false;
-  /** When the machine last sent anything (a pong counts): the home's half of liveness (a half-open channel is noticed on both sides). */
+  /** When the machine last sent anything (a pong counts): the home's half of liveness (rev 2: a half-open channel is noticed on both sides). */
   lastFrameAt = Date.now();
   constructor(readonly hostId: string, private readonly wire: ChannelWire) {}
 
@@ -152,7 +172,7 @@ export class HomeChannel {
       this.pending.set(id, { resolve, reject, done });
       signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        this.emit({ t: "req", id, method: init.method ?? "GET", path, headers: headerRecord(init.headers, PASSED_REQUEST_HEADERS), ...(body !== undefined ? { body } : {}) });
+        this.emit({ t: "req", id, method: init.method ?? "GET", path, headers: headerRecord(init.headers, PASSED_REQUEST_HEADERS), ...(init.redirect ? { redirect: init.redirect } : {}), ...(body !== undefined ? { body } : {}) });
       } catch {
         this.pending.delete(id); done();
         reject(failure(`host '${this.hostId}''s reverse channel could not take the request`, "ECONNREFUSED"));
@@ -165,7 +185,8 @@ export class HomeChannel {
     const socket = new ChannelSocket(id, this);
     this.sockets.set(id, socket);
     const auth = Object.entries(headers).find(([k]) => k.toLowerCase() === "authorization")?.[1];
-    try { this.emit({ t: "ws-open", id, path, ...(auth ? { auth } : {}) }); } catch { queueMicrotask(() => { socket.onerror?.({}); }); }
+    const pass = Object.entries(headers).find(([k]) => k.toLowerCase() === DOOR_PASS_HEADER)?.[1];
+    try { this.emit({ t: "ws-open", id, path, ...(auth ? { auth } : {}), ...(pass ? { pass } : {}) }); } catch { queueMicrotask(() => { socket.onerror?.({}); }); }
     return socket;
   }
 
@@ -270,7 +291,7 @@ export class ReverseChannelHub {
     const since = this.now();
     this.channels.set(hostId, { channel, ping, since });
     this.history.set(hostId, { lastConnectedAt: since });
-    channel.emit({ t: "hello", v: 1, hostId });
+    channel.emit({ t: "hello", v: 1, hostId, flow: 1 });
     return channel;
   }
 
@@ -328,6 +349,8 @@ export class ReverseChannelHub {
       const projected: HttpHostEntry[] = loaded.registry.reverseHosts.map((r) => ({
         id: r.id, ...(r.hostId ? { hostId: r.hostId } : {}), transport: "http", url: reverseHostUrl(r.id),
         ...(r.bearer_file ? { bearer_file: r.bearer_file } : {}), ...(r.bearer_env ? { bearer_env: r.bearer_env } : {}),
+        // Its extra headers (a door's pass): every remote path reads the file per request and sends them, as for an http host.
+        ...(r.headers_file ? { headers_file: r.headers_file } : {}),
       }));
       return { ok: true, registry: { ...loaded.registry, hosts: [...loaded.registry.hosts, ...projected] } };
     };
@@ -399,8 +422,9 @@ export function peerPath(method: string, path: string, upgrade: boolean): { ok: 
 
 export type DialerEvent =
   | { kind: "open" }
-  /** The channel ended (or never opened). `refused`: the home answered 401, so it no longer holds this machine's token. */
-  | { kind: "closed"; failures: number; delayMs: number; refused: boolean }
+  /** The channel ended (or never opened). `refused`: the home answered 401, so it no longer holds this machine's token. `reason`, when it
+   *  wasn't the home: its sign-in door refused the pass ("door": the door's own 401) or sent the dial elsewhere ("redirect"). */
+  | { kind: "closed"; failures: number; delayMs: number; refused: boolean; reason?: "door" | "redirect" }
   | { kind: "discarded-answer"; id: string }
   | { kind: "invalid-path"; method: string; path: string };
 
@@ -429,6 +453,11 @@ export interface ReverseDialerOptions {
   idleTimeoutMs?: number;
   /** For the refusal check (tests). */
   fetchImpl?: typeof fetch;
+  /** A sign-in door in front of the home: its pass, read again for every dial and refusal check (the dial-home headers file), so a
+   *  renewed pass is used at the next dial. Never the grant: the Authorization header is always this machine's token. */
+  headers?: () => Record<string, string>;
+  /** Hears each channel's socket as it opens, so a caller can report what it has buffered (HomeDialer's status). */
+  onSocket?: (ws: WebSocket | null) => void;
   onEvent?: (e: DialerEvent) => void;
 }
 
@@ -453,20 +482,36 @@ export async function runReverseChannelDialer(opts: ReverseDialerOptions): Promi
     if (delivered) failures = 0;
     if (opts.signal.aborted) break;
     // A dial that never got the home's hello: was it refused (401), or just not reached? One plain GET says, without a channel.
-    const refused = !delivered && await homeRefuses(opts);
+    const answer = delivered ? "none" : await homeAnswer(opts), refused = answer === "refused";
     const delayMs = dialRedialDelayMs(++failures, refused, opts.random);
-    opts.onEvent?.({ kind: "closed", failures, delayMs, refused });
+    opts.onEvent?.({ kind: "closed", failures, delayMs, refused, ...(answer === "door" || answer === "redirect" ? { reason: answer } : {}) });
     await waitUnlessAborted(delayMs, opts.signal);
   }
 }
 
-/** True only when the home answers this machine's channel route with 401 (its token isn't the one the home holds). */
-async function homeRefuses(opts: ReverseDialerOptions): Promise<boolean> {
+/** The door's headers for one dial: the caller's reader, never allowed to replace this machine's own Authorization. */
+function doorHeaders(opts: ReverseDialerOptions): Record<string, string> {
+  let h: Record<string, string> = {};
+  try { h = opts.headers?.() ?? {}; } catch { h = {}; }
+  return Object.fromEntries(Object.entries(h).filter(([k]) => k.toLowerCase() !== "authorization"));
+}
+
+/** What the home's channel route answers a plain GET: "refused" only for the home's own 401 (its token isn't the one the home holds);
+ *  "door" for the sign-in door's own 401 (x-openrig-front-door: no pass, or one it no longer takes); "redirect" for a 3xx (a door sending
+ *  the dial to a sign-in page elsewhere); "none" otherwise, or when it can't be reached. Only "refused" changes the redial pace. */
+async function homeAnswer(opts: ReverseDialerOptions): Promise<"refused" | "door" | "redirect" | "none"> {
   try {
     const r = await (opts.fetchImpl ?? fetch)(`${opts.homeUrl.replace(/\/$/, "")}/api/reverse-channel/${encodeURIComponent(opts.hostId)}`, {
-      headers: { authorization: `Bearer ${opts.token}` }, signal: AbortSignal.any([opts.signal, AbortSignal.timeout(5_000)]) });
-    return r.status === 401;
-  } catch { return false; }
+      headers: { ...doorHeaders(opts), authorization: `Bearer ${opts.token}` }, signal: AbortSignal.any([opts.signal, AbortSignal.timeout(5_000)]),
+      // Never followed: this check needs only the home's own answer, and a redirect (a sign-in door sending us to a sign-in page
+      // elsewhere) would carry the door's pass to another address. A redirect isn't the home refusing this machine's grant.
+      redirect: "manual" });
+    // A sign-in door's own refusal (its x-openrig-front-door answer: no pass, or one it no longer takes) isn't the home refusing this
+    // machine's grant: the dial waits and tries again with the file read anew, rather than saying the home forgot this machine. The
+    // header's presence is the door's mark, whatever its value: an empty one is still the door's.
+    if (r.status === 401) return r.headers.has("x-openrig-front-door") ? "door" : "refused";
+    return r.status >= 300 && r.status < 400 ? "redirect" : "none";
+  } catch { return "none"; }
 }
 
 /** One channel's life. Resolves when it ends, with whether the home ever said hello on it. */
@@ -478,11 +523,19 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
     let ended = false;
     let idle: ReturnType<typeof setTimeout> | null = null;
     const inflight = new Map<string, AbortController>();
-    const locals = new Map<string, { socket: WebSocket; early: string[] }>();
+    const locals = new Map<string, { socket: WsClient; early: string[]; paused: boolean; inflight: number }>();
+    let credit = false;   // the home acknowledges relayed terminal frames (hello flow: 1)
+    const mayRead = (l: { inflight: number }) => ws.bufferedAmount <= CHANNEL_LOW_WATER && (!credit || l.inflight <= TERMINAL_CREDIT / 2);
+    // Resumes paused terminal reads once the channel has drained below the low-water mark.
+    const drain = setInterval(() => {
+      if (ended) return;
+      for (const l of locals.values()) if (l.paused && mayRead(l)) { l.paused = false; try { l.socket.resume(); } catch { /* closing */ } }
+    }, 25);
+    drain.unref?.();
     let ws: WebSocket;
     try {
-      ws = openSocket(`${wsBase}/api/reverse-channel/${encodeURIComponent(opts.hostId)}`, { Authorization: `Bearer ${opts.token}` });
-    } catch { resolve(false); return; }
+      ws = openSocket(`${wsBase}/api/reverse-channel/${encodeURIComponent(opts.hostId)}`, { ...doorHeaders(opts), Authorization: `Bearer ${opts.token}` });
+    } catch { clearInterval(drain); resolve(false); return; }
     const send = (frame: Frame): boolean => {
       if (ended || ws.readyState !== ws.OPEN) return false;
       try { ws.send(JSON.stringify(frame)); return true; } catch { return false; }
@@ -495,7 +548,9 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
     const finish = () => {
       if (ended) return;
       ended = true;
+      clearInterval(drain);
       if (idle) clearTimeout(idle);
+      opts.onSocket?.(null);
       opts.signal.removeEventListener("abort", onAbort);
       // GET reads in flight are abandoned; a POST already handed to this machine's daemon runs to its own end there, and
       // its answer is discarded (the home already reported it unknown). Nothing is kept for the next channel.
@@ -525,7 +580,8 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
       let res: Response;
       try {
         res = await fetch(`${opts.localUrl.replace(/\/$/, "")}${allowed.path}`, {
-          method, headers, ...(typeof frame.body === "string" ? { body: frame.body } : {}), signal: ac.signal,
+          method, headers, ...(typeof frame.body === "string" ? { body: frame.body } : {}),
+          ...(frame.redirect === "manual" || frame.redirect === "error" ? { redirect: frame.redirect } : {}), signal: ac.signal,
         });
       } catch (err) {
         inflight.delete(id);
@@ -555,28 +611,41 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
       const id = String(frame.id);
       const allowed = peerPath("GET", String(frame.path ?? ""), true);
       if (!allowed.ok) { send({ t: "ws-close", id, code: 4403, reason: "refused" }); return; }
-      let socket: WebSocket;
-      try { socket = openSocket(`${localWsBase}${allowed.path}`, typeof frame.auth === "string" ? { Authorization: frame.auth } : {}); } catch { send({ t: "ws-close", id, code: 4503, reason: "unavailable" }); return; }
-      socket.binaryType = "arraybuffer";
-      const entry = { socket, early: [] as string[] };
+      let socket: WsClient;
+      // The home's pairing token and, behind a door, the door's pass: both passed as sent, never minted here.
+      const wsHeaders: Record<string, string> = { ...(typeof frame.auth === "string" ? { Authorization: frame.auth } : {}),
+        ...(typeof frame.pass === "string" ? { "Openrig-Door-Pass": frame.pass } : {}) };
+      try { socket = new WsClient(`${localWsBase}${allowed.path}`, { headers: wsHeaders }); } catch { send({ t: "ws-close", id, code: 4503, reason: "unavailable" }); return; }
+      const entry = { socket, early: [] as string[], paused: false, inflight: 0 };
       locals.set(id, entry);
       let closedSent = false;
       const closeOnce = (code: number, reason: string) => { if (closedSent) return; closedSent = true; locals.delete(id); send({ t: "ws-close", id, code, reason }); };
-      socket.onopen = () => { send({ t: "ws-opened", id }); while (entry.early.length) socket.send(entry.early.shift()!); };
-      socket.onmessage = (e) => {
-        send(typeof e.data === "string" ? { t: "ws-data", id, s: e.data } : { t: "ws-data", id, b: Buffer.from(e.data as ArrayBuffer).toString("base64") });
-      };
-      socket.onerror = () => { closeOnce(4503, "unavailable"); };
-      socket.onclose = (e) => { closeOnce(e.code === 1005 || e.code === 1006 ? 4503 : e.code, e.reason); };
+      socket.on("open", () => { send({ t: "ws-opened", id }); while (entry.early.length) socket.send(entry.early.shift()!); });
+      socket.on("message", (data: Buffer, isBinary: boolean) => {
+        const bytes = Buffer.from(data);
+        send(isBinary ? { t: "ws-data", id, b: bytes.toString("base64") } : { t: "ws-data", id, s: bytes.toString("utf8") });
+        entry.inflight += bytes.byteLength;
+        if (!entry.paused && (ws.bufferedAmount > CHANNEL_HIGH_WATER || (credit && entry.inflight > TERMINAL_CREDIT))) { entry.paused = true; socket.pause(); }
+      });
+      socket.on("error", () => { closeOnce(4503, "unavailable"); });
+      socket.on("close", (code: number, reason: Buffer) => { closeOnce(code === 1005 || code === 1006 ? 4503 : code, Buffer.from(reason ?? "").toString("utf8")); });
     };
 
-    ws.onopen = () => { armIdle(); };
+    ws.onopen = () => { armIdle(); opts.onSocket?.(ws); };
     ws.onmessage = (e) => {
       armIdle();
       let frame: Frame;
       try { frame = JSON.parse(typeof e.data === "string" ? e.data : Buffer.from(e.data as ArrayBuffer).toString("utf8")) as Frame; } catch { return; }
       switch (frame.t) {
-        case "hello": delivered = true; opts.onEvent?.({ kind: "open" }); return;
+        case "hello": delivered = true; credit = frame.flow === 1; opts.onEvent?.({ kind: "open" }); return;
+        case "ws-ack": {
+          const l = locals.get(String(frame.id));
+          if (l && typeof frame.n === "number") {
+            l.inflight = Math.max(0, l.inflight - frame.n);
+            if (l.paused && mayRead(l)) { l.paused = false; try { l.socket.resume(); } catch { /* closing */ } }
+          }
+          return;
+        }
         case "ping": send({ t: "pong" }); return;
         case "req": void handleRequest(frame); return;
         case "cancel": inflight.get(String(frame.id))?.abort(); inflight.delete(String(frame.id)); return;
@@ -586,7 +655,7 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
           if (!l) return;
           const data = typeof frame.s === "string" ? frame.s : null;
           if (data === null) return; // Terminal input is text.
-          if (l.socket.readyState === l.socket.OPEN) l.socket.send(data);
+          if (l.socket.readyState === WsClient.OPEN) l.socket.send(data);
           else if (l.early.length < MAX_EARLY_FRAMES) l.early.push(data);
           return;
         }

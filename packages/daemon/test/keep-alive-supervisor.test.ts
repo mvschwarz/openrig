@@ -1204,6 +1204,90 @@ describe("KeepAliveSupervisor (#2940)", () => {
     expect(racing).toHaveBeenCalledOnce();
     expect(budget()).toBeUndefined();
   });
+
+  describe("#888: a running seat whose agent exited into its shell", () => {
+    const startedAt = "Mon Nov 17 08:00:00 2026";
+    const shell = { pid: 100, ppid: 1, pgid: 100, tpgid: 100, executableName: "bash", command: "-bash", startedAt };
+    const claude = { pid: 101, ppid: 100, pgid: 101, tpgid: 101, executableName: "claude", command: "claude --resume t", startedAt };
+    /** The seat's session is present in tmux, bound to pane %1, whose process listing is given. */
+    function paneShows(rows: () => object[]) {
+      probes.set("dev-driver@r01", "present");
+      sessionRegistry.updateBinding(nodeId, { attachmentType: "tmux", tmuxSession: "dev-driver@r01", tmuxPane: "%1" });
+      const paneTmux = { ...tmux, getPaneCommand: async () => "bash", getPanePid: async () => 100 } as unknown as TmuxAdapter;
+      return { reconciler: new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: paneTmux, readProcesses: async () => processes,
+        listPaneProcesses: rows as never }) };
+    }
+
+    it("is relaunched in its own pane, as a fall within the attempt budget", async () => {
+      const launch = relaunches();
+      await supervisor(launch, paneShows(() => [shell])).runTickNow();
+      expect(launch).toHaveBeenCalledWith(rigId, "dev.driver", { keepAlive: anyShouldContinue, keepPane: true, emptyShellPane: "%1" });
+      expect(budget()).toMatchObject({ attempts: 1, fallen_session_id: fallenId, exhausted_at: null });
+    });
+
+    it("gives the attempt back when the takeover found the pane no longer empty and changed nothing", async () => {
+      const launch = launchReturns({ ok: true, alreadyRunning: [], launched: [{ nodeId, logicalId: "dev.driver", status: "failed",
+        notStarted: true, error: "dev.driver's pane no longer holds only the shell its agent exited into, so nothing was stopped or started there." } as never] });
+      await supervisor(launch, paneShows(() => [shell])).runTickNow();
+      expect(launch).toHaveBeenCalledOnce();
+      expect(budget()).toBeUndefined();
+      expect(latestStatus()).toBe("running");
+    });
+
+    it.each([
+      ["its agent still runs behind the same shell", () => [{ ...shell, tpgid: 101 }, claude]],
+      ["the process listing can't be read", () => { throw new Error("ps failed"); }],
+    ])("is left as it is when %s", async (_case, rows) => {
+      const launch = relaunches();
+      await supervisor(launch, paneShows(rows)).runTickNow();
+      expect(launch).not.toHaveBeenCalled();
+      expect(budget()).toBeUndefined();
+      expect(latestStatus()).toBe("running");
+    });
+
+    it("is left down when it was stopped on purpose", async () => {
+      sessionRegistry.markIntentionallyStopped(fallenId);
+      const launch = relaunches();
+      await supervisor(launch, paneShows(() => [shell])).runTickNow();
+      expect(launch).not.toHaveBeenCalled();
+    });
+
+    // An in-place relaunch keeps the seat's tmux session and pane: its earlier row is superseded and its successor runs under the
+    // same session name. When the successor's agent exits too, that earlier row reads present in the same terminal, which is
+    // that terminal's history, so the seat is relaunched again.
+    const inPlace = () => vi.fn(async (): Promise<NarrowLaunchResult> => {
+      for (const row of sessionRegistry.getSessionsForRig(rigId)) {
+        if (row.nodeId === nodeId && row.status === "running") sessionRegistry.updateStatus(row.id, "superseded");
+      }
+      const session = sessionRegistry.registerSession(nodeId, "dev-driver@r01");
+      sessionRegistry.updateStatus(session.id, "running");
+      sessionRegistry.updateStartupStatus(session.id, "ready");
+      sessionRegistry.updateBinding(nodeId, { attachmentType: "tmux", tmuxSession: "dev-driver@r01", tmuxPane: "%1" });
+      return { ok: true, launched: [{ nodeId, logicalId: "dev.driver", status: "resumed" } as never], alreadyRunning: [] };
+    });
+
+    it("is relaunched again when its successor's agent exits too, in the same terminal", async () => {
+      const launch = inPlace();
+      const keep = supervisor(launch, paneShows(() => [shell]));
+      await keep.runTickNow();
+      expect(launch).toHaveBeenCalledTimes(1);
+      // The successor's agent exits into the same shell. Past the first attempt's backoff, the next tick relaunches it again.
+      nowMs += BACKOFF;
+      await keep.runTickNow();
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(launch).toHaveBeenLastCalledWith(rigId, "dev.driver", { keepAlive: anyShouldContinue, keepPane: true, emptyShellPane: "%1" });
+    });
+
+    it("is still held back by an earlier row present in another tmux session", async () => {
+      const other = sessionRegistry.registerSession(nodeId, "dev-driver-old@r01");
+      sessionRegistry.updateStatus(other.id, "superseded");
+      db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", other.id);
+      probes.set("dev-driver-old@r01", "present");
+      const launch = relaunches();
+      await supervisor(launch, paneShows(() => [shell])).runTickNow();
+      expect(launch).not.toHaveBeenCalled();
+    });
+  });
 });
 
 // #2940: daemon start's automatic restore isn't a person's start. These run the real restore, the real recipe-backed

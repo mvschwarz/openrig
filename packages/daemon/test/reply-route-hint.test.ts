@@ -29,7 +29,7 @@ beforeEach(() => { previousSelf = getSelfHostId(); setSelfHostId(SELF); });
 afterEach(() => { setSelfHostId(previousSelf); });
 
 async function deliver(opts: {
-  sender?: string; text: string; exactText?: string; fromAnotherHost?: boolean;
+  sender?: string; text: string; exactText?: string; fromAnotherHost?: boolean; readsBack?: boolean;
   reg?: HostRegistryLoadResult; bindings?: LearnedHostBindingsFile;
 }) {
   const sent: Array<{ text: string; exactText?: string }> = [];
@@ -54,7 +54,7 @@ async function deliver(opts: {
     method: "POST",
     headers: { "Content-Type": "application/json", ...(opts.sender ? { "X-OpenRig-Session": opts.sender } : {}) },
     body: JSON.stringify({ session: "dev-impl@my-team", text: opts.text, ...(opts.exactText !== undefined ? { exactText: opts.exactText } : {}),
-      ...(opts.fromAnotherHost === false ? {} : { fromAnotherHost: true }) }),
+      ...(opts.fromAnotherHost === false ? {} : { fromAnotherHost: true }), ...(opts.readsBack ? { readsBack: true } : {}) }),
   });
   expect(res.status).toBe(200);
   expect(fetchImpl).not.toHaveBeenCalled();
@@ -70,6 +70,53 @@ const withoutLastLine = (text: string) => text.slice(0, text.lastIndexOf("\n"));
 
 const PERSON_NO_ROUTE = `↩ No reply route from this machine yet: no http entry or pull receiver here resolves ${HOME}, so a queue create to ${PERSON} can't be sent from here.`;
 const AGENT_NO_ROUTE = `↩ No reply route from this machine yet: no ssh or http entry here resolves ${HOME}, so rig send can't reach ${AGENT} from here.`;
+
+// Talk: the sending machine says its client shows the sender this seat's conversation (readsBack). With no route home,
+// the answer belongs in this conversation, and the missing route is only a note. Without that word, a sender address
+// alone promises nothing.
+describe("a message whose sending machine shows the sender this conversation (Talk's readsBack)", () => {
+  it("with no route home, a person's reply line says to answer here, and the route comes after as a note", async () => {
+    const sent = envelope(PERSON);
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: MISSING, readsBack: true });
+    expect(withoutLastLine(r.delivered)).toBe(withoutLastLine(sent));
+    expect(lastLine(r.delivered)).toBe(`↩ Answer here, in this conversation: the machine this came from (${HOME}) shows it to ${PERSON}. This machine has no reply route to ${HOME}, so a queue create to ${PERSON} can't be sent from here; a route isn't needed to answer.`);
+    expect(r.exactText).toBe(MESSAGE);
+  });
+
+  it("with no route home, an agent's reply line says the same for rig send", async () => {
+    const r = await deliver({ sender: AGENT, text: envelope(AGENT), exactText: MESSAGE, reg: MISSING, readsBack: true });
+    expect(lastLine(r.delivered)).toContain(`↩ Answer here, in this conversation: the machine this came from (${HOME}) shows it to ${AGENT}.`);
+    expect(lastLine(r.delivered)).toContain(`so rig send to ${AGENT} can't be sent from here`);
+  });
+
+  it("from a machine that dials home (a pull receiver here, no address), it names no setup that couldn't reach it", async () => {
+    const r = await deliver({ sender: AGENT, text: envelope(AGENT), exactText: MESSAGE, readsBack: true,
+      reg: registry({ hosts: [], pullReceivers: [{ id: "home", hostId: HOME, queue_delivery: "pull" }] }) });
+    expect(lastLine(r.delivered)).toBe(`↩ Answer here, in this conversation: the machine this came from (${HOME}) shows it to ${AGENT}. This machine has no reply route to ${HOME}, so rig send to ${AGENT} can't be sent from here; a route isn't needed to answer.`);
+    expect(lastLine(r.delivered)).not.toContain("rig host add");
+  });
+
+  it("keeps the line when a route home exists, or the route can't be read", async () => {
+    const sent = envelope(PERSON);
+    const routed = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, readsBack: true,
+      reg: registry({ hosts: [{ id: HOME, transport: "http", url: "http://home:7433" }] }) });
+    expect(routed.delivered).toBe(sent);
+    const unknown = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, readsBack: true, reg: UNREADABLE });
+    expect(unknown.delivered).toBe(sent);
+  });
+
+  it("without readsBack, the same message gets the no-route line: an address alone promises nobody reads this", async () => {
+    const r = await deliver({ sender: PERSON, text: envelope(PERSON), exactText: MESSAGE, reg: MISSING });
+    expect(lastLine(r.delivered)).toContain(PERSON_NO_ROUTE);
+    expect(lastLine(r.delivered)).not.toContain("Answer here");
+  });
+
+  it("a local message with readsBack is untouched: it isn't from another machine", async () => {
+    const sent = envelope(PERSON);
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: MISSING, readsBack: true, fromAnotherHost: false });
+    expect(r.delivered).toBe(sent);
+  });
+});
 
 describe("a person's reply line (a queue create) from another machine", () => {
   const sent = envelope(PERSON);

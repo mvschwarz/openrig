@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { ProviderServiceImpl } from "../src/domain/provider/provider-service-impl.js";
-import { claudeSeatTokenUnknownNotice, type ClaudeSeatTokenRef } from "../src/domain/claude-seat-token.js";
+import { claudeSeatTokenFallbackNotice, claudeSeatTokenStepForecastNotice, claudeSeatTokenStepUncheckedNotice, claudeSeatTokenUnknownNotice, type ClaudeSeatTokenRef } from "../src/domain/claude-seat-token.js";
 import type { CredentialPrecedence } from "../src/domain/claude-credential-precedence.js";
 import type { ClaudeSeatRelaunch } from "../src/domain/provider/provider-service.js";
 
@@ -45,6 +45,8 @@ function harness(opts: {
   // What restore's launch-effort seam selected and why (default: the kept effort when one was asked for, else what the
   // seat's effort read before the relaunch implies).
   selected?: { effort: string | null; source: "kept" | "seat_choice" | "saved" } | null;
+  // Why the seat's pane session can't take its token step (null: it can); unset leaves the check unwired.
+  tokenStepProblem?: string | null | { unchecked: true };
 } = {}) {
   const calls: string[] = [];
   let ref: ClaudeSeatTokenRef | null = opts.ref ?? null;
@@ -74,6 +76,9 @@ function harness(opts: {
       return run;
     },
     ...(opts.effort === undefined ? {} : { effortChange: async (nodeId: string, pane: string) => { calls.push(`effort ${nodeId} ${pane}`); return opts.effort!; } }),
+    ...(opts.tokenStepProblem === undefined ? {} : { tokenStepProblem: async (seat: string, nodeId: string) => {
+      calls.push(`token step ${seat} ${nodeId}`);
+      return typeof opts.tokenStepProblem === "string" ? { problem: opts.tokenStepProblem } : opts.tokenStepProblem!; } }),
     relaunchInPane: async (rigId, logicalId, snapshotId, o) => {
       calls.push(`relaunch ${rigId} ${logicalId} ${snapshotId} with ${ref ? ref.label : "no reference"}${o?.effort ? ` keeping effort ${o.effort}` : ""}`);
       const done = typeof opts.relaunch === "function" ? await opts.relaunch() : opts.relaunch ?? RESUMED;
@@ -454,6 +459,87 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     const r = await h.svc.switchAccount(to("work", tokenFile()), h.seatRestart, h.claudeSeat);
     expect(r).toMatchObject({ outcome: "failed_safely", reasons: ["typing_guard_enabled"], message: expect.stringContaining("Nothing changed") });
     expect(h.ref()).toBeNull();
+  });
+
+  // The pane's tmux session must name the seat before a relaunch stages its token step, and the kept-pane relaunch doesn't
+  // change it, so what a read finds can be said before the seat's process is ended. It's said, and the switch still goes ahead.
+  const NO_IDENTITY = "the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset), so the pane wasn't proven to be this seat's";
+
+  // #4583: a refusal on credential precedence relaunches nothing, so it reads nothing; an admitted running subscription
+  // switch reads the session once.
+  it("a precedence refusal reads no session, at precheck and at the switch; an admitted one reads it once", async () => {
+    const conflicts = [{ name: "ANTHROPIC_API_KEY", source: "the daemon's environment", remedy: "remove it from the daemon's allowlist" }];
+    const file = tokenFile();
+    const pre = harness({ precedence: { ...CLEAR, conflicts }, tokenStepProblem: NO_IDENTITY });
+    expect(await pre.svc.precheck({ seat: SEAT, toAccount: "work", tokenFile: file }, pre.seatRestart, pre.claudeSeat))
+      .toMatchObject({ safe: false });
+    const sw = harness({ precedence: { ...CLEAR, conflicts }, tokenStepProblem: NO_IDENTITY });
+    expect(await sw.svc.switchAccount({ ...to("work", file), forceUnsafe: true }, sw.seatRestart, sw.claudeSeat))
+      .toMatchObject({ outcome: "failed_safely", reasons: ["credential_outranks_token"] });
+    for (const h of [pre, sw]) expect(h.calls.filter((call) => call.startsWith("token step"))).toEqual([]);
+    const admitted = harness({ tokenStepProblem: NO_IDENTITY });
+    await admitted.svc.precheck({ seat: SEAT, toAccount: "work", tokenFile: file }, admitted.seatRestart, admitted.claudeSeat);
+    expect(admitted.calls.filter((call) => call.startsWith("token step"))).toEqual([`token step ${SEAT} node-a`]);
+  });
+
+  it("precheck says a running seat's pane session can't take the token step, before anything is touched, and stays safe", async () => {
+    const h = harness({ tokenStepProblem: NO_IDENTITY });
+    const file = tokenFile();
+    expect(await h.svc.precheck({ seat: SEAT, toAccount: "work", tokenFile: file }, h.seatRestart, h.claudeSeat)).toMatchObject({
+      safe: true, claude: { label: "work", warnings: [claudeSeatTokenStepForecastNotice({ label: "work", tokenFile: file }, NO_IDENTITY)] } });
+    expect(h.calls).toEqual(["precedence node-a", `token step ${SEAT} node-a`]);
+    expect(h.ref()).toBeNull();
+  });
+
+  it("a switch whose seat's pane session can't take the token step still relaunches it, and keeps that warning when the relaunch doesn't report", async () => {
+    const h = harness({ tokenStepProblem: NO_IDENTITY, relaunch: { ok: false, effect: "unknown", code: "failed", message: "The pane couldn't be respawned." } });
+    const file = tokenFile();
+    const r = await h.svc.switchAccount(to("work", file), h.seatRestart, h.claudeSeat);
+    expect(r).toMatchObject({ outcome: "unknown", seat: { loginChanged: true, warnings: [claudeSeatTokenStepForecastNotice({ label: "work", tokenFile: file }, NO_IDENTITY)] } });
+    // Read before the seat's process was touched, and never a refusal: the relaunch ran once.
+    expect(h.calls.indexOf(`token step ${SEAT} node-a`)).toBeLessThan(h.calls.findIndex((call) => call.startsWith("relaunch")));
+    expect(h.calls.filter((call) => call.startsWith("relaunch"))).toHaveLength(1);
+  });
+
+  it("a resumed relaunch reports what its token step did in place of the earlier warning", async () => {
+    const file = tokenFile();
+    const fellBack = `dev-a@rig: ${claudeSeatTokenFallbackNotice({ label: "work", tokenFile: file }, NO_IDENTITY)}`;
+    const h = harness({ tokenStepProblem: NO_IDENTITY, relaunch: { ok: true, status: "resumed", warnings: [fellBack] } });
+    const r = await h.svc.switchAccount(to("work", file), h.seatRestart, h.claudeSeat);
+    expect(r).toMatchObject({ outcome: "rebind_in_progress", seat: { tokenApplied: false, warnings: [fellBack] } });
+  });
+
+  it("a pane session that couldn't be checked is said at precheck, the switch still relaunches, and a resumed relaunch's report replaces it", async () => {
+    const file = tokenFile();
+    const unchecked = claudeSeatTokenStepUncheckedNotice({ label: "work", tokenFile: file });
+    const pre = harness({ tokenStepProblem: { unchecked: true } });
+    expect(await pre.svc.precheck({ seat: SEAT, toAccount: "work", tokenFile: file }, pre.seatRestart, pre.claudeSeat)).toMatchObject({
+      safe: true, claude: { label: "work", warnings: [unchecked] } });
+    expect(pre.ref()).toBeNull();
+    const kept = harness({ tokenStepProblem: { unchecked: true }, relaunch: { ok: false, effect: "unknown", code: "failed", message: "The pane couldn't be respawned." } });
+    expect(await kept.svc.switchAccount(to("work", file), kept.seatRestart, kept.claudeSeat))
+      .toMatchObject({ outcome: "unknown", seat: { loginChanged: true, warnings: [unchecked] } });
+    expect(kept.calls.filter((call) => call.startsWith("relaunch"))).toHaveLength(1);
+    const resumed = harness({ tokenStepProblem: { unchecked: true }, relaunch: { ok: true, status: "resumed", warnings: [] } });
+    expect(await resumed.svc.switchAccount(to("work", file), resumed.seatRestart, resumed.claudeSeat))
+      .toMatchObject({ outcome: "rebind_in_progress", seat: { tokenApplied: true, warnings: [] } });
+  });
+
+  it("reads no pane session for a seat that isn't relaunched now, an API key or the stored login, and says nothing when the session names the seat", async () => {
+    const quiet = [
+      { h: harness({ running: false, tokenStepProblem: NO_IDENTITY }), input: { seat: SEAT, toAccount: "work", tokenFile: tokenFile() } },
+      { h: harness({ tokenStepProblem: NO_IDENTITY }), input: { seat: SEAT, toAccount: "billing", apiKeyFile: tokenFile("fixture-key", "billing.key") } },
+      { h: harness({ tokenStepProblem: NO_IDENTITY }), input: { seat: SEAT, toAccount: "stored-login", tokenFile: null } },
+    ];
+    for (const { h, input } of quiet) {
+      const verdict = await h.svc.precheck(input, h.seatRestart, h.claudeSeat);
+      expect(verdict.claude?.warnings).toBeUndefined();
+      expect(h.calls.some((call) => call.startsWith("token step"))).toBe(false);
+    }
+    const named = harness({ tokenStepProblem: null });
+    const verdict = await named.svc.precheck({ seat: SEAT, toAccount: "work", tokenFile: tokenFile() }, named.seatRestart, named.claudeSeat);
+    expect(verdict).toMatchObject({ safe: true });
+    expect(verdict.claude?.warnings).toBeUndefined();
   });
 
   it("precheck names the reference, whether its file would apply and what would outrank it, and changes nothing", async () => {
