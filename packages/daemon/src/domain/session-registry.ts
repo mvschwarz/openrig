@@ -1429,7 +1429,9 @@ export class SessionRegistry {
       }
     });
 
-    upsert();
+    // A read-then-write: at the top level it reserves the writer first, so a write another connection commits between the read
+    // and the write can't fail it on a stale snapshot. Inside a caller's transaction it's a savepoint, and the caller's mode holds.
+    upsert.immediate();
 
     return this.rowToBinding(
       this.db.prepare("SELECT * FROM bindings WHERE node_id = ?").get(nodeId) as BindingRow
