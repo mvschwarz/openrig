@@ -14,6 +14,7 @@ import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 // A one-off `rig up --env` value reaches the first pane and stays with it. This launches a seat through
 // the real NodeLauncher and hands it over through the real SeatHandoverService, on an ISOLATED tmux
@@ -21,7 +22,7 @@ import { createDb } from "../src/db/connection.js";
 // pane's shell actually has in its environment. It runs wherever tmux does (Linux and macOS).
 
 const pexec = promisify(execFile);
-const SOCK = `openrig-seatenv-${process.pid}`;
+const SOCK = tmuxFixtureName("seatenv");
 const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 delete cleanEnv.TMUX;
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;

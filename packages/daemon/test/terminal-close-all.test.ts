@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { HerdrAdapter } from "../src/domain/terminal/herdr-adapter.js";
 import { encodeTmuxViewerProof, TMUX_VIEWER_PROOF_OPTION, type TmuxViewerProof } from "../src/domain/terminal/tmux-viewer-guard.js";
@@ -246,7 +247,9 @@ it.each(["remove", "endpoint", "partial-endpoint"])("combined bookkeeping %s fai
 
 describe("#3081 TerminalService.closeAll (Herdr + isolated tmux)", () => {
   it("pins selected tmux endpoint throughout the conditional close", async () => {
-    const a = `pin-a-${randomUUID().slice(0, 10)}`, b = `pin-b-${randomUUID().slice(0, 10)}`;
+    // Fixture sockets carry the sweep's explicit openrig-fx-<pid>- prefix: an all-digit hex
+    // suffix can never be read as a foreign worker's pid, and a leaked server is reaped.
+    const a = tmuxFixtureName(`pin-a-${randomUUID().slice(0, 10)}`), b = tmuxFixtureName(`pin-b-${randomUUID().slice(0, 10)}`);
     sockets.push(a, b);
     for (const socket of [a, b]) runTmux(socket, ["new-session", "-d", "-s", "control", "sleep 60"]);
     const [sessionId, windowId, paneId] = runTmux(a, ["new-session", "-d", "-s", "openrig-view-pinned", "-P", "-F", "#{session_id}|#{window_id}|#{pane_id}", "sleep 60"]).trim().split("|") as [string, string, string];
@@ -271,9 +274,9 @@ describe("#3081 TerminalService.closeAll (Herdr + isolated tmux)", () => {
   });
 
   it.each(["window", "pane", "nonce", "proof", "gone", "malformed"])("retains authority when a tmux %s change occurs before conditional close", async change => {
-    // The random suffix carries a non-digit sentinel so the tmux fixture sweep can never
-    // mistake it for a dead pid token (it reaps dead-pid sockets from any worker).
-    const socket = `guarded-close-s${randomUUID().slice(0, 10)}`;
+    // The socket is an explicit openrig-fx-<pid>- fixture: the sweep attributes it to
+    // this worker alone and never reads the random suffix as a foreign worker's pid.
+    const socket = tmuxFixtureName(`guarded-close-s${randomUUID().slice(0, 10)}`);
     sockets.push(socket);
     runTmux(socket, ["new-session", "-d", "-s", "control", "sleep 60"]);
     const created = runTmux(socket, ["new-session", "-d", "-s", "openrig-view-race", "-P", "-F", "#{session_id}|#{window_id}|#{pane_id}", "sleep 60"]).trim().split("|");
@@ -488,7 +491,7 @@ describe("#3081 TerminalService.closeAll (Herdr + isolated tmux)", () => {
 
   it("closes matching plain-tmux rig viewer sessions on the isolated tmux server, keeps tampered/foreign ones, and leaves source seats untouched", async () => {
     const rigViewersDir = tempDir("rig-viewers-");
-    const socket = `close-all-s${randomUUID().slice(0, 10)}`;
+    const socket = tmuxFixtureName(`close-all-s${randomUUID().slice(0, 10)}`);
     sockets.push(socket);
 
     // Source seat session must never be touched:
@@ -593,7 +596,7 @@ describe("#3081 TerminalService.closeAll (Herdr + isolated tmux)", () => {
 
     // 2. Tmux race-at-B: killing v1 triggers person adding a window to v2 before v2 is killed
     const tmuxDir = tempDir("rig-viewers-j01-t-");
-    const socket = `close-race-s${randomUUID().slice(0, 10)}`;
+    const socket = tmuxFixtureName(`close-race-s${randomUUID().slice(0, 10)}`);
     sockets.push(socket);
     const v1Out = runTmux(socket, ["new-session", "-d", "-s", "openrig-view-r1", "-P", "-F", "#{session_id}|#{window_id}|#{pane_id}", "sleep 60"]).trim();
     const [s1Id, w1Id, p1Id] = v1Out.split("|");

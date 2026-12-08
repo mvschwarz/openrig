@@ -14,6 +14,7 @@ import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 // OPR.0.5.5.5 — end-to-end money proof for the two NEW executable handover
 // sources against an ISOLATED tmux server (same D15 isolation discipline as
@@ -28,7 +29,7 @@ import { createDb } from "../src/db/connection.js";
 // set recorded on the result.
 
 const pexec = promisify(execFile);
-const SOCK = `openrig-s05e2e-${process.pid}`;
+const SOCK = tmuxFixtureName("s05e2e");
 const cleanEnv: any = { ...process.env };
 delete cleanEnv.TMUX;
 // Keep the caller's isolated socket root; -L still names only this test's server.

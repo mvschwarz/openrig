@@ -32,6 +32,7 @@ import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js
 import { SEAT_ENV_KEYS_VAR } from "../src/domain/seat-env.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
 import {
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
   persistedPluginPaths, pluginPathsOf, seatCorePluginDir, vendoredCorePluginDir, withCorePlugin,
 } from "../src/domain/claude-core-plugin-env.js";
 import { ensureSeatSkillPlugin, recordSeatSkillFollowing, recordSeatSkillWrite, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
@@ -679,7 +680,7 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
 // successor pane's shell has in its environment.
 describe("handover successor, on a real tmux server", () => {
   const pexec = promisify(execFile);
-  const SOCK = `openrig-coreplug-${process.pid}`;
+  const SOCK = tmuxFixtureName("coreplug");
   const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
   delete cleanEnv.TMUX;
   // A test run from inside a seat that loads the plugin must not hand its own plugin variables to the tmux server under test.

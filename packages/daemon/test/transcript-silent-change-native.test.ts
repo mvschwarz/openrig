@@ -19,6 +19,7 @@ import { classifyPaneActivity } from "../src/domain/session-transport.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 delete process.env.TMUX; delete process.env.TMUX_PANE;
 const TMUX = process.env.TMUX_BIN ?? "tmux";
@@ -57,7 +58,7 @@ interface Seat {
 }
 
 async function seat(name: string, opts: { history: number; screen: string; listingDelayS?: number }): Promise<Seat> {
-  const socket = `silent-${name.replace(/\W/g, "")}-${process.pid}`;
+  const socket = tmuxFixtureName(`silent-${name.replace(/\W/g, "")}`);
   const root = mkdtempSync(join(tmpdir(), `silent-${name.replace(/\W/g, "")}-`));
   writeFileSync(join(root, "tmux.conf"), `set -g history-limit ${opts.history}\n`);
   const base = ["-L", socket, "-f", join(root, "tmux.conf")];

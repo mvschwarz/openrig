@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { chatroomAttachHint, chatroomWatchTmuxArgs } from "../src/commands/chatroom.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 const sessionArg = (rig: string) => { const args = chatroomWatchTmuxArgs(rig); return args[args.indexOf("-s") + 1]; };
 
@@ -39,7 +40,7 @@ describe("chatroom watch --tmux arguments", () => {
   });
 });
 
-const TMUX_SOCKET = `openrig-chatroom-test-${process.pid}`;
+const TMUX_SOCKET = tmuxFixtureName("chatroom-test");
 const tmuxAvailable = spawnSync("tmux", ["-V"]).status === 0;
 const names = ["my-rig", "my rig", "it's", 'say "hi"', "$(echo pwned)", "`id`", "a;b", "-rig",
   "a#b", "a##b", "a#{b}", "a#[fg=red]b", "a##[b", "a;", ";"];

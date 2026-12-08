@@ -10,6 +10,7 @@ import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 // P14 — the committed money-proof e2e for the seat-handover CUTOVER (r1's LOW-optional; guards the
 // tmux-version regression class that bit us: respawn-pane -k CLEARS scrollback, and tabs sanitize to "_"
@@ -23,7 +24,7 @@ import { createDb } from "../src/db/connection.js";
 // kill-server. Guarded: skips when tmux is unavailable.
 
 const pexec = promisify(execFile);
-const SOCK = `openrig-e2e-${process.pid}`;
+const SOCK = tmuxFixtureName("e2e");
 const cleanEnv: any = { ...process.env };
 delete cleanEnv.TMUX;
 // Keep the caller's isolated socket root; -L still names only this test's server.

@@ -13,9 +13,10 @@ import { SeatStructuralActivityService } from "../src/domain/seat-structural-act
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 const exec = promisify(execFile);
-const socket = `openrig-structural-skip-${process.pid}-${Date.now()}`;
+const socket = tmuxFixtureName(`structural-skip-${Date.now()}`);
 const run = async (...args: string[]) => (await exec("tmux", ["-L", socket, "-f", "/dev/null", ...args], { timeout: 5000 })).stdout;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { setDaemonTmuxServer, tmuxAttachCommand, tmuxServerArgs, tmuxUnsetWindowSizeCommand } from "../src/adapters/tmux-server.js";
 import { composeView, type ViewMemberInput } from "../src/domain/terminal/view-composer.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 describe("the daemon's tmux server", () => {
   let base: string;
@@ -154,7 +155,7 @@ const nativeTmux = (() => {
 })();
 
 describe.skipIf(!nativeTmux)("tmux's own target parsing (native)", () => {
-  const socket = `openrig-target-${process.pid}`;
+  const socket = tmuxFixtureName("target");
   const tmux = (...args: string[]) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8" });
   const names = () =>
     tmux("list-sessions", "-F", "#{session_name}")

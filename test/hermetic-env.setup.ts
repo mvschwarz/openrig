@@ -67,8 +67,9 @@ if (process.env["TERM_PROGRAM"] === "rex") delete process.env["TERM_PROGRAM"];
 // OPENRIG_HOME const is eager). Node builtins above do not load it; the dynamic
 
 // Native-suite tmux fixtures leak as daemons past the worker: sweep this worker's own
-// servers on exit/signals and reap dead-worker residue now (idempotent; pid-less names,
-// including the operator's default socket, are never touched).
+// fixtures (openrig-fx-<pid>-…, see tmux-fixture-sweep.ts) on exit/signals and reap
+// dead-worker residue now (idempotent; servers without the fixture prefix, including
+// the operator's default socket, are never touched).
 installTmuxFixtureSweep();
 sweepStaleTmuxServers();
 // imports below run only AFTER this assignment, so the const captures the fixture.

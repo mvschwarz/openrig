@@ -8,6 +8,7 @@ import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { createTestApp } from "./helpers/test-app.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 let nativeAvailable = process.platform !== "win32";
 try { execFileSync("tmux", ["-V"], { timeout: 2000, stdio: "ignore" }); } catch { nativeAvailable = false; }
@@ -18,7 +19,7 @@ describe.skipIf(!nativeAvailable)("claimed-session custody with native tmux", ()
   let run: (...args: string[]) => Promise<string>;
 
   beforeEach(async () => {
-    const socket = `openrig-unclaim-test-${process.pid}-${Date.now()}`;
+    const socket = tmuxFixtureName(`unclaim-test-${Date.now()}`);
     const execute = promisify(execFile);
     run = async (...args) => (await execute("tmux", ["-L", socket, "-f", "/dev/null", ...args], { timeout: 5000 })).stdout;
     db = createDb();

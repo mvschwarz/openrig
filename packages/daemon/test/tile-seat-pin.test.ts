@@ -5,6 +5,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 import { pinnedTileAttachArgv, SEAT_PIN_HEIGHT_OPTION, SEAT_PIN_WIDTH_OPTION, tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { WINDOW_SIZE_PRIOR_OPTION } from "../src/terminal/window-pin.js";
@@ -14,9 +15,9 @@ import { HerdrAdapter } from "../src/domain/terminal/herdr-adapter.js";
 import type { ComposedView, OpenViewResult, TerminalProvider } from "../src/domain/terminal/terminal-provider.js";
 
 const servers: string[] = [];
-// The random suffix carries a non-digit sentinel: an all-digit hex run would parse as a
-// pid token to the tmux fixture sweep, which reaps dead-pid sockets from any worker.
-const server = (name: string) => { const socket = `tpin-${name}-s${randomBytes(3).toString("hex")}`; servers.push(socket); return socket; };
+// Fixture sockets carry the sweep's explicit openrig-fx-<pid>- prefix: an all-digit hex run in
+// the suffix can never be read as a foreign worker's pid, and a leaked server is reaped.
+const server = (name: string) => { const socket = tmuxFixtureName(`tpin-${name}-s${randomBytes(3).toString("hex")}`); servers.push(socket); return socket; };
 const tmux = (socket: string, args: string[]) =>
   execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...args], { encoding: "utf8", stdio: "pipe", env: { ...process.env, TMUX: "" } });
 afterEach(() => { for (const socket of servers.splice(0)) { try { tmux(socket, ["kill-server"]); } catch { /* already gone */ } } });

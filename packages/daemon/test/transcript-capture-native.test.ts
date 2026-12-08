@@ -7,13 +7,14 @@ import { tmpdir } from "node:os";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { startTranscriptRotation, stopTranscriptRotation } from "../src/domain/transcript-rotation.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 let nativeAvailable = process.platform !== "win32";
 try { execFileSync("tmux", ["-V"], { timeout: 2000, stdio: "ignore" }); } catch { nativeAvailable = false; }
 
 it.skipIf(!nativeAvailable)("preserves the exact native trailing buffer and recovers idle panes on output", async () => {
   const root = mkdtempSync(join(tmpdir(), "capture-native-"));
-  const socket = `openrig-capture-test-${process.pid}-${Date.now()}`;
+  const socket = tmuxFixtureName(`capture-test-${Date.now()}`);
   const exec = promisify(execFile);
   const run = async (...args: string[]) => (await exec("tmux", ["-L", socket, "-f", "/dev/null", ...args], { timeout: 5000 })).stdout;
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -49,7 +50,7 @@ it.skipIf(!nativeAvailable)("preserves the exact native trailing buffer and reco
 
 it.skipIf(!nativeAvailable)("retains active native output before a normal stop despite capture latency", async () => {
   const root = mkdtempSync(join(tmpdir(), "capture-cadence-native-"));
-  const socket = `openrig-cadence-test-${process.pid}-${Date.now()}`;
+  const socket = tmuxFixtureName(`cadence-test-${Date.now()}`);
   const exec = promisify(execFile);
   const run = async (...args: string[]) => (await exec("tmux", ["-L", socket, "-f", "/dev/null", ...args], { timeout: 5000 })).stdout;
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -80,7 +81,7 @@ it.skipIf(!nativeAvailable)("retains active native output before a normal stop d
 
 it.skipIf(!nativeAvailable)("keeps real idle transcript health fresh across a variable 4.2s capture", async () => {
   const root = mkdtempSync(join(tmpdir(), "capture-fresh-native-"));
-  const socket = `openrig-fresh-test-${process.pid}-${Date.now()}`;
+  const socket = tmuxFixtureName(`fresh-test-${Date.now()}`);
   const exec = promisify(execFile);
   const run = async (...args: string[]) => (await exec("tmux", ["-L", socket, "-f", "/dev/null", ...args], { timeout: 5000 })).stdout;
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

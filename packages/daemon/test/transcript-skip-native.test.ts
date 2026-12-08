@@ -10,12 +10,13 @@ import { tmpdir } from "node:os";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { startTranscriptRotation, stopTranscriptRotation, getTranscriptCaptureStats } from "../src/domain/transcript-rotation.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 let nativeAvailable = process.platform !== "win32";
 try { execFileSync("tmux", ["-V"], { timeout: 2000, stdio: "ignore" }); } catch { nativeAvailable = false; }
 
 function server(name: string) {
-  const socket = `openrig-skip-${name}-${process.pid}-${Date.now()}`;
+  const socket = tmuxFixtureName(`skip-${name}-${Date.now()}`);
   const exec = promisify(execFile);
   const run = async (...args: string[]) => (await exec("tmux", ["-L", socket, "-f", "/dev/null", ...args], { timeout: 5000 })).stdout;
   let captures = 0;

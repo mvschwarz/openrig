@@ -8,6 +8,7 @@ import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatIdentityReconciler } from "../src/domain/seat-identity-reconciler.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { attachAgentActivity, attachTerminalActivityAndWork, getNodeInventory } from "../src/domain/node-inventory.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 const dbs: Database.Database[] = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
@@ -89,7 +90,7 @@ describe("retained pane liveness", () => {
 let hasTmux = true;
 try { execFileSync("tmux",["-V"],{ stdio:"ignore" }); } catch { hasTmux = false; }
 it.skipIf(!hasTmux)("a real private tmux retained exit is not reported running/ready", async () => {
-  const socket = `dead-pane-${process.pid}-${randomUUID().slice(0,8)}`;
+  const socket = tmuxFixtureName(`dead-pane-${randomUUID().slice(0,8)}`);
   const file = promisify(execFile), shell = promisify(exec);
   const env = { ...process.env, TMUX: "" };
   const run = (args: string[]) => file("tmux",["-L",socket,"-f","/dev/null",...args],{env});

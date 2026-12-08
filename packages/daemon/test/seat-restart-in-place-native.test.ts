@@ -25,9 +25,10 @@ import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 const pexec = promisify(execFile);
-const SOCK = `openrig-restart-${process.pid}`;
+const SOCK = tmuxFixtureName("restart");
 const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 delete cleanEnv.TMUX;
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
