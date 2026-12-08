@@ -1334,6 +1334,17 @@ convention the file is kept out of git, for example with a `.gitignore` entry.
   and export. `rig down` removes OpenRig's blocks from the selected file only.
 - OpenRig never edits, moves or deletes blocks in the other file.
 
+A fresh Claude Code launch in an existing rig (an added member,
+`rig seat launch --fresh`, or a restore that starts a new conversation) reads
+this setting again from the original rig spec if that file is still present.
+Removing the setting returns fresh launches to `CLAUDE.md`. If the source file
+moved or the rig came from a bundle, the daemon uses the last saved setting. If
+the file can't be read or its `managed_blocks` is invalid, the seat starts with
+the last saved setting and the launch reports a warning. A Claude seat launched
+before the setting changed keeps its file when its conversation is continued or
+resumed, including a restore from a snapshot taken after the change. A restore
+from a snapshot taken before the change uses the rig's current file.
+
 A rig that already wrote blocks into `CLAUDE.md` keeps them there after you
 switch. Until you remove them, `CLAUDE.md` stays modified and Claude Code loads
 both copies. Delete each `<!-- BEGIN OpenRig MANAGED BLOCK: … -->` …

@@ -410,17 +410,22 @@ export class RigRepository {
    *  Match the verified specs root supplied by daemon startup, not an arbitrary matching path suffix.
    *  A custom spec or absent history is unknown; do not infer a selection from today's runtime mix. */
   getKernelVariantFromBootstrap(rigId: string, builtInSpecsDir: string): string | null {
-    const row = this.db.prepare(
-      "SELECT source_ref FROM bootstrap_runs WHERE rig_id = ? AND source_kind = 'rig_spec' ORDER BY created_at DESC, rowid DESC LIMIT 1"
-    ).get(rigId) as { source_ref: string } | undefined;
-    if (!row) return null;
-    const source = posix.normalize(row.source_ref.replace(/\\/g, "/"));
+    const sourceRef = this.getRigSpecBootstrapSource(rigId);
+    if (!sourceRef) return null;
+    const source = posix.normalize(sourceRef.replace(/\\/g, "/"));
     const root = posix.normalize(builtInSpecsDir.replace(/\\/g, "/"));
     if (!posix.isAbsolute(root) && !/^[A-Za-z]:\//.test(root)) return null;
     const directory = root.replace(/\/+$/, "") + "/rigs/launch/kernel/";
     if (!source.startsWith(directory)) return null;
     const variant = source.slice(directory.length);
     return /^rig(?:-claude-only|-codex-only)?\.yaml$/.test(variant) ? variant : null;
+  }
+
+  getRigSpecBootstrapSource(rigId: string): string | null {
+    const row = this.db.prepare(
+      "SELECT source_ref FROM bootstrap_runs WHERE rig_id = ? AND source_kind = 'rig_spec' ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ).get(rigId) as { source_ref: string } | undefined;
+    return row?.source_ref ?? null;
   }
 
   /** Canonical bundle materialization folder, independent of seats' working directories. */
