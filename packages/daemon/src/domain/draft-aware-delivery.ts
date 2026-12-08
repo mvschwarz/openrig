@@ -55,7 +55,7 @@ export class DraftAwareDelivery {
    *  of its row at the moment the hold is recorded, in that same transaction (#4419): one that no longer applies (its row closed or moved on)
    *  ends as superseded, as the queue ends a pending one, and keeps no place in the seat's held-message quota; the others fold with their
    *  sender's earlier held messages as any held message does. Left held as they were, uncoalesced: a wake whose row a transfer fenced (the
-   *  transfer settles it) and a handoff's notice (the queue rebuilds it from its record when a scrub blanked it). */
+   *  transfer settles it) and a handoff's notice a scrub blanked (the queue rebuilds it from its record, or retires it). */
   private settleHeldWakes(ids: readonly string[], entries: readonly QueueWakeFacts[]): void {
     const current: string[] = [];
     const apart: string[] = [];
