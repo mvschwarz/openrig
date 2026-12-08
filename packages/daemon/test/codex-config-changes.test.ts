@@ -145,6 +145,19 @@ describe("CodexConfigChanges", () => {
     expect(told(changes)).toBe(`OpenRig changed ${SCOPE}: renewed the trust for 1 hook of openrig-core@openrig.`);
   });
 
+  it("lists the changed config.toml files that record no choice about the conversation plugin, before take() clears them", () => {
+    const changes = new CodexConfigChanges();
+    const other = "/home/sam/other-codex/config.toml";
+    changes.record(CONFIG, USER, `${USER}\n[features]\nhooks = true\n`);
+    changes.record(other, USER, `${USER}\n[features]\nhooks = true\n\n[plugins."openrig@openrig-app"]\nenabled = false\n`);
+    changes.record("/home/sam/.codex/hooks.json", '{"hooks":{}}', '{"hooks":{"Stop":[]}}');
+    expect(changes.conversationPluginUnanswered()).toEqual([CONFIG]);
+    changes.take();
+    expect(changes.conversationPluginUnanswered()).toEqual([]);
+    changes.record(CONFIG, USER, null);
+    expect(changes.conversationPluginUnanswered()).toEqual([]);
+  });
+
   it("a wait held under a key gives way: a newer wait replaces it, clearNote withdraws it, and file changes stay", () => {
     const changes = new CodexConfigChanges();
     changes.record(CONFIG, USER, `${USER}\n[features]\nhooks = true\n`);

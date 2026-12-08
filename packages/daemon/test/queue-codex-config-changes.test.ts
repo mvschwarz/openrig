@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { EventBus } from "../src/domain/event-bus.js";
-import { CodexConfigChanges } from "../src/domain/codex-config-changes.js";
+import { CodexConfigChanges, conversationPluginOffer } from "../src/domain/codex-config-changes.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -14,9 +14,11 @@ const SEAT = "lead@team";
 const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
 const CONFIG = "/home/sam/.codex/config.toml";
 const WRITTEN = '[mcp_servers.exa]\nurl = "https://mcp.exa.ai/mcp"\n';
-const TOLD = "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them, naming each "
+const CHANGED = "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them, naming each "
   + `change: OpenRig changed ${CONFIG}, which every Codex session using that Codex home reads: added the MCP server exa `
   + "(https://mcp.exa.ai/mcp), which those sessions can call (configured, not a record of any call).";
+// The config records no choice about the person's conversation plugin, so the same message carries that question.
+const TOLD = `${CHANGED} ${conversationPluginOffer([CONFIG])}`;
 type Reply = { returnRoute?: string; qitemId: string; advisories?: Array<{ code: string; message: string }> };
 
 describe("the person's conversation hears what OpenRig changed in a Codex config", () => {
@@ -71,6 +73,31 @@ describe("the person's conversation hears what OpenRig changed in a Codex config
     const closed = await post(`/${question.qitemId}/update`, { state: "done", closureReason: "no-follow-on", resolution: "yes" }, address);
     expect((closed.advisories ?? []).map((a) => a.code)).toEqual(["codex_config_changed", "conversation_answer_recorded"]);
     expect(told(closed)).toEqual([TOLD]);
+  });
+
+  it("the conversation plugin's question comes with the changes, once, as its own question, and never decides for them", async () => {
+    changes.record(CONFIG, "", WRITTEN);
+    const [said] = told(await handover());
+    expect(said!.startsWith(CHANGED)).toBe(true);
+    expect(said).toContain("Then, if you are Codex and this conversation uses that Codex home: /home/sam/.codex/config.toml has no entry for "
+      + "the optional openrig plugin for this conversation (openrig@openrig-app, not the team's openrig-core@openrig)");
+    expect(said).toContain("Unless you've already asked them in this conversation, ask after the changes, as its own question");
+    expect(said).toContain("A yes to the team's writes isn't a yes to it: their answer decides, and don't add it without one.");
+  });
+
+  it.each([
+    ["turned on", "true"],
+    ["turned down", "false"],
+  ])("a config that records the person's choice (the plugin %s) gets the changes without the question", async (_case, enabled) => {
+    changes.record(CONFIG, "", `${WRITTEN}\n[plugins."openrig@openrig-app"]\nenabled = ${enabled}\n`, (key) => key[0] === "mcp_servers");
+    expect(told(await handover())).toEqual([CHANGED]);
+  });
+
+  it("a hooks.json, or a config whose text can't be read, claims nothing about the plugin", async () => {
+    changes.record("/home/sam/.codex/hooks.json", '{"hooks":{}}', '{"hooks":{"Stop":[]}}');
+    changes.record(CONFIG, "", "[broken");
+    const [said] = told(await handover());
+    expect(said).not.toContain("openrig@openrig-app");
   });
 
   it("nothing written, nothing said", async () => {

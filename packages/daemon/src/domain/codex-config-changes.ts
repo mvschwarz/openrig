@@ -7,6 +7,7 @@
 import { isDeepStrictEqual } from "node:util";
 import nodePath from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { CODEX_CONVERSATION_PLUGIN_KEY } from "./codex-core-plugin-install.js";
 
 type Doc = Record<string, unknown>;
 /** A file's text before OpenRig's first unreported write and after its latest one (null: it couldn't be read). */
@@ -48,6 +49,17 @@ export class CodexConfigChanges {
     return this.files.size > 0 || this.notes.length > 0;
   }
 
+  /** The changed config.toml files that record no choice about the person's optional conversation plugin (no
+   *  `[plugins."openrig@openrig-app"]` entry, on or off), read before take() clears them. A file whose text can't be read
+   *  isn't listed: nothing is claimed about it. */
+  conversationPluginUnanswered(): string[] {
+    return [...this.files].filter(([path, file]) => {
+      if (nodePath.basename(path) !== "config.toml" || file.after === null) return false;
+      const doc = readDoc(path, file.after);
+      return doc !== null && !(isTable(doc.plugins) && doc.plugins[CODEX_CONVERSATION_PLUGIN_KEY] !== undefined);
+    }).map(([path]) => path);
+  }
+
   /** Everything not yet reported, as advice to the agent, or null. Reading it clears it. */
   take(): string | null {
     const changed = [...this.files].map(([path, file]) => describeFile(path, file)).filter((line): line is string => line !== null);
@@ -62,6 +74,19 @@ export class CodexConfigChanges {
         + `change: ${lines.join(" ")}`
       : `While starting its Codex seats, OpenRig reported on its team plugin. Tell the person in your next message to them: ${lines.join(" ")}`;
   }
+}
+
+/** The optional conversation plugin's question, carried by the reply that tells the person's conversation about OpenRig's
+ *  writes to a Codex config that records no choice about it. The agent relays that reply, so the question comes with
+ *  something it already reads and passes on, rather than from a rule it has to remember. It never holds anything up. */
+export function conversationPluginOffer(configs: string[]): string {
+  return `Then, if you are Codex and this conversation uses that Codex home: ${series(configs)} ${configs.length === 1 ? "has" : "have"} `
+    + `no entry for the optional openrig plugin for this conversation (${CODEX_CONVERSATION_PLUGIN_KEY}, not the team's `
+    + "openrig-core@openrig), so the person hasn't chosen it or turned it down there. Unless you've already asked them in this "
+    + "conversation, ask after the changes, as its own question, whether they want it: it brings the team's questions and result "
+    + "into this conversation between turns (on a Codex whose codex queue has --resume, such as 0.171.0); without it they wait "
+    + "until the person next writes. The rigs skill's writes-and-scope.md (\"When you are Codex\") says what it adds and writes. "
+    + "A yes to the team's writes isn't a yes to it: their answer decides, and don't add it without one.";
 }
 
 function readDoc(path: string, text: string): Doc | null {
