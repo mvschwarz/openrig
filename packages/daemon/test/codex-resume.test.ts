@@ -543,6 +543,25 @@ describe("CodexResumeAdapter launch_wrapper", () => {
     expect(targets).toEqual([{ codexCwd: "/repo", runtime: "codex", nodeId: "node-7", codexHome: "/seat/codex-home" }]);
   });
 
+  // #3703 (Root, 12-08): the legacy resume opts in to starting when its launch correction fails, and the launch's warning
+  // reaches the resume's warnings, so the restore says what wasn't corrected.
+  it("opts in to warn-and-start and carries the launch's warning into the resume's warnings", async () => {
+    const targets: Array<Record<string, unknown>> = [];
+    const seatLaunchEnvironment = {
+      command: vi.fn(async (_session: string, cmd: string, target: Record<string, unknown>) => {
+        targets.push(target);
+        (target.startOnFailedCorrection as (warning: string) => void)("seat@rig: OpenRig couldn't correct this Codex resume's launch environment");
+        return cmd;
+      }),
+    } as never;
+    const adapter = new CodexResumeAdapter(mockTmux({ sendText: vi.fn(async () => ({ ok: true as const })) }), { seatLaunchEnvironment });
+    const res = await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo", null, "floor", undefined, undefined,
+      false, false, false, "/seat/codex-home", undefined, undefined, undefined, undefined, "node-7");
+    expect(res.ok).toBe(true);
+    expect(typeof targets[0]!.startOnFailedCorrection).toBe("function");
+    expect((res as { warnings?: string[] }).warnings).toContain("seat@rig: OpenRig couldn't correct this Codex resume's launch environment");
+  });
+
   it("refuses selected launchWrapper when seatLaunchEnvironment is absent without falling back to env/bare codex", async () => {
     const sendText = vi.fn(async () => ({ ok: true as const }));
     const ensureManagedConfig = vi.fn(async () => {});
