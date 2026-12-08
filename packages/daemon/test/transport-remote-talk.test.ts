@@ -293,7 +293,8 @@ it.each([[401, "send"], [403, "send"], [401, "capture"], [403, "capture"]] as co
 
 // STAGE (Root's O1, D2): a seat on that machine's typing_off list gets no direct typing from this relay, in any send form.
 it("refuses every form of send to a seat on that machine's typing_off list, sends nothing there, and doesn't echo the text", async () => {
-  for (const extra of [{}, { dangerouslyInteract: true, reason: "checking" }, { typeWithoutChecking: true }, { urgent: true, waitForIdleMs: 10 }]) {
+  // typeWithoutChecking goes with dangerouslyInteract and a reason; alone it keeps its existing 400 before any host is read.
+  for (const extra of [{}, { dangerouslyInteract: true, reason: "checking" }, { dangerouslyInteract: true, typeWithoutChecking: true, reason: "checking" }, { urgent: true, waitForIdleMs: 10 }]) {
     const out = await send({ session: "founder-desk@ops", text: "private words", host: "box4", ...extra }, "dev-lead@lab");
     expect(out).toMatchObject({ status: 403, data: { ok: false, error: "protected_target", host: "box4", session: "founder-desk@ops", sent: false } });
     expect(out.data.detail).toContain("Nothing was sent");
