@@ -8,6 +8,7 @@ import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
 import { lastMeaningfulTransition, lastMeaningfulTransitionMany } from "../src/domain/queue-waiting.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -375,5 +376,78 @@ describe("show (getById) is the listing projection of one row", () => {
     repo.getById(q);
     for (const spy of spies) spy.mockRestore();
     expect(n).toBe(1);
+  });
+});
+
+describe("a listing resolves each destination's escalation owner once, and a closed row's never", () => {
+  let repo: QueueRepository;
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-07T09:30:00.000Z"));
+    db = cloneAllMigrationsTestDb();
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) } as never);
+    // lead delegates to worker, so the lead owns the recovery of worker's open rows; other@r is outside the topology.
+    const rigs = new RigRepository(db);
+    const rig = rigs.createRig("r");
+    const seat = (logicalId: string, session: string) => {
+      const node = rigs.addNode(rig.id, logicalId, { runtime: "claude-code" });
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES (?, ?, ?, 'running')").run(`session-${logicalId}`, node.id, session);
+      return node;
+    };
+    rigs.addEdge(rig.id, seat("lead", "lead@r").id, seat("worker", "worker@r").id, "delegates_to");
+  });
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); db.close(); });
+
+  const make = (destinationSession: string) =>
+    repo.create({ sourceSession: "orch@r", destinationSession, body: "work", nudge: false } as never).then((q) => q.qitemId);
+  const close = (qitemId: string) => repo.update({ qitemId, actorSession: "worker@r", state: "done", closureReason: "no-follow-on" } as never);
+
+  /** How often `run` prepares the owner resolution's parent count and the consumed-hop ancestry read. */
+  function resolutionsWhile(run: () => unknown): { owner: number; hop: number } {
+    const prepare = db.prepare.bind(db);
+    const counts = { owner: 0, hop: 0 };
+    const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (sql.includes("SELECT COUNT(DISTINCT source_id) AS n FROM edges")) counts.owner++;
+      if (sql.includes("WITH RECURSIVE ancestry")) counts.hop++;
+      return prepare(sql);
+    }) as typeof db.prepare);
+    try { run(); } finally { spy.mockRestore(); }
+    return counts;
+  }
+
+  it("ten open rows to one seat resolve its owner once; ten closed rows resolve nothing", async () => {
+    for (let i = 0; i < 10; i++) { await make("worker@r"); await make("other@r"); close(await make("worker@r")); }
+    // other@r has no node, so its resolution ends before the parent count; each open row still reads its own hop.
+    expect(resolutionsWhile(() => repo.list({ limit: 500 }))).toEqual({ owner: 1, hop: 20 });
+    expect(resolutionsWhile(() => repo.list({ state: ["done"], limit: 500 }))).toEqual({ owner: 0, hop: 0 });
+  });
+
+  it("projects what the per-row read projects, with the delegating seat as an open row's recovery owner", async () => {
+    const open = await make("worker@r");
+    const claimed = await make("worker@r");
+    repo.update({ qitemId: claimed, actorSession: "worker@r", state: "in-progress" } as never);
+    const outside = await make("other@r");
+    const done = await make("worker@r");
+    close(done);
+    const shared = repo.list({});
+    const own = repo as unknown as { listingReads: unknown };
+    own.listingReads = () => undefined;
+    const perRow = repo.list({});
+    delete (own as { listingReads?: unknown }).listingReads;
+    expect(shared).toEqual(perRow);
+    const backstop = (id: string) => shared.find((i) => i.qitemId === id)?.waiting?.nextBackstop;
+    expect(backstop(open)).toMatchObject({ owner: "lead@r", mechanism: "queue-stuck-sweep:unclaimed" });
+    expect(backstop(claimed)?.owner).toBe("lead@r");
+    expect(backstop(outside)?.owner).toBe("other@r");
+    expect(backstop(done)).toEqual({ owner: "worker@r", mechanism: "none (terminal obligation)", dueAt: null, intervalSeconds: null });
+  });
+
+  it("a closed row read alone resolves nothing, and an open one still resolves its owner", async () => {
+    const open = await make("worker@r");
+    const done = await make("worker@r");
+    close(done);
+    expect(resolutionsWhile(() => repo.getById(done))).toEqual({ owner: 0, hop: 0 });
+    expect(resolutionsWhile(() => repo.getById(open))).toEqual({ owner: 1, hop: 1 });
+    expect(repo.getById(open)?.waiting?.nextBackstop.owner).toBe("lead@r");
   });
 });
