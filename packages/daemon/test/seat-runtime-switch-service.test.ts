@@ -8,6 +8,7 @@ import { ompSeatLocation } from "../src/domain/omp-seat-location.js";
 import { ompFiles } from "./helpers/omp-files.js";
 import { createHash } from "node:crypto";
 import { withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
+import { newLaunchAttempt } from "../src/domain/community-harness-launch-result.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
@@ -1409,6 +1410,37 @@ profiles:
       .toMatchObject({ ok: true, changed: true, from: "codex", to: "senpi" });
     expect(db.prepare("SELECT agent_app, resume_type, resume_token FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId))
       .toMatchObject({ agent_app: "senpi", resume_type: "community:senpi", resume_token: sessionFile });
+  });
+
+  it("#4551: a launch result written after the launch wait but before the confirmation is in the committed snapshot", async () => {
+    const saved = process.env["OPENRIG_HOME"];
+    process.env["OPENRIG_HOME"] = home;
+    try {
+      fs.mkdirSync(presetsDir, { recursive: true });
+      fs.writeFileSync(path.join(presetsDir, "cursor.yaml"),
+        "format: 1\nname: cursor\ncommand: node C:/fixture/cursor.mjs\nmaintainer: test\nlaunch_result: true\nresume: true\n", "utf8");
+      const attempt = newLaunchAttempt(SEAT);
+      const community = { ...adapter("cursor"), runtime: "cursor",
+        launchHarness: vi.fn(async () => ({ ok: true, launchResultFile: attempt.file })) } as unknown as RuntimeAdapter;
+      const svc = service({ runtimeAdapters: { codex: adapter("codex"), cursor: community } });
+      onSleep = () => {
+        const row = openSwitch();
+        if (row?.phase !== "preparing" || !handoverTyped()) return;
+        // The launcher names its conversation at its first prompt, the handover.
+        fs.writeFileSync(attempt.file, JSON.stringify({ format: 1, attempt: attempt.attempt, harness: "cursor", nativeRef: "chat-late", producer: "cursor 1.0" }));
+        svc.confirm({ seatRef: SEAT, switchId: row.id, note: "Ready", actorSession: SEAT, generation: row.successor_generation });
+      };
+      expect(await svc.setRuntime({ seatRef: SEAT, runtime: "cursor", reason: "Move to the harness" })).toMatchObject({ ok: true, changed: true });
+      expect(db.prepare("SELECT resume_type, resume_token, resume_provenance FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId))
+        .toEqual({ resume_type: "community:cursor", resume_token: "chat-late", resume_provenance: "launcher" });
+      const rigId = (db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(nodeId) as { rig_id: string }).rig_id;
+      const snapshot = new SnapshotRepository(db).findLatestRestoreUsable(rigId);
+      expect(snapshot?.kind).toBe("runtime-switch");
+      expect(snapshot?.data.sessions.filter(row => row.nodeId === nodeId).at(-1))
+        .toMatchObject({ resumeType: "community:cursor", resumeToken: "chat-late" });
+    } finally {
+      if (saved === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = saved;
+    }
   });
 
   it.each(["openrig-build-upgrade-1a2b3c4d", "launcher-native-ref-7"])("a switch to a community harness commits the harness and its conversation, and back is accepted (%s)", async nativeRef => {
