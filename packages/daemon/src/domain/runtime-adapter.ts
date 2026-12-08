@@ -166,6 +166,9 @@ export type HarnessLaunchResult = {
     resumeProvenance?: "launcher" | "passed";
     /** Launch notes for the person, such as a community harness whose launch identity is unavailable. */
     warnings?: string[];
+    /** A community launch whose launcher hadn't written its result within the launch wait: that attempt's result file,
+     *  kept with the session so a later refresh can read a late record (#4551). */
+    launchResultFile?: string;
     launchedProcess?: import("./native-process-lineage.js").ClaudeLaunchedProcess;
     /** Claude: the executable the launch ran (a managed launch's frozen one, or a classic continuation's verified launch
      *  path) and whether it is a #! script (#2341), which a later proof of that launch needs as readiness has it (the

@@ -49,6 +49,7 @@ import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
+import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
 
 describe("SeatHandoverService", () => {
   let db: Database.Database;
@@ -2875,6 +2876,20 @@ describe("SeatHandoverService", () => {
       expect(restored.result.nodes.find(entry => entry.nodeId === node.id)).toMatchObject({ status: "resumed" });
       expect(harnessTmux.sendShellCommand).toHaveBeenCalledTimes(1);
       expect(harnessTmux.sendShellCommand.mock.calls[0]![1]).toContain(`OPENRIG_RESUME_REF=${shellQuote(successor["resume_token"] as string)}`);
+    });
+
+    it("keeps the successor's launch attempt, so a record its launcher writes after the launch wait fills its empty token (#4551)", async () => {
+      install(BASE + "launch_result: true\nresume: true\n");
+      const { rig, node } = seedHarnessSeat();
+      harnessTmux.sendShellCommand.mockImplementation(async (_session: string, _command: string, beforeInput?: () => void) => { beforeInput?.(); return { ok: true as const }; });
+      const result = await harnessService(harnessAdapters({ launchResultRoot: undefined })).handover({ seatRef: SEAT, reason: "replace occupant", source: "fresh" });
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      expect(latest(node.id)).toMatchObject({ agent_app: "synth", resume_token: null });
+      const command = harnessTmux.sendShellCommand.mock.calls[0]![1] as string;
+      fs.writeFileSync(/OPENRIG_LAUNCH_RESULT='([^']+)'/.exec(command)![1]!, JSON.stringify({ format: 1,
+        attempt: /OPENRIG_LAUNCH_ATTEMPT=(\S+)/.exec(command)![1], harness: "synth", nativeRef: "chat-late", producer: "synth-seat 1.0" }));
+      await new ResumeMetadataRefresher({ sessionRegistry, tmuxAdapter: tmux() }).refresh(sessionRegistry.getLatestLiveSessions(rig.id), { fillNullOnly: true });
+      expect(latest(node.id)).toMatchObject({ resume_type: "community:synth", resume_token: "chat-late", resume_provenance: "launcher" });
     });
 
     it("keeps the hooks a plain preset declares: the successor's session records them as its launch read them", async () => {

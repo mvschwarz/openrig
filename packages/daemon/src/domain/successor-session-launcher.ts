@@ -450,7 +450,7 @@ export class SuccessorSessionLauncher {
       resumeToken: started.resumeToken,
       resumeType: started.resumeType,
       ...(started.resumeProvenance ? { resumeProvenance: started.resumeProvenance } : {}),
-      ...(communityHarness ? { communityHarness } : {}),
+      ...(communityHarness ? { communityHarness: { ...communityHarness, ...(started.launchResultFile ? { launchResultFile: started.launchResultFile } : {}) } } : {}),
       ...(started.firstInput ? { firstInput: started.firstInput } : {}),
       appliedLaunch: started.appliedLaunch,
       ...(started.launchedExecutable ? { launchedExecutable: started.launchedExecutable } : {}),
@@ -476,7 +476,7 @@ export class SuccessorSessionLauncher {
     occupantGeneration: string;
     onPaneCreated: (pane: string) => void;
     staged: Omit<StagedLaunch, "canonicalSession">;
-  }): Promise<{ ok: true; activityGrantId?: string; tmuxPane: string; resumeToken?: string; resumeType?: string; appliedLaunch?: AppliedLaunchObservation; notes?: string[];
+  }): Promise<{ ok: true; activityGrantId?: string; tmuxPane: string; resumeToken?: string; resumeType?: string; launchResultFile?: string; appliedLaunch?: AppliedLaunchObservation; notes?: string[];
       /** #3253: the staged successor started without the seat's requested process limit (the request stays stored). */
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
     | { ok: false; code: string; message: string;
@@ -541,7 +541,7 @@ export class SuccessorSessionLauncher {
     /** The adapter a handover already resolved and preflighted; a staged switch resolves its target here. */
     resolvedAdapter?: RuntimeAdapter,
     firstInputText?: string,
-  ): Promise<{ ok: true; firstInput?: FirstInputPassed; activityGrantId?: string; resumeToken?: string; resumeType?: string; resumeProvenance?: "launcher" | "passed"; appliedLaunch?: AppliedLaunchObservation; notes?: string[]; launchedExecutable?: { path: string; isScript: boolean } }
+  ): Promise<{ ok: true; firstInput?: FirstInputPassed; activityGrantId?: string; resumeToken?: string; resumeType?: string; resumeProvenance?: "launcher" | "passed"; launchResultFile?: string; appliedLaunch?: AppliedLaunchObservation; notes?: string[]; launchedExecutable?: { path: string; isScript: boolean } }
     | { ok: false; firstInput?: FirstInputPassed; code: string; message: string; launched?: true; resumeToken?: string; resumeType?: string; appliedLaunch?: AppliedLaunchObservation; launchedExecutable?: { path: string; isScript: boolean } }> {
     const adapter = resolvedAdapter ?? this.adapterFor(node.runtime);
     if (!adapter) return { ok: false, code: "successor_runtime_unsupported", message: noAdapter(node.runtime) };
@@ -636,7 +636,7 @@ export class SuccessorSessionLauncher {
       };
     }
 
-    return { ok: true, ...passedInput, resumeToken, resumeType, ...(resumeProvenance ? { resumeProvenance } : {}), ...(launch.activityGrantId ? { activityGrantId: launch.activityGrantId } : {}), appliedLaunch: launch.appliedLaunch, ...launchedExecutable, ...(notes?.length ? { notes } : {}) };
+    return { ok: true, ...passedInput, resumeToken, resumeType, ...(resumeProvenance ? { resumeProvenance } : {}), ...(launch.launchResultFile ? { launchResultFile: launch.launchResultFile } : {}), ...(launch.activityGrantId ? { activityGrantId: launch.activityGrantId } : {}), appliedLaunch: launch.appliedLaunch, ...launchedExecutable, ...(notes?.length ? { notes } : {}) };
   }
 
   /** Use the installed community declaration; built-ins keep typed handover delivery. */
