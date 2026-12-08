@@ -2931,6 +2931,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // generation-guarded against a predecessor's frozen telemetry.
       resolveContextUsage: (s, occupantGeneration) =>
         watchdogJobsRepoInstance.findContextUsageForSession(s, occupantGeneration),
+      // Issue #4219 — count and floor context watchdogs read the cached compaction reader, not a sample.
+      resolveCompactionReading: (s) => watchdogJobsRepoInstance.findCompactionConditionForSession(s),
       resolvePreDeliveryTerminalReason: ({ jobId }) =>
         queueRepoInstance.resolveWatchdogPreDeliveryTerminalReason(jobId),
       fireWithoutDelivery: ({ jobId }) => queueRepoInstance.fireUsageLimitTimerWithoutDelivery(jobId),
