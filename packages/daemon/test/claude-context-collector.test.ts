@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, copyFileSync, chmodSync, statSync, readdirSync, utimesSync, lstatSync, symlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
@@ -8,7 +8,16 @@ import { durableNodeExecutable } from "../src/domain/durable-node-executable.js"
 import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
 import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
+import { parseManagedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
+
+// Existing assertions compare literal arguments, independently of the native shell envelope.
+const collectorText = (command: string) => {
+  const parsed = parseManagedClaudeNodeCommand(command);
+  expect(parsed).not.toBeNull();
+  return [parsed!.executable, ...parsed!.args].map(shellQuote).join(" ");
+};
 import { replaceFile } from "../src/adapters/replace-file.js";
+import { denyWindowsDirectoryCreation, windowsDirectoryAccess } from "./helpers/directory-permissions.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { ProjectionPlan } from "../src/domain/projection-planner.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -131,7 +140,7 @@ describe("Claude Status Line Collector Script", () => {
 
   it("stamps the managed occupant generation inherited by the collector process", () => {
     const outputPath = join(tmpDir, "context", "generation.json");
-    const result = spawnSync("node", [collectorPath, outputPath], {
+    const result = spawnSync(process.execPath, [collectorPath, outputPath], {
       encoding: "utf-8",
       input: VALID_STATUS_LINE,
       env: { ...process.env, OPENRIG_OCCUPANT_GENERATION: "generation-current" },
@@ -156,7 +165,7 @@ describe("Claude Status Line Collector Script", () => {
     mkdirSync(outputPath, { recursive: true });
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const result = spawnSync("node", [collectorPath, outputPath], {
+      const result = spawnSync(process.execPath, [collectorPath, outputPath], {
         encoding: "utf-8",
         input: VALID_STATUS_LINE,
       });
@@ -170,7 +179,7 @@ describe("Claude Status Line Collector Script", () => {
   // T3: Malformed stdin — graceful exit, no output
   it("handles malformed stdin gracefully — no output file created", () => {
     const outputPath = join(tmpDir, "context", "bad.json");
-    const result = spawnSync("node", [collectorPath, outputPath], {
+    const result = spawnSync(process.execPath, [collectorPath, outputPath], {
       encoding: "utf-8",
       input: "not json {{",
     });
@@ -286,7 +295,7 @@ describe("Claude Status Line Collector Script", () => {
   it("writes a seat-keyed subscription provider_usage cache atomically from rate_limits", () => {
     const contextDir = join(tmpDir, "context");
     const usageDir = join(tmpDir, "provider-usage");
-    const result = spawnSync("node", [collectorPath, contextDir, usageDir], {
+    const result = spawnSync(process.execPath, [collectorPath, contextDir, usageDir], {
       encoding: "utf-8",
       input: VALID_STATUS_LINE,
     });
@@ -313,7 +322,7 @@ describe("Claude Status Line Collector Script", () => {
     const statusLine = JSON.parse(VALID_STATUS_LINE);
     statusLine.rate_limits.five_hour.resets_at = 1_770_000_000;
     statusLine.rate_limits.seven_day.resets_at = 1_770_086_400;
-    const result = spawnSync("node", [collectorPath, contextDir, usageDir], {
+    const result = spawnSync(process.execPath, [collectorPath, contextDir, usageDir], {
       encoding: "utf-8",
       input: JSON.stringify(statusLine),
     });
@@ -331,7 +340,7 @@ describe("Claude Status Line Collector Script", () => {
     const usageDir = join(tmpDir, "provider-usage");
     const statusLine = JSON.parse(VALID_STATUS_LINE);
     statusLine.rate_limits.five_hour.resets_at = Number.MAX_VALUE;
-    const result = spawnSync("node", [collectorPath, contextDir, usageDir], {
+    const result = spawnSync(process.execPath, [collectorPath, contextDir, usageDir], {
       encoding: "utf-8",
       input: JSON.stringify(statusLine),
     });
@@ -350,7 +359,7 @@ describe("Claude Status Line Collector Script", () => {
 
   it("logs a shape error when a directory target cannot be resolved to a session sidecar", () => {
     const outputDir = join(tmpDir, "context");
-    const result = spawnSync("node", [collectorPath, outputDir], {
+    const result = spawnSync(process.execPath, [collectorPath, outputDir], {
       encoding: "utf-8",
       input: JSON.stringify({ context_window: { used_percentage: 10 } }),
     });
@@ -367,7 +376,11 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
 
   beforeEach(() => {
     tmpDir = join(tmpdir(), `adapter-collector-${Date.now()}`);
-    written = {};
+    written = new Proxy<Record<string, string>>({}, {
+      get: (store, key) => typeof key === "string" ? store[resolve(key)] : Reflect.get(store, key),
+      set: (store, key, value) => { Reflect.set(store, typeof key === "string" ? resolve(key) : key, value); return true; },
+      has: (store, key) => Reflect.has(store, typeof key === "string" ? resolve(key) : key),
+    });
     dirsMade = [];
   });
 
@@ -420,9 +433,9 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
     const settings = JSON.parse(written[settingsPath]!);
     expect(settings.statusLine).toBeDefined();
     expect(settings.statusLine.type).toBe("command");
-    expect(settings.statusLine.command).toContain("context-collector.cjs");
-    expect(settings.statusLine.command).toContain(join(tmpDir, "state", "context-usage"));
-    expect(settings.statusLine.command).toContain(join(tmpDir, "state", "provider-usage"));
+    expect(collectorText(settings.statusLine.command)).toContain("context-collector.cjs");
+    expect(collectorText(settings.statusLine.command)).toContain(join(tmpDir, "state", "context-usage"));
+    expect(collectorText(settings.statusLine.command)).toContain(join(tmpDir, "state", "provider-usage"));
     expect(dirsMade).toContain(join(tmpDir, "state", "context-usage"));
     expect(dirsMade).toContain(join(tmpDir, "state", "provider-usage"));
   });
@@ -447,14 +460,14 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
       written[settingsPath] = JSON.stringify({ statusLine: { type: "command", command: "node /old/.openrig/context-collector.cjs /old/ctx /old/prov", padding: 2 } });
       await deliver();
       const statusLine = JSON.parse(written[settingsPath]!).statusLine;
-      expect(statusLine.command).toBe(`exec ${shellQuote(durableNodeExecutable())} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
+      expect(collectorText(statusLine.command)).toBe(`${shellQuote(process.execPath)} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
       expect(statusLine.padding).toBe(2);
     });
 
     it("refreshes the three-token collector command OpenRig wrote before provider usage", async () => {
       written[settingsPath] = JSON.stringify({ statusLine: { type: "command", command: "node /project/.openrig/context-collector.cjs /old/state/context" } });
       await deliver();
-      expect(JSON.parse(written[settingsPath]!).statusLine.command).toBe(`exec ${shellQuote(durableNodeExecutable())} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
+      expect(collectorText(JSON.parse(written[settingsPath]!).statusLine.command)).toBe(`${shellQuote(process.execPath)} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
     });
 
     it("installs the collector into a status line that has no command", async () => {
@@ -462,7 +475,7 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
       await deliver();
       const statusLine = JSON.parse(written[settingsPath]!).statusLine;
       expect(statusLine).toMatchObject({ type: "command", padding: 3 });
-      expect(statusLine.command).toContain(contextCollectorPath(tmpDir));
+      expect(collectorText(statusLine.command)).toContain(contextCollectorPath(tmpDir));
     });
 
     it("leaves a settings file it cannot parse byte-for-byte untouched", async () => {
@@ -496,10 +509,11 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
     it.each(["", "  \n"])("installs the collector into an empty settings file (%j)", async (text) => {
       written[settingsPath] = text;
       await deliver();
-      expect(written[settingsPath]).toContain(contextCollectorPath(tmpDir));
-      expect(JSON.parse(written[settingsPath]!).statusLine).toEqual({
+      expect(collectorText(JSON.parse(written[settingsPath]!).statusLine.command)).toContain(contextCollectorPath(tmpDir));
+      const statusLine = JSON.parse(written[settingsPath]!).statusLine;
+      expect({ ...statusLine, command: collectorText(statusLine.command) }).toEqual({
         type: "command",
-        command: `exec ${shellQuote(durableNodeExecutable())} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`,
+        command: [process.execPath, contextCollectorPath(tmpDir), join(tmpDir, "state", "context-usage"), join(tmpDir, "state", "provider-usage")].map(shellQuote).join(" "),
       });
     });
   });
@@ -579,7 +593,7 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
     expect(settings.theme).toBe("dark");
     expect(settings.statusLine).toBeDefined();
     expect(settings.statusLine.type).toBe("command");
-    expect(settings.statusLine.command).toContain("context-collector.cjs");
+    expect(collectorText(settings.statusLine.command)).toContain("context-collector.cjs");
   });
 
   it("ensureContextCollector is a public best-effort seam for adopted tmux sessions", () => {
@@ -594,8 +608,8 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
 
     const settings = JSON.parse(written["/project/.claude/settings.local.json"]!);
     expect(settings.statusLine.type).toBe("command");
-    expect(settings.statusLine.command).toContain(join(tmpDir, "state", "context-usage"));
-    expect(settings.statusLine.command).toContain(join(tmpDir, "state", "provider-usage"));
+    expect(collectorText(settings.statusLine.command)).toContain(join(tmpDir, "state", "context-usage"));
+    expect(collectorText(settings.statusLine.command)).toContain(join(tmpDir, "state", "provider-usage"));
     expect(written[contextCollectorPath(tmpDir)]).toBe("copied:/fake/collector.js");
     expect(dirsMade).not.toContain("/project/.openrig");
   });
@@ -741,7 +755,7 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
     const statePath = "/home/tester/.claude.json";
     expect(written[statePath]).toBeDefined();
     const state = JSON.parse(written[statePath]!);
-    expect(state.projects["/project"].hasTrustDialogAccepted).toBe(true);
+    expect(state.projects[resolve("/project")].hasTrustDialogAccepted).toBe(true);
   });
 
   it("deliverStartup marks Claude onboarding complete for fresh managed sessions", async () => {
@@ -793,8 +807,8 @@ describe("instance-owned collector provisioning", () => {
     expect(existsSync(join(f.cwd, ".openrig", "context-collector.cjs"))).toBe(false);
     expect(existsSync(join(f.cwd, ".openrig"))).toBe(false);
     expect(readFileSync(f.dest)).toEqual(readFileSync(f.asset));
-    expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toBe(
-      `exec ${shellQuote(durableNodeExecutable())} ${shellQuote(f.dest)} ${shellQuote(join(f.stateDir, "state", "context-usage"))} ${shellQuote(join(f.stateDir, "state", "provider-usage"))}`,
+    expect(collectorText(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command)).toBe(
+      `${shellQuote(process.execPath)} ${shellQuote(f.dest)} ${shellQuote(join(f.stateDir, "state", "context-usage"))} ${shellQuote(join(f.stateDir, "state", "provider-usage"))}`,
     );
     expect(f.fsOps.copyFile).toHaveBeenCalledWith(f.asset, f.dest, { atomicOnly: true });
 
@@ -854,7 +868,7 @@ describe("instance-owned collector provisioning", () => {
     expect(reads.filter(p => p === f.dest)).toHaveLength(1); // Only the guarded verification after staging.
     expect(lstatSync(f.dest).isFile()).toBe(true);
     expect(readFileSync(f.dest)).toEqual(readFileSync(f.asset));
-    expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toContain(shellQuote(f.dest));
+    expect(collectorText(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command)).toContain(shellQuote(f.dest));
   });
 
   it.each(["wrong size", "symlink", "wrong bytes", "staging failure"])("keeps legacy settings and file when the staged instance copy has %s", (kind) => {
@@ -863,7 +877,7 @@ describe("instance-owned collector provisioning", () => {
     mkdirSync(dirname(legacy));
     writeFileSync(legacy, "// older collector\n");
     mkdirSync(dirname(f.settings));
-    const text = JSON.stringify({ statusLine: { type: "command", command: `node ${legacy} /old/context` } });
+    const text = JSON.stringify({ statusLine: { type: "command", command: `node ${legacy.replaceAll("\\", "/")} /old/context` } });
     writeFileSync(f.settings, text);
     const reads: string[] = [];
     vi.spyOn(f.fsOps, "readFile").mockImplementation(p => { reads.push(p); return readFileSync(p, "utf8"); });
@@ -889,7 +903,7 @@ describe("instance-owned collector provisioning", () => {
     f.adapter.ensureContextCollector({ cwd: otherCwd });
     expect(f.fsOps.copyFile).toHaveBeenCalledTimes(1);
     expect(existsSync(join(otherCwd, ".openrig"))).toBe(false);
-    expect(JSON.parse(readFileSync(join(otherCwd, ".claude", "settings.local.json"), "utf8")).statusLine.command)
+    expect(collectorText(JSON.parse(readFileSync(join(otherCwd, ".claude", "settings.local.json"), "utf8")).statusLine.command))
       .toContain(shellQuote(f.dest));
 
     writeFileSync(f.asset, "// updated collector\n");
@@ -909,13 +923,13 @@ describe("instance-owned collector provisioning", () => {
     writeFileSync(legacy, "// older collector\n");
     expect(readFileSync(legacy)).not.toEqual(readFileSync(f.asset));
     writeFileSync(f.settings, JSON.stringify({
-      statusLine: { type: "command", command: `node ${legacy} /old/context${provider ? " /old/provider" : ""}`, padding: 2 },
+      statusLine: { type: "command", command: `node ${legacy.replaceAll("\\", "/")} /old/context${provider ? " /old/provider" : ""}`, padding: 2 },
       permissions: { allow: ["Read"] },
     }));
     f.adapter.ensureContextCollector({ cwd: f.cwd });
     const settings = JSON.parse(readFileSync(f.settings, "utf8"));
-    expect(settings.statusLine.command).toContain(shellQuote(f.dest));
-    expect(settings.statusLine.command).not.toContain(legacy);
+    expect(collectorText(settings.statusLine.command)).toContain(shellQuote(f.dest));
+    expect(collectorText(settings.statusLine.command)).not.toContain(legacy);
     expect(settings.statusLine.padding).toBe(2);
     expect(settings.permissions).toEqual({ allow: ["Read"] });
     expect(existsSync(legacy)).toBe(false);
@@ -931,12 +945,12 @@ describe("instance-owned collector provisioning", () => {
     mkdirSync(dirname(legacy));
     writeFileSync(legacy, "// older collector\n");
     mkdirSync(dirname(f.settings));
-    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: "command", command: `node ${legacy} /old/context` } }));
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: "command", command: `node ${legacy.replaceAll("\\", "/")} /old/context` } }));
 
     adapter.ensureContextCollector({ cwd: f.cwd });
 
     expect(readFileSync(f.dest)).toEqual(readFileSync(f.asset));
-    expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toContain(shellQuote(f.dest));
+    expect(collectorText(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command)).toContain(shellQuote(f.dest));
     expect(existsSync(legacy)).toBe(false);
     expect(existsSync(dirname(legacy))).toBe(false);
     expect(fsOps.copyFile).toHaveBeenCalledTimes(1);
@@ -972,11 +986,11 @@ describe("instance-owned collector provisioning", () => {
     if (kind === "a symlink") symlinkSync(other, legacy);
     else writeFileSync(legacy, "// older collector\n");
     mkdirSync(dirname(f.settings));
-    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: "command", command: `node ${legacy} /old/context` } }));
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: "command", command: `node ${legacy.replaceAll("\\", "/")} /old/context` } }));
 
     f.adapter.ensureContextCollector({ cwd: f.cwd });
 
-    expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toContain(shellQuote(f.dest));
+    expect(collectorText(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command)).toContain(shellQuote(f.dest));
     expect(readFileSync(other, "utf8")).toBe("keep me\n");
     expect(existsSync(dirname(legacy))).toBe(true);
     if (kind === "a symlink") expect(lstatSync(legacy).isSymbolicLink()).toBe(true);
@@ -989,7 +1003,7 @@ describe("instance-owned collector provisioning", () => {
     mkdirSync(dirname(legacy));
     writeFileSync(legacy, "// older collector\n");
     mkdirSync(dirname(f.settings));
-    const text = JSON.stringify({ statusLine: { type: "command", command: `node ${legacy} /old/context` } });
+    const text = JSON.stringify({ statusLine: { type: "command", command: `node ${legacy.replaceAll("\\", "/")} /old/context` } });
     writeFileSync(f.settings, text);
     f.fsOps.writeFile.mockImplementationOnce(() => { throw new Error("settings write failed"); });
 
@@ -1072,11 +1086,12 @@ describe("provisioned collector command shell paths", () => {
     adapter.ensureContextCollector({ cwd });
     return JSON.parse(readFileSync(settings, "utf8"));
   }
-  it.each(["workspace with spaces", "O'Brien workspace"])("runs the real collector through /bin/sh for %s", (name) => {
+  it.each(["workspace with spaces", "O'Brien workspace"])("runs the real collector through a POSIX shell for %s", (name) => {
     const state = join(root, "state " + name);
     const settings = provision(join(root, name), state);
-    const result = spawnSync("/bin/sh", ["-c", settings.statusLine.command], {
-      input: VALID_STATUS_LINE, encoding: "utf8", env: { ...process.env, OPENRIG_OCCUPANT_GENERATION: "fixture-generation" },
+    const shell = process.platform === "win32" ? "C:/Program Files/Git/bin/bash.exe" : "/bin/sh";
+    const result = spawnSync(shell, ["-c", settings.statusLine.command], {
+      input: VALID_STATUS_LINE, encoding: "utf8", env: { ...process.env, BASH_ENV: undefined, ENV: undefined, OPENRIG_OCCUPANT_GENERATION: "fixture-generation" },
     });
     expect(result.status, result.stderr).toBe(0);
     const context = JSON.parse(readFileSync(join(state, "state", "context-usage", "dev-impl@test.json"), "utf8"));
@@ -1090,7 +1105,7 @@ describe("provisioned collector command shell paths", () => {
     const original = provision(cwd, join(root, "old state")).statusLine.command;
     const settings = provision(cwd, join(root, "new state"), original);
     expect(settings.statusLine.command).not.toBe(original);
-    expect(settings.statusLine.command).toContain("new state");
+    expect(collectorText(settings.statusLine.command)).toContain("new state");
     expect(settings.statusLine.padding).toBe(2);
     expect(settings.permissions).toEqual({ allow: ["Read"] });
   });
@@ -1142,17 +1157,21 @@ describe("re-seating the collector from a read-only asset", () => {
     const parent = dirname(contextCollectorPath(join(root, "state")));
     const adapter = adapterFor(asset, replaceFile);
     adapter.ensureContextCollector({ cwd });
-    chmodSync(parent, 0o555);
+    const restore = process.platform === "win32" ? denyWindowsDirectoryCreation(parent) : () => chmodSync(parent, 0o755);
+    if (process.platform !== "win32") chmodSync(parent, 0o555);
+    const access = process.platform === "win32" ? windowsDirectoryAccess(parent) : "";
     try {
+      expect(() => mkdtempSync(join(parent, "blocked-"))).toThrow(/EACCES|EPERM/);
       writeFileSync(asset, "// v2\n");
       // Staging into a read-only directory fails, so the copy is left as it is and the next poll retries:
       // provisioning does not throw, the old copy keeps serving, and no staging is left behind.
       expect(() => adapter.ensureContextCollector({ cwd })).not.toThrow();
       expect(() => adapter.ensureContextCollector({ cwd })).not.toThrow();
       expect(readFileSync(join(parent, "context-collector.cjs"), "utf8")).toBe("// v1\n");
-      expect(statSync(parent).mode & 0o777).toBe(0o555);
+      if (process.platform === "win32") expect(windowsDirectoryAccess(parent)).toBe(access);
+      else expect(statSync(parent).mode & 0o777).toBe(0o555);
       expect(readdirSync(parent).filter(f => f.includes(".tmp"))).toEqual([]);
-    } finally { chmodSync(parent, 0o755); }
+    } finally { restore(); }
   });
 
   it.skipIf(process.getuid?.() === 0)("updates a writable activity relay in a readonly directory", async () => {
@@ -1173,15 +1192,19 @@ describe("re-seating the collector from a read-only asset", () => {
       resourcePath: "activity", absolutePath: asset }], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] } as ProjectionPlan;
     expect((await adapter.project(plan, { cwd } as NodeBinding)).projected).toContain("activity");
     const parent = join(stateDir, "state/claude-activity-hooks");
-    chmodSync(parent, 0o555);
+    const restore = process.platform === "win32" ? denyWindowsDirectoryCreation(parent) : () => chmodSync(parent, 0o755);
+    if (process.platform !== "win32") chmodSync(parent, 0o555);
+    const access = process.platform === "win32" ? windowsDirectoryAccess(parent) : "";
     try {
+      expect(() => mkdtempSync(join(parent, "blocked-"))).toThrow(/EACCES|EPERM/);
       writeFileSync(asset, "// relay v2\n");
       expect((await adapter.project(plan, { cwd } as NodeBinding)).projected).toContain("activity");
       expect(readFileSync(join(parent, "activity-relay.cjs"), "utf8")).toBe("// relay v2\n");
-      expect(statSync(join(parent, "activity-relay.cjs")).mode & 0o777).toBe(0o755);
-      expect(statSync(parent).mode & 0o777).toBe(0o555);
+      expect(statSync(join(parent, "activity-relay.cjs")).mode & 0o777).toBe(process.platform === "win32" ? statSync(asset).mode & 0o777 : 0o755);
+      if (process.platform === "win32") expect(windowsDirectoryAccess(parent)).toBe(access);
+      else expect(statSync(parent).mode & 0o777).toBe(0o555);
       expect(readdirSync(parent)).toEqual(["activity-relay.cjs"]);
-    } finally { chmodSync(parent, 0o755); }
+    } finally { restore(); }
   });
 
   it("replaceFile re-seats the instance collector only after the asset changes", () => {

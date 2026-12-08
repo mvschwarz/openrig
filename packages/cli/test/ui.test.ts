@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
+import { browserLaunch } from "../src/browser-launch.js";
 import {
   UI_DISABLED_GUIDANCE,
   UI_MAINTENANCE_NOTICE,
@@ -46,6 +47,7 @@ function runningState(port: number): DaemonState {
 
 function runningDeps(port: number, execFn?: UiDeps["exec"]): UiDeps {
   return {
+    platform: "darwin",
     lifecycleDeps: mockLifecycleDeps({
       exists: vi.fn((p: string) => p === STATE_FILE),
       readFile: vi.fn((p: string) => {
@@ -119,6 +121,7 @@ describe("rig ui open", () => {
     try {
       const execFn = vi.fn(async () => {});
       const deps: UiDeps = {
+        platform: "darwin",
         lifecycleDeps: mockLifecycleDeps({
           exists: vi.fn(() => false),
           fetch: vi.fn(async (url: string) => {
@@ -161,6 +164,7 @@ describe("rig ui open", () => {
   it("busy daemon -> opens the UI URL", async () => {
     const execFn = vi.fn(async () => {});
     const deps: UiDeps = {
+      platform: "darwin",
       lifecycleDeps: mockLifecycleDeps({
         exists: vi.fn((p: string) => p === STATE_FILE),
         readFile: vi.fn((p: string) => {
@@ -239,6 +243,7 @@ describe("rig ui open", () => {
       const execFn = vi.fn(async () => {});
       // Daemon is down (no state file)
       const deps: UiDeps = {
+        platform: "darwin",
         lifecycleDeps: mockLifecycleDeps({ exists: vi.fn(() => false) }),
         exec: execFn,
         platform: "darwin",
@@ -332,13 +337,24 @@ describe("rig ui open", () => {
       expect(exitCode).toBeUndefined();
     });
 
-    it("another platform prints the address and why, launching nothing", async () => {
+    it("Windows opens the address with Start-Process through PowerShell", async () => {
       const launch = vi.fn(async () => {});
       const deps: UiDeps = { ...runningDeps(8888), platform: "win32", env: {}, launch };
       const { logs, exitCode } = await run(deps);
+      const expected = browserLaunch("http://127.0.0.1:8888", "win32", {});
+      expect(deps.exec).toHaveBeenCalledWith(expected.command, expected.args);
+      expect(launch).not.toHaveBeenCalled();
+      expect(logs.join("\n")).not.toMatch(/couldn't open/i);
+      expect(exitCode).toBeUndefined();
+    });
+
+    it("another platform prints the address and why, launching nothing", async () => {
+      const launch = vi.fn(async () => {});
+      const deps: UiDeps = { ...runningDeps(8888), platform: "freebsd", env: {}, launch };
+      const { logs, exitCode } = await run(deps);
       expect(launch).not.toHaveBeenCalled();
       expect(deps.exec).not.toHaveBeenCalled();
-      expect(logs).toContain("Couldn't open a browser here (no browser opener is known on win32). Open the address above in your browser.");
+      expect(logs).toContain("Couldn't open a browser here (no browser opener is known on freebsd). Open the address above in your browser.");
       expect(exitCode).toBeUndefined();
     });
   });

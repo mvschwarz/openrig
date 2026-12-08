@@ -876,7 +876,7 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
       const version = (v: string) => { const at = nodePath.join(root, "Caskroom", "claude-code", v, "claude");
         fs.mkdirSync(nodePath.dirname(at), { recursive: true }); fs.writeFileSync(at, "\x7fELF", { mode: 0o755 }); return at; };
       const C300 = version("2.1.300"), C301 = version("2.1.301");
-      const bin = nodePath.join(root, "bin", "claude");
+      const bin = nodePath.join(root, "bin", process.platform === "win32" ? "claude.EXE" : "claude");
       fs.mkdirSync(nodePath.dirname(bin));
       fs.symlinkSync(C300, bin);
       const repoint = () => { fs.unlinkSync(bin); fs.symlinkSync(C301, bin); };
@@ -888,7 +888,7 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     // `claude` on the PATH it gave Claude, then ran the file that resolved to, so argv[0] names only that file.
     it("a managed seat with no record finds its launcher on the PATH its launch gave Claude: repointed with the old file kept, then removed, the relaunch runs the new version", async () => {
       const c = cask();
-      const processPath = `/nowhere/bin:${nodePath.dirname(c.bin)}`;
+      const processPath = ["/nowhere/bin", nodePath.dirname(c.bin)].join(nodePath.delimiter);
       const seat = () => world({ managedCwd: "/work", runningFile: c.C300, realLauncher: true, processPath, versions: c.versions });
       c.repoint();
       for (const oldFile of ["kept", "removed"]) {

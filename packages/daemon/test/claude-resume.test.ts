@@ -163,7 +163,7 @@ describe("ClaudeResumeAdapter", () => {
     });
     const wrapper = ["/wrapper", "--"];
     await adapter.resume("seat@rig", "claude_id", "original", "/repo", "floor", undefined, managed ? "acceptEdits" : undefined, "node",
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "/native tools/claude", undefined, wrapper, undefined, undefined, "successor-generation");
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "/native tools/claude", undefined, wrapper, undefined, undefined, undefined, "successor-generation");
 
     if (managed) {
       // A resume asks for its token step's record, which it reads once Claude has started.
@@ -205,6 +205,15 @@ describe("ClaudeResumeAdapter", () => {
     await adapter.resume("seat@rig", "claude_id", "original", "/repo", undefined, undefined, undefined, "node",
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "/native tools/claude");
     expect(tmux.sendText).toHaveBeenCalledWith("seat@rig", expect.stringContaining("exec '/native tools/claude'"));
+    expect(tmux.sendText).toHaveBeenCalledWith("seat@rig", expect.stringContaining("--resume 'original'"));
+  });
+
+  it("the legacy continuation retains the Node script before provider resume options", async () => {
+    const tmux = mockTmux();
+    const adapter = new ClaudeResumeAdapter(tmux, { maxWaitMs: 1, sleep: async () => {} });
+    await adapter.resume("seat@rig", "claude_id", "original", "/repo", undefined, undefined, undefined, "node",
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "C:/owned/node.exe", undefined, undefined, undefined, undefined, "C:/owned tools/cli.js");
+    expect(tmux.sendText).toHaveBeenCalledWith("seat@rig", expect.stringContaining("exec 'C:/owned/node.exe' 'C:/owned tools/cli.js'"));
     expect(tmux.sendText).toHaveBeenCalledWith("seat@rig", expect.stringContaining("--resume 'original'"));
   });
 

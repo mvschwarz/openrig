@@ -1,3 +1,5 @@
+import { renderWindowsManagedLaunch } from "./windows-launch.js";
+import { resolveWindowsCommand } from "../domain/windows-command.js";
 // The pure contract between the OMP runtime adapter, the OMP resume adapter and the seat extension
 
 import nodePath from "node:path";
@@ -249,6 +251,19 @@ export function buildOmpLaunchCommand(opts: OmpLaunchOpts): string {
     shellQuote(opts.ompCommand),
     ...buildOmpArgs(opts).map(shellQuote),
   ].join(" ");
+}
+
+/** Render the same OMP arguments and seat scope using native process creation. */
+export function buildWindowsOmpLaunch(opts: OmpLaunchOpts, searchPath: string, pathExt: string | undefined,
+  seatEnv: Record<string, string>, wrapper: readonly string[] = []): string {
+  const program = resolveWindowsCommand([opts.ompCommand], searchPath, pathExt, opts.cwd);
+  const [executable, ...args] = [...wrapper, ...program, ...buildOmpArgs(opts)];
+  const forwarded = ompForwardedEnvNames(opts.model, opts.seatEnvKeys);
+  const identity = Object.fromEntries(Object.entries(seatEnv).filter(([name]) => forwarded.includes(name)));
+  const fixed = { ...identity, ...buildOmpFixedEnv(opts), USERPROFILE: opts.paths.seatRoot };
+  const inherited = [...forwarded, "SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP"]
+    .filter(name => !Object.hasOwn(fixed, name));
+  return renderWindowsManagedLaunch(executable!, args, opts.cwd, fixed, inherited);
 }
 
 /** The folder a selected plugin is copied to under the seat's plugins directory. A plugin's id can carry a source

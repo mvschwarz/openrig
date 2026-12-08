@@ -1,3 +1,4 @@
+import { listNamedSessionPanes } from "../adapters/session-pane-lookup.js";
 import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
 import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 import type { HarnessNotStartedReport } from "./harness-not-started-notice.js";
@@ -13,7 +14,7 @@ import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { effortPrecedence, readSeatEffort, type LaunchEffortSelection } from "./seat-effort.js";
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { folderPresent, insideMissingFolder } from "./cwd-resolution.js";
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, ensureSeatSkillPlugin, followSeatSkills, hasFollowingSeatSkills, hasSeatSkillRecords, rehydrateSeatSkills, seatSkillPaths, seatSkillPathsForNode, seatCatalogKeptNote, seatSkillRejectionNotes, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillRehydration, type SeatSkillSelection, writeSeatSkillRouter, seatRouterKeptNote } from "./seat-skill-storage.js";
 import type Database from "better-sqlite3";
@@ -44,6 +45,8 @@ import { isVersionFile, resolveClaudeLauncher } from "./claude-launch-record.js"
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyPaneEmptyShell, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessRow } from "./native-process-lineage.js";
 import type { NodeBinding } from "./runtime-adapter.js";
+import { parseWindowsCommandLine } from "../adapters/windows-argv.js";
+import { recognizedWindowsClaudeScript } from "./windows-provider-command.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, withContextEntryFloor } from "./builtin-startup-files.js";
 import { absentGuidanceBlocks, applySeatSkillsLineRule, seatGuidance, restoreMissingGuidance, missingGuidanceBlocks, guidanceFileSharedByLink, lstatLinkInfo } from "./restore-guidance.js";
@@ -70,7 +73,7 @@ import type {
   NodeInventoryEntry,
 } from "./types.js";
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
-import { isShellForeground } from "./shell-classifier.js";
+import { isShellForeground, isWindowsShellHost } from "./shell-classifier.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import { SEAT_STARTUP_BLOCKERS, resumingConversationSeats, validatePreRestore } from "./restore-preconditions.js";
@@ -297,6 +300,7 @@ export interface RestoreOrchestratorDeps {
   transcriptStore?: TranscriptStore;
   serviceOrchestrator?: import("./service-orchestrator.js").ServiceOrchestrator;
   listProcesses?: () => Promise<Array<{ pid: number; ppid: number; command: string }>>;
+  nativeIdleShell?: (pane: string) => Promise<boolean>;
   /** The OS's file for each process (default: read from the OS). A process listing doesn't always name it. */
   readExecutablePaths?: (pids: number[]) => Promise<Map<number, string>>;
   /** The pool's already-issued calls after rig down, before restore takes lifecycle leases. No new stop is issued. */
@@ -383,6 +387,7 @@ export class RestoreOrchestrator {
   private serviceOrchestrator: import("./service-orchestrator.js").ServiceOrchestrator | null;
   private listProcesses: (() => Promise<Array<{ pid: number; ppid: number; command: string }>>) | undefined;
   private readExecutablePaths: (pids: number[]) => Promise<Map<number, string>>;
+  private nativeIdleShell: (pane: string) => Promise<boolean>;
   private freshLaunch: RestoreOrchestratorDeps["freshLaunch"];
   private freshLaunchAvailable: RestoreOrchestratorDeps["freshLaunchAvailable"];
   private seatSkillSelection: RestoreOrchestratorDeps["seatSkillSelection"];
@@ -435,6 +440,7 @@ export class RestoreOrchestrator {
     this.serviceOrchestrator = deps.serviceOrchestrator ?? null;
     this.listProcesses = deps.listProcesses;
     this.readExecutablePaths = deps.readExecutablePaths ?? readNativeExecutablePaths;
+    this.nativeIdleShell = deps.nativeIdleShell ?? (target => verifyPaneIdleShell({ target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses }));
     this.freshLaunch = deps.freshLaunch;
     this.freshLaunchAvailable = deps.freshLaunchAvailable;
     this.seatSkillSelection = deps.seatSkillSelection;
@@ -1132,10 +1138,11 @@ export class RestoreOrchestrator {
             // Launch needs consistent positive evidence: both samples idle with the same fingerprint, and the
             // bound pane still in this session (a recycled pane id could name another session's shell).
             if (pane && (["claude-code", "codex", "pi", "omp", "omp-tui"].includes(runtime ?? "") || communityHarnessOf(session.communityHarness, runtime))
-              && isShellForeground(await this.tmuxAdapter.getPaneCommand(pane) ?? "")
-              && (await this.tmuxAdapter.listPanes(session.sessionName)).some(candidate => candidate.id === pane)
-              && (await observeClaudeDelivery({ target: pane, tmux: this.tmuxAdapter, listProcesses: this.listProcesses }, { unknownKeepsIdle: false })).state === "idle_shell"
-              && isShellForeground(await this.tmuxAdapter.getPaneCommand(pane) ?? "")) {
+              && (this.tmuxAdapter.isNativeWindows ? isWindowsShellHost(await this.tmuxAdapter.getPaneCommand(pane) ?? "") : isShellForeground(await this.tmuxAdapter.getPaneCommand(pane) ?? ""))
+              && (await listNamedSessionPanes(this.tmuxAdapter, session.sessionName)).some(candidate => candidate.id === pane)
+              && (this.tmuxAdapter.isNativeWindows ? await this.nativeIdleShell(pane)
+                : (await observeClaudeDelivery({ target: pane, tmux: this.tmuxAdapter, listProcesses: this.listProcesses }, { unknownKeepsIdle: false })).state === "idle_shell")
+              && (this.tmuxAdapter.isNativeWindows ? isWindowsShellHost(await this.tmuxAdapter.getPaneCommand(pane) ?? "") : isShellForeground(await this.tmuxAdapter.getPaneCommand(pane) ?? ""))) {
               idleSession = session.sessionName;
               isLive = false;
               continue;
@@ -2157,7 +2164,7 @@ export class RestoreOrchestrator {
     // A fresh replacement refused for a shutdown undoes its own shells, and says how here.
     const shutdownRollback: { outcome?: ShutdownRollback } = {};
     const restored = await this.postLaunchRestore(entry, rigId, data, launchResult.sessionName, launchResult,
-      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation, ...(earlyRejections.length ? { earlyCatalogRejections: earlyRejections } : {}),
+      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(continuation?.script ? { claudeScript: continuation.script } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation, ...(earlyRejections.length ? { earlyCatalogRejections: earlyRejections } : {}),
         ...(beforeNativeDispatch ? { beforeNativeDispatch, shutdownRollback } : {}) }, warnings, priorState, seatRehydration, resumeSession,
       activityHookGaps, restoredSkillCatalog);
     if (refusedBeforeNative) {
@@ -2195,26 +2202,30 @@ export class RestoreOrchestrator {
   }
 
   private async claudeContinuationExecutable(pane: string, keepLaunch = false, session?: string, nodeId?: string):
-    Promise<{ executable: string; launch?: ClaudeContinuationLaunch; launcher?: NonNullable<NodeBinding["claudeLauncher"]> } | undefined> {
+    Promise<{ executable: string; script?: string; launch?: ClaudeContinuationLaunch; launcher?: NonNullable<NodeBinding["claudeLauncher"]> } | undefined> {
     const native = await verifyClaudePaneRuntime({ target: pane, tmux: this.tmuxAdapter,
       ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
     if (!native) return undefined;
-    const argv0 = processArgv(native.process.command)[0];
+    const argv = native.process.platform === "win32" ? parseWindowsCommandLine(native.process.command) : processArgv(native.process.command);
+    const argv0 = argv[0];
     const executable = argv0 && isAbsolute(argv0) ? argv0 : native.process.executablePath
       ?? (await this.readExecutablePaths([native.process.pid])).get(native.process.pid);
     try {
       if (!executable || !isAbsolute(executable)) return undefined;
       accessSync(executable, constants.X_OK);
       if (!statSync(executable).isFile()) return undefined;
+      const claudeScript = native.process.platform === "win32" && /^node\.(exe|com)$/i.test(basename(executable))
+        ? recognizedWindowsClaudeScript(argv[1] ?? "") : null;
+      if (native.process.platform === "win32" && /^node\.(exe|com)$/i.test(basename(executable)) && !claudeScript) return undefined;
       const selected = realpathSync(executable);
       const osExecutable = native.process.executablePath ?? (await this.readExecutablePaths([native.process.pid]).catch(() => new Map<number, string>())).get(native.process.pid) ?? null;
       const launcher = await this.claudeContinuationLauncher(nodeId, native.process, osExecutable);
-      if (!keepLaunch) return { executable: selected, ...(launcher ? { launcher } : {}) };
-      const launch = await captureClaudeContinuation(native.process.pid, selected, session ? env => this.tmuxAdapter.differingSessionEnv(session, env) : undefined);
+      if (!keepLaunch) return { executable: selected, ...(launcher ? { launcher } : {}), ...(claudeScript ? { script: claudeScript } : {}) };
+      const launch = await captureClaudeContinuation(native.process.pid, selected, session ? env => this.tmuxAdapter.differingSessionEnv(session, env) : undefined, claudeScript ?? undefined);
       const current = await verifyClaudePaneRuntime({ target: pane, tmux: this.tmuxAdapter,
         ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
       if (!current || current.process.pid !== native.process.pid || current.process.startedAt !== native.process.startedAt) return undefined;
-      return { executable: selected, launch, ...(launcher ? { launcher } : {}) };
+      return { executable: selected, ...(claudeScript ? { script: claudeScript } : {}), launch, ...(launcher ? { launcher } : {}) };
     } catch { return undefined; }
   }
 
@@ -2543,7 +2554,7 @@ export class RestoreOrchestrator {
     sessionName: string,
     launchResult?: { ok: true; sessionName: string; session: import("./types.js").Session; binding: import("./types.js").Binding;
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice },
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeLaunch?: ClaudeContinuationLaunch; claudeLauncher?: NonNullable<NodeBinding["claudeLauncher"]>; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeScript?: string; claudeLaunch?: ClaudeContinuationLaunch; claudeLauncher?: NonNullable<NodeBinding["claudeLauncher"]>; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
       onSessionLaunched?: (nodeId: string, sessionId: string) => void;
       /** #2940: set by a fresh replacement refused for a shutdown, which undoes its own shells (the provisional one it
        *  retired and its replacement's), so the caller doesn't stop the retired shell again. */
@@ -2859,7 +2870,7 @@ export class RestoreOrchestrator {
         // registered: a seat recreated after the snapshot runs under a new id, which its launch stamps as OPENRIG_NODE_ID.
         const seatNodeId = launchResult?.session.nodeId ?? node.id;
         const resumeOutcome = await this.attemptResume(seatNodeId, sessionName, resumeType, resumeToken, launchCwd, this.liveCodexProfile(rigId, node, selected?.nodeId), modelForRestore(), this.resolveRestorePosture(seatNodeId, rigId), effortForRestore(), warnings, node.advisor,
-          beforeNative ? () => beforeNative(launchedSessionId, launchResult?.binding.id) : undefined, opts?.claudeExecutable, opts?.claudeLaunch,
+          beforeNative ? () => beforeNative(launchedSessionId, launchResult?.binding.id) : undefined, opts?.claudeExecutable, opts?.claudeLaunch, opts?.claudeScript,
           opts?.codexGuidance?.written ? opts.codexGuidance : undefined);
         if (resumeOutcome.kind === "resumed") {
           baseStatus = "resumed";
@@ -3214,6 +3225,7 @@ export class RestoreOrchestrator {
             ...(data.environmentBindingsByNode?.[node.id] ? { environmentRestore: data.environmentBindingsByNode[node.id] } : {}),
             ...(opts?.claudeExecutable ? { claudeExecutable: opts.claudeExecutable } : {}),
             ...(opts?.claudeLauncher ? { claudeLauncher: opts.claudeLauncher } : {}),
+            ...(opts?.claudeScript ? { claudeScript: opts.claudeScript } : {}),
             ...(opts?.claudeLaunch ? { claudeLaunch: opts.claudeLaunch } : {}),
             cwd: launchCwd,
             codexGuidance: opts?.codexGuidance,
@@ -3589,6 +3601,7 @@ export class RestoreOrchestrator {
     beforeNative?: () => boolean,
     claudeExecutable?: string,
     claudeLaunch?: ClaudeContinuationLaunch,
+    claudeScript?: string,
     codexGuidance?: CodexGuidanceObservation,
   ): Promise<
     | { kind: "resumed"; launchedProcess?: ClaudeLaunchedProcess }
@@ -3642,15 +3655,16 @@ export class RestoreOrchestrator {
       const wrapperTail = launchWrapper?.length ? [...mcpTail, ...Array(Math.max(0, 10 - mcpTail.length)).fill(undefined), launchWrapper] : mcpTail;
       const continuationTail = claudeLaunch ? [...wrapperTail, ...Array(Math.max(0, 11 - wrapperTail.length)).fill(undefined), claudeLaunch] : wrapperTail;
       const wrappedTail = claudeAutoMode !== undefined ? [...continuationTail, ...Array(Math.max(0, 12 - continuationTail.length)).fill(undefined), claudeAutoMode] : continuationTail;
+      const scriptTail = claudeScript ? [...wrappedTail, ...Array(Math.max(0, 13 - wrappedTail.length)).fill(undefined), claudeScript] : wrappedTail;
       if (beforeNative && !beforeNative()) return { kind: "attention_required", message: "The selected seat, settings or history changed during native preparation; resume was not dispatched." };
       // Keep the reserved generation in its final positional slot even when optional restore inputs are absent.
-      const resumeTail = launchGeneration === undefined ? wrappedTail : [
-        ...wrappedTail,
-        ...Array(Math.max(0, 13 - wrappedTail.length)).fill(undefined),
+      const resumeTail = launchGeneration === undefined ? scriptTail : [
+        ...scriptTail,
+        ...Array(Math.max(0, 14 - scriptTail.length)).fill(undefined),
         launchGeneration,
       ];
       const result = await this.claudeResume.resume(sessionName, resumeType, resumeToken, cwd, resolvedPosture, model, permissionMode, nodeId,
-        ...(resumeTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, occupantGeneration?: string]));
+        ...(resumeTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, script?: string, occupantGeneration?: string]));
       if (result.ok) {
         // OPR.0.7.0.9: the resumed conversation's own start, as on the pod-aware path.
         const promptNote = launch.additions?.appendSystemPromptFile && nodeId && resumeToken ? systemPromptPendingNoteForNode(this.db, nodeId, resumeToken) : undefined;
@@ -3723,16 +3737,8 @@ export class RestoreOrchestrator {
     // session file returns retry_fresh, which the caller maps to the
     // awaiting-decision stop-and-ask — never a silent fresh start (BR-6).
     if (this.piResume?.canResume(resumeType, resumeToken)) {
-      const result = await this.piResume.resume(
-        sessionName,
-        resumeType,
-        resumeToken,
-        cwd,
-        model,
-        resolvedPosture,
-        effort,
-        ...(launchWrapper?.length ? ([launchWrapper] as const) : []),
-      );
+      if (beforeNative && !beforeNative()) return { kind: "attention_required", message: "The selected seat, settings or history changed during native preparation; resume was not dispatched." };
+      const result = await this.piResume.resume(sessionName, resumeType, resumeToken, cwd, model, resolvedPosture, effort, launchWrapper, beforeNative);
       if (result.ok) {
         for (const note of result.warnings ?? []) warnings?.push(`${sessionName}: ${note}`);
         if (result.appliedLaunch && launchGeneration) this.appliedLaunchStore.recordGeneration(launchGeneration, result.appliedLaunch);
@@ -3750,9 +3756,10 @@ export class RestoreOrchestrator {
     }
     const ompResume = this.ompTuiResume?.canResume(resumeType, resumeToken) ? this.ompTuiResume : this.ompResume;
     if (ompResume?.canResume(resumeType, resumeToken)) {
+      if (beforeNative && !beforeNative()) return { kind: "attention_required", message: "The selected seat, settings or history changed during native preparation; resume was not dispatched." };
       const result = ompResume === this.ompTuiResume
         ? await this.ompTuiResume.resume(sessionName, resumeType, resumeToken, cwd, model, resolvedPosture, effort, launchWrapper)
-        : await ompResume.resume(sessionName, resumeType, resumeToken, cwd, model, resolvedPosture, effort);
+        : await ompResume.resume(sessionName, resumeType, resumeToken, cwd, model, resolvedPosture, effort, undefined, beforeNative);
       if (result.ok) {
         for (const note of result.warnings ?? []) warnings?.push(`${sessionName}: ${note}`);
         if (result.appliedLaunch && launchGeneration) this.appliedLaunchStore.recordGeneration(launchGeneration, result.appliedLaunch);

@@ -38,6 +38,8 @@ export interface SshHostEntry {
   queue_pull?: true;
   /** #3269: the receiver name this side pulls as on that host (default: this host's self id). Needs queue_pull. */
   queue_pull_as?: string;
+  remoteShell?: "posix" | "powershell";
+  rigPath?: string;
   notes?: string;
 }
 
@@ -338,6 +340,10 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
           };
         }
       }
+      const remoteShell = entry["remoteShell"], rigPath = entry["rigPath"];
+      if (remoteShell !== undefined && remoteShell !== "posix" && remoteShell !== "powershell") return { ok: false, error: `${prefix}.remoteShell: expected posix or powershell` };
+      if (rigPath !== undefined && (typeof rigPath !== "string" || !/^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+[\\/])/.test(rigPath) || /[\x00-\x1f]/.test(rigPath) || !/\.(?:cjs|mjs|js)$/i.test(rigPath))) return { ok: false, error: `${prefix}.rigPath: expected an absolute Windows JavaScript entry` };
+      if (remoteShell === "powershell" && rigPath === undefined) return { ok: false, error: `${prefix}.rigPath: required for powershell remote execution` };
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -347,6 +353,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(queuePull === true ? { queue_pull: true as const } : {}),
         ...(queuePullAs !== undefined ? { queue_pull_as: queuePullAs as string } : {}),
+        ...(remoteShell !== undefined ? { remoteShell } : {}),
+        ...(rigPath !== undefined ? { rigPath: rigPath as string } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     } else if (transport === "http") {

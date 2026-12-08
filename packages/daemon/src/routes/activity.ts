@@ -7,6 +7,7 @@ import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { AGENT_RUNNER_HOSTED_PI_RPC, SessionRegistry, physicalSessionName, recordedActivityHooks, recordedRunner, sessionActivityHooksSelect,
   sessionCommunityHarnessSelect, sessionCommunityRunnerSelect } from "../domain/session-registry.js";
 import { existsSync } from "node:fs";
+import { sameSessionFile } from "../adapters/same-session-file.js";
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { AgentActivityStore } from "../domain/agent-activity-store.js";
@@ -613,7 +614,7 @@ async function postHook(c: Context, installTokenAccepted: boolean): Promise<Resp
       const omp = adapters?.[runtime!] as { readSessionFile?: (session: string, generation?: string) => FileRead;
         readLiveSessionFile?: (session: string, generation?: string, targetPane?: string) => Promise<FileRead> } | undefined;
       const persist = (ownFile: FileRead | undefined): boolean =>
-        validation.ok && ownFile?.ok === true && ownFile.sessionFile === validation.token && existsSync(validation.token)
+        validation.ok && ownFile?.ok === true && sameSessionFile(ownFile.sessionFile, validation.token) && existsSync(validation.token)
         && (sessionRegistry.updateResumeToken(resolved.sessionId, validation.resumeType, validation.token, "hook")
           || sessionRegistry.resumeTokenMatches(resolved.sessionId, validation.resumeType, validation.token));
       let tokenPersisted: boolean | null;

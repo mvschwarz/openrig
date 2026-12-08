@@ -3,6 +3,7 @@ import { Command } from "commander";
 import { getDaemonStatus, getDaemonUrl, type LifecycleDeps , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { realDeps } from "./daemon.js";
+import { browserLaunch } from "../browser-launch.js";
 
 export interface UiDeps {
   lifecycleDeps: LifecycleDeps;
@@ -35,6 +36,7 @@ async function openInBrowser(url: string, deps: UiDeps): Promise<string | null> 
   const env = deps.env ?? process.env;
   try {
     if (platform === "darwin") { await deps.exec("open", [url]); return null; }
+    if (platform === "win32") { const launch = browserLaunch(url, platform, env); await deps.exec(launch.command, launch.args); return null; }
     if (platform !== "linux") return `no browser opener is known on ${platform}`;
     if (!env["DISPLAY"] && !env["WAYLAND_DISPLAY"]) return "no desktop display is available";
     await (deps.launch ?? launchDetached)("xdg-open", [url]);

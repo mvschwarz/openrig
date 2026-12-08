@@ -1,3 +1,4 @@
+import { codexAuthFileMode } from "../src/domain/codex-auth.js";
 import fs from "node:fs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
@@ -11,11 +12,14 @@ import { withClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemet
 import { ownClaudeSettings, transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
-import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
+import { claudeActivityRelayPath, managedClaudeNodeCommand, parseManagedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { removeOwnedClaudeSettings } from "../src/domain/claude-owned-settings.js";
 import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../src/domain/telemetry-state-paths.js";
 
+function collectorCommand(f: { collector: string; openrigHome: string }) {
+  return managedClaudeNodeCommand(process.execPath, f.collector, contextUsageDirectory(f.openrigHome), providerUsageDirectory(f.openrigHome));
+}
 const CUSTOM_STATUS_LINE_NOTICE = "OpenRig kept your configured Claude status line and did not add its context collector. If your status line does not already collect OpenRig samples, see the wrapper: https://github.com/mvschwarz/openrig/blob/main/docs/reference/claude-status-line.md#feed-both-commands-the-same-input";
 
 const fixtureRoots: string[] = [];
@@ -47,8 +51,8 @@ describe("Claude seat launch telemetry", () => {
     const prior = f.read(args);
     const composed = f.compose(args);
     expect(composed.filter(arg => arg === "--settings")).toHaveLength(1);
-    expect(f.read(composed)).toMatchObject({ ...prior, statusLine: { type: "command", command: expect.stringContaining(f.collector) },
-      hooks: { ...prior.hooks, SessionStart: [...prior.hooks.SessionStart, { hooks: [{ type: "command", command: expect.stringContaining(f.relay) }] }] } });
+    expect(f.read(composed)).toMatchObject({ ...prior, statusLine: { type: "command", command: collectorCommand(f) },
+      hooks: { ...prior.hooks, SessionStart: [...prior.hooks.SessionStart, { hooks: [{ type: "command", command: managedClaudeNodeCommand(process.execPath, f.relay) }] }] } });
     expect(fs.existsSync(f.local)).toBe(false);
     expect(f.warnings).toEqual([]);
     expect(f.material.onStatusLineDecision).toHaveBeenLastCalledWith({ decision: "collector_added", collectorAdded: true });
@@ -127,7 +131,7 @@ describe("Claude seat launch telemetry", () => {
     const first = transportClaudeSettings(f.compose(["--settings", JSON.stringify(explicit)]), f.material, f.warnings);
     expect(first.join(" ")).not.toContain("private-before");
     const staged = first[first.indexOf("--settings") + 1]!;
-    expect(fs.statSync(staged).mode & 0o777).toBe(0o600);
+    expect(codexAuthFileMode(staged)).toBe("600");
     expect(f.read(first)).toMatchObject({ ...explicit, statusLine: before });
     expect(f.warnings).toEqual([CUSTOM_STATUS_LINE_NOTICE]);
     expect(JSON.parse(ownClaudeSettings(staged, f.material)!)).toEqual(explicit);
@@ -318,7 +322,7 @@ describe("Claude seat launch telemetry", () => {
         expect(f.warnings).toEqual([expect.stringContaining("project root")]);
       } else {
         expect(read).not.toHaveBeenCalledWith(dotGit, "utf8");
-        expect(settings.statusLine.command).toContain(f.collector);
+        expect(settings.statusLine.command).toBe(collectorCommand(f));
         expect(f.warnings).toEqual([]);
       }
     } finally {
@@ -329,15 +333,17 @@ describe("Claude seat launch telemetry", () => {
   it("does not skip the collector for a user settings source that the launch excluded", () => {
     const f = fixture();
     fs.writeFileSync(path.join(f.configDir, "settings.json"), '{"statusLine":{"type":"command","command":"echo custom"}}');
-    expect(f.read(f.compose(["--setting-sources=project,local"])).statusLine.command).toContain(f.collector);
+    expect(f.read(f.compose(["--setting-sources=project,local"])).statusLine.command).toBe(collectorCommand(f));
     expect(f.warnings).toEqual([]);
   });
 
   it("replaces an earlier launch's own collector when the throttle selection changes", () => {
     const f = fixture();
     const prior = withClaudeLaunchTelemetry([], { ...f.material, throttleSeconds: 17 }, []);
-    expect(f.read(prior).statusLine.command).toContain(" -lt 17 ");
-    expect(f.read(f.compose(prior)).statusLine.command).toMatch(/^exec /);
+    const command = f.read(prior).statusLine.command;
+    if (process.platform === "win32") expect(parseManagedClaudeNodeCommand(command)?.args.slice(-3)).toEqual(["--throttle", f.material.session, "17"]);
+    else expect(command).toContain(" -lt 17 ");
+    expect(f.read(f.compose(prior)).statusLine.command).toBe(collectorCommand(f));
   });
 
   describe("resuming a captured status line after an installation moved", () => {
@@ -351,7 +357,7 @@ describe("Claude seat launch telemetry", () => {
       { name: "plain collector", command: plain, rebase: true },
       { name: "throttled collector", command: throttle, rebase: true },
       { name: "user pipeline", command: `printf '%s' example | ${plain}`, rebase: false },
-      { name: "edited wrapper", command: throttle.replace("p=$(cat)", "p=example"), rebase: false },
+      { name: "edited wrapper", command: process.platform === "win32" ? throttle + " extra" : throttle.replace("p=$(cat)", "p=example"), rebase: false },
       { name: "different asset", command: managedClaudeNodeCommand(oldNode, "/personal/assets/claude-statusline-context.cjs",
         contextDir, providerDir), rebase: false },
       { name: "other outputs", command: managedClaudeNodeCommand(oldNode, asset, contextDir, "/personal/output"), rebase: false },
@@ -396,7 +402,7 @@ describe("Claude seat launch telemetry", () => {
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, "/bin/claude", undefined, undefined,
       { args: captured, warnings: [] });
     const command = sendText.mock.calls[0]?.[1] ?? "";
-    const file = /'(\/[^']*private-[a-f0-9]{64}\.json)'/.exec(command)?.[1];
+    const file = /'((?:\/|[A-Za-z]:[\\/])[^']*private-[a-f0-9]{64}\.json)'/.exec(command)?.[1];
     expect(file).toBeDefined();
     expect(JSON.parse(fs.readFileSync(file!, "utf8"))).toMatchObject({ ...JSON.parse(edited), hooks: { SessionStart: expect.any(Array) } });
     expect(command).toContain("'--resume' 'same'");
@@ -439,8 +445,8 @@ describe("Claude seat launch telemetry", () => {
     await adapter.deliverStartup([], binding);
     expect(await adapter.launchHarness(binding, { name: f.session,
       ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) })).toMatchObject({ ok: true });
-    expect(sendText.mock.calls[0]?.[1]).toContain(f.collector);
-    expect(sendText.mock.calls[0]?.[1]).toContain(f.relay);
+    expect(sendText.mock.calls[0]?.[1]).toContain(process.platform === "win32" ? collectorCommand(f) : f.collector);
+    expect(sendText.mock.calls[0]?.[1]).toContain(process.platform === "win32" ? managedClaudeNodeCommand(process.execPath, f.relay) : f.relay);
     expect(fs.readFileSync(f.local, "utf8")).toBe(original);
     expect(fs.existsSync(path.join(f.cwd, ".openrig", "context-collector.cjs"))).toBe(false);
   });
