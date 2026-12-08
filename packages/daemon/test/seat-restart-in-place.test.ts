@@ -375,8 +375,7 @@ function world(options: WorldOptions = {}) {
       if (relaunched) maybeThrow("readProcessAfter");
       return options.facts && pid in options.facts ? options.facts[pid] ?? null : facts(options.codexConfigHome ? { env: { CODEX_HOME: options.codexConfigHome } } : {});
     },
-    readThreadId: async (pid) => (pid === 200 ? options.threadId : undefined),
-    // Always answered here, never by the real reader. With no evidence given, the fake readThreadId's answer, as a read
+    // Always answered here, never by the real reader. With no evidence given, `options.threadId`, as a read
     // that wasn't complete: it can't produce the conflict refusal, only a "not established" note.
     readThreadEvidence: async (pid: number): Promise<CodexThreadEvidence> => {
       if (options.evidence) return pid === 200 ? options.evidence : { reason: "no_log_row", fullyReadable: true };
@@ -743,6 +742,30 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "native_logs" });
   });
 
+  it("#4474: proves a fresh-launched Codex by the seat's record once Codex has pruned its log rows", async () => {
+    const fresh = "-m gpt-5.5 -s workspace-write -C /work";
+    const w = world({ runningArgs: fresh, evidence: { reason: "no_log_row", fullyReadable: true } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "resume_binding_unverified" });
+    w.sessionRegistry.recordCodexThread(w.session.id, { pid: 200, startedAt: LSTART, threadId: TOKEN, by: "logs" });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "native_logs" });
+    // The record is the answer: logs naming another thread for the process aren't read once it exists.
+    const other = world({ runningArgs: fresh, evidence: { thread: "019fd98d-16a1-7981-8000-000000000002", fullyReadable: true } });
+    other.sessionRegistry.recordCodexThread(other.session.id, { pid: 200, startedAt: LSTART, threadId: TOKEN, by: "launch" });
+    expect(await other.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "native_logs" });
+  });
+
+  it("r2 on 48b75fcc: refuses a resumed Codex whose record names another conversation, with no log evidence left", async () => {
+    const w = world({ evidence: { reason: "no_log_row", fullyReadable: true } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "argv" });
+    w.sessionRegistry.recordCodexThread(w.session.id, { pid: 200, startedAt: LSTART, threadId: "019fd98d-16a1-7981-8000-000000000002", by: "logs" });
+    for (const plan of [true, false]) {
+      expect(await w.service.restartInPlace({ seatRef: SEAT, ...(plan ? { plan: true } : { reason: "take the home's account" }) })).toMatchObject({ ok: false,
+        code: "resume_binding_unverified", detail: { reason: "recorded thread differs", recordedConversation: "019fd98d-16a1-7981-8000-000000000002" } });
+    }
+    expect(w.calls).toEqual([]);
+    expect(w.launches).toEqual([]);
+  });
+
   it("refuses a pane that is neither a shell running Codex nor Codex itself", async () => {
     const w = world();
     w.setRows([{ ...shellRow(100, 200), executableName: "python3", command: "python3 wrapper.py" }, codexRow(200, 100, `-m gpt-5.5 -s workspace-write resume ${TOKEN}`)]);
@@ -907,7 +930,7 @@ describe("rig seat restart --keep-conversation: conflicting retained native-thre
   });
 
   it("argv naming no token keeps the native-logs proof unchanged, with no conflict check", async () => {
-    const w = world({ runningArgs: "-m gpt-5.5 -s workspace-write -C /work", threadId: TOKEN, evidence: { thread: Y, fullyReadable: true } });
+    const w = world({ runningArgs: "-m gpt-5.5 -s workspace-write -C /work", evidence: { thread: TOKEN, fullyReadable: true } });
     const result = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(result).toMatchObject({ ok: true, conversationProof: "native_logs" });
     expect(result).not.toHaveProperty("currentConversation");

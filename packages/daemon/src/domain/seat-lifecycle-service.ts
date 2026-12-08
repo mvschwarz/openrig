@@ -57,7 +57,7 @@ import {
 import {
   claudeCommandSessionToken, codexProcessResumeToken, processArgv,
 } from "./native-process-lineage.js";
-import { defaultInPlaceRestartIo } from "./seat-restart-in-place.js";
+import { defaultInPlaceRestartIo, readSeatCodexThread } from "./seat-restart-in-place.js";
 import nodePath from "node:path";
 import { readNodeStartupSnapshot } from "./restore-guidance.js";
 import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
@@ -1062,7 +1062,7 @@ export class SeatLifecycleService {
           const { value } = launch.emitted;
           emitted = { state: "observed", value, pid: process.pid, startedAt: process.startedAt ?? null, matchesSaved: value === saved.effective };
           // Native effort is attributed only from the transcript of the conversation this process is on.
-          const joined = await this.joinedTranscript(runtime, session, process);
+          const joined = await this.joinedTranscript(runtime, seat.nodeId, session, process);
           const native = "detail" in joined ? { state: "not_verified" as const, detail: joined.detail }
             : readNativeEffort(runtime, joined.path, process.startedAt ?? null);
           observed = native.state === "observed" ? { ...native, matchesEmitted: native.value === value } : native;
@@ -1135,7 +1135,7 @@ export class SeatLifecycleService {
   /** The transcript of the conversation the observed process is on, or why that join can't be made.
    *  The recorded conversation (Codex: the session's resume token; Claude: the status sidecar's session)
    *  must be the one the process itself names, by argv or, for a Codex that names none, by its own logs. */
-  private async joinedTranscript(runtime: "claude-code" | "codex", session: LatestSessionRow, process: { pid: number; command: string; argv?: string[] | null; startedAt?: string }):
+  private async joinedTranscript(runtime: "claude-code" | "codex", nodeId: string, session: LatestSessionRow, process: { pid: number; command: string; argv?: string[] | null; startedAt?: string }):
     Promise<{ path: string | null } | { detail: string }> {
     if (!this.transcripts) return { detail: "The native transcript for this session isn't known to OpenRig." };
     const mismatch = "The process in the pane isn't on the conversation recorded for this seat (or its conversation couldn't be read), so no native turn can be attributed to it.";
@@ -1143,12 +1143,14 @@ export class SeatLifecycleService {
       if (runtime === "codex") {
         const recorded = this.sessionResumeToken(session.id);
         if (!recorded) return { detail: "No Codex conversation is recorded for this session yet." };
-        let own = codexProcessResumeToken(process) ?? undefined;
+        // OpenRig's record of this exact process first, then its argv, then (for a fresh one) its own logs.
+        let own = (process.startedAt ? this.sessionRegistry.codexThreadOfProcess(nodeId, { pid: process.pid, startedAt: process.startedAt })?.threadId : undefined)
+          ?? codexProcessResumeToken(process) ?? undefined;
         if (own === undefined && process.startedAt) {
           const io = { ...defaultInPlaceRestartIo(), ...this.inPlaceRestartIo };
           const facts = await io.readProcess(process.pid);
           const home = facts?.env.CODEX_HOME ?? (facts?.env.HOME ? nodePath.join(facts.env.HOME, ".codex") : undefined);
-          own = home ? await io.readThreadId(process.pid, process.startedAt, home) : undefined;
+          own = home ? await readSeatCodexThread(io, this.sessionRegistry, nodeId, session.id, { pid: process.pid, startedAt: process.startedAt }, home) : undefined;
         }
         if (own !== recorded) return { detail: mismatch };
         return { path: this.transcripts.readCodexTranscriptPath(recorded) };

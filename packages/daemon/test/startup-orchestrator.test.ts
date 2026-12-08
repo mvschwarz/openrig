@@ -171,6 +171,19 @@ describe("StartupOrchestrator", () => {
     };
   }
 
+  it("#4474: records the thread a proven Codex resume names for its process; a fresh launch records none", async () => {
+    const seed = seedSession();
+    const codexPlan = { ...emptyPlan(), runtime: "codex" as const };
+    const fresh = mockAdapter({ runtime: "codex", launchHarness: vi.fn(async () => ({ ok: true as const, resumeToken: "019b-thread", resumeType: "codex_id" })) });
+    expect((await createOrchestrator().startNode(makeInput(seed, { adapter: fresh, plan: codexPlan }))).ok).toBe(true);
+    expect(db.prepare("SELECT codex_thread FROM sessions WHERE id = ?").get(seed.sessionId)).toEqual({ codex_thread: null });
+    const process = { pid: 4242, startedAt: "Fri Dec  4 17:00:00 2026" };
+    const resumed = mockAdapter({ runtime: "codex", launchHarness: vi.fn(async () => ({ ok: true as const, resumeToken: "019a-thread", resumeType: "codex_id", resumedProcess: process })) });
+    expect((await createOrchestrator().startNode(makeInput(seed, { adapter: resumed, plan: codexPlan, resumeToken: "019a-thread", resumeType: "codex_id" }))).ok).toBe(true);
+    expect(sessionRegistry.codexThreadOfProcess(seed.nodeId, process)).toMatchObject({ threadId: "019a-thread", by: "launch" });
+    expect(sessionRegistry.codexThreadOfProcess(seed.nodeId, { ...process, startedAt: "Fri Dec  4 17:00:01 2026" })).toBeNull();
+  });
+
   it("uses snapshot actions rather than newer live overrides on fresh-primed restore", async () => {
     const seed = seedSession();
     const old = makeAction({ type: "send_text", value: "snapshot text" });

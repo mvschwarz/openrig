@@ -908,6 +908,11 @@ export class StartupOrchestrator {
             appliedLaunch = launchResult.appliedLaunch;
             resumedProcess = launchResult.resumedProcess;
             launchedExecutable = launchResult.launchedExecutable;
+            // #4474: a proven Codex resume names its process's thread; record it before Codex prunes the rows that show it.
+            if (input.adapter.runtime === "codex" && resumedProcess && launchResult.resumeToken?.trim()) {
+              try { this.sessionRegistry.recordCodexThread(input.sessionId, { ...resumedProcess, threadId: launchResult.resumeToken.trim(), by: "launch" }); }
+              catch { /* best-effort: the first log-join hit records it */ }
+            }
             if (input.adapter.runtime === "claude-code" && launchResumeToken?.trim()) {
               await this.recordClaudeResumeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, launchResumeToken.trim(), launchResult.launchedProcess);
             } else if (input.adapter.runtime === "claude-code") {
