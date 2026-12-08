@@ -84,8 +84,9 @@ export function makeEnsureStuckExceptionItem(deps: StuckExceptionDeps): EnsureSt
     // Modern rows were already resolved through the current source episode above.
     const open = deps.db
       .prepare(
+        // The LIKE is migration 216's index condition, so the exact tag tests below read only the rows that index lists.
         `SELECT qitem_id, destination_session FROM queue_items
-         WHERE json_valid(tags)
+         WHERE tags LIKE '%"workflow-exception"%' AND json_valid(tags)
            AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
            AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
            AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)

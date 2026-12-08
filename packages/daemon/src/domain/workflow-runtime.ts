@@ -253,7 +253,8 @@ export class WorkflowRuntime {
   }
 
   exceptionObligations(instanceId: string) {
-    return (this.db.prepare(`SELECT qitem_id FROM queue_items WHERE json_valid(tags)
+    // The LIKE is migration 216's index condition, so the exact tag tests below read only the rows that index lists.
+    return (this.db.prepare(`SELECT qitem_id FROM queue_items WHERE tags LIKE '%"workflow-exception"%' AND json_valid(tags)
       AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = 'workflow-exception')
       AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?) ORDER BY ts_created, qitem_id`)
       .all(`instance:${instanceId}`) as Array<{ qitem_id: string }>).map(row => {
