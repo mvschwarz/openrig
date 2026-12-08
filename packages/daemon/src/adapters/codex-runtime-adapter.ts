@@ -2360,7 +2360,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    *  documents for an untrusted one (0.164.0 agents_md.rs). Codex takes the first `projects` entry for the folder's real path,
    *  then for the path as given (project_trust.rs). OpenRig writes a trusted table for both (provisionWorkspaceTrust) but keeps an
    *  inline or dotted entry as the person wrote it. Only an entry that every config file holding it marks "trusted" answers yes;
-   *  untrusted, no trust level, no entry, or a file that can't be read as TOML answers no, so the launch carries the block. */
+   *  untrusted, no trust level, no entry, or a file that can't be read as TOML answers no, so the launch carries the block.
+   *  On WSL, Codex first lowers a mounted-drive real path (/mnt/<letter>/...) to lower case (path-utils normalize_for_wsl);
+   *  OpenRig can't tell whether Codex counts itself on WSL, so for such a path both lookups must land on a trusted entry. */
   private codexTrustsProject(binding: NodeBinding, cwd: string): boolean {
     const given = nodePath.resolve(cwd);
     let real = given;
@@ -2371,11 +2373,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     } catch {
       return false;
     }
-    for (const key of new Set([real, given])) {
-      const entries = parsed.map((layer) => projectEntry(layer, key)).filter((entry) => entry !== undefined);
-      if (entries.length > 0) return entries.every((entry) => entry !== null && typeof entry === "object" && (entry as { trust_level?: unknown }).trust_level === "trusted");
-    }
-    return false;
+    const trusted = (keys: string[]): boolean => {
+      for (const key of new Set(keys)) {
+        const entries = parsed.map((layer) => projectEntry(layer, key)).filter((entry) => entry !== undefined);
+        if (entries.length > 0) return entries.every((entry) => entry !== null && typeof entry === "object" && (entry as { trust_level?: unknown }).trust_level === "trusted");
+      }
+      return false;
+    };
+    const wslDrive = /^\/mnt\/[a-z](?:\/|$)/i.test(real);
+    return trusted([real, given]) && (!wslDrive || trusted([real.replace(/[A-Z]/g, (c) => c.toLowerCase()), given]));
   }
 
   private configLayerSetting(binding: NodeBinding, key: string): string | null {
