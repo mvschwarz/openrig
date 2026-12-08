@@ -216,6 +216,12 @@ const PROMPT_SCAN_LINES = 12;
 // bundle also draws "Tab/Arrow keys to navigate" for several questions and adds chords such as "ctrl+g to edit in <editor>",
 // always from "Enter to select" to "Esc to cancel".
 const CLAUDE_QUESTION_FOOTER = /^Enter to select · .+ · Esc to cancel$/;
+// Claude Code 2.1.339 leads the same footer with its navigation hint ("↑/↓ to navigate · Enter to select · Esc to cancel")
+// and draws the whole question two columns in.
+const CLAUDE_QUESTION_FOOTER_NAVIGATION_FIRST = /^↑\/↓ to navigate · Enter to select · (?:.+ · )?Esc to cancel$/;
+// The plan approval (ExitPlanMode) draws its numbered choices as a question does, above "ctrl+g to edit in <editor> · <plan
+// file>": one column in on Claude Code 2.1.330, three on 2.1.339, which clips the file name and ends "· Esc to cancel".
+const CLAUDE_PLAN_APPROVAL_FOOTER = /^ctrl\+g to edit in \S[^·]* · \S/;
 
 export interface PaneActivityClassification {
   state: "agent_active" | "agent_idle" | "attention" | "unknown";
@@ -349,16 +355,25 @@ function findCurrentPiDialog(paneContent: string): string | null {
 
 function findCurrentClaudeQuestion(paneContent: string): string | null {
   // Claude 2.1.289 can wrap a current choice beyond the general prompt window.
-  // Anchor at its terminal footer, then follow only the adjoining choice block.
-  // Preserve columns so indented draft/quoted text does not gain new authority.
+  // Anchor at its terminal footer, then follow only the adjoining choice block. AskUserQuestion and the plan approval
+  // draw the same block, so both are read here.
+  // Preserve columns so indented draft/quoted text does not gain new authority: each footer counts only at the column
+  // Claude draws it at, and the choice block above it is read from that same column.
   const lines = paneContent.split("\n").map(line => line.trimEnd()).filter(line => line.length > 0);
-  if (!CLAUDE_QUESTION_FOOTER.test(lines.at(-1) ?? "")) return null;
+  const footer = lines.at(-1) ?? "";
+  const indent = footer.length - footer.trimStart().length;
+  const footerText = footer.slice(indent);
+  if (!((indent === 0 && CLAUDE_QUESTION_FOOTER.test(footerText))
+    || (indent <= 2 && CLAUDE_QUESTION_FOOTER_NAVIGATION_FIRST.test(footerText))
+    || (indent <= 3 && CLAUDE_PLAN_APPROVAL_FOOTER.test(footerText)))) return null;
+  const margin = " ".repeat(indent);
   // The preview layout (Claude Code 2.1.282's bundle) adds an unnumbered "Chat about this" row before the footer, which
   // can hold the pointer itself, and rows under the options that carry only the preview column: options are 30 wide,
   // then a 4-column gap. A pointer on that row still needs the numbered choices adjoining it.
   let chat: string | null = null;
   for (let i = lines.length - 2; i >= 0; i--) {
-    const line = lines[i]!;
+    if (!lines[i]!.startsWith(margin)) break;
+    const line = lines[i]!.slice(indent);
     if (/^❯ \d+\.\s+\S/.test(line)) return truncateEvidence(line);
     if (/^(?:❯ | {2})Chat about this$/.test(line)) {
       if (line.startsWith("❯")) chat = line;
