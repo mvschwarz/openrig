@@ -96,6 +96,19 @@ describe("a message whose sending machine shows the sender this conversation (Ta
     expect(lastLine(r.delivered)).not.toContain("rig host add");
   });
 
+  it("when a person's reply would only be staged for a pull (a pull receiver here), it says to answer here, with the staging as a note", async () => {
+    const sent = envelope(PERSON);
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, readsBack: true,
+      reg: registry({ hosts: [], pullReceivers: [{ id: "home", hostId: HOME, queue_delivery: "pull" }] }) });
+    expect(withoutLastLine(r.delivered)).toBe(withoutLastLine(sent));
+    expect(lastLine(r.delivered)).toBe(`↩ Answer here, in this conversation: the machine this came from (${HOME}) shows it to ${PERSON}. A queue create to ${PERSON} from here is only staged, for ${HOME} to pull, and reaches them only if it does; a route isn't needed to answer.`);
+    expect(lastLine(r.delivered)).not.toContain("rig host add");
+    // A pull receiver wins over an http entry for the same machine, as the create path stages it.
+    const both = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, readsBack: true,
+      reg: registry({ hosts: [{ id: HOME, transport: "http", url: "http://home:7433" }], pullReceivers: [{ id: "home-pull", hostId: HOME, queue_delivery: "pull" }] }) });
+    expect(lastLine(both.delivered)).toContain("is only staged, for");
+  });
+
   it("keeps the line when a route home exists, or the route can't be read", async () => {
     const sent = envelope(PERSON);
     const routed = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, readsBack: true,

@@ -52,15 +52,16 @@ export function resolveQueueWriteHost(registry: HostRegistry, hostId: string, le
 }
 
 /** Whether this machine has a route for a command, decided from its own registry and learned bindings only (no
- *  network call). `none` is known: no hosts.yaml (ENOENT), or no entry the command could use. `unknown`: the registry
- *  exists but couldn't be read, parsed or validated. */
-export type ReplyRoute = "route" | "none" | "unknown";
+ *  network call). `none` is known: no hosts.yaml (ENOENT), or no entry the command could use. `staged`: a queue create
+ *  is staged here for a pull receiver and reaches it only if that machine pulls it, which isn't known here.
+ *  `unknown`: the registry exists but couldn't be read, parsed or validated. */
+export type ReplyRoute = "route" | "staged" | "none" | "unknown";
 
 /** `rig queue create --destination <person>@<host>` from this machine, as the create path decides it: staged for a pull
  *  receiver, else pushed to an http entry (by id, declared hostId or an eligible learned binding). */
 export function queueCreateRoute(token: string, registry: HostRegistryLoadResult, learned: LearnedHostBindingsFile): ReplyRoute {
   if (!registry.ok) return registry.missing ? "none" : "unknown";
-  if (pullReceiverId(registry.registry, token, learned)) return "route";
+  if (pullReceiverId(registry.registry, token, learned)) return "staged";
   return resolveQueueWriteHost(registry.registry, token, learned).ok ? "route" : "none";
 }
 
