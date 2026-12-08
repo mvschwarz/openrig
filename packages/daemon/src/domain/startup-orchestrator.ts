@@ -44,7 +44,7 @@ import { guidanceFileIsLink, readFootprintAnswer, readGuidanceFile, routerLineSk
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkillsLineEdited, refusedSeatSkillsRootForNode, seatCatalogKeptNote, seatRouterKeptNote, seatSkillRejectionNotes, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, writeSeatSkillRouter } from "./seat-skill-storage.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode } from "./seat-launch-additions.js";
 import { heldMessagesNotice } from "./outbox-handler.js";
-import { keptGuidanceSeatLine } from "./restore-guidance.js";
+import { keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
 import { seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
 
@@ -774,10 +774,15 @@ export class StartupOrchestrator {
         JSON.stringify(input.startupActions),
         input.adapter.runtime,
       );
-      // The chosen guidance file rides with the context it was chosen for; the row above leaves it null otherwise. A fresh
-      // Claude launch wrote to the rig's current destination, so its context follows the rig setting (null).
-      if (input.binding.guidanceFile && !freshClaudeLaunch) {
-        this.db.prepare("UPDATE node_startup_context SET guidance_file = ? WHERE node_id = ?").run(input.binding.guidanceFile, input.nodeId);
+      // The chosen guidance file rides with the context it was chosen for; the row above leaves it null otherwise. A Claude
+      // context records the destination this startup selected above. It follows the rig setting (null) only while that
+      // setting still names the same file here: another seat's fresh launch may have changed the setting, and pinned this
+      // seat, while this startup awaited its launch.
+      const guidanceFile = input.adapter.runtime === "claude-code"
+        ? claudeContextGuidanceFile(input.binding.cwd ?? ".", claudeManagedBlockFile, rigRepo.getRigClaudeManagedBlockFile(input.rigId))
+        : input.binding.guidanceFile;
+      if (guidanceFile) {
+        this.db.prepare("UPDATE node_startup_context SET guidance_file = ? WHERE node_id = ?").run(guidanceFile, input.nodeId);
       }
     } catch (error) {
       return this.fail(input, "failed", [`Startup context persistence failed: ${String(error)}`], undefined, false, undefined, false, "persistence", true);
@@ -1931,4 +1936,11 @@ export class StartupOrchestrator {
 function isSessionIdentityAction(action: StartupAction): boolean {
   if (action.builtin === "session_identity") return true;
   return action.type === "send_text" && action.value.startsWith("OpenRig session identity:");
+}
+
+/** #4547: the guidance file a Claude startup context records: the destination the startup selected, or null (follow the rig
+ *  setting) when the rig setting names that same file at the write. */
+function claudeContextGuidanceFile(cwd: string, selected: string | undefined, rigSetting: string | null): string | null {
+  const file = seatGuidanceFile("claude-code", cwd, selected)!;
+  return file === seatGuidanceFile("claude-code", cwd, rigSetting) ? null : file;
 }
