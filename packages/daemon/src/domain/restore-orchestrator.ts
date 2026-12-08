@@ -3682,7 +3682,8 @@ export class RestoreOrchestrator {
     if (this.codexResume.canResume(resumeType, resumeToken)) {
       // A seat with its own CODEX_HOME resumes the conversation that home holds, and a seat's envelope follows that home in
       // the tail; with neither the call is unchanged.
-      const seatHome = seatRuntimeHome(this.db, nodeId, "codex").home;
+      const seatRuntime = seatRuntimeHome(this.db, nodeId, "codex");
+      const seatHome = seatRuntime.home;
       const codexTail: unknown[] = seatHome || codexPermissions !== undefined
         ? [...launchTail, ...Array(4 - launchTail.length).fill(undefined), seatHome, ...(codexPermissions !== undefined ? [codexPermissions] : [])]
         : launchTail;
@@ -3690,12 +3691,15 @@ export class RestoreOrchestrator {
       const wrappedCodexTail = launchWrapper?.length
         ? [...guardedCodexTail, ...Array(Math.max(0, 7 - guardedCodexTail.length)).fill(undefined), launchWrapper]
         : guardedCodexTail;
-      const observedCodexTail = codexGuidance
-        ? [...wrappedCodexTail, ...Array(Math.max(0, 8 - wrappedCodexTail.length)).fill(undefined), codexGuidance]
-        : wrappedCodexTail;
+      // The seat's node last, after the guidance observation, as the Claude call above passes a node: the launch checks the
+      // session's identity and applies the seat's account home with its provider-key clearing.
+      // #3703 r3: the account home this restore read goes last, so the launch runs on the home the resume prepared for, even
+      // when the seat's selection is recorded again while that preparation awaits.
+      const nodeCodexTail = [...wrappedCodexTail, ...Array(Math.max(0, 8 - wrappedCodexTail.length)).fill(undefined), codexGuidance, nodeId,
+        ...(seatRuntime.source === "account-switch" && seatHome ? [seatHome] : [])];
       if (beforeNative && !beforeNative()) return { kind: "attention_required", message: "The selected seat, settings or history changed during native preparation; resume was not dispatched." };
       const result = await this.codexResume.resume(sessionName, resumeType, resumeToken, cwd, codexConfigProfile, resolvedPosture, model,
-        ...(observedCodexTail as [...typeof launchTail, seatCodexHome?: string, codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions, beforeNativeDispatch?: () => boolean, launchWrapper?: readonly string[], codexGuidance?: CodexGuidanceObservation]));
+        ...(nodeCodexTail as [...typeof launchTail, seatCodexHome?: string, codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions, beforeNativeDispatch?: () => boolean, launchWrapper?: readonly string[], codexGuidance?: CodexGuidanceObservation, nodeId?: string, accountHome?: string]));
       // The resume's own launch notes (a policy not verified, the conversation plugin) reach the restore's warnings.
       for (const note of (result as { warnings?: string[] }).warnings ?? []) warnings?.push(`${sessionName}: ${note}`);
       if (result.ok) {

@@ -2595,7 +2595,7 @@ export class SessionTransport {
   }
 
   configureGuardedWakes(applicable: (entries: readonly QueueWakeFacts[]) => boolean, fenced?: (qitemId: string) => boolean): void {
-    this.guardedDelivery?.configureWakes(applicable);
+    this.guardedDelivery?.configureWakes(applicable, fenced ? (entry) => !!entry.auditPointer && fenced(entry.auditPointer) : undefined);
     // The hook bridge checks the same predicate before it queues an automatic wake and before it hands one over.
     this.queueWakeApplicable = applicable;
     if (this.hookBridge) {

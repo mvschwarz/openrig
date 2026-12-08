@@ -655,10 +655,16 @@ function pullNoticeText(kind: "pull-wait" | "pull-receiver-missing", seat: strin
         summary: `No pull receiver ${receiver}: ${rows} from ${seat} that nothing will collect`,
         body: `STUCK SWEEP FINDING (pull-receiver-missing)\nreceiver: ${receiver}\nsource: ${seat}\ncount: ${rows}, oldest staged ${since}\n` +
           `This host's registry no longer has an entry '${receiver}' with queue_delivery: pull, so no receiver will list these rows. ` +
-          `${pullRestoreAdvice(receiver, entryExists)} or send the work again to another destination.\n` +
+          `If ${receiver} is the home this machine dials, the link doesn't collect them: unless it pulls from this machine over ssh, ` +
+          `nothing does, and pairing with it doesn't send them either (rig host dial-home --help says how to pair). Leave them ` +
+          `staged, and don't send their work again as new creates: each can still arrive (a pull that listed it can still accept ` +
+          `it, and restoring pull delivery lists it again), and a new create would make it twice. ` +
+          `Otherwise, ${lowerFirst(pullRestoreAdvice(receiver, entryExists))} or send the work again to another destination.\n` +
           `list: rig queue staged --state all`,
       };
 }
+
+const lowerFirst = (text: string): string => text.charAt(0).toLowerCase() + text.slice(1);
 
 /** The command that brings a pull receiver back: `host edit` while its entry exists, `host add` once it was removed. */
 function pullRestoreAdvice(receiver: string, entryExists: boolean | null): string {

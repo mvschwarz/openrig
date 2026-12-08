@@ -300,6 +300,32 @@ describe("SeatHandoverService", () => {
         const replacement = sessionRegistry.registerClaimedSession(node.id, seatRef, "handover");
         const replacementTime = timing === "same-second" ? registrationSecond : "2026-04-24 18:30:01";
         db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(replacementTime, replacement.id);
+        // #4405: after the failed mint the current generation is unknown (null), not the previous occupant's.
+        expect(sessionRegistry.currentOccupantTenure(node.id)).toBeNull();
+        const checked = checkedService().service;
+        const before = durableRows();
+        const input = { seatRef, reason, expectOccupant: expected };
+        const result = mode === "recover" ? await checked.recover(input)
+          : await checked.handover({ ...input, dryRun: mode === "dry-run" });
+        expect(result).toMatchObject({ ok: false, code: "occupant_check_unavailable", noEffect: true });
+        noEffects(before);
+      },
+    );
+    // #4405: when the reader still returns the older tenure (the replacement's row unmarked, as after a failed late mark),
+    // #4284's id-order guard is what refuses it.
+    it.each((["handover", "dry-run", "recover"] as const).flatMap(mode =>
+      (["later", "same-second"] as const).map(timing => ({ mode, timing }))))(
+      "refuses the previous generation by id order when the reader returns the older tenure after a $timing replacement ($mode)", async ({ mode, timing }) => {
+        const { node, sessionId } = seedSeat();
+        const tenure = sessionRegistry.currentOccupantTenure(node.id)!;
+        const expected = tenure.generationUuid;
+        db.prepare("UPDATE occupant_tenures SET boot_at = ? WHERE id = ?").run(registrationSecond, tenure.id);
+        db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(registrationSecond, sessionId);
+        db.exec(`CREATE TRIGGER fail_replacement_tenure BEFORE INSERT ON occupant_tenures
+          BEGIN SELECT RAISE(ABORT, 'occupant tenure write failed'); END`);
+        const replacement = sessionRegistry.registerClaimedSession(node.id, seatRef, "handover");
+        const replacementTime = timing === "same-second" ? registrationSecond : "2026-04-24 18:30:01";
+        db.prepare("UPDATE sessions SET created_at = ?, occupant_tenure_unknown = 0 WHERE id = ?").run(replacementTime, replacement.id);
         expect(sessionRegistry.currentOccupantTenure(node.id)).toMatchObject({ generationUuid: expected, bootAt: registrationSecond });
         const checked = checkedService().service;
         const before = durableRows();
@@ -2893,6 +2919,31 @@ describe("SeatHandoverService", () => {
         attempt: /OPENRIG_LAUNCH_ATTEMPT=(\S+)/.exec(command)![1], harness: "synth", nativeRef: "chat-late", producer: "synth-seat 1.0" }));
       await new ResumeMetadataRefresher({ sessionRegistry, tmuxAdapter: tmux() }).refresh(sessionRegistry.getLatestLiveSessions(rig.id), { fillNullOnly: true });
       expect(latest(node.id)).toMatchObject({ resume_type: "community:synth", resume_token: "chat-late", resume_provenance: "launcher" });
+    });
+
+    it.each([
+      ["the successor's own record", "synth", "chat-late"],
+      ["a record naming another harness", "other", null],
+    ] as const)("reads %s, written after the launch wait, into the handover's snapshot only when it's the attempt's (#4551)", async (_case, harness, expected) => {
+      install(BASE + "launch_result: true\nresume: true\n");
+      const { rig, node } = seedHarnessSeat();
+      harnessTmux.sendShellCommand.mockImplementation(async (_session: string, _command: string, beforeInput?: () => void) => { beforeInput?.(); return { ok: true as const }; });
+      // The launcher names its conversation at its first prompt: after the launch wait, before the handover commits.
+      let written = false;
+      const sleep = async () => {
+        const command = harnessTmux.sendShellCommand.mock.calls[0]?.[1] as string | undefined;
+        if (written || !command) return;
+        fs.writeFileSync(/OPENRIG_LAUNCH_RESULT='([^']+)'/.exec(command)![1]!, JSON.stringify({ format: 1,
+          attempt: /OPENRIG_LAUNCH_ATTEMPT=(\S+)/.exec(command)![1], harness, nativeRef: "chat-late", producer: "synth-seat 1.0" }));
+        written = true;
+      };
+      const result = await harnessService(harnessAdapters({ launchResultRoot: undefined }), { sleep })
+        .handover({ seatRef: SEAT, reason: "replace occupant", source: "fresh" });
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      expect(written).toBe(true);
+      const snapshot = new SnapshotRepository(db).findLatestRestoreUsable(rig.id);
+      expect(snapshot?.kind).toBe("handover");
+      expect(snapshot?.data.sessions.filter(row => row.nodeId === node.id).at(-1)?.resumeToken ?? null).toBe(expected);
     });
 
     it("keeps the hooks a plain preset declares: the successor's session records them as its launch read them", async () => {
