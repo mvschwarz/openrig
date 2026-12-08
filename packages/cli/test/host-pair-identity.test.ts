@@ -74,6 +74,33 @@ describe("rig host pair learns the paired host's id", () => {
     expect(r.out).toContain("run rig host doctor c4home, so replies that name it resolve here.");
   });
 
+  it("an entry listed earlier that answers for the learned id keeps the replies: pairing stands and says where they go, with doctor's fix", async () => {
+    const { d } = deps(async () => ({ status: 200, body: JSON.stringify({ ok: true, selfHostId: "host-91a681c0" }) }));
+    d.replyRoute = () => ({ id: "oldhome", transport: "http", url: "http://10.0.0.5:7433", hostId: "host-91a681c0" }) as never;
+    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "c4home", "--timeout", "10"]));
+    expect(r.exitCode).toBeUndefined();
+    expect(r.out).toContain("Its host id: learned host identity 'host-91a681c0' (first contact).");
+    expect(r.out).toContain("Replies don't reach this entry yet: replies addressed @host-91a681c0 go to 'oldhome', not 'c4home'");
+    expect(r.out).toContain("To fix: run rig host doctor oldhome;");
+  });
+
+  it("--json carries the reply route doctor reported with the learned id", async () => {
+    const { d } = deps(async () => ({ status: 200, body: JSON.stringify({ ok: true, selfHostId: "host-91a681c0" }) }));
+    d.replyRoute = () => ({ id: "oldhome", transport: "http", url: "http://10.0.0.5:7433", hostId: "host-91a681c0" }) as never;
+    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "c4home", "--timeout", "10", "--json"]));
+    expect(JSON.parse(r.out)).toMatchObject({ ok: true, identity: { learned: true,
+      replyRoute: { detail: expect.stringContaining("go to 'oldhome'"), fix: expect.stringContaining("rig host doctor oldhome") } } });
+  });
+
+  it("when the learned id routes to the new entry, nothing more is said", async () => {
+    const { d } = deps(async () => ({ status: 200, body: JSON.stringify({ ok: true, selfHostId: "host-91a681c0" }) }));
+    d.replyRoute = () => ({ id: "c4home", transport: "http", url: "http://127.0.0.1:44100" }) as never;
+    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "c4home", "--timeout", "10"]));
+    expect(r.out).toContain("reply hints ending @host-91a681c0 now resolve to 'c4home'");
+    expect(r.out).not.toContain("Replies don't reach this entry yet");
+    expect(r.out).not.toContain("rig host doctor");
+  });
+
   it("--json carries what the identity check said", async () => {
     const { d } = deps(async () => ({ status: 200, body: JSON.stringify({ ok: true, selfHostId: "host-91a681c0" }) }));
     const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "c4home", "--timeout", "10", "--json"]));

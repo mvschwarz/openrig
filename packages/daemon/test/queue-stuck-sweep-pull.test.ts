@@ -158,8 +158,8 @@ describe("stuck sweep: rows staged for a pull receiver (#3269)", () => {
     expect(missing!.body).toContain("If laptop is the home this machine dials, the link doesn't collect them: unless it pulls from this " +
       "machine over ssh (with the entry restored), nothing does, and pairing with it doesn't send them either. Once this machine is " +
       "paired with it (rig host dial-home --help says how), send them with rig queue staged --push --for laptop: each goes with its " +
-      "own id and sender, so one whose sender was recorded isn't made twice, even if a pull already took it (one with no recorded " +
-      "sender can be). Don't send their work again as new creates: each can still arrive (a pull that listed it can still accept " +
+      "own id, so one whose sender this machine proved isn't made twice, even if a pull already took it; for one without a proven " +
+      "sender, the push's report says to check laptop first. Don't send their work again as new creates: each can still arrive (a pull that listed it can still accept " +
       "it, and restoring pull delivery lists it again), and a new create would make it twice. ");
     expect(missing!.body).not.toContain("never sent");
     expect(missing!.body).not.toMatch(/(send|sent) (one|it|them) again as a new create/);

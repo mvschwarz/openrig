@@ -2,7 +2,8 @@
 // (a home the machine dials) go over the http entry that receiver has since pairing, through the create path's own forward,
 // each with its own id and sender. Two real queue routers run here, the machine's forward reaching the home's router. Only
 // an answer naming the home's row marks the stage accepted; an unknown outcome leaves it staged, and the next push sends the
-// same id, which the home resolves to the same row. A later pull of the same item finds the pushed row and makes no second.
+// same id, which the home resolves to the same row when the row's sender was proven here (each result says whether). A later
+// pull of the same item finds the pushed row and makes no second. `for` takes the receiver's registry id or its host id.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
@@ -10,6 +11,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
+import type { LearnedHostBindingsFile } from "../src/domain/hosts/learned-host-bindings.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { listStagedPulls, pullPayloadDigest, getStagedPull } from "../src/domain/queue-pull.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -18,20 +20,21 @@ const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
 const MACHINE = "host-machine";
 const HOME = "host-home";
 
-interface Side { db: Database.Database; repo: QueueRepository; app: Hono; registry: { current: HostRegistry }; fetchImpl: { current: typeof fetch } }
+interface Side { db: Database.Database; repo: QueueRepository; app: Hono; registry: { current: HostRegistry }; bindings: { current: LearnedHostBindingsFile };
+  fetchImpl: { current: typeof fetch } }
 
 function makeSide(registry: HostRegistry): Side {
   const db = cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
-  const side: Side = { db, repo, app: new Hono(), registry: { current: registry },
+  const side: Side = { db, repo, app: new Hono(), registry: { current: registry }, bindings: { current: { version: 1, bindings: {} } },
     fetchImpl: { current: (async () => { throw new Error("no forward expected"); }) as unknown as typeof fetch } };
   side.app.use("*", async (c, next) => {
     const set = c.set.bind(c) as (k: string, v: unknown) => void;
     set("eventBus", bus);
     set("queueRepo", repo);
     set("hostRegistryLoader", () => ({ ok: true, registry: side.registry.current }));
-    set("hostBindingsLoader", () => ({ version: 1, bindings: {} }));
+    set("hostBindingsLoader", () => side.bindings.current);
     set("remoteFetchImpl", ((url: string, init: RequestInit) => side.fetchImpl.current(url, init)) as typeof fetch);
     await next();
   });
@@ -74,8 +77,13 @@ async function stageReply(body: string): Promise<string> {
   expect(res.status).toBe(202);
   return ((await res.json()) as { qitemId: string }).qitemId;
 }
-const push = (env: object | undefined = LOCAL) => as(MACHINE, () => machine.app.request("/api/queue/pull/staged/push", { method: "POST",
-  headers: { "Content-Type": "application/json" }, body: JSON.stringify({ for: "c4home" }) }, env));
+const push = (env: object | undefined = LOCAL, receiver = "c4home") => as(MACHINE, () => machine.app.request("/api/queue/pull/staged/push", { method: "POST",
+  headers: { "Content-Type": "application/json" }, body: JSON.stringify({ for: receiver }) }, env));
+/** Sets the provenance a stage recorded for its row's sender, as a stage from that kind of create would. */
+function recordProvenance(qitemId: string, carriedProvenance: string | null) {
+  const payload = { ...getStagedPull(machine.db, qitemId)!.payload, carriedProvenance };
+  machine.db.prepare("UPDATE queue_pull_staged SET payload = ?, digest = ? WHERE qitem_id = ?").run(JSON.stringify(payload), pullPayloadDigest(payload as never), qitemId);
+}
 
 describe("rig queue staged --push: recovering replies staged for a home the machine dials", () => {
   it("sends each waiting row once, with its own id, sender, recipient, body and options, and marks it accepted", async () => {
@@ -88,8 +96,8 @@ describe("rig queue staged --push: recovering replies staged for a home the mach
     expect(res.status).toBe(200);
     const out = await res.json() as { results: Array<{ qitemId: string; outcome: string; remoteQitemId: string }> };
     expect(out.results).toEqual([
-      { qitemId: a, outcome: "delivered", remoteQitemId: a },
-      { qitemId: b, outcome: "delivered", remoteQitemId: b },
+      { qitemId: a, outcome: "delivered", sameIdReconciles: true, remoteQitemId: a },
+      { qitemId: b, outcome: "delivered", sameIdReconciles: true, remoteQitemId: b },
     ]);
     expect(homeRows()).toEqual([
       { qitem_id: a, source_session: `dev-worker@c4n@${MACHINE}`, destination_session: "orch@home-rig", body: "first reply", summary: "re: first reply", priority: "urgent" },
@@ -109,13 +117,13 @@ describe("rig queue staged --push: recovering replies staged for a home the mach
     machine.fetchImpl.current = toHome(home, () => { throw new TypeError("fetch failed: the connection dropped before the answer"); });
     const first = await push();
     expect(first.status).toBe(207);
-    expect((await first.json() as { results: Array<{ outcome: string }> }).results).toMatchObject([{ qitemId: a, outcome: "unknown" }]);
+    expect((await first.json() as { results: Array<{ outcome: string }> }).results).toMatchObject([{ qitemId: a, outcome: "unknown", sameIdReconciles: true }]);
     expect(homeRows()).toHaveLength(1);
     expect(awaiting()).toEqual([a]);
     machine.fetchImpl.current = toHome(home);
     const second = await push();
     expect(second.status).toBe(200);
-    expect((await second.json() as { results: unknown[] }).results).toEqual([{ qitemId: a, outcome: "delivered", remoteQitemId: a }]);
+    expect((await second.json() as { results: unknown[] }).results).toEqual([{ qitemId: a, outcome: "delivered", sameIdReconciles: true, remoteQitemId: a }]);
     expect(homeRows()).toHaveLength(1);
     expect(awaiting()).toEqual([]);
   });
@@ -147,9 +155,55 @@ describe("rig queue staged --push: recovering replies staged for a home the mach
     machine.fetchImpl.current = toHome(home);
     const res = await push();
     const out = await res.json() as { results: Array<{ qitemId: string; outcome: string; remoteQitemId?: string }> };
-    expect(out.results).toEqual([{ qitemId: a, outcome: "delivered", remoteQitemId: pulledRow }]);
+    expect(out.results).toEqual([{ qitemId: a, outcome: "delivered", sameIdReconciles: true, remoteQitemId: pulledRow }]);
     expect(homeRows()).toHaveLength(1);
     expect(awaiting()).toEqual([]);
+  });
+
+  it.each([
+    ["no sender recorded (a create with no seat)", null],
+    ["marked origin-unknown", "origin-unknown:v1"],
+    ["relayed from another host (claimed)", "claimed:v1"],
+  ])("a row whose sender wasn't proven here (%s) is reported as not reconciling: a lost answer's retry makes a second row", async (_case, provenance) => {
+    const a = await stageReply("the reply");
+    recordProvenance(a, provenance);
+    machine.registry.current = PAIRED_HOME;
+    machine.fetchImpl.current = toHome(home, () => { throw new TypeError("fetch failed: the connection dropped before the answer"); });
+    const first = await push();
+    expect((await first.json() as { results: unknown[] }).results).toMatchObject([{ qitemId: a, outcome: "unknown", sameIdReconciles: false }]);
+    expect(homeRows()).toHaveLength(1);
+    machine.fetchImpl.current = toHome(home);
+    const second = await push();
+    expect((await second.json() as { results: unknown[] }).results).toMatchObject([{ qitemId: a, outcome: "delivered", sameIdReconciles: false }]);
+    // The limit the report and the advice name: the home can't match a repeat from a sender it can't identify.
+    expect(homeRows()).toHaveLength(2);
+  });
+
+  it.each([
+    ["its registry id", PAIRED_HOME, { version: 1, bindings: {} }, "c4home"],
+    ["the host id its entry declares", PAIRED_HOME, { version: 1, bindings: {} }, HOME],
+    ["the host id this machine learned for it", { hosts: [{ id: "c4home", transport: "http", url: "http://home:7433" }], pullReceivers: [] },
+      { version: 1, bindings: { c4home: { hostId: HOME, firstObservedAt: "t", lastObservedAt: "t", observedUrl: "http://home:7433" } } }, HOME],
+  ] as const)("--for names the receiver by %s: the rows staged under its registry id are sent", async (_case, registry, bindings, receiver) => {
+    const a = await stageReply("the reply");
+    machine.registry.current = registry as HostRegistry;
+    machine.bindings.current = bindings as LearnedHostBindingsFile;
+    machine.fetchImpl.current = toHome(home);
+    const res = await push(LOCAL, receiver);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ receiver: "c4home", results: [{ qitemId: a, outcome: "delivered", sameIdReconciles: true }] });
+    expect(awaiting()).toEqual([]);
+    expect(homeRows()).toHaveLength(1);
+  });
+
+  it("a receiver nothing here reaches is refused before anything is sent, and the rows stay staged", async () => {
+    const a = await stageReply("the reply");
+    machine.registry.current = PAIRED_HOME;
+    const res = await push(LOCAL, "host-nobody");
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ error: "push_route_unknown" });
+    expect(awaiting()).toEqual([a]);
+    expect(homeRows()).toHaveLength(0);
   });
 
   it("a receiver that still receives by pull is refused, and nothing is sent", async () => {
