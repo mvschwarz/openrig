@@ -2337,8 +2337,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   /** The first visible Codex config layer that sets `key` or can't be read, by the layers `configuredDeveloperInstructions` reads. */
   /** The config files Codex merges for this seat: the system file, the home file and the selected profile's (named as
-   *  prepareLaunch selects it, trimmed), the managed file, and each `.codex/config.toml` from the seat's folder up. */
-  private codexConfigLayers(binding: NodeBinding): string[] {
+   *  prepareLaunch selects it, trimmed), the managed file, and each `.codex/config.toml` from the seat's folder up. Without
+   *  `projectLayers`, only the files Codex reads before it decides whether the project is trusted (its config loader adds the
+   *  project's own layers after that decision, and disables them for a project it doesn't trust). */
+  private codexConfigLayers(binding: NodeBinding, projectLayers = true): string[] {
     const home = this.homeFor(binding) ?? nodePath.join(this.fs.homedir ?? os.homedir(), ".codex");
     const profile = binding.codexConfigProfile?.trim();
     const layers = [
@@ -2347,7 +2349,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       ...(profile ? [nodePath.join(home, `${profile}.config.toml`)] : []),
       nodePath.join(this.codexSystemConfigDir, "managed_config.toml"),
     ];
-    for (let dir = nodePath.normalize(binding.cwd);;) {
+    for (let dir = nodePath.normalize(binding.cwd); projectLayers;) {
       layers.push(nodePath.join(dir, ".codex", "config.toml"));
       const parent = nodePath.dirname(dir);
       if (parent === dir) break;
@@ -2362,14 +2364,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    *  inline or dotted entry as the person wrote it. Only an entry that every config file holding it marks "trusted" answers yes;
    *  untrusted, no trust level, no entry, or a file that can't be read as TOML answers no, so the launch carries the block.
    *  On WSL, Codex first lowers a mounted-drive real path (/mnt/<letter>/...) to lower case (path-utils normalize_for_wsl);
-   *  OpenRig can't tell whether Codex counts itself on WSL, so for such a path both lookups must land on a trusted entry. */
+   *  OpenRig can't tell whether Codex counts itself on WSL, so for such a path both lookups must land on a trusted entry.
+   *  Only the files Codex reads before its trust decision count: a project's own .codex/config.toml can't establish it. */
   private codexTrustsProject(binding: NodeBinding, cwd: string): boolean {
     const given = nodePath.resolve(cwd);
     let real = given;
     try { real = fs.realpathSync.native(cwd); } catch { /* the path as given is the only key */ }
     let parsed: unknown[];
     try {
-      parsed = this.codexConfigLayers(binding).filter((path) => this.fs.exists(path)).map((path) => parseToml(this.fs.readFile(path)));
+      parsed = this.codexConfigLayers(binding, false).filter((path) => this.fs.exists(path)).map((path) => parseToml(this.fs.readFile(path)));
     } catch {
       return false;
     }
