@@ -1,5 +1,6 @@
 import { ActivityGrantStore } from "./activity-grants.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
+import { codexGuidanceWarning, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 import { applyStartupTextOverrides } from "./seat-startup-text.js";
 import { nonInterruptiveNotice } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
@@ -31,7 +32,7 @@ import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
 import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { shellQuote } from "../adapters/shell-quote.js";
-import { observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { claudeCommandSessionToken, observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, versionOfRunningFile } from "./claude-launch-record.js";
@@ -40,10 +41,12 @@ import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { CommunityHarnessRuntimeAdapter, launchedCommunityHarness } from "../adapters/community-harness-runtime-adapter.js";
 import { join } from "node:path";
 import { guidanceFileIsLink, readFootprintAnswer, readGuidanceFile, routerLineSkipReason, type FootprintAnswer, type RouterLineWriteResult } from "./footprint-choice.js";
-import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkillsLineEdited, refusedSeatSkillsRootForNode, seatCatalogKeptNote, seatRouterKeptNote, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, writeSeatSkillRouter } from "./seat-skill-storage.js";
+import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkillsLineEdited, refusedSeatSkillsRootForNode, seatCatalogKeptNote, seatRouterKeptNote, seatSkillRejectionNotes, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, writeSeatSkillRouter } from "./seat-skill-storage.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode } from "./seat-launch-additions.js";
 import { heldMessagesNotice } from "./outbox-handler.js";
 import { keptGuidanceSeatLine } from "./restore-guidance.js";
+import { seatNativeRecord, type SessionRecap } from "./native-session-history.js";
+import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
 
 // Why a startup prompt's submission could not be confirmed, as told to the operator when the
 // proof line is held back.
@@ -70,8 +73,10 @@ export function startupProofHeldBackWarning(reason: string | undefined): string 
 }
 
 type PendingForkContext = { parentToken: string; isRestore: boolean };
+/** An earlier session's recap a fresh start selected and held, never typed, because its turn was refused first. */
+export type HeldPredecessorRecap = { nativeId: string; runtime: "claude-code" | "codex"; why: "fallback" | "requested" };
 export type PendingStartupContext = { eventSeq: number } & (
-  | { mode: "fresh"; guidanceLaunchInstructions?: true }
+  | { mode: "fresh"; guidanceLaunchInstructions?: true; predecessorRecap?: HeldPredecessorRecap }
   | ({ mode: "fork" } & PendingForkContext)
 );
 
@@ -82,7 +87,12 @@ export function readPendingStartupContext(db: Database.Database, nodeId: string,
   const event = JSON.parse(row.payload);
   if (event.type !== "node.startup_failed" || event.sessionId !== sessionId) return null;
   if (event.freshContextPending === true) {
-    return { eventSeq: row.seq, mode: "fresh", ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}) };
+    // The recap a refused start held, so the continuation types it once (it was never typed); see sendPredecessorRecap.
+    const held = event.heldRecap as Partial<HeldPredecessorRecap> | undefined;
+    const recap = typeof held?.nativeId === "string" && held.nativeId.trim() && (held.runtime === "claude-code" || held.runtime === "codex")
+      && (held.why === "fallback" || held.why === "requested") ? { nativeId: held.nativeId, runtime: held.runtime, why: held.why } : undefined;
+    return { eventSeq: row.seq, mode: "fresh", ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}),
+      ...(recap ? { predecessorRecap: recap } : {}) };
   }
   const fork = event.forkContextPending;
   if (typeof fork?.parentToken === "string" && fork.parentToken.trim() && typeof fork.isRestore === "boolean") {
@@ -233,6 +243,17 @@ export interface StartupInput {
   skipHarnessLaunch?: boolean;
   /** Allow runtime adapter retry_fresh fallback when native resume data is stale. */
   allowFreshFallback?: boolean;
+  /** #4527: even where `allowFreshFallback` is false, start fresh when the runtime itself reports that the conversation to
+   *  resume doesn't exist (`missingConversation`), and only then. For a seat that never started, whose recorded id may have
+   *  nothing behind it. This resume's own plan replays nothing, so the fresh start runs again with what this returns: the
+   *  seat's fresh-start plan, files, actions and binding, as a fresh launch of it has them. Read only then. Null: it can't
+   *  start fresh (the caller names why), and the missing conversation fails the start as without this. No earlier-session
+   *  recap is sent: there was no conversation to recap. */
+  freshOnMissingConversation?: () => FreshStartInputs | null;
+  /** An explicit fresh start that asked for an earlier session's recap: the native id Core recorded for that session. The
+   *  recap goes in as the last startup input. A resume that falls back to fresh gets the recap of the conversation it
+   *  couldn't resume without this. */
+  predecessorRecap?: { nativeId: string; runtime: "claude-code" | "codex"; why?: "fallback" | "requested" };
   /** Exact resume preserves saved context; its empty Claude plan must not disable activity hooks. */
   preserveStartupContext?: boolean;
   /** Continue the same fresh occupant after a prerequisite, without another harness launch. */
@@ -242,6 +263,9 @@ export interface StartupInput {
   /** Readiness timeout in ms (defaults to runtime.readiness_timeout_seconds). */
   readinessTimeoutMs?: number;
 }
+
+/** #4527: what a fresh start after a missing conversation runs with, in place of the contained resume's. */
+export type FreshStartInputs = Pick<StartupInput, "binding" | "plan" | "resolvedStartupFiles" | "startupActions" | "replaySkip" | "refreshClaudeFragments">;
 
 type StartupSendFailure = { error: string };
 
@@ -259,16 +283,26 @@ type StartupDeliveryInput = StartupInput & {
   refusedWithStagedInput?: boolean;
   /** How many startup inputs were held after that refusal, and so are still owed. */
   heldInputs?: number;
+  /** The earlier session's recap this start held without typing, for the offered continuation to type once. */
+  heldRecap?: HeldPredecessorRecap;
   /** A one-shot (non-idempotent) startup action was typed, so the startup must not be delivered again as a whole. */
   oneShotSent?: boolean;
   /** OMP left input unconfirmed: later startup actions must not paste over it or press Enter. */
   inputDeliveryFailure?: string;
 };
 
-export type StartupResult = { warnings?: string[] } & (
+export type StartupResult = {
+  warnings?: string[];
+  /** #4475 r2: startup's own final seat-catalog scan ran, so its rejection notes are in `warnings`. An early failure, or a
+   *  catalog write that throws, leaves it unset. */
+  seatCatalogScanned?: true;
+} & (
   | { ok: true; startupStatus: "ready"; continuityOutcome: "resumed" | "fresh" | "forked" | "rebuilt"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] };
     /** OPR.0.7.0.13 (router): what happened to the one-line bootstrap at this start, when the seat has one. */
     routerLine?: RouterLineWriteResult;
+    /** #4527: this fresh start followed the runtime's own report that the conversation to resume doesn't exist, under
+     *  `freshOnMissingConversation`. */
+    freshAfterMissingConversation?: true;
     /** Codex (#1524): the native process the managed resume was proven on, carried to restore's join. */
     resumedProcess?: { pid: number; startedAt: string } }
   // `evidence` carries the last-N pane lines for `attention_required`
@@ -394,7 +428,7 @@ export class StartupOrchestrator {
    *  recorded, and the version stays unknown. */
   private async recordClaudeLaunch(sessionId: string, target: string | null | undefined, cwd: string | undefined,
     launched: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean } | undefined,
-    pinned: ClaudeLaunchedProcess | undefined): Promise<void> {
+    pinned: ClaudeLaunchedProcess | undefined, freshToken?: string): Promise<void> {
     try {
       if (!target) return;
       const observation = { target, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}),
@@ -402,6 +436,11 @@ export class StartupOrchestrator {
       const observed = pinned ? await observeClaudePaneRuntime(observation) : await verifyClaudePaneRuntime(observation);
       if (!observed?.process.startedAt) return;
       if (pinned && (observed.process.pid !== pinned.pid || observed.process.startedAt !== pinned.startedAt)) return;
+      // A fresh launch's process, when its argv names the --session-id this launch gave it: kept as a resume launch keeps
+      // its process, so a later /clear in it re-anchors the rotation instead of reading as another conversation.
+      if (freshToken && claudeCommandSessionToken(observed.process.command) === freshToken) {
+        this.sessionRegistry.recordFreshLaunchConversation(sessionId, freshToken, { pid: observed.process.pid, startedAt: observed.process.startedAt });
+      }
       const process = { pid: observed.process.pid, startedAt: observed.process.startedAt,
         executablePath: observed.process.executablePath ?? await this.claudeLaunchIo.readExecutable?.(observed.process.pid).catch(() => null) ?? null };
       let launcher: string | null;
@@ -435,14 +474,19 @@ export class StartupOrchestrator {
 
   async startNode(input: StartupInput): Promise<StartupResult> {
     const warnings: string[] = [];
-    const result = await this.startNodeWithWarnings(input, warnings);
-    return { ...result, ...(warnings.length ? { warnings: [...new Set(warnings)] } : {}) };
+    const scan = { ran: false };
+    const guidance: CodexGuidanceObservation | undefined = input.adapter.runtime === "codex" && !input.binding.codexGuidance ? {} : undefined;
+    if (guidance) input = { ...input, binding: { ...input.binding, codexGuidance: guidance } };
+    const result = await this.startNodeWithWarnings(input, warnings, scan);
+    const guidanceWarning = guidance && codexGuidanceWarning(guidance);
+    if (guidanceWarning) warnings.push(`${input.nodeId}: ${guidanceWarning}`);
+    return { ...result, ...(warnings.length ? { warnings: [...new Set(warnings)] } : {}), ...(scan.ran ? { seatCatalogScanned: true as const } : {}) };
   }
 
-  private async startNodeWithWarnings(input: StartupInput, warnings: string[]): Promise<StartupResult> {
+  private async startNodeWithWarnings(input: StartupInput, warnings: string[], scan: { ran: boolean } = { ran: false }): Promise<StartupResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
-      return guard.lifecycle([input.nodeId], () => this.startNodeWithWarnings(input, warnings));
+      return guard.lifecycle([input.nodeId], () => this.startNodeWithWarnings(input, warnings, scan));
     }
     if (!input.isRestore && !input.continueFreshStartup && !input.skipHarnessLaunch && !input.snapshotStartupActions && input.startupActions.length) {
       const actions = applyStartupTextOverrides(this.db, input.nodeId, input.startupActions, warnings, input.startupActionsSource);
@@ -521,6 +565,9 @@ export class StartupOrchestrator {
     let activityGrantId: string | undefined;
     let resumedProcess: { pid: number; startedAt: string } | undefined;
     let launchedExecutable: Extract<HarnessLaunchResult, { ok: true }>["launchedExecutable"];
+    // A fresh Claude launch's own --session-id, kept from the launch itself (never a later hook's token), so its record can
+    // be taken again once readiness shows the process.
+    let freshClaudeToken: string | undefined;
     const forkContext: PendingForkContext | undefined = input.adapter.runtime === "codex"
       && input.forkSource?.kind === "native_id" && input.forkSource.value?.trim()
       ? { parentToken: input.forkSource.value.trim(), isRestore: input.isRestore } : undefined;
@@ -697,6 +744,7 @@ export class StartupOrchestrator {
             // The saved line is optional, and the adapters swallow an optional file's write error; for this one isolated
             // call, mark it required so the adapter reports the real error, which is handled here without failing the start.
             const delivered = await input.adapter.deliverStartup(bootstrapLine.map((f) => ({ ...f, required: true })), input.binding);
+            warnings.push(...(delivered.warnings ?? []));
             const failed = delivered.failed.find((f) => f.path === bootstrapLine[0]!.path) ?? delivered.failed[0];
             routerLine = { answer, files: [failed ? { path: target, outcome: "unwritable", error: failed.error } : { path: target, outcome: "delivered" }] };
           } catch (err) {
@@ -723,7 +771,10 @@ export class StartupOrchestrator {
     if (codexSeatSkills) {
       try {
         const catalog = writeSeatSkillCatalog(codexSeatSkills);
+        // Set once the scan's findings are in hand: a write that throws names no file, so the early notes stand.
+        scan.ran = true;
         if (catalog.kept) warnings.push(`${seatCatalogKeptNote(catalog)}${catalog.reason === "edited" ? ", and that file is what the seat's startup text sends" : ""}`);
+        warnings.push(...seatSkillRejectionNotes(catalog));
       } catch (err) { warnings.push(`seat skill catalog not written: ${(err as Error).message}`); }
     }
 
@@ -845,8 +896,9 @@ export class StartupOrchestrator {
               await this.recordClaudeFreshLaunch(input.nodeId, input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession);
             }
             if (input.adapter.runtime === "claude-code") {
+              freshClaudeToken = launchResumeToken?.trim() ? undefined : launchResult.resumeToken?.trim() || undefined;
               await this.recordClaudeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, input.binding.cwd ?? undefined,
-                launchResult.launchedExecutable, launchResumeToken?.trim() ? launchResult.launchedProcess : undefined);
+                launchResult.launchedExecutable, launchResumeToken?.trim() ? launchResult.launchedProcess : undefined, freshClaudeToken);
             }
             const notice = nonInterruptiveNotice(input.adapter.runtime, input.binding);
             if (notice) warnings.push(`${input.sessionName ?? input.nodeId}: ${notice}`);
@@ -854,6 +906,9 @@ export class StartupOrchestrator {
             if (planNote) warnings.push(`${input.sessionName ?? input.nodeId}: ${planNote}`);
             for (const note of launchResult.warnings ?? []) warnings.push(`${input.sessionName ?? input.nodeId}: ${note}`);
             const normalizedResumeToken = launchResult.resumeToken?.trim();
+            if (launchResult.launchResultFile) {
+              try { this.sessionRegistry.recordLaunchResultFile(input.sessionId, launchResult.launchResultFile); } catch { /* best-effort */ }
+            }
             if (normalizedResumeToken) {
               try {
                 if (launchResult.resumeProvenance) {
@@ -862,6 +917,13 @@ export class StartupOrchestrator {
                   this.sessionRegistry.updateResumeToken(input.sessionId, launchResult.resumeType ?? "", normalizedResumeToken, "scrape");
                 }
               } catch { /* best-effort */ }
+            }
+            // #3484: the Codex process the adapter proved this resume on (exact resume lineage) is the only process a later
+            // `/clear` rotation may be recorded for. No proof, no record: the guard then refuses as it does today.
+            if (input.adapter.runtime === "codex" && launchResumeToken?.trim() && launchResumeToken.trim() === normalizedResumeToken
+              && launchResult.resumedProcess) {
+              try { this.sessionRegistry.recordCodexResumeLaunchAnchor(input.sessionId, normalizedResumeToken, launchResult.resumedProcess); }
+              catch { /* best-effort: without it a rotation stays unproved */ }
             }
             // OPR.0.7.0.9: the prompt a new conversation starts with; on a resume, a changed prompt is pending.
             if (input.adapter.runtime === "claude-code" && input.binding.launchAdditions?.appendSystemPromptFile) {
@@ -880,6 +942,18 @@ export class StartupOrchestrator {
             break;
           }
 
+          // #4527: only the runtime's own "no such conversation" lifts a disallowed fallback, never another retry_fresh. The
+          // fresh start runs again from the top with the seat's fresh-start inputs: this resume's plan replayed nothing, and a
+          // seat that never started never received its startup context.
+          const freshStart = input.allowFreshFallback === false && launchResult.missingConversation === true
+            && !!launchResumeToken && !input.firstInputPassed && launchResult.recovery === "retry_fresh"
+            ? input.freshOnMissingConversation?.() : undefined;
+          if (freshStart) {
+            // A fresh start, never a restore: its actions run in the fresh-start context, non-idempotent ones included.
+            const fresh = await this.startNodeWithWarnings({ ...input, ...freshStart, resumeToken: undefined, resumeType: undefined,
+              isRestore: false, preserveStartupContext: false, freshOnMissingConversation: undefined }, warnings, scan);
+            return fresh.ok ? { ...fresh, freshAfterMissingConversation: true as const } : fresh;
+          }
           const shouldRetryFresh =
             !!launchResumeToken && !input.firstInputPassed
             && input.allowFreshFallback !== false
@@ -900,6 +974,9 @@ export class StartupOrchestrator {
           // status: "attention_required" + attentionEvidence (mirroring the
           // legacy mapping at :725-735).
           if (launchResult.recovery === "attention_required") {
+            if (launchResult.appliedLaunch && launchGeneration) {
+              this.appliedLaunchStore.recordGeneration(launchGeneration, launchResult.appliedLaunch);
+            }
             // Preserve the attempted lineage for later no-input reconciliation,
             // but do not certify it: attention also covers runner exits/timeouts.
             // retry_fresh already cleared launchResumeToken; ordinary failures
@@ -978,6 +1055,9 @@ export class StartupOrchestrator {
         if (activityGrantId) new ActivityGrantStore(this.db).revoke({ grantId: activityGrantId }, "readiness_failed");
         const hasPendingReadinessWork = getPendingReadinessWork();
         if (isAttentionRequiredReadinessCode(readiness.code)) {
+          if (appliedLaunch && launchGeneration) {
+            this.appliedLaunchStore.recordGeneration(launchGeneration, appliedLaunch);
+          }
           errors.push(`Startup requires attention: ${readiness.reason ?? "unknown"}`);
           return this.fail(input, "attention_required", errors, undefined, isFreshLaunch || (forkContext ?? false), undefined, false, "readiness_check", hasPendingReadinessWork, undefined, readiness.code);
         }
@@ -990,6 +1070,22 @@ export class StartupOrchestrator {
       if (activityGrantId) new ActivityGrantStore(this.db).revoke({ grantId: activityGrantId }, "readiness_failed");
       errors.push(`Readiness check error: ${(err as Error).message}`);
       return this.fail(input, "failed", errors, undefined, false, undefined, false, "readiness_check", getPendingReadinessWork());
+    }
+
+    // A fresh Claude launch is recorded right after it's sent, when the pane can still show only its shell. Once readiness
+    // has seen Claude, a record that didn't complete is taken again with the launch's own token, under the same guards: the
+    // fence's process only while the fence is still pending, and the conversation only for the process whose argv names that
+    // token. A complete record isn't taken again.
+    if (freshClaudeToken) {
+      let complete = true;
+      try { complete = this.sessionRegistry.launchedConversation(input.sessionId) === freshClaudeToken; } catch { /* unreadable: leave it */ }
+      if (!complete) {
+        const target = input.binding.tmuxPane ?? input.binding.tmuxSession;
+        let pending = false;
+        try { pending = this.sessionRegistry.launchFence(input.nodeId)?.state === "pending"; } catch { /* unreadable: publish nothing */ }
+        if (pending) await this.recordClaudeFreshLaunch(input.nodeId, input.sessionId, target);
+        await this.recordClaudeLaunch(input.sessionId, target, input.binding.cwd ?? undefined, launchedExecutable, undefined, freshClaudeToken);
+      }
     }
 
     if (input.skipHarnessLaunch && forkContext) {
@@ -1146,6 +1242,19 @@ export class StartupOrchestrator {
       return owed(afterReadyResult.errors) ?? this.fail(deliveryInput, "failed", afterReadyResult.errors, undefined, false, undefined, false, "after_ready", true);
     }
 
+    // A fresh session that should know what came before: a resume that fell back to fresh, or a fresh launch that asked.
+    // Its recap, from the earlier session's own record, is the last startup input. It goes through the same checked send
+    // as the others, before the checks below, so a refusal holds it or leaves it staged and the start reads as owed,
+    // never ready. The row records only what this send showed.
+    // `rig seat continue` of a fresh start brings back a recap the first attempt held, and types it this once.
+    const startsFresh = !input.skipHarnessLaunch || input.continueFreshStartup === true;
+    const recap = startsFresh && continuityOutcome === "fresh"
+      ? await this.sendPredecessorRecap(deliveryInput, input.resumeToken?.trim()
+        ? { nativeId: input.resumeToken.trim(), runtime: input.adapter.runtime, why: "fallback" as const }
+        : input.predecessorRecap ? { nativeId: input.predecessorRecap.nativeId, runtime: input.predecessorRecap.runtime,
+          why: input.predecessorRecap.why ?? "requested" as const } : null)
+      : "none";
+
     const held = owed();
     if (held) return held;
     if (deliveryInput.inputDeliveryFailure) {
@@ -1258,6 +1367,12 @@ export class StartupOrchestrator {
 
     // 8. Mark ready only after the completion observation.
     this.sessionRegistry.updateStartupStatus(input.sessionId, "ready", new Date().toISOString());
+    // How this session started, on its own row (migration 210): what this startup actually did, a resume that fell back
+    // reading fresh. A startup that launched nothing (an adopted process) leaves the row to its registration.
+    if (startsFresh) {
+      this.sessionRegistry.setContinuity(input.sessionId, continuityOutcome);
+      this.sessionRegistry.setRecap(input.sessionId, recap);
+    }
     const submission = deliveryInput.submissionWarnings.length
       ? { status: deliveryInput.stagedSubmissionWarning ? "staged" as const : "unverified" as const,
           reasons: deliveryInput.submissionWarnings,
@@ -1318,7 +1433,7 @@ export class StartupOrchestrator {
   }
 
   private fail(
-    input: StartupInput & { submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string },
+    input: StartupInput & { submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap },
     status: "attention_required" | "failed",
     errors: string[],
     evidence?: string,
@@ -1355,7 +1470,8 @@ export class StartupOrchestrator {
       error: errors.join("; "),
       sessionId: input.sessionId,
       // A fresh launch that carried its guidance as developer instructions says so, so its continuation keeps that choice (#875).
-      ...(pendingContext === true ? { freshContextPending: true, ...(input.binding.guidanceLaunchInstructions ? { guidanceLaunchInstructions: true } : {}) }
+      ...(pendingContext === true ? { freshContextPending: true, ...(input.binding.guidanceLaunchInstructions ? { guidanceLaunchInstructions: true } : {}),
+          ...(input.heldRecap ? { heldRecap: input.heldRecap } : {}) }
         : pendingContext ? { forkContextPending: pendingContext } : {}),
       ...(input.submissionDiagnostics?.length ? { submissionDiagnostics: input.submissionDiagnostics } : {}),
       ...(stage ? { stage } : {}),
@@ -1625,6 +1741,46 @@ export class StartupOrchestrator {
     } catch {
       return undefined;
     }
+  }
+
+  /** Send an earlier session's recap to this fresh session, and say what was seen of it: "consumed" when Claude's composer
+   *  was seen to clear, "accepted" when it was submitted on a runtime whose input box isn't read, "unconfirmed" when
+   *  neither is known, and "none" when nothing was sent (no earlier record to read, or a contained seat). Never resent. */
+  private async sendPredecessorRecap(input: StartupDeliveryInput,
+    from: { nativeId: string; runtime: string; why: "fallback" | "requested" } | null): Promise<SessionRecap> {
+    if (!from) return "none";
+    if (from.runtime !== "claude-code" && from.runtime !== "codex") return "none";
+    if (input.adapter.environment || !input.binding.tmuxSession) {
+      input.warnings.push("No earlier-session recap was sent: this seat's startup input goes through its launch, not its terminal.");
+      return "none";
+    }
+    const record = seatNativeRecord(this.db, input.nodeId, from.runtime, from.nativeId);
+    const recap = typeof record === "string" && record !== "absent" && record !== "unknown" ? recapFromRecord(record)
+      : { unavailableReason: record === "absent" ? "its record is no longer in the seat's runtime home" : "its record couldn't be looked for" };
+    if (!("recap" in recap)) {
+      input.warnings.push(`No earlier-session recap was sent: ${recap.unavailableReason}.`);
+      return "none";
+    }
+    const heldBefore = input.heldInputs ?? 0, sentBefore = input.sendOrder, stagedBefore = input.refusedWithStagedInput === true;
+    const failure = await this.sendInteractiveText(input,
+      buildFreshRecapPacket({ seatRef: input.sessionName ?? input.nodeId, why: from.why, recap: recap.recap, recordPath: recap.recordPath }),
+      "predecessor_recap");
+    // Held, after a refused turn or an earlier input that failed: none of it was typed, and the start reads as owed. A
+    // continuable start keeps its source in the pending context, so the continuation types it once.
+    if ((input.heldInputs ?? 0) > heldBefore) {
+      input.heldRecap = { nativeId: from.nativeId, runtime: from.runtime as HeldPredecessorRecap["runtime"], why: from.why };
+      return "none";
+    }
+    if (failure) {
+      input.warnings.push(`The earlier-session recap may not have been submitted: ${failure.error}`);
+      return "unconfirmed";
+    }
+    // Typed, but Enter wasn't pressed because the turn before it was refused: it may still be in the input box.
+    if (input.refusedWithStagedInput && !stagedBefore) return "unconfirmed";
+    if (input.sendOrder === sentBefore) return "none";
+    // This send's own evidence only: it reset lastSubmissionConfirmed before typing, so an earlier input's doesn't count.
+    if (input.adapter.runtime === "claude-code") return input.lastSubmissionConfirmed ? "consumed" : "unconfirmed";
+    return "accepted";
   }
 
   private async sendInteractiveText(

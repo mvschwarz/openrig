@@ -297,6 +297,10 @@ recipient alone doesn't make the command fail. The reasons are:
 one with a reused `deliveryId`; the result warns older callers that this field no
 longer deduplicates input. The CLI does not generate a deduplication key.
 
+An [activity-bound conditional send](daemon-http-clients.md#conditional-terminal-input) keeps its condition
+with the delivery ID. If a draft blocks that send, it stays for inspection. After input may have been written,
+the ID cannot start a second attempt.
+
 The last recorded managed-compaction input refusal appears as `inputReadFailure` in the attempt
 record and `rig compact --state`: the preparation or compact stage, `composer`
 (the explicit composer hold) or `draft-aware` check, reader status, confidence,
@@ -461,6 +465,56 @@ The bridge only replaces how an admitted message reaches the seat. Watchdog remi
 - Claude Code seats managed by OpenRig. Codex isn't covered.
 - Measured on Claude Code 2.1.319 to 2.1.323. Its `rewakeMessage` and `rewakeSummary` fields are internal and unused.
 - A guest-only listener doesn't serve the bridge.
+
+### Queue wake window (opt-in)
+
+A burst of queue rows to an idle seat sends it one wake notification per row. A seat can opt in to a short wake window
+so that a burst shares one wake notification. It is off by default, and off is the delivery described above. Fewer wake
+notifications are what was measured, with a fake transport and simulated wake delay; how many model turns that saves,
+and the wake delay a real seat sees, are not established.
+
+```bash
+rig seat set-wake-window dev-impl@my-rig --seconds 3 --reason "bursts of handoffs"
+rig seat wake-window dev-impl@my-rig
+rig seat set-wake-window dev-impl@my-rig --seconds 0
+```
+
+The reason is optional. The time of the change is always recorded, and so is who made it: the seat that sent the
+request, or `unattributed (no seat identity)` when the request carries no seat identity.
+
+- The seat's activity decides whether a window opens. When a routine queue row that an agent creates or hands off
+  (`rig queue create`, `rig queue handoff`) arrives for a seat with a window set and no window is open, and the seat is
+  observed idle at its prompt, its wake waits for the window (1 to 20 seconds). If the seat is busy, waiting on input or
+  its activity can't be read, no window opens and the row is woken at once, as with the window off.
+- Once a window is open, the eligible routine rows that arrive for the seat keep joining it until its fixed end or its
+  cap of 20 rows, whatever the seat's activity by then; they share its one wake. The window is fixed: a row that arrives
+  in it never extends it. After the cap, the next row is treated as the first again and opens another window only if
+  the seat is idle.
+- Rows are recorded at once. Only the wake waits; `rig queue` shows a waiting row as pending, with no wake result yet.
+  `rig queue create --verify` waits up to 30 seconds for the wake's receipt, which is why the window is at most 20
+  seconds: the window's wake can land within that wait. It can still return without a wake result, when the row is
+  claimed before its wake or the 30 seconds run out.
+- Turning the window off (`--seconds 0`) stops new rows from joining at once; a window already open still closes at its
+  time. If the seat is relaunched or handed over while a window is open, the new occupant's rows are woken apart from
+  the previous occupant's when the window closes: a wake is only ever shared by rows for the same occupant.
+- An urgent or critical row skips the wait and is woken at once, on its own. An open window keeps its other rows and its
+  close time. Direct sends, explicit notifications, rows from a registered person (their answers through Mission
+  Control or the gateway, or a `rig queue create` with a person as the source), OpenRig's own rows and notices (and any
+  row its own components create or hand on), watchdog reminders and permission prompts never wait.
+- One specific exception lets a waiting row go early: when a completed task unblocks another task, the immediate wake
+  that resumes the waiting task also carries the returned result, even if the result's own wake is waiting in a window
+  (whether it opened that window or joined it), so the seat gets one wake instead of two. It covers only that returned
+  result and its resume; any other row for the seat still waits for its window.
+- When the window closes, its rows go through the usual queue delivery as one combined wake (the same one a returned
+  result and its resume share): typed, or through the hook bridge, with the typing guard's levels and the draft-aware
+  check unchanged. A row claimed, closed or moved while it waited is left out. A row the seat's level holds differently
+  from the first row is delivered on its own.
+- Each row records its own wake result, as before: an uncertain or unconfirmed wake is recorded as uncertain, never as
+  delivered, and keeps its existing recovery. The window itself lives only in the daemon's memory: if the daemon stops
+  with a window open, its rows are woken at the next start, like any wake not yet delivered; a recovery pass while the
+  daemon runs leaves a waiting row to its window. When the daemon stops, a window whose wake is already being sent
+  finishes it first (including any of its rows that go in separate sends), within the usual shutdown time limit. Once
+  stopping has begun, no new window opens: a row that would have opened one keeps its wake for the next start.
 
 ## Input evidence and outcomes
 

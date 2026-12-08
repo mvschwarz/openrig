@@ -9,24 +9,13 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, QueueRepositoryError } from "../src/domain/queue-repository.js";
-import {
-  ackStagedPulls,
-  acceptPulledItem,
-  attributeToEntry,
-  getPullReceipt,
-  getStagedPull,
-  listStagedPulls,
-  pullPayloadDigest,
-  stagePull,
-  type StagedPullPayload,
-} from "../src/domain/queue-pull.js";
-
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { ackStagedPulls, acceptPulledItem, attributeToEntry, getPullReceipt, getStagedPull, listStagedPulls, pullPayloadDigest, stagePull, type StagedPullPayload } from "../src/domain/queue-pull.js";
 let db: Database.Database;
 let repo: QueueRepository;
 
 beforeEach(() => {
-  db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
   repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
 });
 afterEach(() => db.close());

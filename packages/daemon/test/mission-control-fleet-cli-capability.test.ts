@@ -30,6 +30,16 @@ describe("MissionControlFleetCliCapability (PL-005 Phase A; 4 sub-clauses of gra
 
   afterEach(() => db.close());
 
+  it.each(["source_session", "destination_session"])("does not count another rig through an underscore in %s", async (column) => {
+    db.prepare("INSERT INTO rigs (id, name) VALUES ('r-3', 'rig_alpha')").run();
+    db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, body)
+      VALUES ('q-neighbor', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z', ?, ?, 'blocked', 'routine', 'neighbor work')`)
+      .run(column === "source_session" ? "a@rig-alpha" : "a@elsewhere", column === "destination_session" ? "b@rig-alpha" : "b@elsewhere");
+    const fleet = await new MissionControlFleetCliCapability({ db, eventBus: bus, rigRepo }).rollupFleet();
+    expect(fleet.rows.find((r) => r.rigName === "rig_alpha")).toMatchObject({ activityState: "idle", lifecycleState: null });
+    expect(fleet.rows.find((r) => r.rigName === "rig-alpha")).toMatchObject({ activityState: "blocked" });
+  });
+
   it("rollupFleet returns one row per registered rig", async () => {
     const cli = new MissionControlFleetCliCapability({ db, eventBus: bus, rigRepo });
     const fleet = await cli.rollupFleet();

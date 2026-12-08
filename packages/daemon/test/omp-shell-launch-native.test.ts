@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { buildOmpLaunchCommand, ompSeatPaths } from "../src/adapters/omp-seat-protocol.js";
+import { SEAT_PROXY_CA_ENV_VARS } from "../src/domain/seat-env.js";
 const roots: string[] = [];
 function writeOmpFixture(executable: string, script: string) {
   const entry = executable + ".cjs";
@@ -37,4 +38,46 @@ it.skipIf(!existsSync("/bin/zsh"))("bypasses an interactive omp shell function w
   execFileSync("/bin/zsh", ["-f", "-c", `omp() { print 'omp -> [w]rap / [n]ormal / [q]uit?'; return 93; }; ${command}`],
     { stdio: "inherit", env: { PATH: process.env.PATH, HOME: root } });
   expect(readFileSync(output, "utf8")).toBe("native");
+});
+
+it.skipIf(process.platform === "win32")("forwards proxy/CA baseline vars and valid declared seat env keys through env -i without allowing overrides or leaks", () => {
+  const root = mkdtempSync(join(tmpdir(), "omp-proxy-seat-env-")); roots.push(root);
+  const executable = join(root, "omp"), output = join(root, "observed.json");
+  writeOmpFixture(executable, `require('node:fs').writeFileSync(${JSON.stringify(output)}, JSON.stringify(process.env));`);
+  const paths = ompSeatPaths(root, "seat"); mkdirSync(paths.seatRoot, { recursive: true });
+  const command = buildOmpLaunchCommand({
+    ompCommand: executable, paths, cwd: root, launchId: "attempt",
+    seatExtensionPath: join(root, "extension.js"), model: "anthropic/fixture", approvalMode: "always-ask",
+    seatEnvKeys: [
+      "CUSTOM_RIG_VAR", "DECLARED_UNSET", "HOME", "PI_CODING_AGENT_DIR",
+      "PI_CODING_AGENT_SESSION_DIR", "OMP_SKIP_SETUP", "OPENRIG_ACTIVITY_HOOK_TOKEN", "bad;key",
+    ],
+  });
+  const proxyCaEnv = Object.fromEntries(SEAT_PROXY_CA_ENV_VARS.map((name, i) => [name, `val-${i} with space`]));
+  execFileSync("/bin/sh", ["-c", command], {
+    stdio: "inherit",
+    env: {
+      PATH: process.env.PATH,
+      HOME: "/unrelated",
+      PI_CODING_AGENT_DIR: "/override/agent",
+      PI_CODING_AGENT_SESSION_DIR: "/override/sessions",
+      OMP_SKIP_SETUP: "0",
+      OPENRIG_ACTIVITY_HOOK_TOKEN: "private-hook",
+      CUSTOM_RIG_VAR: "rig value 'quoted'",
+      UNDECLARED_VAR: "must-not-cross",
+      ...proxyCaEnv,
+    },
+  });
+  const got = JSON.parse(readFileSync(output, "utf8")) as Record<string, string>;
+  expect(got).toMatchObject({
+    ...proxyCaEnv,
+    CUSTOM_RIG_VAR: "rig value 'quoted'",
+    HOME: paths.seatRoot,
+    PI_CODING_AGENT_DIR: paths.agentDir,
+    PI_CODING_AGENT_SESSION_DIR: paths.sessionsDir,
+    OMP_SKIP_SETUP: "1",
+  });
+  for (const absent of ["DECLARED_UNSET", "UNDECLARED_VAR", "OPENRIG_ACTIVITY_HOOK_TOKEN"]) {
+    expect(got).not.toHaveProperty(absent);
+  }
 });

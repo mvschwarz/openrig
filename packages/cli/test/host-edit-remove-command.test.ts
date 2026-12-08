@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { Command } from "commander";
-import { hostCommand } from "../src/commands/host.js";
+import { hostCommand, stagedRowsFromDaemon, type DoctorDeps } from "../src/commands/host.js";
 import { addHostEntry, loadHostRegistry } from "../src/host-registry.js";
 
 describe("rig host edit / rig host remove (issue #2128 command path)", () => {
@@ -51,10 +51,10 @@ describe("rig host edit / rig host remove (issue #2128 command path)", () => {
     return { out, err, exitCode };
   }
 
-  function run(argv: string[]) {
+  function run(argv: string[], deps?: Partial<DoctorDeps>) {
     const prog = new Command();
     prog.exitOverride();
-    prog.addCommand(hostCommand());
+    prog.addCommand(hostCommand(deps as DoctorDeps | undefined));
     return prog.parseAsync(["node", "rig", "host", ...argv]);
   }
 
@@ -85,6 +85,18 @@ describe("rig host edit / rig host remove (issue #2128 command path)", () => {
     const entry = loaded.registry.hosts.find(h => h.id === "vm-a")!;
     expect(entry.user).toBeUndefined();
     expect(entry.notes).toBe("old");
+  });
+
+  it("add and edit set a headers file on an http host, and an empty string clears it", async () => {
+    seed();
+    const added = await capture(() => run(["add", "--id", "gw", "--transport", "http", "--url", "https://gw.example", "--headers-file", "/secrets/gw.headers"]));
+    expect(added.exitCode).toBeUndefined();
+    const read = (id: string) => { const loaded = loadHostRegistry(); if (!loaded.ok) throw new Error(loaded.error); return loaded.registry.hosts.find(h => h.id === id) as Record<string, unknown>; };
+    expect(read("gw")).toMatchObject({ transport: "http", url: "https://gw.example", headers_file: "/secrets/gw.headers" });
+    expect((await capture(() => run(["edit", "h1", "--headers-file", "/secrets/h1.headers"]))).exitCode).toBeUndefined();
+    expect(read("h1")).toMatchObject({ headers_file: "/secrets/h1.headers", bearer_env: "H1_TOKEN" });
+    expect((await capture(() => run(["edit", "h1", "--headers-file", ""]))).exitCode).toBeUndefined();
+    expect(read("h1")).not.toHaveProperty("headers_file");
   });
 
   it("edit on an unknown id is exit 1 naming the known ids", async () => {
@@ -171,5 +183,116 @@ describe("rig host edit / rig host remove (issue #2128 command path)", () => {
     const { err, exitCode } = await capture(() => run(["edit", "vm-a", "--target", "x"]));
     expect(exitCode).toBe(1);
     expect(err.join("\n")).toContain("host registry not found");
+  });
+  // #4345: ending pull delivery warns when rows still wait for the receiver. It never stops the edit.
+  describe("edit that ends pull delivery", () => {
+    const pullEntry = () => expect(addHostEntry({ id: "vm-p", transport: "ssh", target: "vm-p.local", queue_delivery: "pull" }).ok).toBe(true);
+    const entryOf = (id: string) => {
+      const loaded = loadHostRegistry();
+      if (!loaded.ok) throw new Error(loaded.error);
+      return loaded.registry.hosts.find(h => h.id === id) as { queue_delivery?: string } | undefined;
+    };
+
+    it("warns with the count while rows wait, applies the edit, and names the command that restores it", async () => {
+      pullEntry();
+      const asked: string[] = [];
+      const { out, exitCode } = await capture(() => run(["edit", "vm-p", "--queue-delivery", ""], { stagedRowsFor: async (r) => { asked.push(r); return 3; } }));
+      expect(exitCode).toBeUndefined();
+      expect(asked).toEqual(["vm-p"]);
+      expect(entryOf("vm-p")?.queue_delivery).toBeUndefined();
+      const text = out.join("\n");
+      expect(text).toContain("Updated host 'vm-p'");
+      expect(text).toContain("warning: 3 staged rows still wait for 'vm-p' to pull. They stay staged here");
+      expect(text).toContain("rig host edit vm-p --queue-delivery pull");
+    });
+
+    it("says 'row' for one row", async () => {
+      pullEntry();
+      const { out } = await capture(() => run(["edit", "vm-p", "--queue-delivery", ""], { stagedRowsFor: async () => 1 }));
+      expect(out.join("\n")).toContain("warning: 1 staged row still waits for 'vm-p' to pull. It stays staged here");
+    });
+
+    it("prints no warning when nothing waits", async () => {
+      pullEntry();
+      const { out, exitCode } = await capture(() => run(["edit", "vm-p", "--queue-delivery", ""], { stagedRowsFor: async () => 0 }));
+      expect(exitCode).toBeUndefined();
+      expect(entryOf("vm-p")?.queue_delivery).toBeUndefined();
+      expect(out.join("\n")).not.toContain("warning");
+    });
+
+    it("a count that can't be read doesn't stop the edit, and says so", async () => {
+      pullEntry();
+      const { out, exitCode } = await capture(() => run(["edit", "vm-p", "--queue-delivery", ""], { stagedRowsFor: async () => null }));
+      expect(exitCode).toBeUndefined();
+      expect(entryOf("vm-p")?.queue_delivery).toBeUndefined();
+      expect(out.join("\n")).toContain("warning: couldn't check whether rows are still staged for 'vm-p'");
+    });
+
+    it("counts only for an edit that ends pull delivery", async () => {
+      pullEntry();
+      expect(addHostEntry({ id: "vm-q", transport: "ssh", target: "vm-q.local" }).ok).toBe(true);
+      const asked: string[] = [];
+      const stagedRowsFor = async (r: string) => { asked.push(r); return 2; };
+      await capture(() => run(["edit", "vm-p", "--notes", "still pulling"], { stagedRowsFor }));
+      await capture(() => run(["edit", "vm-q", "--notes", "never pulled"], { stagedRowsFor }));
+      const { out } = await capture(() => run(["edit", "vm-p", "--queue-delivery", "pull"], { stagedRowsFor }));
+      expect(asked).toEqual([]);
+      expect(out.join("\n")).not.toContain("warning");
+    });
+
+    it("--json carries the count and the warning in the one object", async () => {
+      pullEntry();
+      const { out } = await capture(() => run(["edit", "vm-p", "--queue-delivery", "", "--json"], { stagedRowsFor: async () => 2 }));
+      const parsed = JSON.parse(out.join("\n")) as { ok: boolean; stagedRows: number; warning: string };
+      expect(parsed).toMatchObject({ ok: true, stagedRows: 2 });
+      expect(parsed.warning).toContain("2 staged rows still wait for 'vm-p'");
+    });
+  });
+
+  describe("the staged-row count read from the daemon (#4345)", () => {
+    const page = (items: string[], nextAfter: string | null) => ({ status: 200, data: { items: items.map((receiver) => ({ receiver })), nextAfter } });
+    const client = (replies: Array<{ status: number; data: unknown }>, local = true) => {
+      const paths: string[] = [];
+      return { paths, isLocalInstance: async () => local, get: (async (p: string) => { paths.push(p); const r = replies.shift(); if (!r) throw new Error("no reply"); return r; }) as never };
+    };
+
+    it("counts the awaiting rows for the receiver across pages, ignoring other receivers", async () => {
+      const c = client([page(["vm-p", "other", "vm-p"], "qitem-3"), page(["vm-p"], null)]);
+      expect(await stagedRowsFromDaemon("vm-p", c)).toBe(3);
+      expect(c.paths[0]).toContain("/api/queue/pull/staged?");
+      expect(c.paths[0]).toContain("state=awaiting-pull");
+      expect(c.paths[0]).not.toContain("for=");
+      expect(c.paths[1]).toContain("after=qitem-3");
+    });
+
+    it.each([
+      ["a row without a receiver", client([{ status: 200, data: { items: [{ receiver: "vm-p" }, {}], nextAfter: null } }])],
+      ["a row that isn't an object", client([{ status: 200, data: { items: [null], nextAfter: null } }])],
+      ["a cursor that isn't text", client([{ status: 200, data: { items: [{ receiver: "vm-p" }], nextAfter: 5 } }])],
+      ["an empty cursor, which would read the first page again", client([page(["vm-p"], ""), page(["vm-p"], null)])],
+      ["a cursor that is blank once trimmed, which the daemon reads as none", client([page(["vm-p"], "  "), page(["vm-p"], null)])],
+      ["a full page that names no cursor", client([page(Array.from({ length: 1000 }, () => "other"), null), page(["vm-p"], null)])],
+      ["a full page that has no cursor field", client([{ status: 200, data: { items: Array.from({ length: 1000 }, () => ({ receiver: "other" })) } }])],
+    ])("is unknown (null) for %s, not a partial total", async (_case, c) => {
+      expect(await stagedRowsFromDaemon("vm-p", c)).toBeNull();
+    });
+
+    it("a short last page without a cursor ends the count, and a field-less short page does too", async () => {
+      expect(await stagedRowsFromDaemon("vm-p", client([{ status: 200, data: { items: [{ receiver: "vm-p" }] } }]))).toBe(1);
+    });
+
+    it("is unknown (null) when the client can't even be built, so an applied edit still reports", async () => {
+      fs.writeFileSync(path.join(dir, "config.json"), "{ not json");
+      expect(await stagedRowsFromDaemon("vm-p")).toBeNull();
+    });
+
+    it.each([
+      ["a daemon that isn't this home's own", client([page(["vm-p"], null)], false)],
+      ["a refused listing", client([{ status: 404, data: { error: "pull_staging_unsupported" } }])],
+      ["an unreadable answer", client([{ status: 200, data: {} }])],
+      ["a daemon that doesn't answer", client([])],
+    ])("is unknown (null) for %s", async (_case, c) => {
+      expect(await stagedRowsFromDaemon("vm-p", c)).toBeNull();
+    });
   });
 });

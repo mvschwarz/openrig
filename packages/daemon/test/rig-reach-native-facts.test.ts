@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { realpathSync } from "node:fs";
 import { codexRigReach, codexRigReachWarning, validateCodexMemberPermissions } from "../src/domain/codex-member-permissions.js";
+import { homebrewNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { seatRigReachPaths } from "../src/domain/seat-launch-environment.js";
 
 // Independent native0.171 Linux controls are retained in the QA packet; this check must not guess native expansion.
@@ -44,9 +45,9 @@ describe("rig reach: observed gaps versus unexpanded native policy", () => {
     });
   });
 
-  it("uses the exact Node binary plus the seat's declared home and TMPDIR", () => {
+  it("uses the daemon's durable Node path plus the seat's declared home and TMPDIR", () => {
     const found = seatRigReachPaths({ HOME: "/home/qa", TMPDIR: "/home/qa/qa-tmp" });
-    expect(found.node).toBe(realpathSync(process.execPath));
+    expect(found.node).toBe(homebrewNodeExecutable(process.execPath) ?? realpathSync(process.execPath));
     expect(found.home).toBe("/home/qa");
     expect(found.tmpdir).toBe("/home/qa/qa-tmp");
   });

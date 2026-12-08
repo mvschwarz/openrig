@@ -23,7 +23,7 @@ import { DaemonClient } from "./daemon-client.js";
 import { parse as parseYaml } from "yaml";
 import type { AgentRow, FleetSnapshot, HealthCoverage, HealthRecord, HostNode, NeedsItem, PodNode, QueueRead, RecentTransitionSnap, SeatActivitySummary, SeatEffortRead, SliceDetailSnap, SpecEntry, ViewState } from "./types.js";
 import { isHumanSeatSession } from "./pulse/pulse-model.js";
-import { sanitizeHostDisplayName } from "./topology/host-label.js";
+import { PULL_RECEIVER_NAVIGATION_PREFIX, sanitizeHostDisplayName } from "./topology/host-label.js";
 import { connectedAssistantsOf } from "./connected-assistants.js";
 
 // Narrow read-shapes: just the served fields this module consumes (names match
@@ -40,6 +40,21 @@ interface RigStatusRead {
   seatsTotal?: number;
   seatsRunning?: number;
   seatsAttached?: number;
+  /** The restore plan's forecast per seat, as rig-status composes it. */
+  perSeat?: Array<{ logicalId?: string; intendedAction?: string; reason?: string }>;
+}
+
+/** #3395: a seat restore keeps down (a drained pool agent, or a seat stopped before its first start) reads as kept down
+ *  with the plan's reason, instead of an unknown or needs-you state. A seat that runs keeps its own state. */
+function markKeptDown(pods: PodNode[], perSeat: RigStatusRead["perSeat"]): void {
+  const kept = new Map<string, string>();
+  for (const seat of Array.isArray(perSeat) ? perSeat : []) {
+    if (seat?.intendedAction === "kept-down" && typeof seat.logicalId === "string" && typeof seat.reason === "string") kept.set(seat.logicalId, seat.reason);
+  }
+  for (const agent of pods.flatMap((pod) => pod.agents)) {
+    const reason = kept.get(agent.name);
+    if (reason && !agent.live) Object.assign(agent, { status: "kept-down", keptDown: reason });
+  }
 }
 interface InstanceHealthRead extends ControlPlaneRead {
   selfHostId?: string | null;
@@ -73,6 +88,7 @@ interface NodeInventoryRead {
   /** The seat's binding: `external_cli` is a seat joined with `rig attach`, run by an outside program. */
   attachmentType?: string | null;
   startupStatus?: string | null;
+  conversationUnverified?: { since: string; detail: string } | null;
   terminalActive?: boolean | null;
   /** arch 3a947fb1: raw window_activity ISO (owner idle-age is derived at the
    * renderer). Absent/null when the seat has no observation. */
@@ -89,6 +105,7 @@ interface NodeInventoryRead {
     display?: string;
     needsInput?: { count?: number; reason?: string | null } | null;
     decidedBy?: string | null;
+    usageLimit?: { rung?: string; observedAt?: string; resetsAt?: string | null } | null;
   } | null;
   identityVerdict?: { verdict?: string; reason?: string | null } | null;
   /** Present only on a community harness's seat. */
@@ -182,10 +199,11 @@ interface ReviewFleetRead {
 interface AttentionAggregateRead {
   hosts?: Array<{ hostId: string; status: string; error?: string }>;
 }
-/** The host registry (`rig host list`): each registered host with a quick reachability probe. */
+/** The host registry: transport entries with status, and address-less pull receiver configuration. */
 interface HostsRead {
   ownName?: unknown;
   hosts?: Array<{ id?: unknown; status?: unknown }>;
+  pullReceivers?: Array<{ id?: unknown }>;
 }
 interface StreamItemRead {
   tsEmitted: string;
@@ -244,6 +262,7 @@ function toAgentRow(node: NodeInventoryRead): AgentRow {
     needsAttention: node.needsAttention ?? null,
     arbitratedNeedsInput: node.arbitratedNeedsInput ?? null,
     needsInputEvidence: node.needsInputEvidence ?? null,
+    conversationUnverified: node.conversationUnverified ?? null,
     nodeId: node.nodeId,
     name: node.logicalId,
     runtime: node.runtime ?? "unknown",
@@ -295,6 +314,8 @@ function toAgentRow(node: NodeInventoryRead): AgentRow {
             ? "active"
             : node.activityState?.display === "idle"
               ? "idle"
+              : node.activityState?.usageLimit
+                ? "unknown"
               : (node.terminalActive === true || (node.terminalActive == null && node.agentActivity?.state === "running") ? "active"
                 // The daemon's activity word decides when it's served (as in `rig ps`): it said unknown, so a quiet
                 // screen stays unknown. A community harness gives no idle signal either. When no activityState is
@@ -697,10 +718,22 @@ export async function hydrateSnapshot(
       authoredSpecName: undefined as string | undefined,
     };
     rigs.push(rigRow);
-    if (rig.lifecycleState && rig.lifecycleState !== "running" && readNow(broadReads)) {
+    const rigDown = !!rig.lifecycleState && rig.lifecycleState !== "running";
+    // A rig that reads running can still have a seat restore keeps down: its summary leaves stopped seats out.
+    const seatDown = !!nodes?.some((node) => node.nodeKind === "agent" && node.lifecycleState !== "running");
+    // A focused view skips broad reads, but some show seat state too, so they read the rig's status for what restore keeps
+    // down: a drilled rig's (or pod's) seat table, its default tab, its Overview's pod states and its seats' pages; and this
+    // host's seat table, which lists every rig whose inventory it reads (above), never a remote host's.
+    const statusInView = focusedTopology && (
+      (drillRig === rig.name && (viewContext?.viewTab === "table" || viewContext?.viewTab === "overview" || topologyLeaf?.kind === "agent"))
+      || (!remoteDrill && topologyLeaf?.kind === "host" && viewContext?.viewTab === "table"));
+    const st = (rigDown || seatDown) && readNow(broadReads || statusInView)
+      ? await safe<RigStatusRead>(`rig-status(${rig.name})`, () => client.rigStatus(rig.id))
+      : null;
+    markKeptDown(rigRow.pods, st?.perSeat);
+    if (rig.lifecycleState && rigDown && readNow(broadReads)) {
       // rig-down leg (§4.A): summary lifecycleState verbatim, enriched by the
       // rig-status projection where it answers — composed BESIDE the items.
-      const st = await safe<RigStatusRead>(`rig-status(${rig.name})`, () => client.rigStatus(rig.id));
       const seatDetail = st && st.seatsTotal != null
         ? `${st.seatsRunning ?? 0}/${st.seatsTotal} seats running${st.seatsAttached ? ` · ${st.seatsAttached} attached` : ""}` : undefined;
       const statusWarnings = st?.warnings;
@@ -747,8 +780,11 @@ export async function hydrateSnapshot(
   // daemon's read-only forwarding: their names and states, never their seats. A registry entry for this host is this host.
   const registered = (hostsRead?.hosts ?? []).flatMap((h) => typeof h.id === "string" && h.id && h.id !== "local"
     ? [{ id: h.id, reachable: h.status === "reachable" ? true : h.status === "unreachable" ? false : null }] : []);
+  const pullReceivers = new Set((hostsRead?.pullReceivers ?? []).flatMap((h) =>
+    typeof h.id === "string" && h.id && h.id !== "local" ? [h.id] : []));
   const aggStatus = new Map(aggHosts.filter((h) => h.hostId !== "local").map((h) => [h.hostId, h.status]));
-  const remoteIds = [...new Set([...aggStatus.keys(), ...registered.map((h) => h.id)])].filter((id) => id !== localHost.name);
+  const remoteIds = [...new Set([...aggStatus.keys(), ...registered.map((h) => h.id)])]
+    .filter((id) => id !== localHost.name && !pullReceivers.has(id));
   const drilledRemote = remoteDrill && drilledHost && remoteIds.includes(drilledHost) ? drilledHost : null;
   const remoteRigs = drilledRemote
     ? await safe<RigSummaryRead[]>(`rigs-summary(${drilledRemote})`, () => client.rigsSummary(drilledRemote))
@@ -788,6 +824,14 @@ export async function hydrateSnapshot(
     rigs: id === drilledRemote
       ? (remoteRigs ?? []).map((rig) => ({ id: rig.id, name: rig.name, lifecycleState: rig.lifecycleState, hasLiveAgents: rig.hasLiveAgents ?? null, pods: [], remoteHost: id, ...(rig.name === remoteSeatRig ? remoteInventory : {}) })).sort(byRigName)
       : [],
+  }));
+  const pullReceiverHosts = Array.from(pullReceivers, (id): HostNode => ({
+    id,
+    // Keep the navigation name stable even when health starts reporting the local host ID.
+    name: `${PULL_RECEIVER_NAVIGATION_PREFIX}${id}`,
+    reachable: null,
+    pullReceiver: true,
+    rigs: [],
   }));
 
   // Specs: RIG + AGENT land well by consuming the existing structured review
@@ -929,7 +973,7 @@ export async function hydrateSnapshot(
           ...(healthProjection.coverage?.length ? { coverage: healthProjection.coverage } : {}),
         }
       : healthRequested ? { availability: readHealth ? "unavailable" : "pending", evaluatedAt: null, total: 0, truncated: false, records: [] } : undefined,
-    hosts: [localHost, ...remoteHosts],
+    hosts: [localHost, ...remoteHosts, ...pullReceiverHosts],
     ...(topologyRemoteSeats ? { topologyRemoteSeats: true } : {}),
     specs,
     specsLoaded: wantsSpecs && library != null,

@@ -11,9 +11,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
 import { workflowRoutes } from "../src/routes/workflow.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SPEC = `workflow:
   id: actor-fixture
@@ -48,8 +46,7 @@ describe("a workflow record names the agent that projected the step", () => {
   let tmp: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     db.prepare(`INSERT INTO rigs (id, name) VALUES ('r-1', 'rig')`).run();
     const bus = new EventBus(db);
     const queueRepo = new QueueRepository(db, bus, { validateRig: () => true });

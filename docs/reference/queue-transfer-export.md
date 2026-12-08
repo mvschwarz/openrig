@@ -8,13 +8,13 @@ The following command and flags are proposed. Run on the source host, with acces
 
 | Scope | Selects |
 |---|---|
-| `--whole-host` | The entire local queue and all erased ID and rig receipts; this flag takes no host argument. |
+| `--whole-host` | The entire local queue and its erased ID and rig receipts, except known `staged-pull` markers that share an ID with a scrubbed row. Markers of unknown kind remain in the export. This flag takes no host argument. |
 | `--rig <name...>` | Rows whose source or destination names one of these local rigs, including addresses qualified with the source's own host ID. Pass unqualified rig names. Named rig erasure receipts are included. |
 | `--mission <id...>` | Rows with any exact `mission:<id>` tag. |
 | `--slice <id...>` | Rows with any exact `slice:<id>` tag. |
 | `--qitems <id...>` | Exactly these rows or their erased-ID receipts. If only some requested IDs match, the export refuses rather than returning a partial selection. |
 
-Scopes include closed work. A scope that matches neither rows nor receipts warns on standard error and produces a valid empty archive. References to other work are left as written; they do not pull more rows into the selection. Mission and slice exports include erasure receipts for selected IDs and local rigs named by selected endpoints. A deleted ID with no remaining row has no tags to match: use `--qitems` to select it by ID or `--whole-host` to include all receipts.
+Scopes include closed work. A scope that matches neither rows nor receipts warns on standard error and produces a valid empty archive. References to other work are left as written; they do not pull more rows into the selection. Mission and slice exports include erasure receipts for selected IDs and local rigs named by selected endpoints. A deleted ID with no remaining row has no tags to match: use `--qitems` to select it by ID or `--whole-host` to include its receipt.
 
 ```sh
 rig queue export --rig workshop --preview
@@ -27,9 +27,15 @@ The command opens the source database read-only. Set `OPENRIG_HOME` (and `OPENRI
 
 ## What the archive contains
 
-`openrig.queue-transfer/v2` holds the selected rows, including bodies, answers, lineage, return routes, claims and delivery facts. It includes both live and archived transition history, transition wake evidence and mission-control audit history, with source IDs, actors, provenance and notification facts. It preserves addresses verbatim. Wake and notification history is not an instruction to send anything. A scrubbed row keeps its marker without its scrubbed content. The archive does not contain pending delivery intents, inbox entries, native sessions, transcripts, workspace files, evidence bytes, rig specs or fleet state.
+`openrig.queue-transfer/v2` holds the selected rows, including bodies, answers, lineage, return routes, claims and delivery facts. It includes both live and archived transition history, transition wake evidence and mission-control audit history, with source IDs, actors, provenance and notification facts. It preserves addresses verbatim. Wake and notification history is not an instruction to send anything. A scrubbed row keeps its scrub time. The erased content stays absent. Its transition notes are not exported, except the daemon's note that a pulled reply was linked to its parent, which keeps only its fixed text (`reply linked to its parent`), as a scrub on the source leaves it. The archive does not contain pending delivery intents, inbox entries, native sessions, transcripts, workspace files, evidence bytes, rig specs or fleet state.
 
-When a queue row and an erasure marker share an ID, the archive uses `openrig.queue-transfer/v3` so both records can travel. Import keeps the queue row and the marker separately; the marker does not turn that row into an erased item. The new importer accepts v2 and v3. Older importers refuse v3 with `format_unsupported`; update the destination first. Archives without a shared ID remain v2.
+The archive uses `openrig.queue-transfer/v3` when it carries both a queue row and an erasure marker with the same ID. Import keeps the records separate. The importer accepts v2 and v3. Older importers refuse v3 with `format_unsupported`; update the destination first. A known `staged-pull` marker that shares an ID with a scrubbed queue row stays on the staging host. The row travels with its scrub time. If a prior archive includes that marker, the source returns `archive_stale` when you ask for a new online receipt. Export again before requesting that receipt. A transfer with an existing receipt uses the archive that receipt names. An archive that carries no shared ID uses v2.
+
+An older v3 archive can contain both a scrubbed row and its stage marker. The archive omits the marker kind. An existing receipt or offline attestation can activate that archive. A later local retry of the original queue-create operation can save the text supplied by the retry as new work under a new ID. This can include text that was erased.
+
+Before retrying, use the read-only `rig queue show <qitemId> --full --json` against the destination daemon to look up the exact scrubbed ID. If the row is present, do not retry the create. If the lookup is inconclusive, resolve the destination state before retrying. Keep the original archive and its digest with any existing receipt.
+
+A fresh export avoids this case when the source still knows that the marker is `staged-pull`. Markers of unknown kind can still be exported with the row.
 
 A transition can carry `writerRuntime`. OpenRig records it at the write when it can match the recorded writer's occupant generation to a managed launch or runtime switch. With no matching evidence, the field is absent. This includes writes relayed without origin runtime evidence and transitions written before this field existed. The runtime is a label, independent of authorization, model and review independence. It remains attached to the transition after the writer's seat changes runtime or retires. An older importer can read a valid v2 archive and drop this optional field because it inserts only the columns it knows.
 

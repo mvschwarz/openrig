@@ -202,7 +202,9 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_seat, command) => {
         const [key, token] = [...privateEnv][0]!;
         expect(command).not.toContain(token);
-        const child = spawn("/bin/sh", ["-c", command], { cwd: root, stdio: ["pipe", "pipe", "pipe"], env: {
+        // Its own process group, as a pane's shell has: the runner the command starts, and the runner's agent, join it, so the
+        // test's end stops them all, not only this shell.
+        const child = spawn("/bin/sh", ["-c", command], { cwd: root, stdio: ["pipe", "pipe", "pipe"], detached: true, env: {
           PATH: `${bin}:${process.env.PATH}`, HOME: root, OPENRIG_HOME, OPENRIG_URL: url, OPENRIG_NODE_ID: node.id, OPENRIG_SESSION_NAME: seat,
           OPENRIG_RUNTIME: runtime, ANTHROPIC_API_KEY: "fixture-omp-provider", OPENROUTER_API_KEY: "fixture-rpc-provider", FIXTURE_KEY: key, FIXTURE_GRANT: token } });
         child.stdout!.on("data", chunk => { output += String(chunk); }); child.stderr!.on("data", chunk => { output += String(chunk); }); children.push(child);
@@ -238,8 +240,11 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       const observedOutput = output + fs.readFileSync(log, "utf8");
       for (const token of issuedTokens) expect(observedOutput.includes(token)).toBe(false);
     } finally {
-      for (const child of children) if (child.exitCode === null && child.signalCode === null) {
-        await new Promise(resolve => { child.once("exit", resolve); child.kill("SIGKILL"); });
+      // The whole group, whether or not the shell is still running: a runner it started outlives it otherwise.
+      for (const child of children) {
+        const exited = child.exitCode === null && child.signalCode === null ? new Promise(resolve => child.once("exit", resolve)) : null;
+        try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
+        await exited;
       }
       server?.closeAllConnections(); server?.close(); daemon?.eventLoopMonitor.stop(); daemon?.contextMonitor.stop(); daemon?.deps.seatActivityService?.stop(); daemon?.db.close();
       if (savedUrl === undefined) delete process.env.OPENRIG_URL; else process.env.OPENRIG_URL = savedUrl;
@@ -585,7 +590,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
       const migrate = () => {
         const warnings: string[] = [];
-        adapter.removeLegacyLaunchSettings(cwd, node.id, warnings, newer.sessionName);
+        adapter.prepareLegacyLaunchSettingsCleanup(cwd, node.id, warnings, newer.sessionName)?.apply();
         expect(warnings).toEqual([]);
         return JSON.parse(fs.readFileSync(settings, "utf8"));
       };
@@ -1064,7 +1069,10 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         "product-member.dot@membership-target", "flat@membership-target", "adopted-alias@membership-target"]) {
         const response = await create(destination);
         expect(response.status, destination).toBe(201);
-        expect((await response.json()).advisories, destination).toBeUndefined();
+        // No missing-seat advisory. A seat with no running pane may carry the create's reachability fact (nothing can hear
+        // the work now), which is about whether it's listening, not whether the seat exists.
+        const advisories = ((await response.json()).advisories ?? []) as Array<{ code: string }>;
+        expect(advisories.filter((advisory) => advisory.code !== "destination_reachability"), destination).toEqual([]);
       }
       const membershipReads = vi.spyOn(db, "prepare");
       for (const destination of ["product-ba@membership-target", "product-stopped@membership-target",
@@ -1079,7 +1087,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         .run("advisory-unrelated-snapshot", target.id, "manual", "complete", JSON.stringify({ sessions: { unexpected: true } }));
       const withSnapshot = await create("product-ba@membership-target");
       expect(withSnapshot.status).toBe(201);
-      expect((await withSnapshot.json()).advisories).toBeUndefined();
+      expect(((await withSnapshot.json()).advisories ?? []).filter((a: { code: string }) => a.code !== "destination_reachability")).toEqual([]);
       const dotted = "product.ba@membership-target";
       expect(resolveGuardTarget(db, dotted)).toBeNull();
       expect(resolveGuardTarget(db, "product-ba@membership-target")).not.toBeNull();
@@ -1094,7 +1102,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       deps.sessionRegistry.registerSession(dottedAlias.id, "adopted.dot@membership-target");
       const aliasResponse = await create("adopted.dot@membership-target");
       expect(aliasResponse.status).toBe(201);
-      expect((await aliasResponse.json()).advisories).toBeUndefined();
+      expect(((await aliasResponse.json()).advisories ?? []).filter((a: { code: string }) => a.code !== "destination_reachability")).toEqual([]);
       const typo = "prodcut-ba@membership-target";
       const response = await create(typo);
       expect(response.status).toBe(201);

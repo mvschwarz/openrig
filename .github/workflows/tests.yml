@@ -162,14 +162,20 @@ jobs:
             npm run test -w "packages/$4"
           SUITE
 
-  daemon-ubuntu:
+  daemon-ubuntu-shard:
     if: ${{ github.event_name != 'push' }}
-    # The full daemon suite on Ubuntu, beside `package-tests (daemon)` on macOS (macos-package-tests.yml), which is unchanged.
-    # It adds evidence and replaces no macOS coverage. Confinement is package-tests' Linux one.
-    # Tests needing tmux control mode, zsh or ksh skip when the runner lacks them; the job summary
-    # lists the tests that did not run and the daemon-ubuntu-results JSON report has them all.
+    # Six parallel shards of the full daemon suite on Ubuntu, beside `package-tests (daemon)` on macOS
+    # (macos-package-tests.yml), which is unchanged. Confinement and Vitest settings match the unsharded job.
+    # `daemon-ubuntu` below merges every shard, verifies exact partition completeness, pass integrity and
+    # recorded test-interval non-overlap for timing-isolated files via `scripts/ci-shard-completeness.mjs`,
+    # and publishes the unified report.
+    name: daemon-ubuntu (shard ${{ matrix.shard }}/6)
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -186,25 +192,112 @@ jobs:
       - run: npm ci
       - name: Build the packages the tests import
         run: npm run build
-      - name: Run the daemon suite without ambient credentials or external network
+      - name: Run daemon shard without ambient credentials or external network
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           suite_root=$(mktemp -d "$RUNNER_TEMP/opr-test.XXXXXX")
-          mkdir -p "$suite_root/home" daemon-ubuntu-results
+          mkdir -p "$suite_root/home" daemon-ubuntu-shard-out/blobs daemon-ubuntu-shard-out/json
           # Only loopback exists in this namespace. Drop back to the runner user
           # before the suite starts. Pathname Unix sockets are not confined by it.
-          sudo unshare --net -- /bin/bash -s -- "$(id -un)" "$suite_root" "$PATH" "$PWD/daemon-ubuntu-results/vitest.json" <<'SUITE'
+          sudo unshare --net -- /bin/bash -s -- \
+            "$(id -un)" "$suite_root" "$PATH" \
+            "$PWD/daemon-ubuntu-shard-out/blobs/shard-${SHARD_INDEX}.blob" \
+            "$PWD/daemon-ubuntu-shard-out/json/shard-${SHARD_INDEX}.json" \
+            "$SHARD_INDEX" <<'SUITE'
           set -euo pipefail
           ip link set lo up
           exec runuser -u "$1" -- env -i HOME="$2/home" PATH="$3" TMPDIR="$2" TMUX_TMPDIR="$2" \
             CI=true TERM=xterm-256color \
-            npm run test -w packages/daemon -- --reporter=default --reporter=json --outputFile.json="$4" --includeTaskLocation
+            npm run test -w packages/daemon -- \
+              --shard="$6/6" \
+              --reporter=default \
+              --reporter=blob "--outputFile.blob=$4" \
+              --reporter=json "--outputFile.json=$5" \
+              --includeTaskLocation
           SUITE
-      - name: List the tests that failed or did not run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
+        with:
+          name: daemon-ubuntu-shard-${{ matrix.shard }}
+          path: daemon-ubuntu-shard-out/
+          if-no-files-found: error
+
+  daemon-ubuntu:
+    if: ${{ !cancelled() && github.event_name != 'push' }}
+    needs: daemon-ubuntu-shard
+    # Merges all 6 Ubuntu daemon shards into one vitest.json report, enforces fail-closed pass integrity,
+    # exact partition completeness (zero missing or duplicate files) and recorded test-interval non-overlap
+    # for timing-isolated files, and keeps the exact `daemon-ubuntu` check name, `ci-vitest-summary.mjs`
+    # summary and `daemon-ubuntu-results` artifact. Runs even when a shard fails (`!cancelled()`) so within
+    # a non-cancelled run a failed or missing shard reports failure, while a cancelled run reports cancelled.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: daemon-ubuntu-shard-*
+          merge-multiple: true
+          path: daemon-ubuntu-shards/
+      - name: Merge shard reports, verify completeness and isolation, and summarize results
+        env:
+          SHARDS_RESULT: ${{ needs.daemon-ubuntu-shard.result }}
         run: |
           set -euo pipefail
-          node scripts/ci-vitest-summary.mjs daemon-ubuntu-results/vitest.json | tee daemon-ubuntu-results/summary.md >> "$GITHUB_STEP_SUMMARY"
+          REPO_ROOT="$PWD"
+          mkdir -p daemon-ubuntu-results
+          merge_status=0
+          completeness_status=0
+
+          if [ -d daemon-ubuntu-shards/blobs ] && [ -n "$(ls -A daemon-ubuntu-shards/blobs 2>/dev/null || true)" ]; then
+            (cd packages/daemon && "$REPO_ROOT/node_modules/.bin/vitest" run \
+              --mergeReports="$REPO_ROOT/daemon-ubuntu-shards/blobs" \
+              --reporter=default \
+              --reporter=json \
+              --outputFile.json="$REPO_ROOT/daemon-ubuntu-results/vitest.json") || merge_status=$?
+          else
+            echo "::error::No Vitest shard blob files found to merge."
+            merge_status=1
+          fi
+
+          node scripts/ci-shard-completeness.mjs \
+            --package-dir "$REPO_ROOT/packages/daemon" \
+            --shard-count 6 \
+            --merged "$REPO_ROOT/daemon-ubuntu-results/vitest.json" \
+            --shards-dir "$REPO_ROOT/daemon-ubuntu-shards/json" \
+            --blobs-dir "$REPO_ROOT/daemon-ubuntu-shards/blobs" \
+            --isolated-file test/ps-summary-stall-red.test.ts \
+            --isolated-file test/runner-conformance-beat.test.ts \
+            --out "$REPO_ROOT/daemon-ubuntu-results/completeness.json" \
+            | tee daemon-ubuntu-results/completeness.md >> "$GITHUB_STEP_SUMMARY" || completeness_status=$?
+
+          if [ -f daemon-ubuntu-results/vitest.json ]; then
+            node scripts/ci-vitest-summary.mjs daemon-ubuntu-results/vitest.json \
+              | tee daemon-ubuntu-results/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$SHARDS_RESULT" != "success" ]; then
+            echo "::error::One or more daemon-ubuntu shards did not succeed (result=$SHARDS_RESULT)."
+            exit 1
+          fi
+          if [ "$merge_status" -ne 0 ]; then
+            echo "::error::Merged Vitest report exited with status $merge_status."
+            exit "$merge_status"
+          fi
+          if [ "$completeness_status" -ne 0 ]; then
+            echo "::error::Shard completeness, pass-integrity, or timing-isolation check failed."
+            exit "$completeness_status"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

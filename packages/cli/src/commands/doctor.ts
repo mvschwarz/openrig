@@ -4,6 +4,8 @@ import path from "node:path";
 import net from "node:net";
 import { execSync } from "node:child_process";
 import { readTerminalsEvidence, resolveDaemonPath } from "../daemon-lifecycle.js";
+import { daemonExposure, daemonListenerLines, interfacesWhenLocal, readDaemonListenerEvidence } from "../daemon-listener-diagnostics.js";
+import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { DaemonClient, ForeignLocalDaemonError, formatDaemonHostForUrl } from "../client.js";
 import { ConfigStore } from "../config-store.js";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
@@ -38,6 +40,8 @@ export interface DoctorDeps {
   /** `timeoutMs` bounds one command; without it a command runs to completion, as before. */
   exec: (cmd: string, opts?: { timeoutMs?: number }) => string;
   checkPort: (port: number, host: string) => Promise<boolean>;
+  /** This machine's network interfaces (os.networkInterfaces), read only when the daemon checked runs here. */
+  networkInterfaces?: () => NodeJS.Dict<NetworkInterfaceInfo[]>;
   configStore: Pick<ConfigStore, "resolve">;
   platform?: NodeJS.Platform;
   /** Same CODEX_HOME and credential environment used by setup. */
@@ -360,7 +364,7 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
       ]);
     } finally { clearTimeout(timer); }
   };
-  // #3315: the one /healthz body the port check reads also says whether the daemon reaches its tmux server.
+  // Reuse the port check's /healthz body for listener and tmux-server diagnostics.
   let healthBody: unknown = null;
   const portCheck = deps.checkPort(daemonPort, daemonHost).then(async (available): Promise<DoctorCheck> => {
     if (available) {
@@ -427,6 +431,19 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
   }
 
   asyncChecks.push(buildTmuxControlModeCheck(deps, daemonBase));
+  asyncChecks.push(portCheck.then((): DoctorCheck => {
+    const evidence = readDaemonListenerEvidence(healthBody);
+    const lines = daemonListenerLines(evidence);
+    if (evidence) lines.push("For bearer checks, run rig daemon status on the daemon's host using its OpenRig home.");
+    return { name: "daemon_listeners", status: evidence?.bound ? "pass" : "skipped", message: lines.join(" ") };
+  }));
+  asyncChecks.push(portCheck.then((): DoctorCheck => {
+    // This machine's interfaces say which addresses a wildcard listener opens, so they count only when the daemon
+    // checked is this machine's.
+    const interfaces = interfacesWhenLocal(daemonHost, (deps.networkInterfaces ?? networkInterfaces)());
+    const exposure = daemonExposure(readDaemonListenerEvidence(healthBody), interfaces);
+    return { name: "daemon_exposure", status: exposure.status, message: exposure.message, ...(exposure.fix ? { fix: exposure.fix } : {}) };
+  }));
   asyncChecks.push(portCheck.then(() => terminalServerCheck(healthBody)));
   asyncChecks.push(buildSpecConformanceCheck(deps));
 

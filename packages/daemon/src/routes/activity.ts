@@ -30,7 +30,7 @@ import { nodeExecutorConfirmedStopped } from "../domain/node-inventory.js";
 import { runtimeRungInventory } from "../domain/activity-taxonomy.js";
 import { validateResumeToken, validateSessionFileFormat } from "../domain/resume-token-validation.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
-import { claudeHookFromLaunchedProcess, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { claudeHookFromLaunchedProcess, codexHookFromResumedProcess, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { hookPidOf, launchFenceVerdict, observeHookClaude, type HookClaude } from "../domain/claude-launch-fence.js";
 import type { ClaudeLaunchFence } from "../domain/session-registry.js";
 import { transportSenderSession } from "./require-sender-identity.js";
@@ -193,6 +193,13 @@ function nextHookSeq(key: string): number {
   hookEvidenceSeq.set(key, next);
   return next;
 }
+
+// A Claude identity report can wait on a process read before its write (the launched process, and on a fenced seat the
+// hook's nearest Claude), so an older report can finish after a newer one from the same seat. Each report takes the next
+// number here when it arrives, before any wait; the newest accepted write per session row is kept, per database's
+// registry. A report older than that writes nothing. The relay sends each report once and never again.
+let claudeIdentityReports = 0;
+const acceptedClaudeIdentity = new WeakMap<SessionRegistry, Map<string, number>>();
 
 export const activityRoutes = new Hono();
 
@@ -737,6 +744,8 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
     // tokenPersisted reports the stored state, not format validity: a higher-provenance token
     // (operator) refuses the hook write, which only counts as persisted when it already matches.
     const validation = validateResumeToken(runtime, sessionId);
+    // This report's place among the seat's Claude identity reports, taken before anything below waits.
+    const report = runtime === "claude-code" ? ++claudeIdentityReports : 0;
     // A Claude hook also says how the session began. That only counts as evidence about this
     // seat's launch when the post carries the node's current occupant generation (#1077).
     const generation = stringOrNull(body.generation);
@@ -754,13 +763,41 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       && body.resumeLaunchFirst === true ? sessionRegistry.armedResumeLaunch(resolved.sessionId) : null;
     const hookPid = hookPidOf(body);
     const tmux = c.get("tmuxAdapter" as never) as { getPanePid(target: string): Promise<number | null> } | undefined;
-    if (armed && armed === resumeLaunch?.trim() && hookPid && tmux) {
+    // After that first hook: a hook that moves the conversation (`/clear`, an in-process `/resume`) may come from the
+    // process the launch recorded, whose argv still names the launch's token. Read only when the conversation changes.
+    const later = !armed && runtime === "claude-code" && currentGeneration && validation.ok
+      && !sessionRegistry.armedResumeLaunch(resolved.sessionId)
+      && !sessionRegistry.resumeTokenMatches(resolved.sessionId, validation.resumeType, validation.token)
+      ? sessionRegistry.launchedConversation(resolved.sessionId) : null;
+    const launchToken = armed && armed === resumeLaunch?.trim() ? armed : later;
+    if (launchToken && hookPid && tmux) {
       const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
       const target = binding?.tmuxPane ?? binding?.tmuxSession;
       if (target) {
-        launchedProcess = await claudeHookFromLaunchedProcess({ target, tmux, launchToken: armed, hookPid,
+        launchedProcess = await claudeHookFromLaunchedProcess({ target, tmux, launchToken, hookPid,
           listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
       }
+    }
+    // #3484: a Codex hook of the current occupant that reports a different conversation than the stored one is read against
+    // the process table, which the daemon reads itself. A rotation is recorded only when its own process is the one the
+    // resume launch proved on the stored conversation (the anchor, recorded by the launch path); the registry checks
+    // at the write that nothing moved meanwhile. Only the first move away from that conversation counts: reports of
+    // two later `/clear` can arrive in either order and nothing here tells which is newer. A hook never mints or
+    // replaces that anchor. Anything else (no anchor, a fresh launch, a Codex started inside the seat, another process)
+    // records nothing and the send guard keeps today's refusal.
+    let codexFrom: { token: string; process: ClaudeLaunchedProcess; storedToken: string } | null = null;
+    if (runtime === "codex" && currentGeneration && validation.ok && hookPid && tmux
+      && !(body.transcriptPathPresent === true && body.transcriptPath === null) && !reportedByAnotherRuntime(body)) {
+      try {
+        const stored = sessionRegistry.codexResumeState(resolved.sessionId);
+        if (stored.token && stored.token !== validation.token) {
+          const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
+          const target = binding?.tmuxPane ?? binding?.tmuxSession;
+          const observed = target ? await codexHookFromResumedProcess({ target, tmux, storedToken: stored.token,
+            hookPid, listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined }) : null;
+          if (observed) codexFrom = { ...observed, storedToken: stored.token };
+        }
+      } catch { /* an unreadable record or process table is no evidence */ }
     }
     // Everything from here to the identity write is synchronous: nothing is awaited between its checks and the write.
     const finish = (): Response => {
@@ -824,10 +861,31 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
           });
         }
       }
+      // A newer report from this seat was written while this one waited: this older one writes neither its conversation nor
+      // a rotation, and doesn't count as persisted because the stored token happens to match. One that finishes first is
+      // written, and a newer one still writes after it.
+      const accepted = report ? acceptedClaudeIdentity.get(sessionRegistry) ?? new Map<string, number>() : null;
+      if (accepted && report < (accepted.get(resolved.sessionId) ?? 0)) {
+        return c.json({
+          ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "identity_superseded",
+          detail: "A newer report of this seat's Claude conversation was recorded while this one waited, so this older one was not.",
+        });
+      }
       const persistHook = (type: string, token: string): boolean => {
+        if (runtime === "codex") {
+          // The process was read while the generation was current; an adoption during that read ends that (the token is still written).
+          let strict = false;
+          try { strict = !!generation && sessionRegistry.currentOccupantTenure(resolved.nodeId)?.generationUuid === generation; } catch { /* no evidence */ }
+          return sessionRegistry.recordCodexHookSessionIdentity(resolved.sessionId, type, token, strict ? codexFrom : null);
+        }
         if (runtime !== "claude-code") return sessionRegistry.updateResumeToken(resolved.sessionId, type, token, "hook");
-        return sessionRegistry.recordHookSessionIdentity(resolved.sessionId, type, token,
+        const written = sessionRegistry.recordHookSessionIdentity(resolved.sessionId, type, token,
           { source, currentGeneration, resumeLaunch, launchedProcess });
+        if (written && accepted) {
+          accepted.set(resolved.sessionId, report);
+          acceptedClaudeIdentity.set(sessionRegistry, accepted);
+        }
+        return written;
       };
       const tokenPersisted = validation.ok
         && (persistHook(validation.resumeType, validation.token)

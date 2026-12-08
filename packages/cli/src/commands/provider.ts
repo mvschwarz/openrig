@@ -55,11 +55,12 @@ function targetAccount(opts: AccountOpts): { toAccount: string; tokenFile?: stri
   return { toAccount: opts.toAccount, ...(opts.tokenFile !== undefined ? { tokenFile: opts.tokenFile } : {}), ...(opts.apiKeyFile !== undefined ? { apiKeyFile: opts.apiKeyFile } : {}) };
 }
 
-function printClaude(claude: { credentialKind?: "api-key"; label: string; tokenFile: string | null; checked: string[]; notChecked: string[]; instead?: string }): void {
+function printClaude(claude: { credentialKind?: "api-key"; label: string; tokenFile: string | null; checked: string[]; notChecked: string[]; instead?: string; warnings?: string[] }): void {
   console.log(`Claude ${claude.credentialKind === "api-key" ? "API key" : "token"}: ${claude.tokenFile ? `"${claude.label}", read from ${claude.tokenFile} when Claude starts` : "none (the config dir's stored login)"}`);
   if (claude.instead) console.log(`instead of the stored login, the seat would use ${claude.instead}`);
   if (claude.checked.length) console.log(`checked for anything that outranks it: ${claude.checked.join("; ")}`);
   if (claude.notChecked.length) console.log(`not checked (the seat's /status shows what it uses): ${claude.notChecked.join("; ")}`);
+  for (const warning of claude.warnings ?? []) console.log(`warning: ${warning}`);
 }
 
 /** Build provider views and account switches; an isolated-home switch first requires the daemon to acknowledge its plan. */
@@ -1159,7 +1160,7 @@ configured account, whether it has its own choice of account (kept unless --incl
 verdict, whether it keeps its conversation, and what it's doing now. A busy seat is noted, not refused.
 A Claude seat is relaunched in place on the same conversation; a stopped one picks the account up at its next launch.
 A Codex seat switches in place only on Linux and macOS, by changing its Codex home's active login, so every seat on that home moves
-with it: the plan lists each one, in this rig ("would restart") or not ("not restarted; needs rig seat restart <seat>").
+with it: the plan lists each one, in this rig ("would restart") or not ("not restarted; needs rig seat restart <seat> --keep-conversation --reason <text>").
 Elsewhere it reads "unsupported in place"; name a prepared home with --account-home to move it as a fresh successor
 with a handover instead. Nothing falls back to that by itself.
 A configured account is what a seat's next launch uses, not proof of the login a running session uses.
