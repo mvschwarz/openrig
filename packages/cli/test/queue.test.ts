@@ -595,6 +595,69 @@ describe("rig queue CLI", () => {
       return waitForDeliveryOutcome(client, "qitem-t", boundedDeps(), target).then((result) => ({ result, reads: client.reads }));
     };
 
+    // A relay bridge's custody receipt (`accepted`) is final success for verify, as Slack's `posted` is: no 30 s wait.
+    describe("a relay bridge's accepted receipt", () => {
+      const GATEWAY = { destinationClass: "gateway-routable" };
+      it("settles at once on the first read: outcome accepted, connectorAccepted true, no wait", async () => {
+        const { result, reads } = await verify([{ ...GATEWAY, deliveryOutcome: "accepted" }], { destinationSession: "founder@external" });
+        expect(reads).toBe(1);
+        expect(result).toMatchObject({ receiptSource: "gateway", destinationKind: "human", humanReadership: "unknown", outcome: "accepted", connectorAccepted: true, nextAction: null });
+        expect(result.detail ?? "").toMatch(/bridge/);
+        expect(result.detail ?? "").not.toMatch(/Slack|posted/);
+      });
+
+      it("settles when it arrives after earlier empty reads", async () => {
+        const { result, reads } = await verify([GATEWAY, GATEWAY, { ...GATEWAY, deliveryOutcome: "accepted" }], { destinationSession: "founder@external" });
+        expect(reads).toBe(3);
+        expect(result).toMatchObject({ outcome: "accepted", connectorAccepted: true });
+      });
+
+      it("Slack's posted is unchanged: same shape, no detail", async () => {
+        const { result } = await verify([{ ...GATEWAY, deliveryOutcome: "posted" }], { destinationSession: "founder@external" });
+        expect(result).toMatchObject({ outcome: "posted", connectorAccepted: true, nextAction: null });
+        expect(result).not.toHaveProperty("detail");
+      });
+
+      it("transport-failed and never-posted stay failures with their detail", async () => {
+        for (const o of ["transport-failed", "never-posted"]) {
+          const { result } = await verify([{ ...GATEWAY, deliveryOutcome: o, deliveryFailureDetail: "bridge said no" }], { destinationSession: "founder@external" });
+          expect(result).toMatchObject({ outcome: o, connectorAccepted: false, detail: "bridge said no" });
+        }
+      });
+
+      it("a pane-bound person with a gateway side: accepted settles it with relay wording, not Slack's", async () => {
+        const row = { destinationClass: "pane-bound", ownerNotificationLevel: "ALERT", lastNudgeResult: "verified", claimedAt: "2026-10-08T10:00:10.000Z", state: "in-progress", deliveryOutcome: "accepted" };
+        const { result } = await verify([row], { destinationSession: "founder@kernel" });
+        expect(result).toMatchObject({ receiptSource: "terminal", gateway: { outcome: "accepted", connectorAccepted: true }, nextAction: null });
+        expect(result.detail).toContain("Relay receipt: accepted by the bridge.");
+        expect(result.detail).not.toContain("Slack");
+      });
+
+      it("a pane-bound person still waits when nothing has been received, and the wait is not called a Slack receipt only", async () => {
+        const row = { destinationClass: "pane-bound", ownerNotificationLevel: "ALERT", lastNudgeResult: "verified", claimedAt: "2026-10-08T10:00:10.000Z", state: "in-progress" };
+        const { result, reads } = await verify([row], { destinationSession: "founder@kernel" });
+        expect(reads).toBeGreaterThan(1);
+        expect(result).toMatchObject({ gateway: { outcome: "still-pending", connectorAccepted: null } });
+        expect(result.detail).toContain("No Slack receipt within 10ms.");   // unchanged for Slack
+        expect(result.detail).toContain("a relay bridge acks after its own delivery");
+      });
+
+      it("a parked retry reports the row's accepted receipt as history, in relay words", async () => {
+        const { result } = await verify([{ ...GATEWAY, deliveryOutcome: "accepted" }],
+          { destinationSession: "founder@external", parked: true, existingRow: true } as never);
+        expect(result).toMatchObject({ outcome: "not-requested", connectorAccepted: null });
+        expect(result.detail).toContain("Row history: a relay bridge accepted it.");
+        expect(result.detail).not.toContain("Slack");
+      });
+
+      it("the timeout names the bridge's ack, not only a connector receipt", async () => {
+        const { result } = await verify([GATEWAY], { destinationSession: "founder@external" });
+        expect(result).toMatchObject({ outcome: "still-pending", connectorAccepted: null });
+        expect(result.detail).toContain("no terminal connector receipt within 10ms");
+        expect(result.detail).toContain("a relay bridge acks after its own delivery");
+      });
+    });
+
     it("smoke-test case through create: settles on the first delivered-ack-pending read, not a failed handoff", async () => {
       const id = "qitem-agent-verify";
       const rows = [
