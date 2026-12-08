@@ -76,6 +76,16 @@ function fixture() {
 
 const armBody = (f: ReturnType<typeof fixture>, extra: Record<string, unknown> = {}) => ({ sessionName: SEAT, generation: f.generation(f.seat.id), hookEvent: "Stop", ...extra });
 
+
+/** Fails the registry's combined current-tenure read (the tenure with its newest session's mark) as a failing disk would;
+ *  every other statement, including the ledger-existence read, still runs. */
+function failCurrentTenureRead(db: ReturnType<typeof createAllMigrationsTestDb>) {
+  const prepare = db.prepare.bind(db);
+  return vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+    if (sql.includes("newest_session_mark")) throw new Error("disk I/O error");
+    return prepare(sql);
+  }) as typeof db.prepare);
+}
 describe("the hook bridge's routes (slice 13, #3270 round 1)", () => {
   it("records an opt-in from a terminal with no seat identity as unattributed, and still needs a reason", async () => {
     const f = fixture();
@@ -229,7 +239,7 @@ describe("the hook bridge's routes (slice 13, #3270 round 1)", () => {
     const armed = await f.post("arm", grant.token, armBody(f));
     const body = armBody(f, { armId: armed.body.armId });
     queueOne(f, "m1");
-    const read = vi.spyOn(f.sessions, "currentOccupantTenure").mockReturnValue(null); // a failed read: null, mark untouched
+    const read = failCurrentTenureRead(f.db); // the combined read fails; the mark stays 0
     expect(f.sessions.isOccupantGenerationUnknown(f.seat.id)).toBe(false);
     expect(await f.post("poll", grant.token, body)).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
     expect(f.bridge.queued(f.seat.id).map((r) => r.outboxId)).toEqual(["m1"]);
@@ -282,6 +292,36 @@ describe("the hook bridge's routes (slice 13, #3270 round 1)", () => {
     const armed = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: null, hookEvent: "Stop" });
     expect(armed).toMatchObject({ status: 200 });
     expect(typeof armed.body.armId).toBe("string");
+  });
+
+  // #4405 round 7: a current-tenure read that FAILS is not an empty ledger. With the mark 0 and the ledger readable, a
+  // waiter with no generation gets the 503 main gives a read error, at admission and at the recheck before arm: the
+  // existing arm stays, and nothing is claimed. Once the read works again the same waiter is delivered to.
+  it("a failed current-tenure read answers a waiter with no generation 503: the arm stays and nothing is claimed", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const current = f.generation(f.seat.id);
+    const armed = await f.post("arm", INSTALL_TOKEN, armBody(f));
+    expect(f.bridge.preference(f.seat.id)?.armedGeneration).toBe(current);
+    queueOne(f, "m1");
+    const read = failCurrentTenureRead(f.db);
+    try {
+      expect(f.db.prepare("SELECT 1 FROM occupant_tenures WHERE node_id = ? LIMIT 1").get(f.seat.id)).toBeTruthy(); // the ledger reads
+      expect(f.sessions.isOccupantGenerationUnknown(f.seat.id)).toBe(false); // mark 0
+      const noGeneration = { sessionName: SEAT, generation: null, hookEvent: "Stop" };
+      const refused = await f.post("arm", INSTALL_TOKEN, noGeneration);
+      expect(refused).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+      expect(refused.body.stop).toBeUndefined();
+      expect(refused.body.armId).toBeUndefined();
+      expect(f.bridge.preference(f.seat.id)?.armedGeneration).toBe(current); // never replaced by a null arm
+      const poll = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: null, armId: armed.body.armId });
+      expect(poll).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+      expect(f.bridge.queued(f.seat.id).map((r) => r.outboxId)).toEqual(["m1"]);
+    } finally {
+      read.mockRestore();
+    }
+    expect(await f.post("poll", INSTALL_TOKEN, armBody(f, { armId: armed.body.armId })))
+      .toMatchObject({ status: 200, body: { action: "deliver" } });
   });
 
   it("answers the opt-in route's JSON null body as a refusal, not a server error (optional)", async () => {

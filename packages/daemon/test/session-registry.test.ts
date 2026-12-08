@@ -630,7 +630,7 @@ describe("SessionRegistry — tenure mint failure with the ledger present", () =
     expect(registry.currentOccupantTenure("node-1")).toBeNull();
   });
 
-  it("a mark that can't be READ on a migrated schema reads as unknown, not the previous generation", () => {
+  it("a mark that can't be READ on a migrated schema is an error: not unknown, not 'no tenure', not the previous generation", () => {
     registry.registerSession("node-1", "r01-dev1-impl");
     const prepare = db.prepare.bind(db);
     const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
@@ -638,7 +638,7 @@ describe("SessionRegistry — tenure mint failure with the ledger present", () =
       return prepare(sql);
     }) as typeof db.prepare);
     try {
-      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+      expect(() => registry.currentOccupantTenure("node-1")).toThrow("disk I/O error");
     } finally {
       spy.mockRestore();
     }

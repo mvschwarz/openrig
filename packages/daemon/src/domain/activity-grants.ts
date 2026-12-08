@@ -266,8 +266,8 @@ export class ActivityGrantStore {
 
 /** Where a grant stands against the node's occupant ledger: `current` speaks for the seat; `stale` names an occupant
  *  that has been replaced; `pending` names a reserved generation its launch hasn't registered yet; `unknown` names a
- *  registered occupant while the current generation can't be read (null: a failed mint, or a mark or query that can't
- *  be read), so whether it was replaced isn't known. */
+ *  registered occupant while the current generation can't be read (null: a failed mint, or a
+ *  reader that answers null when its query fails), so whether it was replaced isn't known. */
 export function grantGeneration(grant: ActivityGrant, ledger: {
   current(nodeId: string): string | null;
   registered(nodeId: string, generation: string): boolean;

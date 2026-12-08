@@ -654,12 +654,10 @@ export class SessionRegistry {
          FROM occupant_tenures t WHERE t.node_id = ? ORDER BY t.generation_ordinal DESC LIMIT 1`,
       ).get(nodeId) as typeof row;
     } catch (e) {
-      // Only a schema KNOWN to lack the mark (pre-209) reads the newest tenure as before. A read failure on a
-      // schema that has it is unknown, never the previous generation. (A db without the ledger still throws, as before.)
-      if (!this.sessionMarkColumnKnownAbsent()) {
-        this.db.prepare("SELECT 1 FROM occupant_tenures LIMIT 1").get(); // no ledger: rethrows as before
-        return null;
-      }
+      // Only a schema KNOWN to lack the mark (pre-209) reads the newest tenure as before. On a schema that has it, a
+      // failed read is an error, as it was before the mark: never the previous generation, and never null, which
+      // callers read as "no tenure" or "unknown". Callers keep their resolver-error answer.
+      if (!this.sessionMarkColumnKnownAbsent()) throw e;
       row = this.db
         .prepare("SELECT * FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1")
         .get(nodeId) as typeof row;
@@ -1113,8 +1111,8 @@ export class SessionRegistry {
     const row = this.db.prepare("SELECT launch_fence, launch_fence_generation FROM seat_hook_bridge WHERE node_id = ?")
       .get(nodeId) as { launch_fence: string | null; launch_fence_generation: string | null } | undefined;
     if (row?.launch_fence !== "pending" && row?.launch_fence !== "required") return null;
-    // Only a KNOWN different generation retires the fence. An unknown one (null: a failed mint, or a mark that can't be
-    // read) keeps it, so a delayed report from the earlier process of the same occupant still meets the process check.
+    // Only a KNOWN different generation retires the fence. An unknown one (null: a failed mint) keeps it, so a delayed
+    // report from the earlier process of the same occupant still meets the process check.
     const current = this.currentOccupantTenure(nodeId)?.generationUuid ?? null;
     if (current !== null && current !== row.launch_fence_generation) return null;
     const latest = this.db.prepare("SELECT resume_launch_process FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")

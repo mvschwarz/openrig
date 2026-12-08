@@ -127,7 +127,7 @@ async function waiter(c: Context, pendingEvent?: "arm" | "prompt"): Promise<{ br
           return c.json({ ok: false, code: "hook_bridge_generation_pending", retryAfterMs: 1000,
             error: "This waiter's launch hasn't registered its occupant yet." }, 409);
         }
-        // A registered generation against an UNKNOWN current one (null: a failed mint, or a mark that can't be read) is
+        // A registered generation against an UNKNOWN current one (null: a failed mint; a failed read throws) is
         // not a replacement: answer as an unreadable generation does, and the waiter keeps polling. Only a known different
         // generation stops it.
         if (current === null) {
