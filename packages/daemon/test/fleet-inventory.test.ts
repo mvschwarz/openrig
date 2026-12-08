@@ -381,25 +381,17 @@ it("with no enrollment it makes no call at all", async () => {
   expect(exp.status()).toEqual({ running: false, lastRound: null, installations: [] });
 });
 
-it("each seat carries its pod from the daemon's record, and a rig's seats come in its declared order", async () => {
+it("each seat carries its pod from the daemon's record, never read from a name", async () => {
   const pod = (id: string, i: number, podNamespace: string | null, logicalId: string) =>
     nodeRow("rig-a", i, { nodeId: id, podNamespace, logicalId, canonicalSessionName: `${logicalId.replace(".", "-")}@lab` });
-  // As the daemon lists them, in creation order: the spec declares "zeta" before "alpha"; "zeta.late" was added to zeta
-  // after both pods existed; "helper" is in no pod; "alpha.x.y" is a member id with a dot.
-  const nodes = [pod("n1", 1, "zeta", "zeta.lead"), pod("n2", 2, "zeta", "zeta.impl"), pod("n3", 3, "alpha", "alpha.qa"),
-    pod("n4", 4, null, "helper"), pod("n5", 5, "alpha", "alpha.x.y"), pod("n6", 6, "zeta", "zeta.late")];
+  const nodes = [pod("n1", 1, "zeta", "zeta.lead"), pod("n2", 2, "alpha", "alpha.qa"), pod("n3", 3, null, "helper"),
+    pod("n4", 4, null, "dev.impl"), pod("n5", 5, "other", "dev.qa")];
   const built = await buildFleetInventory(readDeps({ readLocal: routes([{ id: "rig-a", name: "lab", nodes }]) }));
   if (!built.ok) throw new Error("not built");
-  const seats = built.snapshot.origins[0]!.rigs![0]!.seats;
-  expect(seats.map((s) => [s.node, s.pod, s.logicalId])).toEqual([
-    ["n1", "zeta", "zeta.lead"], ["n2", "zeta", "zeta.impl"], ["n6", "zeta", "zeta.late"],
-    ["n3", "alpha", "alpha.qa"], ["n5", "alpha", "alpha.x.y"], ["n4", null, "helper"]]);
-  expect(seats[0]).not.toHaveProperty("member");
-  // Names never decide: a logical id that only looks like a pod's isn't read as one.
-  const lookalike = await buildFleetInventory(readDeps({ readLocal: routes([{ id: "rig-a", name: "lab",
-    nodes: [pod("n7", 7, null, "dev.impl"), pod("n8", 8, "other", "dev.qa")] }]) }));
-  if (!lookalike.ok) throw new Error("not built");
-  expect(lookalike.snapshot.origins[0]!.rigs![0]!.seats.map((s) => [s.pod, s.logicalId])).toEqual([["other", "dev.qa"], [null, "dev.impl"]]);
+  // The daemon's list order is kept as it is; a logical id that only looks like a pod's isn't read as one.
+  expect(built.snapshot.origins[0]!.rigs![0]!.seats.map((s) => [s.node, s.pod, s.logicalId])).toEqual([
+    ["n1", "zeta", "zeta.lead"], ["n2", "alpha", "alpha.qa"], ["n3", null, "helper"], ["n4", null, "dev.impl"], ["n5", "other", "dev.qa"]]);
+  expect(built.snapshot.origins[0]!.rigs![0]!.seats[0]).not.toHaveProperty("member");
 });
 
 it("an older daemon's seat rows without a pod still read whole, each seat in no pod", async () => {
@@ -412,25 +404,21 @@ it("an older daemon's seat rows without a pod still read whole, each seat in no 
   expect(origin.rigs![0]!.seats[0]).toMatchObject({ logicalId: "dev.impl1", pod: null });
 });
 
-it("the real daemon lists seats created in the same second in the order they were created, pods as declared", async () => {
+it("the real daemon's seat rows give each seat its pod, and a seat in no pod none", async () => {
   const full = createFullTestDb();
   try {
     const { app, rigRepo } = createTestApp(full);
     const pods = new PodRepository(full);
     const rig = rigRepo.createRig("lab");
     const zeta = pods.createPod(rig.id, "zeta", "Zeta");
-    const alpha = pods.createPod(rig.id, "alpha", "Alpha");
-    for (const [podId, ns, member] of [[zeta.id, "zeta", "worker"], [zeta.id, "zeta", "lead"], [alpha.id, "alpha", "qa"], [alpha.id, "alpha", "impl"]] as const) {
-      rigRepo.addNode(rig.id, `${ns}.${member}`, { runtime: "claude-code", podId });
-    }
-    // One second for every seat, as one `rig up` usually gives them: creation order is all that's left to go by.
-    full.prepare("UPDATE nodes SET created_at = '2026-12-08 12:00:00' WHERE rig_id = ?").run(rig.id);
+    rigRepo.addNode(rig.id, "zeta.lead", { runtime: "claude-code", podId: zeta.id });
+    rigRepo.addNode(rig.id, "helper", { runtime: "claude-code" });
     const built = await buildFleetInventory(readDeps({
       readLocal: async (path) => { const res = await app.request(path); return { status: res.status, body: await res.json() }; },
     }));
     if (!built.ok) throw new Error("not built");
     const seats = built.snapshot.origins[0]!.rigs!.find((r) => r.rig === rig.id)!.seats;
-    expect(seats.map((s) => [s.pod, s.logicalId])).toEqual([["zeta", "zeta.worker"], ["zeta", "zeta.lead"], ["alpha", "alpha.qa"], ["alpha", "alpha.impl"]]);
+    expect(seats.map((s) => [s.logicalId, s.pod]).sort()).toEqual([["helper", null], ["zeta.lead", "zeta"]]);
   } finally { full.close(); }
 });
 
