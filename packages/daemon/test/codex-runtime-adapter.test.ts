@@ -3434,6 +3434,187 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     expect(codexCommandResumeToken(sent)).toBeUndefined();
   });
 
+  // #4247: a block the repository AGENTS.md already holds as its source reads reaches Codex from that file, so the fresh
+  // launch doesn't carry it a second time, as a resume carries only absent blocks. Where Codex might not read that copy,
+  // or the copy differs, the launch still carries it.
+  const cultureBlock = (body: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: culture.md -->\n${body}\n<!-- END OpenRig MANAGED BLOCK: culture.md -->\n`;
+  it.each([
+    ["holds the matching block", { "/project/AGENTS.md": `# Ours\n\n${cultureBlock("Team culture.")}` }, false],
+    ["is unrelated", { "/project/AGENTS.md": "# Ours\n" }, true],
+    ["holds an edited block", { "/project/AGENTS.md": cultureBlock("Team culture. PERSON EDIT") }, true],
+    ["holds the matching block, beside an AGENTS.override.md", { "/project/AGENTS.md": cultureBlock("Team culture."), "/project/AGENTS.override.md": "# Override\n" }, true],
+    ["holds the matching block, past Codex's 32 KiB with the repository root's AGENTS.md", { "/project/AGENTS.md": cultureBlock("Team culture."), "/.git": "", "/AGENTS.md": "x".repeat(32 * 1024) }, true],
+    ["holds the matching block, with project_doc_max_bytes configured", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: "project_doc_max_bytes = 16\n" }, true],
+    ["holds the matching block, with project_root_markers configured", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: "project_root_markers = [\".project-root\"]\n" }, true],
+    ["holds the matching block, with project_doc_fallback_filenames configured", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: "project_doc_fallback_filenames = [\"TEAM_GUIDE.md\"]\n" }, true],
+    ["holds the matching block, within Codex's 32 KiB with the repository root's AGENTS.md", { "/project/AGENTS.md": cultureBlock("Team culture."), "/.git": "", "/AGENTS.md": "# Root\n" }, false],
+    // Codex reads no project document in an untrusted project (0.164.0 agents_md.rs), and OpenRig keeps an inline or dotted
+    // projects entry as the person wrote it, so only a trust Codex is established to have lets the launch drop its copy.
+    ["holds the matching block, in a project the home config marks untrusted inline", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects = { "/project" = { trust_level = "untrusted" } }\n' }, true],
+    ["holds the matching block, in a project the home config marks untrusted with a dotted key", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects."/project".trust_level = "untrusted"\n' }, true],
+    ["holds the matching block, in a project whose inline entry names no trust level", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects = { "/project" = {} }\n' }, true],
+    ["holds the matching block, in a project the home config marks trusted inline", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: 'projects = { "/project" = { trust_level = "trusted" } }\n' }, false],
+    ["holds the matching block, in a project whose own table said untrusted (OpenRig trusts its seat's folder there)", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: '[projects."/project"]\ntrust_level = "untrusted"\n' }, false],
+  ])("a fresh launch whose AGENTS.md %s carries that block: %s", async (_case, files, carried) => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.", ...files }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const before = fs._store["/project/AGENTS.md"];
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect(fs._store["/project/AGENTS.md"]).toBe(before);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text?.includes("Team culture."), text).toBe(carried);
+  });
+
+  // On WSL, Codex lowers a mounted-drive folder (/mnt/<letter>/...) to lower case before its trust lookup (0.164.0 path-utils
+  // normalize_for_wsl), and elsewhere it doesn't. A launch drops its copy only when both lookups land on a trusted entry.
+  it.each([
+    ["a lowercase untrusted entry beside the folder's own trusted one", 'projects = { "/mnt/c/project" = { trust_level = "untrusted" }, "/mnt/c/Project" = { trust_level = "trusted" } }\n', true],
+    ["a lowercase trusted entry beside the folder's own untrusted one", 'projects = { "/mnt/c/project" = { trust_level = "trusted" }, "/mnt/c/Project" = { trust_level = "untrusted" } }\n', true],
+    ["only the folder's own trusted entry", 'projects = { "/mnt/c/Project" = { trust_level = "trusted" } }\n', false],
+  ])("a fresh launch in the WSL drive folder /mnt/c/Project whose AGENTS.md holds the matching block, with %s, carries that block: %s", async (_case, config, carried) => {
+    const cwd = "/mnt/c/Project";
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      [`${cwd}/AGENTS.md`]: cultureBlock("Team culture."), [`${HOME}/config.toml`]: config }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(cwd), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(` -C '${cwd}'`))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text?.includes("Team culture."), text).toBe(carried);
+  });
+
+  // Codex decides whether a project is trusted before it reads the project's own .codex/config.toml layers (0.164.0 config
+  // loader), so a trusted entry found only there is no evidence: with the bootstrap trust write failed and the repository marked
+  // untrusted in the user config, Codex falls back to that repository, skips AGENTS.md, and the launch must carry the block.
+  it("a fresh launch whose only trust for its folder is in the folder's own .codex/config.toml carries the block", async () => {
+    const cwd = "/repo/sub";
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      [`${cwd}/AGENTS.md`]: cultureBlock("Team culture."),
+      [`${HOME}/config.toml`]: 'projects = { "/repo" = { trust_level = "untrusted" } }\n',
+      [`${cwd}/.codex/config.toml`]: `projects = { "${cwd}" = { trust_level = "trusted" } }\n` }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    // The attempt to add the folder's trust to the user config fails (other writes there go through).
+    const write = fs.writeFile;
+    fs.writeFile = (path: string, content: string) => {
+      if (path === `${HOME}/config.toml` && content.includes(cwd)) throw new Error("EACCES: permission denied");
+      write(path, content);
+    };
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(cwd), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    expect(fs._store[`${HOME}/config.toml`]).not.toContain(cwd);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(` -C '${cwd}'`))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
+  // The converse: the user config trusts the folder, so Codex enables the project's own layers, and an untrusted entry there
+  // overrides the user config's (0.164.0 config loader; the effective config's project entry decides). Codex then skips AGENTS.md,
+  // so the launch must carry the block: a project layer can't establish trust, but its untrusted entry still counts.
+  it("a fresh launch whose folder the user config trusts but its own .codex/config.toml marks untrusted carries the block", async () => {
+    const cwd = "/repo/sub";
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      [`${cwd}/AGENTS.md`]: cultureBlock("Team culture."),
+      [`${HOME}/config.toml`]: `[projects."/repo"]\ntrust_level = "trusted"\n\n[projects."${cwd}"]\ntrust_level = "trusted"\n`,
+      [`${cwd}/.codex/config.toml`]: `projects = { "${cwd}" = { trust_level = "untrusted" } }\n` }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(cwd), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(` -C '${cwd}'`))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
+  // #4247: a launch wrapper runs after OpenRig's environment and can select another Codex home, whose config OpenRig doesn't
+  // read, so a launch through one carries the block even when AGENTS.md holds it as its source reads.
+  it("a fresh launch through a launch wrapper carries a block the seat's AGENTS.md holds", async () => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      "/project/AGENTS.md": `# Ours\n\n${cultureBlock("Team culture.")}` }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const seatLaunchEnvironment = { command: vi.fn(async (_session: string, cmd: string, target: { launchWrapper?: readonly string[] }) =>
+      `${(target.launchWrapper ?? []).map((a) => `'${a}'`).join(" ")} ${cmd}`) } as never;
+    const adapter = new CodexRuntimeAdapter({
+      tmux, fsOps: fs, codexHome: HOME, listProcesses: () => [], sleep: async () => {}, seatLaunchEnvironment,
+      resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.164.0" }),
+    });
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true,
+      launchWrapper: ["/usr/bin/env", "CODEX_HOME=/other-home"] } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    expect(sent).toContain("'/usr/bin/env' 'CODEX_HOME=/other-home' ");
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
+  // A padded profile name is selected trimmed at launch (prepareLaunch), so its config layer is read under that same name: the
+  // profile's project_doc_max_bytes keeps the block with the launch.
+  it("a padded profile's config layer is read as the launch selects it, so its document setting keeps the block with the launch", async () => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      "/project/AGENTS.md": `# Ours\n\n${cultureBlock("Team culture.")}`, [`${HOME}/limited.config.toml`]: "project_doc_max_bytes = 16\n" }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({
+      tmux, fsOps: fs, codexHome: HOME, listProcesses: () => [], sleep: async () => {},
+      resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.164.0" }),
+      verifyProfilePreflight: async (profile) => ({ ok: true, profile }),
+    });
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true, codexConfigProfile: " limited " } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
+  // #4247: whether a block still goes with the launch is decided once the startup's refreshes are done. Here culture.md is
+  // processed first, and a later #2456 refresh of team.md can grow the file past Codex's 32 KiB.
+  const managedBlock = (id: string, body: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: ${id} -->\n${body}\n<!-- END OpenRig MANAGED BLOCK: ${id} -->\n`;
+  const bigTeam = "y".repeat(33 * 1024);
+  it.each([
+    ["team.md before culture.md, team.md refreshed past 32 KiB", true, true, managedBlock("team.md", "Old team.") + managedBlock("culture.md", "Team culture."), bigTeam],
+    ["culture.md before team.md, team.md refreshed past 32 KiB", false, true, managedBlock("culture.md", "Team culture.") + managedBlock("team.md", "Old team."), bigTeam],
+    ["team.md before culture.md, team.md refreshed and still small", false, false, managedBlock("team.md", "Old team.") + managedBlock("culture.md", "Team culture."), "New team."],
+  ])("a fresh launch whose AGENTS.md holds %s: culture.md carried %s, team.md carried %s", async (_case, cultureCarried, teamCarried, agents, team) => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/team.md": team, "/spec/SOP.md": "How work flows here.", "/project/AGENTS.md": agents }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({
+      tmux, fsOps: fs, codexHome: HOME, listProcesses: () => [], sleep: async () => {},
+      resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.164.0" }),
+      managedBlockRecords: { get: () => undefined, set: () => {} },
+    });
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md"), guidance("team.md", "/spec/team.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect(fs._store["/project/AGENTS.md"]).toContain(team);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text?.includes("Team culture."), text).toBe(cultureCarried);
+    expect(text?.includes(team), "team.md").toBe(teamCarried);
+  });
+
   it("a resume with the choice carries the guidance as developer instructions and leaves the person's tracked AGENTS.md as it is", async () => {
     const own = "# Our repository\n\nRun the tests with make test.\n";
     const fs = mockFs({ "/spec/SOP.md": "How work flows here.", "/project/AGENTS.md": own }) as CodexAdapterFsOps & { _store: Record<string, string> };
