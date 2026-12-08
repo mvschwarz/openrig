@@ -3417,8 +3417,9 @@ describe("#514 unclaimed sweep and a row posted to a registered shared channel",
   });
   afterEach(() => { db.close(); });
 
-  const notice = () => repo.create({ sourceSession: "asker@r", destinationSession: CHANNEL, body: "Build is green",
-    summary: "Build status" } as never);
+  const notice = (extra: Record<string, unknown> = {}) => repo.create({ sourceSession: "asker@r", destinationSession: CHANNEL,
+    body: "Build is green", summary: "Build status", ...extra } as never);
+  const CHANNEL_POSTED = "none (posted to the shared channel; a channel notice requires no claim or decision)";
   const currentKey = (id: string) => `${id}:${repo.transitionLog.latestOwnerNotificationForQitem(id)!.transitionId}`;
   const receipt = (id: string, kind: "posted" | "transport-failed", key = currentKey(id)) => repo.update({
     qitemId: id, actorSession: "daemon@kernel",
@@ -3440,10 +3441,14 @@ describe("#514 unclaimed sweep and a row posted to a registered shared channel",
       && (i.tags ?? []).some((t) => t.endsWith(`:${qitemId}`)));
   }
 
-  it.each([["with people registered", true], ["with nobody registered yet", false]] as const)(
-    "a row %s whose current notice has a POSTED receipt gets no finding and stays pending", async (_label, withPeople) => {
+  it.each([
+    ["with people registered, no human intent", true, {}],
+    ["with nobody registered yet, no human intent", false, {}],
+    ["with people registered, asked as a decision", true, { humanIntent: "decision" }],
+  ] as const)(
+    "a row %s whose current notice has a POSTED receipt gets no finding, stays pending, and waits on no decision", async (_label, withPeople, extra) => {
       if (!withPeople) people = [];
-      const row = await notice();
+      const row = await notice(extra);
       expect(repo.transitionLog.latestOwnerNotificationForQitem(row.qitemId)?.ownerNotificationKind).toBe("human-update");
       receipt(row.qitemId, "posted");
       age(row.qitemId);
@@ -3451,7 +3456,22 @@ describe("#514 unclaimed sweep and a row posted to a registered shared channel",
       await sweep();
       expect(await findingsFor(row.qitemId)).toEqual([]);
       expect(repo.getById(row.qitemId)).toMatchObject({ state: "pending", destinationSession: CHANNEL });
+      // The waiting view, alone and as listed, says a channel notice was posted and nothing is owed: a channel never decides.
+      expect(repo.waitingView(row.qitemId)?.nextBackstop).toMatchObject({ mechanism: CHANNEL_POSTED, dueAt: null });
+      expect(repo.list({ limit: 500 }).find((i) => i.qitemId === row.qitemId)?.waiting?.nextBackstop.mechanism).toBe(CHANNEL_POSTED);
     });
+
+  it("contrast: a registered person's posted decision request still waits on their decision", async () => {
+    const row = await repo.create({ sourceSession: "asker@r", destinationSession: OWNER.address, body: "Ship it?",
+      summary: "Ship decision", humanIntent: "decision", humanAlert: true } as never);
+    expect(repo.transitionLog.latestOwnerNotificationForQitem(row.qitemId)?.ownerNotificationKind).toBe("human-required");
+    receipt(row.qitemId, "posted");
+    age(row.qitemId);
+    expect(repo.humanNotificationPostedThisEpisode(row.qitemId)).toBe(true);
+    const awaiting = "none (posted to the human; awaiting their decision)";
+    expect(repo.waitingView(row.qitemId)?.nextBackstop.mechanism).toBe(awaiting);
+    expect(repo.list({ limit: 500 }).find((i) => i.qitemId === row.qitemId)?.waiting?.nextBackstop.mechanism).toBe(awaiting);
+  });
 
   it("a row whose post FAILED keeps a finding", async () => {
     const row = await notice();

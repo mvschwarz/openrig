@@ -9017,6 +9017,8 @@ export class QueueRepository {
           : this.db.prepare(`SELECT state, ${this.hasHumanIntentColumn ? "human_intent" : "NULL AS human_intent"}, destination_session, last_nudge_result FROM queue_items WHERE qitem_id = ?`).get(qitemId) as { state: QueueItem["state"]; human_intent: QueueItem["humanIntent"]; destination_session: string; last_nudge_result: string | null } | undefined
         : undefined;
       const humanUpdate = !!row && this.isRegisteredHumanUpdate({ state: row.state, humanIntent: row.human_intent, destinationSession: row.destination_session });
+      // A posted notice to a registered shared channel, whatever its intent: a channel never claims or decides (0.7.3).
+      const channelNotice = posted && !!row && row.destination_session.endsWith("@external") && this.isSharedChannel(row.destination_session);
       const noticeOutcome = !posted && !onSteering ? (listed ? listed.ledger?.outcome : this.deliveryOutcomeFor(qitemId)?.outcome) : undefined;
       const localOnly = !!row && !posted && !humanUpdate && noticeOutcome !== "never-posted" && noticeOutcome !== "transport-failed"
         && this.isLocalHumanDecisionWithoutGateway({ state: row.state, humanIntent: row.human_intent, destinationSession: row.destination_session, lastNudgeResult: row.last_nudge_result });
@@ -9027,6 +9029,8 @@ export class QueueRepository {
           ? "none (on Steering and in the Feed for a person with no connector binding; awaiting their decision)"
           : onSteering
           ? "none (on Steering for the human, with no Slack alert; awaiting their decision)"
+          : channelNotice
+          ? `none (${episodeDelivery === "accepted" ? "accepted by the bridge" : "posted to the shared channel"}; a channel notice requires no claim or decision)`
           : humanUpdate
             ? posted
               ? `none (${deliveryPhrase}; informational correspondence requires no claim)`
