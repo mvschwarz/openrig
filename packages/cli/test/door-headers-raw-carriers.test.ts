@@ -11,10 +11,13 @@ import { DaemonClient } from "../src/client.js";
 import { waitForKernelReady, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { chatroomCommand } from "../src/commands/chatroom.js";
 import { streamCommand, type StreamDeps } from "../src/commands/stream.js";
+import { startCommand } from "../src/commands/start.js";
 
 let server: http.Server;
 let base = "";
 let redirect = false;
+// The kernel's state for each status poll, by the pass it carried; unset answers ready.
+let onKernelPoll: ((pass: string | undefined) => string) | undefined;
 const seen: Array<{ path: string; pass: string | undefined }> = [];
 
 beforeAll(async () => {
@@ -24,7 +27,10 @@ beforeAll(async () => {
     if (url === "/api/rigs/summary") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify([{ id: "rig-1", name: "my-rig", nodeCount: 1 }])); return; }
     const watched = url.startsWith("/api/kernel/status") || url.startsWith("/api/stream/sse") || url.includes("/chat/watch");
     if (watched && redirect) { res.writeHead(302, { location: "https://login.example/" }); res.end(); return; }
-    if (url.startsWith("/api/kernel/status")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ kernel_state: "ready", variant: "v" })); return; }
+    if (url.startsWith("/api/kernel/status")) {
+      const state = onKernelPoll ? onKernelPoll(req.headers["openrig-door-pass"] as string | undefined) : "ready";
+      res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ kernel_state: state, variant: "v" })); return;
+    }
     if (url.startsWith("/api/stream/sse")) {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.end(`data: ${JSON.stringify({ streamItemId: "s-1", tsEmitted: "2026-12-07T00:00:00.000Z", sourceSession: "a@r", body: "hi" })}\n\n`);
@@ -49,7 +55,7 @@ beforeEach(() => {
   vi.stubEnv("OPENRIG_HOME", path.join(root, "home")); fs.mkdirSync(path.join(root, "home"));
   vi.stubEnv("OPENRIG_TRANSPORT_LOCAL_USER_GUARD", "false");
   vi.stubEnv("OPENRIG_URL", base);
-  seen.length = 0; redirect = false;
+  seen.length = 0; redirect = false; onKernelPoll = undefined;
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); fs.rmSync(root, { recursive: true, force: true }); process.exitCode = undefined; });
 
@@ -107,5 +113,41 @@ describe("the requests outside DaemonClient carry OPENRIG_URL's door headers", (
     expect(kernel).toMatchObject({ ok: false });
     expect(kernel.entrance).toMatch(/OPENRIG_HEADERS_FILE/);
     expect(passOn("/api/kernel/status")).toEqual([]);
+  });
+
+  // The kernel wait reads the file for every poll, as DaemonClient does for every request: a pass renewed during the wait is the one
+  // the next poll sends, and a file that stops being readable between polls ends the wait with its reason.
+  it("a pass renewed during the kernel wait is sent on the next poll", async () => {
+    door();
+    const file = path.join(root, "door.headers");
+    onKernelPoll = (pass) => {
+      if (pass === "p1") { fs.writeFileSync(file, "Openrig-Door-Pass: p2\n", { mode: 0o600 }); return "starting"; }
+      return pass === "p2" ? "ready" : "starting";
+    };
+    expect(await waitForKernelReady(base, 3_000, 20)).toMatchObject({ ok: true, kernelState: "ready" });
+    expect(passOn("/api/kernel/status")).toEqual(["p1", "p2"]);
+  });
+
+  it("a headers file that becomes unreadable between polls ends the kernel wait with its reason", async () => {
+    door();
+    const file = path.join(root, "door.headers");
+    onKernelPoll = () => { fs.rmSync(file, { force: true }); return "starting"; };
+    const started = Date.now();
+    const kernel = await waitForKernelReady(base, 3_000, 20);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(kernel).toMatchObject({ ok: false });
+    expect(kernel.entrance).toMatch(/OPENRIG_HEADERS_FILE/);
+    expect(passOn("/api/kernel/status")).toEqual(["p1"]);
+  });
+
+  // rig start waits on the kernel through OPENRIG_URL (its #4637 thread), so a door's redirect there names the entrance, not a deadline.
+  it("rig start through a door that redirects names the entrance and how to renew the pass, not a kernel deadline", async () => {
+    door(); redirect = true;
+    const out = (await run(startCommand(deps()), ["start", "--all"])).join("\n");
+    expect(out).toContain("couldn't read the kernel's state through OPENRIG_URL's entrance: kernel status redirected (HTTP 302)");
+    expect(out).toContain("Fix: renew the pass in OPENRIG_HEADERS_FILE (or make the file readable)");
+    expect(out).not.toContain("Kernel did not report ready before the deadline");
+    expect(passOn("/api/kernel/status")).toEqual(["p1"]);
+    expect(process.exitCode).toBe(1);
   });
 });

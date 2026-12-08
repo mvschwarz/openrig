@@ -77,6 +77,9 @@ describe("readHostHeaders: the headers file's grammar", () => {
     expect(redirectWithHeaders({ A: "1" }, undefined)).toBe("manual");
     expect(redirectWithHeaders({ A: "1" }, "follow")).toBe("manual");
     expect(redirectWithHeaders({ A: "1" }, "error")).toBe("error");
+    // A configured file that was read keeps a redirect unfollowed even when nothing from it is sent (a reverse host's file with no pass).
+    expect(redirectWithHeaders({}, undefined, true)).toBe("manual");
+    expect(redirectWithHeaders({}, "error", true)).toBe("error");
   });
 });
 
@@ -114,6 +117,35 @@ describe("the daemon's requests to a host send its headers there, and follow no 
     await remoteJsonRequest(plain, "/api/ps", { method: "GET", timeoutMs: 1000, env: ENV, fetchImpl: fetchStub(200, calls) });
     expect(Object.keys(sentHeaders(calls[0]!))).toEqual(["Authorization"]);
     expect(calls[0]!.init.redirect).toBeUndefined();
+  });
+
+  // A reverse host's file is read for each request; with no door pass in it the filter leaves nothing to send, and a door's 302 to its
+  // login page must still come back unfollowed, never followed into a 200 (A9QPS).
+  it("a reverse host's file with no pass still follows no redirect; with the pass, and with no file, as before", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const reverse: HttpHostEntry = { ...HOST, id: "mini", headers_carried: ["Openrig-Door-Pass"] };
+      const noPass: Captured[] = [];
+      const res = await remoteJsonRequest(reverse, "/api/ps", { method: "GET", timeoutMs: 1000, env: ENV, readFile: files(`X-Other: ${CANARY}\n`),
+        fetchImpl: fetchStub(302, noPass, "https://login.example/") });
+      expect(noPass[0]!.init.redirect).toBe("manual");
+      expect(Object.keys(sentHeaders(noPass[0]!))).toEqual(["Authorization"]);
+      expect(res).toMatchObject({ ok: false, kind: "http", status: 302 });
+      const raw: Captured[] = [];
+      await remoteRawRequest(reverse, "/api/transcripts/s/tail", { timeoutMs: 1000, env: ENV, readFile: files(`X-Other: ${CANARY}\n`),
+        fetchImpl: fetchStub(302, raw, "https://login.example/") });
+      expect(raw[0]!.init.redirect).toBe("manual");
+      const withPass: Captured[] = [];
+      await remoteJsonRequest(reverse, "/api/ps", { method: "GET", timeoutMs: 1000, env: ENV, readFile: files(`Openrig-Door-Pass: p1\nX-Other: ${CANARY}\n`),
+        fetchImpl: fetchStub(200, withPass) });
+      expect(sentHeaders(withPass[0]!)).toMatchObject({ "Openrig-Door-Pass": "p1" });
+      expect(sentHeaders(withPass[0]!)).not.toHaveProperty("X-Other");
+      expect(withPass[0]!.init.redirect).toBe("manual");
+      const { headers_file: _none, ...plain } = reverse;
+      const none: Captured[] = [];
+      await remoteJsonRequest(plain, "/api/ps", { method: "GET", timeoutMs: 1000, env: ENV, fetchImpl: fetchStub(200, none) });
+      expect(none[0]!.init.redirect).toBeUndefined();
+    } finally { warn.mockRestore(); }
   });
 
   it("a raw read carries the headers, and passes a redirect through as the origin answered, unfollowed", async () => {
