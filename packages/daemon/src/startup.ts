@@ -186,7 +186,7 @@ import { WorkflowRuntime } from "./domain/workflow-runtime.js";
 import { resolveWorkflowHumanDestination } from "./domain/workflow-human-destination.js";
 import { makeWorkflowKeepalivePolicy } from "./domain/policies/workflow-keepalive.js";
 import { makeIdleGateQitemPolicy } from "./domain/policies/idle-gate-qitem.js";
-import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml } from "./domain/policies/parked-owner-consumer.js";
+import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml, rigFromAnchor } from "./domain/policies/parked-owner-consumer.js";
 import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
 import { SeatPoolSlotsRepository } from "./domain/seat-pool-slots.js";
 import { escalateUnclaimedReminder } from "./domain/parked-owner-escalation.js";
@@ -3189,8 +3189,27 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         }
         ensure(parkedOwnerJob(rigName));
       };
+      const watchedNames = new Set([...rigRepo.listUnarchivedRigNames(), ...runningSeatNames()]);
+      // Older daemons left supervisor jobs armed when a rig went away. Retire only active, daemon-owned anchors
+      // outside the same watched set used for startup arming. Keep their history so normal arming can revive them.
+      try {
+        for (const job of watchdogJobsRepoInstance.listActive()) {
+          if (job.policy !== PARKED_OWNER_POLICY_NAME || job.registeredBySession !== "daemon@kernel" ||
+              job.targetGeneration !== null) continue;
+          const name = rigFromAnchor(job.targetSession);
+          if (!name || makeRigAnchor(name) !== job.targetSession || watchedNames.has(name)) continue;
+          try {
+            const reason = rigRepo.findRigsByName(name).length ? "rig archived" : "rig deleted";
+            watchdogJobsRepoInstance.markTerminal(job.jobId, reason);
+          } catch (error) {
+            warn(`[watchdog] could not retire stale parked-owner job ${job.jobId}: ${String(error)}`);
+          }
+        }
+      } catch (error) {
+        warn(`[watchdog] could not read active jobs for parked-owner cleanup: ${String(error)}`);
+      }
       // #3437: one rig's bad watchdog rows warn and never stop the daemon from starting.
-      for (const name of [...new Set([...rigRepo.listUnarchivedRigNames(), ...runningSeatNames()])].sort()) {
+      for (const name of [...watchedNames].sort()) {
         arm(name, (job) => watchdogJobsRepoInstance.ensureAutoRegistrationAtStartup(job, warn));
       }
       // R2 repair — born-armed (advisor-ruled): a rig created after startup gets
