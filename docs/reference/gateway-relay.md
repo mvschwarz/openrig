@@ -136,6 +136,24 @@ Both endpoints require a direct loopback TCP peer (`127.0.0.1/8` or `::1`), reje
 - **`GET /api/gateway/relay/outbox?limit=<1..200>`** (default `50`): Returns `{ "ok": true, "connectorRef": "<ref>", "deliveries": [ <RelayOutboundEnvelope>, ... ] }` with complete pending envelopes from `DispatchBuffer` belonging to the authenticated `connectorRef` in FIFO buffer order. Strictly read-only (no leases or read receipts).
 - **`POST /api/gateway/relay/outbox/ack`**: Closed JSON object `{ "deliveryId": "<decisionId>" }` accepting any non-empty string `deliveryId` the outbox can list, within the 64 KiB request-body size bound (`413 payload_too_large`); unknown fields or an empty or non-string `deliveryId` return `400 invalid_envelope`. Finishes any remaining `relay-owner-notification-accepted` transition receipts, marks `slack-outbound-seen.jsonl` and `relay-delivered-decisions.jsonl`, releases the in-memory outbound poll guard, and drains `deliveryId` from `DispatchBuffer`. Returns `200 { "ok": true, "deliveryId": "<id>", "connectorRef": "<ref>", "alreadyAccepted": false }` (`"alreadyAccepted": true` on duplicate ack for the same `connectorRef`, or `404 unknown_delivery` if unknown or owned by another connector; duplicate and unknown acks are answered from `relay-delivered-decisions.jsonl` and `relay-attempted-decisions.jsonl`, and the transition receipt scan runs only when those disagree). On any `503` partial failure, a retry with the same `deliveryId` finishes the remaining receipt and drain steps.
 
+### Delivery states and `rig queue create --verify`
+
+A notice to a person carries one delivery state on its row (`deliveryOutcome` in `rig queue show --json`). The states are the same whatever the connector:
+
+| State | Meaning | `--verify` |
+| --- | --- | --- |
+| `posted` | Slack confirmed the post. It does not say the person read it. | final success |
+| `accepted` | A relay bridge took custody (a push `2xx` or a pull ack). For a bridge that acks only after its own delivery step, this means it delivered. It does not say the person read it. | final success, at once |
+| `transport-failed` | A push delivery failed (relay or Slack). | final failure, with the detail |
+| `never-posted` | No receipt arrived in the grace window (120 seconds; 24 hours for a notice the pull outbox still lists). | final failure |
+| no state yet | Nothing has been received. | waits, then `still-pending` (30 seconds by default) |
+
+`--verify` reports `accepted` as it does `posted`: it returns when the row shows it, instead of waiting out the 30 seconds for a Slack receipt that a relay never produces. `still-pending` after the wait is not a failure: a pull bridge that has not acked yet leaves the row without a state. The `delivery` object keeps its shape; `outcome` is `accepted` with `connectorAccepted: true`.
+
+A pull bridge should ack only after its own publish succeeded. A publish that failed is not acked: the envelope stays in the outbox, and the row reads no state until it is acked or the 24 hours pass.
+
+A bridge finds the seat a notice came from without any extra wire field: the envelope's `qitemId` (v0.7.28 and later) names the row, and `GET /api/queue/<qitemId>` returns its `sourceSession`.
+
 ### Inbound Envelope (`POST /api/gateway/relay/inbound`)
 
 ```json

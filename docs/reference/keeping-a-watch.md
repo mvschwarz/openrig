@@ -106,7 +106,7 @@ rig queue create --destination <entityId>@external --human-intent update \
 
 - Always pass `--evidence-ref`; the watch task's ID is a durable pointer the person can open.
 - Later messages about the same watch can thread with `--reply-to <earlier message's id>`.
-- **`posted` means the connector posted it, not that they read it.** Don't say they saw it.
+- **`posted` (Slack) or `accepted` (a relay bridge took custody) means the connector has it, not that they read it.** Both end `--verify` at once. Don't say they saw it.
 - **If delivery fails or is indeterminate,** inspect that task before anything else. Never resend blindly.
 
 ## If the timer cannot reach its recipient
