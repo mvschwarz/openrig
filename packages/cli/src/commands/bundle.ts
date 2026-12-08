@@ -9,7 +9,7 @@ import { realDeps } from "./daemon.js";
 import { isGitHubBundleLink, importGitHubBundle, bundleIdentityLines, printBundleLinkError, rigSpecName, writeBundleBuildReceipt } from "../lib/bundle-source.js";
 import { checkBundleFolder } from "../lib/bundle-check.js";
 import type { StatusDeps } from "./status.js";
-import { showBundleBehaviourBeforeAction } from "../bundle-behaviour.js";
+import { plain, showBundleBehaviourBeforeAction } from "../bundle-behaviour.js";
 import { readDeclaredConfigurations, authoredMapping, resolveConfiguration, listConfigurations, checkDeclaredConfigurations, stageConfiguration, ConfigurationError, type ChosenConfiguration } from "../lib/bundle-configuration.js";
 
 /**
@@ -456,17 +456,30 @@ export function startupAttentionSummary(data: Record<string, unknown>): string[]
   return lines;
 }
 
+/** JSON quoting keeps separators and C0 controls unambiguous; escape DEL and the C1 range too. */
+function quoteBundleFileName(file: string): string {
+  return JSON.stringify(file).replace(/[\x7f-\x9f]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 /** One line per routed kind: what landed, and each declared entry that did not. */
 export function bundleRoutingSummary(data: Record<string, unknown>): string[] {
   const lines: string[] = [];
   for (const [key, label] of ROUTING_LABELS) {
-    const routing = data[key] as { routedCount?: number; records?: Array<{ declaredPath?: string; id?: string; status?: string; detail?: string }> } | undefined;
+    const routing = data[key] as { routedCount?: number; records?: Array<{ declaredPath?: string; id?: string; status?: string; detail?: string; changedFiles?: string[] }> } | undefined;
     if (!routing || typeof routing.routedCount !== "number") continue;
     const rejected = (routing.records ?? []).filter((r) => r.status !== "routed");
-    const detail = rejected.length > 0 ? `; not routed: ${rejected.map((r) => `${r.declaredPath ?? r.id ?? "?"} (${r.status ?? "?"})`).join(", ")}` : "";
+    const detail = rejected.length > 0 ? `; not routed: ${rejected.map((r) => `${plain(r.declaredPath ?? r.id ?? "?")} (${plain(r.status ?? "?")})`).join(", ")}` : "";
     lines.push(`${label}: ${routing.routedCount} routed${detail}`);
     // Each entry's own explanation, which can carry the command that resolves it
-    for (const r of rejected) if (r.detail) lines.push(`  ${r.declaredPath ?? r.id ?? "?"}: ${r.detail}`);
+    for (const r of rejected) if (r.detail) lines.push(`  ${plain(r.declaredPath ?? r.id ?? "?")}: ${plain(r.detail)}`);
+    // The files a routed entry's copy wrote, including one rewritten with identical bytes, so an install
+    // that touched an installed plugin or skill says which files moved.
+    for (const r of routing.records ?? []) {
+      if (r.status === "routed" && r.changedFiles && r.changedFiles.length > 0) {
+        const writtenFiles = r.changedFiles.map(quoteBundleFileName).join(", ");
+        lines.push(`  ${plain(r.declaredPath ?? r.id ?? "?")}: wrote ${writtenFiles}`);
+      }
+    }
   }
   const project = data["projectRegistration"] as { status?: string; projectId?: string; projectRoot?: string; rigName?: string; catalogPath?: string; projectFolderKept?: boolean } | undefined;
   if (project && project.status !== "conflict") {

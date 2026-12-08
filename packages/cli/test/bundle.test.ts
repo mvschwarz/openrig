@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import http from "node:http";
 import nodePath from "node:path";
 import { Command } from "commander";
-import { bundleCommand } from "../src/commands/bundle.js";
+import { bundleCommand, bundleRoutingSummary } from "../src/commands/bundle.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
@@ -393,6 +393,75 @@ describe("Bundle CLI", () => {
     expect(logs).toContain("Warning: Bundle skills routing failed: boom");
     expect(logs).toContain("Warning: Startup submission unverified in worker@fixture");
     expect(logs).toContain("Project: openrig (registered) at /ws/projects/openrig; rig openrig-dev is associated with it in /ws/workspace.yaml");
+  });
+
+  it("names the plugin and skill files an install changed", () => {
+    const lines = bundleRoutingSummary({
+      pluginsRouting: {
+        routedCount: 1,
+        rejectedCount: 0,
+        records: [{ id: "or1", status: "routed", changedFiles: ["core.js", "hooks/on.js"] }],
+      },
+      skillsRouting: {
+        routedCount: 0,
+        rejectedCount: 1,
+        records: [{ declaredPath: "packages/or1/SKILL.md", status: "already_installed" }],
+      },
+    });
+    expect(lines).toContain("Plugins: 1 routed");
+    expect(lines).toContain('  or1: wrote "core.js", "hooks/on.js"');
+    expect(lines).toContain("Skills: 0 routed; not routed: packages/or1/SKILL.md (already_installed)");
+  });
+
+  it("quotes written file names so separators cannot look like paths", () => {
+    const lines = bundleRoutingSummary({
+      pluginsRouting: {
+        routedCount: 1,
+        rejectedCount: 0,
+        records: [{ id: "or1", status: "routed", changedFiles: ["a, b", "line\nbreak"] }],
+      },
+    });
+
+    expect(lines).toContain('  or1: wrote "a, b", "line\\nbreak"');
+    expect(lines).toHaveLength(2);
+  });
+
+  it("escapes DEL and C1 control characters in written file names", () => {
+    const lines = bundleRoutingSummary({
+      pluginsRouting: {
+        routedCount: 1,
+        rejectedCount: 0,
+        records: [{ id: "or1", status: "routed", changedFiles: ["safe", "c1\u009bname", "del\u007fname"] }],
+      },
+    });
+
+    expect(lines).toContain('  or1: wrote "safe", "c1\\u009bname", "del\\u007fname"');
+    expect(lines.every((line) => !/[\x7f-\x9f]/.test(line))).toBe(true);
+  });
+
+  it("sanitizes bundle-declared routing labels and details", () => {
+    const lines = bundleRoutingSummary({
+      pluginsRouting: {
+        routedCount: 1,
+        rejectedCount: 1,
+        records: [
+          { id: "evil\nForged\u001b[31m", status: "routed", changedFiles: ["core.js"] },
+          { id: "rejected\nid", status: "unsafe", detail: "plugin id 'rejected\nid' rejected" },
+        ],
+      },
+      skillsRouting: {
+        routedCount: 0,
+        rejectedCount: 1,
+        records: [{ declaredPath: "skills/bad\nPath\u001b[31m", status: "unsafe", detail: "declared path 'skills/bad\nPath\u001b[31m' rejected" }],
+      },
+    });
+
+    expect(lines).toContain("Plugins: 1 routed; not routed: rejected id (unsafe)");
+    expect(lines).toContain("  rejected id: plugin id 'rejected id' rejected");
+    expect(lines).toContain('  evil Forged [31m: wrote "core.js"');
+    expect(lines).toContain("Skills: 0 routed; not routed: skills/bad Path [31m (unsafe)");
+    expect(lines).toContain("  skills/bad Path [31m: declared path 'skills/bad Path [31m' rejected");
+    expect(lines.every((line) => !/[\x00-\x1f\x7f-\x9f]/.test(line))).toBe(true);
   });
 
   it("bundle create --preset builds a staged copy and sends the configuration; the author's folder is unchanged", async () => {
