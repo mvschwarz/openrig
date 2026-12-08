@@ -671,7 +671,7 @@ you that is still running.
   left out and named in the notice, with the event it read up to), and a runtime that doesn't report
   compactions (Codex) is unknown, never 0, and never fires. Register it from the owner's or orchestrator's
   seat: a watch the watched seat registered for itself ends at that seat's handover.
-  A seat OpenRig has no launch of on record (adopted or attached, never launched or handed over) has no launch to count
+  A seat adopted or attached without a recorded OpenRig launch (never launched or handed over by OpenRig) has no launch to count
   from: the watch tells it so once and does not act (an OpenRig launch followed by an adoption counts from that launch).
   A watch registered after N is already reached fires on its first scan, registering again makes a new watch
   with no memory of the old one's notice, and `rig watchdog update` changes a watch's message and interval, not its unit or its spec.
