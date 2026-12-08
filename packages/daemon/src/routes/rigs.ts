@@ -166,7 +166,11 @@ rigsRoutes.get("/summary", (c) => {
 
 // GET /api/rigs/nodes — bulk node inventory projection across rigs (optional ?ids=a,b).
 // Must be registered before /:id to avoid Hono resolving "nodes" as a rig ID.
-rigsRoutes.get("/nodes", async (c) => {
+// Selection rules:
+// - Omitted or whitespace-only ?ids= selects all non-archived rigs (or includes archived when ?includeArchived=true).
+// - Non-empty ?ids= splits on ',', trims, drops empty tokens, deduplicates preserving first-seen order
+//   (so ?ids=, selects none), omits unknown rig IDs, and includes existing empty or archived rigs by ID.
+rigsRoutes.get("/nodes", observeInventoryHandler, async (c) => {
   const repo = getRepo(c);
   const refresh = c.req.query("refresh") === "true";
   if (refresh) {
@@ -198,13 +202,14 @@ rigsRoutes.get("/nodes", async (c) => {
     }
   } else {
     const includeArchived = c.req.query("includeArchived") === "true";
-    rigIds = repo.listRigs({ includeArchived }).map((r) => r.id);
+    rigIds = repo.listRigs({ includeArchived }, observeInventoryQuery(c)).map((r) => r.id);
   }
   const full = c.req.query("full") === "true" || refresh;
   const skipModel = c.req.query("model") === "false";
+  const assignedByDest = rigIds.length > 0 ? readAssignedWorkBySession(repo.db) : undefined;
   const rigs: Record<string, unknown[]> = {};
   for (const rigId of rigIds) {
-    rigs[rigId] = await projectRigNodesPayload(c, rigId, { full, skipModel });
+    rigs[rigId] = await projectRigNodesPayload(c, rigId, { full, skipModel, assignedByDest });
   }
   return c.json({ rigs });
 });

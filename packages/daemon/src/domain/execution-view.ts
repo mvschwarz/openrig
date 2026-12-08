@@ -1203,6 +1203,7 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   for (const s of slices) {
     if (performance.now() - sliceLoopStart >= PROJECTION_SLICE_MS) {
       await new Promise<void>((resolve) => setImmediate(resolve));
+      opts?.signal?.throwIfAborted();
       sliceLoopStart = performance.now();
     }
     q4.push(await ladderFor(s));
@@ -1228,6 +1229,7 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   for (const s of slices) {
     if (performance.now() - sliceLoopStart >= PROJECTION_SLICE_MS) {
       await new Promise<void>((resolve) => setImmediate(resolve));
+      opts?.signal?.throwIfAborted();
       sliceLoopStart = performance.now();
     }
     const fm = s.frontmatter;

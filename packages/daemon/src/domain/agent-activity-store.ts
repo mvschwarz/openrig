@@ -676,7 +676,8 @@ export class AgentActivityStore {
     try {
       if (!accept) {
         const maxSeq = this.latestActivitySeq(nodeId);
-        const cacheKey = `${nodeId}\0${sessionName ?? ""}`;
+        // Keep null (node-wide read) distinct from "" (empty sessionName filter).
+        const cacheKey = sessionName === null ? `${nodeId}\0` : `${nodeId}\0${sessionName}\0`;
         const cached = this.sourceOrderCache.get(cacheKey);
         if (cached && cached.maxSeq === maxSeq) return cached.record;
         if (maxSeq === null) {

@@ -57,6 +57,7 @@ export const READ_THROUGH_TIMEOUT_MS = 5_000;
 // "refresh" (its own 404, verbatim); the POST can never cross the edge.
 export const READ_THROUGH_ALLOWLIST = [
   "/api/rigs/summary",
+  "/api/rigs/nodes",
   "/api/rigs/:rigId/graph",
   "/api/rigs/:rigId/nodes",
   // OPR.0.4.6.MH2 rev1-r2 B2 + arch ruling (qitem-…c5402960): seat detail

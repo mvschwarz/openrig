@@ -153,6 +153,7 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
   it("the constant itself is the closed set (additions are deliberate extensions)", () => {
     expect([...READ_THROUGH_ALLOWLIST]).toEqual([
       "/api/rigs/summary",
+      "/api/rigs/nodes",
       "/api/rigs/:rigId/graph",
       "/api/rigs/:rigId/nodes",
       "/api/rigs/:rigId/nodes/:logicalId", // rev1-r2 B2, arch-ruled Option A
@@ -187,6 +188,14 @@ describe("hostReadThrough — a paired seat's earlier conversations", () => {
       const res = await app.request("/api/rigs/factory-fleet/nodes/orch-lead/native-sessions?limit=5&host=vps-a");
       expect(res.status).toBe(200);
       expect(fetchCalls.map((call) => call.url)).toEqual(["http://vps-a:7433/api/rigs/factory-fleet/nodes/orch-lead/native-sessions?limit=5"]);
+    }));
+
+  it("forwards GET /api/rigs/nodes with query parameters to the paired machine", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp();
+      const res = await app.request("/api/rigs/nodes?ids=rig-1,rig-2&model=false&host=vps-a");
+      expect(res.status).toBe(200);
+      expect(fetchCalls.map((call) => call.url)).toEqual(["http://vps-a:7433/api/rigs/nodes?ids=rig-1%2Crig-2&model=false"]);
     }));
 
   it("refuses a raw record read without the local terminal credential, before any dial", () =>

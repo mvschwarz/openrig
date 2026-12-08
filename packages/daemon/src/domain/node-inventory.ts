@@ -1906,10 +1906,10 @@ export function arbitratedNeedsInputSignal(
  */
 export function attachTerminalActivityAndWork(
   entries: NodeInventoryEntry[],
-  deps: { db: Database.Database; seatActivity?: SeatActivityService; agentActivity?: AgentActivityStore; now?: Date },
+  deps: { db: Database.Database; seatActivity?: SeatActivityService; agentActivity?: AgentActivityStore; now?: Date; assignedByDest?: Map<string, AssignedWorkCounts> },
 ): NodeInventoryEntry[] {
   const seatActivity = deps.seatActivity ?? null;
-  const assignedByDest = readAssignedWorkBySession(deps.db);
+  const assignedByDest = deps.assignedByDest ?? readAssignedWorkBySession(deps.db);
   const now = deps.now ?? new Date();
   return entries.map((entry) => {
     const sessionMissing = identityVerdictConfirmsExecutorStopped(entry.identityVerdict);

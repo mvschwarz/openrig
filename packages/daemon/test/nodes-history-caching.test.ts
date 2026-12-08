@@ -1,11 +1,19 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import type Database from "better-sqlite3";
+import { Hono } from "hono";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { buildExecutionView } from "../src/domain/execution-view.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
+import { DIAGNOSTIC_ATTEMPT_HEADER, RequestPhaseObserver } from "../src/domain/request-phase-observer.js";
+import { rigsRoutes } from "../src/routes/rigs.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 
 const databases: Database.Database[] = [];
@@ -186,5 +194,215 @@ describe("issue #4060: history-bounded reads and bulk nodes endpoint", () => {
     });
     expect(stripSampledAt(bulkFiltered.rigs[rigB.id])).toEqual(stripSampledAt(singleB));
     expect(Object.keys(bulkFiltered.rigs)).toEqual([rigB.id]);
+  });
+
+  it("AgentActivityStore keeps empty sessionName distinct from null in sourceOrderCache in both read orders", () => {
+    const db = createDb();
+    databases.push(db);
+    migrate(db, ALL_MIGRATIONS);
+    const eventBus = new EventBus(db);
+
+    db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-1', 'rig-one')").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES ('node-1', 'rig-1', 'dev.one', 'claude-code')").run();
+    db.prepare("INSERT INTO events (rig_id, node_id, type, payload) VALUES ('rig-1', 'node-1', 'agent.activity', ?)")
+      .run(JSON.stringify({
+        sessionName: "rig-one--dev-one",
+        activity: {
+          state: "running",
+          rawEvent: "PreToolUse",
+          evidenceSource: "runtime_hook",
+          eventAt: "2026-12-01T11:59:50.000Z",
+          sourceSequence: 1,
+        },
+      }));
+
+    const store = new AgentActivityStore({
+      db,
+      eventBus,
+      now: () => new Date("2026-12-01T12:00:00.000Z"),
+    });
+
+    // Order 1: "" first, then null
+    expect(store.getLatestForNode({ nodeId: "node-1", sessionName: "", order: "source" })).toBeNull();
+    expect(store.getLatestForNode({ nodeId: "node-1", sessionName: null, order: "source" })?.rawEvent).toBe("PreToolUse");
+
+    // Order 2: null first, then "" on a fresh node/event
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES ('node-2', 'rig-1', 'dev.two', 'claude-code')").run();
+    db.prepare("INSERT INTO events (rig_id, node_id, type, payload) VALUES ('rig-1', 'node-2', 'agent.activity', ?)")
+      .run(JSON.stringify({
+        sessionName: "rig-one--dev-two",
+        activity: {
+          state: "running",
+          rawEvent: "PostToolUse",
+          evidenceSource: "runtime_hook",
+          eventAt: "2026-12-01T11:59:51.000Z",
+          sourceSequence: 1,
+        },
+      }));
+
+    expect(store.getLatestForNode({ nodeId: "node-2", sessionName: null, order: "source" })?.rawEvent).toBe("PostToolUse");
+    expect(store.getLatestForNode({ nodeId: "node-2", sessionName: "", order: "source" })).toBeNull();
+  });
+
+  it("GET /api/rigs/nodes reads assigned work once per bulk request and enforces ids selection rules", async () => {
+    const db = createFullTestDb();
+    databases.push(db);
+    const { app, rigRepo } = createTestApp(db);
+    const rigA = rigRepo.createRig("rig-a");
+    const rigB = rigRepo.createRig("rig-b");
+    const rigEmpty = rigRepo.createRig("rig-empty");
+    const rigArchived = rigRepo.createRig("rig-archived");
+    rigRepo.archiveRig(rigArchived.id);
+
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES ('n-a', ?, 'dev.a', 'claude-code')").run(rigA.id);
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES ('n-b', ?, 'dev.b', 'codex')").run(rigB.id);
+
+    // Count queue_items aggregate queries across a 3-rig bulk request: readAssignedWorkBySession must run only once.
+    const originalPrepare = db.prepare.bind(db);
+    let assignedWorkScans = 0;
+    db.prepare = ((sql: string) => {
+      if (sql.includes("FROM queue_items") && sql.includes("GROUP BY destination_session")) {
+        assignedWorkScans++;
+      }
+      return originalPrepare(sql);
+    }) as typeof db.prepare;
+
+    let allBody: { rigs: Record<string, unknown[]> };
+    try {
+      const res = await app.request("/api/rigs/nodes?model=false");
+      expect(res.status).toBe(200);
+      allBody = await res.json() as { rigs: Record<string, unknown[]> };
+    } finally {
+      db.prepare = originalPrepare;
+    }
+    expect(assignedWorkScans).toBe(1);
+
+    // Default excludes archived, includes existing empty rig as [].
+    expect(Object.keys(allBody.rigs).sort()).toEqual([rigA.id, rigB.id, rigEmpty.id].sort());
+    expect(allBody.rigs[rigEmpty.id]).toEqual([]);
+
+    // ?ids= (empty) selects all non-archived rigs.
+    const emptyIdsRes = await app.request("/api/rigs/nodes?ids=&model=false");
+    expect(emptyIdsRes.status).toBe(200);
+    expect(Object.keys(((await emptyIdsRes.json()) as { rigs: Record<string, unknown[]> }).rigs).sort())
+      .toEqual([rigA.id, rigB.id, rigEmpty.id].sort());
+
+    // ?includeArchived=true includes archived rigs when ids is omitted.
+    const archivedRes = await app.request("/api/rigs/nodes?includeArchived=true&model=false");
+    expect(archivedRes.status).toBe(200);
+    expect(Object.keys(((await archivedRes.json()) as { rigs: Record<string, unknown[]> }).rigs).sort())
+      .toEqual([rigA.id, rigB.id, rigEmpty.id, rigArchived.id].sort());
+
+    // ?ids=, selects none.
+    const commaRes = await app.request("/api/rigs/nodes?ids=,&model=false");
+    expect(commaRes.status).toBe(200);
+    expect(await commaRes.json()).toEqual({ rigs: {} });
+
+    // ?ids= handles duplicates, omits unknown ids, keeps existing empty rig as [], and allows explicit archived rig ids.
+    const mixedRes = await app.request(
+      `/api/rigs/nodes?ids=${rigA.id},${rigA.id},unknown-rig,${rigEmpty.id},${rigArchived.id}&model=false`,
+    );
+    expect(mixedRes.status).toBe(200);
+    const mixedBody = await mixedRes.json() as { rigs: Record<string, unknown[]> };
+    expect(Object.keys(mixedBody.rigs)).toEqual([rigA.id, rigEmpty.id, rigArchived.id]);
+    expect(mixedBody.rigs[rigEmpty.id]).toEqual([]);
+    expect(mixedBody.rigs[rigArchived.id]).toEqual([]);
+  });
+
+  it("GET /api/rigs/nodes is covered by RequestPhaseObserver diagnostics", async () => {
+    const db = createFullTestDb();
+    databases.push(db);
+    const { rigRepo, sessionRegistry } = createTestApp(db);
+    rigRepo.createRig("rig-diag");
+    const records: Array<{ route?: string; phase?: string; attemptId?: string }> = [];
+    const observer = new RequestPhaseObserver({
+      recordDiagnostic: (entry: Record<string, unknown>) => {
+        records.push(entry as { route?: string; phase?: string; attemptId?: string });
+        return true;
+      },
+    } as never);
+    const token = "11111111-1111-4111-8111-111111111111";
+    const req = Object.assign(new EventEmitter(), {
+      method: "GET",
+      url: "/api/rigs/nodes?model=false",
+      rawHeaders: [DIAGNOSTIC_ATTEMPT_HEADER, token],
+    });
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 200,
+      headersSent: true,
+      writableFinished: true,
+    });
+    observer.observeRequest(req as never, res as never);
+
+    const app = new Hono();
+    app.use("*", observer.middleware());
+    app.use("*", async (c, next) => {
+      c.set("rigRepo" as never, rigRepo);
+      c.set("sessionRegistry" as never, sessionRegistry);
+      await next();
+    });
+    app.route("/api/rigs", rigsRoutes);
+
+    const response = await app.request("/api/rigs/nodes?model=false", {
+      headers: { [DIAGNOSTIC_ATTEMPT_HEADER]: token },
+    }, { incoming: req } as never);
+    expect(response.status).toBe(200);
+    res.emit("finish");
+    res.emit("close");
+
+    const traced = records.filter((r) => r.attemptId === token);
+    expect(traced.length).toBeGreaterThan(0);
+    expect(traced.every((r) => r.route === "rigs_nodes")).toBe(true);
+    expect(traced.map((r) => r.phase)).toEqual(
+      expect.arrayContaining(["node_arrival", "hono_enter", "handler_enter", "sql_begin", "sql_end", "handler_exit", "hono_exit", "response_finish", "response_close"]),
+    );
+    observer.close();
+  });
+
+  it("buildExecutionView stops at Q4 and Q2 setImmediate yields when opts.signal aborts", async () => {
+    const db = createDb();
+    databases.push(db);
+    migrate(db, ALL_MIGRATIONS);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "exec-yield-abort-"));
+    try {
+      const missionsRoot = path.join(tmp, "missions");
+      const mission = "m-abort";
+      for (const id of ["s1", "s2"]) {
+        const dir = path.join(missionsRoot, mission, "slices", id);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "SPEC.md"), `---\nslice_id: ${id}\ndepends_on: []\n---\n\nbody\n`);
+      }
+
+      // Abort at the 1st yield (Q4 loop) and at the 2nd yield (Q2 loop).
+      for (const abortOnYield of [1, 2]) {
+        const controller = new AbortController();
+        let nowMs = 0;
+        const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+          nowMs += 10;
+          return nowMs;
+        });
+        const origSetImmediate = globalThis.setImmediate;
+        let yields = 0;
+        const siSpy = vi.spyOn(globalThis, "setImmediate").mockImplementation(((cb: (...args: unknown[]) => void, ...args: unknown[]) => {
+          yields++;
+          if (yields === abortOnYield) controller.abort();
+          return origSetImmediate(cb, ...args);
+        }) as typeof setImmediate);
+
+        try {
+          await expect(buildExecutionView({
+            db,
+            slicesRoot: () => missionsRoot,
+            rigsRoot: () => path.join(tmp, "rigs"),
+          }, { mission, signal: controller.signal })).rejects.toThrow(/abort/i);
+          expect(yields).toBe(abortOnYield);
+        } finally {
+          siSpy.mockRestore();
+          nowSpy.mockRestore();
+        }
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
