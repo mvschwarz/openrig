@@ -165,7 +165,7 @@ describe("TmuxAdapter", () => {
 
       expect(exec).toHaveBeenCalledOnce();
       expect(exec.mock.calls[0]![0]).toBe(
-        'tmux list-windows -t \'my-session\' -F "#{window_index}|#{window_name}|#{window_panes}|#{window_active}"'
+        'tmux list-windows -t \'my-session:\' -F "#{window_index}|#{window_name}|#{window_panes}|#{window_active}"'
       );
     });
 
@@ -177,7 +177,7 @@ describe("TmuxAdapter", () => {
 
       expect(exec).toHaveBeenCalledOnce();
       expect(exec.mock.calls[0]![0]).toBe(
-        'tmux list-windows -t \'my session\'\"\'\"\'s name\' -F "#{window_index}|#{window_name}|#{window_panes}|#{window_active}"'
+        'tmux list-windows -t \'my session\'\"\'\"\'s name:\' -F "#{window_index}|#{window_name}|#{window_panes}|#{window_active}"'
       );
     });
 
@@ -220,7 +220,7 @@ describe("TmuxAdapter", () => {
     it("reads the server's start time through the exact session, and null when it can't be read", async () => {
       const exec = vi.fn<ExecFn>().mockResolvedValue("1792810800\n");
       expect(await new TmuxAdapter(exec).serverStartTime("my-session")).toBe(1792810800);
-      expect(exec.mock.calls[0]![0]).toBe("tmux display-message -p -t '=my-session' '#{start_time}'");
+      expect(exec.mock.calls[0]![0]).toBe("tmux display-message -p -t '=my-session:' '#{start_time}'");
       expect(await new TmuxAdapter(mockExec({ "display-message": { error: NO_SERVER_ERROR } })).serverStartTime("my-session")).toBeNull();
       expect(await new TmuxAdapter(mockExec({ "display-message": { stdout: "\n" } })).serverStartTime("my-session")).toBeNull();
     });
@@ -379,7 +379,7 @@ describe("TmuxAdapter", () => {
       expect(await adapter.hasSessionEnv("seat@rig", "OPENRIG_ACTIVITY_HOOK_TOKEN")).toBe(false);
       expect(await adapter.hasSessionEnv("seat@rig", "RIGGED_URL")).toBe(false);
       expect(await adapter.hasSessionEnv("seat@rig", "RIGGED_ACTIVITY_HOOK_TOKEN")).toBe(false);
-      expect(exec).toHaveBeenCalledWith("tmux show-environment -t '=seat@rig'");
+      expect(exec).toHaveBeenCalledWith("tmux show-environment -t '=seat@rig:'");
     });
 
     it("returns unknown when the session environment cannot be inspected", async () => {
@@ -405,7 +405,7 @@ describe("TmuxAdapter", () => {
       const names = ["OPENRIG_URL", "RIGGED_URL", "OPENRIG_PORT", "RIGGED_PORT", "OPENRIG_ACTIVITY_HOOK_TOKEN", "RIGGED_ACTIVITY_HOOK_TOKEN", "OPENRIG_RUNTIME", "RIGGED_RUNTIME"];
       const presence = await adapter.hasSessionEnvBatch("seat@rig", names);
       expect(exec).toHaveBeenCalledTimes(1);
-      expect(exec).toHaveBeenCalledWith("tmux show-environment -t '=seat@rig'");
+      expect(exec).toHaveBeenCalledWith("tmux show-environment -t '=seat@rig:'");
       expect(presence).toEqual({ OPENRIG_URL: true, RIGGED_URL: false, OPENRIG_PORT: false, RIGGED_PORT: false,
         OPENRIG_ACTIVITY_HOOK_TOKEN: false, RIGGED_ACTIVITY_HOOK_TOKEN: false, OPENRIG_RUNTIME: true, RIGGED_RUNTIME: false });
       expect(JSON.stringify(presence)).not.toMatch(/sk-private|127\.0\.0\.1|claude-code|SECRET|EXTRA/);
@@ -811,8 +811,8 @@ describe("TmuxAdapter", () => {
       await adapter.killSession("r01-dev1-impl");
 
       expect(exec.mock.calls.map((call) => call[0])).toEqual([
-        "tmux detach-client -s '=r01-dev1-impl'",
-        "tmux kill-session -t '=r01-dev1-impl'",
+        "tmux detach-client -s '=r01-dev1-impl:'",
+        "tmux kill-session -t '=r01-dev1-impl:'",
       ]);
     });
 
@@ -827,8 +827,8 @@ describe("TmuxAdapter", () => {
 
       expect(result).toEqual({ ok: true });
       expect(exec.mock.calls.map((call) => call[0])).toEqual([
-        "tmux detach-client -s '=r01-dev1-impl'",
-        "tmux kill-session -t '=r01-dev1-impl'",
+        "tmux detach-client -s '=r01-dev1-impl:'",
+        "tmux kill-session -t '=r01-dev1-impl:'",
       ]);
     });
 
@@ -845,7 +845,7 @@ describe("TmuxAdapter", () => {
       // no-effect failure from an uncertain one (#2940).
       expect(result).toEqual({ ok: false, code: "unknown", message: "permission denied", stopPhase: "detach_attempted" });
       expect(exec.mock.calls.map((call) => call[0])).toEqual([
-        "tmux detach-client -s '=r01-dev1-impl'",
+        "tmux detach-client -s '=r01-dev1-impl:'",
       ]);
     });
 
@@ -872,8 +872,8 @@ describe("TmuxAdapter", () => {
       await adapter.killSession("r01-dev's session");
 
       expect(exec.mock.calls.map((call) => call[0])).toEqual([
-        "tmux detach-client -s '=r01-dev'\"'\"'s session'",
-        "tmux kill-session -t '=r01-dev'\"'\"'s session'",
+        "tmux detach-client -s '=r01-dev'\"'\"'s session:'",
+        "tmux kill-session -t '=r01-dev'\"'\"'s session:'",
       ]);
     });
   });
@@ -1613,9 +1613,9 @@ describe("TmuxAdapter", () => {
       expect(await adapterFor(exec).createSession("dev-impl@rig", "/w", { HERDR_PANE_ID: "explicit", HC_SESSION: "seat-core" })).toEqual({ ok: true });
       expect(exec.mock.calls.map((c) => c[0]).slice(1)).toEqual([
         "tmux show-environment -g",
-        "tmux set-environment -t =dev-impl@rig -r CLAUDECODE",
-        "tmux set-environment -t =dev-impl@rig -r HC_SCOPE",
-        "tmux set-environment -t =dev-impl@rig -r CLAUDE_EFFORT",
+        "tmux set-environment -t =dev-impl@rig: -r CLAUDECODE",
+        "tmux set-environment -t =dev-impl@rig: -r HC_SCOPE",
+        "tmux set-environment -t =dev-impl@rig: -r CLAUDE_EFFORT",
         "tmux respawn-pane -k -t %9 -c /w",
       ]);
     });
@@ -1624,7 +1624,7 @@ describe("TmuxAdapter", () => {
       const exec = execWithGlobal("CLAUDE_EFFORT=high\nHERDR_ENV=1\n");
       await adapterFor(exec).createSession("s", undefined);
       expect(exec.mock.calls.map((c) => c[0]).slice(2)).toEqual([
-        "tmux set-environment -t =s -r HERDR_ENV",
+        "tmux set-environment -t =s: -r HERDR_ENV",
         "tmux respawn-pane -k -t %9",
       ]);
     });
