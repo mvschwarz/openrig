@@ -132,6 +132,20 @@ The trust boundary is the sender account, as for `rig send --host`: anyone who c
 
 Once a row is acknowledged, the sender keeps only its ids, endpoints, digest and times; the body, details and tags are dropped. A row that is still staged keeps its content until it's accepted or erased: queue erasure of its id (`rig queue erase --ids`), or account deletion of the seat that sent it (`--members`), removes it, and its id isn't staged again. A receiver that listed it before the erasure holds its own copy; the sender then refuses that copy's acknowledgement. The create path and staging each refuse an id that the other already holds on this host. Internal repository creates and queue transfer activation don't refuse it: both pieces of work keep their id. The queue row is read and changed by the queue commands; the staged item is listed, delivered and acknowledged as before. Erasing one of them leaves the other, and a plain `rig queue erase --ids` of the id removes both. There is no other command yet to withdraw a staged row. Erasing a staged item keeps its id as erased even when an unrelated queue row with that id stays here. When a scrubbed queue row shares an ID with a known `staged-pull` marker, transfer carries the scrubbed row and leaves the marker on the staging host. When an archive carries both records under one ID, it uses `openrig.queue-transfer/v3` and includes the marker's recorded origin host ID. The importer reads v2 and v3. Older importers refuse v3 with `format_unsupported`, so update the destination before importing it. Transfers without a row and marker sharing an id keep the v2 format.
 
+## A machine that dials its home
+
+A machine linked with `rig host dial-home` reaches its home over a channel it opens itself. The home reaches the machine through that channel, but the machine has no route back from the link alone, and the home can't pull from it: `rig queue pull` reads only SSH entries, and the home's entry for a dialing machine is a reverse entry, which refuses `--queue-pull`. So a pull receiver on the machine for its home stages rows that nothing collects.
+
+To reply to the home by queue (a seat answering a person there with `rig queue create`), the machine pairs with the home:
+
+1. Remove the pull receiver for the home, if there is one: `rig host remove <alias>`. Pairing refuses while a pull receiver holds the home's id.
+2. `rig host pair <the home's address> --id <alias>`. A person on the home approves it there, or someone at its terminal runs `rig host approve <code>`. **Pairing gives the machine the home's operator token: full access to the home's API, not only replies.**
+3. `rig host doctor <alias>`, so a reply that names the home's host id resolves to this entry. Pairing alone doesn't record that id, and until the doctor run the create is refused (`unknown-host`) before anything is sent.
+
+A create then pushes to the home like any `http` entry, with the same retry rules: a retry with the create's `--id` after an unknown outcome makes one row. Rows staged for the home before pairing stay staged (`rig queue staged` lists them), so send those replies again.
+
+When a person on the home sends a message to a seat on the machine outside Talk, and the machine has no route that delivers a queue create to the home, the reply line says so and names these steps. It does that once the machine knows its home's own host id, which it reads from the home when the channel connects. From Talk, the reply line says to answer in the conversation, as before.
+
 ## Not in this increment
 
 Changing or withdrawing an item after it has been staged, sending results back to the team, and a periodic pull.

@@ -30,7 +30,7 @@ afterEach(() => { setSelfHostId(previousSelf); });
 
 async function deliver(opts: {
   sender?: string; text: string; exactText?: string; fromAnotherHost?: boolean; readsBack?: boolean;
-  reg?: HostRegistryLoadResult; bindings?: LearnedHostBindingsFile;
+  reg?: HostRegistryLoadResult; bindings?: LearnedHostBindingsFile; dialHome?: { homeUrl: string; homeHostId?: string } | null;
 }) {
   const sent: Array<{ text: string; exactText?: string }> = [];
   const fetchImpl = vi.fn(async () => { throw new Error("no network call is expected"); });
@@ -46,6 +46,7 @@ async function deliver(opts: {
     c.set("sessionTransport" as never, transport);
     c.set("hostRegistryLoader" as never, (() => opts.reg ?? MISSING) as never);
     c.set("hostBindingsLoader" as never, (() => opts.bindings ?? NO_BINDINGS) as never);
+    c.set("dialHomeLoader" as never, (() => opts.dialHome ?? null) as never);
     c.set("remoteFetchImpl" as never, fetchImpl as never);
     await next();
   });
@@ -292,5 +293,72 @@ describe("everything else is delivered exactly as sent", () => {
     const sent = envelope(AGENT);
     const r = await deliver({ sender: AGENT, text: sent, exactText: MESSAGE, reg: MISSING });
     expect(r.delivered).toBe(sent);
+  });
+});
+
+// C4 O2: a machine that dials its home has no route back from the link alone, and the home can't pull from it. Outside Talk, a
+// person's reply to that home says nothing would collect it there and names the route a native run proved: remove the pull
+// receiver, pair outward (the home's person approves), then doctor so the home's id resolves. The reply's own command follows.
+describe("a person's reply to the home this machine dials (outside Talk)", () => {
+  const HOME_URL = "https://home.example:7433";
+  const DIAL_HOME = { homeUrl: HOME_URL, homeHostId: HOME };
+  const PULL_HOME = registry({ hosts: [], pullReceivers: [{ id: "c4home", hostId: HOME, queue_delivery: "pull" }] });
+  const pairing = (alias: string) => `rig host pair ${HOME_URL} --id ${alias} (a person on ${HOME} approves; pairing gives this machine ` +
+    `full access to ${HOME}'s API, not only replies), then rig host doctor ${alias} so ${HOME} resolves.`;
+
+  it("a pull receiver for the home: the line says nothing collects the row, names remove, pair and doctor, then the reply", async () => {
+    const sent = envelope(PERSON);
+    const original = lastLine(sent);
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: PULL_HOME, dialHome: DIAL_HOME });
+    expect(withoutLastLine(r.delivered)).toBe(withoutLastLine(sent));
+    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: a queue create here is only staged for c4home, and ${HOME}, ` +
+      `the home this machine dials, can't pull from it, so nothing collects the row. To reply by queue, pair with it first: ` +
+      `rig host remove c4home, then ${pairing("c4home")} ${original.replace(/^↩ Reply/, "Then reply")}`);
+    expect(lastLine(r.delivered)).toContain(`rig queue create --destination ${PERSON} --human-intent update`);
+  });
+
+  it("no entry for the home at all: the line names pair and doctor (nothing to remove)", async () => {
+    const sent = envelope(PERSON);
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: MISSING, dialHome: DIAL_HOME });
+    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: ${HOME} is the home this machine dials, and nothing here routes ` +
+      `a queue create to it. To reply by queue, pair with it first: ${pairing("<alias>")} ${lastLine(sent).replace(/^↩ Reply/, "Then reply")}`);
+  });
+
+  it("paired with the home but not doctored (O1's state after rig host pair): the line names only doctor", async () => {
+    const sent = envelope(PERSON);
+    const reg = registry({ hosts: [{ id: "c4home", transport: "http", url: HOME_URL } as never] });
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg, dialHome: DIAL_HOME });
+    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: ${HOME} is the home this machine dials, and its entry here (c4home) ` +
+      `doesn't know that id. Run rig host doctor c4home so ${HOME} resolves. ${lastLine(sent).replace(/^↩ Reply/, "Then reply")}`);
+  });
+
+  it("from Talk, F5's answer-here line stays", async () => {
+    const sent = envelope(PERSON);
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, readsBack: true, reg: PULL_HOME, dialHome: DIAL_HOME });
+    expect(lastLine(r.delivered)).toMatch(/^↩ Answer here, in this conversation: /);
+    expect(lastLine(r.delivered)).not.toContain("rig host pair");
+  });
+
+  it.each([
+    ["the home's id isn't known yet (no connection since linking)", { homeUrl: HOME_URL }],
+    ["the machine dials a different home", { homeUrl: HOME_URL, homeHostId: "host-other" }],
+    ["the machine dials no home", null],
+  ] as const)("a pull receiver whose machine isn't known as this machine's home keeps the staged line as sent: %s", async (_case, dialHome) => {
+    const sent = envelope(PERSON);
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: PULL_HOME, dialHome });
+    expect(r.delivered).toBe(sent);
+  });
+
+  it("a route that delivers (an http entry for the home) keeps the line as sent", async () => {
+    const sent = envelope(PERSON);
+    const reg = registry({ hosts: [{ id: "c4home", transport: "http", url: HOME_URL, hostId: HOME } as never] });
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg, dialHome: DIAL_HOME });
+    expect(r.delivered).toBe(sent);
+  });
+
+  it("an agent's rig send line is unchanged by this (its no-route line, as before)", async () => {
+    const sent = envelope(AGENT);
+    const r = await deliver({ sender: AGENT, text: sent, exactText: MESSAGE, reg: PULL_HOME, dialHome: DIAL_HOME });
+    expect(lastLine(r.delivered)).toMatch(new RegExp(`^${AGENT_NO_ROUTE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
   });
 });

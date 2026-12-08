@@ -1160,7 +1160,13 @@ The response gives the attempt ID. When OPENRIG_REVERSE_DIAL_URL is configured o
 
 If the home machine requires sign-in (a sign-in door in front of its daemon), add --headers-file <path> with the door's pass, the same file format as a host's headers_file. This daemon reads it for every dial.
 
-Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.`)
+Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.
+
+Replying to the home by queue: linking lets the home reach this machine, not this machine reach the home, and the home can't pull from a machine that dials it. So a rig queue create to the home (a seat's reply to a person there) needs this machine to pair with the home:
+  1. If a pull receiver stands for the home here, remove it: rig host remove <alias>. Pairing refuses while one holds the home's id, and rows it staged wait here for a pull that won't come.
+  2. rig host pair <the home's address> --id <alias>. A person on the home approves it there (or someone at its terminal runs rig host approve <code>). Pairing gives this machine the home's operator token: full access to the home's API, not only replies.
+  3. rig host doctor <alias>, so replies that name the home's host id resolve to this entry.
+Rows staged for the home before you paired stay staged (rig queue staged lists them): send those replies again.`)
     .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN)")
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean; headersFile?: string }) => {

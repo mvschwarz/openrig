@@ -654,7 +654,9 @@ function pullNoticeText(kind: "pull-wait" | "pull-receiver-missing", seat: strin
         summary: `No pull receiver ${receiver}: ${rows} from ${seat} that nothing will collect`,
         body: `STUCK SWEEP FINDING (pull-receiver-missing)\nreceiver: ${receiver}\nsource: ${seat}\ncount: ${rows}, oldest staged ${since}\n` +
           `This host's registry no longer has an entry '${receiver}' with queue_delivery: pull, so no receiver will list these rows. ` +
-          `${pullRestoreAdvice(receiver, entryExists)} or send the work again to another destination.\n` +
+          `${pullRestoreAdvice(receiver, entryExists)} or send the work again to another destination. ` +
+          `If ${receiver} is the home this machine dials, it can't pull them at all: don't set pull delivery again; once this machine is ` +
+          `paired with it, send the work again (rig host dial-home --help says how).\n` +
           `list: rig queue staged --state all`,
       };
 }

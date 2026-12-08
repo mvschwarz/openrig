@@ -3,14 +3,17 @@
 // route for the command that line shows, the receiving route replaces only that line with one that says so and names
 // the existing setup that adds the route. When the sending machine says it shows the sender this conversation (Talk's
 // readsBack), the line says to answer here instead, with the route as a note, and so it does when a queue create would only
-// be staged for a pull the other machine may never make. Everything else is delivered exactly as sent, and an unknown route keeps
-// the original line: no network call, no credential read, no reachability claim.
+// be staged for a pull the other machine may never make. Outside Talk, a person's reply to the home this machine dials (named by the
+// home's self id that dial-home.json keeps) says that nothing would collect it there, and names pairing with the home. Everything
+// else is delivered exactly as sent, and an unknown route keeps the original line: no network call, no credential read, no
+// reachability claim.
 
 import { wrapPaneEnvelope } from "../../lib/pane-envelope.js";
 import { resolvesToLocalHost } from "./fanout-contract.js";
 import type { HostRegistryLoadResult } from "./hosts-registry-reader.js";
 import type { LearnedHostBindingsFile } from "./learned-host-bindings.js";
-import { queueCreateRoute, sendRoute, type ReplyRoute } from "./queue-route.js";
+import { pullReceiverId, queueCreateRoute, sendRoute, type ReplyRoute } from "./queue-route.js";
+import type { DialHomeConfig } from "./home-dialer.js";
 
 const DIVIDER = "\n---\n";
 
@@ -42,6 +45,35 @@ function answerHereLine(command: ReplyCommand, sender: string, host: string, rou
   return `${lead} This machine has no reply route to ${host}, so ${unsent} can't be sent from here; a route isn't needed to answer.`;
 }
 
+/** A person's reply (a queue create) to the home this machine dials, with no route that delivers it: a pull receiver for the home
+ *  stages a row the home can't pull from a machine that dials it, and no entry at all can't send. The line names the route a native
+ *  run proved (pair outward, the home's person approves, then doctor so the home's id resolves) and keeps the reply's own command. */
+function dialHomeLine(line: string, host: string, homeUrl: string, receiver: string | null, paired: string | null): string {
+  const then = line.replace(/^↩ Reply/, "Then reply");
+  // Paired already (an http entry at the home's address) but not yet doctored: pairing doesn't record the home's id.
+  if (paired) {
+    return `↩ No reply route to ${host} yet: ${host} is the home this machine dials, and its entry here (${paired}) doesn't know that id. ` +
+      `Run rig host doctor ${paired} so ${host} resolves. ${then}`;
+  }
+  const alias = receiver ?? "<alias>";
+  const why = receiver
+    ? `a queue create here is only staged for ${receiver}, and ${host}, the home this machine dials, can't pull from it, so nothing collects the row.`
+    : `${host} is the home this machine dials, and nothing here routes a queue create to it.`;
+  return `↩ No reply route to ${host} yet: ${why} To reply by queue, pair with it first: ${receiver ? `rig host remove ${receiver}, then ` : ""}` +
+    `rig host pair ${homeUrl} --id ${alias} (a person on ${host} approves; pairing gives this machine full access to ${host}'s API, not only replies), ` +
+    `then rig host doctor ${alias} so ${host} resolves. ${then}`;
+}
+
+/** The http entry this machine already has at its home's address (as `rig host pair` writes it: the URL's origin), or null. */
+function entryAtHome(registry: HostRegistryLoadResult, homeUrl: string): string | null {
+  if (!registry.ok) return null;
+  try {
+    const origin = new URL(homeUrl).origin;
+    const found = registry.registry.hosts.find((h) => h.transport === "http" && new URL(h.url).origin === origin);
+    return found ? found.id : null;
+  } catch { return null; }
+}
+
 function noRouteLine(command: ReplyCommand, sender: string, host: string): string {
   return command === "queue-create"
     ? `↩ No reply route from this machine yet: no http entry or pull receiver here resolves ${host}, so a queue create to ${sender} can't be sent from here. To add one: rig host add --id <alias> --transport http --url <that machine's daemon URL>, then rig host doctor <alias> to learn its id (or set hostId: ${host} on the entry in hosts.yaml).`
@@ -63,6 +95,8 @@ export interface ReplyRouteHintInput {
   selfHostId: string | null;
   loadRegistry: () => HostRegistryLoadResult;
   loadBindings: () => LearnedHostBindingsFile;
+  /** This machine's dial-home link (dial-home.json: the home's URL and, once learned, its self id); null when it has none. */
+  loadDialHome?: () => Pick<DialHomeConfig, "homeUrl" | "homeHostId"> | null;
 }
 
 /** The envelope to deliver: unchanged, or with only its final reply line replaced when this machine knows it has no
@@ -78,19 +112,31 @@ export function correctReplyRouteHint(input: ReplyRouteHintInput): string {
   const match = commandReplyLines(sender).find(({ line }) => text.endsWith(`${DIVIDER}${exactText}${DIVIDER}${line}`));
   if (!match) return text;
   let route: ReplyRoute;
+  let receiver: string | null = null;
+  let registry: HostRegistryLoadResult | null = null;
   try {
-    const registry = input.loadRegistry();
+    registry = input.loadRegistry();
     const learned = input.loadBindings();
     route = match.command === "send" ? sendRoute(host, registry, learned) : queueCreateRoute(host, registry, learned);
+    if (route === "staged" && registry.ok) receiver = pullReceiverId(registry.registry, host, learned);
   } catch {
     route = "unknown";
   }
+  const keep = text.slice(0, text.length - match.line.length);
   // A queue create staged for a pull reaches the other machine only if it pulls, which isn't known here (a machine that
-  // dials home can't), so a Talk message says to answer here. Without readsBack the staged line stays as sent.
-  if (route === "staged" && input.readsBack === true) {
-    return text.slice(0, text.length - match.line.length) + answerHereLine(match.command, sender, host, "staged");
+  // dials home can't), so a Talk message says to answer here.
+  if (route === "staged" && input.readsBack === true) return keep + answerHereLine(match.command, sender, host, "staged");
+  // A person's reply to the home this machine dials, outside Talk: a staged row is one the home can't pull, so the line says so and
+  // names pairing. Any other staged line stays as sent: whether another receiver pulls isn't known here.
+  if (match.command === "queue-create" && input.readsBack !== true && (route === "staged" || route === "none")) {
+    let home: ReturnType<NonNullable<ReplyRouteHintInput["loadDialHome"]>> = null;
+    try { home = input.loadDialHome?.() ?? null; } catch { home = null; }
+    if (home?.homeHostId && home.homeHostId === host) {
+      const paired = route === "none" && registry ? entryAtHome(registry, home.homeUrl) : null;
+      return keep + dialHomeLine(match.line, host, home.homeUrl, receiver, paired);
+    }
   }
   if (route !== "none") return text;
   const line = input.readsBack === true ? answerHereLine(match.command, sender, host, "none") : noRouteLine(match.command, sender, host);
-  return text.slice(0, text.length - match.line.length) + line;
+  return keep + line;
 }
