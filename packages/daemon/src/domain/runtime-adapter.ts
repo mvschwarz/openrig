@@ -23,6 +23,8 @@ export interface NodeBinding extends Binding {
   /** Claude-only, session-scoped Advisor model. */
   advisor?: string;
   codexConfigProfile?: string;
+  /** Shared by all guidance writes and configuration reads belonging to this launch. */
+  codexGuidance?: import("./codex-guidance-budget.js").CodexGuidanceObservation;
   /** #875: the file this launch merges its managed guidance blocks into, chosen once at a fresh launch
    *  (`guidanceFileFor`) or carried from a restore's saved startup context. Null means the rule's file in `cwd`;
    *  undefined means not chosen yet. */
@@ -291,6 +293,9 @@ export interface RuntimeAdapter {
   /** `resuming`: a resume, fork or startup continuation. `resumingConversation`: of those, a resume of the seat's own
    *  conversation (a restore or `rig up --existing`), which launches and can carry guidance as a fresh launch does. */
   guidanceFileFor?(binding: NodeBinding, opts?: { resuming?: boolean; resumingConversation?: boolean }): GuidanceChoice | Promise<GuidanceChoice>;
+
+  /** Compare the last complete guidance file this batch wrote against the runtime's effective byte limit.
+   * Undefined bytes means nothing was written; an unavailable limit can be reported without failing the write. */
 
   /** #3039: the guidance block ids the last launch in this tmux session sent as developer instructions, once (the record is
    *  cleared when read, and when a later projection carries guidance). Undefined when that launch sent none or the adapter doesn't carry any. */

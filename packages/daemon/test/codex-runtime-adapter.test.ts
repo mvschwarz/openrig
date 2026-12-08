@@ -12,6 +12,7 @@ import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { codexFilesystemOverrides } from "../src/domain/codex-member-permissions.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import type { CodexFilesystemVerifier } from "../src/domain/codex-filesystem-preflight.js";
+import * as codexConfig from "../src/domain/codex-network-default.js";
 import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { codexNonLoginShellArg } from "../src/domain/native-resume-probe.js";
 import type { NodeBinding, ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
@@ -21,6 +22,7 @@ import { seedCodexThreads } from "./helpers/codex-state.js";
 import { execFileSync } from "node:child_process";
 import { provenCodexResume } from "./helpers/codex-resume-proof.js";
 import { codexCommandResumeToken } from "../src/domain/native-process-lineage.js";
+import { codexGuidanceSettings, type CodexGuidanceObservation } from "../src/domain/codex-guidance-budget.js";
 
 // Verbatim 250-byte Codex 0.160.0 menu capture, SHA-256
 // 45c70fc01c7d33f4652c9d42523f631734c62aac76f449ff0f2c15e99680ac9b.
@@ -3374,6 +3376,109 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     const arg = /-c 'developer_instructions=([^']*)'/.exec(command)?.[1];
     return arg === undefined ? undefined : JSON.parse(arg) as string;
   };
+
+  it.each(["project", "startup"] as const)("records the complete UTF-8 AGENTS.md after %s without reading Codex config", async via => {
+    const userGuidance = "User guidance.\n";
+    const files = mockFs({ "/project/AGENTS.md": userGuidance, "/spec/a": "αβγ", "/spec/b": "🚀".repeat(12) });
+    const codexGuidance: CodexGuidanceObservation = {};
+    const binding = { ...makeBinding(), codexGuidance };
+    const adapter = adapterFor(files);
+    const write = () => via === "project"
+      ? adapter.project(plan([guidance("a", "/spec/a"), guidance("b", "/spec/b")]), binding)
+      : adapter.deliverStartup([startupFile("a", "/spec/a"), startupFile("b", "/spec/b")], binding);
+    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockImplementation(() => new Promise(() => {}));
+    try {
+      const first = await write();
+      const final = files.readFile("/project/AGENTS.md");
+      const bytes = Buffer.byteLength(final);
+      expect(final).toContain("User guidance.");
+      expect(final).toContain("🚀".repeat(12));
+      expect(final.length).toBeLessThan(bytes);
+      expect(first.failed).toEqual([]);
+      expect(codexGuidance.written).toEqual({ path: "/project/AGENTS.md", bytes });
+      expect(read).not.toHaveBeenCalled();
+    } finally { read.mockRestore(); }
+  });
+
+  it.each(["floor", "profile"] as const)("reuses the existing read or reports its limits (%s)", async mode => {
+    const written = { path: "/project/AGENTS.md", bytes: 40_000 };
+    const codexGuidance: CodexGuidanceObservation = { written };
+    const effective = codexGuidanceSettings({ config: { project_doc_max_bytes: 65_536 } });
+    const readNetworkDefault = vi.fn(async (_cwd: string, _home?: string, guidance?: CodexGuidanceObservation) => {
+      if (guidance) guidance.configuration = effective;
+      return { apply: false as const, reason: "fixture", elapsedMs: 0 };
+    });
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs(), sleep: async () => {}, readNetworkDefault,
+      verifyProfilePreflight: async profile => ({ ok: true, profile }) });
+    const binding = { ...makeBinding(), codexGuidance, launchPosture: "floor" as const,
+      ...(mode === "profile" ? { codexConfigProfile: "work" } : {}) };
+    expect((await adapter.launchHarness(binding, { name: "dev-review@test-rig" })).ok).toBe(true);
+    expect(readNetworkDefault).toHaveBeenCalledTimes(mode === "floor" ? 1 : 0);
+    expect(codexGuidance.configuration).toEqual(mode === "floor" ? effective : { reason: "the launch selects Codex profile work" });
+  });
+
+  it.each([
+    { path: "launch", fails: false }, { path: "launch", fails: true },
+    { path: "restore", fails: false }, { path: "restore", fails: true },
+  ])("requests configuration once before $path when no reader was used (error: $fails)", async ({ path, fails }) => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "or-guidance-read-"));
+    const received = nodePath.join(root, "requests.log");
+    try {
+      fs.writeFileSync(nodePath.join(root, "codex"), `#!/usr/bin/env node
+const { createInterface } = require('node:readline');
+const { appendFileSync } = require('node:fs');
+createInterface({ input: process.stdin }).on('line', line => {
+  const request = JSON.parse(line);
+  appendFileSync(${JSON.stringify(received)}, JSON.stringify(request) + '\\n');
+  if (request.method === 'initialize') return console.log(JSON.stringify({ id: request.id, result: {} }));
+  if (request.method !== 'config/read') return;
+  console.log(JSON.stringify(${fails ? "{ id: request.id, error: { code: -32603 } }"
+    : "{ id: request.id, result: { config: { project_doc_max_bytes: 65536 } } }"}));
+});
+`, { mode: 0o700 });
+      const codexGuidance: CodexGuidanceObservation = { written: { path: nodePath.join(root, "AGENTS.md"), bytes: 40_000 } };
+      const sendText = vi.fn(async () => {
+        const requests = fs.readFileSync(received, "utf8").trim().split("\n").map(line => JSON.parse(line));
+        expect(requests.map(request => request.method)).toEqual(["initialize", "initialized", "config/read"]);
+        expect(requests[2]?.params).toEqual({ includeLayers: true, cwd: root });
+        return { ok: true as const };
+      });
+      const tmux = mockTmux({ sendText });
+      const options = { sleep: async () => {}, launchPath: `${root}:${process.env.PATH}`, codexHome: root };
+      const name = "dev-review@test-rig";
+      const launchPosture = "full_bypass";
+      if (path === "launch") {
+        const adapter = new CodexRuntimeAdapter({ ...options, tmux, fsOps: mockFs() });
+        const binding = { ...makeBinding(root), codexGuidance, launchPosture } as const;
+        expect((await adapter.launchHarness(binding, { name })).ok).toBe(true);
+      } else {
+        const adapter = new CodexResumeAdapter(tmux, { ...options, maxWaitMs: 0 });
+        await adapter.resume(name, "codex_id", "thread-A", root, undefined, launchPosture, undefined, undefined,
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, codexGuidance);
+      }
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(codexGuidance.configuration).toEqual(fails ? { reason: "codex app-server returned an error for request 2" }
+        : codexGuidanceSettings({ config: { project_doc_max_bytes: 65_536 } }));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("checks an existing block refreshed during launch-instruction delivery, and skips a queued-only block", async () => {
+    const files = mockFs({ "/spec/a": "Before", "/spec/b": "Queued only" });
+    const records = { get: () => undefined, set: () => {} };
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: files, managedBlockRecords: records });
+    await adapter.project(plan([guidance("a", "/spec/a")]), makeBinding());
+    const codexGuidance: CodexGuidanceObservation = {};
+    const binding = { ...makeBinding(), guidanceLaunchInstructions: true, codexGuidance };
+    files.writeFile("/spec/a", "Updated on disk");
+    await adapter.project(plan([]), binding);
+    await adapter.deliverStartup([startupFile("b", "/spec/b")], binding);
+    expect(codexGuidance.written).toBeUndefined();
+    await adapter.deliverStartup([startupFile("a", "/spec/a")], binding);
+    const final = files.readFile("/project/AGENTS.md");
+    expect(final).toContain("Updated on disk");
+    expect(final).not.toContain("Queued only");
+    expect(codexGuidance.written).toEqual({ path: "/project/AGENTS.md", bytes: Buffer.byteLength(final) });
+  });
 
   it("chooses launch instructions only for a fresh launch of Codex 0.164.0 or later with none configured", async () => {
     expect(await adapterFor(mockFs()).guidanceFileFor(makeBinding())).toEqual({ file: null, launchInstructions: true });
