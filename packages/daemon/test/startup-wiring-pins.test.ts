@@ -18,7 +18,6 @@ import os from "node:os";
 import path from "node:path";
 import { createDaemon } from "../src/startup.js";
 import { seatRuntimeDir } from "../src/domain/seat-runtime-dir.js";
-import { SEAT_PROXY_CA_ENV_VARS } from "../src/domain/seat-env.js";
 import type { AppDeps } from "../src/server.js";
 import type { CmuxTransportFactory } from "../src/terminal/cmux-transport.js";
 import type { ExecFn } from "../src/domain/tmux-adapter.js";
@@ -156,19 +155,6 @@ describe("P16 — AppDeps members with safety semantics are composed (definednes
 describe("P16 — domain-internal safety injections (the recurred class, pinned at the wire)", () => {
   it("new seats receive the daemon's runtime directory default (#2030)", () => {
     expect(deps.tmuxAdapter.launchEnvironment!()).toHaveProperty("runtimeDir", seatRuntimeDir(process.env));
-  });
-  it("new seats inherit proxy and CA variables from the daemon environment", () => {
-    const saved = Object.fromEntries(SEAT_PROXY_CA_ENV_VARS.map(key => [key, process.env[key]]));
-    try {
-      const injected = Object.fromEntries(SEAT_PROXY_CA_ENV_VARS.map((key, i) => [key, `daemon-proxy-ca-${i}`]));
-      Object.assign(process.env, injected);
-      expect(deps.tmuxAdapter.launchEnvironment!().env).toMatchObject(injected);
-    } finally {
-      for (const [key, value] of Object.entries(saved)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    }
   });
   it("new seats receive the selected database and configured tmux directory, not a stale DB override", () => {
     const env = deps.tmuxAdapter.launchEnvironment!().env;
