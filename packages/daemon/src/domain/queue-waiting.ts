@@ -118,6 +118,9 @@ export interface WaitingReads {
   statements?: WaitingStatements;
   /** lastMeaningfulTransitionMany over the listing's rows and their qitem blockers; an id it lacks is read alone. */
   meaningful?: ReadonlyMap<string, { id: number; at: string } | null>;
+  /** Each destination's escalation owner, kept as the listing's rows resolve it: every row to one destination reads the
+   *  same topology in the same synchronous pass. */
+  escalationOwners?: Map<string, string | null>;
 }
 
 /** One row's last meaningful transition: from the listing's batch when it read this id, else read alone. */
@@ -186,9 +189,17 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
   const blocker = row.blocked_on && !isTypedGateBlocker(row.blocked_on) ? statements.statement(
     "SELECT destination_session, state FROM queue_items WHERE qitem_id = ?",
   ).get(row.blocked_on) as { destination_session: string; state: string } | undefined : undefined;
-  let recoveryOwner: string | null = null;
-  try { recoveryOwner = hasConsumedEscalationHop(db, id)
-    ? null : resolveEscalationOwner(db, row.destination_session, acceptsDestination).owner; } catch { /* bootstrap schema has no routing evidence */ }
+  // Only an open row's backstop names a recovery owner, so it's resolved where one is named and never for a closed row.
+  const recoveryOwner = (): string | null => {
+    try {
+      if (hasConsumedEscalationHop(db, id)) return null;
+      const known = reads?.escalationOwners;
+      if (known?.has(row.destination_session)) return known.get(row.destination_session) ?? null;
+      const owner = resolveEscalationOwner(db, row.destination_session, acceptsDestination).owner;
+      known?.set(row.destination_session, owner);
+      return owner;
+    } catch { return null; /* bootstrap schema has no routing evidence */ }
+  };
   const subject = row.blocked_on ? blocker?.destination_session ?? row.blocked_on : row.destination_session;
   let observed: ReturnType<WaitingActivityReader> = null;
   try { observed = readActivity?.(subject) ?? null; } catch { /* unavailable remains unknown */ }
@@ -205,7 +216,7 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
   if (row.state === "pending" || row.state === "in-progress") {
     const base = row.state === "pending" ? view.actionableSince : meaningful?.at;
     const delay = row.state === "pending" ? unclaimedSeconds() : resolvePickupThresholdMinutes() * 60;
-    view.nextBackstop.owner = recoveryOwner ?? row.destination_session;
+    view.nextBackstop.owner = recoveryOwner() ?? row.destination_session;
     view.nextBackstop.dueAt = base ? new Date(Date.parse(base) + delay * 1000).toISOString() : null;
     view.nextBackstop.mechanism = row.state === "pending" ? "queue-stuck-sweep:unclaimed" : "queue-stuck-sweep:pickup (activity checked at detection)";
     // A queue-only seat's cold watchdog reminder (#3076) waits, with no nudge, for a person or the seat's next turn; the
@@ -248,7 +259,7 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
       } catch { /* operator YAML has no queue notice */ }
       // A queue-only seat's notice (#3076) was noted on the row or became a queue row: held at the seat, and the stuck
       // sweep files no unconsumed-wait finding for it. The timer stays the backstop.
-      if (notice && !isQueueOnlyDeliveryCode(notice.deliveryStatus)) view.nextBackstop = { owner: recoveryOwner ?? row.source_session, mechanism: `unconsumed wait notice; delivery=${notice.deliveryStatus}`, intervalSeconds: sweepInterval,
+      if (notice && !isQueueOnlyDeliveryCode(notice.deliveryStatus)) view.nextBackstop = { owner: recoveryOwner() ?? row.source_session, mechanism: `unconsumed wait notice; delivery=${notice.deliveryStatus}`, intervalSeconds: sweepInterval,
         dueAt: new Date(Date.parse(notice.at) + resolvePickupThresholdMinutes() * 60_000).toISOString() };
     }
   }
