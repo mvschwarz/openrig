@@ -26,7 +26,6 @@ import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { ObservationPass } from "./process-observation-pass.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
-import { launchAttemptAt, readLaunchResult } from "./community-harness-launch-result.js";
 
 export interface ResumeRefreshSession {
   /** The seat, when known, so its own runtime home is read. */
@@ -174,9 +173,7 @@ export class ResumeMetadataRefresher {
       if (harness) {
         // #4551: a launcher that names its conversation only later wrote its record after the launch wait. Only this
         // session's own launch attempt is read, through the same checks, and only into an empty token.
-        const file = session.resumeToken ? null : this.sessionRegistry.getLaunchResultFile(session.sessionId);
-        const read = file ? readLaunchResult(launchAttemptAt(file), harness) : undefined;
-        if (read?.ok) this.sessionRegistry.fillLauncherReportedToken(session.sessionId, `community:${harness}`, read.nativeRef);
+        if (!session.resumeToken) this.sessionRegistry.fillLateLaunchRecord(session.sessionId, harness);
         continue;
       }
       if (session.runtime === "codex") {
