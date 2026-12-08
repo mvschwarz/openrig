@@ -78,11 +78,13 @@ const armBody = (f: ReturnType<typeof fixture>, extra: Record<string, unknown> =
 
 
 /** Fails the registry's combined current-tenure read (the tenure with its newest session's mark) as a failing disk would;
- *  every other statement, including the ledger-existence read, still runs. */
-function failCurrentTenureRead(db: ReturnType<typeof createAllMigrationsTestDb>) {
+ *  every other statement, including the ledger-existence read, still runs. `succeedFirst` lets that many combined reads
+ *  through before the failures start. */
+function failCurrentTenureRead(db: ReturnType<typeof createAllMigrationsTestDb>, succeedFirst = 0) {
   const prepare = db.prepare.bind(db);
+  let reads = 0;
   return vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
-    if (sql.includes("newest_session_mark")) throw new Error("disk I/O error");
+    if (sql.includes("newest_session_mark") && ++reads > succeedFirst) throw new Error("disk I/O error");
     return prepare(sql);
   }) as typeof db.prepare);
 }
@@ -295,8 +297,8 @@ describe("the hook bridge's routes (slice 13, #3270 round 1)", () => {
   });
 
   // #4405 round 7: a current-tenure read that FAILS is not an empty ledger. With the mark 0 and the ledger readable, a
-  // waiter with no generation gets the 503 main gives a read error, at admission and at the recheck before arm: the
-  // existing arm stays, and nothing is claimed. Once the read works again the same waiter is delivered to.
+  // waiter with no generation gets the 503 main gives a read error when it is admitted: the existing arm stays, and
+  // nothing is claimed. Once the read works again the same waiter is delivered to. (The next test fails the recheck alone.)
   it("a failed current-tenure read answers a waiter with no generation 503: the arm stays and nothing is claimed", async () => {
     const f = fixture();
     f.bridge.setPreference(f.seat.id, true, "human@team", "on");
@@ -322,6 +324,29 @@ describe("the hook bridge's routes (slice 13, #3270 round 1)", () => {
     }
     expect(await f.post("poll", INSTALL_TOKEN, armBody(f, { armId: armed.body.armId })))
       .toMatchObject({ status: 200, body: { action: "deliver" } });
+  });
+
+  // #4405 round 7: the same failure at the recheck before arm alone. Admission reads the generation; the read fails only
+  // afterwards, so the arm is refused 503 by the recheck and the stored arm isn't touched.
+  it("a current-tenure read that fails only at the recheck before arm answers 503 and leaves the stored arm", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const current = f.generation(f.seat.id);
+    expect(await f.post("arm", INSTALL_TOKEN, armBody(f))).toMatchObject({ status: 200 });
+    f.db.prepare("UPDATE seat_hook_bridge SET armed_at = ? WHERE node_id = ?").run("2000-01-01T00:00:00.000Z", f.seat.id);
+    const before = f.bridge.preference(f.seat.id);
+    expect(before?.armedGeneration).toBe(current);
+    const again = armBody(f); // reads the generation itself: built before the failures start
+    const read = failCurrentTenureRead(f.db, 1); // admission's read succeeds; the recheck's fails
+    let refused;
+    try {
+      refused = await f.post("arm", INSTALL_TOKEN, again);
+    } finally {
+      read.mockRestore();
+    }
+    expect(refused).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(refused.body.armId).toBeUndefined();
+    expect(f.bridge.preference(f.seat.id)).toEqual(before); // same generation, same armed_at: nothing re-armed
   });
 
   it("answers the opt-in route's JSON null body as a refusal, not a server error (optional)", async () => {
