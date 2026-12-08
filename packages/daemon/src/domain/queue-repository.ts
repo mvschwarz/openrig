@@ -1944,7 +1944,7 @@ export class QueueRepository {
   private retireUnrebuildableNotice(outboxId: string): boolean {
     if (!outboxId.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX)) return false;
     const entry = this.outbox?.getById(outboxId);
-    if (!entry || entry.body !== "" || !["pending", "failed", "indeterminate"].includes(entry.deliveryState)) return false;
+    if (!entry || entry.body !== "" || !["pending", "failed", "indeterminate", "retained"].includes(entry.deliveryState)) return false;
     const row = entry.auditPointer ? this.getById(entry.auditPointer) : null;
     const id = Number(outboxId.slice(CLAIM_OVERRIDDEN_WAKE_PREFIX.length));
     if (row && this.currentWakeIntent(entry) && this.keptHandoffRecords(row).some((r) => r.transitionId === id)) return false;
@@ -2559,12 +2559,32 @@ export class QueueRepository {
     this.db.prepare("UPDATE outbox_entries SET tags = ? WHERE outbox_id = ?").run(JSON.stringify(tags), outboxId);
   }
 
+  /** The wake intents a delivery has claimed and has not finished settling (#4419): a drain's repair of a scrubbed notice leaves these alone,
+   *  since the send that holds one still decides, from its blank body, whether the notice goes back. */
+  private readonly wakeSendsInFlight = new Set<string>();
+
   private async deliverWakeIntent(
     outboxId: string,
     attempted: Set<string> = new Set(), // this pass's attempt history, inherited by any release it delivers
     eligible: (entry: OutboxEntry) => boolean = () => true,
     mayWake: (entry: OutboxEntry) => boolean = eligible,
     windowPeers: readonly string[] = [], // #4490: the rest of a closed wake window, offered to this send
+  ): Promise<"delivered" | "indeterminate" | "failed" | "skipped" | "retained"> {
+    const claimed: string[] = [];
+    try {
+      return await this.deliverWakeIntentRun(claimed, outboxId, attempted, eligible, mayWake, windowPeers);
+    } finally {
+      for (const id of claimed) this.wakeSendsInFlight.delete(id);
+    }
+  }
+
+  private async deliverWakeIntentRun(
+    claimed: string[], // filled with each intent this delivery claims, so deliverWakeIntent can release them when it ends
+    outboxId: string,
+    attempted: Set<string>,
+    eligible: (entry: OutboxEntry) => boolean,
+    mayWake: (entry: OutboxEntry) => boolean,
+    windowPeers: readonly string[],
   ): Promise<"delivered" | "indeterminate" | "failed" | "skipped" | "retained"> {
     if (!this.outbox) return "skipped";
     if (!this.transport) return "skipped"; // no transport → stays pending for a later drain
@@ -2683,6 +2703,7 @@ export class QueueRepository {
       return intents;
     })();
     const intent = group[0];
+    for (const member of group) { claimed.push(member.outboxId); this.wakeSendsInFlight.add(member.outboxId); }
     if (!intent) return superseded ? "failed" : "skipped";
     // Only deliver a wake for a qitem that actually exists. A wake intent whose
     // target qitem is missing — a caller-recorded id under this prefix (the route
@@ -2901,6 +2922,19 @@ export class QueueRepository {
     };
     const BATCH = 200;
     const horizon = (this.db.prepare("SELECT COALESCE(MAX(rowid),0) AS id FROM outbox_entries").get() as { id: number }).id;
+    // A handoff notice a scrub blanked after the guard held it is folded by no send (the guard keeps it apart), so it would stay held and blank
+    // and use the seat's quota. An unscoped drain (a scoped one, such as a rig's, leaves held messages as they are) writes it again in place
+    // from its record, or retires it when no record can. A notice a transfer fenced is the transfer's, and one a delivery is still settling is
+    // that delivery's (#4419).
+    if (!opts?.eligible) {
+      for (const { outbox_id: blank, audit_pointer: blankRow } of this.db.prepare(`SELECT outbox_id, audit_pointer FROM outbox_entries
+        WHERE delivery_state = 'retained' AND body = '' AND substr(outbox_id, 1, ?) = ?`)
+        .all(CLAIM_OVERRIDDEN_WAKE_PREFIX.length, CLAIM_OVERRIDDEN_WAKE_PREFIX) as Array<{ outbox_id: string; audit_pointer: string | null }>) {
+        if (this.wakeSendsInFlight.has(blank) || (blankRow && this.transferFence(blankRow))) continue;
+        this.restoreScrubbedKeptNotice(blank);
+        this.retireUnrebuildableNotice(blank);
+      }
+    }
     // Retire never-attempted obsolete notifications without materializing historical intents.
     if (!opts?.eligible) tally.failed += this.db.prepare(`UPDATE outbox_entries AS o SET delivery_state = 'failed',
       tags = json_insert(COALESCE(tags, '[]'), '$[#]', 'queue:wake-superseded')

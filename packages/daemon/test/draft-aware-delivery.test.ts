@@ -1818,6 +1818,91 @@ describe("supported seat and queue integration", () => {
       expect(f.outbox.coalescedInto("wake-intent-claim-overridden-77")).toEqual([]);
     });
 
+    it("a handoff notice held for a busy input and scrubbed after that send finished is written again in place, and does not use up the seat", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const staged = await stagedNotice(f, "unrelated-older");
+      f.bodies.a = "a draft in progress";
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "retained" });
+      await staged.scrub();
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ body: "" });
+      await f.repo.drainPendingWakeIntents();
+      const mended = f.outbox.getById(staged.noticeId)!;
+      expect(mended.deliveryState).toBe("retained");
+      expect(mended.body).toContain("qitem-successor-1");
+      expect(mended.body).not.toContain("flatseat");
+    });
+
+    it("a scrubbed handoff notice held for a row a transfer fenced is left blank and held, not written again, so no later send can fold it", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const staged = await stagedNotice(f, "unrelated-older");
+      f.bodies.a = "a draft in progress";
+      await f.repo.drainPendingWakeIntents();
+      await staged.scrub();
+      vi.spyOn(f.repo, "transferFence").mockImplementation(qitemId => qitemId === staged.qitemId
+        ? { fenced: true as const, destinationHostId: "host-b", archiveDigest: "a".repeat(64), reconciledAt: null } : undefined);
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "retained", body: "" });
+      f.outbox.retain({ outboxId: "held-later", senderSession: "orch@test", destinationSession: "worker@test", body: "a later request" }, f.guard.target("worker@test"));
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "retained", body: "" });
+    });
+
+    it("a blank handoff notice held for the seat that no record can write again is retired, so it leaves the seat's quota", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      f.outbox.retain({ outboxId: "wake-intent-claim-overridden-9001", senderSession: "orch@test", destinationSession: "worker@test", body: "", auditPointer: "qitem-gone" }, f.guard.target("worker@test"));
+      expect(f.outbox.heldCount("a")).toBe(1);
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById("wake-intent-claim-overridden-9001")).toMatchObject({ deliveryState: "retired" });
+      expect(f.outbox.heldCount("a")).toBe(0);
+    });
+
+    it("a drain that runs while the send of a scrubbed notice is still settling leaves the blank notice to that send, which sends it back", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const staged = await stagedNotice(f, "unrelated-older");
+      f.bodies.a = "a draft in progress";
+      let scrubbed = false;
+      const spy = vi.spyOn(f.tmux, "captureComposerSnapshot");
+      const read = spy.getMockImplementation()!;
+      spy.mockImplementation(async (...args) => {
+        const claimed = (f.db.prepare("SELECT delivery_state AS s FROM outbox_entries WHERE outbox_id = ?").get(staged.noticeId) as { s: string }).s === "sending";
+        if (claimed && !scrubbed) { scrubbed = true; await staged.scrub(); }
+        return read(...args);
+      });
+      // The guard has held the notice (blank, retained) and the send has not yet recorded its outcome: a second drain begins here.
+      let overlapped = false; let nested: Promise<unknown> | undefined;
+      const check = (f.repo as unknown as { keptNoticeScrubbedSinceClaim: (id: string) => boolean }).keptNoticeScrubbedSinceClaim;
+      vi.spyOn(f.repo as unknown as { keptNoticeScrubbedSinceClaim: (id: string) => boolean }, "keptNoticeScrubbedSinceClaim").mockImplementation(function (this: unknown, id: string) {
+        const entry = f.outbox.getById(staged.noticeId);
+        if (!overlapped && scrubbed && entry?.deliveryState === "retained" && entry.body === "") { overlapped = true; nested = f.repo.drainPendingWakeIntents(); }
+        return check.call(this, id);
+      });
+      await f.repo.drainPendingWakeIntents();
+      await nested;
+      expect(scrubbed).toBe(true);
+      expect(overlapped).toBe(true);
+      // The first send saw the blank it had left and sent the notice back; the overlapping drain did not write it first.
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "pending", body: "" });
+      expect(f.writes).toEqual([]);
+      f.bodies.a = "";
+      await f.repo.drainPendingWakeIntents();
+      expect(f.submissions).toHaveLength(1);
+      expect(f.submissions[0]).toContain("qitem-successor-1");
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "delivered" });
+    });
+
+    it("a drain scoped to one rig's untouched notices leaves a blank held notice as it is, and an unscoped drain writes it again", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const staged = await stagedNotice(f, "unrelated-older");
+      f.bodies.a = "a draft in progress";
+      await f.repo.drainPendingWakeIntents();
+      await staged.scrub();
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "retained", body: "" });
+      await f.repo.drainPendingWakeIntents({ eligible: entry => entry.deliveryState === "pending" });
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "retained", body: "" });
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById(staged.noticeId)!.body).toContain("qitem-successor-1");
+    });
+
     it("a blocker wake the guard ended as superseded leaves no held delivery in the row's transition history", async () => {
       const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
       fillTo100(f);
