@@ -14,7 +14,9 @@ import { HerdrAdapter } from "../src/domain/terminal/herdr-adapter.js";
 import type { ComposedView, OpenViewResult, TerminalProvider } from "../src/domain/terminal/terminal-provider.js";
 
 const servers: string[] = [];
-const server = (name: string) => { const socket = `tpin-${name}-${randomBytes(3).toString("hex")}`; servers.push(socket); return socket; };
+// The random suffix carries a non-digit sentinel: an all-digit hex run would parse as a
+// pid token to the tmux fixture sweep, which reaps dead-pid sockets from any worker.
+const server = (name: string) => { const socket = `tpin-${name}-s${randomBytes(3).toString("hex")}`; servers.push(socket); return socket; };
 const tmux = (socket: string, args: string[]) =>
   execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...args], { encoding: "utf8", stdio: "pipe", env: { ...process.env, TMUX: "" } });
 afterEach(() => { for (const socket of servers.splice(0)) { try { tmux(socket, ["kill-server"]); } catch { /* already gone */ } } });
