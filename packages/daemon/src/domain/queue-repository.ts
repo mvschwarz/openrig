@@ -8279,6 +8279,12 @@ export class QueueRepository {
       resolvedBy = transition.actorSession;
       transition = outbound;
     }
+    // A row to a registered shared channel is posted there as a notice (classifyOwnerNotification), people registered
+    // or not: its episode is that notice, its ledger that notice's receipts, as a person's.
+    if (resolvedBy === null && transition.ownerNotificationKind === "human-update" && item.state !== "blocked"
+      && item.destinationSession.endsWith("@external") && this.isSharedChannel(item.destinationSession)) {
+      return { notificationKey: `${item.qitemId}:${transition.transitionId}`, startedAt: transition.ts };
+    }
     const registry = loadRegistry();
     if (!registry.ok) return "inactive";
     // After that fallback the recipient is the human who answered: the row may be an agent's that was parked on them
