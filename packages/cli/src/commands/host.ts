@@ -1166,7 +1166,7 @@ Replying to the home by queue: linking lets the home reach this machine, not thi
   1. If a pull receiver stands for the home here, remove it: rig host remove <alias>. Pairing refuses while one holds the home's id, and rows it staged wait here for a pull that won't come.
   2. rig host pair <the home's address> --id <alias>. A person on the home approves it there (or someone at its terminal runs rig host approve <code>). Pairing gives this machine the home's operator token: full access to the home's API, not only replies.
   3. rig host doctor <alias>, so replies that name the home's host id resolve to this entry.
-Rows staged for the home before you paired stay staged (rig queue staged lists them): send those replies again.`)
+Rows staged for the home before you paired stay staged here, and pairing doesn't collect them: rig queue staged lists them, so leave them in place. A reply whose create said it was only staged ("Staged for pull") was never sent, so it can be sent again over the new route as a new rig queue create. A create whose outcome was unknown is different: retry it only with the --id it printed, never as a new create.`)
     .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN)")
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean; headersFile?: string }) => {

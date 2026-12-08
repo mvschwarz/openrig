@@ -152,8 +152,9 @@ describe("stuck sweep: rows staged for a pull receiver (#3269)", () => {
     expect(missing).toMatchObject({ destinationSession: "orch@rig-a", state: "pending" });
     expect(missing!.body).toContain("STUCK SWEEP FINDING (pull-receiver-missing)");
     // A home this machine dials can't pull at all, so the notice never leaves restoring pull delivery as the only way on.
-    expect(missing!.body).toContain("If laptop is the home this machine dials, it can't pull them at all: don't set pull delivery again; " +
-      "once this machine is paired with it, send the work again (rig host dial-home --help says how).");
+    expect(missing!.body).toContain("If laptop is the home this machine dials, it can't pull them at all: don't set pull delivery again. " +
+      "Pairing with it doesn't collect these rows either, so they stay listed here. Each was only staged, never sent, so once this " +
+      "machine is paired with the home the work can be sent again as a new create (rig host dial-home --help says how).");
   });
 
   // #4345: `host add` refuses an id that exists, so the notice names the command that works for the entry's state.

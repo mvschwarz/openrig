@@ -142,7 +142,9 @@ To reply to the home by queue (a seat answering a person there with `rig queue c
 2. `rig host pair <the home's address> --id <alias>`. A person on the home approves it there, or someone at its terminal runs `rig host approve <code>`. **Pairing gives the machine the home's operator token: full access to the home's API, not only replies.**
 3. `rig host doctor <alias>`, so a reply that names the home's host id resolves to this entry. Pairing alone doesn't record that id, and until the doctor run the create is refused (`unknown-host`) before anything is sent.
 
-A create then pushes to the home like any `http` entry, with the same retry rules: a retry with the create's `--id` after an unknown outcome makes one row. Rows staged for the home before pairing stay staged (`rig queue staged` lists them), so send those replies again.
+A create then pushes to the home like any `http` entry. After an unknown outcome, retry it with the create's own `--id`, which makes one row; don't send it again as a new create.
+
+Rows staged for the home before pairing stay staged on the machine, and pairing doesn't collect them: `rig queue staged` lists them, so leave them in place. A reply whose create reported it as only staged was never sent, so it can be sent again over the new route as a new create.
 
 When a person on the home sends a message to a seat on the machine outside Talk, and the machine has no route that delivers a queue create to the home, the reply line says so and names these steps. It does that once the machine knows its home's own host id, which it reads from the home when the channel connects. From Talk, the reply line says to answer in the conversation, as before.
 
