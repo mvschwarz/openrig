@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { promisify } from "node:util";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { killOwnTmuxServers, sweepStaleTmuxServers, tmuxSocketDirs } from "../../../test/tmux-fixture-sweep.js";
@@ -53,29 +52,38 @@ describe("tmux fixture sweep", () => {
     }
   });
 
-  it.runIf(available && deadPid !== undefined && process.getuid !== undefined)("stops a live fallback-dir server under a TMUX_TMPDIR override", async () => {
+  it.runIf(available && process.getuid !== undefined)("stops a live fallback-dir server under a TMUX_TMPDIR override", async () => {
     const fallbackDir = path.join("/tmp", `tmux-${process.getuid?.()}`);
     fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
     const overrideDir = fs.mkdtempSync("/tmp/or-sweep-");
-    const name = `openrig-sweeptest-${deadPid}-fallback${overrideDir.slice(-6)}`;
+    // The name's pid token is held LIVE until this test's own sweep: concurrent workers
+    // run startup sweeps while this file runs, and a dead token would let them reap the
+    // fixture mid-setup.
+    const holder = spawn("sleep", ["300"], { stdio: "ignore" });
+    const name = `openrig-sweeptest-${holder.pid}-fallback${overrideDir.slice(-6)}`;
     const socketPath = path.join(fallbackDir, name);
     const previous = process.env.TMUX_TMPDIR;
-    // Keep the server as our child so exit is observable even if the socket is unlinked.
-    const server = spawn("tmux", ["-D", "-f", "/dev/null", "-S", socketPath], { env: cleanEnv, stdio: "ignore" });
-    const closed = once(server, "close");
+    let panePid: number | undefined;
     try {
-      await expect.poll(() => fs.existsSync(socketPath)).toBe(true);
-      await exec(`tmux -S ${q(socketPath)} show-options -s`);
+      await exec(`tmux -S ${q(socketPath)} new-session -d -x 80 -y 24 ${q("sleep 300")}`);
+      // The pane process is the server's child: the server process ended iff it is dead.
+      panePid = Number((await exec(`tmux -S ${q(socketPath)} list-panes -a -F '#{pane_pid}'`)).trim());
+      expect(Number.isInteger(panePid) && panePid > 0).toBe(true);
+      holder.kill("SIGKILL");
+      await expect.poll(() => { try { process.kill(holder.pid, 0); return "alive"; } catch { return "dead"; } }, { timeout: 5_000 }).toBe("dead");
       process.env.TMUX_TMPDIR = overrideDir;
       sweepStaleTmuxServers();
       expect(tmuxSocketDirs().every((dir) => !fs.existsSync(path.join(dir, name)))).toBe(true);
-      await expect.poll(() => server.exitCode, { timeout: 10_000 }).toBe(0);
+      // Process death, not just socket removal: an unlink alone would leave the server —
+      // and this pane, its child — running on a destroyed socket path.
+      await expect.poll(() => { try { process.kill(panePid!, 0); return "alive"; } catch { return "dead"; } }, { timeout: 10_000 }).toBe("dead");
     } finally {
       if (previous === undefined) delete process.env.TMUX_TMPDIR;
       else process.env.TMUX_TMPDIR = previous;
+      holder.kill("SIGKILL");
+      if (panePid !== undefined) { try { process.kill(panePid, "SIGKILL"); } catch { /* already dead */ } }
+      await exec(`tmux -S ${q(socketPath)} kill-server 2>/dev/null || true`);
       fs.rmSync(overrideDir, { recursive: true, force: true });
-      server.kill();
-      await closed;
       fs.rmSync(socketPath, { force: true });
     }
   });
