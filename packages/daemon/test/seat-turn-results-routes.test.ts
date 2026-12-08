@@ -363,6 +363,20 @@ it("stores a retried older report the failed post held back, without replacing t
   expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: { history: { sampled: 2 } } }] } });
 });
 
+it("keeps the existing notice when an older failure is recovered after a later usage success", async () => {
+  const { post, usage, health, notices } = fixture();
+  expect((await post(2, "error", "first-run", "2099-12-03T08:00:10.000Z", "fail-2")).status).toBe(200);
+  expect((await usage("usage-stop", "2099-12-03T08:00:15.000Z", "stop")).status).toBe(200);
+  expect(notices()).toHaveLength(1);
+
+  expect((await post(1, "error", "first-run", "2099-12-03T08:00:05.000Z", "fail-1")).status).toBe(200);
+
+  expect(notices()).toHaveLength(1);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "succeeded", episode: null, counts: { failed: 2, succeeded: 1 },
+  } }] } });
+});
+
 it.each([["success first", true], ["success late", false]] as const)(
   "keeps the after-success episode stable through window rollover (%s)", async (_name, successFirst) => {
   const { post, usage, health, notices } = fixture();

@@ -117,16 +117,16 @@ function episodeToContinue(db: Database.Database, nodeId: string, generation: st
  *  display window it stays dropped as before: the window is the disclosed limit. */
 function storeRecoveredReport(db: Database.Database, report: Report & { outcome: Outcome }): void {
   const { nodeId, generation, reporterId, sequence: reporterSequence, source, at, marker, outcome, entryId } = report;
-  const next = db.prepare(`SELECT sequence FROM seat_turn_results WHERE node_id = ? AND generation = ?
+  const next = db.prepare(`SELECT sequence, episode, observed_at AS at FROM seat_turn_results WHERE node_id = ? AND generation = ?
     AND reporter_id = ? AND reporter_sequence > ? ORDER BY sequence ASC LIMIT 1`)
-    .get(nodeId, generation, reporterId, reporterSequence) as { sequence: number } | undefined;
+    .get(nodeId, generation, reporterId, reporterSequence) as Pick<Row, "sequence" | "episode" | "at"> | undefined;
   if (!next) return;
   if ((db.prepare(`SELECT COUNT(*) AS count FROM seat_turn_results WHERE node_id = ? AND generation = ?
     AND sequence > ?`).get(nodeId, generation, next.sequence) as { count: number }).count >= LIMIT) return;
   // The newer same-reporter row the recovery lands under: a failed row of the same run carries
   // the episode that run already opened, and the recovered failure joins it.
-  const join = db.prepare(`SELECT episode FROM seat_turn_results WHERE node_id = ? AND generation = ?
-    AND sequence = ?`).get(nodeId, generation, next.sequence) as { episode: number | null } | undefined;
+  const successAt = next.episode === null ? null : usageSuccessSince(db, nodeId, generation, at);
+  const separatedBySuccess = successAt !== null && successAt < next.at;
   // Slide the rows from the insertion slot up one place, without reordering them: negate first,
   // then flip back — the (node, generation, sequence) key stays unique throughout.
   db.prepare(`UPDATE seat_turn_results SET sequence = -sequence WHERE node_id = ? AND generation = ? AND sequence >= ?`)
@@ -136,7 +136,7 @@ function storeRecoveredReport(db: Database.Database, report: Report & { outcome:
   const below = db.prepare(`SELECT episode, observed_at AS at FROM seat_turn_results WHERE node_id = ? AND generation = ?
     AND sequence < ? ORDER BY sequence DESC LIMIT 1`).get(nodeId, generation, next.sequence) as
     { episode: number | null; at: string } | undefined;
-  const episode = join?.episode != null && !usageSuccessSince(db, nodeId, generation, at) ? join.episode
+  const episode = next.episode !== null && !separatedBySuccess ? next.episode
     : outcome === "succeeded" ? null
     : outcome === "failed"
       ? below?.episode != null && !usageSuccessSince(db, nodeId, generation, below.at)
