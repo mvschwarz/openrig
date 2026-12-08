@@ -287,6 +287,14 @@ describe("count and floor units of context-usage-threshold", () => {
       expect(deliveries).toHaveLength(1);
     });
 
+    it.each([[999, false], [1000, true], [1001, true]])("a floor of %i tokens against a threshold of 1000 acts: %s (the threshold itself counts)", async (tokens, acts) => {
+      reading = known({ floor: { status: "known", tokens, compactionAt: "2026-08-28T09:00:00.000Z", afterAt: "2026-08-28T09:01:00.000Z", afterBasis: "b" } });
+      const job = register({ thresholdFloorTokens: 1000 });
+      const r = await run(job.jobId);
+      if (acts) expect(r.outcome).toMatchObject({ action: "send", conditionReceipt: "floor:launch-1" });
+      else expect(r.outcome).toMatchObject({ action: "skip", reason: "context_usage_below_threshold" });
+    });
+
     it("no reading at all is unknown too, and a later known one still acts", async () => {
       reading = null;
       const job = register({ thresholdFloorTokens: 1000 });

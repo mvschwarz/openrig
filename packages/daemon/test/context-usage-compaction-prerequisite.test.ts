@@ -136,4 +136,60 @@ describe("a dependent watch after an adoption (a prerequisite receipt names the 
     expect((await tick(a.jobId)).outcome).toMatchObject({ action: "send", conditionReceipt: "compactions:g1" });
     expect((await tick(b.jobId)).outcome).toMatchObject({ action: "send" });
   });
+
+  // r5: B acts on A's SUCCESSFUL receipt for the current launch (notice delivered, any declared action completed), not on
+  // the generation and time A recorded before it tried to deliver.
+  const ACTION = "policy: context-usage-threshold\ntarget:\n  session: dev-impl@test-rig\ncontext:\n  continuity_action:\n    type: create-cutover-baton\n    destination: mechanic@test-rig\n    body: Owned cutover baton.\n";
+  const countWithAction = (n: number) => repo.register({ policy: "context-usage-threshold", specYaml: ACTION,
+    targetSession: "dev-impl@test-rig", intervalSeconds: 60, registeredBySession: "ops@kernel", thresholdCompactions: n });
+
+  it.each(["failed", "retained"] as const)("A's notice was %s: B does not act on A's attempt, even in the same launch and generation", async (status) => {
+    deliveryStatus = status;
+    report(1, "own", "g1");
+    const a = count(1);
+    expect((await tick(a.jobId)).outcome).toMatchObject({ action: "send" });
+    expect(repo.getByIdOrThrow(a.jobId)).toMatchObject({ lastFiredCondition: null, lastFiredGeneration: null, lastFireAt: null });   // nothing succeeded: no receipt, no fire time
+    const b = count(1, a.jobId);
+    expect((await tick(b.jobId)).outcome).toMatchObject({ action: "skip", reason: "required_watchdog_receipt_missing" });
+    deliveryStatus = "ok";
+    await tick(a.jobId);
+    expect((await tick(b.jobId)).outcome).toMatchObject({ action: "send" });
+  });
+
+  it("A's action completed but its notice failed: B waits for the notice, then acts", async () => {
+    deliveryStatus = "failed";
+    report(1, "own", "g1");
+    const a = countWithAction(1);
+    await tick(a.jobId);
+    // Nothing succeeded, so no fire is recorded: not the generation, not the time (the notice did not go).
+    expect(repo.getByIdOrThrow(a.jobId)).toMatchObject({ lastFiredGeneration: null, lastFireAt: null, lastFiredCondition: null });
+    const b = count(1, a.jobId);
+    expect((await tick(b.jobId)).outcome).toMatchObject({ action: "skip", reason: "required_watchdog_receipt_missing" });
+    deliveryStatus = "ok";
+    await tick(a.jobId);
+    expect((await tick(b.jobId)).outcome).toMatchObject({ action: "send" });
+  });
+
+  it("B does not act in the scan pass in which A succeeded; the next pass does (the scan-order boundary)", async () => {
+    report(1, "own", "g1");
+    const a = count(1);
+    const b = count(1, a.jobId);
+    const pass = clock.toISOString();
+    expect((await engine().evaluate(repo.getByIdOrThrow(a.jobId), pass)).outcome).toMatchObject({ action: "send" });
+    expect((await engine().evaluate(repo.getByIdOrThrow(b.jobId), pass)).outcome).toMatchObject({ action: "skip", reason: "required_watchdog_receipt_not_yet_eligible" });
+    clock = new Date(clock.getTime() + 60000);
+    expect((await engine().evaluate(repo.getByIdOrThrow(b.jobId), clock.toISOString())).outcome).toMatchObject({ action: "send" });
+  });
+
+  it("a delivered A followed by an adoption: B acts, on the success's own time", async () => {
+    report(1, "own", "g1");
+    const a = count(1);
+    await tick(a.jobId);
+    const done = repo.getByIdOrThrow(a.jobId);
+    expect(done.lastFiredCondition).toBe("compactions:g1");
+    expect(Date.parse(done.lastFireAt!)).toBeLessThanOrEqual(clock.getTime());
+    tenures([["g1", "initial"], ["g2", "adopt"]]);
+    const b = count(1, a.jobId);
+    expect((await tick(b.jobId)).outcome).toMatchObject({ action: "send" });
+  });
 });

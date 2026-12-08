@@ -11,7 +11,7 @@ import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { PiUsageEntriesStore, validPiUsageFact } from "../src/domain/pi-usage-entries-store.js";
 import { extractPiUsageFacts } from "../src/domain/pi-usage-facts.js";
-import { claudeContextTokens, readObservedCompactions, recordPiCompactions, AFTER_BASIS_CLAUDE } from "../src/domain/compaction-observations.js";
+import { claudeContextTokens, readObservedCompactions, readCompactionCondition, recordPiCompactions, AFTER_BASIS_CLAUDE } from "../src/domain/compaction-observations.js";
 import { Hono } from "hono";
 import { activityRoutes } from "../src/routes/activity.js";
 import os from "node:os";
@@ -466,6 +466,73 @@ describe("observed compactions (#4219)", () => {
         expect(plan, name).toContain("idx_pi_usage_entries_node_kind");
         expect(plan, name).not.toMatch(/SCAN (e|pi_usage_entries)\b/);
       }
+    });
+
+    // Pi's entry times are the runner's own strings: they may carry an offset, and a stored one may not be a time at all.
+    const comp = (id: string, ts: string) => ({ type: "compaction", id, parentId: "a1", timestamp: ts, summary: "s", tokensBefore: 120000, usage: { input: 5, output: 5 } });
+    const turn = (id: string, ts: string, input: number) => ({ type: "message", id, timestamp: ts, message: { role: "assistant", usage: { input, output: 1, cacheRead: 0, cacheWrite: 0 } } });
+    const afters = () => pi().occupants.flatMap((o: any) => o.observations).map((o: any) => o.tokensAfter);
+
+    it("an entry whose time can't be read is never the seat's own compaction, whether posted or already stored", () => {
+      post([entries[0]!, comp("bad", "!")]);
+      expect(pi().occupants[0]).toMatchObject({ count: 0, unresolvedCount: 0 });
+      post([comp("c9", "2026-04-24T12:00:00.000Z")]);
+      expect(pi().occupants[0].count).toBe(1);
+      db.prepare("UPDATE pi_usage_entries SET entry_timestamp = 'not a time' WHERE entry_id = 'c9'").run();   // stored before the reader knew
+      expect(pi().occupants[0]).toMatchObject({ count: 0, unresolvedCount: 0 });
+      // The count a watch reads is the same: a threshold of 1 has nothing to act on.
+      tenures([["g1", "initial"]]);
+      expect(readCompactionCondition(db, nodeId, "pi")).toMatchObject({ status: "known", count: 0 });
+    });
+
+    it("the first turn after a compaction is chosen by instant: an earlier turn written with an offset is not its floor", () => {
+      // 12:30+01:00 is 11:30Z, before the compaction at 12:10Z, though it sorts after it as text.
+      post([entries[0]!, comp("c1", "2026-12-08T12:10:00Z"), turn("early", "2026-12-08T12:30:00+01:00", 500), turn("late", "2026-12-08T12:40:00Z", 700)]);
+      expect(afters()).toEqual([700]);
+    });
+
+    it("a turn at the very instant of the compaction (another offset) is not after it", () => {
+      post([entries[0]!, comp("c1", "2026-12-08T13:10:00+01:00"), turn("same", "2026-12-08T12:10:00Z", 300)]);
+      expect(afters()).toEqual([null]);
+      post([turn("next", "2026-12-08T12:20:00Z", 900)]);
+      expect(afters()).toEqual([900]);
+    });
+
+    it("each compaction's floor is its own first turn by instant, with the next compaction as the end of its interval", () => {
+      post([entries[0]!, comp("c1", "2026-12-08T12:10:00Z"), comp("c2", "2026-12-08T13:30:00+01:00"), turn("e", "2026-12-08T12:20:00Z", 1000), turn("f", "2026-12-08T12:40:00Z", 2000)]);
+      expect(afters()).toEqual([1000, 2000]);
+    });
+
+    it("a turn with an unreadable time is no one's floor, and an unset floor is not pinned by it", () => {
+      post([entries[0]!, comp("c1", "2026-12-08T12:10:00Z"), turn("junk", "!", 111), turn("ok", "2026-12-08T12:20:00Z", 222)]);
+      expect(afters()).toEqual([222]);
+    });
+
+    // One instant (2026-12-08 12:10:00Z) written four ways; a turn `delta` minutes from it is after it only when delta > 0.
+    const forms: Array<[string, (ms: number) => string]> = [
+      ["Z", (ms) => new Date(ms).toISOString().replace(".000Z", "Z")],
+      ["Z with ms", (ms) => new Date(ms).toISOString()],
+      ["+01:00", (ms) => new Date(ms + 3600000).toISOString().replace(".000Z", "+01:00")],
+      ["-05:00", (ms) => new Date(ms - 5 * 3600000).toISOString().replace(".000Z", "-05:00")],
+    ];
+    const I = Date.parse("2026-12-08T12:10:00Z");
+    const CASES = forms.flatMap(([cf, cw]) => forms.flatMap(([tf, tw]) => ([[-30, false], [0, false], [10, true]] as const).map(([delta, after]) => ({ cf, tf, delta, after, cw, tw }))));
+    it.each(CASES)("compaction as $cf, turn as $tf, $delta min from it: after = $after", ({ delta, after, cw, tw }) => {
+      post([entries[0]!, comp("c1", cw(I)), turn("t", tw(I + delta * 60000), 4242)]);
+      expect(afters()).toEqual([after ? 4242 : null]);
+    });
+
+    it("a first own entry with an unreadable time does not mask the real compactions: the latest is the real one", () => {
+      post([entries[0]!, comp("bad", "!"), comp("c1", "2026-04-24T12:00:00.000Z"), turn("t", "2026-04-24T12:05:00.000Z", 777)]);
+      tenures([["g1", "initial"]]);
+      expect(readCompactionCondition(db, nodeId, "pi")).toMatchObject({ status: "known", count: 1, floor: { status: "known", tokens: 777 } });
+    });
+
+    it("a floor already stored from before the compaction is not read as its floor", () => {
+      post([entries[0]!, comp("c1", "2026-12-08T12:10:00Z")]);
+      db.prepare("UPDATE compaction_readings SET tokens_after = 5, after_at = '2026-12-08T11:00:00Z', after_basis = 'x' WHERE pi_entry_id = 'c1'").run();
+      tenures([["g1", "initial"]]);
+      expect(readCompactionCondition(db, nodeId, "pi")).toMatchObject({ status: "known", count: 1, floor: { status: "unknown", reason: "after_not_settled" } });
     });
 
     it("two compactions then one turn: the turn is only the later compaction's after, the earlier stays unknown", () => {
