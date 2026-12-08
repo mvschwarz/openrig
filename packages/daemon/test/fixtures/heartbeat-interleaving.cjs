@@ -11,6 +11,8 @@ if (dir) {
   const run = proto.run;
   const requested = path.join(dir, 'requested');
   const result = path.join(dir, 'heartbeat-result');
+  // The heartbeat worker's first write. A test arms only after it, so the race starts with the worker writing.
+  const workerBeat = path.join(dir, 'worker-beat');
   const sleep = new Int32Array(new SharedArrayBuffer(4));
   proto.get = function (...args) {
     const value = get.apply(this, args);
@@ -38,14 +40,20 @@ if (dir) {
               : false;
     if (!target || fs.existsSync(requested)) return value;
     fs.writeFileSync(requested, mode);
-    const deadline = Date.now() + 15000;
+    // One heartbeat interval plus the worker's busy timeout is about 10 s; the rest is slack for a slow runner.
+    const deadline = Date.now() + 30000;
     while (!fs.existsSync(result) && Date.now() < deadline) Atomics.wait(sleep, 0, 0, 10);
-    if (!fs.existsSync(result)) throw new Error('heartbeat did not reach the controlled interleaving');
+    if (!fs.existsSync(result)) {
+      throw new Error(`heartbeat did not reach the controlled interleaving (the heartbeat worker had written before: ${fs.existsSync(workerBeat) ? 'yes' : 'no'})`);
+    }
     return value;
   };
   proto.run = function (...args) {
-    if (isMainThread || !workerData?.sql || this.source !== workerData.sql || !fs.existsSync(requested) || fs.existsSync(result)) {
-      return run.apply(this, args);
+    if (isMainThread || !workerData?.sql || this.source !== workerData.sql) return run.apply(this, args);
+    if (!fs.existsSync(requested) || fs.existsSync(result)) {
+      const value = run.apply(this, args);
+      if (!fs.existsSync(workerBeat)) fs.writeFileSync(workerBeat, '');
+      return value;
     }
     try {
       const value = run.apply(this, args);
