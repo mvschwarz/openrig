@@ -319,13 +319,23 @@ export type CompactionCondition =
       | { status: "unknown"; reason: "no_own_compaction_yet" | "after_not_settled" | "newer_unresolved" };
   };
 
+function hasTenure(db: Database, nodeId: string): boolean {
+  try { return db.prepare("SELECT 1 FROM occupant_tenures WHERE node_id = ? LIMIT 1").get(nodeId) !== undefined; } catch { return false; }
+}
+
 export function readCompactionCondition(db: Database, nodeId: string, runtime: string | null): CompactionCondition {
   // The launch key does not depend on the reading: an unknown reading carries it too, so "already told for this launch"
   // is decided the same way whatever a later reading turns out to be.
   let launchKey: string | null = null;
   try { launchKey = new SessionRegistry(db).occupantLaunchKey(nodeId); } catch { /* no ledger: no key */ }
   const read = readObservedCompactions(db, nodeId, runtime);
-  if (read.status === "unknown") return { status: "unknown", reason: read.reason, launchKey };
+  if (read.status === "unknown") {
+    // The launch check comes first: a seat that has tenures but no OpenRig launch (adopted or attached) can never be counted,
+    // whatever its runtime has yet to report, so "a later reading will act" would be untrue. No tenure at all and an unreadable
+    // record keep their own reasons.
+    if (!launchKey && read.reason !== "record_unavailable" && hasTenure(db, nodeId)) return { status: "unknown", reason: "no_recorded_launch", launchKey };
+    return { status: "unknown", reason: read.reason, launchKey };
+  }
   try {
     const current = read.occupants.find((o) => o.current);
     if (!current) return { status: "unknown", reason: "no_live_occupant", launchKey };

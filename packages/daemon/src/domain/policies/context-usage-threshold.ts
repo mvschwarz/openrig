@@ -173,9 +173,9 @@ export function makeContextUsageThresholdPolicy(
             target: job.target,
             message: noLaunch
               ? `Context watch ${job.jobId} will not act on ${job.target.session}: count and floor watches need a recorded OpenRig launch of the seat, ` +
-                `and it has none (it was adopted or attached, not launched by OpenRig), so the ${level} threshold can't be checked. A token or percent watch reads its context use instead. This won't repeat for this seat.`
+                `and it has none (it was adopted or attached, not launched by OpenRig), so the ${level} threshold can't be checked. A token or percent watch reads its context use instead. This watch won't repeat this notice for this occupant.`
               : `Context watch ${job.jobId} can't read ${job.target.session}'s ${compactionUnit ? "compactions" : "context use"} (${detail}), so it can't tell ` +
-              `whether the ${level} threshold is reached. It acts on the next ${compactionUnit ? "reading" : "fresh sample"}, and won't repeat this for this occupant.`,
+              `whether the ${level} threshold is reached. It acts on the next ${compactionUnit ? "reading" : "fresh sample"}. This watch won't repeat this notice for this occupant.`,
             notes: { ...notes, unreadable: reason },
             conditionReceipt: prefix + [...told, reason].sort().join(","),
             notice: true,

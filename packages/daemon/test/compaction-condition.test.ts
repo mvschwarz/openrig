@@ -141,6 +141,21 @@ describe("the count and floor reading for a watchdog condition (#4219)", () => {
     expect(cond()).toEqual({ status: "unknown", reason: "no_recorded_launch", launchKey: null });
   });
 
+  it("an adopted seat whose runtime reports nothing yet (Pi without usage facts, Codex) still has no recorded launch to count from", () => {
+    tenures([["g1", "adopt"]]);
+    // The launch check comes first: the missing launch, not the missing facts, is why the watch can never act.
+    expect(cond("pi")).toEqual({ status: "unknown", reason: "no_recorded_launch", launchKey: null });
+    expect(cond("codex")).toEqual({ status: "unknown", reason: "no_recorded_launch", launchKey: null });
+    // A seat with no tenure at all and a broken record keep their own reasons.
+    db.prepare("DELETE FROM occupant_tenures WHERE node_id = ?").run(nodeId);
+    expect(cond("pi")).toMatchObject({ status: "unknown", reason: "pi_usage_facts_not_reported", launchKey: null });
+  });
+
+  it("a Pi seat WITH a recorded launch and no usage facts keeps its own reason and its launch key", () => {
+    tenures([["g1", "initial"], ["g2", "adopt"]]);
+    expect(cond("pi")).toEqual({ status: "unknown", reason: "pi_usage_facts_not_reported", launchKey: "g1" });
+  });
+
   it("an OpenRig launch followed by an adoption keeps the launch's key and reads known", () => {
     tenures([["g1", "initial"], ["g2", "adopt"]]);
     report(1, "own", "g2");

@@ -243,20 +243,26 @@ describe("count and floor units of context-usage-threshold", () => {
       expect(deliveries).toHaveLength(1);
       expect(deliveries[0]!.message).toContain("can't read");
       expect(deliveries[0]!.message).toContain(words);
+      expect(deliveries[0]!.message).toContain("This watch won't repeat this notice for this occupant.");
       expect(repo.getByIdOrThrow(job.jobId).lastFiredGeneration).toBeNull();
       expect(await run(job.jobId)).toMatchObject({ history: null, meaningful: false });
       expect(deliveries).toHaveLength(1);
     });
 
-    it("a seat with no OpenRig launch on record is told so once, the notice makes no promise, and the watch never fires", async () => {
+    it.each([
+      ["count", { thresholdCompactions: 1 }, "1-compaction"],
+      ["floor", { thresholdFloorTokens: 1000 }, "1000-token floor"],
+    ])("a seat with no OpenRig launch on record is told so once (%s watch), the notice makes no promise, and the watch never fires", async (_n, spec, level) => {
       reading = { status: "unknown", reason: "no_recorded_launch", launchKey: null };
-      const job = register({ thresholdCompactions: 1 });
+      const job = register(spec as any);
       const first = await run(job.jobId);
       expect(first.outcome).toMatchObject({ action: "send", notice: true, notes: { unreadable: "no_recorded_launch" } });
       expect(deliveries).toHaveLength(1);
       const text = deliveries[0]!.message;
       expect(text).toContain("recorded OpenRig launch");
       expect(text).toContain("will not act on");
+      expect(text).toContain(level);
+      expect(text).toContain("This watch won't repeat this notice for this occupant.");
       expect(text).not.toContain("no live occupant");
       expect(text).not.toMatch(/acts on the next/);
       expect(repo.getByIdOrThrow(job.jobId).lastFiredGeneration).toBeNull();

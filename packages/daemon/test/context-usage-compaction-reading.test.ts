@@ -61,6 +61,8 @@ describe("a count watchdog reading real compaction events", () => {
   });
   const job = (n: number) => repo.register({ policy: "context-usage-threshold", specYaml: "policy: context-usage-threshold\ntarget:\n  session: dev-impl@test-rig\n",
     targetSession: "dev-impl@test-rig", intervalSeconds: 60, registeredBySession: "ops@kernel", thresholdCompactions: n });
+  const floorJob = (tokens: number) => repo.register({ policy: "context-usage-threshold", specYaml: "policy: context-usage-threshold\ntarget:\n  session: dev-impl@test-rig\n",
+    targetSession: "dev-impl@test-rig", intervalSeconds: 60, registeredBySession: "ops@kernel", thresholdFloorTokens: tokens });
   const tick = (id: string) => engine().evaluate(repo.getByIdOrThrow(id));
 
   it("counts only the seat's own reports, once each, whatever order they arrive in", async () => {
@@ -119,6 +121,25 @@ describe("a count watchdog reading real compaction events", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]!.message).toContain("recorded OpenRig launch");
     expect(sent[0]!.message).not.toMatch(/acts on the next/);
+  });
+
+  it.each(["count", "floor"])("an adopted Pi seat with no usage facts and no OpenRig launch is told it has no recorded launch, not that a next reading will act (%s watch)", async (kind) => {
+    db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(nodeId);
+    tenures([["g1", "adopt"]]);
+    const j = kind === "count" ? job(1) : floorJob(1000);
+    expect((await tick(j.jobId)).outcome).toMatchObject({ action: "send", notice: true, notes: { unreadable: "no_recorded_launch" } });
+    await tick(j.jobId);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.message).toContain("recorded OpenRig launch");
+    expect(sent[0]!.message).not.toMatch(/acts on the next/);
+  });
+
+  it("a Pi seat with a recorded launch and no usage facts is still told the next reading will act", async () => {
+    db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(nodeId);
+    tenures([["g1", "initial"]]);
+    const j = job(1);
+    expect((await tick(j.jobId)).outcome).toMatchObject({ action: "send", notice: true, notes: { unreadable: "pi_usage_facts_not_reported" } });
+    expect(sent[0]!.message).toMatch(/acts on the next reading/);
   });
 
   it("a seat OpenRig launched and then adopted keeps its launch, so the count fires as before", async () => {
