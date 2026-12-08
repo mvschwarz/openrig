@@ -3491,6 +3491,34 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     expect(text?.includes("Team culture."), text).toBe(carried);
   });
 
+  // Codex decides whether a project is trusted before it reads the project's own .codex/config.toml layers (0.164.0 config
+  // loader), so a trusted entry found only there is no evidence: with the bootstrap trust write failed and the repository marked
+  // untrusted in the user config, Codex falls back to that repository, skips AGENTS.md, and the launch must carry the block.
+  it("a fresh launch whose only trust for its folder is in the folder's own .codex/config.toml carries the block", async () => {
+    const cwd = "/repo/sub";
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      [`${cwd}/AGENTS.md`]: cultureBlock("Team culture."),
+      [`${HOME}/config.toml`]: 'projects = { "/repo" = { trust_level = "untrusted" } }\n',
+      [`${cwd}/.codex/config.toml`]: `projects = { "${cwd}" = { trust_level = "trusted" } }\n` }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    // The attempt to add the folder's trust to the user config fails (other writes there go through).
+    const write = fs.writeFile;
+    fs.writeFile = (path: string, content: string) => {
+      if (path === `${HOME}/config.toml` && content.includes(cwd)) throw new Error("EACCES: permission denied");
+      write(path, content);
+    };
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(cwd), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    expect(fs._store[`${HOME}/config.toml`]).not.toContain(cwd);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(` -C '${cwd}'`))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text).toContain("Team culture.");
+  });
+
   // #4247: a launch wrapper runs after OpenRig's environment and can select another Codex home, whose config OpenRig doesn't
   // read, so a launch through one carries the block even when AGENTS.md holds it as its source reads.
   it("a fresh launch through a launch wrapper carries a block the seat's AGENTS.md holds", async () => {
