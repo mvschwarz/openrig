@@ -66,10 +66,12 @@ export function headersFileOpenToOthers(file: string, stat: (path: string) => { 
 }
 
 /** What a request with extra headers does with a redirect: it isn't followed, because fetch would carry the headers to
- *  the new address, even another origin. The caller's own "error" choice is kept. */
-export function redirectWithHeaders(headers: Record<string, string>, requested: "follow" | "manual" | "error" | undefined):
-  "follow" | "manual" | "error" | undefined {
-  if (Object.keys(headers).length === 0) return requested;
+ *  the new address, even another origin. The caller's own "error" choice is kept. `fileRead`: a configured headers file was
+ *  read for this request, so a redirect isn't followed even when nothing from it is sent (a reverse host's file with no door
+ *  pass), as before the filter left such a file's headers out: a door's redirect to its login page is reported, not followed. */
+export function redirectWithHeaders(headers: Record<string, string>, requested: "follow" | "manual" | "error" | undefined,
+  fileRead = false): "follow" | "manual" | "error" | undefined {
+  if (Object.keys(headers).length === 0 && !fileRead) return requested;
   return requested === "error" ? "error" : "manual";
 }
 

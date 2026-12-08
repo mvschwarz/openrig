@@ -815,7 +815,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     try {
       // With the door's pass on it, a redirect isn't followed at that machine (the channel keeps this choice), so the pass never goes
       // to another address: the same rule the read-through keeps.
-      const redirect = redirectWithHeaders(extra.headers, undefined);
+      const redirect = redirectWithHeaders(extra.headers, undefined, !!entry.headers_file);
       const r = await hub.fetchVia(undefined)(`${reverseHostUrl(entry.id)}${path}`, { method, headers, signal: c.req.raw.signal,
         ...(redirect !== undefined ? { redirect } : {}), ...(body !== undefined ? { body } : {}) });
       // The headers the machine passed (its answer allowlist): the content type and the queue's page markers, so a --limit read still

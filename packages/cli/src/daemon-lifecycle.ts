@@ -2249,6 +2249,12 @@ export interface KernelReadyResult {
 /** What to tell a person when daemon start skipped the kernel on purpose (kernel_state `skipped`).
  *  The daemon also skips when a kernel rig already exists (kernel-boot.ts); that rig need not be running.
  *  Preserve the daemon's detailed reason when the kernel stayed down or an interrupted restore could not continue. */
+/** What a kernel wait stopped by OPENRIG_URL's entrance says: the entrance, not a timeout, and how to get past it. */
+export function kernelEntranceMessage(entrance: string): string {
+  return `Error: couldn't read the kernel's state through OPENRIG_URL's entrance: ${entrance}.\n`
+    + "Fix: renew the pass in OPENRIG_HEADERS_FILE (or make the file readable), then run rig daemon status.";
+}
+
 export function skippedKernelMessage(detail: string | null): string {
   const d = detail ?? "";
   return d === "kernel rig already managed"
@@ -2268,12 +2274,13 @@ export async function waitForKernelReady(
   const checkOwner = ownerClient.localOwnerCheckEnabled();
   const deadline = Date.now() + timeoutMs;
   let last: KernelReadyResult = { ok: false, kernelState: null, variant: null, detail: null };
-  // OPENRIG_URL's entrance (a sign-in door) wants its headers on every poll; a redirect isn't followed, so they go nowhere else.
-  // A file that can't be read ends the wait with its reason, never polls without them.
-  let door: Record<string, string>;
-  try { door = openRigUrlHeaders(baseUrl); } catch (error) { return { ...last, detail: (error as Error).message, entrance: (error as Error).message }; }
-  const redirect = redirectWithHeaders(door, undefined);
   while (Date.now() < deadline) {
+    // OPENRIG_URL's entrance (a sign-in door) wants its headers on every poll, read for each one as DaemonClient reads them for each
+    // request, so a pass renewed during the wait is the one sent; a redirect isn't followed, so they go nowhere else. A file that
+    // can't be read ends the wait with its reason, never polls without them.
+    let door: Record<string, string>;
+    try { door = openRigUrlHeaders(baseUrl); } catch (error) { return { ...last, detail: (error as Error).message, entrance: (error as Error).message }; }
+    const redirect = redirectWithHeaders(door, undefined);
     try {
       if (checkOwner) await ownerClient.assertLocalOwner(Math.min(1000, Math.max(1, deadline - Date.now())));
       // Once admitted, keep the final request even if an unknown owner check consumed the remainder.

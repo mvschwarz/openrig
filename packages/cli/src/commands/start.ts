@@ -11,6 +11,7 @@ import {
   startDaemon,
   waitForKernelReady,
   skippedKernelMessage,
+  kernelEntranceMessage,
   type LifecycleDeps, daemonStatusGuard } from "../daemon-lifecycle.js";
 import { shouldAutoStartDaemon } from "../daemon-reachability.js";
 import { freshSeatCommand, launchFreshSeat } from "../fresh-seat-command.js";
@@ -337,7 +338,12 @@ ever run). Left-out rigs don't change the exit code.
         }
         if (!opts.json) console.log("Continuing with your other rigs.");
       } else if (!kernelResult.ok) {
-        if (kernelResult.kernelState === "skipped") {
+        if (kernelResult.entrance) {
+          // OPENRIG_URL's entrance (a sign-in door) stopped the wait, so this says nothing about the kernel: name the entrance.
+          console.error(kernelEntranceMessage(kernelResult.entrance));
+          process.exitCode = 1;
+          return;
+        } else if (kernelResult.kernelState === "skipped") {
           // This command does not restore a kernel the daemon skipped; say why, and the way back.
           if (!opts.json) console.log(skippedKernelMessage(kernelResult.detail));
         } else {

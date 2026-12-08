@@ -53,7 +53,8 @@ export interface HttpHostEntry {
    *  service token), read at call time and sent on every request to `url`, never to another origin. */
   headers_file?: string;
   /** Not a hosts.yaml field: a reverse host projected as http (registryVia) names the only headers its channel carries from
-   *  headers_file, so a file naming another is refused when read rather than dropped on the way (readHostHeaders). */
+   *  headers_file, so another name in that file is left out with a warning when read, rather than dropped on the way unsaid
+   *  (readHostHeaders). */
   headers_carried?: readonly string[];
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";

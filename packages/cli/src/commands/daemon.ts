@@ -344,7 +344,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // know whether the kernel itself reached ready. Operators who
         // need a kernel-ready signal opt in here.
         if (opts.waitForKernel) {
-          const { waitForKernelReady, skippedKernelMessage } = await import("../daemon-lifecycle.js");
+          const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage } = await import("../daemon-lifecycle.js");
           const { attentionLines, checkKernelAttention } = await import("../seat-attention.js");
           const { DaemonClient } = await import("../client.js");
           const timeoutMs = opts.waitForKernelMs && /^\d+$/.test(opts.waitForKernelMs)
@@ -364,8 +364,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             process.exitCode = 1;
           } else if (result.entrance) {
             // OPENRIG_URL's entrance stopped the wait early, so this says nothing about the kernel: name the entrance, not a timeout.
-            console.error(`Error: couldn't read the kernel's state through OPENRIG_URL's entrance: ${result.entrance}.\n`
-              + "Fix: renew the pass in OPENRIG_HEADERS_FILE (or make the file readable), then run rig daemon status.");
+            console.error(kernelEntranceMessage(result.entrance));
             process.exitCode = 1;
           } else {
             // Honest 3-part error per banked discipline.
