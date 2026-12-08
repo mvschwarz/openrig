@@ -269,7 +269,11 @@ export class SeatLaunchEnvironment {
     claudeTokenStep?: string;
     /** Told why the returned command leaves `claudeTokenStep` out, for the launch's not-applied warning. The reason names
      *  the failed check and never a value read from the pane or the session. */
-    onClaudeTokenOmitted?: (reason: string) => void } = {}): Promise<string> {
+    onClaudeTokenOmitted?: (reason: string) => void;
+    /** The legacy pod-less Codex resume only (#3703, Root 12-08): when the correction fails for a selected account home or a
+     *  launch wrapper, start anyway on that home with inherited provider keys removed (and through the wrapper), and tell
+     *  this callback what wasn't corrected, instead of refusing. Its text names the failed check, never a value read. */
+    startOnFailedCorrection?: (warning: string) => void } = {}): Promise<string> {
     const accountHome = target.accountHome !== undefined ? target.accountHome : (target.nodeId && target.runtime ? this.accountHome(target.nodeId, target.runtime) : undefined);
     const clearing = target.accountHome === null;
     const wrapped = target.launchWrapper?.length ? target.launchWrapper : undefined;
@@ -379,6 +383,25 @@ export class SeatLaunchEnvironment {
       }
       return `${accountStep}/usr/bin/env ${assignments.join(" ")} PATH=${shellQuote(binDir)}:"$PATH" ${target.launcherPrefix ?? ""}${prefix}${command}`;
     } catch {
+      // #3703 (Root, 12-08): a legacy Codex resume warns and starts. Inherited provider keys are still removed, Codex reads the
+      // selected account's home (never the daemon's or the pane's), and the warning says the session identity wasn't added.
+      // A wrapper that can't be resolved keeps the refusal below; that check isn't the correction.
+      if (target.startOnFailedCorrection && target.runtime === "codex" && target.codexCwd !== undefined && !target.failClosed
+        && target.launchShell === undefined && !clearing && (accountHome || wrapped)) {
+        let wrapper: string | undefined = "";
+        if (wrapped) { try { wrapper = this.resolveLaunchWrapper(wrapped).map((arg) => shellQuote(arg)).join(" ") + " "; } catch { wrapper = undefined; } }
+        if (wrapper !== undefined) {
+          const posix = !["nu", "nu.exe"].includes(shell) && ["bash", "zsh", "sh", "dash", "ksh", "mksh"].includes(shell);
+          const why = !posix ? `the pane's shell (${shell || "unreadable"}) isn't one OpenRig corrects a launch in`
+            : !identityProven ? unproven : "the launch environment couldn't be prepared";
+          const kept = [accountHome ? "on the selected account's home (CODEX_HOME) with inherited provider keys removed" : "",
+            wrapped ? "through its launch wrapper" : ""].filter(Boolean).join(", ");
+          console.warn("[seat launch] Environment correction unavailable; legacy Codex resume started with a warning.");
+          target.startOnFailedCorrection(`${session}: OpenRig couldn't correct this Codex resume's launch environment (${why}), so it started without OpenRig's session identity and rig commands, ${kept}.`);
+          const unset = accountHome ? scrub.map((name) => `-u ${name} `).join("") : "";
+          return `env ${unset}${codexEnv.join(" ")} ${wrapper}${program}`;
+        }
+      }
       // This best-effort correction is not a new launch admission gate. Do not
       // include error details: transport errors may contain environment values.
       console.warn(wrapped || target.failClosed ? "[seat launch] launch_wrapper unavailable; no agent started."

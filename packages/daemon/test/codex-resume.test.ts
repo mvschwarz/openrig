@@ -521,6 +521,7 @@ describe("CodexResumeAdapter launch_wrapper", () => {
         runtime: "codex",
         codexHome: "/seat/codex-home",
         launchWrapper: wrapper,
+        startOnFailedCorrection: expect.any(Function),
       },
     }]);
     expect((sendText.mock.calls[0] as unknown as [string, string])[1]).toBe(
@@ -540,7 +541,7 @@ describe("CodexResumeAdapter launch_wrapper", () => {
     const res = await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo", null, "floor", undefined, undefined,
       false, false, false, "/seat/codex-home", undefined, undefined, undefined, undefined, "node-7");
     expect(res.ok).toBe(true);
-    expect(targets).toEqual([{ codexCwd: "/repo", runtime: "codex", nodeId: "node-7", codexHome: "/seat/codex-home" }]);
+    expect(targets).toEqual([{ codexCwd: "/repo", runtime: "codex", nodeId: "node-7", codexHome: "/seat/codex-home", startOnFailedCorrection: expect.any(Function) }]);
   });
 
   // #3703 (Root, 12-08): the legacy resume opts in to starting when its launch correction fails, and the launch's warning
