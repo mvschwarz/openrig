@@ -1107,6 +1107,17 @@ export function allowedListProblem(key: "daemon.allowed_hosts" | "daemon.allowed
   return null;
 }
 
+/**
+ * What a saved daemon.allowed_origins value holds that the browser boundary will ignore (twin of the daemon store's). The boundary
+ * reads an http(s) entry as written (scheme://host[:port], an optional trailing slash), not as URL parsing repairs it, so an entry
+ * such as "https:///me.ts.net" saves but never matches. Said at save, never refused or rewritten (decision-20261208-0053).
+ */
+export function ignoredOriginEntries(raw: string): string[] {
+  return raw.split(",").map((item) => item.trim())
+    .filter((item) => /^https?:\/\//i.test(item) && !/^https?:\/\/[^/?#]+\/?$/i.test(item))
+    .map((item) => `daemon.allowed_origins entry "${item}" is saved, but the browser origin check ignores it: write an origin as scheme://host[:port], e.g. https://me.ts.net`);
+}
+
 function coerceValue(key: ValidKey, raw: string, workspaceRoot: string): string | number | boolean {
   const defaultVal = getDefaultValue(key, workspaceRoot);
   if (typeof defaultVal === "number") {
