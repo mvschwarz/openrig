@@ -19,6 +19,9 @@ const isolatedFiles = isolatedGroups.flatMap((group) => group.files);
 
 export default defineConfig({
   test: {
+    // Vitest 5 defaults clearMocks to true. Keep Vitest 4's behavior: mock-call history made at module scope, in a
+    // setup file or in a beforeAll survives into each test, so a "never called" assertion still sees those calls.
+    clearMocks: false,
     setupFiles: ["../../test/hermetic-env.setup.ts"],
     projects: [
       { extends: true, test: { name: "parallel", include: ["test/**/*.test.ts"], exclude: [...configDefaults.exclude, ...isolatedFiles], sequence: { groupOrder: 0 } } },
@@ -33,7 +36,7 @@ export default defineConfig({
     testTimeout: 20000,
     hookTimeout: 20000,
     // The macOS CI job (CI=true on darwin) also records its CPU, Vitest worker settings and the files its workers held
-    // at once. Observation only: the reporters before it are the ones Vitest 4.1.12 picks when none are configured.
+    // at once. Observation only: the reporters before it are the ones Vitest 5.1.2 picks when none are configured.
     ...(process.env.CI === "true" && process.platform === "darwin"
       ? { reporters: ["default", ...(process.env.GITHUB_ACTIONS === "true" ? ["github-actions"] : []), "./test/ci-worker-observer.ts"] }
       : {}),
