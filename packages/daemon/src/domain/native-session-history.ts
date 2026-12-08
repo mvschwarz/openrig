@@ -254,7 +254,7 @@ function seatRecordHome(db: Database.Database, nodeId: string, runtime: "claude-
 
 /** A native record's file in a home, by its native id: Claude keeps `projects/<project>/<id>.jsonl`, Codex keeps
  *  `sessions/YYYY/MM/DD/rollout-…-<id>.jsonl`. "absent" only when the filesystem says so; "unknown" when a path couldn't be
- *  read or Codex's walk ran out of budget. Where Claude has the id under two projects, the newest file is the record.
+ *  read (for Codex's walk, any folder below `sessions`, one removed during the walk included) or the walk ran out of budget. Where Claude has the id under two projects, the newest file is the record.
  *  With `startedAt` (when Core first recorded the session, UTC), Codex is looked for only in that date's folder and the
  *  days either side (Codex names its folders by local date), and a miss there is "unknown", never "absent". */
 export function findNativeRecord(home: string, runtime: "claude-code" | "codex", nativeId: string,
@@ -284,9 +284,13 @@ export function findNativeRecord(home: string, runtime: "claude-code" | "codex",
       }
       return "unknown";
     }
-    let budget = 50_000;
+    let budget = 50_000, interrupted = false;
     const walk = (dir: string, depth: number): string | null | undefined => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      let entries: fs.Dirent[];
+      // Only a missing sessions folder itself is absent (the outer catch). A folder inside it that can't be read, one
+      // that went away during the walk included, leaves what it held unseen.
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { if (depth === 0) throw e; interrupted = true; return null; }
+      for (const entry of entries) {
         if (--budget < 0) return undefined;
         const full = path.join(dir, entry.name);
         if (entry.isDirectory() && depth < 3) { const inner = walk(full, depth + 1); if (inner !== null) return inner; }
@@ -295,7 +299,7 @@ export function findNativeRecord(home: string, runtime: "claude-code" | "codex",
       return null;
     };
     const found = walk(path.join(home, "sessions"), 0);
-    return found === undefined ? "unknown" : found ?? "absent";
+    return found === undefined || (found === null && interrupted) ? "unknown" : found ?? "absent";
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unknown";
   }

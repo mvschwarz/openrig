@@ -135,7 +135,7 @@ import { pluginPathsOf } from "./claude-core-plugin-env.js";
 import { seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode, type SeatLaunchAdditions } from "./seat-launch-additions.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { readRestorePoolState } from "./seat-pool-slots.js";
-import { stopBeforeStart } from "./seat-stop-before-start.js";
+import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
 export { resolveActiveSnapshotSession } from "./active-occupant.js";
 export type { ActiveSnapshotSessionResolution } from "./active-occupant.js";
 
@@ -1209,8 +1209,22 @@ export class RestoreOrchestrator {
       const currentEffort = liveChoice ? readSeatEffort(this.db, liveChoice.id) : null;
       const planEntry = { node: liveChoice ? { ...node, cwd: liveChoice.cwd, model: liveChoice.model,
         effort: currentEffort?.effective ?? null, effortChoice: currentEffort?.choice ?? null } : node };
+      // #4527: a seat stopped before its first start can hold an id with no conversation behind it (a Claude seat's is
+      // assigned at launch), and resuming that id fails. Such a seat still resumes as usual, so a conversation it did start,
+      // in whatever home, resumes; it starts fresh only when its runtime itself reports the conversation doesn't exist. A
+      // seat that started once keeps today's resume, and so does one with no stop on record (a rig brought from another
+      // machine), and a history someone selected. If the records can't be read, the launch goes on as recorded and says so.
+      let neverStarted = false;
+      if (!opts.selectedHistory) {
+        try {
+          neverStarted = !seatEverStarted(this.db, node.id) && stopBeforeStart(this.db, node.id) !== null;
+        } catch (err) {
+          subsetWarnings.push(`${node.logicalId}: couldn't read whether it ever started (${err instanceof Error ? err.message : String(err)}), so it's launched as recorded.`);
+        }
+      }
       const result = await this.restoreNodeWithCompensation(
         planEntry, rigId, snapshot.id, snapshot.data, { adapters: opts?.adapters, fsOps: opts?.fsOps, selectedHistory: opts.selectedHistory, resumePeriodicCarry, followCurrentSession, requireCurrentOccupant: opts.requireCurrentOccupant,
+          ...(neverStarted ? { freshOnMissingConversation: true } : {}),
           ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings,
       );
       launched.push(result);
@@ -1617,7 +1631,7 @@ export class RestoreOrchestrator {
     rigId: string,
     snapshotId: string,
     data: SnapshotData,
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; emptyShellPane?: string; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean; kernelSeat?: { attemptId: number; seat: KernelRestoreSeat } },
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; emptyShellPane?: string; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean; kernelSeat?: { attemptId: number; seat: KernelRestoreSeat } },
     warnings?: string[],
     preserveStoppedCurrent = false,
   ): Promise<RestoreNodeResult> {
@@ -2524,7 +2538,7 @@ export class RestoreOrchestrator {
     sessionName: string,
     launchResult?: { ok: true; sessionName: string; session: import("./types.js").Session; binding: import("./types.js").Binding;
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice },
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeLaunch?: ClaudeContinuationLaunch; claudeLauncher?: NonNullable<NodeBinding["claudeLauncher"]>; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeLaunch?: ClaudeContinuationLaunch; claudeLauncher?: NonNullable<NodeBinding["claudeLauncher"]>; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
       onSessionLaunched?: (nodeId: string, sessionId: string) => void;
       /** #2940: set by a fresh replacement refused for a shutdown, which undoes its own shells (the provisional one it
        *  retired and its replacement's), so the caller doesn't stop the retired shell again. */
@@ -3105,71 +3119,80 @@ export class RestoreOrchestrator {
         if (adapter) {
           // Prefilter: check which files/entries still exist
           const existsFn = opts.fsOps?.exists ?? (() => true);
-          const sourceEntries = replayContained && !restoreEnvironmentContext ? [] : replayCtx.projectionEntries.map((e) => reanchorShippedProjectionEntry(e, undefined, existsFn));
-          // #261: recognized built-in startup files follow the running install.
-          const sourceFiles = replayContained && !restoreEnvironmentContext ? launchGuidance ?? [] : withContextEntryFloor(replayCtx.resolvedStartupFiles.map((f) => reanchorBuiltinStartupFile(f, undefined, undefined, existsFn)));
-          const sourceActions = replayContained ? [] : replayCtx.startupActions;
-          const filteredEntries = sourceEntries.filter((e) => {
-            if (!existsFn(e.absolutePath)) {
-              warnings?.push(`Restore: missing projection entry ${e.absolutePath} (skipped)`);
-              return false;
-            }
-            return true;
-          });
-          const filteredFiles = sourceFiles.filter((f) => {
-            if (!existsFn(f.absolutePath)) {
-              if (f.required) {
-                warnings?.push(`Restore: missing REQUIRED startup file ${f.absolutePath}`);
-                return false; // will cause failure below
+          // The startup inputs. `contained` (an exact resume) replays none of the saved startup material; otherwise it is the
+          // whole saved plan, as a fresh launch of this seat has it. #4527: a never-started seat's resume builds the second
+          // set too, only when its runtime reports the conversation missing, for the fresh start that follows.
+          const startupInputs = (contained: boolean, resuming: boolean) => {
+            const sourceEntries = contained && !restoreEnvironmentContext ? [] : replayCtx.projectionEntries.map((e) => reanchorShippedProjectionEntry(e, undefined, existsFn));
+            // #261: recognized built-in startup files follow the running install.
+            const sourceFiles = contained && !restoreEnvironmentContext ? launchGuidance ?? [] : withContextEntryFloor(replayCtx.resolvedStartupFiles.map((f) => reanchorBuiltinStartupFile(f, undefined, undefined, existsFn)));
+            const sourceActions = contained ? [] : replayCtx.startupActions;
+            const filteredEntries = sourceEntries.filter((e) => {
+              if (!existsFn(e.absolutePath)) {
+                warnings?.push(`Restore: missing projection entry ${e.absolutePath} (skipped)`);
+                return false;
               }
-              warnings?.push(`Restore: missing optional startup file ${f.absolutePath} (skipped)`);
-              return false;
+              return true;
+            });
+            const filteredFiles = sourceFiles.filter((f) => {
+              if (!existsFn(f.absolutePath)) {
+                if (f.required) {
+                  warnings?.push(`Restore: missing REQUIRED startup file ${f.absolutePath}`);
+                  return false; // will cause failure below
+                }
+                warnings?.push(`Restore: missing optional startup file ${f.absolutePath} (skipped)`);
+                return false;
+              }
+              return true;
+            });
+
+            // A following Codex seat gets its current list after native resume is ready, through the ordinary
+            // startup delivery path. The saved startup context stays intact; no other startup material is replayed.
+            if (resuming && restoredSkillCatalog) filteredFiles.push({
+              path: "openrig-seat-skills.md", absolutePath: restoredSkillCatalog,
+              ownerRoot: dirname(restoredSkillCatalog), deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"],
+            });
+
+            // Check if any required files were dropped
+            const missingRequired = sourceFiles.filter((f) => f.required && !existsFn(f.absolutePath));
+            if (missingRequired.length > 0) return { ok: false as const, missingRequired };
+
+            // OPR.0.7.0.13: a fresh relaunch of a seat with its own storage keeps the saved selection, through every later
+            // writer: a skill or startup skill file already in its storage (put back above, before the launch) is left as
+            // it is, an edited one is named, and a missing one whose recorded source is gone or has changed is not put back
+            // with today's bytes. Only the rest is projected or installed. Nothing is re-resolved from today's spec. Native
+            // resume replays nothing (sourceEntries is empty). The whole selection stays in the saved startup context.
+            const seatSkills = (replayCtx.runtime === "claude-code" || replayCtx.runtime === "codex") && !contained ? seatSkillPathsForNode(this.db, launchResult.session.nodeId) : undefined;
+            let replaySkip: { entryIds: Set<string>; files: Set<string> } | undefined;
+            if (seatSkills) {
+              const replay = seatSkillReplay({ entries: filteredEntries, files: filteredFiles, paths: seatSkills,
+                rehydration: seatRehydration ?? { missing: [], refused: [] } });
+              replaySkip = { entryIds: replay.skipEntryIds, files: replay.skipFiles };
+              warnings?.push(...replay.warnings);
             }
-            return true;
-          });
 
-          // A following Codex seat gets its current list after native resume is ready, through the ordinary
-          // startup delivery path. The saved startup context stays intact; no other startup material is replayed.
-          if (resumeRequested && restoredSkillCatalog) filteredFiles.push({
-            path: "openrig-seat-skills.md", absolutePath: restoredSkillCatalog,
-            ownerRoot: dirname(restoredSkillCatalog), deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"],
-          });
-
-          // Check if any required files were dropped
-          const missingRequired = sourceFiles.filter((f) => f.required && !existsFn(f.absolutePath));
-          if (missingRequired.length > 0) {
-            return { nodeId: node.id, logicalId: node.logicalId, status: "failed", error: `Missing required startup files: ${missingRequired.map((f) => f.path).join(", ")}` };
-          }
-
-          // OPR.0.7.0.13: a fresh relaunch of a seat with its own storage keeps the saved selection, through every later
-          // writer: a skill or startup skill file already in its storage (put back above, before the launch) is left as
-          // it is, an edited one is named, and a missing one whose recorded source is gone or has changed is not put back
-          // with today's bytes. Only the rest is projected or installed. Nothing is re-resolved from today's spec. Native
-          // resume replays nothing (sourceEntries is empty). The whole selection stays in the saved startup context.
-          const seatSkills = (replayCtx.runtime === "claude-code" || replayCtx.runtime === "codex") && !replayContained ? seatSkillPathsForNode(this.db, launchResult.session.nodeId) : undefined;
-          let replaySkip: { entryIds: Set<string>; files: Set<string> } | undefined;
-          if (seatSkills) {
-            const replay = seatSkillReplay({ entries: filteredEntries, files: filteredFiles, paths: seatSkills,
-              rehydration: seatRehydration ?? { missing: [], refused: [] } });
-            replaySkip = { entryIds: replay.skipEntryIds, files: replay.skipFiles };
-            warnings?.push(...replay.warnings);
-          }
-
-          // Build fresh projection plan (all safe_projection; replaySkip says which seat skills are left alone)
-          const plan: import("./projection-planner.js").ProjectionPlan = {
-            runtime: replayCtx.runtime,
-            cwd: launchCwd,
-            entries: filteredEntries.map((e) => ({
-              ...e,
-              classification: "safe_projection" as const,
-              category: e.category as import("./projection-planner.js").ProjectionEntry["category"],
-              mergeStrategy: e.mergeStrategy as import("./projection-planner.js").ProjectionEntry["mergeStrategy"],
-            })),
-            startup: { files: filteredFiles as import("./types.js").StartupFile[], actions: sourceActions },
-            conflicts: [],
-            noOps: [],
-            diagnostics: [],
+            // Build fresh projection plan (all safe_projection; replaySkip says which seat skills are left alone)
+            const plan: import("./projection-planner.js").ProjectionPlan = {
+              runtime: replayCtx.runtime,
+              cwd: launchCwd,
+              entries: filteredEntries.map((e) => ({
+                ...e,
+                classification: "safe_projection" as const,
+                category: e.category as import("./projection-planner.js").ProjectionEntry["category"],
+                mergeStrategy: e.mergeStrategy as import("./projection-planner.js").ProjectionEntry["mergeStrategy"],
+              })),
+              startup: { files: filteredFiles as import("./types.js").StartupFile[], actions: sourceActions },
+              conflicts: [],
+              noOps: [],
+              diagnostics: [],
+            };
+            return { ok: true as const, filteredFiles, sourceActions, replaySkip, plan };
           };
+          const inputs = startupInputs(replayContained, resumeRequested);
+          if (!inputs.ok) {
+            return { nodeId: node.id, logicalId: node.logicalId, status: "failed", error: `Missing required startup files: ${inputs.missingRequired.map((f) => f.path).join(", ")}` };
+          }
+          const { filteredFiles, sourceActions, replaySkip, plan } = inputs;
 
           const binding = {
             ...launchResult.binding,
@@ -3224,6 +3247,30 @@ export class RestoreOrchestrator {
               resumeType: (isPodAware && resumeRequested) ? resumeType ?? undefined : undefined,
               sessionName: sessionName,
               allowFreshFallback: !(isPodAware && resumeRequested),
+              // #4527: a seat that never started resumes as usual, and starts fresh only on its runtime's own report that the
+              // conversation doesn't exist, wherever the runtime looked for it. That fresh start gets the seat's fresh-start
+              // context, as a fresh launch of it has: the saved plan, files and actions this resume replays none of, and the
+              // binding without the guidance only a resumed launch carries, its guidance place decided again unless it names a file.
+              ...(isPodAware && resumeRequested && opts?.freshOnMissingConversation ? { freshOnMissingConversation: () => {
+                // With no saved startup context, the plan here is only the resume's empty stand-in, not the seat's fresh-start
+                // context, so nothing starts fresh from it: the missing conversation stays this resume's failure.
+                if (!startupCtx) {
+                  warnings?.push(`${node.logicalId}'s runtime found no conversation to resume, and it wasn't started fresh: it has no saved startup context to start from.`);
+                  return null;
+                }
+                const fresh = startupInputs(false, false);
+                if (!fresh.ok) {
+                  warnings?.push(`${node.logicalId}'s runtime found no conversation to resume, and it wasn't started fresh: its required startup files are missing (${fresh.missingRequired.map((f) => f.path).join(", ")}).`);
+                  return null;
+                }
+                const freshBinding: Partial<typeof binding> = { ...binding };
+                delete freshBinding.guidanceLaunchInstructions;
+                // A saved null (the repository file, or an older snapshot's no record) is decided again, as a fresh launch
+                // decides it, so a runtime that takes guidance at launch is asked; a named file is kept.
+                if (freshBinding.guidanceFile === null) delete freshBinding.guidanceFile;
+                return { binding: freshBinding as import("./runtime-adapter.js").NodeBinding, plan: fresh.plan, resolvedStartupFiles: fresh.filteredFiles,
+                  startupActions: fresh.sourceActions, ...(fresh.replaySkip ? { replaySkip: fresh.replaySkip } : {}), refreshClaudeFragments: true };
+              } } : {}),
               ...(beforeNative ? { beforeNativeLaunch: () => beforeNative(launchResult.session.id, launchResult.binding.id) } : {}),
             });
             warnings?.push(...(startupResult.warnings ?? []));
@@ -3237,7 +3284,11 @@ export class RestoreOrchestrator {
               const nativeContinuityProved = isPodAware
                 && resumeRequested
                 && this.launchedSessionMatchesSnapshotResume(launchResult.session.id, resumeType, resumeToken);
-              if (isPodAware && resumeRequested && startupResult.continuityOutcome === "fresh" && !nativeContinuityProved) {
+              if (startupResult.freshAfterMissingConversation) {
+                warnings?.push(`${node.logicalId} was stopped before it ever started, and its runtime found no conversation to resume, so it was started fresh.`);
+              }
+              if (isPodAware && resumeRequested && startupResult.continuityOutcome === "fresh" && !nativeContinuityProved
+                && !startupResult.freshAfterMissingConversation) {
                 // OPR.0.3.4.2 (B): the runtime POSITIVELY reported fresh
                 // continuity and native continuity is unproven — a confirmed
                 // blank agent (precision guard trigger (ii)). Roll back to
