@@ -265,7 +265,7 @@ function terminalDeliveryResult(
           : ` Row history: Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`
       : gateway.outcome === "posted" ? " Slack receipt: posted."
         : gateway.outcome === "accepted" ? " Relay receipt: accepted by the bridge."
-        : gateway.outcome === "still-pending" ? (waitedMs === null ? " No Slack receipt yet." : ` No Slack receipt within ${waitedMs}ms. Nothing is wrong yet if the connector is a relay bridge: a relay bridge acks after its own delivery.`)
+        : gateway.outcome === "still-pending" ? (waitedMs === null ? " No Slack receipt yet." : ` No Slack receipt within ${waitedMs}ms. If this person is reached through a pull relay bridge, accepted appears once the bridge acks it.`)
           : ` Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`;
   const gatewayFailed = gateway !== null && gateway.connectorAccepted === false;
   const notFailed = !claim.observed && !gatewayFailed && isKnownUnconfirmed(wakeResult, currentOutcome) ? " This is not a failed handoff." : "";
@@ -404,7 +404,7 @@ export async function waitForDeliveryOutcome(
           ...gateway,
           outcome: "still-pending",
           connectorAccepted: null,
-          ...recoveredDetail(`no terminal connector receipt within ${timeoutMs}ms; the durable qitem remains intact; a relay bridge acks after its own delivery, so a pull bridge shows accepted only once it has acked`),
+          ...recoveredDetail(`no terminal connector receipt within ${timeoutMs}ms; the durable qitem remains intact. If this person is reached through a pull relay bridge, accepted appears once the bridge acks it`),
           nextAction: `rig queue show ${qitemId} --json`,
         };
       }

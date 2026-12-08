@@ -633,13 +633,19 @@ describe("rig queue CLI", () => {
         expect(result.detail).not.toContain("Slack");
       });
 
+      it("a pane-bound person with accepted but no claim yet is not settled (nextAction stays), as for posted", async () => {
+        const row = { destinationClass: "pane-bound", ownerNotificationLevel: "ALERT", lastNudgeResult: "verified", deliveryOutcome: "accepted" };
+        const { result } = await verify([row], { destinationSession: "founder@kernel" });
+        expect(result).toMatchObject({ gateway: { outcome: "accepted", connectorAccepted: true }, claim: { observed: false }, nextAction: "rig queue show qitem-t --json" });
+      });
+
       it("a pane-bound person still waits when nothing has been received, and the wait is not called a Slack receipt only", async () => {
         const row = { destinationClass: "pane-bound", ownerNotificationLevel: "ALERT", lastNudgeResult: "verified", claimedAt: "2026-10-08T10:00:10.000Z", state: "in-progress" };
         const { result, reads } = await verify([row], { destinationSession: "founder@kernel" });
         expect(reads).toBeGreaterThan(1);
         expect(result).toMatchObject({ gateway: { outcome: "still-pending", connectorAccepted: null } });
         expect(result.detail).toContain("No Slack receipt within 10ms.");   // unchanged for Slack
-        expect(result.detail).toContain("a relay bridge acks after its own delivery");
+        expect(result.detail).toContain("If this person is reached through a pull relay bridge, accepted appears once the bridge acks it");
       });
 
       it("a parked retry reports the row's accepted receipt as history, in relay words", async () => {
@@ -654,7 +660,7 @@ describe("rig queue CLI", () => {
         const { result } = await verify([GATEWAY], { destinationSession: "founder@external" });
         expect(result).toMatchObject({ outcome: "still-pending", connectorAccepted: null });
         expect(result.detail).toContain("no terminal connector receipt within 10ms");
-        expect(result.detail).toContain("a relay bridge acks after its own delivery");
+        expect(result.detail).toContain("If this person is reached through a pull relay bridge, accepted appears once the bridge acks it");
       });
     });
 
