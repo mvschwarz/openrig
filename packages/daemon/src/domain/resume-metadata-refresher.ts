@@ -30,6 +30,8 @@ import type { HomeRuntime } from "./seat-runtime-home.js";
 import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { ObservationPass } from "./process-observation-pass.js";
 import { observeSolePane } from "./pane-binding-observation.js";
+import { communityHarnessOf } from "./built-in-runtimes.js";
+import { launchAttemptAt, readLaunchResult } from "./community-harness-launch-result.js";
 
 export interface ResumeRefreshSession {
   /** The seat, when known, so its own runtime home is read. */
@@ -40,6 +42,8 @@ export interface ResumeRefreshSession {
   resumeType: string | null;
   resumeToken: string | null;
   cwd?: string | null;
+  /** The community harness this session was launched for, when one was. */
+  communityHarness?: string | null;
 }
 
 interface ResumeMetadataRefresherDeps {
@@ -171,6 +175,15 @@ export class ResumeMetadataRefresher {
     const captureOpts = { attempts: fillNullOnly ? 1 : undefined, listProcesses: opts?.listProcesses };
     for (const session of sessions) {
       if (this.stopped.signal.aborted) return;
+      const harness = communityHarnessOf(session.communityHarness, session.runtime);
+      if (harness) {
+        // #4551: a launcher that names its conversation only later wrote its record after the launch wait. Only this
+        // session's own launch attempt is read, through the same checks, and only into an empty token.
+        const file = session.resumeToken ? null : this.sessionRegistry.getLaunchResultFile(session.sessionId);
+        const read = file ? readLaunchResult(launchAttemptAt(file), harness) : undefined;
+        if (read?.ok) this.sessionRegistry.fillLauncherReportedToken(session.sessionId, `community:${harness}`, read.nativeRef);
+        continue;
+      }
       if (session.runtime === "codex") {
         const sessionCaptureOpts = { ...captureOpts, sessionId: session.sessionId, nodeId: session.nodeId };
         if (session.resumeToken) {

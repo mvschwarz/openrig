@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as codexConfig from "../src/domain/codex-network-default.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { mergeManagedBlock } from "../src/domain/managed-blocks.js";
@@ -37,6 +38,10 @@ describe("generated file Git hygiene", () => {
   let root: string;
   let repo: string;
   beforeEach(() => {
+    // This suite tests Git hygiene, not the installed Codex configuration or app-server.
+    vi.spyOn(codexConfig, "readCodexConfiguration").mockResolvedValue({
+      ok: true, configRead: { config: { project_doc_max_bytes: 65_536 } }, requirementsRead: { requirements: null },
+    });
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "generated-file-hygiene-")));
     repo = path.join(root, "repo"); fs.mkdirSync(repo);
     git(repo, "init", "-q");

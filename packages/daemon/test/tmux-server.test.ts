@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { setDaemonTmuxServer, tmuxAttachCommand, tmuxServerArgs, tmuxUnsetWindowSizeCommand } from "../src/adapters/tmux-server.js";
+import { exactTarget, setDaemonTmuxServer, tmuxAttachCommand, tmuxServerArgs, tmuxUnsetWindowSizeCommand } from "../src/adapters/tmux-server.js";
 import { composeView, type ViewMemberInput } from "../src/domain/terminal/view-composer.js";
 
 describe("the daemon's tmux server", () => {
@@ -14,7 +14,7 @@ describe("the daemon's tmux server", () => {
   // A raw session name is addressed differently by each platform's renderer: native Windows always
   // sends the exact-match `=<name>` target, while POSIX passes an ordinary name through
   // `tmuxSessionWord`, which prefixes `=` only for a name that is already a target expression.
-  const exactTarget = (name: string): string => (process.platform === "win32" ? `=${name}` : name);
+  const attachWord = (name: string): string => (process.platform === "win32" ? `=${name}` : name);
   beforeEach(() => {
     base = realpathSync(mkdtempSync(join(tmpdir(), "openrig-tmux-server-")));
     mkdirSync(join(base, "tmux-501"));
@@ -59,11 +59,11 @@ describe("the daemon's tmux server", () => {
   });
 
   it("uses an exact attach target and adds the selected server when needed", () => {
-    expect(tmuxAttachCommand("dev-build@starter")).toBe(`tmux attach -t ${exactTarget("dev-build@starter")}`);
+    expect(tmuxAttachCommand("dev-build@starter")).toBe(`tmux attach -t ${attachWord("dev-build@starter")}`);
     setDaemonTmuxServer(["-L", "person"]);
-    expect(tmuxAttachCommand("dev-build@starter")).toBe(`tmux -L person attach -t ${exactTarget("dev-build@starter")}`);
+    expect(tmuxAttachCommand("dev-build@starter")).toBe(`tmux -L person attach -t ${attachWord("dev-build@starter")}`);
     setDaemonTmuxServer(["-S", "/tmp/my sockets/team"]);
-    expect(tmuxAttachCommand("dev-build@starter")).toBe(`tmux -S '/tmp/my sockets/team' attach -t ${exactTarget("dev-build@starter")}`);
+    expect(tmuxAttachCommand("dev-build@starter")).toBe(`tmux -S '/tmp/my sockets/team' attach -t ${attachWord("dev-build@starter")}`);
   });
 
   it("names the window by its id, on the daemon's server, in the command that drops a window's own window-size", () => {
@@ -77,7 +77,7 @@ describe("the daemon's tmux server", () => {
   it("quotes a server name with `=`, which zsh would read as a command lookup", () => {
     setDaemonTmuxServer(["-L", "=person"]);
     expect(tmuxUnsetWindowSizeCommand("@7")).toBe("tmux -L '=person' set-window-option -t @7 -u window-size");
-    expect(tmuxAttachCommand("dev-build@starter")).toBe(`tmux -L '=person' attach -t ${exactTarget("dev-build@starter")}`);
+    expect(tmuxAttachCommand("dev-build@starter")).toBe(`tmux -L '=person' attach -t ${attachWord("dev-build@starter")}`);
     setDaemonTmuxServer(["-S", "/tmp/a=b/team"]);
     expect(tmuxUnsetWindowSizeCommand("@7")).toBe("tmux -S '/tmp/a=b/team' set-window-option -t @7 -u window-size");
   });
@@ -110,9 +110,9 @@ describe("the daemon's tmux server", () => {
     const bs = "\\"; // one backslash
     // One backslash is added in front of a final separator, once, for the raw name as written.
     // Both renderers escape it; only the leading exact-match marker differs by platform.
-    expect(tmuxAttachCommand("report;")).toBe(`tmux attach -t '${exactTarget("report")}${bs};'`);
-    expect(tmuxAttachCommand(`report${bs};`)).toBe(`tmux attach -t '${exactTarget("report")}${bs}${bs};'`);
-    expect(tmuxAttachCommand(`report${bs}${bs};`)).toBe(`tmux attach -t '${exactTarget("report")}${bs}${bs}${bs};'`);
+    expect(tmuxAttachCommand("report;")).toBe(`tmux attach -t '${attachWord("report")}${bs};'`);
+    expect(tmuxAttachCommand(`report${bs};`)).toBe(`tmux attach -t '${attachWord("report")}${bs}${bs};'`);
+    expect(tmuxAttachCommand(`report${bs}${bs};`)).toBe(`tmux attach -t '${attachWord("report")}${bs}${bs}${bs};'`);
     // The three names stay different all the way to tmux, which is the property that matters.
     expect(new Set([
       tmuxAttachCommand("report;"),
@@ -121,7 +121,7 @@ describe("the daemon's tmux server", () => {
     ]).size).toBe(3);
     // A separator that is not final is not touched, and ordinary names keep their bytes.
     expect(tmuxAttachCommand("a;b")).toBe("tmux attach -t 'a;b'");
-    expect(tmuxAttachCommand("dev-build@starter")).toBe(`tmux attach -t ${exactTarget("dev-build@starter")}`);
+    expect(tmuxAttachCommand("dev-build@starter")).toBe(`tmux attach -t ${attachWord("dev-build@starter")}`);
   });
 
   it.runIf(process.platform === "win32")("encodes tmux's target markers on the native path too", () => {
@@ -131,6 +131,23 @@ describe("the daemon's tmux server", () => {
     expect(tmuxAttachCommand("=ls")).toBe("tmux attach -t ==ls");
     expect(tmuxAttachCommand("@work")).toBe("tmux attach -t =@work");
     expect(tmuxAttachCommand("~")).toBe("tmux attach -t '=~'");
+  });
+
+  it("writes an exact session target as `=name:`, and passes ids and window targets through", () => {
+    expect(exactTarget("dev-impl@my-rig")).toBe("=dev-impl@my-rig:");
+    expect(exactTarget("a.b@c")).toBe("=a.b@c:");
+    expect(exactTarget("=lit")).toBe("==lit:");
+    for (const passed of ["$2", "%3", "@1", "dev-impl@my-rig:1", "=dev-impl@my-rig:0.1"]) expect(exactTarget(passed)).toBe(passed);
+  });
+
+  it.runIf(process.platform !== "win32")("ends a dotted session's word with `:`, so tmux 3.7a and later don't split it at the `.`", () => {
+    // tmux 3.7a+ keeps a `.` in an adopted session's name, and reads `a.b` as session `a`, pane `b`; `a.b:` is session `a.b`.
+    expect(tmuxAttachCommand("dev.impl@my.rig")).toBe("tmux attach -t dev.impl@my.rig:");
+    expect(tmuxAttachCommand("=odd.name")).toBe("tmux attach -t '==odd.name:'");
+    // With the `:` after it, a final `;` no longer ends the word, so it needs no escape.
+    expect(tmuxAttachCommand("report.v2;")).toBe("tmux attach -t 'report.v2;:'");
+    // A name without a `.` is unchanged.
+    expect(tmuxAttachCommand("dev-build@starter")).toBe("tmux attach -t dev-build@starter");
   });
 
   it.runIf(process.platform !== "win32")("encodes tmux's target markers so the session name survives, and quotes any = for the shell", () => {

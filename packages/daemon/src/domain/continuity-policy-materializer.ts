@@ -82,6 +82,9 @@ export interface ContinuityCutoverAction {
   type: "create-cutover-baton";
   jobId: string;
   occupantGeneration: string;
+  /** A count or floor watch acts once per occupant LAUNCH, and a no-launch adoption changes the generation but not the
+   *  launch: when set, the baton's identity is the launch, so the same launch never creates a second baton. */
+  launchKey?: string;
   sourceSession: string;
   destination: string;
   body: string;
@@ -353,7 +356,7 @@ export function armContinuityPolicy(
 
 function continuityBatonQitemId(action: ContinuityCutoverAction): string {
   const safe = (value: string) => value.replace(/[^A-Za-z0-9-]/g, "-");
-  return `qitem-continuity-${safe(action.jobId)}-${safe(action.occupantGeneration)}`;
+  return `qitem-continuity-${safe(action.jobId)}-${safe(action.launchKey ?? action.occupantGeneration)}`;
 }
 
 /** Existing QueueRepository.create is the only custody writer; the deterministic id makes retry identity. */

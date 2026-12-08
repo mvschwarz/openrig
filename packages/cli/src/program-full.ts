@@ -1,3 +1,4 @@
+import { claudeContextCollectorCommand } from "./commands/claude-context-collector.js";
 import { environmentCommand, type EnvironmentCommandDeps } from "./commands/environment.js";
 import { resourceCommand } from "./commands/resource.js";
 import { Command } from "commander";
@@ -205,6 +206,7 @@ export function createProgram(depsOverride?: ProgramDeps): Command {
   program.addCommand(archiveCommand(depsOverride?.archiveDeps));
   program.addCommand(unarchiveCommand(depsOverride?.unarchiveDeps));
   program.addCommand(hostCommand());
+  program.addCommand(claudeContextCollectorCommand());
   program.addCommand(psCommand(depsOverride?.psDeps));
   program.addCommand(rosterCommand());
   program.addCommand(mcpCommand(depsOverride?.mcpDeps));

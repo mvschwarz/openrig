@@ -7,7 +7,7 @@
 //   - input arrives the way `rig send` delivers it: one bracketed paste with raw newlines, then Enter.
 //
 //   node check-runner.mjs --runner '<command>' [--name <preset name>] [--resume] [--first-input] [--launch-wrapper]
-//                         [--cases 1,2,4] [--wait-ms 8000] [--pass-env NAME] [--json] [--keep]
+//                         [--cases 1,2,4] [--wait-ms 8000] [--launch-wait-ms 8000] [--pass-env NAME] [--json] [--keep]
 //
 // `{agent}` in the command is replaced with the fake agent's path, an executable that takes any arguments your runner
 // adds. For example: --runner 'my-runner --agent-command {agent}'. --resume and --first-input say your preset declares
@@ -27,10 +27,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const usage = "usage: node check-runner.mjs --runner '<command with {agent}>' [--name <preset>] [--resume] [--first-input] [--launch-wrapper] [--cases 1,2] [--wait-ms 8000] [--pass-env NAME] [--json] [--keep]";
+const usage = "usage: node check-runner.mjs --runner '<command with {agent}>' [--name <preset>] [--resume] [--first-input] [--launch-wrapper] [--cases 1,2] [--wait-ms 8000] [--launch-wait-ms 8000] [--pass-env NAME] [--json] [--keep]";
 
 function parseArgs(argv) {
-  const opts = { name: "runner", cases: undefined, passEnv: [], resume: false, firstInput: false, launchWrapper: false, json: false, keep: false, waitMs: 8000 };
+  const opts = { name: "runner", cases: undefined, passEnv: [], resume: false, firstInput: false, launchWrapper: false, json: false, keep: false, waitMs: 8000, launchWaitMs: undefined };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = () => { if (i + 1 >= argv.length) throw new Error(`${flag} needs a value`); return argv[++i]; };
@@ -39,6 +39,7 @@ function parseArgs(argv) {
     else if (flag === "--cases") opts.cases = value().split(",").map((c) => c.trim()).filter(Boolean);
     else if (flag === "--pass-env") opts.passEnv.push(value());
     else if (flag === "--wait-ms") opts.waitMs = Number(value());
+    else if (flag === "--launch-wait-ms") opts.launchWaitMs = Number(value());
     else if (flag === "--resume") opts.resume = true;
     else if (flag === "--first-input") opts.firstInput = true;
     else if (flag === "--launch-wrapper") opts.launchWrapper = true;
@@ -50,6 +51,8 @@ function parseArgs(argv) {
   if (!opts.runner.includes("{agent}")) throw new Error("--runner must contain {agent}, where your runner takes its agent command");
   if (!/^[A-Za-z0-9._-]+$/.test(opts.name)) throw new Error("--name must be a preset name (letters, digits, '.', '_' or '-')");
   if (!(opts.waitMs > 0)) throw new Error("--wait-ms must be a positive number");
+  if (opts.launchWaitMs === undefined) opts.launchWaitMs = opts.waitMs;
+  if (!(opts.launchWaitMs > 0 && Number.isFinite(opts.launchWaitMs))) throw new Error("--launch-wait-ms must be a finite positive number");
   return opts;
 }
 
@@ -120,8 +123,11 @@ const server = createServer((req, res) => {
       const waitMs = Math.min(Number(url.searchParams.get("waitSeconds") ?? 0), 25) * 1000;
       const reply = () => send(200, { ok: true, ...askState(h, entry) });
       if (askState(h, entry).state !== "pending" || !(waitMs > 0)) return reply();
-      const timer = setTimeout(() => { entry.waiters.delete(reply); reply(); }, waitMs);
-      entry.waiters.add(() => { clearTimeout(timer); reply(); });
+      // One waiter answers the read, once: when its wait ends or when the ask is answered or withdrawn, whichever comes
+      // first. Either way it stops its timer and leaves the ask's waiters, so a later wake can't answer this read again.
+      const answer = () => { clearTimeout(timer); entry.waiters.delete(answer); reply(); };
+      const timer = setTimeout(answer, waitMs);
+      entry.waiters.add(answer);
       return undefined;
     }
     return send(404, { ok: false, code: "not_found" });
@@ -263,7 +269,9 @@ const precedes = (a, b) => postedAt(a) !== postedAt(b) ? postedAt(a) < postedAt(
 // Non-exit Stops the runner posted after `post` in that order. An idle report from before the turn began (a runner may report
 // idle at startup) is never one made during it, however late its POST arrives.
 const stopsAfter = (h, post) => nonExitStops(h).filter((p) => !post || !precedes(p, post));
-const ready = (h, ms) => waitFor(() => h.record()?.nativeRef && h.record(), ms);
+// The runner's start-up is not one of the protocol windows: how long a process takes to start and open its conversation does
+// not change with the pace the check keeps, so it has its own bound, --launch-wait-ms (default: --wait-ms).
+const ready = (h, ms = opts.launchWaitMs) => waitFor(() => h.record()?.nativeRef && h.record(), ms);
 
 function result(id, title, { proposed = false } = {}) {
   const r = { id, title, status: "pass", checks: [], ...(proposed ? { proposed: true } : {}) };
@@ -276,7 +284,7 @@ const cases = {
   async "1"() {
     const r = result("1", "Handshake: the launch record comes only after the conversation is open");
     const h = await launch("1", { scenario: { newDelayMs: scale(2000), sessionId: "fake-session-1" } });
-    const asked = await waitFor(() => h.received("session/new")[0]);
+    const asked = await waitFor(() => h.received("session/new")[0], opts.launchWaitMs);
     if (!r.check("the runner opens a conversation with session/new", asked, "no session/new arrived")) return r;
     // Until the agent's answer is logged, there must be no record. The agent logs each message before it sends it, so a
     // record read before a log that still holds no answer was written before the answer went out. Reading against the
@@ -287,7 +295,7 @@ const cases = {
       if (h.replyTo(asked)) return true;
       if (record) early = record;
       return early;
-    }, scale(2000) + opts.waitMs);
+    }, scale(2000) + opts.launchWaitMs);
     r.check("no launch record while session/new is still unanswered", !early, `a record was written early: ${JSON.stringify(early)}`);
     const record = await ready(h);
     r.check("a launch record arrives after session/new is answered", record, `no record with a nativeRef at ${h.recordPath}`);
@@ -306,7 +314,10 @@ const cases = {
     for (const [label, scenario] of [["initialize error", { initialize: "error" }], ["initialize exit", { initialize: "exit" }],
       ["session/new error", { newSession: "error" }], ["session/new exit", { newSession: "exit" }]]) {
       const h = await launch(`1b-${label.replace(/[^a-z]+/g, "-")}`, { scenario });
-      await waitFor(() => h.events("exit")[0] || h.log().some((e) => e.dir === "out" && e.msg.error), opts.waitMs);
+      // A runner that hasn't started within the start-up bound hasn't failed its handshake: the checks below mean nothing then.
+      if (!r.check(`${label}: the handshake ends in an error or an exit`,
+        await waitFor(() => h.events("exit")[0] || h.log().some((e) => e.dir === "out" && e.msg.error), opts.launchWaitMs),
+        "the agent neither errored nor exited")) continue;
       await sleep(scale(1500));
       const record = h.record();
       r.check(`${label}: no conversation in a launch record`, !record?.nativeRef, `record: ${JSON.stringify(record)}`);
@@ -717,7 +728,7 @@ const cases = {
     }
     {
       const h = await launch("6-missing", { scenario: { reopenError: "missing" }, env: { OPENRIG_RESUME_REF: "fake-gone" } });
-      const record = await waitFor(() => h.record());
+      const record = await waitFor(() => h.record(), opts.launchWaitMs);
       r.check("missing: the agent's own not-found is reported as error: missing", record?.error === "missing" && !record.nativeRef,
         `record: ${JSON.stringify(record)}`);
       await sleep(scale(800));
@@ -725,7 +736,10 @@ const cases = {
     }
     {
       const h = await launch("6-other", { scenario: { reopenError: "error" }, env: { OPENRIG_RESUME_REF: "fake-elsewhere" } });
-      await waitFor(() => reopenCalls(h)[0] && h.log().some((e) => e.dir === "out" && e.msg.error));
+      const reached = await waitFor(() => reopenCalls(h)[0] && h.log().some((e) => e.dir === "out" && e.msg.error), opts.launchWaitMs);
+      // Without the reopen call and the agent's error there is nothing to judge: the checks below would pass on an untouched launch.
+      if (!r.check("other failure: the agent is asked to reopen and answers with an error", reached,
+        `no reopen call and agent error within ${opts.launchWaitMs} ms of the launch`)) return r;
       await sleep(scale(2500));
       const record = h.record();
       r.check("other failure: not reported missing or resumed", !record || (record.error && record.error !== "missing" && !record.nativeRef),
@@ -780,9 +794,11 @@ const cases = {
   async "8"() {
     const r = result("8", "Unknown requests from the agent get -32601, and the runner carries on");
     const h = await launch("8", { scenario: { unknownRequest: true } });
+    // The agent sends the unknown request once the conversation is open, so the answer's window starts after start-up.
+    const opened = await ready(h);
     const answer = await waitFor(() => h.answerTo("fake/unknown_method"));
     r.check("the unknown request is answered -32601", answer?.msg.error?.code === -32601, `answer: ${JSON.stringify(answer?.msg ?? null)}`);
-    if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
+    if (!r.check("the runner opens its conversation", opened, "no launch record")) return r;
     h.paste(message(h, "still working?"));
     r.check("the next prompt still goes through", await waitFor(() => h.prompts().length === 1), "no prompt after the unknown request");
     return r;
@@ -796,6 +812,8 @@ const cases = {
     const text = "Read the plan first.\n\n  Then say ready.\n";
     writeFileSync(file, text, { mode: 0o600 });
     const h = await launch("9", { env: { OPENRIG_FIRST_INPUT: file } });
+    // The first prompt follows the conversation opening, so the start-up bound (--launch-wait-ms) is spent before the prompt's.
+    await ready(h);
     const first = await waitFor(() => h.prompts()[0]);
     r.check("the first prompt is the file's bytes, newlines and spaces included", first === text, `got ${JSON.stringify(first)}`);
     if (!opts.keep) rmSync(dir, { recursive: true, force: true });

@@ -376,10 +376,23 @@ describe("reverse channel: registry", () => {
     expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse", url: "http://m", bearer_env: "T" }] }, "t").ok).toBe(false);
     expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse" }] }, "t").ok).toBe(false);
     expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse", bearer_env: "T", bearer_file: "/f" }] }, "t").ok).toBe(false);
-    expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: "/h/m.json" }] }, "t").ok).toBe(false);   // never called: no extra request headers
+    // A headers file (a door's pass) is allowed, as a path, never an address.
+    expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: "/h/m.headers" }] }, "t").ok).toBe(true);
+    expect(validateHostRegistry({ hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: "" }] }, "t").ok).toBe(false);
     // A registry with no reverse entries comes back exactly as before (no new key).
     const plain = validateHostRegistry({ hosts: [{ id: "v", transport: "http", url: "http://v" }] }, "t");
     expect(plain.ok && Object.keys(plain.registry)).toEqual(["hosts", "pullReceivers"]);
+  });
+
+  it("projected for the home's own paths, a reverse host's headers file goes on with the one name its channel carries", () => {
+    const base = () => validateHostRegistry({ hosts: [
+      { id: "m", transport: "reverse", bearer_env: "T", headers_file: "/h/m.headers" },
+      { id: "n", transport: "reverse", bearer_env: "T" },
+    ] }, "t");
+    const loaded = new ReverseChannelHub().registryVia(base)();
+    const projected = loaded.ok ? loaded.registry.hosts : [];
+    expect(projected.find((h) => h.id === "m")).toMatchObject({ transport: "http", headers_file: "/h/m.headers", headers_carried: ["Openrig-Door-Pass"] });
+    expect(projected.find((h) => h.id === "n")).not.toHaveProperty("headers_carried");
   });
 
   it("a registry rewrite (rig host add) keeps a reverse entry, and its id stays taken", () => {

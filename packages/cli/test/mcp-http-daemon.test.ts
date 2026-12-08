@@ -22,6 +22,8 @@ import { createDb } from "../../daemon/src/db/connection.js";
 import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { EventBus } from "../../daemon/src/domain/event-bus.js";
+import { writeActivityEndpointFile } from "../../daemon/src/domain/activity-endpoint.js";
+import { deriveOriented, issueStartupChallenge } from "../../daemon/src/domain/startup-proof.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
 import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
 import { MissionControlWriteContract } from "../../daemon/src/domain/mission-control/mission-control-write-contract.js";
@@ -39,6 +41,7 @@ import { setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js"
 import { DaemonClient } from "../src/client.js";
 
 const INITIALIZE = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "probe", version: "1" } } };
+const FIXTURE_ACTIVITY_TOKEN = "mcp-proof-fixture";
 
 describe("rig mcp serve --http on the daemon's routes", () => {
   let db: Database.Database;
@@ -77,6 +80,7 @@ describe("rig mcp serve --http on the daemon's routes", () => {
     const inert = async () => ({ ok: false, error: "inert fixture" });
     resolved = [];
     setup = createTestApp(db, {
+      activityHookToken: FIXTURE_ACTIVITY_TOKEN,
       appDeps: {
         sessionTransport: { resolveSessions: async (target: unknown) => { resolved.push(target); return { ok: false, code: "not_found", error: "inert fixture" }; }, send: inert, capture: inert, broadcast: inert } as never,
         queueRepo: repo,
@@ -131,10 +135,67 @@ describe("rig mcp serve --http on the daemon's routes", () => {
     const rig = setup.rigRepo.listRigs?.().find((r: { name: string }) => r.name === rigName) ?? setup.rigRepo.createRig(rigName);
     const node = setup.rigRepo.addNode(rig.id, `pod.${member}`, { role: "worker" });
     setup.sessionRegistry.registerSession(node.id, `${member}@${rigName}`);
+    return node;
   };
   const rows = () => (db.prepare("SELECT COUNT(*) AS n FROM queue_items").get() as { n: number }).n;
   const grant = (name: string, extra: Partial<{ rigs: string[]; roots: string[]; workspace: boolean; owner: boolean }> = {}) =>
     addGrant(tokenFile, { name, seat: `${name}@team`, rigs: ["team"], roots: [], workspace: false, owner: false, ...extra });
+
+  it("records only the grant seat's current proof without marking startup ready", async () => {
+    const own = seat("team", "worker");
+    const other = seat("team", "other");
+    const challengeFor = (node: typeof own) => issueStartupChallenge(bus, { rigId: node.rigId, nodeId: node.id, contractSource: "read the fixture" });
+    const previous = challengeFor(own);
+    const current = challengeFor(own);
+    const sibling = challengeFor(other);
+    const nodeStatus = () => db.prepare("SELECT startup_status FROM sessions WHERE node_id = ?").get(own.id);
+    const before = nodeStatus();
+    writeActivityEndpointFile(home, { baseUrl: daemonUrl, token: FIXTURE_ACTIVITY_TOKEN });
+    const token = await addGrant(tokenFile, { name: "proof", seat: "worker@team", seats: ["other@team"], rigs: ["team"], roots: [], workspace: false, owner: false,
+      objects: { startup_proof: ["submit"] } });
+    const served = await listen();
+    const call = await connect(served.url, token);
+    const tool = "rig_startup_proof_submit";
+    const proof = (challenge: typeof current) => ({ challengeId: challenge.challengeId, answer: challenge.expectedAnswer });
+    const tools = (await call.client.listTools()).tools;
+    expect(tools.map(entry => entry.name).sort()).toEqual(["rig_join", tool]);
+    expect(Object.keys(tools.find(entry => entry.name === tool)?.inputSchema.properties ?? {}).sort()).toEqual(["answer", "challengeId"]);
+    expect((await call(tool, { ...proof(sibling), nodeId: other.id, sessionName: "other@team" })).isError).toBe(true);
+    const handle = (await call("rig_join", { seat: "other@team" })).structured.handle;
+    expect((await call(tool, { ...proof(sibling), as: handle })).isError).toBe(true);
+    for (const challenge of [sibling, previous]) {
+      expect((await call(tool, proof(challenge))).structured).toMatchObject({ code: "challenge_stale" });
+    }
+    expect((await call(tool, { ...proof(current), answer: "ack" })).structured).toMatchObject({ code: "bare_ack" });
+    expect((await call(tool, { ...proof(current), answer: "wrong" })).structured).toMatchObject({ code: "contract_mismatch" });
+    expect(deriveOriented(db, other.id)).toBe("missing");
+    expect((await call(tool, proof(current))).structured).toMatchObject({ ok: true, oriented: "verified", nodeId: own.id, challengeId: current.challengeId });
+    expect(deriveOriented(db, own.id)).toBe("verified");
+    expect(nodeStatus()).toEqual(before);
+  });
+
+  it("requires a scoped write grant and an existing startup challenge", async () => {
+    const own = seat("team", "worker");
+    writeActivityEndpointFile(home, { baseUrl: daemonUrl, token: FIXTURE_ACTIVITY_TOKEN });
+    const proofGrant = { seat: "worker@team", rigs: ["team"], roots: [], workspace: false, owner: false,
+      objects: { startup_proof: ["submit"] } };
+    const token = await addGrant(tokenFile, { ...proofGrant, name: "proof" });
+    const readOnly = await addGrant(tokenFile, { ...proofGrant, name: "reader", readOnly: true,
+      objects: { ...proofGrant.objects, queue: ["show"] } });
+    const owner = await grant("owner", { owner: true });
+    const served = await listen();
+    const tool = "rig_startup_proof_submit";
+    for (const credential of [readOnly, owner]) {
+      const call = await connect(served.url, credential);
+      expect((await call.client.listTools()).tools.map(entry => entry.name)).not.toContain(tool);
+    }
+    const call = await connect(served.url, token);
+    const proof = { challengeId: "absent", answer: "unused" };
+    expect((await call(tool, proof)).structured).toMatchObject({ code: "challenge_stale" });
+    expect(deriveOriented(db, own.id)).toBe("n-a");
+    writeActivityEndpointFile(home, { baseUrl: "https://unrelated.example", token: FIXTURE_ACTIVITY_TOKEN });
+    expect((await call(tool, proof)).structured).toMatchObject({ code: "startup_proof_unconfigured" });
+  });
 
   it("serves caller-scoped coordination resources to a local read-only token without an extension", async () => {
     seat("team", "reader");
