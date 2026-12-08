@@ -3469,6 +3469,28 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     expect(text?.includes("Team culture."), text).toBe(carried);
   });
 
+  // On WSL, Codex lowers a mounted-drive folder (/mnt/<letter>/...) to lower case before its trust lookup (0.164.0 path-utils
+  // normalize_for_wsl), and elsewhere it doesn't. A launch drops its copy only when both lookups land on a trusted entry.
+  it.each([
+    ["a lowercase untrusted entry beside the folder's own trusted one", 'projects = { "/mnt/c/project" = { trust_level = "untrusted" }, "/mnt/c/Project" = { trust_level = "trusted" } }\n', true],
+    ["a lowercase trusted entry beside the folder's own untrusted one", 'projects = { "/mnt/c/project" = { trust_level = "trusted" }, "/mnt/c/Project" = { trust_level = "untrusted" } }\n', true],
+    ["only the folder's own trusted entry", 'projects = { "/mnt/c/Project" = { trust_level = "trusted" } }\n', false],
+  ])("a fresh launch in the WSL drive folder /mnt/c/Project whose AGENTS.md holds the matching block, with %s, carries that block: %s", async (_case, config, carried) => {
+    const cwd = "/mnt/c/Project";
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.",
+      [`${cwd}/AGENTS.md`]: cultureBlock("Team culture."), [`${HOME}/config.toml`]: config }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(cwd), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(` -C '${cwd}'`))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text?.includes("Team culture."), text).toBe(carried);
+  });
+
   // #4247: a launch wrapper runs after OpenRig's environment and can select another Codex home, whose config OpenRig doesn't
   // read, so a launch through one carries the block even when AGENTS.md holds it as its source reads.
   it("a fresh launch through a launch wrapper carries a block the seat's AGENTS.md holds", async () => {
