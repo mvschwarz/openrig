@@ -1250,6 +1250,22 @@ describe("one item across push and pull: identity is the sending daemon and its 
         },
       );
 
+      // A relay naming this host follows a pull receipt too, as on main, with nothing added: the unchecked note is a seat's.
+      it("a relay beside a pull receipt under this host's id gets its item with no unchecked note", async () => {
+        const id = "qitem-self-pull-receipt-relay";
+        expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const moved = (await (await relayed(id)).json()) as Created;
+        expect(moved.qitemId).not.toBe(id);
+        laptop.db.prepare("UPDATE queue_pull_receipts SET sender_entry = 'entry-1', create_kind = NULL WHERE remote_qitem_id = ? AND local_qitem_id = ?").run(id, moved.qitemId);
+        const res = await relayed(id);
+        expect(res.status).toBe(201);
+        expect(res.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+        const answer = (await res.json()) as Created;
+        expect(answer.qitemId).toBe(moved.qitemId);
+        expect(codes(answer)).not.toContain("push_origin_unchecked");
+        expect(rows()).toBe(2);
+      });
+
       it("an erased or missing item behind it: the refusal says the match couldn't be checked", async () => {
         const id = "qitem-self-unkinded-gone";
         expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
