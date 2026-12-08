@@ -300,6 +300,32 @@ describe("SeatHandoverService", () => {
         const replacement = sessionRegistry.registerClaimedSession(node.id, seatRef, "handover");
         const replacementTime = timing === "same-second" ? registrationSecond : "2026-04-24 18:30:01";
         db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(replacementTime, replacement.id);
+        // #4405: after the failed mint the current generation is unknown (null), not the previous occupant's.
+        expect(sessionRegistry.currentOccupantTenure(node.id)).toBeNull();
+        const checked = checkedService().service;
+        const before = durableRows();
+        const input = { seatRef, reason, expectOccupant: expected };
+        const result = mode === "recover" ? await checked.recover(input)
+          : await checked.handover({ ...input, dryRun: mode === "dry-run" });
+        expect(result).toMatchObject({ ok: false, code: "occupant_check_unavailable", noEffect: true });
+        noEffects(before);
+      },
+    );
+    // #4405: when the reader still returns the older tenure (the replacement's row unmarked, as after a failed late mark),
+    // #4284's id-order guard is what refuses it.
+    it.each((["handover", "dry-run", "recover"] as const).flatMap(mode =>
+      (["later", "same-second"] as const).map(timing => ({ mode, timing }))))(
+      "refuses the previous generation by id order when the reader returns the older tenure after a $timing replacement ($mode)", async ({ mode, timing }) => {
+        const { node, sessionId } = seedSeat();
+        const tenure = sessionRegistry.currentOccupantTenure(node.id)!;
+        const expected = tenure.generationUuid;
+        db.prepare("UPDATE occupant_tenures SET boot_at = ? WHERE id = ?").run(registrationSecond, tenure.id);
+        db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(registrationSecond, sessionId);
+        db.exec(`CREATE TRIGGER fail_replacement_tenure BEFORE INSERT ON occupant_tenures
+          BEGIN SELECT RAISE(ABORT, 'occupant tenure write failed'); END`);
+        const replacement = sessionRegistry.registerClaimedSession(node.id, seatRef, "handover");
+        const replacementTime = timing === "same-second" ? registrationSecond : "2026-04-24 18:30:01";
+        db.prepare("UPDATE sessions SET created_at = ?, occupant_tenure_unknown = 0 WHERE id = ?").run(replacementTime, replacement.id);
         expect(sessionRegistry.currentOccupantTenure(node.id)).toMatchObject({ generationUuid: expected, bootAt: registrationSecond });
         const checked = checkedService().service;
         const before = durableRows();

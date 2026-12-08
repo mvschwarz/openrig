@@ -383,13 +383,15 @@ export class SessionRegistry {
 
     this.assertAddressAvailable(nodeId, sessionName);
     const id = ulid();
+    // The row is born marked unknown (where the schema has the mark and a ledger); a successful mint clears it.
+    const mark = this.initialTenureMark();
     this.db
       .prepare(
-        "INSERT INTO sessions (id, node_id, session_name, restore_policy) VALUES (?, ?, ?, COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible'))"
+        `INSERT INTO sessions (id, node_id, session_name, restore_policy${mark.column}) VALUES (?, ?, ?, COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible')${mark.value})`
       )
       .run(id, nodeId, sessionName, nodeId);
     this.recordLaunchedCwd(id, opts?.launchedCwd);
-    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration); // atom-B: mint this occupant generation
+    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration, id, mark); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
     return this.rowToSession(
       this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as SessionRow
@@ -423,15 +425,17 @@ export class SessionRegistry {
   ): Session {
     this.assertAddressAvailable(nodeId, sessionName, this.getBindingForNode(nodeId)?.attachmentType !== "external_cli");
     const id = ulid();
+    // As in registerSession: born marked unknown where the schema has the mark and a ledger; a successful mint clears it.
+    const mark = this.initialTenureMark();
     this.db
       .prepare(
-        "INSERT INTO sessions (id, node_id, session_name, status, origin, startup_status, restore_policy) VALUES (?, ?, ?, 'running', 'claimed', 'ready', COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible'))"
+        `INSERT INTO sessions (id, node_id, session_name, status, origin, startup_status, restore_policy${mark.column}) VALUES (?, ?, ?, 'running', 'claimed', 'ready', COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible')${mark.value})`
       )
       .run(id, nodeId, sessionName, nodeId);
     // An adopted process wasn't started by OpenRig: that's what started this session. A handover's or runtime switch's
     // successor (kind "handover") is recorded by that path, which knows its source.
     if (kind === "adopt") this.setContinuity(id, "adopted");
-    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration); // atom-B: mint this occupant generation
+    this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration, id, mark); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
     try { new ActivityGrantStore(this.db).reconcileBinding(nodeId); }
     catch { /* Optional run attribution must not fail an already registered claimed session. */ }
@@ -453,18 +457,30 @@ export class SessionRegistry {
   /** atom-B — mint the occupant tenure at a register verb, but FAIL-ISOLATED: a session registration
    *  (a core operation) must NOT die because the additive occupant-generation ledger write failed
    *  (e.g. a db that has not run migration 060). On failure we LOG loudly (once per process — a
-   *  missing ledger table in production is a visible defect) and let the register succeed;
-   *  generation-scoped consumers degrade to loud-pending, never a silent-wrong. Direct callers that
-   *  REQUIRE the tenure use `mintOccupantTenure` (which throws). */
+   *  missing ledger table in production is a visible defect) and let the register succeed.
+   *  Where the schema has the mark (209) and the ledger (060), the session row was normally INSERTED with
+   *  occupant_tenure_unknown = 1, so a failed mint needs no further write: the ledger's newest row is
+   *  still the PREVIOUS occupant's, and currentOccupantTenure reads the marked newest session as unknown
+   *  (null). When the column probe errored, the row was inserted without the mark, so a failed mint marks it
+   *  here (best effort; see initialTenureMark). A successful mint clears the mark; a failed clear leaves it set
+   *  (unknown, never the previous generation). Neither write ever fails the registration. A re-registration whose RESERVED generation is
+   *  already the node's newest tenure (handover recovery: the mint hits generation_uuid UNIQUE) is this
+   *  occupant's tenure, so it is cleared too. Direct callers that REQUIRE the tenure use
+   *  `mintOccupantTenure` (which throws). */
   private mintOccupantTenureBestEffort(
     nodeId: string,
     kind: OccupantKind,
-    reservedGeneration?: string | null,
+    reservedGeneration: string | null | undefined,
+    sessionId: string,
+    mark: { marked: boolean; probeErrored: boolean },
   ): void {
+    let known = false;
     try {
       this.mintOccupantTenure(nodeId, kind, null, reservedGeneration);
+      known = true;
     } catch (e) {
-      if (!SessionRegistry.tenureMintWarned) {
+      known = this.newestTenureIsReserved(nodeId, reservedGeneration);
+      if (!known && !SessionRegistry.tenureMintWarned) {
         SessionRegistry.tenureMintWarned = true;
         // Attributable (node_id + kind/verb) so a failed mint is traceable from logs (orch note 1);
         // once-per-process to avoid spamming a stale-migration db, but the FIRST failure pins the node.
@@ -475,8 +491,54 @@ export class SessionRegistry {
         );
       }
     }
+    if (known && mark.marked) {
+      try { this.db.prepare("UPDATE sessions SET occupant_tenure_unknown = 0 WHERE id = ?").run(sessionId); }
+      catch { /* The mark stays: the generation reads as unknown until a later registration mints. */ }
+    }
+    if (!known && mark.probeErrored) {
+      // The column probe errored, so the row was inserted without naming the mark. Where the column does exist, that left
+      // the default 0, and the ledger's newest tenure (the PREVIOUS occupant's) would read as current. Mark it now, on
+      // the failure path only. On a pre-209 schema this write fails for the missing column, and there is no mark to set.
+      try { this.db.prepare("UPDATE sessions SET occupant_tenure_unknown = 1 WHERE id = ?").run(sessionId); }
+      catch { /* no column (pre-209), or an unwritable row: registration still succeeds */ }
+    }
   }
   private static tenureMintWarned = false;
+
+  /** The mark a new session row is inserted with. The INSERT names the column only once the column probe has
+   *  confirmed it: a probe that finds no column (pre-209), or that errors, inserts without it, as before the mark
+   *  existed, so a schema that can't be read never stops registration. With the column confirmed, a ledger probe
+   *  that finds no ledger (pre-060) has no tenure to mistake and keeps the default 0; one that finds it, or errors,
+   *  inserts marked, and a successful mint then clears the mark. When the column probe errored and the mint then fails, the
+   *  row is marked after the fact (best effort; see mintOccupantTenureBestEffort), so a migrated schema still reads the
+   *  generation as unknown rather than the previous occupant's. */
+  private initialTenureMark(): { column: string; value: string; marked: boolean; probeErrored: boolean } {
+    const MARKED = { column: ", occupant_tenure_unknown", value: ", 1", marked: true, probeErrored: false };
+    const UNMARKED = { column: "", value: "", marked: false, probeErrored: false };
+    let hasColumn: boolean;
+    try {
+      hasColumn = Boolean(this.db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'occupant_tenure_unknown'").get());
+    } catch { return { ...UNMARKED, probeErrored: true }; }
+    if (!hasColumn) return UNMARKED;
+    let hasLedger: boolean;
+    try {
+      hasLedger = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'occupant_tenures'").get());
+    } catch { return MARKED; }
+    return hasLedger ? MARKED : UNMARKED;
+  }
+
+  /** Handover recovery: the reserved generation is already the node's newest tenure, so it is this occupant's. */
+  private newestTenureIsReserved(nodeId: string, reservedGeneration: string | null | undefined): boolean {
+    if (!reservedGeneration) return false;
+    try {
+      const row = this.db
+        .prepare("SELECT generation_uuid AS g FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1")
+        .get(nodeId) as { g: string } | undefined;
+      return row?.g === reservedGeneration;
+    } catch {
+      return false;
+    }
+  }
 
   private observeWatchdogRegistration(nodeId: string, sessionName: string, kind: OccupantKind): void {
     const observer = this.watchdogRegistrationObserver;
@@ -587,11 +649,59 @@ export class SessionRegistry {
   /** The LIVE (latest) occupant generation for a node, or null. Consumers compare an entry's minting
    *  generation_uuid to this to gate stale-generation state (the ghost-stage defect). */
   currentOccupantTenure(nodeId: string): OccupantTenure | null {
-    const row = this.db
-      .prepare("SELECT * FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1")
-      .get(nodeId) as OccupantTenureRow | undefined;
-    return row ? this.rowToTenure(row) : null;
+    // The tenure and the node's newest session's mark are read in ONE statement (one SQLite snapshot): two reads
+    // could pair an older tenure with a newer registration committed in between. A marked newest registration has
+    // no tenure of its own (its mint failed), so this row is the PREVIOUS occupant's: the generation is unknown.
+    // "Newest" is insertion order, by rowid: SQLite gives each new row a rowid above every row in the table, so it
+    // holds across daemon restarts whatever the clock does. created_at follows the wall clock and can step back;
+    // the ULID id is monotonic only within one process, so a restart with the clock set back can mint a lower id.
+    let row: (OccupantTenureRow & { newest_session_mark?: number | null }) | undefined;
+    try {
+      row = this.db.prepare(
+        `SELECT t.*, (SELECT s.occupant_tenure_unknown FROM sessions s WHERE s.node_id = t.node_id
+           ORDER BY s.rowid DESC LIMIT 1) AS newest_session_mark
+         FROM occupant_tenures t WHERE t.node_id = ? ORDER BY t.generation_ordinal DESC LIMIT 1`,
+      ).get(nodeId) as typeof row;
+    } catch (e) {
+      // Only a schema KNOWN to lack the mark (pre-209) reads the newest tenure as before. On a schema that has it, a
+      // failed read is an error, as it was before the mark: never the previous generation, and never null, which
+      // callers read as "no tenure" or "unknown". Callers keep their resolver-error answer.
+      if (!this.sessionMarkColumnKnownAbsent()) throw e;
+      row = this.db
+        .prepare("SELECT * FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1")
+        .get(nodeId) as typeof row;
+    }
+    if (!row) return null;
+    if (row.newest_session_mark === 1) return null;
+    return this.rowToTenure(row);
   }
+
+  /** True when this node HAS recorded occupant tenures but its current generation can't be named: the newest
+   *  registration is marked (its mint failed), so currentOccupantTenure reads null although the ledger isn't empty.
+   *  False when the current generation is known, and when the node has no tenure at all (a genuinely unrecorded
+   *  generation), including on a schema known to lack the mark (pre-209), where nothing can be marked. Throws on other
+   *  ledger faults, like isOccupantGenerationRegistered, so callers keep their resolver-error answer. */
+  isOccupantGenerationUnknown(nodeId: string): boolean {
+    try {
+      return Boolean(this.db.prepare(
+        `SELECT 1 FROM occupant_tenures t WHERE t.node_id = ? AND (SELECT s.occupant_tenure_unknown FROM sessions s
+           WHERE s.node_id = t.node_id ORDER BY s.rowid DESC LIMIT 1) = 1 LIMIT 1`,
+      ).get(nodeId));
+    } catch (e) {
+      if (this.sessionMarkColumnKnownAbsent()) return false;
+      throw e;
+    }
+  }
+
+  /** True only when the schema was read and sessions has no occupant_tenure_unknown column. */
+  private sessionMarkColumnKnownAbsent(): boolean {
+    try {
+      return !this.db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'occupant_tenure_unknown'").get();
+    } catch {
+      return false;
+    }
+  }
+
 
   /** ghost-stage (b): the LIVE occupant generation_uuid for the node currently backing a session
    *  NAME, or null when UNKNOWN (no session row / no node / no tenure — consumers treat null as
@@ -936,7 +1046,8 @@ export class SessionRegistry {
    *  record a resume launch keeps (`resume_launch_process`), so a later `/clear` in that process re-anchors its rotation
    *  (`recordHookSessionIdentity`). It never changes a launch fence: a seat whose fence applies (`launchFence`, for its
    *  current occupant) only gains the token on a published record naming the same process, and a row armed for a resume
-   *  launch keeps that launch's record. A fence left from an earlier occupant doesn't apply, so it doesn't hold this back. */
+   *  launch keeps that launch's record. A fence left from an earlier occupant doesn't apply, so it doesn't hold this back;
+   *  while the current generation is unknown, `launchFence` keeps the fence, so it does. */
   recordFreshLaunchConversation(sessionId: string, token: string, process: ClaudeLaunchedProcess): void {
     if (!token.trim()) return;
     this.db.transaction(() => {
@@ -1027,14 +1138,18 @@ export class SessionRegistry {
   }
 
   /** #3766: the seat's launch fence, when it applies: set, and set for the seat's current occupant generation (a new
-   *  occupant retires it; the generation check already refuses the old one's waiters and hooks). Null for an unfenced
-   *  seat, whose paths are unchanged. */
+   *  occupant retires it; the generation check already refuses the old one's waiters and hooks). While the current
+   *  generation is unknown the fence is kept: only a known mismatch retires it. Null for an unfenced seat, whose paths
+   *  are unchanged. */
   launchFence(nodeId: string): ClaudeLaunchFence | null {
     if (!this.hasLaunchFence()) return null;
     const row = this.db.prepare("SELECT launch_fence, launch_fence_generation FROM seat_hook_bridge WHERE node_id = ?")
       .get(nodeId) as { launch_fence: string | null; launch_fence_generation: string | null } | undefined;
     if (row?.launch_fence !== "pending" && row?.launch_fence !== "required") return null;
-    if ((this.currentOccupantTenure(nodeId)?.generationUuid ?? null) !== row.launch_fence_generation) return null;
+    // Only a KNOWN different generation retires the fence. An unknown one (null: a failed mint) keeps it, so a delayed
+    // report from the earlier process of the same occupant still meets the process check.
+    const current = this.currentOccupantTenure(nodeId)?.generationUuid ?? null;
+    if (current !== null && current !== row.launch_fence_generation) return null;
     const latest = this.db.prepare("SELECT resume_launch_process FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
       .get(nodeId) as { resume_launch_process: string | null } | undefined;
     const process = launchedProcess(latest?.resume_launch_process);
