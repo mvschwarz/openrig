@@ -38,6 +38,7 @@ import type { PiResumeAdapter } from "../adapters/pi-resume.js";
 import type { OmpTuiResumeAdapter } from "../adapters/omp-tui-resume.js";
 import type { OmpResumeAdapter } from "../adapters/omp-resume.js";
 import type { TranscriptStore } from "./transcript-store.js";
+import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen, type ClaudeForkSession } from "./claude-fork-reopen.js";
 import { assessNativeResumeProbe, outputAfterStagedLaunch } from "./native-resume-probe.js";
 import { resumeProbeEvidence, type NativeResumeProbeEvidence } from "./native-resume-probe-evidence.js";
 import { isVersionFile, resolveClaudeLauncher } from "./claude-launch-record.js";
@@ -2676,6 +2677,10 @@ export class RestoreOrchestrator {
     // Pod-aware nodes: resume via launchHarness (handled in startup orchestrator with skipHarnessLaunch: false)
     // Legacy nodes: resume via old claude-resume/codex-resume helpers
     const isPodAware = !!node.podId;
+    const legacyFork = resumeRequested && !isPodAware && liveRuntime === "claude-code" && launchResult
+      ? claudeForkForResume(this.db, launchResult.session.nodeId, resumeType, resumeToken) : undefined;
+    let forkReady: { fork: ClaudeForkSession; generation: string | undefined; process: ClaudeLaunchedProcess } | undefined;
+    const forkGeneration = legacyFork ? this.sessionRegistry.currentOccupantTenure(legacyFork.node_id)?.generationUuid : undefined;
 
     const startupCtx = data.nodeStartupContext?.[node.id] ?? null;
     // Restore only the saved activity selection before either native resume path.
@@ -2839,6 +2844,11 @@ export class RestoreOrchestrator {
 
     if (resumeRequested && !isPodAware) {
       // Legacy resume path
+      if (legacyFork && forkReopenResult(legacyFork) === "unavailable") {
+        { const kept = await rollbackOwnBlank(); if (kept) return kept; }
+        return { nodeId: node.id, logicalId: node.logicalId, status: "awaiting-decision",
+          stage: "resume_rolled_back", error: forkUnavailableMessage(this.db, legacyFork) };
+      }
       if (!resumeToken) {
         // Defense in depth: the pre-launch classification catches this case
         // before any session exists. If it is somehow reached post-launch, the
@@ -2860,7 +2870,19 @@ export class RestoreOrchestrator {
         const seatNodeId = launchResult?.session.nodeId ?? node.id;
         const resumeOutcome = await this.attemptResume(seatNodeId, sessionName, resumeType, resumeToken, launchCwd, this.liveCodexProfile(rigId, node, selected?.nodeId), modelForRestore(), this.resolveRestorePosture(seatNodeId, rigId), effortForRestore(), warnings, node.advisor,
           beforeNative ? () => beforeNative(launchedSessionId, launchResult?.binding.id) : undefined, opts?.claudeExecutable, opts?.claudeLaunch,
-          opts?.codexGuidance?.written ? opts.codexGuidance : undefined);
+          opts?.codexGuidance?.written ? opts.codexGuidance : undefined, !!legacyFork);
+        if (legacyFork && launchedSessionId) {
+          const rejected = resumeOutcome.kind === "retry_fresh" && resumeOutcome.claudeReopenRejected;
+          recordForkReopen(this.db, legacyFork, launchedSessionId, forkGeneration, rejected ? "unavailable" : "unknown");
+          if (rejected) {
+            { const kept = await rollbackOwnBlank(); if (kept) return kept; }
+            return { nodeId: node.id, logicalId: node.logicalId, status: "awaiting-decision",
+              stage: "resume_rolled_back", error: forkUnavailableMessage(this.db, legacyFork) };
+          }
+          if (resumeOutcome.kind === "resumed" && resumeOutcome.claudeReopenReady && resumeOutcome.launchedProcess) {
+            forkReady = { fork: legacyFork, generation: forkGeneration, process: resumeOutcome.launchedProcess };
+          }
+        }
         if (resumeOutcome.kind === "resumed") {
           baseStatus = "resumed";
           if (launchedSessionId && this.claudeResume.canResume(resumeType, resumeToken)) {
@@ -2889,6 +2911,10 @@ export class RestoreOrchestrator {
           // a confirmed blank agent (precision guard trigger (i)). Roll back to
           // zero sessions; the stop-and-ask is realized as awaiting-decision.
           { const kept = await rollbackOwnBlank(); if (kept) return kept; }
+          if (legacyFork) {
+            return { nodeId: node.id, logicalId: node.logicalId, status: "awaiting-decision", stage: "resume_rolled_back",
+              error: "OpenRig could not confirm that Claude reopened this fork. The blank session was rolled back. Retry the restore or inspect the saved Claude conversation before choosing a new one." };
+          }
           const check = node.runtime === "claude-code" ? `${CLAUDE_UPDATE_AND_RETRY} Otherwise check` : "Check";
           return { nodeId: node.id, logicalId: node.logicalId, status: "awaiting-decision", stage: "resume_rolled_back", error: `Original session unresumable: resume attempted but failed. The blank session was rolled back; no session is running. ${check} the harness state manually, or deliberately start only this seat fresh, which starts a new conversation and leaves the saved one unused: ${this.freshSeatCommand(rigId, data, node.logicalId)}.` };
         }
@@ -3326,7 +3352,7 @@ export class RestoreOrchestrator {
                 return this.finishJoinedResume(node, sessionName, resumeToken, launchResult?.session.id,
                   isPodAware && node.runtime === "claude-code", startupResult.resumedProcess,
                   selected ? () => selected.beforeNative(launchResult?.session.id, launchResult?.binding.id) : undefined,
-                  launchResult?.session.nodeId);
+                  launchResult?.session.nodeId, forkReady);
               }
               return { nodeId: node.id, logicalId: node.logicalId, status: finalStatus, ...(noConversation && finalStatus === "fresh-primed" ? { noConversation: true as const } : {}) };
             }
@@ -3354,6 +3380,10 @@ export class RestoreOrchestrator {
               // with its pane and binding kept, so its output can still be read.
               if (startupResult.missingConversation) {
                 { const kept = await rollbackOwnBlank(); if (kept) return kept; }
+                if (startupResult.claudeForkUnavailable) {
+                  return { nodeId: node.id, logicalId: node.logicalId, status: "awaiting-decision",
+                    stage: "resume_rolled_back", error: startupResult.errors.join("; ") };
+                }
                 // The records can't tell a seat that was never used from one whose conversation is elsewhere (a moved
                 // account or folder), so the seat waits for the person who knows, with the steps that start it fresh. A kept
                 // pane leaves the seat's own tmux session at a shell, which the fresh launch won't replace until it's stopped.
@@ -3416,9 +3446,10 @@ export class RestoreOrchestrator {
     }
 
     if (baseStatus === "resumed") {
-      return this.finishJoinedResume(node, sessionName, resumeToken, launchResult?.session.id, false, undefined,
-        selected ? () => selected.beforeNative(launchResult?.session.id, launchResult?.binding.id) : undefined,
-        launchResult?.session.nodeId);
+      const sessionId = launchResult?.session.id;
+      return this.finishJoinedResume(node, sessionName, resumeToken, sessionId, false, undefined,
+        selected ? () => selected.beforeNative(sessionId, launchResult?.binding.id) : undefined,
+        launchResult?.session.nodeId, forkReady);
     }
     return { nodeId: node.id, logicalId: node.logicalId, status: baseStatus, ...(noConversation && !startupFailed && baseStatus === "fresh-primed" ? { noConversation: true as const } : {}) };
   }
@@ -3437,6 +3468,7 @@ export class RestoreOrchestrator {
     /** The node the launcher registered the session on; a seat recreated after the snapshot runs under a new id. The live
      *  checks read it; the result keeps the snapshot's node, which the caller maps to the registered one. */
     liveNodeId?: string,
+    forkReady?: { fork: ClaudeForkSession; generation: string | undefined; process: ClaudeLaunchedProcess },
   ): Promise<RestoreNodeResult> {
     const seatNodeId = liveNodeId ?? node.id;
     if (assertCurrent && !assertCurrent()) return { nodeId: node.id, logicalId: node.logicalId, status: "attention_required", error: "Selected seat changed before joined native proof; outcome needs inspection." };
@@ -3509,6 +3541,11 @@ export class RestoreOrchestrator {
         return { nodeId: node.id, logicalId: node.logicalId, status: "attention_required",
           error: "Native resume was observed but its current session metadata conflicts or could not be retained; session preserved." };
       }
+    }
+    if (forkReady && sessionId && identity.nativeProcess?.pid === forkReady.process.pid
+      && identity.nativeProcess.startedAt === forkReady.process.startedAt
+      && this.sessionRegistry.resumeTokenMatches(sessionId, "claude_id", forkReady.fork.resume_token)) {
+      recordForkReopen(this.db, forkReady.fork, sessionId, forkReady.generation, "ready");
     }
     return { nodeId: node.id, logicalId: node.logicalId, status: "resumed" };
   }
@@ -3590,9 +3627,10 @@ export class RestoreOrchestrator {
     claudeExecutable?: string,
     claudeLaunch?: ClaudeContinuationLaunch,
     codexGuidance?: CodexGuidanceObservation,
+    observeClaudeReopen = false,
   ): Promise<
-    | { kind: "resumed"; launchedProcess?: ClaudeLaunchedProcess }
-    | { kind: "retry_fresh" }
+    | { kind: "resumed"; launchedProcess?: ClaudeLaunchedProcess; claudeReopenReady?: true }
+    | { kind: "retry_fresh"; claudeReopenRejected?: true }
     | { kind: "failed"; message: string }
     | { kind: "attention_required"; message: string; evidence?: string }
   > {
@@ -3644,13 +3682,14 @@ export class RestoreOrchestrator {
       const wrappedTail = claudeAutoMode !== undefined ? [...continuationTail, ...Array(Math.max(0, 12 - continuationTail.length)).fill(undefined), claudeAutoMode] : continuationTail;
       if (beforeNative && !beforeNative()) return { kind: "attention_required", message: "The selected seat, settings or history changed during native preparation; resume was not dispatched." };
       // Keep the reserved generation in its final positional slot even when optional restore inputs are absent.
-      const resumeTail = launchGeneration === undefined ? wrappedTail : [
+      const resumeTail = launchGeneration === undefined && !observeClaudeReopen ? wrappedTail : [
         ...wrappedTail,
         ...Array(Math.max(0, 13 - wrappedTail.length)).fill(undefined),
         launchGeneration,
+        ...(observeClaudeReopen ? [true] : []),
       ];
       const result = await this.claudeResume.resume(sessionName, resumeType, resumeToken, cwd, resolvedPosture, model, permissionMode, nodeId,
-        ...(resumeTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, occupantGeneration?: string]));
+        ...(resumeTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, occupantGeneration?: string, observeClaudeReopen?: boolean]));
       if (result.ok) {
         // OPR.0.7.0.9: the resumed conversation's own start, as on the pod-aware path.
         const promptNote = launch.additions?.appendSystemPromptFile && nodeId && resumeToken ? systemPromptPendingNoteForNode(this.db, nodeId, resumeToken) : undefined;
@@ -3661,9 +3700,11 @@ export class RestoreOrchestrator {
         if (planNote) warnings?.push(`${sessionName}: ${planNote}`);
         for (const note of result.warnings ?? []) warnings?.push(`${sessionName}: ${note}`);
         if (result.appliedLaunch && launchGeneration) this.appliedLaunchStore.recordGeneration(launchGeneration, result.appliedLaunch);
-        return { kind: "resumed", ...(result.launchedProcess ? { launchedProcess: result.launchedProcess } : {}) };
+        return { kind: "resumed", ...(result.launchedProcess ? { launchedProcess: result.launchedProcess } : {}),
+          ...(result.claudeReopenReady ? { claudeReopenReady: true } : {}) };
       }
-      if (result.code === "retry_fresh") return { kind: "retry_fresh" };
+      if (result.code === "retry_fresh") return { kind: "retry_fresh",
+        ...(result.claudeReopenRejected ? { claudeReopenRejected: true } : {}) };
       // L3: surface attention_required from the Claude probe (resume-selection prompt).
       if (result.code === "attention_required") {
         // The launch is retained, so its notes still describe the process that runs.

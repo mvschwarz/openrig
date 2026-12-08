@@ -1,3 +1,4 @@
+import { nativeSessionsForNode } from "../src/domain/native-session-history.js";
 import * as codexConfig from "../src/domain/codex-network-default.js";
 import { codexGuidanceSettings } from "../src/domain/codex-guidance-budget.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
@@ -170,6 +171,99 @@ describe("StartupOrchestrator", () => {
       ...overrides,
     };
   }
+
+  it.each(["ready", "marker-scrolled-out", "marker-unavailable", "process-only", "different-id", "rejected", "earlier-rejection", "generation-changed"] as const)(
+    "records what a later Claude start proves about a zero-turn fork (%s)", async outcome => {
+      const earlier = seedSession();
+      const name = "r01-impl";
+      const nativeId = "11111111-1111-4111-8111-111111111111";
+      const earlierId = "22222222-2222-4222-8222-222222222222";
+      const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "fork-reopen-"));
+      try {
+        nodeFs.mkdirSync(nodePath.join(root, "projects"));
+        sessionRegistry.updateResumeToken(earlier.sessionId, "claude_id", earlierId, "scrape");
+        sessionRegistry.updateStatus(earlier.sessionId, "superseded");
+        const fork = sessionRegistry.registerSession(earlier.nodeId, name);
+        sessionRegistry.updateResumeToken(fork.id, "claude_id", nativeId, "scrape");
+        sessionRegistry.setContinuity(fork.id, "forked");
+        sessionRegistry.updateStatus(fork.id, "superseded");
+        const attempt = sessionRegistry.registerSession(earlier.nodeId, name);
+        sessionRegistry.updateStatus(attempt.id, "running");
+        sessionRegistry.updateBinding(earlier.nodeId, { tmuxSession: name, tmuxPane: "%1" });
+        const generation = sessionRegistry.currentOccupantTenure(earlier.nodeId)?.generationUuid;
+        const typed = "( . '/fixture/current-launch' )";
+        const rejected = outcome === "different-id" || outcome === "rejected";
+        const missingMarker = outcome === "marker-scrolled-out" || outcome === "marker-unavailable";
+        const hasInput = outcome === "ready" || outcome === "earlier-rejection" || outcome === "generation-changed" || missingMarker;
+        const screen = hasInput
+          ? ["Claude Code v2.1.320", "────────────────────", "❯ ", "────────────────────", "  ? for shortcuts"].join("\n")
+          : rejected ? `No conversation found with session ID: ${outcome === "rejected" ? nativeId : earlierId}` : "";
+        const target = mockTmux({
+          sendShellCommand: vi.fn(async () => {
+            if (outcome === "generation-changed") sessionRegistry.mintOccupantTenure(earlier.nodeId, "initial");
+            return { ok: true as const };
+          }),
+          stagedLaunchTypedLine: () => outcome === "marker-unavailable" ? undefined : typed,
+          stagedLaunchUnread: () => false,
+          getPaneCommand: async () => rejected ? "zsh" : "claude",
+          capturePaneContent: async () => missingMarker ? screen
+            : `${outcome === "earlier-rejection" ? `No conversation found with session ID: ${nativeId}\n` : ""}$ ${typed}\n${screen}`,
+        });
+        const startedAt = "Fri Dec 4 09:00:00 2026";
+        const argv = ["claude", "--resume", nativeId];
+        const listProcesses = () => [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, startedAt,
+          executableName: rejected ? "zsh" : "claude", command: rejected ? "zsh" : argv.join(" "),
+          argv: rejected ? ["zsh"] : argv }];
+        const adapter = new ClaudeCodeAdapter({ tmux: target, sleep: async () => {}, listProcesses, readinessTimeoutMs: 10,
+          seatLaunchEnvironment: { command: async (_name: string, command: string) => command } as never,
+          fsOps: { readFile: () => { throw new Error("fixture has no settings"); },
+            writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {}, listFiles: () => [] } });
+        const orchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: target,
+          listProcesses, sleep: async () => {} });
+        const input = makeInput({ ...earlier, sessionId: attempt.id }, {
+          adapter, binding: { ...makeBinding(root), nodeId: earlier.nodeId, tmuxPane: "%1" },
+          resumeType: "claude_id", resumeToken: nativeId, isRestore: true, allowFreshFallback: true,
+        });
+        const result = await orchestrator.startNode(input);
+        const expected = outcome === "ready" || outcome === "earlier-rejection" ? "ready"
+          : outcome === "rejected" ? "unavailable" : "unknown";
+        const history = nativeSessionsForNode(db, earlier.nodeId, { env: { CLAUDE_CONFIG_DIR: root } })!;
+        expect(history.sessions.find(s => s.id === fork.id)?.claudeFork).toEqual({ storage: "interactive_only", reopen: expected });
+        expect(JSON.stringify(history)).not.toContain(nativeId);
+        const evidence = db.prepare(`SELECT fork_reopen_native_id, fork_reopen_attempt_id, fork_reopen_generation,
+          fork_reopen_result FROM sessions WHERE id = ?`).get(fork.id);
+        expect(evidence).toEqual(outcome === "generation-changed"
+          ? { fork_reopen_native_id: null, fork_reopen_attempt_id: null, fork_reopen_generation: null, fork_reopen_result: null }
+          : { fork_reopen_native_id: nativeId, fork_reopen_attempt_id: attempt.id,
+            fork_reopen_generation: generation, fork_reopen_result: expected });
+        if (outcome === "ready") {
+          const project = nodePath.join(root, "projects", "fixture");
+          nodeFs.mkdirSync(project);
+          nodeFs.writeFileSync(nodePath.join(project, `${nativeId}.jsonl`), "{}\n");
+          expect(nativeSessionsForNode(db, earlier.nodeId, { env: { CLAUDE_CONFIG_DIR: root } })?.sessions
+            .find(s => s.id === fork.id)?.claudeFork).toEqual({ storage: "stored", reopen: "ready" });
+        }
+        expect(target.sendText).not.toHaveBeenCalled();
+        expect(target.sendKeys).not.toHaveBeenCalled();
+        expect(target.sendShellCommand).toHaveBeenCalledTimes(1);
+        if (outcome === "rejected") {
+          expect(result).toMatchObject({ ok: false, missingConversation: true,
+            errors: [expect.stringContaining(earlier.sessionId)] });
+          sessionRegistry.updateStatus(attempt.id, "exited");
+          const retry = sessionRegistry.registerSession(earlier.nodeId, name);
+          sessionRegistry.updateStatus(retry.id, "running");
+          expect(await orchestrator.startNode({ ...input, sessionId: retry.id })).toMatchObject({
+            ok: false, missingConversation: true, errors: [expect.stringContaining(earlier.sessionId)] });
+          expect(target.sendShellCommand).toHaveBeenCalledTimes(1);
+        } else if (outcome === "different-id") {
+          expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        } else {
+          expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+        }
+      } finally {
+        nodeFs.rmSync(root, { recursive: true, force: true });
+      }
+    });
 
   it("uses snapshot actions rather than newer live overrides on fresh-primed restore", async () => {
     const seed = seedSession();

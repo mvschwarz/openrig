@@ -2,7 +2,8 @@ import type Database from "better-sqlite3";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { effectiveRuntimeHome, RUNTIME_HOME_VAR } from "./seat-runtime-home.js";
+import { claudeForkStorage, forkReopenResult, type ClaudeForkStorage, type ForkReopenResult } from "./claude-fork-reopen.js";
+import { claudeConfigRootFor, effectiveRuntimeHome, RUNTIME_HOME_VAR } from "./seat-runtime-home.js";
 import { toExchange } from "./session-jsonl.js";
 import { FRESH_RECAP_HEADER } from "./predecessor-recap-resolver.js";
 
@@ -47,6 +48,8 @@ export interface NativeSessionEntry {
    *  id recorded, a runtime whose records aren't read here, a home that couldn't be read, or a Codex record that isn't in
    *  the folders for its start date (the list doesn't search a whole Codex home). */
   readable: boolean | null;
+  /** Only on Claude forks. The storage observation and the exact session's reopen evidence are independent. */
+  claudeFork?: { storage: ClaudeForkStorage; reopen: ForkReopenResult };
 }
 
 export interface NativeSessionsPage {
@@ -57,13 +60,17 @@ export interface NativeSessionsPage {
 
 interface Row {
   id: string; status: string; resume_type: string | null; resume_token: string | null; resume_rotated_from: string | null;
-  resume_rotated_process: string | null; created_at: string; ended_at: string | null; continuity: SessionContinuity | null; recap: SessionRecap | null; agent_app: string | null;
+  resume_rotated_process: string | null; created_at: string; ended_at: string | null;
+  continuity: SessionContinuity | null; recap: SessionRecap | null; agent_app: string | null;
+  fork_reopen_native_id: string | null; fork_reopen_attempt_id: string | null;
+  fork_reopen_generation: string | null; fork_reopen_result: ForkReopenResult | null;
 }
 
 const ENDED = new Set(["superseded", "exited"]);
 const DEFAULT_HOME = { "claude-code": ".claude", codex: ".codex" } as const;
 export const NATIVE_SESSIONS_PAGE = { default: 10, max: 50 } as const;
-const ROW_COLUMNS = "id, status, resume_type, resume_token, resume_rotated_from, resume_rotated_process, created_at, ended_at, continuity, recap, agent_app";
+const ROW_COLUMNS = "id, status, resume_type, resume_token, resume_rotated_from, resume_rotated_process, created_at, ended_at, continuity, recap, agent_app, "
+  + "fork_reopen_native_id, fork_reopen_attempt_id, fork_reopen_generation, fork_reopen_result";
 
 /** The conversation a row continued: its recorded rotation, unless that rotation re-anchors a later move inside the launched
  *  process (`/clear`, an in-process `/resume`) to the launch's token (`by` on its process record, session-registry.ts). Such a
@@ -118,6 +125,7 @@ export function nativeSessionsForNode(db: Database.Database, nodeId: string,
     if (!records.has(key)) records.set(key, findNativeRecord(seatRecordHome(db, nodeId, runtime, env, home), runtime, nativeId, { startedAt }));
     return records.get(key)!;
   };
+  const node = db.prepare("SELECT cwd FROM nodes WHERE id = ?").get(nodeId) as { cwd: string | null } | undefined;
   const sessions = page.map(({ g, i }): NativeSessionEntry => {
     const first = g.rows[0]!, last = g.rows[g.rows.length - 1]!;
     const live = !ENDED.has(last.status);
@@ -134,6 +142,11 @@ export function nativeSessionsForNode(db: Database.Database, nodeId: string,
       id: first.id, startedAt: first.created_at, endedAt: live ? null : last.ended_at ?? null, current: live && last.id === newestRow?.id,
       runtime, continuity: first.continuity ?? null, recap: recaps.get(first.id)!, launches,
       readable: record === null || record === "unknown" ? null : record !== "absent",
+      ...(first.continuity === "forked" && first.resume_type === "claude_id" ? { claudeFork: {
+        storage: claudeForkStorage(path.resolve(node?.cwd ?? process.cwd(), claudeConfigRootFor(db, nodeId, env, home), "projects"),
+          first.resume_token),
+        reopen: forkReopenResult(first),
+      } } : {}),
     };
   });
   return { sessions, nextCursor: from + limit < newest.length && page.length ? page[page.length - 1]!.g.rows[0]!.id : null };

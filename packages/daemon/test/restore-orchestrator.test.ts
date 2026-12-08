@@ -49,9 +49,6 @@ import type { OmpResumeAdapter } from "../src/adapters/omp-resume.js";
 import type { ResumeResult } from "../src/adapters/claude-resume.js";
 import type { PersistedEvent, Snapshot } from "../src/domain/types.js";
 import { createFullTestDb } from "./helpers/test-app.js";
-import { Hono } from "hono";
-import { providerRoutes } from "../src/routes/provider.js";
-import type { ClaudeSeatRelaunch } from "../src/domain/provider/provider-service.js";
 import { buildRestorePlanPreview } from "../src/domain/restore-plan-preview.js";
 import { validateResumeToken } from "../src/domain/resume-token-validation.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
@@ -64,7 +61,6 @@ import { createHash } from "node:crypto";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { noticeHarnessNotStarted } from "../src/domain/harness-not-started-notice.js";
 import { deriveRestoreAttemptReceipt } from "../src/domain/restore-attempt-receipt.js";
-import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { SeatAttentionReconciler } from "../src/domain/seat-attention-reconciler.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 
@@ -4650,6 +4646,42 @@ describe("RestoreOrchestrator", () => {
     return { node, snap, adapter };
   }
 
+  it("pod-aware restore reports only the recovery choice for a rejected Claude fork", async () => {
+    const nativeId = "11111111-1111-4111-8111-111111111111";
+    const { node, snap, adapter } = seatWithoutStartupContext("claude-code", nativeId, true);
+    const fork = snap.data.sessions[0]!;
+    sessionRegistry.setContinuity(fork.id, "forked");
+    const launchHarness = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValue({
+      ok: false,
+      error: "Claude rejected the fork ID",
+      claudeReopenRejected: true,
+    });
+    const orch = createOrchestrator();
+    const restoreFork = () => orch.launchSingleNode(snap.rigId, node.logicalId, {
+      snapshotId: snap.id,
+      adapters: { "claude-code": { ...adapter, launchHarness } },
+    });
+
+    const first = await restoreFork();
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(db.prepare("SELECT resume_token, fork_reopen_result FROM sessions WHERE id = ?").get(fork.id))
+      .toEqual({ resume_token: nativeId, fork_reopen_result: "unavailable" });
+    expect(launchHarness).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ resumeToken: nativeId }));
+
+    const retry = await restoreFork();
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+    expect(launchHarness).toHaveBeenCalledTimes(1);
+    const outcome = {
+      status: "awaiting-decision",
+      stage: "resume_rolled_back",
+      error: "Claude reported that it could not reopen this fork. Choose an earlier saved conversation in Claude if one is available. OpenRig awaits your choice before starting another conversation.",
+    };
+    expect(first.launched?.[0]).toMatchObject(outcome);
+    expect(retry.launched?.[0]).toMatchObject(outcome);
+  });
+
   it.each(["claude-code", "codex"] as const)("a pod-aware %s seat with a resume token and no saved startup context resumes with an empty plan and a named gap", async (runtime) => {
     const token = runtime === "codex" ? "019a0000-0000-7000-8000-00000000c0de" : "00000000-0000-4000-8000-0000000c1a0d";
     const { node, snap, adapter } = seatWithoutStartupContext(runtime, token);
@@ -8187,6 +8219,35 @@ describe("RestoreOrchestrator", () => {
       // Prior binding restored (the pre-restore tmux session name).
       const binding = sessionRegistry.getBindingForNode(nodeRow.id);
       expect(binding?.tmuxSession).toBe("r99-worker");
+    });
+
+    it.each([false, true])("(B) reports what Claude proved after a fork resume rolls back (exact rejection: %s)", async (rejected) => {
+      const nativeId = "11111111-1111-4111-8111-111111111111";
+      const snap = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: nativeId, withBinding: "worker" });
+      const fork = snap.data.sessions[0]!;
+      sessionRegistry.setContinuity(fork.id, "forked");
+      const tmux = mockTmux();
+      const claude = mockClaudeResume({ ok: false, code: "retry_fresh", message: "Claude resume could not be verified",
+        ...(rejected ? { claudeReopenRejected: true } : {}) });
+
+      const result = await createOrchestrator2(tmux, claude).restore(snap.id);
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const node = result.result.nodes[0]!;
+      expect(node).toMatchObject({ status: "awaiting-decision", stage: "resume_rolled_back" });
+      expect(claude.resume).toHaveBeenCalledTimes(1);
+      expect(tmux.killSession).toHaveBeenCalledTimes(1);
+      expect(db.prepare("SELECT resume_token, fork_reopen_result FROM sessions WHERE id = ?").get(fork.id))
+        .toEqual({ resume_token: nativeId, fork_reopen_result: rejected ? "unavailable" : "unknown" });
+      if (rejected) {
+        expect(node.error).toContain("Claude reported that it could not reopen this fork");
+      } else {
+        expect(node.error).toContain("could not confirm that Claude reopened this fork");
+        expect(node.error).toMatch(/Retry.*inspect/i);
+        expect(node.error).not.toContain("unresumable");
+      }
     });
 
     it("(B) POST-LAUNCH rollback with NO prior binding: launched binding is CLEARED, nothing points at the killed session", async () => {
