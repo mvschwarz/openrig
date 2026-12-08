@@ -170,10 +170,12 @@ export function recordPiCompactions(db: Database, input: { nodeId: string | null
       JOIN pi_usage_entries e ON e.pi_session_id = r.pi_session_id AND e.entry_id = r.pi_entry_id AND e.kind = 'compaction'
       WHERE r.node_id = ? AND r.pi_session_id = ? AND r.tokens_after IS NULL AND e.occupant_generation IS NOT NULL`)
       .all(input.nodeId, input.piSessionId) as Array<{ id: number; observed_at: string; gen: string }>;
+    // Times are compared as instants (julianday), never as text: a runner may write an offset, and "...+01:00" sorts after
+    // "...Z" however early it is. One SQLite can't read is NULL: it never pairs, so it can't pin a wrong floor.
     const turn = db.prepare(`SELECT entry_timestamp, input_tokens + cache_read_tokens + cache_write_tokens AS prompt FROM pi_usage_entries
-      WHERE pi_session_id = ? AND kind = 'assistant' AND origin <> 'inherited' AND occupant_generation = ? AND entry_timestamp > ?
-        AND entry_timestamp < COALESCE((SELECT MIN(entry_timestamp) FROM pi_usage_entries WHERE pi_session_id = ? AND kind = 'compaction' AND entry_timestamp > ?), '9999')
-      ORDER BY entry_timestamp ASC LIMIT 1`);
+      WHERE pi_session_id = ? AND kind = 'assistant' AND origin <> 'inherited' AND occupant_generation = ? AND julianday(entry_timestamp) > julianday(?)
+        AND julianday(entry_timestamp) < COALESCE((SELECT MIN(julianday(entry_timestamp)) FROM pi_usage_entries WHERE pi_session_id = ? AND kind = 'compaction' AND julianday(entry_timestamp) > julianday(?)), 1e9)
+      ORDER BY julianday(entry_timestamp) ASC, id ASC LIMIT 1`);
     const set = db.prepare("UPDATE compaction_readings SET tokens_after = ?, after_at = ?, after_basis = ? WHERE id = ? AND tokens_after IS NULL");
     for (const w of waiting) {
       const t = turn.get(input.piSessionId, w.gen, w.observed_at, input.piSessionId, w.observed_at) as { entry_timestamp: string; prompt: number } | undefined;
@@ -286,8 +288,11 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
         // An entry is attributed to the occupant whose runner posted it only when it was made after that occupant booted.
         // One made before (a relaunched runner's first post carries its predecessor's) is left out, not credited to this
         // occupant. Boot unknown: it stays, under no known occupant.
+        // A time that can't be read is never a compaction of the seat: not counted, and it can't become the latest one.
+        const at = parseSqliteUtcMs(e.at);
+        if (!Number.isFinite(at)) continue;
         const boot = e.boot ? parseSqliteUtcMs(e.boot) : NaN;
-        if (Number.isFinite(boot) && Date.parse(e.at) < boot) continue;
+        if (Number.isFinite(boot) && at < boot) continue;
         add(Number.isFinite(boot) ? e.gen : null, observation(e.at, reader, e.completed === 1 ? "own" : "unresolved", e));
       }
     }
@@ -344,14 +349,14 @@ export function readCompactionCondition(db: Database, nodeId: string, runtime: s
     if (!launchKey) return { status: "unknown", reason: "no_recorded_launch", launchKey };
     let latest: CompactionObservation | null = null;
     for (const o of current.observations) {
-      if (o.provenance === "own" && (!latest || Date.parse(o.observedAt) >= Date.parse(latest.observedAt))) latest = o;
+      if (o.provenance === "own" && (!latest || parseSqliteUtcMs(o.observedAt) >= parseSqliteUtcMs(latest.observedAt))) latest = o;
     }
     // A newer compaction whose ownership is unclear (a helper session may have replaced the seat's recorded id) could be the
     // seat's own latest: the older own floor must not stand for it. A foreign report is another seat's and does not count here.
-    const newerUnresolved = latest !== null && current.observations.some((o) => o.provenance === "unresolved" && Date.parse(o.observedAt) > Date.parse(latest!.observedAt));
+    const newerUnresolved = latest !== null && current.observations.some((o) => o.provenance === "unresolved" && parseSqliteUtcMs(o.observedAt) > parseSqliteUtcMs(latest!.observedAt));
     const floor: Extract<CompactionCondition, { status: "known" }>["floor"] = !latest ? { status: "unknown", reason: "no_own_compaction_yet" }
       : newerUnresolved ? { status: "unknown", reason: "newer_unresolved" }
-      : latest.tokensAfter === null ? { status: "unknown", reason: "after_not_settled" }
+      : latest.tokensAfter === null || (latest.afterAt !== null && !(parseSqliteUtcMs(latest.afterAt) >= parseSqliteUtcMs(latest.observedAt))) ? { status: "unknown", reason: "after_not_settled" }
       : { status: "known", tokens: latest.tokensAfter, compactionAt: latest.observedAt, afterAt: latest.afterAt, afterBasis: latest.afterBasis };
     return { status: "known", launchKey, occupantGeneration: current.occupantGeneration!, count: current.count, unresolvedCount: current.unresolvedCount,
       foreignCount: current.foreignCount, asOfSeq: read.reader === "claude_session_start_compact" ? compactCaches.get(db)?.get(nodeId)?.lastSeq ?? null : null,

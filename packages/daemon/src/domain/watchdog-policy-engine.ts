@@ -569,14 +569,15 @@ export class WatchdogPolicyEngine {
     }
     const requiredJob = job.requiresJobId ? this.jobsRepo.getById(job.requiresJobId) : null;
     // A count or floor prerequisite acts once per LAUNCH, so its receipt names the launch (`compactions:<key>`, `floor:<key>`),
-    // and an adoption with no launch, which mints a new generation, must not make it stale for a dependent. Other units
-    // keep the generation test. A real launch or handover changes the key, so an older receipt is stale again.
+    // and it is banked, with the fire time, only once its notice was delivered and any declared action completed. That receipt
+    // alone satisfies a dependent: an attempt that failed or was held has none, and an adoption with no launch (a new
+    // generation, the same key) does not make it stale. A real launch or handover changes the key. Other units keep the
+    // generation test.
     const requiredUnit = requiredJob?.thresholdCompactions != null ? "compactions" : requiredJob?.thresholdFloorTokens != null ? "floor" : null;
     const requiredLaunchKey = requiredUnit ? (this.resolveCompactionReading?.(job.targetSession)?.launchKey ?? null) : null;
-    const requiredReceiptGenerationMatched = occupantGeneration !== null && (
-      requiredJob?.lastFiredGeneration === occupantGeneration ||
-      (requiredLaunchKey !== null && requiredJob?.lastFiredCondition === `${requiredUnit}:${requiredLaunchKey}`)
-    );
+    const requiredReceiptGenerationMatched = occupantGeneration !== null && (requiredUnit !== null
+      ? requiredLaunchKey !== null && requiredJob?.lastFiredCondition === `${requiredUnit}:${requiredLaunchKey}`
+      : requiredJob?.lastFiredGeneration === occupantGeneration);
     const requiredFireMs = Date.parse(requiredJob?.lastFireAt ?? "");
     const receiptCutoffMs = Date.parse(receiptCutoffAt);
     const receiptPredatesBoundary = evaluationPassStartedAt === undefined
@@ -823,7 +824,9 @@ export class WatchdogPolicyEngine {
     // Plain wakes retain the proven at-most-once ordering. Structured
     // continuity custody is retry-safe by deterministic qitem id, so its
     // receipt waits until the durable action has completed.
-    if (thresholdFire && occupantGeneration && !continuityAction) {
+    // A count or floor fire is recorded (generation and time) only once it succeeded, below: its receipt is the same moment.
+    const compactionFire = thresholdFire && (job.thresholdCompactions != null || job.thresholdFloorTokens != null);
+    if (thresholdFire && occupantGeneration && !continuityAction && !compactionFire) {
       this.jobsRepo.recordThresholdFire(job.jobId, occupantGeneration, evaluatedAt);
     }
     const deliverySchedule = this.jobsRepo.deliverySchedule(job.jobId);
@@ -839,9 +842,19 @@ export class WatchdogPolicyEngine {
       isContextUsageThreshold &&
       occupantGeneration &&
       continuityAction &&
+      !compactionFire &&
       delivery.continuityActionCompleted === true
     ) {
       this.jobsRepo.recordThresholdFire(job.jobId, occupantGeneration, evaluatedAt);
+    }
+    if (compactionFire && occupantGeneration) {
+      // The same condition that banks the receipt: delivered, and the declared action (if any) completed. Anything else is
+      // an attempt: it moves the evaluation time (so the retry waits its interval) and records no fire.
+      if (delivery.status === "ok" && (!continuityAction || delivery.continuityActionCompleted === true)) {
+        this.jobsRepo.recordThresholdFire(job.jobId, occupantGeneration, evaluatedAt);
+      } else {
+        this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
+      }
     }
     return this.recordAttempt({ job, outcome, evaluatedAt, deliverySchedule, delivery, isContextUsageThreshold: thresholdFire, notice: outcome.notice === true, sentMessage: message, continuityRequested: continuityAction !== undefined });
   }
