@@ -152,15 +152,19 @@ describe("stuck sweep: rows staged for a pull receiver (#3269)", () => {
     expect(missing).toMatchObject({ destinationSession: "orch@rig-a", state: "pending" });
     expect(missing!.body).toContain("STUCK SWEEP FINDING (pull-receiver-missing)");
     // For a home this machine dials, the notice says what this machine knows: the link doesn't collect them, and whether the home
-    // pulls over ssh, or a pull already took one before its acknowledgement was lost, isn't visible here.
+    // pulls over ssh isn't visible here. It keeps them staged and never advises their work again under a fresh id: a staged row can
+    // still arrive (a pull that listed it can still accept it, an accept can commit while its acknowledgement is lost, and restoring
+    // pull delivery lists it again), and the receiver matches a pulled item by its sender and original id.
     expect(missing!.body).toContain("If laptop is the home this machine dials, the link doesn't collect them: unless it pulls from this " +
-      "machine over ssh, nothing does, and pairing with it doesn't send them either. This machine can't tell whether a pull took one " +
-      "before its acknowledgement was lost, so they stay listed here: send one again as a new create only once laptop confirms it " +
-      "never arrived (rig host dial-home --help says how to pair with it).");
-    // A pull's accept can commit on the receiver while its acknowledgement never reaches this machine, which then still holds the
-    // row as awaiting: the notice never calls such a row unsent, nor sends its work again under a fresh id unconditionally.
+      "machine over ssh, nothing does, and pairing with it doesn't send them either (rig host dial-home --help says how to pair). " +
+      "Leave them staged, and don't send their work again as new creates: each can still arrive (a pull that listed it can still accept " +
+      "it, and restoring pull delivery lists it again), and a new create would make it twice. ");
     expect(missing!.body).not.toContain("never sent");
-    expect(missing!.body).not.toMatch(/sent again as a new create(?! only once)/);
+    expect(missing!.body).not.toMatch(/(send|sent) (one|it|them) again as a new create/);
+    // The generic restore-or-resend advice applies only otherwise: it never comes before the dial-home caveat, so it can't bypass it.
+    const body = missing!.body;
+    expect(body.indexOf("send the work again to another destination")).toBeGreaterThan(body.indexOf("If laptop is the home this machine dials"));
+    expect(body).toMatch(/Otherwise, (the entry still exists without it|restore the entry|set it again if the entry still exists)[^\n]*or send the work again to another destination\./);
   });
 
   // #4345: `host add` refuses an id that exists, so the notice names the command that works for the entry's state.

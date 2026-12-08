@@ -144,7 +144,7 @@ To reply to the home by queue without that (a seat answering a person there with
 
 A create then pushes to the home like any `http` entry. After an unknown outcome, retry it with the create's own `--id`, which makes one row; don't send it again as a new create.
 
-Rows staged for the home before pairing stay staged on the machine, and pairing doesn't send them: `rig queue staged --state all` lists them, so leave them in place. The machine can't tell whether a pull took one before its acknowledgement was lost (an accept on the home can commit while the acknowledgement back fails), so send one again as a new create only once the home confirms it never arrived.
+Rows staged for the home before pairing stay staged on the machine, and pairing doesn't send them: `rig queue staged --state all` lists them. Leave them in place, and don't send their work again as new creates. A staged row can still arrive: a pull that listed it can still accept it, an accept on the home can commit while the acknowledgement back fails, and restoring pull delivery lists it again. The home matches a pulled item by its sender and original id, so a new create would be a second task.
 
 When a person on the home sends a message to a seat on the machine outside Talk, and the machine has no route that delivers a queue create to the home, the reply line says so, within what the machine can see, and names these steps, with the `--headers-file` the link uses. It does that once the machine knows its home's own host id, which it reads from the home when the channel connects. From Talk, the reply line says to answer in the conversation, as before.
 
