@@ -261,37 +261,38 @@ export class CodexInPlaceRestart {
     if (!observed.ok) return observed;
     const { report } = observed;
     const { sessionName, seat } = target;
-    this.persist({
-      type: RESTART_STARTED, rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
-      pane: report.pane, paneShape: report.paneShape, oldPid: observed.codexPid, oldStartedAt: observed.codexStartedAt,
-      codexHome: report.codexHome, reason: input.reason.trim(), operator: input.operator,
+    return whileRestartInFlight(seat.nodeId, async () => {
+      this.persist({
+        type: RESTART_STARTED, rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
+        pane: report.pane, paneShape: report.paneShape, oldPid: observed.codexPid, oldStartedAt: observed.codexStartedAt,
+        codexHome: report.codexHome, reason: input.reason.trim(), operator: input.operator,
+      });
+      // From here every exit attempts to record a result, including a throw.
+      const progress: RestartProgress = { stage: "stop", paneHeld: undefined };
+      let result: InPlaceRestartReport;
+      try {
+        result = await this.restart(target, observed, progress);
+      } catch (error) {
+        result = {
+          ...report, outcome: "native_unknown", recoveryCommand: observed.relaunch.core,
+          ...(progress.paneHeld ? { paneHeld: progress.paneHeld } : {}),
+          couldNotSee: [`what happened after an error during ${progress.stage}: ${error instanceof Error ? error.message : String(error)}`],
+          message: `The restart stopped with an error during ${progress.stage}; the seat's state was not observed afterwards.`,
+        };
+      }
+      // Where the pane's text stood when the restart finished: an anchor at the end of its history, and the
+      // Account lines after it. --verify counts only lines beyond these, so text that was there before is never
+      // evidence, however much older history tmux has trimmed since.
+      const accountTextAtRestart = result.outcome === "restarted_account_unverified"
+        ? accountTextMark(await this.deps.tmux.capturePaneHistoryParts(result.pane).catch(() => null))
+        : null;
+      this.persist({
+        type: RESTART_FINISHED, sessionId: target.sessionId, rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
+        outcome: result.outcome!, newPid: result.newProcess?.pid ?? null, newStartedAt: result.newProcess?.startedAt ?? null,
+        codexHome: result.codexHome, paneHeld: result.paneHeld ? true : false, accountTextAtRestart, finishedAt: this.now().toISOString(),
+      });
+      return result;
     });
-    // From here every exit records a result, including a throw: a started restart with no result would
-    // otherwise refuse every later restart and preview of this seat.
-    const progress: RestartProgress = { stage: "stop", paneHeld: undefined };
-    let result: InPlaceRestartReport;
-    try {
-      result = await this.restart(target, observed, progress);
-    } catch (error) {
-      result = {
-        ...report, outcome: "native_unknown", recoveryCommand: observed.relaunch.core,
-        ...(progress.paneHeld ? { paneHeld: progress.paneHeld } : {}),
-        couldNotSee: [`what happened after an error during ${progress.stage}: ${error instanceof Error ? error.message : String(error)}`],
-        message: `The restart stopped with an error during ${progress.stage}; the seat's state was not observed afterwards.`,
-      };
-    }
-    // Where the pane's text stood when the restart finished: an anchor at the end of its history, and the
-    // Account lines after it. --verify counts only lines beyond these, so text that was there before is never
-    // evidence, however much older history tmux has trimmed since.
-    const accountTextAtRestart = result.outcome === "restarted_account_unverified"
-      ? accountTextMark(await this.deps.tmux.capturePaneHistoryParts(result.pane).catch(() => null))
-      : null;
-    this.persist({
-      type: RESTART_FINISHED, sessionId: target.sessionId, rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
-      outcome: result.outcome!, newPid: result.newProcess?.pid ?? null, newStartedAt: result.newProcess?.startedAt ?? null,
-      codexHome: result.codexHome, paneHeld: result.paneHeld ? true : false, accountTextAtRestart, finishedAt: this.now().toISOString(),
-    });
-    return result;
   }
 
   /** #3253: the restart's structured warning, on the report (and every result built from it). It is logged only once
@@ -1344,16 +1345,27 @@ export function latestRestartStartedSeq(db: BetterSqlite3.Database, nodeId: stri
 /** A seat's last recorded in-place restart; `fleetRun` names the fleet run it was part of (#3766), when it was. */
 export interface LastRestart { outcome: string; finishedAt: string; fleetRun?: string }
 
-/** #3766, shared by both in-place restarters: refuses while a restart of this seat is in flight under THIS daemon, or ran
- *  while the request waited. A started restart from before this daemon started can't still be running: it is reported,
- *  not refused. */
+/** #4628, shared by both in-place restarters: the seats whose in-place restart is running in this daemon process, held
+ *  from just before its started event is written until its execute ends, however it ends. */
+const restartsInFlight = new Set<string>();
+
+/** Runs one seat's in-place restart, from its started event on, with the seat held as in flight (#4628). */
+export async function whileRestartInFlight<T>(nodeId: string, restart: () => Promise<T>): Promise<T> {
+  restartsInFlight.add(nodeId);
+  try { return await restart(); } finally { restartsInFlight.delete(nodeId); }
+}
+
+/** #3766, shared by both in-place restarters: refuses while a restart of this seat is running in this daemon (#4628), or
+ *  ran while the request waited. Any other started restart with no result can't still be running: one from before this
+ *  daemon started, or one under it whose result wasn't recorded. It is reported, not refused. */
 export function restartHistory(db: BetterSqlite3.Database, nodeId: string, seenStartedSeq: number | null, daemonStartedAt: Date):
   | { staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string }; lastRestart?: LastRestart }
   | { ok: false; code: "restart_in_progress"; message: string } {
-  const rows = db.prepare("SELECT seq, type, payload, created_at FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 2")
-    .all(nodeId, RESTART_STARTED, RESTART_FINISHED) as Array<{ seq: number; type: string; payload: string; created_at: string }>;
-  const latest = rows[0];
-  const lastFinished = rows.find((row) => row.type === RESTART_FINISHED);
+  const latest = db.prepare("SELECT seq, type, payload, created_at FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 1")
+    .get(nodeId, RESTART_STARTED, RESTART_FINISHED) as { seq: number; type: string; payload: string; created_at: string } | undefined;
+  // Read apart from the latest event: starts with no result can follow the last recorded result, which still shows.
+  const lastFinished = db.prepare("SELECT payload FROM events WHERE node_id = ? AND type = ? ORDER BY seq DESC LIMIT 1")
+    .get(nodeId, RESTART_FINISHED) as { payload: string } | undefined;
   const lastRestart = lastFinished ? (() => {
     const payload = JSON.parse(lastFinished.payload) as { outcome: string; finishedAt: string; fleetRun?: string };
     return { lastRestart: { outcome: payload.outcome, finishedAt: payload.finishedAt, ...(payload.fleetRun ? { fleetRun: payload.fleetRun } : {}) } };
@@ -1364,12 +1376,14 @@ export function restartHistory(db: BetterSqlite3.Database, nodeId: string, seenS
   if (latest?.type !== RESTART_STARTED) return lastRestart;
   const startedAt = new Date(`${latest.created_at.replace(" ", "T")}Z`);
   const started = JSON.parse(latest.payload) as { oldPid?: number; pane?: string };
-  if (!(startedAt.getTime() < daemonStartedAt.getTime())) {
-    return { ok: false, code: "restart_in_progress", message: `An in-place restart of this seat started at ${startedAt.toISOString()} under this daemon and has not recorded a result yet; it is still running. --plan shows its result once it finishes.` };
+  if (restartsInFlight.has(nodeId)) {
+    return { ok: false, code: "restart_in_progress", message: `An in-place restart of this seat started at ${startedAt.toISOString()} and is still running in this daemon. --plan shows its result once it finishes.` };
   }
   return { ...lastRestart, staleRestart: {
     startedAt: startedAt.toISOString(), oldPid: started.oldPid ?? null, pane: started.pane ?? null,
-    detail: `Started before this daemon did (${daemonStartedAt.toISOString()}) and never recorded a result, so it is not running. The seat's state above is observed now.`,
+    detail: startedAt.getTime() < daemonStartedAt.getTime()
+      ? `Started before this daemon did (${daemonStartedAt.toISOString()}) and never recorded a result, so it is not running. The seat's state above is observed now.`
+      : "Started under this daemon and never recorded a result, and no restart of this seat is running in it now: its result wasn't written. The seat's state above is observed now.",
   } };
 }
 

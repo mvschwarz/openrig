@@ -47,6 +47,8 @@ type Shape = "shell_backed" | "direct_native";
 interface WorldOptions {
   statusLineDecision?: StatusLineDecision | null;
   shape?: Shape;
+  /** Awaited as the restart sends Claude its TERM: the restart is under way (#4628). */
+  onSignal?: () => Promise<void>;
   /** The running Claude's options after the binary (its --resume is added from `runningToken`). */
   runningOptions?: string[];
   /** The conversation the running Claude's command line names (default: the stored one). */
@@ -288,6 +290,7 @@ function world(options: WorldOptions = {}) {
     getSessionEnv: async () => undefined,
     // Every signal of the stop: the guard resolves the seat's pane (%1), the restart's check runs there, then the kill.
     signalPaneRuntime: async (_target: string, pid: number, signal: string, still: (pane: string) => Promise<boolean>, attempt?: () => void): Promise<TmuxResult> => {
+      if (signal === "TERM") await options.onSignal?.();
       if (signal === "KILL" && options.exitsBeforeKill) {
         rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => row.pid !== pid && row.pid !== 900)];
         if (shape === "shell_backed") paneCommand = "bash"; else if (pid === 100) dead = true;
@@ -566,6 +569,13 @@ describe("rig seat restart --keep-conversation, Claude: plan and fingerprint", (
     expect(result).toMatchObject({ ok: false, code: "plan_required", plan: { runtime: "claude-code", fingerprint: expect.any(String) } });
     expect(effects(w.calls)).toEqual([]);
     expect(w.events()).toEqual([]);
+  });
+
+  it("the plan_required guidance names a restart the CLI accepts: --reason as well as --keep-conversation (#4632)", async () => {
+    const w = world();
+    const result = await w.service.restartInPlace({ seatRef: SEAT, reason: "x" });
+    expect(result).toMatchObject({ ok: false, code: "plan_required",
+      guidance: "rig seat restart <seat> --keep-conversation --reason <text> shows this plan and passes its fingerprint." });
   });
 
   it("a seat that changed since its plan was shown (another target file) is refused with the plan now", async () => {
@@ -1410,14 +1420,41 @@ describe("rig seat restart --keep-conversation, Claude: requests and the journal
     expect(w.events().filter((e) => e.type === "seat.restart_in_place_started")).toHaveLength(1);
   });
 
-  it("a started restart with no result under this daemon refuses another", async () => {
+  // #4628: a start under this daemon with no result, while no restart of the seat runs in it, is a result that wasn't
+  // recorded, not a restart in flight: it is reported as stale, not refused.
+  it("a started restart with no result under this daemon, and none running, is reported as stale, not refused", async () => {
     const w = world();
-    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
-    // A restart of this seat started under this daemon (after its start) and recorded no result yet.
     w.eventBus.persistWithinTransaction({ type: "seat.restart_in_place_started", runtime: "claude-code", rigId: w.node.rigId, nodeId: w.node.id,
       logicalId: "dev.claude", sessionName: SEAT, pane: "%1", paneShape: "shell_backed", oldPid: 200, oldStartedAt: LSTART, conversationId: TOKEN,
       fingerprint: "f", restartAnyway: false, reason: "x", operator: null } as never);
-    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint })).toMatchObject({ ok: false, code: "restart_in_progress" });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan).toMatchObject({ ok: true, staleRestart: { oldPid: 200, pane: "%1", detail: expect.stringContaining("no restart of this seat is running in it") } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint })).toMatchObject({ outcome: "restarted" });
+  });
+
+  it("a restart running in this daemon is in progress to --plan until it records its result (#4628)", async () => {
+    const during: unknown[] = [];
+    const w = world({ onSignal: async () => { during.push(await w.service.restartInPlace({ seatRef: SEAT, plan: true })); } });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(during).toEqual([expect.objectContaining({ ok: false, code: "restart_in_progress" })]);
+    const after = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(after).toMatchObject({ ok: true, lastRestart: { outcome: "restarted" } });
+    expect(after).not.toHaveProperty("staleRestart");
+  });
+
+  // #4628, the issue's case: the finished event's write fails, so the journal keeps an unmatched start under this daemon.
+  // The restart isn't running any more, so the seat can be planned and restarted again, its lost result reported.
+  it("after a restart whose finished event couldn't be written, the seat isn't refused as in progress (#4628)", async () => {
+    const w = world();
+    const persist = w.eventBus.persistWithinTransaction.bind(w.eventBus);
+    w.eventBus.persistWithinTransaction = ((event: { type: string }) => {
+      if (event.type === "seat.restart_in_place_finished") throw new Error("injected write failure");
+      return persist(event as never);
+    }) as typeof w.eventBus.persistWithinTransaction;
+    await expect(planThenRun(w)).rejects.toThrow("injected write failure");
+    w.eventBus.persistWithinTransaction = persist;
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true,
+      staleRestart: { detail: expect.stringContaining("no restart of this seat is running in it") } });
   });
 
   it("a Claude on the default config gets a recovery command with no config directory", async () => {

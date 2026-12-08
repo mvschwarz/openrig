@@ -278,6 +278,58 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     expect(result.code).toBe("rig_not_found");
   });
 
+  // #4527: a seat stopped before it ever started still resumes as usual, so a conversation it did start, in whatever home,
+  // resumes. The launch only lets it fall back to fresh on its runtime's own "no such conversation" report
+  // (startup-orchestrator.test.ts covers that decision); nothing here reads a home or a record.
+  describe("#4527 a seat stopped before it ever started", () => {
+    /** The driver seat: the id a launch assigned it (on its session row), and the two records. */
+    function seedSeat(seat: { started?: boolean; stopped?: boolean }) {
+      const { rigId, nodeIds } = seedPodAwareRig();
+      seedSnapshot(rigId, nodeIds);
+      const session = sessionRegistry.registerSession(nodeIds[0]!, "dev-driver@test-rig");
+      sessionRegistry.updateResumeToken(session.id, "claude_id", "assigned-id");
+      sessionRegistry.updateStatus(session.id, "exited");
+      if (seat.stopped !== false) expect(recordStopBeforeStart(db, nodeIds[0]!, "held at the trust prompt", "operator")).not.toBeNull();
+      if (seat.started) db.prepare("INSERT INTO seats_started (node_id) VALUES (?)").run(nodeIds[0]);
+      const restore = vi.spyOn(orchestrator as any, "restoreNodeWithCompensation")
+        .mockImplementation(async (entry: any) => ({ nodeId: entry.node.id, logicalId: entry.node.logicalId, status: "resumed" }));
+      return { rigId, nodeIds, restore };
+    }
+    const optsOf = (restore: { mock: { calls: unknown[][] } }, call = 0) =>
+      restore.mock.calls[call]![4] as { freshLogicalIds?: string[]; freshOnMissingConversation?: boolean };
+
+    it("resumes as usual, and may start fresh only on its runtime's own missing-conversation report (the original case)", async () => {
+      const { rigId, restore } = seedSeat({});
+      const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
+      expect(optsOf(restore)).toMatchObject({ freshOnMissingConversation: true });
+      expect(optsOf(restore).freshLogicalIds).toBeUndefined();
+      // Nothing is said before the outcome: the restore reports a fresh start once it happened.
+      expect((result.warnings ?? []).filter(w => w.includes("started fresh"))).toEqual([]);
+    });
+
+    it.each([
+      ["it started once", { started: true }],
+      ["no stop is on record (as a rig brought from another machine)", { stopped: false }],
+    ] as const)("keeps today's launch when %s", async (_case, seat) => {
+      const { rigId, restore } = seedSeat(seat);
+      await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
+      expect(optsOf(restore).freshOnMissingConversation).toBeUndefined();
+    });
+
+    it("launches as recorded and reports it when the start records can't be read, and still launches the next seat", async () => {
+      const { rigId, restore } = seedSeat({});
+      const prepare = db.prepare.bind(db);
+      vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        if (sql.includes("FROM seats_started WHERE node_id")) throw new Error("database disk image is malformed");
+        return prepare(sql);
+      }) as unknown as typeof db.prepare);
+      const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver", "dev.guard"]);
+      expect(restore).toHaveBeenCalledTimes(2);
+      expect([optsOf(restore, 0).freshOnMissingConversation, optsOf(restore, 1).freshOnMissingConversation]).toEqual([undefined, undefined]);
+      expect(result.warnings).toContain("dev.driver: couldn't read whether it ever started (database disk image is malformed), so it's launched as recorded.");
+    });
+  });
+
   it("returns no_usable_snapshot when no snapshot exists", async () => {
     const { rigId } = seedPodAwareRig();
     const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);

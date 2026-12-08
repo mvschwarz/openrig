@@ -243,6 +243,13 @@ export interface StartupInput {
   skipHarnessLaunch?: boolean;
   /** Allow runtime adapter retry_fresh fallback when native resume data is stale. */
   allowFreshFallback?: boolean;
+  /** #4527: even where `allowFreshFallback` is false, start fresh when the runtime itself reports that the conversation to
+   *  resume doesn't exist (`missingConversation`), and only then. For a seat that never started, whose recorded id may have
+   *  nothing behind it. This resume's own plan replays nothing, so the fresh start runs again with what this returns: the
+   *  seat's fresh-start plan, files, actions and binding, as a fresh launch of it has them. Read only then. Null: it can't
+   *  start fresh (the caller names why), and the missing conversation fails the start as without this. No earlier-session
+   *  recap is sent: there was no conversation to recap. */
+  freshOnMissingConversation?: () => FreshStartInputs | null;
   /** An explicit fresh start that asked for an earlier session's recap: the native id Core recorded for that session. The
    *  recap goes in as the last startup input. A resume that falls back to fresh gets the recap of the conversation it
    *  couldn't resume without this. */
@@ -256,6 +263,9 @@ export interface StartupInput {
   /** Readiness timeout in ms (defaults to runtime.readiness_timeout_seconds). */
   readinessTimeoutMs?: number;
 }
+
+/** #4527: what a fresh start after a missing conversation runs with, in place of the contained resume's. */
+export type FreshStartInputs = Pick<StartupInput, "binding" | "plan" | "resolvedStartupFiles" | "startupActions" | "replaySkip" | "refreshClaudeFragments">;
 
 type StartupSendFailure = { error: string };
 
@@ -290,6 +300,9 @@ export type StartupResult = {
   | { ok: true; startupStatus: "ready"; continuityOutcome: "resumed" | "fresh" | "forked" | "rebuilt"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] };
     /** OPR.0.7.0.13 (router): what happened to the one-line bootstrap at this start, when the seat has one. */
     routerLine?: RouterLineWriteResult;
+    /** #4527: this fresh start followed the runtime's own report that the conversation to resume doesn't exist, under
+     *  `freshOnMissingConversation`. */
+    freshAfterMissingConversation?: true;
     /** Codex (#1524): the native process the managed resume was proven on, carried to restore's join. */
     resumedProcess?: { pid: number; startedAt: string } }
   // `evidence` carries the last-N pane lines for `attention_required`
@@ -949,6 +962,18 @@ export class StartupOrchestrator {
             break;
           }
 
+          // #4527: only the runtime's own "no such conversation" lifts a disallowed fallback, never another retry_fresh. The
+          // fresh start runs again from the top with the seat's fresh-start inputs: this resume's plan replayed nothing, and a
+          // seat that never started never received its startup context.
+          const freshStart = input.allowFreshFallback === false && launchResult.missingConversation === true
+            && !!launchResumeToken && !input.firstInputPassed && launchResult.recovery === "retry_fresh"
+            ? input.freshOnMissingConversation?.() : undefined;
+          if (freshStart) {
+            // A fresh start, never a restore: its actions run in the fresh-start context, non-idempotent ones included.
+            const fresh = await this.startNodeWithWarnings({ ...input, ...freshStart, resumeToken: undefined, resumeType: undefined,
+              isRestore: false, preserveStartupContext: false, freshOnMissingConversation: undefined }, warnings, scan);
+            return fresh.ok ? { ...fresh, freshAfterMissingConversation: true as const } : fresh;
+          }
           const shouldRetryFresh =
             !!launchResumeToken && !fork && !input.firstInputPassed
             && input.allowFreshFallback !== false
