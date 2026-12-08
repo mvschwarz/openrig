@@ -26,7 +26,7 @@ function thresholdUnit(job: PolicyJob): ThresholdUnit {
 }
 
 /** Why a count or floor reading is unknown, in the words of the notice that says so. */
-const UNREADABLE_DETAIL: Record<string, string> = {
+export const UNREADABLE_DETAIL: Record<string, string> = {
   codex_signal_not_confirmed: "Codex's compactions are not observed yet",
   runtime_not_integrated: "this runtime does not report compactions",
   pi_usage_facts_not_reported: "this Pi seat reports no usage facts, so its compactions are unknown",
@@ -40,7 +40,7 @@ const UNREADABLE_DETAIL: Record<string, string> = {
  *  (a Pi seat starts reporting, a seat gets an occupant). "when": mixed (a missing table is an upgrade matter, a transient
  *  failure recovers). "ifever": nothing in sight brings a reading (Codex's signal and a runtime that doesn't report compactions
  *  have no reader), so it says only that the watch acts if one ever exists. A reason not listed promises nothing it can't keep. */
-const RECOVERY: Record<string, "next" | "when" | "ifever"> = {
+export const RECOVERY: Record<string, "next" | "when" | "ifever"> = {
   codex_signal_not_confirmed: "ifever",
   runtime_not_integrated: "ifever",
   record_unavailable: "when",

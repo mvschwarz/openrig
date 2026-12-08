@@ -9,6 +9,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { UNREADABLE_DETAIL, RECOVERY } from "../src/domain/policies/context-usage-threshold.js";
 import { readCompactionCondition, resetCompactionReadCache } from "../src/domain/compaction-observations.js";
 
 const T0 = Date.parse("2026-04-24T12:00:00.000Z");
@@ -97,7 +98,12 @@ describe("the count/floor reading: runtime x seat state matrix (#4219 r4)", () =
     tenures([["g1", "adopt"]]);
     db.exec("DROP TABLE compaction_readings");
     resetCompactionReadCache();
-    expect(cond("pi")).toMatchObject({ status: "unknown" });
-    expect(cond("pi").reason).not.toBe("no_live_occupant");
+    // Claude Code reads the table that is gone: the broken record is named as such, not as the missing launch.
+    expect(cond()).toEqual({ status: "unknown", reason: "record_unavailable", launchKey: null });
+  });
+
+  it("every reason a notice can name is classified: a new reason must say whether a reading can recover it", () => {
+    // no_recorded_launch has its own notice (it promises nothing), so it is not in RECOVERY.
+    expect(Object.keys(UNREADABLE_DETAIL).sort()).toEqual([...Object.keys(RECOVERY), "no_recorded_launch"].sort());
   });
 });

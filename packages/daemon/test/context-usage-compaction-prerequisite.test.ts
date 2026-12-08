@@ -123,4 +123,17 @@ describe("a dependent watch after an adoption (a prerequisite receipt names the 
     const b = count(1, a.jobId);
     expect((await tick(b.jobId)).outcome).toMatchObject({ action: "skip", reason: "required_watchdog_receipt_missing" });
   });
+
+  it("A fired but its notice failed, then an adoption: B waits, and converges once A's retry is delivered", async () => {
+    deliveryStatus = "failed";
+    report(1, "own", "g1");
+    const a = count(1);
+    expect((await tick(a.jobId)).outcome).toMatchObject({ action: "send" });
+    tenures([["g1", "initial"], ["g2", "adopt"]]);
+    const b = count(1, a.jobId);
+    expect((await tick(b.jobId)).outcome).toMatchObject({ action: "skip", reason: "required_watchdog_receipt_missing" });
+    deliveryStatus = "ok";
+    expect((await tick(a.jobId)).outcome).toMatchObject({ action: "send", conditionReceipt: "compactions:g1" });
+    expect((await tick(b.jobId)).outcome).toMatchObject({ action: "send" });
+  });
 });
